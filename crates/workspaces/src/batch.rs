@@ -226,7 +226,7 @@ impl Ops {
         Ok(wt)
     }
 
-    /// Writes `refs/canban/batch/<batch_short_id>/{target,card-<number>}` so `@merger` can inspect
+    /// Writes `refs/canban/batch/<batch_short_id>/{target,card-<number>}` so the conflict resolution Agent can inspect
     /// exact pre-batch refs from inside `_merge_queue`.
     pub fn write_batch_refs(
         &self,

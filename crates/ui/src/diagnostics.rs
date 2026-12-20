@@ -79,8 +79,8 @@ pub fn fixture_diagnostics(host_id: &str) -> (Value, Value) {
                 "cloudflared": { "available": true, "path": "/opt/homebrew/bin/cloudflared", "version": "cloudflared version 2026.2.0" },
                 "service_manager": { "kind": "launchd", "installed": true, "active": true },
                 "profiles": [
-                    { "id": "developer", "identity": true, "command": "codex", "available": true, "resolved_path": "/Users/demo/.local/bin/codex" },
-                    { "id": "reviewer", "identity": true, "command": "claude", "available": true, "resolved_path": "/Users/demo/.local/bin/claude" }
+                    { "id": "codex", "identity": false, "command": "codex", "available": true, "resolved_path": "/Users/demo/.local/bin/codex" },
+                    { "id": "claude", "identity": false, "command": "claude", "available": true, "resolved_path": "/Users/demo/.local/bin/claude" }
                 ]
             }
         })
@@ -124,8 +124,8 @@ pub fn fixture_diagnostics(host_id: &str) -> (Value, Value) {
                 "cloudflared": { "available": false, "path": null, "version": null, "error": "cloudflared not found" },
                 "service_manager": { "kind": "systemd-user", "installed": true, "active": true, "linger": true },
                 "profiles": [
-                    { "id": "developer", "identity": true, "command": "codex", "available": true, "resolved_path": "/home/builder/.local/bin/codex" },
-                    { "id": "reviewer", "identity": true, "command": "claude", "available": true, "resolved_path": "/home/builder/.local/bin/claude" }
+                    { "id": "codex", "identity": false, "command": "codex", "available": true, "resolved_path": "/home/builder/.local/bin/codex" },
+                    { "id": "claude", "identity": false, "command": "claude", "available": true, "resolved_path": "/home/builder/.local/bin/claude" }
                 ]
             }
         })
@@ -135,7 +135,7 @@ pub fn fixture_diagnostics(host_id: &str) -> (Value, Value) {
         "exists": true,
         "path": if is_local { "/Users/demo/.canban/server.log" } else { "/home/builder/.canban/server.log" },
         "size_bytes": 2048,
-        "text": "[2026-11-15T09:12:04Z INFO] AppServer ready (API v52, WAL journal)\n[2026-11-15T09:12:05Z INFO] Built-in PTY runtime ready (2 active terminals)\n[2026-11-15T09:45:19Z INFO] Workflow step `develop` admitted on Card #40 (@developer)"
+        "text": "[2026-11-15T09:12:04Z INFO] AppServer ready (API v52, WAL journal)\n[2026-11-15T09:12:05Z INFO] Built-in PTY runtime ready (2 active terminals)\n[2026-11-15T09:45:19Z INFO] Workflow step `develop` admitted on Card #40 (Codex)"
     });
     (status, logs)
 }
@@ -585,10 +585,14 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
 
         if let Some(profs) = tc["profiles"].as_array() {
             for p in profs {
+                if p["identity"].as_bool() == Some(true) {
+                    continue;
+                }
                 let pid = p["id"].as_str().unwrap_or("");
                 let cmd = p["command"].as_str().unwrap_or("");
                 let ok = p["available"].as_bool().unwrap_or(false);
                 let resolved = p["resolved_path"].as_str().unwrap_or("missing in PATH");
+                let display = crate::sessions::runtime_display_label(pid);
                 tc_group = tc_group.row(
                     view()
                         .px_0()
@@ -605,7 +609,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                                 .gap_1p5()
                                 .flex_shrink_0()
                                 .child(live_dot(if ok { SUCCESS } else { DANGER }))
-                                .child(label(format!("@{pid} ({cmd})")).text_size(px(12.))),
+                                .child(label(format!("{display} ({cmd})")).text_size(px(12.))),
                         )
                         .child(
                             muted(resolved.to_owned())

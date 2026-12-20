@@ -518,76 +518,49 @@ impl Document {
                     ),
                 );
             }
-            if kind == "agent" {
-                ensure!(
-                    !args.contains_key("profile"),
-                    "Step {} (`uses: agent`) uses `bot`, `default_agent`, or `override` instead of `profile`",
-                    step.id
-                );
-                let has_bot = matches!(args.get("bot"), Some(v) if !v.is_null());
-                let has_default = matches!(args.get("default_agent"), Some(v) if !v.is_null());
-                let has_override = matches!(args.get("override"), Some(v) if !v.is_null());
-                ensure!(
-                    usize::from(has_bot) + usize::from(has_default) + usize::from(has_override)
-                        <= 1,
-                    "Step {} cannot specify more than one of `bot`, `default_agent`, and `override`",
-                    step.id
-                );
-                if let Some(raw) = args.remove("default_agent") {
-                    match raw {
-                        Value::Null => {}
-                        Value::String(s) => {
-                            let t = s.trim();
-                            if !t.is_empty() {
-                                args.insert("default_agent".into(), json!(t));
-                            }
-                        }
-                        _ => bail!(
-                            "Step {} `with.default_agent` must be a string or null",
-                            step.id
-                        ),
-                    }
-                }
-                if let Some(raw) = args.remove("bot") {
-                    match raw {
-                        Value::Null => {}
-                        Value::String(s) => {
-                            let t = s.trim();
-                            if !t.is_empty() {
-                                args.insert("default_agent".into(), json!(t));
-                            }
-                        }
-                        _ => bail!("Step {} `with.bot` must be a string or null", step.id),
-                    }
-                }
-                if let Some(raw) = args.remove("override") {
-                    match raw {
-                        Value::Null => {}
-                        Value::String(s) => {
-                            let t = s.trim();
-                            ensure!(
-                                !t.is_empty(),
-                                "Step {} `with.override` cannot be empty",
-                                step.id
-                            );
-                            args.insert("override".into(), json!(t));
-                        }
-                        _ => bail!("Step {} `with.override` must be a string or null", step.id),
-                    }
-                }
-                if args
-                    .get("instruction")
-                    .and_then(|v| v.as_str())
-                    .is_none_or(|s| s.trim().is_empty())
-                {
-                    let prof = args
-                        .get("override")
-                        .or_else(|| args.get("default_agent"))
-                        .and_then(|v| v.as_str());
-                    args.insert(
-                        "instruction".into(),
-                        json!(default_step_prompt(&step.id, prof)),
+            if kind == "agent" || kind == "deliver" {
+                for legacy_key in ["profile", "default_agent", "override"] {
+                    ensure!(
+                        !args.contains_key(legacy_key),
+                        "Step {} (`uses: {}`) uses `bot` or `runtime` instead of `{legacy_key}`",
+                        step.id,
+                        step.kind()
                     );
+                }
+                let parse_opt_target = |args: &mut serde_json::Map<String, Value>,
+                                        key: &str|
+                 -> Result<Option<String>> {
+                    match args.remove(key) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::String(s)) => {
+                            let t = s.trim();
+                            Ok((!t.is_empty()).then(|| t.to_owned()))
+                        }
+                        Some(_) => {
+                            bail!("Step {} `with.{key}` must be a string or null", step.id)
+                        }
+                    }
+                };
+                let bot = parse_opt_target(&mut args, "bot")?;
+                let runtime = parse_opt_target(&mut args, "runtime")?;
+                ensure!(
+                    !(bot.is_some() && runtime.is_some()),
+                    "Step {} cannot specify both `bot` and `runtime`",
+                    step.id
+                );
+                if let Some(b) = bot {
+                    args.insert("bot".into(), json!(b));
+                }
+                if let Some(rt) = runtime {
+                    args.insert("runtime".into(), json!(rt));
+                }
+                if kind == "agent"
+                    && args
+                        .get("instruction")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|s| s.trim().is_empty())
+                {
+                    args.insert("instruction".into(), json!(default_step_prompt(&step.id)));
                 }
             }
             let stage = stages.get(&step.id).map(String::as_str);
@@ -942,37 +915,29 @@ pub const DEFAULT_MERGE_PROMPT: &str = include_str!(concat!(
 ))
 .trim_ascii_end();
 
-pub fn default_step_prompt(step_id: &str, profile: Option<&str>) -> &'static str {
+pub fn default_step_prompt(step_id: &str) -> &'static str {
     let lower = step_id.to_ascii_lowercase();
-    if lower.contains("plan")
-        || lower.contains("backlog")
-        || lower.contains("design")
-        || profile == Some("planner")
-    {
+    if lower.contains("plan") || lower.contains("backlog") || lower.contains("design") {
         DEFAULT_PLAN_PROMPT
-    } else if lower.contains("merge")
-        || lower.contains("deliver")
-        || lower.contains("queue")
-        || profile == Some("merger")
-    {
+    } else if lower.contains("merge") || lower.contains("deliver") || lower.contains("queue") {
         DEFAULT_MERGE_PROMPT
-    } else if lower.contains("review") || lower.contains("qa") || profile == Some("reviewer") {
+    } else if lower.contains("review") || lower.contains("qa") {
         DEFAULT_REVIEW_PROMPT
     } else {
         DEFAULT_DEVELOP_PROMPT
     }
 }
 
-pub fn is_default_step_prompt(step_id: &str, profile: Option<&str>, instruction: &str) -> bool {
+pub fn is_default_step_prompt(step_id: &str, instruction: &str) -> bool {
     let trimmed = instruction.trim();
-    trimmed.is_empty() || trimmed == default_step_prompt(step_id, profile).trim()
+    trimmed.is_empty() || trimmed == default_step_prompt(step_id).trim()
 }
 
 /// Default workflow document for newly created Projects:
 /// 1. Backlog: manual intake (no auto-analysis, no auto-move)
-/// 2. Develop: automatic `@developer` implementation → moves to Review
-/// 3. Review: Queue Merge (`deliver:review`) with `sync_upstream: true` (no `@reviewer` agent step;
-///    external untrusted PRs pause at `approval:review` before merging).
+/// 2. Develop: automatic implementation with default runtime → moves to Review
+/// 3. Review: Queue Merge (`deliver:review`) with `sync_upstream: true` (external untrusted PRs
+///    pause at `approval:review` before merging).
 pub fn default_document(workflow_id: impl Into<String>, workspace: WorkspaceSettings) -> Document {
     Document {
         schema: crate::migrations::CURRENT,
@@ -1028,7 +993,7 @@ pub fn default_document(workflow_id: impl Into<String>, workspace: WorkspaceSett
                 id: "agent:develop".into(),
                 name: Some("Implement".into()),
                 uses: "agent".into(),
-                with: BTreeMap::from([("default_agent".into(), json!("developer"))]),
+                with: BTreeMap::new(),
                 next: Some("move:develop".into()),
                 ..Default::default()
             },
@@ -1116,12 +1081,13 @@ fn base_workflow_id(raw_id: &str, filename: &str) -> String {
     }
 }
 
-/// Rewrites `doc.id`, clears project-specific rule selectors, and strips missing Profile
+/// Rewrites `doc.id`, clears project-specific rule selectors, and strips missing Bot/Runtime
 /// references so a reusable workflow collection can be published cleanly onto `project_id`.
 pub fn instantiate_collection(
     project_id: &str,
     files: &[WorkflowTemplateFile],
-    profiles: &[String],
+    bots: &[String],
+    runtimes: &[String],
     explicit_workspace: Option<&WorkspaceSettings>,
 ) -> Result<Vec<WorkflowTemplateFile>> {
     ensure!(
@@ -1161,25 +1127,26 @@ pub fn instantiate_collection(
             rule.selector.project_id = None;
         }
         for step in &mut doc.steps {
-            if step.kind() == "agent" {
-                for key in ["bot", "default_agent", "override", "profile"] {
-                    if step
-                        .with
-                        .get(key)
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|id| !id.is_empty() && !profiles.iter().any(|p| p == id))
-                    {
-                        step.with.remove(key);
-                    }
+            if matches!(step.kind(), "agent" | "deliver") {
+                for legacy_key in ["default_agent", "override", "profile"] {
+                    step.with.remove(legacy_key);
                 }
-            } else if step.kind() == "deliver"
-                && step
+                if step
                     .with
-                    .get("profile")
+                    .get("bot")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|id| !id.is_empty() && !profiles.iter().any(|p| p == id))
-            {
-                step.with.remove("profile");
+                    .is_some_and(|id| !id.is_empty() && !bots.iter().any(|b| b == id))
+                {
+                    step.with.remove("bot");
+                }
+                if step
+                    .with
+                    .get("runtime")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|id| !id.is_empty() && !runtimes.iter().any(|rt| rt == id))
+                {
+                    step.with.remove("runtime");
+                }
             }
         }
         if idx == primary_idx
@@ -1727,20 +1694,25 @@ fn set_backlog_flow(doc: &mut Document, analyze: bool, auto_develop: bool) {
     let next_stage_entry =
         entry_step_for_column(doc, &next_col_id).unwrap_or_else(|| end_id.clone());
 
-    let (plan_profile, plan_prompt) = doc
+    let (plan_bot, plan_runtime, plan_prompt) = doc
         .steps
         .iter()
         .find(|s| matches!(s.id.as_str(), "agent:plan" | "plan") && s.uses == "agent")
         .map(|s| {
-            let prof = s
+            let bot = s
                 .with
-                .get("override")
-                .or_else(|| s.with.get("default_agent"))
-                .or_else(|| s.with.get("bot"))
-                .or_else(|| s.with.get("profile"))
+                .get("bot")
                 .and_then(|v| v.as_str())
-                .unwrap_or("developer")
-                .to_owned();
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
+            let runtime = s
+                .with
+                .get("runtime")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .map(str::to_owned);
             let instr = s
                 .with
                 .get("instruction")
@@ -1748,9 +1720,9 @@ fn set_backlog_flow(doc: &mut Document, analyze: bool, auto_develop: bool) {
                 .map(str::trim)
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned);
-            (prof, instr)
+            (bot, runtime, instr)
         })
-        .unwrap_or_else(|| ("developer".into(), None));
+        .unwrap_or((None, None, None));
 
     let existing_approval = doc
         .steps
@@ -1859,7 +1831,12 @@ fn set_backlog_flow(doc: &mut Document, analyze: bool, auto_develop: bool) {
         if let Some(existing) = doc.steps.iter_mut().find(|s| s.id == plan_step_id) {
             existing.next = Some(after_plan);
         } else {
-            let mut with = BTreeMap::from([("default_agent".into(), json!(plan_profile))]);
+            let mut with = BTreeMap::new();
+            if let Some(b) = plan_bot {
+                with.insert("bot".into(), json!(b));
+            } else if let Some(rt) = plan_runtime {
+                with.insert("runtime".into(), json!(rt));
+            }
             if let Some(prompt) = plan_prompt {
                 with.insert("instruction".into(), json!(prompt));
             }
@@ -1936,7 +1913,7 @@ fn retarget_moves_to_column(doc: &mut Document, col_id: &str, new_entry: &str) {
 }
 
 /// Surgically switches the Review stage between Queue Merge (`manual == false`) and
-/// Manual Human Review (`manual == true`), preserving any custom `@reviewer` / pre-merge
+/// Manual Human Review (`manual == true`), preserving any custom review / pre-merge
 /// agent steps if the user added them in their template, as well as custom columns & prompts.
 pub fn set_review_manual(doc: &mut Document, manual: bool) {
     pin_explicit_nexts(doc);
@@ -2427,12 +2404,17 @@ fn column_display_name<'a>(column: &'a str, def: &'a WorkflowDefinition) -> &'a 
         .unwrap_or(column)
 }
 
-fn agent_auto_phrase(step_id: &str, profile: Option<&str>, column: &str) -> String {
+fn agent_auto_phrase(
+    step_id: &str,
+    bot: Option<&str>,
+    runtime: Option<&str>,
+    column: &str,
+) -> String {
     let lower_step = step_id.to_ascii_lowercase();
     let lower_col = column.to_ascii_lowercase();
-    let prof = profile.map(str::trim).filter(|p| !p.is_empty());
-    if prof == Some("planner")
-        || lower_step.contains("plan")
+    let bot = bot.map(str::trim).filter(|p| !p.is_empty());
+    let runtime = runtime.map(str::trim).filter(|p| !p.is_empty());
+    if lower_step.contains("plan")
         || lower_step.contains("analyze")
         || lower_step.contains("design")
         || lower_col == "backlog"
@@ -2440,20 +2422,25 @@ fn agent_auto_phrase(step_id: &str, profile: Option<&str>, column: &str) -> Stri
         || lower_col == "plan"
     {
         "Auto plan".into()
-    } else if prof == Some("developer")
-        || lower_step.contains("develop")
+    } else if lower_step.contains("develop")
         || lower_step.contains("implement")
         || lower_step.contains("build")
         || lower_col == "develop"
     {
         "Auto develop".into()
-    } else if prof == Some("reviewer") || lower_step.contains("review") || lower_col == "review" {
+    } else if lower_step.contains("review") || lower_col == "review" {
         "Auto review".into()
-    } else if let Some(p) = prof {
-        format!("Auto @{p}")
+    } else if let Some(b) = bot {
+        format!("Auto @{b}")
+    } else if let Some(rt) = runtime {
+        format!("Auto {}", canban_runtimes::display_name(rt).unwrap_or(rt))
     } else {
         "Auto run".into()
     }
+}
+
+fn format_runtime_label(rt: &str) -> String {
+    canban_runtimes::display_name(rt).unwrap_or(rt).to_owned()
 }
 
 fn walk_stage_summary(
@@ -2464,7 +2451,7 @@ fn walk_stage_summary(
     let mut cur = Some(start_id);
     let mut seen = BTreeSet::new();
     let mut has_deliver = false;
-    let mut first_agent: Option<(String, Option<String>)> = None;
+    let mut first_agent: Option<(String, Option<String>, Option<String>)> = None;
     let mut has_script = false;
     let mut moves_to: Option<String> = None;
     let mut has_notify = false;
@@ -2514,22 +2501,17 @@ fn walk_stage_summary(
                 cur = next.as_deref();
             }
             WorkflowStep::Agent {
-                default_agent,
-                override_agent,
-                next,
-                ..
+                bot, runtime, next, ..
             } => {
-                let effective = override_agent.as_ref().or(default_agent.as_ref());
                 if first_agent.is_none() {
-                    first_agent = Some((step_id.to_owned(), effective.cloned()));
+                    first_agent = Some((step_id.to_owned(), bot.clone(), runtime.clone()));
                 }
-                let who = if let Some(forced) = override_agent.as_deref().filter(|p| !p.is_empty())
-                {
-                    format!("@{forced} (override)")
-                } else if let Some(def) = default_agent.as_deref().filter(|p| !p.is_empty()) {
-                    format!("@{def} (or Card Assignee)")
+                let who = if let Some(b) = bot.as_deref().filter(|p| !p.is_empty()) {
+                    format!("@{b}")
+                } else if let Some(rt) = runtime.as_deref().filter(|p| !p.is_empty()) {
+                    format_runtime_label(rt)
                 } else {
-                    "Card Assignee or default Agent".into()
+                    "default runtime".into()
                 };
                 details.push(format!("• Runs {who}"));
                 cur = next.as_deref();
@@ -2545,7 +2527,8 @@ fn walk_stage_summary(
                 cur = next.as_deref();
             }
             WorkflowStep::Deliver {
-                profile,
+                bot,
+                runtime,
                 target_branch,
                 strategy,
                 sync_upstream,
@@ -2581,12 +2564,15 @@ fn walk_stage_summary(
                     details.push(format!("• Batch test: `{cmd}`"));
                 }
                 if *max_conflict_attempts > 0 {
-                    let merger = profile
-                        .as_deref()
-                        .filter(|p| !p.is_empty())
-                        .unwrap_or("merger");
+                    let target = if let Some(b) = bot.as_deref().filter(|p| !p.is_empty()) {
+                        format!("@{b}")
+                    } else if let Some(rt) = runtime.as_deref().filter(|p| !p.is_empty()) {
+                        format_runtime_label(rt)
+                    } else {
+                        "Task Agent".into()
+                    };
                     details.push(format!(
-                        "• Merge conflicts → @{merger} (up to {max_conflict_attempts}×)"
+                        "• Merge conflicts → {target} (up to {max_conflict_attempts}×)"
                     ));
                 }
                 break;
@@ -2641,8 +2627,13 @@ fn walk_stage_summary(
 
     let label = if has_deliver {
         Some("Auto merge".into())
-    } else if let Some((step_id, profile)) = first_agent {
-        Some(agent_auto_phrase(&step_id, profile.as_deref(), column))
+    } else if let Some((step_id, bot, runtime)) = first_agent {
+        Some(agent_auto_phrase(
+            &step_id,
+            bot.as_deref(),
+            runtime.as_deref(),
+            column,
+        ))
     } else if has_script {
         Some("Auto script".into())
     } else if moves_to.is_some() {
@@ -3016,17 +3007,26 @@ pub fn validate_schedules(
     Ok(())
 }
 
-/// Returns the first `agent` step profile reachable from `start_at` in `def`, if any.
-pub fn schedule_agent_profile(def: &WorkflowDefinition, rule_id: &str) -> Option<String> {
+/// Returns the `(bot, runtime)` target of the first `agent` step reachable from `rule_id` in `def`.
+pub fn schedule_agent_target(
+    def: &WorkflowDefinition,
+    rule_id: &str,
+) -> (Option<String>, Option<String>) {
     let mut cur = def.entries.get(rule_id).map(String::as_str);
     let mut seen = BTreeSet::new();
     while let Some(step_id) = cur {
         if !seen.insert(step_id) {
             break;
         }
-        match def.steps.get(step_id)? {
-            step @ WorkflowStep::Agent { .. } => {
-                return step.agent_fallback_profile().map(str::to_owned);
+        let Some(step) = def.steps.get(step_id) else {
+            break;
+        };
+        match step {
+            WorkflowStep::Agent { .. } => {
+                return (
+                    step.agent_bot().map(str::to_owned),
+                    step.agent_runtime().map(str::to_owned),
+                );
             }
             WorkflowStep::Script {
                 next, on_failure, ..
@@ -3042,7 +3042,7 @@ pub fn schedule_agent_profile(def: &WorkflowDefinition, rule_id: &str) -> Option
             other => cur = other.next(),
         }
     }
-    None
+    (None, None)
 }
 
 /// Returns `true` when `rule_id` in `def` starts directly at a `WorkflowStep::Script` step.
@@ -3067,18 +3067,21 @@ pub enum ScheduledWorkflowMode {
         shell: Option<String>,
         working_directory: Option<String>,
         timeout_minutes: Option<u32>,
-        profile: Option<String>,
+        bot: Option<String>,
+        runtime: Option<String>,
         instruction: String,
     },
     AgentOnly {
-        profile: Option<String>,
+        bot: Option<String>,
+        runtime: Option<String>,
         instruction: String,
     },
     CreateCard {
         column: Option<String>,
         title: Option<String>,
         body: Option<String>,
-        profile: Option<String>,
+        bot: Option<String>,
+        runtime: Option<String>,
         instruction: String,
     },
 }
@@ -3126,7 +3129,8 @@ pub fn build_scheduled_workflow_document(spec: ScheduledWorkflowSpec) -> Documen
             shell,
             working_directory,
             timeout_minutes,
-            profile,
+            bot,
+            runtime,
             instruction,
         } => {
             start_at = "run_script".to_owned();
@@ -3143,8 +3147,10 @@ pub fn build_scheduled_workflow_document(spec: ScheduledWorkflowSpec) -> Documen
                 ..Default::default()
             });
             let mut with = BTreeMap::new();
-            if let Some(p) = profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                with.insert("default_agent".into(), json!(p));
+            if let Some(b) = bot.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                with.insert("bot".into(), json!(b));
+            } else if let Some(rt) = runtime.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                with.insert("runtime".into(), json!(rt));
             }
             let inst = if instruction.trim().is_empty() {
                 "The scheduled script failed or flagged items needing review. Inspect the preceding script output and environment, resolve safe items, or report `--state blocked` to ask the user in this terminal.".to_owned()
@@ -3162,13 +3168,16 @@ pub fn build_scheduled_workflow_document(spec: ScheduledWorkflowSpec) -> Documen
             });
         }
         ScheduledWorkflowMode::AgentOnly {
-            profile,
+            bot,
+            runtime,
             instruction,
         } => {
             start_at = "agent:run".to_owned();
             let mut with = BTreeMap::new();
-            if let Some(p) = profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                with.insert("default_agent".into(), json!(p));
+            if let Some(b) = bot.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                with.insert("bot".into(), json!(b));
+            } else if let Some(rt) = runtime.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                with.insert("runtime".into(), json!(rt));
             }
             let inst = if instruction.trim().is_empty() {
                 "Inspect the workspace health, run relevant checks, and summarize findings in your report.".to_owned()
@@ -3189,7 +3198,8 @@ pub fn build_scheduled_workflow_document(spec: ScheduledWorkflowSpec) -> Documen
             column,
             title,
             body,
-            profile,
+            bot,
+            runtime,
             instruction,
         } => {
             start_at = "agent:run".to_owned();
@@ -3199,8 +3209,10 @@ pub fn build_scheduled_workflow_document(spec: ScheduledWorkflowSpec) -> Documen
                 body: body.filter(|s| !s.trim().is_empty()),
             });
             let mut with = BTreeMap::new();
-            if let Some(p) = profile.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                with.insert("default_agent".into(), json!(p));
+            if let Some(b) = bot.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                with.insert("bot".into(), json!(b));
+            } else if let Some(rt) = runtime.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                with.insert("runtime".into(), json!(rt));
             }
             let inst = if instruction.trim().is_empty() {
                 "Evaluate and complete this scheduled Card task, then report your outcome."
@@ -3256,7 +3268,8 @@ pub fn build_scheduled_workflow_document(spec: ScheduledWorkflowSpec) -> Documen
 pub fn default_scheduled_document(
     workflow_id: impl Into<String>,
     name: impl Into<String>,
-    profile: Option<&str>,
+    bot: Option<&str>,
+    runtime: Option<&str>,
 ) -> Document {
     build_scheduled_workflow_document(ScheduledWorkflowSpec {
         workflow_id: workflow_id.into(),
@@ -3267,7 +3280,8 @@ pub fn default_scheduled_document(
         overlap: ScheduleOverlap::Skip,
         enabled: true,
         mode: ScheduledWorkflowMode::AgentOnly {
-            profile: profile.map(str::to_owned),
+            bot: bot.map(str::to_owned),
+            runtime: runtime.map(str::to_owned),
             instruction: "Inspect the repository health, run relevant checks, and summarize findings in your report.".into(),
         },
     })
@@ -3450,12 +3464,7 @@ steps:
             WorkflowStep::Admit { agent_slot: true, max_ready: None, next: Some(n) } if n == "move:backlog"
         ));
         assert_eq!(flow.steps["agent:plan"].next(), Some("admit:develop"));
-        crate::definition::validate_definition(
-            &flow,
-            &[],
-            &["developer".into(), "reviewer".into()],
-        )
-        .unwrap();
+        crate::definition::validate_definition(&flow, &[], &[], &[]).unwrap();
 
         // Changing K is idempotent (no duplicate gates).
         set_backlog_admission(&mut doc, true, Some(1));
@@ -3534,7 +3543,7 @@ steps:
         let dev = column_automation("develop", &srcs0, &revs0, &[]).unwrap();
         assert_eq!(dev.label, "Auto develop");
         assert!(dev.tooltip.contains("Development (development.yaml)"));
-        assert!(dev.tooltip.contains("Runs @developer"));
+        assert!(dev.tooltip.contains("Runs default runtime"));
         assert!(dev.tooltip.contains("Moves Card to Review"));
         let rev = column_automation("review", &srcs0, &revs0, &[]).unwrap();
         assert_eq!(rev.label, "Auto merge");
@@ -3546,7 +3555,10 @@ steps:
             rev.tooltip
                 .contains("Queue merge into target branch + syncs upstream")
         );
-        assert!(rev.tooltip.contains("Merge conflicts → @merger (up to 3×)"));
+        assert!(
+            rev.tooltip
+                .contains("Merge conflicts → Task Agent (up to 3×)")
+        );
 
         // 2. Backlog auto-plan + admission gate, and Review switched to manual approval (must hide!).
         set_backlog_options(&mut doc, true, true);
@@ -3558,7 +3570,7 @@ steps:
         let backlog = column_automation("backlog", &srcs1, &revs1, &[]).unwrap();
         assert_eq!(backlog.label, "Auto plan");
         assert!(backlog.tooltip.contains("Plans ahead (keeps ≤2 ready)"));
-        assert!(backlog.tooltip.contains("Runs @developer"));
+        assert!(backlog.tooltip.contains("Runs default runtime"));
         assert!(backlog.tooltip.contains("Waits for a free Agent slot"));
         assert!(backlog.tooltip.contains("Moves Card to Develop"));
         assert_eq!(
@@ -3627,7 +3639,7 @@ steps:
   - id: agent:review
     uses: agent
     with:
-      profile: reviewer
+      runtime: codex
     next: final_gate
   - id: final_gate
     uses: approval
@@ -3662,7 +3674,7 @@ steps:
         assert!(qa.tooltip.contains("Extra QA Notifier (extra.yaml)"));
         let rev_agent = column_automation("review", &[sc], &[rc], &[]).unwrap();
         assert_eq!(rev_agent.label, "Auto review");
-        assert!(rev_agent.tooltip.contains("Runs @reviewer"));
+        assert!(rev_agent.tooltip.contains("Runs Codex"));
         assert!(
             rev_agent
                 .tooltip
@@ -3813,10 +3825,7 @@ steps:
         assert_eq!(rule.start_at, "precheck");
         let flow = doc.compile().unwrap();
         validate_schedules(&doc, &flow, &["backlog".into(), "develop".into()]).unwrap();
-        assert_eq!(
-            schedule_agent_profile(&flow, "schedule").as_deref(),
-            Some("developer")
-        );
+        assert_eq!(schedule_agent_target(&flow, "schedule"), (None, None));
 
         // Cardless schedule cannot use `card.move` without `card:`.
         let invalid_cardless = r#"schema: 8

@@ -24,11 +24,6 @@ use canban_ui::{
     BackendRefreshAction,
     backend::BackendEvent,
     card::quick_merge,
-    components::assignee_picker::{
-        AssigneePickerMode, GROUPING_MIN_PROFILES, MAX_DROPDOWN_FREQUENT, MAX_INLINE_FREQUENT,
-        RECENT_CARD_WINDOW, UNASSIGNED_OPTION_ID, build_assignee_options, filter_assignee_options,
-        frequent_assignees, inline_frequent_assignees,
-    },
     index::{KnownTagsIndex, LinkLookup, SnapshotIndex, build_card_status},
     is_runtime_only_event_batch,
     overview::{
@@ -1671,12 +1666,16 @@ pub fn run(seed: u64) -> Result<u64> {
                 world.now_ms(),
             );
             let u1 = describe_unread_update(canban_notifications::reminders(&rem_snap).first());
+            let expected_reply_headline = format!(
+                "{} replied",
+                canban_ui::sessions::runtime_display_label("agy")
+            );
             ensure!(
                 u1.icon == Icon::MessageSquare
                     && u1.tone == Tone::Info
-                    && u1.headline == "@agy replied"
+                    && u1.headline == expected_reply_headline
                     && u1.detail.as_deref() == Some("Ready for confirmation"),
-                "comment.replied describe_unread_update mismatch: {u1:?}"
+                "comment.replied describe_unread_update mismatch: {u1:?} (expected {expected_reply_headline:?})"
             );
             let ev_done = Event {
                 id: "sim-u2".into(),
@@ -1698,7 +1697,7 @@ pub fn run(seed: u64) -> Result<u64> {
             ensure!(
                 u2.icon == Icon::Check
                     && u2.tone == Tone::Success
-                    && u2.headline == "Stage completed · @developer"
+                    && u2.headline == "Stage completed · Task Agent"
                     && u2.detail.as_deref() == Some("All checks passed"),
                 "completed describe_unread_update mismatch: {u2:?}"
             );
@@ -2388,10 +2387,15 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(
             disabled_codex_cfg["runtimes"]
                 .as_array()
-                .is_some_and(|rts| rts.iter().any(|r| r["id"] == "developer"
-                    && r["identity"] == true
-                    && r["preset"] == "codex")),
-            "developer identity must still reference codex preset when direct codex runtime is disabled: {disabled_codex_cfg:?}"
+                .is_some_and(|rts| {
+                    rts.iter()
+                        .all(|r| !canban_types::is_legacy_role_id(r["id"].as_str().unwrap_or("")))
+                        && rts
+                            .iter()
+                            .any(|r| r["id"] == "codex" && r["enabled"] == false)
+                })
+                && disabled_codex_cfg["default_acp_agent"] != "codex",
+            "disabling codex must keep legacy identities absent, mark codex disabled, and shift default_acp_agent away from codex: {disabled_codex_cfg:?}"
         );
         let after_disable_codex =
             world.client_call("usage.status", json!({ "host_id": "local" }), None)?;
@@ -2592,7 +2596,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "drafts::persistence error watch must wake consumer immediately on bump"
         );
 
-        // 9. Assignee projection in Shadow UI `CommittedWrites` + `default_card_terminal` ranking.
+        // 9. Legacy `assignee` RPC tolerance in Shadow UI `CommittedWrites` + `default_card_terminal` ranking.
         {
             let proj_card = world.client_call(
                 "card.create",
@@ -2600,12 +2604,16 @@ pub fn run(seed: u64) -> Result<u64> {
                     "card.create",
                     json!({
                         "project_id": pid_local,
-                        "title": "Shadow UI Assignee Card",
+                        "title": "Shadow UI Legacy Assignee Card",
                         "assignee": "developer",
                     }),
                 ),
                 Some(&pid_local),
             )?;
+            ensure!(
+                proj_card.get("assignee").is_none(),
+                "Legacy assignee must not persist on card.create: {proj_card}"
+            );
             let proj_cid = proj_card["id"].as_str().unwrap().to_owned();
             let proj_rev = proj_card["revision"].as_u64().unwrap();
             oracle.record_ui_write_receipt(PRIMARY_CLIENT, "card.create", "local", &proj_card);
@@ -2618,9 +2626,8 @@ pub fn run(seed: u64) -> Result<u64> {
                     .cards
                     .iter()
                     .find(|c| c.id == proj_cid)
-                    .and_then(|c| c.assignee.as_deref())
-                    == Some("developer"),
-                "CommittedWrites card.create projection lost assignee=developer"
+                    .is_some_and(|c| c.title == "Shadow UI Legacy Assignee Card"),
+                "CommittedWrites card.create projection lost title"
             );
 
             let updated_card = world.client_call(
@@ -2630,11 +2637,16 @@ pub fn run(seed: u64) -> Result<u64> {
                     json!({
                         "card_id": proj_cid,
                         "revision": proj_rev,
+                        "title": "Shadow UI Updated Title",
                         "assignee": "reviewer",
                     }),
                 ),
                 Some(&pid_local),
             )?;
+            ensure!(
+                updated_card.get("assignee").is_none(),
+                "Legacy assignee must not persist on card.update: {updated_card}"
+            );
             oracle.record_ui_write_receipt(PRIMARY_CLIENT, "card.update", "local", &updated_card);
             cw.record("card.update", &updated_card, "local");
             cw.reconcile(&mut base_snap);
@@ -2643,12 +2655,11 @@ pub fn run(seed: u64) -> Result<u64> {
                     .cards
                     .iter()
                     .find(|c| c.id == proj_cid)
-                    .and_then(|c| c.assignee.as_deref())
-                    == Some("reviewer"),
-                "CommittedWrites card.update projection lost assignee=reviewer"
+                    .is_some_and(|c| c.title == "Shadow UI Updated Title"),
+                "CommittedWrites card.update projection lost updated title"
             );
 
-            // `default_card_terminal` prioritizes working/running Agent (`@reviewer`) over shell & idle `@developer`.
+            // `default_card_terminal` prioritizes working/running Agent (`reviewer` fixture) over shell & idle `developer` fixture.
             let mut tab_snap = Snapshot {
                 projects: base_snap.projects.clone(),
                 cards: vec![serde_json::from_value(json!({
@@ -2717,7 +2728,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 canban_ui::terminals::default_card_terminal(&tab_snap, "sim-tab-card", None)
                     .as_deref()
                     == Some("sim-tab-card:reviewer"),
-                "Expected default_card_terminal to prefer working @reviewer over shell & idle @developer"
+                "Expected default_card_terminal to prefer working reviewer fixture over shell & idle developer fixture"
             );
             ensure!(
                 canban_ui::terminals::default_card_terminal(
@@ -2729,7 +2740,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     == Some("sim-tab-shell"),
                 "Expected default_card_terminal to honor still-live recent tab override"
             );
-            // When @reviewer finishes, live shell falls ahead of non-live idle history.
+            // When the running reviewer fixture finishes, live shell falls ahead of non-live idle history.
             tab_snap.terminals.pop();
             ensure!(
                 canban_ui::terminals::default_card_terminal(&tab_snap, "sim-tab-card", None)
@@ -4389,7 +4400,7 @@ steps:
             world.hit("client_pages.cross_host_entity_scoping");
         }
 
-        verify_assignee_picker_projection(world)?;
+        verify_ui_task_agent_mentions_and_mobile_mine(world)?;
 
         world.heal_and_quiesce(20_000)?;
         oracle.check_quiescent_invariants(world)?;
@@ -4455,351 +4466,339 @@ steps:
     Ok(desktop_digest ^ mobile_digest.rotate_left(17))
 }
 
-fn verify_assignee_picker_projection(world: &mut crate::world::SimWorld) -> Result<()> {
+fn verify_ui_task_agent_mentions_and_mobile_mine(world: &mut crate::world::SimWorld) -> Result<()> {
+    use canban_types::{
+        Bot, Card, ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind,
+        ChatThreadSummary,
+    };
+    use nsh_core::{
+        ApproxTextEngine, Core, element::Root, geometry::size, prelude::*, time::Clock,
+    };
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let now_ms = world.now_ms();
+    let bot_enabled: Bot = serde_json::from_value(json!({
+        "id": "bot-sec",
+        "slug": "sec-auditor",
+        "name": "Sec Auditor",
+        "scope": "specialist",
+        "acp_agent": "agy",
+        "role_instruction": "Audit security",
+        "enabled": true,
+        "created_at": now_ms,
+        "updated_at": now_ms,
+    }))?;
+    let mut bot_disabled = bot_enabled.clone();
+    bot_disabled.id = "bot-off".into();
+    bot_disabled.slug = "disabled-bot".into();
+    bot_disabled.name = "Disabled Bot".into();
+    bot_disabled.enabled = false;
+
+    let project: canban_types::Project = serde_json::from_value(json!({
+        "id": "proj-ui-check",
+        "name": "UI Check",
+        "directory": "/tmp/ui-check",
+        "workflow": canban_types::Workflow::default(),
+        "created_at": now_ms,
+    }))?;
+    let task_thread_id = "thread:card:card-ui-check".to_owned();
+    let task_thread: ChatThreadSummary = serde_json::from_value(json!({
+        "id": task_thread_id,
+        "owner": { "type": "resource", "kind": "card", "id": "card-ui-check", "scope_id": project.id },
+        "scope_id": project.id,
+        "acp_agent": "codex",
+        "title": "UI Attribution Check",
+        "last_message_at": now_ms,
+        "last_sequence": 2,
+        "last_read_sequence": 2,
+        "created_at": now_ms,
+    }))?;
+    let msg_agent = ChatMessage {
+        id: "msg-agent-1".into(),
+        thread_id: task_thread_id.clone(),
+        sequence: 1,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Agent,
+        sender_id: "task_agent".into(),
+        profile_id: Some("codex".into()),
+        external_sender: None,
+        parts: vec![ChatContentPart::Text {
+            text: "Default task reply body".into(),
+        }],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms - 2_000,
+        updated_at: now_ms - 2_000,
+    };
+    let msg_bot = ChatMessage {
+        id: "msg-bot-2".into(),
+        thread_id: task_thread_id.clone(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: bot_enabled.id.clone(),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![ChatContentPart::Text {
+            text: "Routed bot reply body".into(),
+        }],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms - 1_000,
+        updated_at: now_ms - 1_000,
+    };
+    let snap = Snapshot {
+        projects: vec![project.clone()],
+        bots: vec![bot_enabled.clone(), bot_disabled],
+        chat_threads: vec![task_thread],
+        default_acp_agent: Some("agy".into()),
+        ..Default::default()
+    };
+
+    // 1. `@` autocomplete candidates contain enabled Bots only (no runtimes, no disabled Bots, no legacy roles).
     let runtimes = canban_types::Config::default().runtimes;
-    ensure!(
-        runtimes.iter().filter(|p| p.enabled).count() >= GROUPING_MIN_PROFILES,
-        "default runtimes fixture must exercise grouped assignee picker (>= {GROUPING_MIN_PROFILES})"
-    );
-
-    // 1. Empty-history fallback: at most 1 enabled default_agent, or empty when disabled.
-    let no_cards: Vec<canban_types::Card> = Vec::new();
-    let empty_fb = frequent_assignees(
-        no_cards.iter(),
-        Some("empty-project"),
+    let cands = canban_ui::references::local_candidates_with_format(
+        &snap,
         &runtimes,
-        Some("developer"),
-        MAX_DROPDOWN_FREQUENT,
-    );
-    ensure!(
-        empty_fb.len() == 1
-            && empty_fb[0].profile_id == "developer"
-            && empty_fb[0].count == 0
-            && !empty_fb[0].from_project,
-        "empty card history must fall back to 1 default_agent: {empty_fb:?}"
-    );
-    let mut disabled_default_profiles = runtimes.clone();
-    if let Some(dev) = disabled_default_profiles
-        .iter_mut()
-        .find(|p| p.id == "developer")
-    {
-        dev.enabled = false;
-    }
-    let disabled_fb = frequent_assignees(
-        no_cards.iter(),
-        Some("empty-project"),
-        &disabled_default_profiles,
-        Some("developer"),
-        MAX_DROPDOWN_FREQUENT,
-    );
-    ensure!(
-        disabled_fb.is_empty(),
-        "disabled default_agent must not be recommended: {disabled_fb:?}"
-    );
-
-    // 2. Real simulated RPCs across two projects to verify windowing, recency ties,
-    // global backfill, disabled-profile exclusion, removed-card exclusion, and overrides.
-    let dir_a = world.project_dir("assignee-a")?;
-    let dir_b = world.project_dir("assignee-b")?;
-    let pa = world.client_call(
-        "project.create",
-        json!({ "name": "Assignee Picker A", "directory": dir_a }),
-        None,
-    )?;
-    let pb = world.client_call(
-        "project.create",
-        json!({ "name": "Assignee Picker B", "directory": dir_b }),
-        None,
-    )?;
-    let pid_a = pa["id"].as_str().unwrap().to_owned();
-    let pid_b = pb["id"].as_str().unwrap().to_owned();
-
-    // Oldest card in proj A assigned to `reviewer` will be pushed outside RECENT_CARD_WINDOW (30).
-    let old_reviewer = world.client_call(
-        "card.create",
-        with_ui_projection(
-            "card.create",
-            json!({
-                "project_id": pid_a,
-                "title": "Old reviewer card",
-                "assignee": "reviewer"
-            }),
+        &BTreeSet::new(),
+        &project.id,
+        '@',
+        "",
+        nsh_base::EditorRange::new(
+            nsh_base::EditorPosition::new(0, 0),
+            nsh_base::EditorPosition::new(0, 0),
         ),
-        Some(&pid_a),
-    )?;
-    let old_reviewer_id = old_reviewer["id"].as_str().unwrap().to_owned();
-    world.advance(std::time::Duration::from_millis(50))?;
-
-    // Next 30 cards in proj A: 26x developer, 4x codex.
-    let mut reassigned_card_id = String::new();
-    for idx in 0..RECENT_CARD_WINDOW {
-        let assignee = if idx < 25 {
-            "developer"
-        } else if idx < 29 {
-            "codex"
-        } else {
-            "claude"
-        };
-        let created = world.client_call(
-            "card.create",
-            with_ui_projection(
-                "card.create",
-                json!({
-                    "project_id": pid_a,
-                    "title": format!("Recent A {idx}"),
-                    "assignee": assignee
-                }),
-            ),
-            Some(&pid_a),
-        )?;
-        if idx == 29 {
-            reassigned_card_id = created["id"].as_str().unwrap().to_owned();
-        }
-        world.advance(std::time::Duration::from_millis(50))?;
-    }
-    // Reassign card #29 from claude -> developer via card.update so proj A's recent 30
-    // only contains `developer` (26) and `codex` (4), requiring global backfill for slot #3.
-    let cur_rev = world
-        .client_merged_snapshot()?
-        .cards
-        .iter()
-        .find(|c| c.id == reassigned_card_id)
-        .unwrap()
-        .revision;
-    let _ = world.client_call(
-        "card.update",
-        with_ui_projection(
-            "card.update",
-            json!({
-                "card_id": reassigned_card_id,
-                "revision": cur_rev,
-                "assignee": "developer"
-            }),
-        ),
-        Some(&pid_a),
-    )?;
-
-    // Newer cards in proj B: 2x merger, 1x claude (newest timestamps).
-    for (i, assignee) in ["merger", "merger", "claude"].iter().enumerate() {
-        let _ = world.client_call(
-            "card.create",
-            with_ui_projection(
-                "card.create",
-                json!({
-                    "project_id": pid_b,
-                    "title": format!("Project B {i}"),
-                    "assignee": assignee
-                }),
-            ),
-            Some(&pid_b),
-        )?;
-        world.advance(std::time::Duration::from_millis(50))?;
-    }
-
-    world.heal_and_quiesce(10_000)?;
-    let snap = world.client_merged_snapshot()?;
-    let idx = SnapshotIndex::build(&snap);
-    let freq_a = frequent_assignees(
-        idx.cards.values(),
-        Some(&pid_a),
-        &runtimes,
-        Some("developer"),
-        MAX_DROPDOWN_FREQUENT,
+        canban_ui::references::ReferenceFormat::Markdown,
     );
     ensure!(
-        freq_a.len() == 3
-            && freq_a[0].profile_id == "developer"
-            && freq_a[0].count == 26
-            && freq_a[0].from_project
-            && freq_a[1].profile_id == "codex"
-            && freq_a[1].count == 4
-            && freq_a[1].from_project
-            && freq_a[2].profile_id == "merger"
-            && freq_a[2].count == 2
-            && !freq_a[2].from_project,
-        "unexpected proj A frequent ranking (window + backfill): {freq_a:?}"
+        cands.len() == 1
+            && cands[0].label == "sec-auditor"
+            && cands[0].insert_text.as_deref() == Some("@sec-auditor "),
+        "@ autocomplete must contain enabled Bots only (no runtimes/disabled/legacy roles), got: {cands:?}"
     );
-    ensure!(
-        !freq_a.iter().any(|f| f.profile_id == "reviewer"),
-        "card outside RECENT_CARD_WINDOW ({old_reviewer_id}) leaked into frequent: {freq_a:?}"
-    );
-
-    // Removed cards must be excluded from frequent calculation.
-    let mut cards_with_removed: Vec<canban_types::Card> = idx.cards.values().cloned().collect();
-    for c in &mut cards_with_removed {
-        if c.project_id == pid_a && c.assignee.as_deref() == Some("codex") {
-            c.removed_at = Some(123_456);
-        }
-    }
-    let freq_after_remove = frequent_assignees(
-        cards_with_removed.iter(),
-        Some(&pid_a),
-        &runtimes,
-        Some("developer"),
-        MAX_DROPDOWN_FREQUENT,
-    );
-    ensure!(
-        !freq_after_remove
-            .iter()
-            .any(|f| f.profile_id == "codex" && f.from_project),
-        "removed cards must not count toward project frequency: {freq_after_remove:?}"
-    );
-
-    // Disabled runtime exclusion.
-    let mut codex_disabled = runtimes.clone();
-    if let Some(c) = codex_disabled.iter_mut().find(|p| p.id == "codex") {
-        c.enabled = false;
-    }
-    let freq_no_codex = frequent_assignees(
-        idx.cards.values(),
-        Some(&pid_a),
-        &codex_disabled,
-        Some("developer"),
-        MAX_DROPDOWN_FREQUENT,
-    );
-    ensure!(
-        !freq_no_codex.iter().any(|f| f.profile_id == "codex"),
-        "disabled profile leaked into frequent_assignees: {freq_no_codex:?}"
-    );
-
-    // Inline quick-pick cap (max 2) and current-assignee deduplication.
-    let inline_none = inline_frequent_assignees(&freq_a, None);
-    ensure!(
-        inline_none.len() == MAX_INLINE_FREQUENT
-            && inline_none[0].profile_id == "developer"
-            && inline_none[1].profile_id == "codex",
-        "unexpected inline_frequent_assignees(None): {inline_none:?}"
-    );
-    let inline_dev = inline_frequent_assignees(&freq_a, Some("@developer"));
-    ensure!(
-        inline_dev.len() == MAX_INLINE_FREQUENT
-            && inline_dev[0].profile_id == "codex"
-            && inline_dev[1].profile_id == "merger",
-        "expected selected @developer excluded and slot backfilled: {inline_dev:?}"
-    );
-    let single_freq = vec![freq_a[0].clone()];
-    ensure!(
-        inline_frequent_assignees(&single_freq, Some("developer")).is_empty(),
-        "single frequent item already selected must leave inline pills empty"
-    );
-
-    // Option building & fuzzy search in Draft vs Card mode, plus grouping threshold & overrides.
-    let mut proj_a_override = idx.projects.get(&pid_a).unwrap().clone();
-    proj_a_override.agent_overrides.insert(
-        "reviewer".into(),
-        canban_types::ProjectAgentOverride {
-            agent: Some("claude".into()),
-            ..Default::default()
-        },
-    );
-    let draft_opts = build_assignee_options(
-        &runtimes,
-        Some(&proj_a_override),
-        &freq_a,
-        None,
-        AssigneePickerMode::Draft,
-    );
-    ensure!(
-        draft_opts
-            .first()
-            .is_some_and(|o| o.id == UNASSIGNED_OPTION_ID && o.selected),
-        "Draft mode with None must lead with selected Unassigned option"
-    );
-    let seen_draft: BTreeSet<&str> = draft_opts.iter().map(|o| o.id.as_str()).collect();
-    ensure!(
-        seen_draft.len() == draft_opts.len(),
-        "Draft assignee options must have unique IDs"
-    );
-    ensure!(
-        draft_opts
-            .iter()
-            .filter(|o| o.group.as_deref() == Some("Frequent"))
-            .count()
-            == 3
-            && draft_opts
+    for forbidden in [
+        "codex",
+        "claude",
+        "agy",
+        "pi",
+        "developer",
+        "reviewer",
+        "planner",
+        "merger",
+        "disabled-bot",
+    ] {
+        ensure!(
+            !cands
                 .iter()
-                .any(|o| o.group.as_deref() == Some("All Agents")),
-        "expected Frequent (3) and All Agents groups for >= {GROUPING_MIN_PROFILES} profiles"
-    );
-    let reviewer_opt = draft_opts
-        .iter()
-        .find(|o| o.id == "reviewer")
-        .context("reviewer option expected")?;
-    ensure!(
-        reviewer_opt.detail.contains("Claude") && reviewer_opt.detail.contains("Override"),
-        "expected project override in reviewer detail, got {:?}",
-        reviewer_opt.detail
-    );
+                .any(|c| c.label.trim_start_matches('@') == forbidden),
+            "@ autocomplete leaked forbidden candidate '{forbidden}': {cands:?}"
+        );
+    }
 
-    let card_unassigned = build_assignee_options(
-        &runtimes,
-        Some(&proj_a_override),
-        &freq_a,
-        None,
-        AssigneePickerMode::Card,
-    );
-    ensure!(
-        !card_unassigned.iter().any(|o| o.id == UNASSIGNED_OPTION_ID),
-        "Card mode without assignee must omit Unassign row"
-    );
-    let card_assigned = build_assignee_options(
-        &runtimes,
-        Some(&proj_a_override),
-        &freq_a,
-        Some("codex"),
-        AssigneePickerMode::Card,
-    );
-    ensure!(
-        card_assigned
-            .first()
-            .is_some_and(|o| o.id == UNASSIGNED_OPTION_ID)
-            && card_assigned.iter().any(|o| o.id == "codex" && o.selected),
-        "Card mode with assignee must expose Unassign and mark codex selected"
-    );
+    // 2. Mount real Desktop `chats::screen` and Mobile `mobile::chats::pushed_page` and assert
+    //    speaker labels are `"Task Agent"` and `"Sec Auditor"` (no `@` prefix, no `@codex`/`@developer`).
+    #[derive(Clone, PartialEq, Props)]
+    struct ChatLabelProbeProps {
+        #[prop(default)]
+        snap: Prop<crate::ui_probe::SimPropHandle<Snapshot>>,
+        #[prop(default)]
+        msgs: Prop<crate::ui_probe::SimPropHandle<Vec<ChatMessage>>>,
+        #[prop(default)]
+        tid: Prop<String>,
+        #[prop(default)]
+        mobile: Prop<bool>,
+        #[prop(default)]
+        now_ms: Prop<u64>,
+    }
+    #[component]
+    fn ChatLabelProbe(props: ChatLabelProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let now_ms = props.now_ms.get_untracked();
+        let ui = canban_ui::presenter::Ui::with_clock(move || now_ms);
+        ui.onboarded.set(true);
+        ui.snapshot_ready.set(true);
+        ui.snapshot.set(props.snap.get_untracked().lock().clone());
+        let msgs = props.msgs.get_untracked().lock().clone();
+        let tid = props.tid.get_untracked();
+        ui.chats.selected_thread.set(tid.clone());
+        ui.chats.threads.update(|map| {
+            map.insert(
+                tid.clone(),
+                canban_ui::chats::state::ThreadMessagesState {
+                    messages: msgs,
+                    loading: false,
+                    initialized: true,
+                    highwater_sequence: 2,
+                    error: String::new(),
+                },
+            );
+        });
+        if props.mobile.get_untracked() {
+            let st = canban_ui::mobile::MobileState::new();
+            let mut rt_state = canban_ui::chats::state::AcpRuntimesState::fallback_preview();
+            rt_state.loaded = true;
+            ui.chats.acp_runtimes.set(rt_state);
+            st.push_chat(tid);
+            view()
+                .w(px(390.))
+                .h(px(844.))
+                .child(canban_ui::mobile::screen(ui, st))
+                .into_element()
+        } else {
+            view()
+                .w(px(800.))
+                .h(px(900.))
+                .child(canban_ui::chats::screen(ui))
+                .into_element()
+        }
+    }
 
-    // <= 4 enabled runtimes must remain flat (no group headers).
-    let small_runtimes: Vec<canban_types::RuntimeConfig> =
-        runtimes.iter().take(4).cloned().collect();
-    let small_freq = frequent_assignees(
-        idx.cards.values(),
-        Some(&pid_a),
-        &small_runtimes,
-        Some("developer"),
-        MAX_DROPDOWN_FREQUENT,
-    );
-    let small_opts = build_assignee_options(
-        &small_runtimes,
-        Some(&proj_a_override),
-        &small_freq,
-        None,
-        AssigneePickerMode::Draft,
-    );
-    ensure!(
-        small_opts.iter().all(|o| o.group.is_none()),
-        "<= 4 enabled profiles must not render group headers"
-    );
+    for (surface, mobile, w, h) in [
+        ("Desktop", false, 800.0_f32, 900.0_f32),
+        ("Mobile", true, 390.0_f32, 844.0_f32),
+    ] {
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(w), px(h)));
+        core.set_components(nsh_base::registry());
+        core.set_tree_order_tracking(true);
+        let snap_h = crate::ui_probe::SimPropHandle::new(snap.clone());
+        let msgs_h = crate::ui_probe::SimPropHandle::new(vec![msg_agent.clone(), msg_bot.clone()]);
+        let tid_c = task_thread_id.clone();
+        core.mount_root(&Root::new::<ChatLabelProbe>(move || ChatLabelProbeProps {
+            snap: snap_h.clone().into(),
+            msgs: msgs_h.clone().into(),
+            tid: tid_c.clone().into(),
+            mobile: mobile.into(),
+            now_ms: now_ms.into(),
+        }));
+        let mut mounted = crate::ui_probe::SimMountedTree::default();
+        mounted
+            .pump_settled(&mut core, &clock)
+            .with_context(|| format!("mount {surface} chat attribution probe"))?;
+        let texts: Vec<String> = mounted
+            .nodes
+            .values()
+            .map(|n| n.text.clone())
+            .filter(|t| !t.is_empty())
+            .collect();
+        ensure!(
+            texts.iter().any(|t| t == "Task Agent"),
+            "{surface} Task Conversation must render 'Task Agent' sender label; texts={texts:?}"
+        );
+        ensure!(
+            texts.iter().any(|t| t == "Sec Auditor"),
+            "{surface} Task Conversation must render Bot display name 'Sec Auditor' without '@' prefix; texts={texts:?}"
+        );
+        for forbidden in [
+            "@developer",
+            "@reviewer",
+            "@planner",
+            "@merger",
+            "@codex",
+            "@agy",
+            "@sec-auditor",
+        ] {
+            ensure!(
+                !texts.iter().any(|t| t == forbidden),
+                "{surface} Task Conversation leaked forbidden sender label '{forbidden}'; texts={texts:?}"
+            );
+        }
+    }
+    world.hit("profile_removal.ui_task_agent_and_bot_only_mentions");
 
-    // Fuzzy search filtering matches @id, provider name, override, identity, and unassign,
-    // and strips group headers when query is non-empty.
-    let q_codex = filter_assignee_options(&card_assigned, "cod");
+    // 3. Mobile `BoardFilter::Mine` semantics via `canban_types::BoardFilter::matches_card`
+    //    (author/creator semantics: `created_by` or GitHub `author_login`, case-insensitive, no `assignee`).
+    let mut f_mine = canban_types::BoardFilter::default();
+    f_mine.set_author("mine", "");
+    let card_created_by_me: Card = serde_json::from_value(json!({
+        "id": "c-mine-creator",
+        "project_id": project.id,
+        "number": 1,
+        "title": "Created by Alice",
+        "body": "",
+        "stage": "backlog",
+        "revision": 1,
+        "created_at": now_ms,
+        "created_by": "Alice",
+        "assignee": "bob",
+    }))?;
+    let card_other_creator: Card = serde_json::from_value(json!({
+        "id": "c-mine-other",
+        "project_id": project.id,
+        "number": 2,
+        "title": "Created by Bob (legacy assignee Alice)",
+        "body": "",
+        "stage": "backlog",
+        "revision": 1,
+        "created_at": now_ms,
+        "created_by": "bob",
+        "assignee": "alice",
+    }))?;
+    let card_gh_mine: Card = serde_json::from_value(json!({
+        "id": "c-mine-gh",
+        "project_id": project.id,
+        "number": 3,
+        "title": "GH Issue by alice",
+        "body": "",
+        "stage": "backlog",
+        "revision": 1,
+        "created_at": now_ms,
+        "content": {
+            "kind": "github_issue",
+            "source": {
+                "repository_id": 100,
+                "repository": "acme/repo",
+                "issue_id": 300,
+                "number": 3,
+                "url": "https://github.com/acme/repo/issues/3"
+            }
+        }
+    }))?;
+    let gh_cache_alice: canban_types::GitHubIssueSnapshot = serde_json::from_value(json!({
+        "id": "gh-issue-300",
+        "project_id": project.id,
+        "source": {
+            "repository_id": 100,
+            "repository": "acme/repo",
+            "issue_id": 300,
+            "number": 3,
+            "url": "https://github.com/acme/repo/issues/3"
+        },
+        "title": "GH Issue by alice",
+        "body": "",
+        "state": "open",
+        "author_id": 1,
+        "author_login": "ALICE",
+        "assignees": ["bob"],
+        "labels": [],
+        "updated_at": "2026-12-01T00:00:00Z",
+        "synced_at": now_ms
+    }))?;
+    let gh_cache_bob = canban_types::GitHubIssueSnapshot {
+        author_login: "bob".into(),
+        assignees: vec!["alice".into()],
+        ..gh_cache_alice.clone()
+    };
     ensure!(
-        q_codex.first().is_some_and(|o| o.id == "codex")
-            && q_codex.iter().all(|o| o.group.is_none()),
-        "query 'cod' must rank codex first and drop group headers: {q_codex:?}"
+        f_mine.matches_card(&card_created_by_me, None, Some("alice")),
+        "BoardFilter::Mine must match created_by case-insensitively"
     );
-    let q_claude = filter_assignee_options(&draft_opts, "claude");
     ensure!(
-        q_claude.first().is_some_and(|o| o.id == "claude")
-            && q_claude.iter().any(|o| o.id == "reviewer"),
-        "query 'claude' must rank @claude first and match overridden @reviewer: {q_claude:?}"
+        !f_mine.matches_card(&card_other_creator, None, Some("alice")),
+        "BoardFilter::Mine must NOT match legacy assignee when created_by differs"
     );
-    let q_unassign = filter_assignee_options(&card_assigned, "unassign");
     ensure!(
-        q_unassign.iter().any(|o| o.id == UNASSIGNED_OPTION_ID),
-        "query 'unassign' must match Unassign row"
+        f_mine.matches_card(&card_gh_mine, Some(&gh_cache_alice), Some("alice")),
+        "BoardFilter::Mine must match GitHub author_login case-insensitively"
     );
-
-    world.hit("client_pages.assignee_picker_projection");
+    ensure!(
+        !f_mine.matches_card(&card_gh_mine, Some(&gh_cache_bob), Some("alice")),
+        "BoardFilter::Mine must NOT match GitHub assignee when author_login differs"
+    );
+    ensure!(
+        !f_mine.matches_card(&card_created_by_me, None, None),
+        "BoardFilter::Mine must return false when active login is None"
+    );
+    world.hit("profile_removal.mobile_board_filter_mine");
     Ok(())
 }
 

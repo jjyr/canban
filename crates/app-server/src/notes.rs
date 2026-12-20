@@ -8,6 +8,21 @@ pub(super) struct Origin {
     card: Option<String>,
     terminal_id: Option<String>,
 }
+fn note_actor_label(db: Db<'_>, raw: &str) -> String {
+    let clean = raw.trim().trim_start_matches('@');
+    if !clean.is_empty()
+        && let Ok(Some(bot)) = crate::sessions::find_bot_by_target(db, clean)
+    {
+        return bot.name;
+    }
+    if clean.is_empty() || canban_types::is_legacy_role_id(clean) {
+        return "Task Agent".to_owned();
+    }
+    canban_runtimes::display_name(clean)
+        .map(str::to_owned)
+        .unwrap_or_else(|| clean.to_owned())
+}
+
 fn origin(db: Db<'_>, p: &Value, project: &str) -> Result<Origin> {
     if let Some(tid) = p["terminal_id"]
         .as_str()
@@ -21,14 +36,19 @@ fn origin(db: Db<'_>, p: &Value, project: &str) -> Result<Origin> {
                 "Agent execution belongs to a different Project"
             );
             return Ok(Origin {
-                actor: format!("@{}", att.profile.id),
+                actor: note_actor_label(db, &att.profile.id),
                 card: Some(att.card_id),
                 terminal_id: Some(entry.id),
             });
         }
     }
     let Some(execution) = p.get("execution").filter(|v| !v.is_null()) else {
-        if let Some(profile) = p["profile_id"].as_str().filter(|s| !s.is_empty()) {
+        if let Some(profile) = p["bot_id"]
+            .as_str()
+            .or_else(|| p["runtime_id"].as_str())
+            .or_else(|| p["profile_id"].as_str())
+            .filter(|s| !s.is_empty())
+        {
             let card = super::resolve_card(db, p).ok();
             if let Some(ref c) = card {
                 ensure!(
@@ -37,7 +57,7 @@ fn origin(db: Db<'_>, p: &Value, project: &str) -> Result<Origin> {
                 );
             }
             return Ok(Origin {
-                actor: format!("@{profile}"),
+                actor: note_actor_label(db, profile),
                 card: card.map(|c| c.id),
                 terminal_id: None,
             });
@@ -47,8 +67,12 @@ fn origin(db: Db<'_>, p: &Value, project: &str) -> Result<Origin> {
             ..Default::default()
         });
     };
-    let profile = execution["profile_id"]
+    let profile = execution["bot_id"]
         .as_str()
+        .or_else(|| execution["runtime_id"].as_str())
+        .or_else(|| execution["profile_id"].as_str())
+        .or_else(|| p["bot_id"].as_str())
+        .or_else(|| p["runtime_id"].as_str())
         .or_else(|| p["profile_id"].as_str())
         .filter(|s| !s.is_empty());
     let card = super::resolve_card(db, execution)
@@ -74,14 +98,14 @@ fn origin(db: Db<'_>, p: &Value, project: &str) -> Result<Origin> {
         })
     });
     let actor = profile
-        .map(|pid| format!("@{pid}"))
+        .map(|pid| note_actor_label(db, pid))
         .or_else(|| {
             active_entry
                 .as_ref()
                 .and_then(|t| t.agent.as_ref())
-                .map(|a| format!("@{}", a.profile.id))
+                .map(|a| note_actor_label(db, &a.profile.id))
         })
-        .unwrap_or_else(|| "agent".into());
+        .unwrap_or_else(|| "Task Agent".into());
     Ok(Origin {
         actor,
         card: card.map(|c| c.id),

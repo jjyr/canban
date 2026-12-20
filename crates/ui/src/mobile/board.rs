@@ -44,11 +44,23 @@ impl BoardFilter {
 fn card_matches_filter(
     card: &Card,
     snapshot: &canban_types::Snapshot,
+    login: Option<&str>,
     filter: BoardFilter,
 ) -> bool {
     match filter {
         BoardFilter::All => true,
-        BoardFilter::Mine => card.assignee.is_some(),
+        BoardFilter::Mine => {
+            let cached = card.github_issue().and_then(|src| {
+                snapshot.github_issues.iter().find(|i| {
+                    i.project_id == card.project_id
+                        && i.source.repository_id == src.repository_id
+                        && i.source.issue_id == src.issue_id
+                })
+            });
+            let mut f = canban_types::BoardFilter::default();
+            f.set_author("mine", "");
+            f.matches_card(card, cached, login)
+        }
         BoardFilter::NeedsAttention => {
             card.human_gate.is_some()
                 || card
@@ -241,15 +253,36 @@ fn mobile_card_row(
         } else {
             Tone::Info
         };
-        Some(
-            actor_pill(
-                badge.provider_icon,
-                format!("@{}", badge.profile_id),
-                tone,
-                true,
-            )
-            .into_element(),
-        )
+        let label = ui
+            .snapshot
+            .with_untracked(|s| {
+                let raw = badge.profile_id.trim().trim_start_matches('@');
+                let bare = crate::chats::state::strip_host_prefix(raw);
+                s.bots
+                    .iter()
+                    .find(|b| {
+                        b.id == raw
+                            || crate::chats::state::strip_host_prefix(&b.id) == bare
+                            || b.slug.trim() == bare
+                    })
+                    .map(crate::chats::state::bot_display_name)
+                    .or_else(|| canban_runtimes::display_name(raw).map(str::to_owned))
+            })
+            .unwrap_or_else(|| {
+                let raw = badge.profile_id.trim().trim_start_matches('@');
+                if !raw.is_empty() && !canban_types::is_legacy_role_id(raw) {
+                    if !badge.provider_name.trim().is_empty() {
+                        badge.provider_name.clone()
+                    } else {
+                        raw.to_owned()
+                    }
+                } else if !badge.provider_name.trim().is_empty() {
+                    badge.provider_name.clone()
+                } else {
+                    "Task Agent".to_owned()
+                }
+            });
+        Some(actor_pill(badge.provider_icon, label, tone, true).into_element())
     } else if let Some(badge) = ephemeral_agents.first() {
         let tone = if badge.herdr_status == canban_types::HerdrStatus::Blocked {
             Tone::Attention
@@ -260,15 +293,7 @@ fn mobile_card_row(
             actor_pill(badge.provider_icon, badge.provider_name.clone(), tone, true).into_element(),
         )
     } else {
-        card.assignee.as_deref().map(|aid| {
-            let targets = ui.mention_targets_untracked();
-            let ic = targets
-                .iter()
-                .find(|p| p.id == aid)
-                .map(|p| crate::runtimes::provider(p).0)
-                .unwrap_or_else(|| crate::runtimes::agent_icon(aid));
-            actor_pill(ic, format!("@{aid}"), Tone::Neutral, false).into_element()
-        })
+        None
     };
 
     let needs_attention = attention_tooltip.is_some()
@@ -753,7 +778,9 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         if hm.project_id.is_empty() {
             return by_stage;
         }
+        let gh = ui.github.gh_status.get();
         let cards: Vec<Card> = ui.snapshot.with(|s| {
+            let login = crate::github::active_login_from(s, &gh);
             let is_global = is_global_project(&hm.project_id);
             let mut list: Vec<Card> = s
                 .cards
@@ -765,7 +792,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         } else {
                             c.project_id == hm.project_id
                         }
-                        && card_matches_filter(c, s, active_filter)
+                        && card_matches_filter(c, s, login.as_deref(), active_filter)
                 })
                 .cloned()
                 .collect();
@@ -1542,15 +1569,6 @@ pub(crate) fn move_card_sheet_body(
 ) -> impl IntoElement {
     let cid_lookup = card_id.clone();
     let info = computed(move || {
-        let profiles: Vec<(String, Icon)> = ui
-            .mention_targets()
-            .into_iter()
-            .filter(|p| p.enabled)
-            .map(|p| {
-                let ic = crate::runtimes::provider(&p).0;
-                (p.id, ic)
-            })
-            .collect();
         ui.snapshot.with(|s| {
             let card = s.cards.iter().find(|c| c.id == cid_lookup)?.clone();
             let has_repo = !is_global_project(&card.project_id)
@@ -1588,12 +1606,12 @@ pub(crate) fn move_card_sheet_body(
             if stages.is_empty() && is_global_project(&card.project_id) {
                 stages = default_general_stages();
             }
-            Some((card, stages, has_repo, branch, has_deliver_run, profiles))
+            Some((card, stages, has_repo, branch, has_deliver_run))
         })
     });
 
     dynamic(move || {
-        let Some((card, stages, has_repo, branch, has_deliver_run, profiles)) = info.get() else {
+        let Some((card, stages, has_repo, branch, has_deliver_run)) = info.get() else {
             return mobile_subhead("Card unavailable").into_element();
         };
 
@@ -1658,78 +1676,6 @@ pub(crate) fn move_card_sheet_body(
                     .w_full()
                     .child(section_header("MOVE TO STAGE", None))
                     .child(hairline_list_inset(stage_rows, 16.0)),
-            );
-        }
-
-        if card.active() && !profiles.is_empty() {
-            let current_assignee = card.assignee.clone();
-            let cid_unassign = card.id.clone();
-            let is_unassigned = current_assignee.is_none();
-            let mut chips = view().flex_row().flex_wrap().gap_2().child(
-                press_target()
-                    .min_h(px(44.))
-                    .min_w(px(44.))
-                    .px_3()
-                    .rounded_full()
-                    .bg(if is_unassigned { SELECTED } else { SURFACE })
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .active(|s| s.opacity(0.75))
-                    .child(
-                        text("Unassign")
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_unassigned { ACCENT } else { MUTED }),
-                    )
-                    .on_press(move |_: &()| {
-                        trigger_haptic(Haptic::Selection);
-                        assign_card(ui, &cid_unassign, None);
-                        state.close_sheet();
-                    }),
-            );
-            for (pid, ic) in profiles {
-                let is_sel = current_assignee.as_deref() == Some(pid.as_str());
-                let cid_assign = card.id.clone();
-                let assign_pid = pid.clone();
-                chips = chips.child(
-                    press_target()
-                        .min_h(px(44.))
-                        .min_w(px(44.))
-                        .px_3()
-                        .rounded_full()
-                        .bg(if is_sel { SELECTED } else { SURFACE })
-                        .flex_row()
-                        .items_center()
-                        .justify_center()
-                        .gap_1p5()
-                        .cursor_pointer()
-                        .active(|s| s.opacity(0.75))
-                        .child(
-                            icon_tinted(ic, if is_sel { ACCENT } else { MUTED })
-                                .w(px(14.))
-                                .h(px(14.))
-                                .flex_shrink_0(),
-                        )
-                        .child(
-                            text(format!("@{pid}"))
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_sel { ACCENT } else { TEXT }),
-                        )
-                        .on_press(move |_: &()| {
-                            trigger_haptic(Haptic::Selection);
-                            assign_card(ui, &cid_assign, Some(&assign_pid));
-                            state.close_sheet();
-                        }),
-                );
-            }
-            col = col.child(
-                view()
-                    .w_full()
-                    .gap_1p5()
-                    .child(section_header("ASSIGN AGENT", None))
-                    .child(chips),
             );
         }
 
@@ -1874,16 +1820,6 @@ pub(crate) fn create_card_sheet_body(
     if stages.is_empty() && is_global_project(&project_id) {
         stages = default_general_stages();
     }
-    let profiles: Vec<(String, Icon)> = untracked(|| {
-        ui.mention_targets_untracked()
-            .into_iter()
-            .filter(|p| p.enabled)
-            .map(|p| {
-                let ic = crate::runtimes::provider(&p).0;
-                (p.id, ic)
-            })
-            .collect()
-    });
     let current_board_stage = state.board_stage.get_untracked();
     let initial_stage = if !current_board_stage.is_empty()
         && stages.iter().any(|(id, _)| id == &current_board_stage)
@@ -1896,7 +1832,6 @@ pub(crate) fn create_card_sheet_body(
             .unwrap_or_else(|| "backlog".to_owned())
     };
     let stage = signal(initial_stage);
-    let assignee = signal(Option::<String>::None);
 
     view()
         .w_full()
@@ -1975,105 +1910,6 @@ pub(crate) fn create_card_sheet_body(
                         })),
                 )
         }))
-        .children((!profiles.is_empty()).then(|| {
-            view()
-                .w_full()
-                .gap_1p5()
-                .child(section_header("ASSIGNEE", None))
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            press_target()
-                                .min_h(px(44.))
-                                .min_w(px(44.))
-                                .px_3()
-                                .rounded_full()
-                                .bg(move || {
-                                    if assignee.with(Option::is_none) {
-                                        SELECTED
-                                    } else {
-                                        SURFACE
-                                    }
-                                })
-                                .items_center()
-                                .justify_center()
-                                .active(|s| s.opacity(0.75))
-                                .child(
-                                    text("Unassigned")
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || {
-                                            if assignee.with(Option::is_none) {
-                                                ACCENT
-                                            } else {
-                                                MUTED
-                                            }
-                                        }),
-                                )
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    assignee.set(None);
-                                }),
-                        )
-                        .children(profiles.into_iter().map(move |(pid, ic)| {
-                            let pid_bg = pid.clone();
-                            let pid_ic = pid.clone();
-                            let pid_fg = pid.clone();
-                            let pid_press = pid.clone();
-                            press_target()
-                                .min_h(px(44.))
-                                .min_w(px(44.))
-                                .px_3()
-                                .rounded_full()
-                                .bg(move || {
-                                    if assignee.with(|a| a.as_deref() == Some(pid_bg.as_str())) {
-                                        SELECTED
-                                    } else {
-                                        SURFACE
-                                    }
-                                })
-                                .flex_row()
-                                .items_center()
-                                .justify_center()
-                                .gap_1p5()
-                                .active(|s| s.opacity(0.75))
-                                .child(
-                                    icon_tinted(ic, move || {
-                                        if assignee.with(|a| a.as_deref() == Some(pid_ic.as_str()))
-                                        {
-                                            ACCENT.resolve()
-                                        } else {
-                                            MUTED.resolve()
-                                        }
-                                    })
-                                    .w(px(14.))
-                                    .h(px(14.))
-                                    .flex_shrink_0(),
-                                )
-                                .child(
-                                    text(format!("@{pid}"))
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || {
-                                            if assignee
-                                                .with(|a| a.as_deref() == Some(pid_fg.as_str()))
-                                            {
-                                                ACCENT
-                                            } else {
-                                                TEXT
-                                            }
-                                        }),
-                                )
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    assignee.set(Some(pid_press.clone()));
-                                })
-                        })),
-                )
-        }))
         .child(
             mobile_button("Create Card", Variant::Primary, move |_| {
                 let t = title.get_untracked().trim().to_owned();
@@ -2083,7 +1919,6 @@ pub(crate) fn create_card_sheet_body(
                 let b = body.get_untracked();
                 let st = stage.get_untracked();
                 let next_stage = st.clone();
-                let asg = assignee.get_untracked();
                 let now_ms = ui.now_ms();
                 let raw_card_id = ui.next_id();
                 let target_host = ui
@@ -2101,7 +1936,6 @@ pub(crate) fn create_card_sheet_body(
                     "title": t,
                     "body": b,
                     "stage": st,
-                    "assignee": asg,
                     "revision": 1,
                     "created_at": now_ms,
                 }))
@@ -2126,16 +1960,13 @@ pub(crate) fn create_card_sheet_body(
                     return;
                 }
                 let pid = project_id.clone();
-                let mut params = json!({
+                let params = json!({
                     "id": raw_card_id,
                     "project_id": pid,
                     "title": t,
                     "body": b,
                     "stage": next_stage,
                 });
-                if let Some(a) = asg {
-                    params["assignee"] = json!(a);
-                }
                 let card_id_cb = card_id;
                 dispatch_complete_concurrent(ui, "card.create", params, move |res| match res {
                     Ok(val) => {

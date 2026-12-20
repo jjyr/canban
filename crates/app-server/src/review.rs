@@ -57,29 +57,45 @@ fn default_project_merge_strategy(db: Db<'_>, card: &Card) -> Result<MergeStrate
 pub(super) fn resolve_review_profile(
     config: &Config,
     project: Option<&Project>,
-    explicit: Option<&str>,
+    explicit_runtime: Option<&str>,
+    default_acp_agent: &str,
+    home: &Path,
 ) -> Result<RuntimeConfig> {
-    if let Some(id) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return canban_scheduler::select_in_project(config, project, Some(id));
+    let explicit = explicit_runtime
+        .map(str::trim)
+        .map(|s| s.trim_start_matches('@'))
+        .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s));
+    let target = explicit.unwrap_or(default_acp_agent);
+    if !target.is_empty() {
+        if let Some(rt) = config
+            .runtimes
+            .iter()
+            .find(|p| p.id == target && !p.is_identity())
+        {
+            if rt.enabled {
+                return canban_scheduler::select_in_project(config, project, Some(&rt.id));
+            }
+            if explicit.is_some() {
+                bail!(
+                    "Runtime '{}' is disabled; enable it in Settings before dispatching",
+                    rt.id
+                );
+            }
+        } else if let Ok(rt) = canban_runtimes::resolve_engine(config, target, Some(home)) {
+            return Ok(canban_runtimes::apply_project_override(
+                config, project, &rt,
+            ));
+        }
     }
-    if config
-        .runtimes
-        .iter()
-        .any(|p| p.id == "reviewer" && p.enabled)
+    if explicit.is_none()
+        && let Some(first) = config
+            .runtimes
+            .iter()
+            .find(|p| p.enabled && !p.is_identity())
     {
-        return canban_scheduler::select_in_project(config, project, Some("reviewer"));
-    }
-    if config
-        .runtimes
-        .iter()
-        .any(|p| p.id == config.default_agent && p.enabled)
-    {
-        return canban_scheduler::select_in_project(config, project, Some(&config.default_agent));
-    }
-    if let Some(first) = config.runtimes.iter().find(|p| p.enabled) {
         return canban_scheduler::select_in_project(config, project, Some(&first.id));
     }
-    anyhow::bail!("No enabled Agent profile is available; enable one in Settings");
+    anyhow::bail!("No enabled runtime is available; enable one in Settings");
 }
 
 fn normalize_review_verdict(raw: Option<&str>) -> Result<String> {
@@ -478,7 +494,7 @@ impl AppServer {
                 let cards = db.list::<Card>()?;
                 let queue = canban_types::project_merge_queue(&runs, &cards, project_id);
                 // Head-of-line serialization: while any Deliver run in this Project is actively
-                // resolving a conflict via @merger (`waiting_agent` / `running`), no queued Card
+                // resolving a conflict via the Merge Agent (`waiting_agent` / `running`), no queued Card
                 // may merge or spawn a concurrent resolver.
                 if queue.iter().any(|r| {
                     matches!(
@@ -1270,10 +1286,17 @@ impl AppServer {
         match mode {
             "card" => {
                 let card_id = strp(&p, "card_id")?;
-                let profile_opt = p["profile_id"]
+                let explicit_bot_id = p["bot_id"]
                     .as_str()
                     .map(str::trim)
+                    .map(|s| s.trim_start_matches('@'))
                     .filter(|s| !s.is_empty());
+                let explicit_runtime_id = p["runtime_id"]
+                    .as_str()
+                    .or_else(|| p["profile_id"].as_str())
+                    .map(str::trim)
+                    .map(|s| s.trim_start_matches('@'))
+                    .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s));
 
                 if p["move_to_develop"].as_bool().unwrap_or(false) {
                     let (current_stage, current_revision, has_develop) = {
@@ -1304,7 +1327,6 @@ impl AppServer {
                     }
                 }
 
-                let mentions: Vec<String> = profile_opt.into_iter().map(str::to_owned).collect();
                 let comment_key = p["request_key"]
                     .as_str()
                     .map(str::to_owned)
@@ -1314,10 +1336,29 @@ impl AppServer {
                     json!({
                         "card_id": card_id,
                         "body": formatted,
-                        "mentions": mentions,
                         "request_key": comment_key,
                     }),
                 )?;
+                let ask_agent = p["ask_agent"].as_bool().unwrap_or(false)
+                    || explicit_bot_id.is_some()
+                    || explicit_runtime_id.is_some();
+                if ask_agent {
+                    let open_key = p["request_key"]
+                        .as_str()
+                        .map(|k| format!("{k}:open"))
+                        .unwrap_or_else(|| format!("review-open-{}", self.next_id()));
+                    let mut open_params = json!({
+                        "card_id": card_id,
+                        "prompt": formatted,
+                        "request_key": open_key,
+                    });
+                    if let Some(bid) = explicit_bot_id {
+                        open_params["bot_id"] = json!(bid);
+                    } else if let Some(rid) = explicit_runtime_id {
+                        open_params["runtime_id"] = json!(rid);
+                    }
+                    let _ = self.open_agent(open_params);
+                }
                 let card_record: Option<Card> = self.store.lock().unwrap().db().get(card_id).ok();
                 Ok(json!({
                     "state": "sent",
@@ -1345,29 +1386,40 @@ impl AppServer {
                         "project_id": project_id,
                         "title": title,
                         "body": formatted,
-                        "mentions": [],
                         "request_key": create_key,
                     }),
                 )?;
                 let card_id = strp(&created, "id")?.to_owned();
-                if let Some(profile_id) = p["profile_id"]
+                let explicit_bot_id = p["bot_id"]
                     .as_str()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
+                    .map(|s| s.trim_start_matches('@'))
+                    .filter(|s| !s.is_empty());
+                let explicit_runtime_id = p["runtime_id"]
+                    .as_str()
+                    .or_else(|| p["profile_id"].as_str())
+                    .map(str::trim)
+                    .map(|s| s.trim_start_matches('@'))
+                    .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s));
+                let ask_agent = p["ask_agent"].as_bool().unwrap_or(false)
+                    || explicit_bot_id.is_some()
+                    || explicit_runtime_id.is_some();
+                if ask_agent {
                     let ask_key = p["request_key"]
                         .as_str()
                         .map(|k| format!("{k}:ask"))
                         .unwrap_or_else(|| format!("review-ask-{}", self.next_id()));
-                    let _ = self.call(
-                        "comment.add",
-                        json!({
-                            "card_id": card_id,
-                            "body": format!("@{profile_id} Please address the review findings in the Card description above."),
-                            "mentions": [profile_id],
-                            "request_key": ask_key,
-                        }),
-                    )?;
+                    let mut open_params = json!({
+                        "card_id": card_id,
+                        "prompt": "Please address the review findings in the Card description above.",
+                        "request_key": ask_key,
+                    });
+                    if let Some(bid) = explicit_bot_id {
+                        open_params["bot_id"] = json!(bid);
+                    } else if let Some(rid) = explicit_runtime_id {
+                        open_params["runtime_id"] = json!(rid);
+                    }
+                    let _ = self.open_agent(open_params);
                 }
                 let card_record: Option<Card> = self.store.lock().unwrap().db().get(&card_id).ok();
                 Ok(json!({
@@ -1394,13 +1446,19 @@ impl AppServer {
             .unwrap()
             .db()
             .get(strp(p, "project_id")?)?;
-        let profile = canban_scheduler::select_in_project(
+        let default_acp_agent =
+            crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref());
+        let explicit_rt = p["runtime_id"]
+            .as_str()
+            .or_else(|| p["profile_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let profile = resolve_review_profile(
             &config,
             Some(&project),
-            p["profile_id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
+            explicit_rt,
+            &default_acp_agent,
+            &self.home,
         )?;
         let compare_ref = p["compare_ref"].as_str().unwrap_or("WORKDIR");
         let isolate = p["create_worktree"].as_bool().unwrap_or(false);
@@ -1439,7 +1497,11 @@ impl AppServer {
                 .any(|s| s.contains("{session_id}"))
                 .then(|| self.next_id());
             let label = p["context_label"].as_str().unwrap_or("Diff Review");
-            let title = format!("@{} · {}", profile.id, label);
+            let runtime_label = canban_runtimes::display_name(&profile.id)
+                .map(str::to_owned)
+                .or_else(|| profile.name.clone())
+                .unwrap_or_else(|| profile.id.clone());
+            let title = format!("{runtime_label} · {label}");
             let title_trimmed: String = title.chars().take(76).collect();
             let item = TerminalEntry {
                 id: format!("review-agent-{}", self.next_id()),
@@ -1722,16 +1784,35 @@ impl AppServer {
         let summary = p["summary"].as_str().unwrap_or("").trim().to_owned();
         let verdict = normalize_review_verdict(p["verdict"].as_str())?;
         let raw_comments = p["comments"].as_array().cloned().unwrap_or_default();
-        let profile_author = p["profile_id"]
+        let profile_author = p["runtime_id"]
             .as_str()
+            .or_else(|| p["profile_id"].as_str())
             .map(str::trim)
+            .map(|s| s.trim_start_matches('@'))
             .filter(|s| !s.is_empty())
-            .map(|s| format!("@{}", s.trim_start_matches('@')));
+            .map(|s| {
+                if canban_types::is_legacy_role_id(s) {
+                    "Task Agent".to_owned()
+                } else {
+                    canban_runtimes::display_name(s)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| s.to_owned())
+                }
+            });
         let top_author = p["author"]
             .as_str()
             .map(str::trim)
+            .map(|s| s.trim_start_matches('@'))
             .filter(|s| !s.is_empty())
-            .map(|s| format!("@{}", s.trim_start_matches('@')))
+            .map(|s| {
+                if canban_types::is_legacy_role_id(s) {
+                    "Task Agent".to_owned()
+                } else {
+                    canban_runtimes::display_name(s)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| s.to_owned())
+                }
+            })
             .or(profile_author);
 
         let mut comments = Vec::with_capacity(raw_comments.len());
@@ -1765,8 +1846,17 @@ impl AppServer {
             let item_author = item["author"]
                 .as_str()
                 .map(str::trim)
+                .map(|s| s.trim_start_matches('@'))
                 .filter(|s| !s.is_empty())
-                .map(|s| format!("@{}", s.trim_start_matches('@')))
+                .map(|s| {
+                    if canban_types::is_legacy_role_id(s) {
+                        "Task Agent".to_owned()
+                    } else {
+                        canban_runtimes::display_name(s)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| s.to_owned())
+                    }
+                })
                 .or_else(|| {
                     if edited_by_user {
                         None
@@ -1915,11 +2005,20 @@ impl AppServer {
             ensure!(!c.resolved(), "Resolved Cards do not need a new PR review");
             let proj: Project = db.get(&c.project_id)?;
             let bound = self.bound_project(&proj, &c);
-            let explicit_profile = p["profile_id"]
+            let default_acp_agent =
+                crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref());
+            let explicit_runtime = p["runtime_id"]
                 .as_str()
+                .or_else(|| p["profile_id"].as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let profile = resolve_review_profile(&config, Some(&bound), explicit_profile)?;
+            let profile = resolve_review_profile(
+                &config,
+                Some(&bound),
+                explicit_runtime,
+                &default_acp_agent,
+                &self.home,
+            )?;
             let already_active = db.list::<TerminalEntry>()?.into_iter().any(|t| {
                 t.agent.as_ref().is_some_and(|a| {
                     a.card_id == c.id
@@ -2027,14 +2126,14 @@ impl AppServer {
             );
             let proj: Project = db.get(&current.project_id)?;
             let stage = canban_workflow_engine::stage(&proj.workflow, &current.stage)?;
-            let entry = enqueue(
+            let entry = enqueue_runtime(
                 db,
-                &config,
                 &mut current,
                 &proj,
                 stage,
                 ExecutionTrigger::Custom("diff_review".into()),
-                Some(&profile_id),
+                profile.clone(),
+                true,
                 Some(instruction),
                 self.now_ms(),
             )?

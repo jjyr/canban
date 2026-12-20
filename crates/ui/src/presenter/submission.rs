@@ -1529,9 +1529,6 @@ pub enum InFlightMutationKind {
     CardHoldAutoMerge {
         hold: bool,
     },
-    CardAssign {
-        assignee: Option<String>,
-    },
     ThreadArchive {
         archived: bool,
     },
@@ -1885,12 +1882,6 @@ impl InFlightMutations {
                     if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == entry.entity_id)
                     {
                         card.hold_auto_merge = *hold;
-                    }
-                }
-                InFlightMutationKind::CardAssign { assignee } => {
-                    if let Some(card) = snapshot.cards.iter_mut().find(|c| c.id == entry.entity_id)
-                    {
-                        card.assignee = assignee.clone();
                     }
                 }
                 InFlightMutationKind::ThreadArchive { archived } => {

@@ -398,7 +398,7 @@ fn runtime_and_delivery_workers_park_cleanly_without_livelock() {
                         let session = canban_types::AcpSessionRecord {
                             id: "acp-busy".into(),
                             thread_id,
-                            profile_id: "developer".into(),
+                            profile_id: "codex".into(),
                             backend_kind: "claude".into(),
                             provider_session_id: None,
                             cwd: repo.to_string_lossy().into_owned(),

@@ -1,7 +1,7 @@
 //! Decorate parsed inline nodes; code and link labels are never reparsed as prose.
 use super::NODE;
 use crate::index::LinkLookup;
-use canban_types::RuntimeConfig;
+use canban_types::Bot;
 #[cfg(test)]
 use canban_types::Snapshot;
 use nsh_base::text_view::{Block, CustomNode, Document, Inline};
@@ -23,15 +23,15 @@ fn token_link(
     token: &str,
     trigger: char,
     lookup: &LinkLookup,
-    profiles: &[RuntimeConfig],
+    bots: &[Bot],
     known_tags: &BTreeMap<String, String>,
     project: &str,
 ) -> Option<String> {
     if trigger == '@' {
-        return profiles
+        return bots
             .iter()
-            .find(|p| p.id == token)
-            .map(|p| format!("profile:{}", p.id));
+            .find(|b| b.enabled && (b.slug.trim() == token || b.id == token))
+            .map(|b| format!("bot:{}", b.id));
     }
     if let Some(norm) = canban_types::normalize_tag(token)
         && let Some(canonical) = known_tags.get(&norm.to_lowercase())
@@ -48,7 +48,7 @@ fn token_link(
 fn text_nodes(
     text: &str,
     lookup: &LinkLookup,
-    profiles: &[RuntimeConfig],
+    bots: &[Bot],
     known_tags: &BTreeMap<String, String>,
     project: &str,
 ) -> Vec<Inline> {
@@ -80,7 +80,7 @@ fn text_nodes(
         {
             continue;
         }
-        let Some(href) = token_link(&tail[..len], trigger, lookup, profiles, known_tags, project)
+        let Some(href) = token_link(&tail[..len], trigger, lookup, bots, known_tags, project)
         else {
             continue;
         };
@@ -99,7 +99,7 @@ fn text_nodes(
 fn inlines(
     nodes: &mut Vec<Inline>,
     lookup: &LinkLookup,
-    profiles: &[RuntimeConfig],
+    bots: &[Bot],
     known_tags: &BTreeMap<String, String>,
     project: &str,
     prose: bool,
@@ -108,7 +108,7 @@ fn inlines(
     for mut node in std::mem::take(nodes) {
         match &mut node {
             Inline::Text { text } if prose => {
-                out.extend(text_nodes(text, lookup, profiles, known_tags, project));
+                out.extend(text_nodes(text, lookup, bots, known_tags, project));
                 continue;
             }
             Inline::Link { url, content, .. }
@@ -125,7 +125,7 @@ fn inlines(
             | Inline::Superscript { content }
             | Inline::Subscript { content }
             | Inline::Small { content } => {
-                inlines(content, lookup, profiles, known_tags, project, prose)
+                inlines(content, lookup, bots, known_tags, project, prose)
             }
             _ => {}
         }
@@ -136,7 +136,7 @@ fn inlines(
 fn blocks(
     nodes: &mut [Block],
     lookup: &LinkLookup,
-    profiles: &[RuntimeConfig],
+    bots: &[Bot],
     known_tags: &BTreeMap<String, String>,
     project: &str,
     prose: bool,
@@ -144,39 +144,25 @@ fn blocks(
     for node in nodes {
         match node {
             Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
-                inlines(content, lookup, profiles, known_tags, project, prose)
+                inlines(content, lookup, bots, known_tags, project, prose)
             }
             Block::Blockquote { children, .. } => {
-                blocks(children, lookup, profiles, known_tags, project, false)
+                blocks(children, lookup, bots, known_tags, project, false)
             }
             Block::List { items, .. } => {
                 for item in items {
-                    blocks(
-                        &mut item.children,
-                        lookup,
-                        profiles,
-                        known_tags,
-                        project,
-                        prose,
-                    );
+                    blocks(&mut item.children, lookup, bots, known_tags, project, prose);
                 }
             }
             Block::Details {
                 summary, children, ..
             } => {
-                inlines(summary, lookup, profiles, known_tags, project, prose);
-                blocks(children, lookup, profiles, known_tags, project, prose);
+                inlines(summary, lookup, bots, known_tags, project, prose);
+                blocks(children, lookup, bots, known_tags, project, prose);
             }
             Block::Table(table) => {
                 for cell in table.head.iter_mut().chain(table.rows.iter_mut().flatten()) {
-                    inlines(
-                        &mut cell.content,
-                        lookup,
-                        profiles,
-                        known_tags,
-                        project,
-                        prose,
-                    );
+                    inlines(&mut cell.content, lookup, bots, known_tags, project, prose);
                 }
             }
             _ => {}
@@ -186,27 +172,20 @@ fn blocks(
 pub(super) fn decorate_indexed(
     document: &mut Document,
     lookup: &LinkLookup,
-    profiles: &[RuntimeConfig],
+    bots: &[Bot],
     known_tags: &BTreeMap<String, String>,
     project: &str,
 ) {
     blocks(
         &mut document.blocks,
         lookup,
-        profiles,
+        bots,
         known_tags,
         project,
         true,
     );
     for note in &mut document.footnotes {
-        blocks(
-            &mut note.children,
-            lookup,
-            profiles,
-            known_tags,
-            project,
-            true,
-        );
+        blocks(&mut note.children, lookup, bots, known_tags, project, true);
     }
 }
 
@@ -214,13 +193,13 @@ pub(super) fn decorate_indexed(
 pub(super) fn decorate(
     document: &mut Document,
     s: &Snapshot,
-    profiles: &[RuntimeConfig],
+    bots: &[Bot],
     known_tags: &BTreeMap<String, String>,
     project: &str,
 ) {
     let idx = crate::index::SnapshotIndex::build(s);
     let lookup = LinkLookup::build(&idx);
-    decorate_indexed(document, &lookup, profiles, known_tags, project);
+    decorate_indexed(document, &lookup, bots, known_tags, project);
 }
 
 /// Extract explicit Markdown destinations and pasted URLs, excluding code/images.
@@ -293,21 +272,28 @@ mod tests {
     use nsh_base::text_view::Parser;
     #[test]
     fn markdown_survives_decoration_without_turning_code_email_or_link_labels_into_mentions() {
-        let source = "## Heading\n\n**Bold** and @developer; mail@example.com and `@developer #12`.\n\n[External **label**](https://example.com)\n\n```rust\nlet x = \"@developer #12\";\n```\n\n> @developer is quoted\n\n- [ ] Task";
+        let helper: Bot = serde_json::from_value(serde_json::json!({
+            "id": "bot-helper",
+            "slug": "helper",
+            "name": "Helper",
+            "scope": "global",
+            "enabled": true,
+            "acp_agent": "codex",
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        let bots = vec![helper];
+        let source = "## Heading\n\n**Bold** and @helper and @developer; mail@example.com and `@helper #12`.\n\n[External **label**](https://example.com)\n\n```rust\nlet x = \"@helper #12\";\n```\n\n> @helper is quoted\n\n- [ ] Task";
         let mut doc = Parser::new().markdown(source);
         let before = doc.plain_text();
-        decorate(
-            &mut doc,
-            &Snapshot::default(),
-            &canban_types::Config::default().runtimes,
-            &BTreeMap::new(),
-            "p",
-        );
+        decorate(&mut doc, &Snapshot::default(), &bots, &BTreeMap::new(), "p");
         assert_eq!(doc.plain_text(), before);
         assert!(matches!(doc.blocks[0], Block::Heading { .. }));
         let serialized = serde_json::to_value(&doc).unwrap();
         let data = serialized.to_string();
-        assert_eq!(data.matches("profile:developer").count(), 1);
+        assert_eq!(data.matches("bot:bot-helper").count(), 1);
+        assert!(!data.contains("profile:developer"));
         assert!(data.contains("https://example.com"));
         assert!(data.contains("codeBlock"));
         assert!(data.contains("mail@example.com"));
@@ -321,13 +307,7 @@ mod tests {
         let source = "Check #ui-kit, (#前端), and [#custom](tag:custom); ignore #ff0000, `#ui-kit`, and:\n\n> #ui-kit in quote";
         let mut doc = Parser::new().markdown(source);
         let before = doc.plain_text();
-        decorate(
-            &mut doc,
-            &Snapshot::default(),
-            &canban_types::Config::default().runtimes,
-            &known,
-            "p",
-        );
+        decorate(&mut doc, &Snapshot::default(), &[], &known, "p");
         assert_eq!(doc.plain_text(), before);
         let data = serde_json::to_value(&doc).unwrap().to_string();
         assert_eq!(data.matches("tag:ui-kit").count(), 1);

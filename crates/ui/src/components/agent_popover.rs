@@ -145,7 +145,6 @@ struct InspectorAgentRow {
 struct InspectorModel {
     card_id: String,
     card_number: u64,
-    assignee: Option<String>,
     summary_text: String,
     rows: Vec<InspectorAgentRow>,
 }
@@ -331,6 +330,7 @@ fn dominant_status(statuses: &[HerdrStatus]) -> HerdrStatus {
 }
 
 fn collect_pill_refs(
+    bots: &[canban_types::Bot],
     running: &[RunningAgentBadge],
     ephemeral: &[EphemeralAgentBadge],
 ) -> Vec<PillAgentRef> {
@@ -346,7 +346,7 @@ fn collect_pill_refs(
         };
         items.push(PillAgentRef {
             kind: AgentKind::Workflow,
-            label: format!("@{}", badge.profile_id),
+            label: crate::sessions::bot_or_runtime_label(bots, &badge.profile_id),
             provider_icon: badge.provider_icon,
             provider_name: badge.provider_name.clone(),
             herdr_status: badge.herdr_status,
@@ -405,7 +405,9 @@ pub(crate) fn agent_summary_popover(
     running: &[RunningAgentBadge],
     ephemeral: &[EphemeralAgentBadge],
 ) -> View {
-    let items = collect_pill_refs(running, ephemeral);
+    let items = ui
+        .bots
+        .with_untracked(|bots| collect_pill_refs(bots, running, ephemeral));
     let statuses: Vec<HerdrStatus> = items.iter().map(|i| i.herdr_status).collect();
     let dominant = dominant_status(&statuses);
     let (chip_bg, chip_border, primary_text_color, chevron_color, focus_ring) =
@@ -585,15 +587,8 @@ fn build_inspector_model(ui: Ui, card_id: &str, card_number: u64) -> InspectorMo
 
     let mut rows: Vec<InspectorAgentRow> = Vec::new();
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-    let mut assignee: Option<String> = None;
 
     ui.snapshot.with(|snapshot| {
-        assignee = snapshot
-            .cards
-            .iter()
-            .find(|c| c.id == card_id)
-            .and_then(|c| c.assignee.clone())
-            .filter(|a| !a.is_empty());
         for badge in &running_badges {
             seen_ids.insert(badge.terminal_id.clone());
             let saved = snapshot
@@ -647,7 +642,10 @@ fn build_inspector_model(ui: Ui, card_id: &str, card_number: u64) -> InspectorMo
                 terminal_id: badge.terminal_id.clone(),
                 card_id: card_id.to_owned(),
                 kind: AgentKind::Workflow,
-                primary_name: format!("@{}", badge.profile_id),
+                primary_name: crate::sessions::bot_or_runtime_label(
+                    &snapshot.bots,
+                    &badge.profile_id,
+                ),
                 provider_icon: badge.provider_icon,
                 provider_name: badge.provider_name.clone(),
                 herdr_status: badge.herdr_status,
@@ -757,7 +755,6 @@ fn build_inspector_model(ui: Ui, card_id: &str, card_number: u64) -> InspectorMo
     InspectorModel {
         card_id: card_id.to_owned(),
         card_number,
-        assignee,
         summary_text,
         rows,
     }
@@ -775,16 +772,6 @@ fn popover_content(ui: Ui, card_id: String, card_number: u64) -> impl IntoElemen
             format!("#{}", m.card_number)
         };
         let mut list = view().w_full().p_2().gap_2();
-        if let Some(assignee) = &m.assignee {
-            list = list.child(
-                view()
-                    .px_1()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .child(muted(format!("Assigned to @{assignee}")).text_size(px(11.))),
-            );
-        }
         if m.rows.is_empty() {
             list = list.child(
                 view()

@@ -129,7 +129,7 @@ fn collect_env_layers(
         let meta = env_store::list_env_meta(db.conn, env_store::SCOPE_AGENT, &backing_id)?;
         if !meta.is_empty() {
             layers.push(EnvLayer {
-                label: format!("Agent (@{backing_id})"),
+                label: format!("Runtime ({backing_id})"),
                 scope: env_store::SCOPE_AGENT,
                 target_id: backing_id,
                 meta,
@@ -142,7 +142,7 @@ fn collect_env_layers(
         let meta = env_store::list_env_meta(db.conn, env_store::SCOPE_AGENT, &prof.id)?;
         if !meta.is_empty() {
             layers.push(EnvLayer {
-                label: format!("Identity (@{})", prof.id),
+                label: format!("Runtime ({})", prof.id),
                 scope: env_store::SCOPE_AGENT,
                 target_id: prof.id.clone(),
                 meta,
@@ -530,8 +530,12 @@ impl AppServer {
                 env_store::SCOPE_AGENT => {
                     let pid = raw_target.trim_start_matches('@');
                     ensure!(
-                        !pid.is_empty() && config.runtimes.iter().any(|prof| prof.id == pid),
-                        "Unknown agent or identity @{pid}"
+                        !pid.is_empty()
+                            && config
+                                .runtimes
+                                .iter()
+                                .any(|prof| prof.id == pid && !prof.is_identity()),
+                        "Unknown runtime '{pid}'"
                     );
                     (pid.to_owned(), Snapshot::agent_env_key("local", pid))
                 }

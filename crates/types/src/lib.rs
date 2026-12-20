@@ -127,7 +127,7 @@ impl Default for Workflow {
                 },
                 Stage {
                     id: "develop".into(), name: "Develop".into(), execute: true,
-                    profile: Some("developer".into()),
+                    profile: None,
                     instruction: "Evaluate the Card against the current codebase before editing:\n- Actionable: implement and validate the changes on the Card branch, commit deliverables, and report `--state completed`.\n- Already implemented, obsolete, or not applicable: make no unnecessary edits and report `--state backlog` explaining why.\n- Ambiguous or awaiting a human decision: report `--state blocked` with specific questions.".into(),
                     on_completed: Some("review".into()), require_human_review: false,
                 },
@@ -211,14 +211,65 @@ impl Default for RuntimeConfig {
         }
     }
 }
+/// Legacy built-in role identity IDs removed in favor of Bots and direct Runtimes.
+pub const LEGACY_ROLE_IDS: &[&str] = &["developer", "reviewer", "planner", "merger"];
+
+/// Built-in runtime catalog IDs recognized during legacy config/workflow migration.
+pub const BUILTIN_RUNTIME_IDS: &[&str] = &[
+    "codex",
+    "claude",
+    "agy",
+    "gemini",
+    "opencode",
+    "cursor",
+    "pi",
+    "omp",
+    "copilot",
+    "droid",
+    "amp",
+    "kimi",
+    "kiro",
+    "qwen",
+    "devin",
+    "cline",
+    "grok",
+    "hermes",
+    "kilo",
+    "qodercli",
+    "letta",
+    "mastracode",
+    "maki",
+    "muse",
+];
+
+/// Returns `true` when `id` matches one of the removed legacy built-in role identities.
+pub fn is_legacy_role_id(id: &str) -> bool {
+    LEGACY_ROLE_IDS.contains(&id.trim())
+}
+
+/// Returns `true` when `id` matches a built-in runtime ID or a `herdr-*` template runtime ID.
+pub fn is_builtin_runtime_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    BUILTIN_RUNTIME_IDS.contains(&trimmed) || trimmed.starts_with("herdr-")
+}
+
+/// Classify a legacy workflow target string into `(bot, runtime)`.
+/// Legacy role IDs (`developer`, `reviewer`, `planner`, `merger`) map to `(None, None)`.
+/// Known runtime IDs map to `(None, Some(runtime))`; all other non-empty IDs map to `(Some(bot), None)`.
+pub fn classify_legacy_target(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || is_legacy_role_id(trimmed) {
+        (None, None)
+    } else if is_builtin_runtime_id(trimmed) {
+        (None, Some(trimmed.to_owned()))
+    } else {
+        (Some(trimmed.to_owned()), None)
+    }
+}
+
 impl RuntimeConfig {
     pub fn is_identity(&self) -> bool {
-        self.identity
-            || !self.role_instruction.trim().is_empty()
-            || matches!(
-                self.id.as_str(),
-                "planner" | "developer" | "reviewer" | "merger"
-            )
+        self.identity || !self.role_instruction.trim().is_empty() || is_legacy_role_id(&self.id)
     }
     pub fn is_agy(&self) -> bool {
         if let Some(preset) = self.preset.as_deref() {
@@ -392,6 +443,7 @@ pub struct Config {
     /// Default ACP agent runtime (`"agy"` | `"codex"` | `"pi"`) used for newly created Bots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_acp_agent: Option<String>,
+    #[serde(default)]
     pub default_agent: String,
     #[serde(default, alias = "profiles")]
     pub runtimes: Vec<RuntimeConfig>,
@@ -415,50 +467,10 @@ impl Default for Config {
             terminal_env_mode: HostTerminalEnvMode::default(),
             onboarded: false,
             default_acp_agent: None,
-            default_agent: "developer".into(),
+            default_agent: String::new(),
             runtimes: vec![
                 runtime("codex", "codex", false, ""),
                 runtime("claude", "claude", false, ""),
-                runtime(
-                    "developer",
-                    "codex",
-                    true,
-                    include_str!(concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/../../prompts/profiles/role_developer.txt"
-                    ))
-                    .trim_end(),
-                ),
-                runtime(
-                    "reviewer",
-                    "codex",
-                    true,
-                    include_str!(concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/../../prompts/profiles/role_reviewer.txt"
-                    ))
-                    .trim_end(),
-                ),
-                runtime(
-                    "planner",
-                    "codex",
-                    true,
-                    include_str!(concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/../../prompts/profiles/role_planner.txt"
-                    ))
-                    .trim_end(),
-                ),
-                runtime(
-                    "merger",
-                    "codex",
-                    true,
-                    include_str!(concat!(
-                        env!("CARGO_MANIFEST_DIR"),
-                        "/../../prompts/profiles/role_merger.txt"
-                    ))
-                    .trim_end(),
-                ),
             ],
         }
     }
@@ -642,8 +654,6 @@ pub struct Card {
     pub github_links: Vec<GitHubReference>,
     #[serde(default)]
     pub created_by: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assignee: Option<String>,
     #[serde(default)]
     pub content: CardContent,
     #[serde(default)]
@@ -1108,9 +1118,19 @@ pub fn agent_activity_warning(card_id: &str, terminals: &[TerminalEntry]) -> Opt
     let mut pending_labels = Vec::new();
     for a in agents {
         if a.terminal.is_none() && matches!(a.state.as_str(), "queued" | "starting" | "unknown") {
-            pending_labels.push(format!("@{} {}", a.profile.id, a.state));
+            let label = if is_legacy_role_id(&a.profile.id) || a.profile.id.trim().is_empty() {
+                "Agent"
+            } else {
+                a.profile.id.as_str()
+            };
+            pending_labels.push(format!("{label} {}", a.state));
         } else if let Some(p) = &a.pending {
-            pending_labels.push(format!("@{} queued", p.profile.id));
+            let label = if is_legacy_role_id(&p.profile.id) || p.profile.id.trim().is_empty() {
+                "Agent"
+            } else {
+                p.profile.id.as_str()
+            };
+            pending_labels.push(format!("{label} queued"));
         }
     }
     if pending_labels.is_empty() {

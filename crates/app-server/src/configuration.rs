@@ -83,8 +83,16 @@ impl AppServer {
                 } else {
                     Some(db.get::<Project>(&scope_id)?)
                 };
-                let explicit_profile=p["profile_id"].as_str().map(str::trim).filter(|s|!s.is_empty());
-                let profile=canban_scheduler::select_in_project(&self.config(),project_opt.as_ref(),explicit_profile)?;
+                let explicit_profile = p["runtime_id"]
+                    .as_str()
+                    .or_else(|| p["profile_id"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s));
+                let profile = canban_scheduler::select_in_project(
+                    &self.config(),
+                    project_opt.as_ref(),
+                    explicit_profile,
+                )?;
                 let key=format!("configuration:{scope_id}:workflows:{}",profile.id);
                 let old=db.get::<ConfigurationSession>(&key).ok();
                 let mut fresh=p["fresh"]==true || old.is_none();
@@ -231,10 +239,13 @@ impl AppServer {
                 } else {
                     db.get::<Project>(&current.project_id).ok()
                 };
+                let explicit_rt = (!current.profile_id.trim().is_empty()
+                    && !canban_types::is_legacy_role_id(&current.profile_id))
+                .then_some(current.profile_id.as_str());
                 let profile = canban_scheduler::select_in_project(
                     &self.config(),
                     project.as_ref(),
-                    Some(&current.profile_id),
+                    explicit_rt,
                 )?;
                 let mut terminal: TerminalEntry = db.get(&current.id)?;
                 current.state = "starting".into();

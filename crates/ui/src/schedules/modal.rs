@@ -58,14 +58,6 @@ impl ModalState {
             .with_untracked(|s| super::decode_scope_key(s, &scope));
         let normalized_scope = super::encode_scope_key(&actual_pid, &target_hid);
         let is_global = is_global_project_id(&actual_pid);
-        let host_cfg = crate::backend::config_for_host(&target_hid);
-        let default_prof = host_cfg
-            .runtimes
-            .iter()
-            .find(|p| p.enabled && p.id == host_cfg.default_agent)
-            .or_else(|| host_cfg.runtimes.iter().find(|p| p.enabled))
-            .map(|p| p.id.clone())
-            .unwrap_or_else(|| crate::sessions::default_profile(ui));
         let first_col = if !is_global {
             ui.snapshot
                 .with_untracked(|s| {
@@ -89,7 +81,7 @@ impl ModalState {
             self.script.set(String::new());
             self.shell.set("bash".into());
             self.working_directory.set(String::new());
-            self.profile_id.set(default_prof);
+            self.profile_id.set(String::new());
             self.instruction.set(String::new());
             self.card_column.set(first_col);
             self.card_title.set("Scheduled Task · {{date}}".into());
@@ -98,8 +90,7 @@ impl ModalState {
         });
     }
 
-    pub fn apply_worktree_gc_preset(&self, ui: Ui) {
-        let prof = crate::sessions::default_profile(ui);
+    pub fn apply_worktree_gc_preset(&self, _ui: Ui) {
         batch(move || {
             self.scope.set(GLOBAL_PROJECT_ID.into());
             self.name.set("Worktree GC (7d)".into());
@@ -112,9 +103,6 @@ impl ModalState {
                 "\"$CANBAN_CLI\" worktree gc --merged-before 7d --fail-on-dirty --env-dirty DIRTY_WORKTREES"
                     .into(),
             );
-            if self.profile_id.get_untracked().is_empty() && !prof.is_empty() {
-                self.profile_id.set(prof);
-            }
             self.instruction.set(
                 "Worktree GC skipped dirty or active worktrees ($DIRTY_WORKTREES). Inspect the paths and call `\"$CANBAN_CLI\" report --state blocked --message \"...\"` if human confirmation is needed, or finish safe cleanup and report `--state completed`."
                     .into(),
@@ -180,7 +168,8 @@ fn validate_modal(ui: Ui) -> Result<Value, String> {
     let script = m.script.get_untracked().trim().to_owned();
     let shell = m.shell.get_untracked().trim().to_owned();
     let working_dir = m.working_directory.get_untracked().trim().to_owned();
-    let profile_id = m.profile_id.get_untracked().trim().to_owned();
+    let raw_target = m.profile_id.get_untracked();
+    let (bot_opt, runtime_opt) = parse_modal_target(&raw_target);
     let instruction = m.instruction.get_untracked().trim().to_owned();
     if matches!(mode.as_str(), "script" | "script_agent") && script.is_empty() {
         return Err("Enter a shell or CLI command for the script step.".into());
@@ -206,8 +195,10 @@ fn validate_modal(ui: Ui) -> Result<Value, String> {
     if !working_dir.is_empty() {
         payload["working_directory"] = json!(working_dir);
     }
-    if !profile_id.is_empty() {
-        payload["profile_id"] = json!(profile_id);
+    if let Some(bot_id) = bot_opt {
+        payload["bot_id"] = json!(bot_id);
+    } else if let Some(runtime_id) = runtime_opt {
+        payload["runtime_id"] = json!(runtime_id);
     }
     if !instruction.is_empty() {
         payload["instruction"] = json!(instruction);
@@ -278,6 +269,31 @@ fn submit_create_modal(ui: Ui) {
     });
 }
 
+fn parse_modal_target(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    if let Some(b) = trimmed
+        .strip_prefix("bot:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (Some(b.to_owned()), None);
+    }
+    if let Some(rt) = trimmed
+        .strip_prefix("runtime:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
+    {
+        return (None, Some(rt.to_owned()));
+    }
+    if canban_types::is_legacy_role_id(trimmed) {
+        return (None, None);
+    }
+    (None, Some(trimmed.to_owned()))
+}
+
 fn create_offline_schedule(ui: Ui, p: Value) {
     let scope_id = p["project_id"]
         .as_str()
@@ -292,7 +308,22 @@ fn create_offline_schedule(ui: Ui, p: Value) {
     let script = p["script"].as_str().unwrap_or("").to_owned();
     let shell = p["shell"].as_str().map(str::to_owned);
     let working_directory = p["working_directory"].as_str().map(str::to_owned);
-    let profile = p["profile_id"].as_str().map(str::to_owned);
+    let bot = p["bot_id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let runtime = if bot.is_some() {
+        None
+    } else {
+        p["runtime_id"]
+            .as_str()
+            .or_else(|| p["profile_id"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
+            .map(str::to_owned)
+    };
+    let profile = bot.clone().or_else(|| runtime.clone());
     let instruction = p["instruction"].as_str().unwrap_or("").to_owned();
 
     let mode = match mode_raw {
@@ -307,18 +338,21 @@ fn create_offline_schedule(ui: Ui, p: Value) {
             shell,
             working_directory,
             timeout_minutes: None,
-            profile: profile.clone(),
+            bot: bot.clone(),
+            runtime: runtime.clone(),
             instruction,
         },
         "card" => ScheduledWorkflowMode::CreateCard {
             column: p["card_column"].as_str().map(str::to_owned),
             title: p["card_title"].as_str().map(str::to_owned),
             body: p["card_body"].as_str().map(str::to_owned),
-            profile: profile.clone(),
+            bot: bot.clone(),
+            runtime: runtime.clone(),
             instruction,
         },
         _ => ScheduledWorkflowMode::AgentOnly {
-            profile: profile.clone(),
+            bot: bot.clone(),
+            runtime: runtime.clone(),
             instruction,
         },
     };
@@ -695,21 +729,14 @@ pub fn create_modal(ui: Ui) -> impl IntoElement {
                                                 let enabled_profs: Vec<_> = host_cfg
                                                     .runtimes
                                                     .iter()
-                                                    .filter(|p| p.enabled)
+                                                    .filter(|p| p.enabled && !p.is_identity())
                                                     .collect();
-                                                let cur_prof = m.profile_id.get_untracked();
-                                                if !enabled_profs.is_empty()
-                                                    && !enabled_profs
-                                                        .iter()
-                                                        .any(|p| p.id == cur_prof)
+                                                let cur_raw = m.profile_id.get_untracked();
+                                                if let (_, Some(rt)) = parse_modal_target(&cur_raw)
+                                                    && !enabled_profs.is_empty()
+                                                    && !enabled_profs.iter().any(|p| p.id == rt)
                                                 {
-                                                    let fallback = enabled_profs
-                                                        .iter()
-                                                        .find(|p| p.id == host_cfg.default_agent)
-                                                        .or_else(|| enabled_profs.first())
-                                                        .map(|p| p.id.clone())
-                                                        .unwrap_or_default();
-                                                    m.profile_id.set(fallback);
+                                                    m.profile_id.set(String::new());
                                                 }
                                                 if is_global_project_id(&actual_pid)
                                                     && m.mode.get_untracked() == "card"
@@ -898,20 +925,89 @@ pub fn create_modal(ui: Ui) -> impl IntoElement {
                                 .child(when(
                                     move || matches!(m.mode.get().as_str(), "script_agent" | "agent"),
                                     move || {
-                                        let hid = ui.snapshot.with(|s| {
-                                            super::decode_scope_key(s, &m.scope.get()).1
+                                        let (actual_pid, hid) = ui.snapshot.with(|s| {
+                                            super::decode_scope_key(s, &m.scope.get())
                                         });
+                                        let is_global = is_global_project_id(&actual_pid);
                                         let host_profs: Vec<_> =
                                             crate::backend::config_for_host(&hid)
                                                 .runtimes
                                                 .into_iter()
-                                                .filter(|p| p.enabled)
+                                                .filter(|p| p.enabled && !p.is_identity())
                                                 .collect();
                                         let profiles = if host_profs.is_empty() {
-                                            ui.runtimes.get()
+                                            ui.runtimes
+                                                .get()
+                                                .into_iter()
+                                                .filter(|p| p.enabled && !p.is_identity())
+                                                .collect()
                                         } else {
                                             host_profs
                                         };
+                                        let bots: Vec<_> = ui
+                                            .bots
+                                            .get()
+                                            .into_iter()
+                                            .filter(|b| {
+                                                b.enabled
+                                                    && (b.scope != canban_types::BotScope::Project
+                                                        || is_global
+                                                        || b.scope_id.as_deref()
+                                                            == Some(actual_pid.as_str()))
+                                            })
+                                            .collect();
+                                        let cur_raw = m.profile_id.get();
+                                        let (cur_bot, cur_rt) = parse_modal_target(&cur_raw);
+                                        let cur_is_default =
+                                            cur_bot.is_none() && cur_rt.is_none();
+                                        let mut buttons = view().flex_row().flex_wrap().gap_1p5();
+                                        buttons = buttons.child(compact_action(
+                                            "Default",
+                                            if cur_is_default {
+                                                Variant::Primary
+                                            } else {
+                                                Variant::Secondary
+                                            },
+                                            move |_| m.profile_id.set(String::new()),
+                                        ));
+                                        for bot in bots {
+                                            let slug = bot.slug.clone();
+                                            let selected = cur_bot.as_deref()
+                                                == Some(bot.slug.as_str())
+                                                || cur_bot.as_deref() == Some(bot.id.as_str());
+                                            buttons = buttons.child(compact_action(
+                                                format!("{} (@{})", bot.name, bot.slug),
+                                                if selected {
+                                                    Variant::Primary
+                                                } else {
+                                                    Variant::Secondary
+                                                },
+                                                move |_| m.profile_id.set(format!("bot:{slug}")),
+                                            ));
+                                        }
+                                        for prof in profiles {
+                                            let pid = prof.id.clone();
+                                            let title = prof
+                                                .name
+                                                .clone()
+                                                .filter(|n| !n.trim().is_empty())
+                                                .unwrap_or_else(|| {
+                                                    crate::sessions::runtime_display_label(&prof.id)
+                                                });
+                                            let selected = cur_bot.is_none()
+                                                && cur_rt.as_deref() == Some(pid.as_str());
+                                            buttons = buttons.child(compact_action(
+                                                title,
+                                                if selected {
+                                                    Variant::Primary
+                                                } else {
+                                                    Variant::Secondary
+                                                },
+                                                move |_| {
+                                                    m.profile_id.set(format!("runtime:{pid}"))
+                                                },
+                                            ));
+                                        }
                                         view()
                                             .p_3()
                                             .gap_2()
@@ -920,30 +1016,14 @@ pub fn create_modal(ui: Ui) -> impl IntoElement {
                                             .child(
                                                 label(move || {
                                                     if m.mode.get() == "script_agent" {
-                                                        "Fallback Agent (runs only when script exits non-zero; keeps PTY alive on --state blocked)"
+                                                        "Fallback Agent"
                                                     } else {
                                                         "Terminal Agent"
                                                     }
                                                 })
                                                 .font_weight(FontWeight::SEMIBOLD),
                                             )
-                                            .child(
-                                                view().flex_row().flex_wrap().gap_1p5().children(
-                                                    profiles.into_iter().map(|prof| {
-                                                        let pid = prof.id.clone();
-                                                        let click_pid = pid.clone();
-                                                        compact_action(
-                                                            format!("@{}", prof.id),
-                                                            if m.profile_id.get() == pid {
-                                                                Variant::Primary
-                                                            } else {
-                                                                Variant::Secondary
-                                                            },
-                                                            move |_| m.profile_id.set(click_pid.clone()),
-                                                        )
-                                                    }),
-                                                ),
-                                            )
+                                            .child(buttons)
                                             .child(field(
                                                 m.instruction,
                                                 "Instructions for the Agent (reports via `$CANBAN_CLI report --state blocked|completed`)…",

@@ -773,19 +773,16 @@ impl Ui {
         });
     }
 
-    /// Tracked unified Card `@mention` & Assignee targets: enabled Bots (`@<bot.slug>`)
-    /// merged with enabled Runtimes (`@<runtime.id>`).
+    /// Tracked Card `@mention` targets: enabled Bots (`@<bot.slug>`) only.
     pub fn mention_targets(self) -> Vec<RuntimeConfig> {
-        let runtimes = self.runtimes.get();
         let bots = self.bots.get();
-        crate::runtimes::merged_targets(&runtimes, &bots)
+        enabled_bot_targets(&bots)
     }
 
-    /// Untracked unified Card `@mention` & Assignee targets.
+    /// Untracked Card `@mention` targets: enabled Bots (`@<bot.slug>`) only.
     pub fn mention_targets_untracked(self) -> Vec<RuntimeConfig> {
-        let runtimes = self.runtimes.get_untracked();
         let bots = self.snapshot.with_untracked(|s| s.bots.clone());
-        crate::runtimes::merged_targets(&runtimes, &bots)
+        enabled_bot_targets(&bots)
     }
     pub fn active_project_host(self) -> String {
         let pid = self.project.get_untracked();
@@ -3508,48 +3505,40 @@ pub fn hold_auto_merge(ui: Ui, card_id: &str, fallback_revision: u64, hold: bool
         },
     );
 }
-pub fn assign_card(ui: Ui, card_id: &str, assignee: Option<&str>) {
-    let prev = ui
-        .snapshot
-        .with_untracked(|s| s.cards.iter().find(|c| c.id == card_id).cloned());
-    let Some(prev_card) = prev else {
-        return;
-    };
-    let next_assignee = assignee
-        .map(str::trim)
-        .map(|s| s.trim_start_matches('@'))
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    if !ui.has_rpc_dispatcher() {
-        ui.snapshot.update(|s| {
-            if let Some(cur) = s.cards.iter_mut().find(|x| x.id == card_id) {
-                cur.assignee = next_assignee.clone();
-                cur.revision += 1;
-            }
+fn enabled_bot_targets(bots: &[canban_types::Bot]) -> Vec<RuntimeConfig> {
+    let mut out = Vec::with_capacity(bots.len());
+    for bot in bots.iter().filter(|b| b.enabled) {
+        let id = if !bot.slug.trim().is_empty() {
+            bot.slug.trim().to_owned()
+        } else {
+            bot.id.clone()
+        };
+        if id.is_empty() || out.iter().any(|existing: &RuntimeConfig| existing.id == id) {
+            continue;
+        }
+        let engine = if !bot.acp_agent.trim().is_empty() {
+            Some(bot.acp_agent.trim().to_owned())
+        } else if !bot.profile_id.trim().is_empty() {
+            Some(bot.profile_id.trim().to_owned())
+        } else {
+            None
+        };
+        out.push(RuntimeConfig {
+            id,
+            name: Some(bot.name.clone()),
+            enabled: bot.enabled,
+            identity: true,
+            preset: engine,
+            model: bot.model.clone(),
+            effort: bot.reasoning_effort.clone(),
+            orchestrator: bot.orchestrator.clone(),
+            role_instruction: bot.role_instruction.clone(),
+            ..RuntimeConfig::default()
         });
-        return;
     }
-    if ui.is_entity_mutating_untracked(&prev_card.id) {
-        return;
-    }
-    let cid = prev_card.id.clone();
-    let rev = prev_card.revision;
-    let guard = ui.begin_in_flight_guard(
-        cid.clone(),
-        submission::InFlightMutationKind::CardAssign {
-            assignee: next_assignee.clone(),
-        },
-    );
-    dispatch_complete_concurrent(
-        ui,
-        "card.update",
-        json!({"card_id": cid, "revision": rev, "assignee": next_assignee}),
-        move |res| match res {
-            Ok(_) => guard.finish(true, None),
-            Err(err) => guard.finish(false, Some(format!("Failed to assign Card: {err}"))),
-        },
-    );
+    out
 }
+
 pub fn load_text(ui: Ui, method: &'static str, params: Value) {
     let generation = ui.output_request.get_untracked() + 1;
     ui.output_request.set(generation);

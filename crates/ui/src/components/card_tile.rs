@@ -13,7 +13,7 @@ use super::*;
 /// Top meta puts `#number`, card-level status chips, and compact actions on one row so the
 /// title gets 100% width; signals (`tags`, PR/CI, review drafts) share a dedicated row; and
 /// the single-line grounded footer pairs quiet metadata (`branch`, `replies`) on the left
-/// with a single bounded actor chip (collapsed Agent Inspector Popover or static assignee)
+/// with a single bounded actor chip (collapsed Agent Inspector Popover)
 /// on the right.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct EphemeralAgentBadge {
@@ -548,23 +548,10 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
         tile = tile.child(signals);
     }
     // 5. Grounded single-line footer: quiet metadata (branch, replies) on the left,
-    // single actor slot (active Agent popover chip, or static assignee when idle) on the right.
+    // single actor slot (active Agent popover chip) on the right.
     let branch = card.branch.clone().filter(|b| !b.is_empty());
     let has_live_agents = !running.is_empty() || !ephemeral_agents.is_empty();
-    let assignee_badge = (!has_live_agents).then_some(()).and_then(|()| {
-        card.assignee.as_deref().map(|aid| {
-            let (provider_icon, provider_name) = ui
-                .runtimes
-                .with(|ps| {
-                    ps.iter()
-                        .find(|p| p.id == aid)
-                        .map(crate::runtimes::provider)
-                })
-                .unwrap_or((Icon::Agent, "Agent".into()));
-            (aid.to_owned(), provider_icon, provider_name)
-        })
-    });
-    if branch.is_some() || replies > 0 || has_live_agents || assignee_badge.is_some() {
+    if branch.is_some() || replies > 0 || has_live_agents {
         let mut left = view()
             .key("footer-left")
             .flex_row()
@@ -614,50 +601,16 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
                     .child(muted(replies.to_string())),
             );
         }
-        let right_pill: Option<AnyElement> = if has_live_agents {
-            Some(
-                crate::components::agent_popover::agent_summary_popover(
-                    ui,
-                    &card.id,
-                    card.number,
-                    &running,
-                    &ephemeral_agents,
-                )
-                .into_element(),
+        let right_pill: Option<AnyElement> = has_live_agents.then(|| {
+            crate::components::agent_popover::agent_summary_popover(
+                ui,
+                &card.id,
+                card.number,
+                &running,
+                &ephemeral_agents,
             )
-        } else {
-            assignee_badge.map(|(profile_id, provider_icon, provider_name)| {
-                let tip = format!(
-                    "Assigned to @{profile_id} ({provider_name}) — replies sync automatically"
-                );
-                view()
-                    .key(format!("assignee:{profile_id}"))
-                    .h(px(22.))
-                    .px_1p5()
-                    .max_w(px(124.))
-                    .overflow_hidden()
-                    .flex_shrink_0()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .rounded(px(6.))
-                    .bg(INSET)
-                    .tooltip(hint_tooltip(tip))
-                    .child(
-                        icon_tinted(provider_icon, MUTED)
-                            .w(px(11.))
-                            .h(px(11.))
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        muted(format!("@{profile_id}"))
-                            .text_size(px(11.))
-                            .min_w(px(0.))
-                            .truncate(),
-                    )
-                    .into_element()
-            })
-        };
+            .into_element()
+        });
         tile = tile.child(
             view()
                 .key("footer")
@@ -759,7 +712,6 @@ fn review_button(
     draft_count: usize,
     review_running: bool,
 ) -> View {
-    let default_prof = crate::sessions::default_review_profile(ui);
     let hint = if review_running {
         format!("Agent review running on Card #{number} — open Terminal")
     } else if has_draft {
@@ -769,7 +721,7 @@ fn review_button(
             "Open PR review draft in Diff".to_owned()
         }
     } else {
-        format!("Run Agent PR Review (@{default_prof})")
+        "Run Agent PR Review".to_owned()
     };
     let a11y = hint.clone();
     let tint = if review_running || has_draft {

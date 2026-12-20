@@ -385,7 +385,7 @@ enum HeaderWorkspaceModel {
 enum HeaderReviewModel {
     PrActive {
         card_id: String,
-        profile: String,
+        bot_name: Option<String>,
         started_at: Option<u64>,
         in_review_stage: bool,
     },
@@ -395,7 +395,6 @@ enum HeaderReviewModel {
     },
     PrIdle {
         card_id: String,
-        default_prof: String,
         in_review_stage: bool,
     },
     LocalDiff {
@@ -709,7 +708,7 @@ pub fn render_compact(
         .flex_col()
         .border_b_1()
         .border_color(BORDER)
-        // Row 1: ← Tasks | #N | status | [Stage ▾] | [@assignee ▾] | right: [Expand ⤢] [•••]
+        // Row 1: ← Tasks | #N | status | [Stage ▾] | right: [Expand ⤢] [•••]
         .child(
             view()
                 .w_full()
@@ -759,8 +758,7 @@ pub fn render_compact(
                             ui,
                             stage_picker_model,
                             HeaderDensity::Compact,
-                        ))
-                        .child(crate::components::assignee_picker::card_header_assignee_picker(ui)),
+                        )),
                 )
                 .child(
                     view()
@@ -1184,9 +1182,20 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                 (d, r)
             });
             if let Some((profile, started_at)) = active_review {
+                let bot_name = ui.snapshot.with(|s| {
+                    let clean = profile.trim().trim_start_matches('@');
+                    s.bots
+                        .iter()
+                        .find(|b| {
+                            b.id == clean
+                                || crate::chats::state::strip_host_prefix(&b.id) == clean
+                                || b.slug.trim() == clean
+                        })
+                        .map(crate::chats::state::bot_display_name)
+                });
                 Some(HeaderReviewModel::PrActive {
                     card_id: c.id,
-                    profile,
+                    bot_name,
                     started_at,
                     in_review_stage,
                 })
@@ -1196,11 +1205,8 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                     count: d.comments.len(),
                 })
             } else {
-                let _ = ui.default_agent.get();
-                let default_prof = crate::sessions::default_review_profile(ui);
                 Some(HeaderReviewModel::PrIdle {
                     card_id: c.id,
-                    default_prof,
                     in_review_stage,
                 })
             }
@@ -1458,7 +1464,6 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                         stage_picker_model,
                         HeaderDensity::Full,
                     ))
-                    .child(crate::components::assignee_picker::card_header_assignee_picker(ui))
                     .child(dynamic(move || match resolved_or_merging.get()? {
                         ResolvedOrMergingModel::Resolved(tip) => {
                             let badge = status("Resolved", Tone::Success);
@@ -1522,48 +1527,55 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                     .child(dynamic(move || match review_model.get()? {
                         HeaderReviewModel::PrActive {
                             card_id,
-                            profile,
+                            bot_name,
                             started_at,
                             ..
-                        } => Some(
-                            canban_ui_kit::press_target()
-                                .h(px(26.))
-                                .px_2()
-                                .rounded(px(6.))
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .bg(SELECTED)
-                                .hover(|st| st.bg(CARD_HOVER))
-                                .focus(|st| st.border_1().border_color(ACCENT))
-                                .accessibility_label(format!("@{profile} reviewing"))
-                                .on_press(move |_: &()| {
-                                    if ui.page.get_untracked() == "card" {
-                                        crate::card::terminal::toggle(ui);
-                                    } else {
-                                        crate::terminals::open_card_quick(ui, &card_id);
-                                    }
-                                })
-                                .child(live_dot(ACCENT))
-                                .child(
-                                    label(move || {
-                                        let elapsed = started_at
-                                            .map(|t| {
-                                                format!(
-                                                    " · {}",
-                                                    crate::components::activity::compact_duration(
-                                                        ui.runtime_clock.get().saturating_sub(t)
-                                                    )
-                                                )
-                                            })
-                                            .unwrap_or_default();
-                                        format!("@{profile} reviewing{elapsed}")
+                        } => {
+                            let a11y_label = match &bot_name {
+                                Some(name) => format!("{name} reviewing"),
+                                None => "Reviewing".to_owned(),
+                            };
+                            let text_prefix = a11y_label.clone();
+                            Some(
+                                canban_ui_kit::press_target()
+                                    .h(px(26.))
+                                    .px_2()
+                                    .rounded(px(6.))
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .bg(SELECTED)
+                                    .hover(|st| st.bg(CARD_HOVER))
+                                    .focus(|st| st.border_1().border_color(ACCENT))
+                                    .accessibility_label(a11y_label)
+                                    .on_press(move |_: &()| {
+                                        if ui.page.get_untracked() == "card" {
+                                            crate::card::terminal::toggle(ui);
+                                        } else {
+                                            crate::terminals::open_card_quick(ui, &card_id);
+                                        }
                                     })
-                                    .text_size(px(11.5))
-                                    .text_color(ACCENT),
-                                )
-                                .into_element(),
-                        ),
+                                    .child(live_dot(ACCENT))
+                                    .child(
+                                        label(move || {
+                                            let elapsed = started_at
+                                                .map(|t| {
+                                                    format!(
+                                                        " · {}",
+                                                        crate::components::activity::compact_duration(
+                                                            ui.runtime_clock.get().saturating_sub(t)
+                                                        )
+                                                    )
+                                                })
+                                                .unwrap_or_default();
+                                            format!("{text_prefix}{elapsed}")
+                                        })
+                                        .text_size(px(11.5))
+                                        .text_color(ACCENT),
+                                    )
+                                    .into_element(),
+                            )
+                        }
                         HeaderReviewModel::PrDraft { card_id, .. } => Some(
                             compact_action(
                                 move || {
@@ -1581,17 +1593,13 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                             .disabled(move || ui.is_method_pending("review.run_agent"))
                             .into_element(),
                         ),
-                        HeaderReviewModel::PrIdle {
-                            card_id,
-                            default_prof,
-                            ..
-                        } => Some(
+                        HeaderReviewModel::PrIdle { card_id, .. } => Some(
                             compact_action(
                                 move || {
                                     if ui.is_method_pending("review.run_agent") {
-                                        format!("Starting @{default_prof}…")
+                                        "Starting…"
                                     } else {
-                                        format!("Agent Review (@{default_prof})")
+                                        "Agent Review"
                                     }
                                 },
                                 Variant::Secondary,
@@ -1937,11 +1945,11 @@ mod tests {
         assert_eq!(advance_tooltip("QA", None, false), "Move to QA");
         let auto = canban_workflow_engine::source::ColumnAutomation {
             label: "Auto develop".into(),
-            tooltip: "Development (development.yaml)\n• Runs @developer".into(),
+            tooltip: "Development (development.yaml)\n• Runs default runtime".into(),
         };
         assert_eq!(
             advance_tooltip("Develop", Some(&auto), true),
-            "Move to Develop · ⚡ Auto develop\n\nDevelopment (development.yaml)\n• Runs @developer\n\nA workflow run is currently active on this Card."
+            "Move to Develop · ⚡ Auto develop\n\nDevelopment (development.yaml)\n• Runs default runtime\n\nA workflow run is currently active on this Card."
         );
     }
 }

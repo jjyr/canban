@@ -2613,10 +2613,15 @@ fn render_diff_line_row(
     // Render existing remote GitHub PR review comments on this exact line
     if let Some(line_threads) = threads_by_line.get(&(comment_line, comment_side)) {
         for &rt in line_threads {
-            let author = rt["user"]["login"]
+            let author_opt = rt["user"]["login"]
                 .as_str()
-                .unwrap_or("reviewer")
-                .to_owned();
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let author = author_opt.unwrap_or("GitHub user").to_owned();
+            let author_display = match author_opt {
+                Some(login) => format!("@{login}"),
+                None => "GitHub user".to_owned(),
+            };
             let cid = rt["id"].as_u64().unwrap_or(0);
             let web_url = crate::github::comment_web_url(rt, ctx.pr_base_url.as_deref(), "threads");
             let is_own = cid > 0
@@ -2636,7 +2641,7 @@ fn render_diff_line_row(
                 .gap_2()
                 .child(icon(Icon::GitHub).w(px(12.)).h(px(12.)))
                 .child(
-                    label(format!("@{author}"))
+                    label(author_display)
                         .text_size(px(11.5))
                         .font_weight(FontWeight::SEMIBOLD),
                 )

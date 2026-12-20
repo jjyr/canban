@@ -192,36 +192,45 @@ pub fn start_agent_review(
     profile_id: Option<String>,
     focus: Option<String>,
 ) {
-    let profile = profile_id
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| {
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                crate::sessions::default_review_profile(ui)
+    let explicit = profile_id
+        .map(|s| s.trim().trim_start_matches('@').to_owned())
+        .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s));
+    let notify_label = match explicit.as_deref() {
+        Some(id) => ui
+            .bots
+            .with_untracked(|bots| crate::sessions::bot_or_runtime_label(bots, id)),
+        None => {
+            let def = crate::sessions::default_profile(ui);
+            if def.is_empty() {
+                "Agent".to_owned()
+            } else {
+                crate::sessions::runtime_display_label(&def)
             }
-            #[cfg(target_arch = "wasm32")]
-            {
-                ui.default_agent.get_untracked()
-            }
-        });
+        }
+    };
     if !ui.has_rpc_dispatcher() {
-        ui.notify(format!(
-            "Gallery preview · started Agent review (@{profile})"
-        ));
+        ui.notify(format!("Gallery preview · started {notify_label} review"));
         return;
     }
     let mut payload = json!({
         "card_id": card_id,
-        "profile_id": profile,
         "request_key": canban_types::id(),
     });
+    if let Some(target) = explicit {
+        let is_bot = ui
+            .bots
+            .with_untracked(|bots| bots.iter().any(|b| b.id == target || b.slug == target));
+        if is_bot {
+            payload["bot_id"] = json!(target);
+        } else {
+            payload["runtime_id"] = json!(target);
+        }
+    }
     if let Some(f) = focus.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
         payload["focus"] = json!(f);
     }
-    let notify_profile = profile;
     dispatch_then(ui, "review.run_agent", payload, move |_| {
-        ui.notify(format!("Started Agent PR review (@{notify_profile})"));
+        ui.notify(format!("Started PR review ({notify_label})"));
     });
 }
 

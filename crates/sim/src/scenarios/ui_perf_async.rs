@@ -1245,7 +1245,6 @@ fn build_optimistic_fixture(now_ms: u64) -> Snapshot {
         c.project_id = "proj-1".into();
         c.title = title.into();
         c.stage = "todo".into();
-        c.assignee = None;
         c.archived_at = None;
         c.removed_at = None;
         c.hold_auto_merge = false;
@@ -1540,13 +1539,6 @@ fn assert_in_flight_kind_projected(
                 .is_some_and(|c| c.hold_auto_merge == *hold),
             "[{phase}] card.hold_auto_merge not optimistically projected"
         ),
-        InFlightMutationKind::CardAssign { assignee } => ensure!(
-            snap.cards
-                .iter()
-                .find(|c| c.id == entity_id)
-                .is_some_and(|c| c.assignee == *assignee),
-            "[{phase}] card.assign not optimistically projected"
-        ),
         InFlightMutationKind::ThreadArchive { archived } => ensure!(
             snap.chat_threads
                 .iter()
@@ -1818,12 +1810,6 @@ fn optimistic_ux_and_desktop_invariants(
             InFlightMutationKind::CardHoldAutoMerge { hold: true },
         ),
         (
-            "card-opt-assign",
-            InFlightMutationKind::CardAssign {
-                assignee: Some("alice".into()),
-            },
-        ),
-        (
             "thread-opt-archive",
             InFlightMutationKind::ThreadArchive { archived: true },
         ),
@@ -2045,16 +2031,6 @@ fn optimistic_ux_and_desktop_invariants(
         held_card.hold_auto_merge = true;
         held_card.revision += 1;
         ui.record_committed_write("card.hold_auto_merge", &json!(held_card), "local");
-
-        let mut assigned_card = base_for_receipts
-            .cards
-            .iter()
-            .find(|c| c.id == "card-opt-assign")
-            .unwrap()
-            .clone();
-        assigned_card.assignee = Some("alice".into());
-        assigned_card.revision += 1;
-        ui.record_committed_write("card.update", &json!(assigned_card), "local");
 
         let mut archived_thread = base_for_receipts
             .chat_threads
@@ -2404,16 +2380,6 @@ fn optimistic_ux_and_desktop_invariants(
         c.revision += 1;
         mirror_cw.record("card.hold_auto_merge", &json!(c), "local");
 
-        let mut c = b
-            .cards
-            .iter()
-            .find(|c| c.id == "card-opt-assign")
-            .unwrap()
-            .clone();
-        c.assignee = Some("alice".into());
-        c.revision += 1;
-        mirror_cw.record("card.update", &json!(c), "local");
-
         let mut t = b
             .chat_threads
             .iter()
@@ -2562,9 +2528,9 @@ fn optimistic_ux_and_desktop_invariants(
     if let Some(c) = post_converged
         .cards
         .iter_mut()
-        .find(|c| c.id == "card-opt-assign")
+        .find(|c| c.id == "card-opt-hold")
     {
-        c.assignee = Some("bob".into());
+        c.title = "Server Post-Converge Card Title".into();
         c.revision += 1;
     }
     s.act(move |ui| ui.accept_snapshot(post_converged))?;
@@ -2581,8 +2547,8 @@ fn optimistic_ux_and_desktop_invariants(
         snap_post_converged
             .cards
             .iter()
-            .find(|c| c.id == "card-opt-assign")
-            .is_some_and(|c| c.assignee.as_deref() == Some("bob")),
+            .find(|c| c.id == "card-opt-hold")
+            .is_some_and(|c| c.title == "Server Post-Converge Card Title"),
         "drained CommittedWrites clobbered subsequent server card update"
     );
 

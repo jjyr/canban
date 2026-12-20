@@ -458,7 +458,7 @@ impl Ops {
 
     /// Integrates the reviewed Card worktree into `target` using `strategy` (`rebase`, `squash`,
     /// or forward `merge`). Any conflict or integration failure leaves `source` untouched and
-    /// returns a typed [`DeliveryError::Conflict`] so Queue Merge routes through `@merger`.
+    /// returns a typed [`DeliveryError::Conflict`] so Queue Merge routes through the conflict resolution Agent.
     #[allow(
         clippy::too_many_arguments,
         reason = "Delivery operation threads preview token, strategy, and explicit customization state"
@@ -607,7 +607,7 @@ impl Ops {
                     let (merged_tree, second_parent) = if target_is_ancestor {
                         let tree =
                             self.r_text(cwd, &["rev-parse", &format!("{card_head}^{{tree}}")])?;
-                        // If `@merger` resolved conflicts via a reverse merge commit `[card_prev, target_head]`,
+                        // If the conflict resolution Agent resolved conflicts via a reverse merge commit `[card_prev, target_head]`,
                         // peel `card_prev` as the second parent so `target_branch` gets a clean forward merge
                         // without a redundant reverse merge in its graph.
                         let second = self
@@ -707,7 +707,7 @@ impl Ops {
         if files.is_empty() {
             // If rebase failed without leaving index conflict markers, abort any half-started
             // rebase so the Card worktree stays on its branch, and extract any conflicted paths
-            // from `merge-tree` for `@merger`.
+            // from `merge-tree` for the conflict resolution Agent.
             if self.in_rebase(cwd).unwrap_or(false) {
                 let _ = self.git(cwd, &["rebase", "--abort"]);
             }
@@ -777,7 +777,7 @@ impl Ops {
                 .context("Git merge-tree returned an empty tree OID")?;
             return Ok(tree.to_owned());
         }
-        // Materialize the conflict inside the Card worktree so `@merger` (and `review_preview` /
+        // Materialize the conflict inside the Card worktree so the conflict resolution Agent (and `review_preview` /
         // `pending_merge_conflict`) sees live conflict markers while `source` remains untouched.
         let integrate = self.git(cwd, &["merge", "--no-commit", "--no-ff", target_head])?;
         let detail = format!(
@@ -1232,7 +1232,7 @@ mod tests {
             None
         );
 
-        // Simulate `@merger` resolving and finishing rebase.
+        // Simulate the conflict resolution Agent resolving and finishing rebase.
         fs::write(f.cwd().join("seed"), "main + card edit\n").unwrap();
         checked(f.cwd(), &["add", "seed"]).unwrap();
         checked(f.cwd(), &["rebase", "--continue"]).unwrap();
@@ -1296,10 +1296,10 @@ mod tests {
                 .pending_merge_conflict(&f.project, &f.card, None)
                 .unwrap()
                 .is_some(),
-            "squash conflict must materialize MERGE_HEAD in Card worktree for @merger"
+            "squash conflict must materialize MERGE_HEAD in Card worktree for conflict resolution Agent"
         );
 
-        // `@merger` resolves the conflict in the Card worktree.
+        // The conflict resolution Agent resolves the conflict in the Card worktree.
         fs::write(f.cwd().join("seed"), "resolved seed\n").unwrap();
         checked(f.cwd(), &["add", "seed"]).unwrap();
         checked(

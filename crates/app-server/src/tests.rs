@@ -226,7 +226,7 @@ fn agent_callbacks_cannot_install_desktop_updates() {
     let error = app
         .call(
             "update.install",
-            json!({"execution":{"agent":true,"profile_id":"developer"}}),
+            json!({"execution":{"agent":true,"profile_id":"codex"}}),
         )
         .unwrap_err();
     assert!(error.to_string().contains("explicit user action"));
@@ -329,11 +329,25 @@ fn short_ids_card_number_paths_and_legacy_alias_resolution() {
     );
 
     // Prefix + name + legacy id_migrations lookup.
+    // Under Option 1, comment.add no longer creates Question rows; seed a legacy row directly.
     let old_pid = format!("{}000000000000000000000000", p.id);
     let old_cid = format!("{}111111111111111111111111", c.id);
     let old_qid = "22223333444455556666777788889999";
-    let real_qid = snap.questions[0].id.clone();
+    let real_qid = format!("legacy-q:{}", c.id);
     app.store.lock().unwrap().write(|db| {
+        db.save(&Question {
+            id: real_qid.clone(),
+            project_id: p.id.clone(),
+            card_id: c.id.clone(),
+            profile_id: profile.id.clone(),
+            comment_id: "legacy-comment".into(),
+            body: "quick question".into(),
+            terminal_id: None,
+            state: "pending".into(),
+            error: None,
+            reply_path: None,
+            created_at: app.now_ms(),
+        })?;
         db.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS id_migrations(kind TEXT NOT NULL, old_id TEXT NOT NULL, new_id TEXT NOT NULL, PRIMARY KEY(kind, old_id));",
         )?;
@@ -593,15 +607,8 @@ fn pr_card_worktree_tracks_pr_branch_and_review_drafts_roundtrip_with_fallback()
         }),
     );
 
-    // Disable @reviewer to verify fallback to default_agent when running Agent Review.
-    let mut cfg = app.config();
-    for prof in &mut cfg.runtimes {
-        if prof.id == "reviewer" {
-            prof.enabled = false;
-        }
-    }
-    *app.config.write().unwrap() = cfg;
-
+    // Verify fallback to host default runtime when running Agent Review with no explicit target.
+    let expected_default = app.default_acp_agent();
     let queued = app
         .call(
             "review.run_agent",
@@ -609,7 +616,7 @@ fn pr_card_worktree_tracks_pr_branch_and_review_drafts_roundtrip_with_fallback()
         )
         .unwrap();
     assert_eq!(queued["state"], "queued");
-    assert_eq!(queued["profile_id"], "developer");
+    assert_eq!(queued["profile_id"], expected_default);
     assert_eq!(queued["card_record"]["id"], c.id);
     assert_eq!(queued["terminal"]["id"], queued["terminal_id"]);
 
@@ -631,7 +638,7 @@ fn pr_card_worktree_tracks_pr_branch_and_review_drafts_roundtrip_with_fallback()
             "review.draft.set",
             json!({
                 "card_id": c.id,
-                "profile_id": "developer",
+                "runtime_id": "codex",
                 "summary": "Check edge case in pr_code.",
                 "verdict": "request_changes",
                 "comments": [
@@ -655,7 +662,7 @@ fn pr_card_worktree_tracks_pr_branch_and_review_drafts_roundtrip_with_fallback()
     assert_eq!(snap.review_drafts.len(), 1);
     assert_eq!(
         snap.review_drafts[0].comments[0].author.as_deref(),
-        Some("@developer")
+        Some("Codex")
     );
 
     // Clearing draft on PR publish removes it from Snapshot.

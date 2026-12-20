@@ -256,10 +256,10 @@ pub fn capture_with_durability(
         prompt.push('\n');
     }
     if run.profile.role_instruction.trim().is_empty() {
-        prompt.push_str(&format!("\n## Role: @{}\n", run.profile.id));
+        prompt.push_str(&format!("\n## Role: {}\n", run.profile.id));
     } else {
         prompt.push_str(&format!(
-            "\n## Role (@{})\n{}\n",
+            "\n## Role ({})\n{}\n",
             run.profile.id,
             run.profile.role_instruction.trim()
         ));
@@ -284,7 +284,7 @@ pub fn capture_with_durability(
             let actor = c
                 .actor
                 .strip_prefix("agent:")
-                .map(|a| format!("@{a}"))
+                .map(str::to_owned)
                 .unwrap_or_else(|| c.actor.clone());
             prompt.push_str(&format!("- **{actor}**: {}\n", c.message.trim()));
         }
@@ -323,12 +323,12 @@ pub fn capture_with_durability(
             };
             if let Some(rel) = &r.path {
                 prompt.push_str(&format!(
-                    "- @{role} ({}): {summary} — file: {}\n",
+                    "- {role} ({}): {summary} — file: {}\n",
                     r.state,
                     home.join(rel).display()
                 ));
             } else {
-                prompt.push_str(&format!("- @{role} ({}): {summary}\n", r.state));
+                prompt.push_str(&format!("- {role} ({}): {summary}\n", r.state));
             }
         }
     }

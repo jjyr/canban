@@ -119,30 +119,14 @@ fn validate_profile_id(id: &str) -> Result<()> {
     Ok(())
 }
 
-fn default_role_instruction(id: &str) -> &'static str {
-    match id {
-        "planner" => include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../prompts/profiles/role_planner.txt"
-        ))
-        .trim_end(),
-        "developer" => include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../prompts/profiles/role_developer.txt"
-        ))
-        .trim_end(),
-        "reviewer" => include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../prompts/profiles/role_reviewer.txt"
-        ))
-        .trim_end(),
-        "merger" => include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../prompts/profiles/role_merger.txt"
-        ))
-        .trim_end(),
-        _ => "",
+fn default_acp_agent_is_valid(runtimes: &[RuntimeConfig], id: &str) -> bool {
+    if id.is_empty() || canban_types::is_legacy_role_id(id) {
+        return false;
     }
+    if let Some(rt) = runtimes.iter().find(|x| x.id == id && !x.is_identity()) {
+        return rt.enabled;
+    }
+    canban_runtimes::AcpBackendKind::parse(id).is_some()
 }
 
 fn parse_orchestrator_param(val: &Value) -> Result<Option<canban_types::OrchestratorConfig>> {
@@ -589,15 +573,14 @@ impl AppServer {
     }
 
     /// Onboarding / Re-run Agent Setup wizard (`agent.setup`).
-    /// Atomically updates enabled direct agents, assigns backing engines to
-    /// `@planner`, `@developer`, `@reviewer` (creating missing built-in identities),
-    /// preserves any user custom identities and custom role instructions, and marks `onboarded = true`.
+    /// Atomically updates enabled direct runtimes, persists `default_acp_agent` /
+    /// `default_agent`, strips legacy built-in role identities, and marks `onboarded = true`.
     pub(super) fn agent_setup(&self, p: Value) -> Result<Value> {
         let mut raw = self.load_unmigrated_config()?;
         let enabled_ids: BTreeSet<String> = strings(&p, "enabled_agents").into_iter().collect();
         ensure!(
             !enabled_ids.is_empty(),
-            "Select at least one enabled Agent to continue"
+            "Select at least one enabled runtime to continue"
         );
         let default_engine = p["default_engine"]
             .as_str()
@@ -607,31 +590,28 @@ impl AppServer {
             .unwrap_or_else(|| enabled_ids.iter().next().cloned().unwrap());
         ensure!(
             enabled_ids.contains(&default_engine),
-            "Primary Agent '{default_engine}' must be enabled"
+            "Primary runtime '{default_engine}' must be enabled"
+        );
+        ensure!(
+            !canban_types::is_legacy_role_id(&default_engine),
+            "Legacy role identity '{default_engine}' is no longer supported; select a runtime"
         );
 
-        let identity_engines: BTreeMap<String, String> = p["identity_engines"]
-            .as_object()
-            .map(|obj| {
-                obj.iter()
-                    .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.trim().to_owned())))
-                    .filter(|(_, v)| !v.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        // 1. Update existing non-identity profiles' `enabled` flag.
+        // Strip legacy role identities and update existing direct runtimes' `enabled` flag.
+        raw.runtimes.retain(|prof| !prof.is_identity());
         for prof in &mut raw.runtimes {
-            if !prof.is_identity() {
-                prof.enabled = enabled_ids.contains(&prof.id);
-            }
+            prof.enabled = enabled_ids.contains(&prof.id);
         }
 
-        // 2. Ensure every newly enabled agent exists in `raw.runtimes`.
+        // Ensure every newly enabled runtime exists in `raw.runtimes`.
         let catalog = canban_runtimes::builtin_catalog();
         let presets = canban_runtimes::presets(&self.home).unwrap_or_default();
         for agent_id in &enabled_ids {
             validate_profile_id(agent_id)?;
+            ensure!(
+                !canban_types::is_legacy_role_id(agent_id),
+                "Legacy role identity '{agent_id}' is no longer supported; select a runtime"
+            );
             if let Some(existing) = raw
                 .runtimes
                 .iter_mut()
@@ -639,13 +619,6 @@ impl AppServer {
             {
                 existing.enabled = true;
                 continue;
-            }
-            if raw
-                .runtimes
-                .iter()
-                .any(|prof| prof.id == *agent_id && prof.is_identity())
-            {
-                bail!("@{agent_id} is already used as a role identity");
             }
             if let Some(entry) = catalog.iter().find(|e| e.id == *agent_id) {
                 raw.runtimes.push(RuntimeConfig {
@@ -668,114 +641,32 @@ impl AppServer {
                 raw.runtimes
                     .push(canban_runtimes::herdr_template_runtime(tpl));
             } else {
-                bail!("Unknown Agent '{agent_id}'");
+                bail!("Unknown runtime '{agent_id}'");
             }
         }
 
-        // 3. Ensure built-in semantic identities (`developer`, `reviewer`, `planner`, `merger`) exist and use selected engines.
-        for role_id in ["developer", "reviewer", "planner", "merger"] {
-            let chosen_engine = identity_engines
-                .get(role_id)
-                .cloned()
-                .unwrap_or_else(|| default_engine.clone());
-            ensure!(
-                enabled_ids.contains(&chosen_engine),
-                "Identity @{role_id} cannot use disabled Agent '{chosen_engine}'"
-            );
-            let preset_ref = raw
-                .runtimes
-                .iter()
-                .find(|prof| prof.id == chosen_engine && !prof.is_identity())
-                .and_then(|prof| prof.preset.clone())
-                .unwrap_or(chosen_engine);
-            if let Some(existing) = raw.runtimes.iter_mut().find(|prof| prof.id == role_id) {
-                let engine_changed = existing.preset.as_deref() != Some(preset_ref.as_str());
-                existing.identity = true;
-                existing.enabled = true;
-                existing.preset = Some(preset_ref);
-                existing.argv = None;
-                existing.resume_argv = None;
-                existing.exit = None;
-                existing.session_instruction = None;
-                if engine_changed {
-                    existing.model = None;
-                    existing.effort = None;
-                    existing.orchestrator = None;
-                }
-                if existing.role_instruction.trim().is_empty() {
-                    existing.role_instruction = default_role_instruction(role_id).into();
-                }
-            } else {
-                raw.runtimes.push(RuntimeConfig {
-                    id: role_id.into(),
-                    name: None,
-                    enabled: true,
-                    identity: true,
-                    preset: Some(preset_ref),
-                    role_instruction: default_role_instruction(role_id).into(),
-                    ..Default::default()
-                });
-            }
-        }
-
-        // Also update any custom identities explicitly listed in `identity_engines`.
-        for (role_id, engine_id) in &identity_engines {
-            if matches!(
-                role_id.as_str(),
-                "developer" | "reviewer" | "planner" | "merger"
-            ) {
-                continue;
-            }
-            let preset_ref = raw
-                .runtimes
-                .iter()
-                .find(|prof| prof.id == *engine_id && !prof.is_identity())
-                .and_then(|prof| prof.preset.clone())
-                .unwrap_or_else(|| engine_id.clone());
-            if let Some(existing) = raw
-                .runtimes
-                .iter_mut()
-                .find(|prof| prof.id == *role_id && prof.is_identity())
-            {
-                ensure!(
-                    enabled_ids.contains(engine_id),
-                    "Identity @{role_id} cannot use disabled Agent '{engine_id}'"
-                );
-                let engine_changed = existing.preset.as_deref() != Some(preset_ref.as_str());
-                existing.preset = Some(preset_ref);
-                existing.argv = None;
-                existing.resume_argv = None;
-                existing.exit = None;
-                existing.session_instruction = None;
-                if engine_changed {
-                    existing.model = None;
-                    existing.effort = None;
-                    existing.orchestrator = None;
-                }
-            }
-        }
-
-        if let Some(def) = p["default_agent"]
+        let chosen_default = if let Some(explicit_def) = p["default_agent"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            raw.default_agent = def.to_owned();
-        } else if !raw.onboarded
-            || !raw
-                .runtimes
-                .iter()
-                .any(|prof| prof.id == raw.default_agent && prof.enabled && prof.is_identity())
-        {
-            raw.default_agent = "developer".into();
-        }
+            ensure!(
+                !canban_types::is_legacy_role_id(explicit_def),
+                "Legacy role identity '{explicit_def}' is no longer supported; select a runtime"
+            );
+            explicit_def.to_owned()
+        } else {
+            default_engine.clone()
+        };
+        raw.default_acp_agent = Some(chosen_default.clone());
+        raw.default_agent = chosen_default;
         raw.onboarded = true;
 
         let resolved = self.save_raw_config(raw)?;
         Ok(serde_json::to_value(resolved)?)
     }
 
-    /// Fine-grained Global Agent & Identity mutations (`config.agents.save`).
+    /// Fine-grained Global Runtime mutations (`config.agents.save`).
     pub(super) fn save_agents_config(&self, p: Value) -> Result<Value> {
         let mut raw = self.load_unmigrated_config()?;
         let op = p["op"].as_str().unwrap_or("save");
@@ -787,23 +678,32 @@ impl AppServer {
                 raw.terminal_env_mode = mode;
             }
             "set_default" => {
-                let target = strp(&p, "default_agent")?.trim();
+                let target = strp(&p, "default_agent")?.trim().trim_start_matches('@');
+                ensure!(
+                    !canban_types::is_legacy_role_id(target),
+                    "Legacy role identity '{target}' is no longer supported; pick a runtime"
+                );
                 let prof = raw
                     .runtimes
                     .iter()
-                    .find(|x| x.id == target)
-                    .with_context(|| format!("Unknown profile @{target}"))?;
+                    .find(|x| x.id == target && !x.is_identity())
+                    .with_context(|| format!("Unknown runtime '{target}'"))?;
                 ensure!(
                     prof.enabled,
-                    "Enable @{target} before setting it as default"
+                    "Enable '{target}' before setting it as default"
                 );
+                raw.default_acp_agent = Some(target.to_owned());
                 raw.default_agent = target.to_owned();
             }
             "toggle_agent" => {
                 let target = strp(&p, "id")?.trim();
                 validate_profile_id(target)?;
                 let enabled = p["enabled"].as_bool().unwrap_or(true);
-                if let Some(existing) = raw.runtimes.iter_mut().find(|x| x.id == target) {
+                if let Some(existing) = raw
+                    .runtimes
+                    .iter_mut()
+                    .find(|x| x.id == target && !x.is_identity())
+                {
                     existing.enabled = enabled;
                 } else if enabled {
                     let catalog = canban_runtimes::builtin_catalog();
@@ -829,28 +729,44 @@ impl AppServer {
                         raw.runtimes
                             .push(canban_runtimes::herdr_template_runtime(tpl));
                     } else {
-                        bail!("Unknown Agent '{target}'");
+                        bail!("Unknown runtime '{target}'");
                     }
                 }
-                if !raw
+                let default_valid = raw
                     .runtimes
                     .iter()
-                    .any(|x| x.id == raw.default_agent && x.enabled)
-                    && let Some(fallback) = raw
-                        .runtimes
-                        .iter()
-                        .find(|x| x.id == "developer" && x.enabled)
-                        .or_else(|| raw.runtimes.iter().find(|x| x.enabled))
-                {
-                    raw.default_agent = fallback.id.clone();
+                    .any(|x| x.id == raw.default_agent && x.enabled && !x.is_identity());
+                let acp_valid = raw
+                    .default_acp_agent
+                    .as_deref()
+                    .is_some_and(|id| default_acp_agent_is_valid(&raw.runtimes, id));
+                if !default_valid || !acp_valid {
+                    if let Some(fallback) =
+                        raw.runtimes.iter().find(|x| x.enabled && !x.is_identity())
+                    {
+                        if !default_valid {
+                            raw.default_agent = fallback.id.clone();
+                        }
+                        if !acp_valid {
+                            raw.default_acp_agent = Some(fallback.id.clone());
+                        }
+                    } else {
+                        if !default_valid {
+                            raw.default_agent.clear();
+                        }
+                        if !acp_valid {
+                            raw.default_acp_agent = None;
+                        }
+                    }
                 }
             }
             "upsert_custom_agent" => {
                 let id = strp(&p, "id")?.trim();
                 validate_profile_id(id)?;
-                if raw.runtimes.iter().any(|x| x.id == id && x.is_identity()) {
-                    bail!("@{id} is already used as a role identity");
-                }
+                ensure!(
+                    !canban_types::is_legacy_role_id(id),
+                    "Legacy role identity '{id}' is no longer supported; choose another runtime ID"
+                );
                 let argv = strings(&p, "argv");
                 let template = p["herdr_template"]
                     .as_str()
@@ -975,7 +891,7 @@ impl AppServer {
                             ..Default::default()
                         });
                     } else {
-                        bail!("Unknown profile @{id}");
+                        bail!("Unknown runtime '{id}'");
                     }
                 }
                 let supports_orch = raw
@@ -991,7 +907,7 @@ impl AppServer {
                     .runtimes
                     .iter_mut()
                     .find(|x| x.id == id)
-                    .with_context(|| format!("Unknown profile @{id}"))?;
+                    .with_context(|| format!("Unknown runtime '{id}'"))?;
                 if p.get("model").is_some() {
                     let next_model = p["model"]
                         .as_str()
@@ -1065,7 +981,7 @@ impl AppServer {
                     if argv_val.is_null() {
                         ensure!(
                             preset_default_argv.is_some(),
-                            "Custom CLI Agent @{id} has no preset default command to reset to"
+                            "Custom CLI runtime '{id}' has no preset default command to reset to"
                         );
                         prof.argv = None;
                     } else {
@@ -1085,166 +1001,13 @@ impl AppServer {
                 }
             }
             "upsert_identity" => {
-                let id = strp(&p, "id")?.trim().trim_start_matches('@');
-                validate_profile_id(id)?;
-                if raw.runtimes.iter().any(|x| x.id == id && !x.is_identity()) {
-                    bail!("@{id} is already registered as a direct CLI Agent");
-                }
-                let engine = strp(&p, "engine")?.trim();
-                ensure!(!engine.is_empty(), "Backing Agent is required for @{id}");
-                let role_instruction = p["role_instruction"]
-                    .as_str()
-                    .map(str::trim)
-                    .unwrap_or("")
-                    .to_owned();
-                let enabled = p["enabled"].as_bool().unwrap_or(true);
-                let display = p["name"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let explicit_model = p.get("model").map(|v| {
-                    v.as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                });
-                let explicit_effort = p.get("effort").map(|v| {
-                    v.as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                });
-                let explicit_orch = p
-                    .get("orchestrator")
-                    .map(parse_orchestrator_param)
-                    .transpose()?;
-                // Ensure the chosen engine is resolved / present if built-in
-                let catalog = canban_runtimes::builtin_catalog();
-                if !raw
-                    .runtimes
-                    .iter()
-                    .any(|x| x.id == engine && !x.is_identity())
-                    && let Some(entry) = catalog.iter().find(|e| e.id == engine)
-                {
-                    raw.runtimes.push(RuntimeConfig {
-                        id: entry.id.clone(),
-                        name: Some(entry.display_name.clone()),
-                        enabled: true,
-                        identity: false,
-                        preset: Some(entry.id.clone()),
-                        ..Default::default()
-                    });
-                }
-                let preset_ref = raw
-                    .runtimes
-                    .iter()
-                    .find(|x| x.id == engine && !x.is_identity())
-                    .and_then(|x| x.preset.clone())
-                    .unwrap_or_else(|| engine.to_owned());
-                let supports_orch = preset_ref == "agy"
-                    || raw
-                        .runtimes
-                        .iter()
-                        .any(|x| x.id == engine && !x.is_identity() && x.is_agy());
-                if explicit_model
-                    .as_ref()
-                    .and_then(|m| m.as_deref())
-                    .is_some_and(canban_types::is_orchestrator_model_id)
-                    || explicit_orch.as_ref().is_some_and(Option::is_some)
-                {
-                    ensure!(
-                        supports_orch,
-                        "Orchestrator mode is only supported by Antigravity (agy)"
-                    );
-                }
-                if let Some(existing) = raw.runtimes.iter_mut().find(|x| x.id == id) {
-                    let engine_changed = existing.preset.as_deref() != Some(preset_ref.as_str());
-                    existing.identity = true;
-                    existing.enabled = enabled;
-                    if display.is_some() {
-                        existing.name = display;
-                    }
-                    existing.preset = Some(preset_ref);
-                    existing.argv = None;
-                    existing.resume_argv = None;
-                    existing.exit = None;
-                    existing.session_instruction = None;
-                    if let Some(m) = explicit_model {
-                        existing.model = m;
-                    } else if engine_changed {
-                        existing.model = None;
-                    }
-                    if let Some(e) = explicit_effort {
-                        existing.effort = e;
-                    } else if engine_changed {
-                        existing.effort = None;
-                    }
-                    if let Some(o) = explicit_orch {
-                        existing.orchestrator = o;
-                    } else if engine_changed {
-                        existing.orchestrator = None;
-                    }
-                    if let Some(m) = existing.model.as_deref()
-                        && canban_types::is_orchestrator_model_id(m)
-                    {
-                        if let Some(legacy) = canban_types::legacy_agy_orchestrator_preset(m)
-                            && existing.orchestrator.is_none()
-                        {
-                            existing.orchestrator = Some(legacy);
-                        }
-                        existing.model = Some(canban_types::ORCHESTRATOR_MODEL_ID.to_owned());
-                        existing.effort = None;
-                    } else if existing.model.is_some() || !supports_orch {
-                        existing.orchestrator = None;
-                    }
-                    if p.get("role_instruction").is_some() {
-                        existing.role_instruction = role_instruction;
-                    }
-                } else {
-                    let mut created_model = explicit_model.flatten();
-                    let mut created_effort = explicit_effort.flatten();
-                    let mut created_orch = explicit_orch.flatten();
-                    if let Some(m) = created_model.as_deref()
-                        && canban_types::is_orchestrator_model_id(m)
-                    {
-                        if let Some(legacy) = canban_types::legacy_agy_orchestrator_preset(m)
-                            && created_orch.is_none()
-                        {
-                            created_orch = Some(legacy);
-                        }
-                        created_model = Some(canban_types::ORCHESTRATOR_MODEL_ID.to_owned());
-                        created_effort = None;
-                    } else if created_model.is_some() || !supports_orch {
-                        created_orch = None;
-                    }
-                    raw.runtimes.push(RuntimeConfig {
-                        id: id.to_owned(),
-                        name: display,
-                        enabled,
-                        identity: true,
-                        preset: Some(preset_ref),
-                        model: created_model,
-                        effort: created_effort,
-                        orchestrator: created_orch,
-                        role_instruction: if role_instruction.is_empty() {
-                            format!("You are the Card's {id} Agent.")
-                        } else {
-                            role_instruction
-                        },
-                        ..Default::default()
-                    });
-                }
+                bail!("Role identities are no longer supported; create a Bot instead");
             }
             "delete_profile" => {
                 let id = strp(&p, "id")?.trim();
-                ensure!(
-                    !matches!(id, "developer" | "reviewer" | "planner" | "merger"),
-                    "Built-in identity @{id} cannot be deleted; disable it or change its backing Agent instead"
-                );
                 let before = raw.runtimes.len();
                 raw.runtimes.retain(|x| x.id != id);
-                ensure!(raw.runtimes.len() < before, "Runtime @{id} not found");
+                ensure!(raw.runtimes.len() < before, "Runtime '{id}' not found");
                 {
                     let mut store = self.store.lock().unwrap();
                     store.write(|db| {
@@ -1255,42 +1018,58 @@ impl AppServer {
                         )
                     })?;
                 }
+                let fallback_id = raw
+                    .runtimes
+                    .iter()
+                    .find(|x| x.enabled && !x.is_identity())
+                    .map(|x| x.id.clone());
                 if raw.default_agent == id {
-                    raw.default_agent = raw
-                        .runtimes
-                        .iter()
-                        .find(|x| x.id == "developer" && x.enabled)
-                        .or_else(|| raw.runtimes.iter().find(|x| x.enabled))
-                        .map(|x| x.id.clone())
-                        .unwrap_or_else(|| "developer".into());
+                    raw.default_agent = fallback_id.clone().unwrap_or_default();
+                }
+                if raw.default_acp_agent.as_deref() == Some(id) {
+                    raw.default_acp_agent = fallback_id;
                 }
             }
             "replace_profiles" => {
                 let incoming: Vec<RuntimeConfig> = serde_json::from_value(p["profiles"].clone())
                     .context("Invalid profiles list")?;
-                ensure!(!incoming.is_empty(), "At least one profile is required");
-                for prof in &incoming {
+                let filtered: Vec<RuntimeConfig> = incoming
+                    .into_iter()
+                    .filter(|prof| !prof.is_identity())
+                    .collect();
+                ensure!(!filtered.is_empty(), "At least one runtime is required");
+                for prof in &filtered {
                     validate_profile_id(&prof.id)?;
                 }
-                raw.runtimes = incoming;
+                raw.runtimes = filtered;
+                let fallback_id = raw
+                    .runtimes
+                    .iter()
+                    .find(|x| x.enabled)
+                    .map(|x| x.id.clone());
                 if let Some(def) = p["default_agent"]
                     .as_str()
                     .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
                     && raw.runtimes.iter().any(|x| x.id == def && x.enabled)
                 {
                     raw.default_agent = def.to_owned();
-                } else if !raw
-                    .runtimes
-                    .iter()
-                    .any(|x| x.id == raw.default_agent && x.enabled)
-                    && let Some(fallback) = raw
+                    raw.default_acp_agent = Some(def.to_owned());
+                } else {
+                    if !raw
                         .runtimes
                         .iter()
-                        .find(|x| x.id == "developer" && x.enabled)
-                        .or_else(|| raw.runtimes.iter().find(|x| x.enabled))
-                {
-                    raw.default_agent = fallback.id.clone();
+                        .any(|x| x.id == raw.default_agent && x.enabled)
+                    {
+                        raw.default_agent = fallback_id.clone().unwrap_or_default();
+                    }
+                    if !raw
+                        .default_acp_agent
+                        .as_deref()
+                        .is_some_and(|id| default_acp_agent_is_valid(&raw.runtimes, id))
+                    {
+                        raw.default_acp_agent = fallback_id;
+                    }
                 }
             }
             _ => bail!("Unsupported config.agents.save op: {op}"),
@@ -1317,9 +1096,9 @@ impl AppServer {
                 ProjectAgentOverride::from_agent(s).normalized()
             } else if target_val.is_object() {
                 serde_json::from_value(target_val.clone())
-                    .with_context(|| format!("Invalid Project override for @{role_id}"))?
+                    .with_context(|| format!("Invalid Project override for '{role_id}'"))?
             } else {
-                bail!("Invalid Project override value for @{role_id}");
+                bail!("Invalid Project override value for '{role_id}'");
             };
             if parsed.is_empty() {
                 continue;
@@ -1328,10 +1107,10 @@ impl AppServer {
                 .runtimes
                 .iter()
                 .find(|p| p.id == role_id)
-                .with_context(|| format!("Unknown identity @{role_id}"))?;
+                .with_context(|| format!("Unknown runtime '{role_id}'"))?;
             ensure!(
                 role_prof.is_identity(),
-                "Project overrides only apply to role @identities (got direct CLI Agent @{role_id})"
+                "Project overrides are no longer supported for direct runtime '{role_id}'"
             );
             let effective_is_agy = if let Some(target) = parsed.agent.as_deref() {
                 let resolved_eng =

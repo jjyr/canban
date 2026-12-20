@@ -146,8 +146,14 @@ fn validate(
             }
             let flow = doc.compile()?;
             source::validate_schedules(&doc, &flow, &effective_columns)?;
-            let valid_targets = crate::sessions::valid_agent_target_ids(Some(db), config);
-            canban_workflow_engine::validate_definition(&flow, &effective_columns, &valid_targets)?;
+            let (valid_bots, valid_runtimes) =
+                crate::sessions::valid_bot_and_runtime_ids(Some(db), config);
+            canban_workflow_engine::validate_definition(
+                &flow,
+                &effective_columns,
+                &valid_bots,
+                &valid_runtimes,
+            )?;
             Ok((doc, flow))
         })()
         .with_context(|| name.clone())?;
@@ -518,9 +524,14 @@ fn validate_template_files(
             source: canonical,
         });
     }
-    let profiles = crate::sessions::valid_agent_target_ids(Some(db), config);
-    let instantiated =
-        source::instantiate_collection("templatecheck", &raw_files, &profiles, None)?;
+    let (valid_bots, valid_runtimes) = crate::sessions::valid_bot_and_runtime_ids(Some(db), config);
+    let instantiated = source::instantiate_collection(
+        "templatecheck",
+        &raw_files,
+        &valid_bots,
+        &valid_runtimes,
+        None,
+    )?;
     let mut declared_columns: Option<Vec<WorkflowColumn>> = None;
     let mut parsed_docs = Vec::with_capacity(instantiated.len());
     for file in &instantiated {
@@ -565,7 +576,12 @@ fn validate_template_files(
             }
             let flow = doc.compile()?;
             source::validate_schedules(&doc, &flow, &effective_columns)?;
-            canban_workflow_engine::validate_definition(&flow, &effective_columns, &profiles)?;
+            canban_workflow_engine::validate_definition(
+                &flow,
+                &effective_columns,
+                &valid_bots,
+                &valid_runtimes,
+            )?;
             Ok(())
         })()
         .with_context(|| name)?;
@@ -585,23 +601,33 @@ pub(super) fn initialize_new(
     explicit_workspace: Option<&WorkspaceSettings>,
     now_ms: u64,
 ) -> Result<()> {
-    let profiles = crate::sessions::valid_agent_target_ids(Some(db), config);
+    let (valid_bots, valid_runtimes) = crate::sessions::valid_bot_and_runtime_ids(Some(db), config);
     let inputs: Vec<Value> = match mode {
         NewProjectWorkflow::ExplicitYaml(yaml) => {
             vec![json!({"filename":"development.yaml","source":yaml})]
         }
-        NewProjectWorkflow::ExplicitSources(raw_files) => {
-            source::instantiate_collection(&project.id, &raw_files, &profiles, explicit_workspace)?
-                .into_iter()
-                .map(|f| json!({"filename": f.filename, "source": f.source}))
-                .collect()
-        }
+        NewProjectWorkflow::ExplicitSources(raw_files) => source::instantiate_collection(
+            &project.id,
+            &raw_files,
+            &valid_bots,
+            &valid_runtimes,
+            explicit_workspace,
+        )?
+        .into_iter()
+        .map(|f| json!({"filename": f.filename, "source": f.source}))
+        .collect(),
         NewProjectWorkflow::FromProject(source_pid) => {
             let raw_files = project_template_files(db, &source_pid)?;
-            source::instantiate_collection(&project.id, &raw_files, &profiles, explicit_workspace)?
-                .into_iter()
-                .map(|f| json!({"filename": f.filename, "source": f.source}))
-                .collect()
+            source::instantiate_collection(
+                &project.id,
+                &raw_files,
+                &valid_bots,
+                &valid_runtimes,
+                explicit_workspace,
+            )?
+            .into_iter()
+            .map(|f| json!({"filename": f.filename, "source": f.source}))
+            .collect()
         }
         NewProjectWorkflow::Default => {
             if let Ok(tpl) = db.get::<WorkflowTemplate>(DEFAULT_WORKFLOW_TEMPLATE_ID)
@@ -610,7 +636,8 @@ pub(super) fn initialize_new(
                 source::instantiate_collection(
                     &project.id,
                     &tpl.sources,
-                    &profiles,
+                    &valid_bots,
+                    &valid_runtimes,
                     explicit_workspace,
                 )?
                 .into_iter()
@@ -621,7 +648,7 @@ pub(super) fn initialize_new(
                     format!("delivery:{}", project.id),
                     project.workflow.workspace.clone(),
                 );
-                strip_unknown_agent_steps(&mut doc, &profiles);
+                strip_unknown_agent_steps(&mut doc, &valid_bots, &valid_runtimes);
                 vec![json!({"filename":"development.yaml","source":source::encode(&doc)?})]
             }
         }
@@ -630,7 +657,7 @@ pub(super) fn initialize_new(
                 format!("delivery:{}", project.id),
                 project.workflow.workspace.clone(),
             );
-            strip_unknown_agent_steps(&mut doc, &profiles);
+            strip_unknown_agent_steps(&mut doc, &valid_bots, &valid_runtimes);
             vec![json!({"filename":"development.yaml","source":source::encode(&doc)?})]
         }
     };
@@ -645,18 +672,24 @@ pub(super) fn initialize_new(
     )
 }
 
-fn strip_unknown_agent_steps(doc: &mut source::Document, profiles: &[String]) {
+fn strip_unknown_agent_steps(doc: &mut source::Document, bots: &[String], runtimes: &[String]) {
     for step in &mut doc.steps {
-        if step.uses == "agent" {
-            for key in ["default_agent", "override"] {
-                if step
-                    .with
-                    .get(key)
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|id| !profiles.iter().any(|p| p == id))
-                {
-                    step.with.remove(key);
-                }
+        if matches!(step.uses.as_str(), "agent" | "deliver") {
+            if step
+                .with
+                .get("bot")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| !bots.iter().any(|b| b == id))
+            {
+                step.with.remove("bot");
+            }
+            if step
+                .with
+                .get("runtime")
+                .and_then(|v| v.as_str())
+                .is_some_and(|id| !runtimes.iter().any(|r| r == id))
+            {
+                step.with.remove("runtime");
             }
         }
     }

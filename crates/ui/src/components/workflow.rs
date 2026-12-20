@@ -63,17 +63,13 @@ pub fn run_view(run: WorkflowRun) -> impl IntoElement {
                 .iter()
                 .any(|h| h["step"] == *id && h["event"] == "completed");
         let kind = match step {
-            WorkflowStep::Agent {
-                default_agent,
-                override_agent,
-                ..
-            } => {
-                if let Some(p) = override_agent.as_deref() {
-                    format!("Agent · @{p} (override)")
-                } else if let Some(p) = default_agent.as_deref() {
-                    format!("Agent · @{p} (or Assignee)")
+            WorkflowStep::Agent { bot, runtime, .. } => {
+                if let Some(b) = bot.as_deref() {
+                    format!("Agent · @{b}")
+                } else if let Some(rt) = runtime.as_deref() {
+                    format!("Agent · {}", crate::sessions::runtime_display_label(rt))
                 } else {
-                    "Agent · Assignee / Default".into()
+                    "Agent · Default".into()
                 }
             }
             WorkflowStep::Script { run, shell, .. } => {

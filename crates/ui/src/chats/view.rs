@@ -2902,14 +2902,10 @@ fn render_message(
             } else if state::is_main_bot_id(bare) {
                 main_name.to_owned()
             } else {
-                format!("@{bare}")
+                "Bot".to_owned()
             }
         }
-        ChatSenderKind::Agent => msg
-            .profile_id
-            .as_deref()
-            .map(|p| format!("@{p}"))
-            .unwrap_or_else(|| "Agent".to_owned()),
+        ChatSenderKind::Agent => "Task Agent".to_owned(),
         ChatSenderKind::System => "System".to_owned(),
         ChatSenderKind::External => msg
             .external_sender
@@ -3071,7 +3067,9 @@ fn render_message(
     };
 
     if is_collapsible_system_brief(&msg) {
-        return row.child(render_collapsible_system_brief(ui, &msg, &timestamp));
+        return row.child(render_collapsible_system_brief(
+            ui, &msg, &timestamp, bot_names,
+        ));
     }
 
     if msg.sender_kind == ChatSenderKind::System
@@ -3441,7 +3439,53 @@ fn extract_workflow_brief_summary(raw: &str) -> String {
     "Workflow prompt".to_owned()
 }
 
-fn render_collapsible_system_brief(ui: Ui, msg: &ChatMessage, timestamp: &str) -> View {
+fn resolve_brief_actor(
+    ui: Ui,
+    embed_start: Option<&canban_types::RichEmbed>,
+    bot_names: &BTreeMap<String, String>,
+) -> Option<String> {
+    let embed = embed_start?;
+    if let Some(bot_ref) = embed.payload["bot_id"]
+        .as_str()
+        .or_else(|| embed.payload["bot"].as_str())
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+    {
+        let bare = state::strip_host_prefix(bot_ref);
+        if let Some(name) = bot_names.get(bare) {
+            return Some(name.clone());
+        }
+        if let Some(name) = ui.snapshot.with_untracked(|s| {
+            s.bots
+                .iter()
+                .find(|b| {
+                    b.id == bot_ref
+                        || state::strip_host_prefix(&b.id) == bare
+                        || b.slug.trim() == bare
+                })
+                .map(state::bot_display_name)
+        }) {
+            return Some(name);
+        }
+    }
+    embed.payload["runtime"]
+        .as_str()
+        .or_else(|| embed.payload["runtime_id"].as_str())
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
+        .map(|s| {
+            canban_runtimes::display_name(s)
+                .map(str::to_owned)
+                .unwrap_or_else(|| s.to_owned())
+        })
+}
+
+fn render_collapsible_system_brief(
+    ui: Ui,
+    msg: &ChatMessage,
+    timestamp: &str,
+    bot_names: &BTreeMap<String, String>,
+) -> View {
     let embed_start = msg.parts.iter().find_map(|part| match part {
         ChatContentPart::RichEmbed(embed) if embed.kind.eq_ignore_ascii_case("task_step_start") => {
             Some(embed)
@@ -3498,19 +3542,7 @@ fn render_collapsible_system_brief(ui: Ui, msg: &ChatMessage, timestamp: &str) -
             })
         })
     };
-    let agent_handle = msg
-        .profile_id
-        .as_deref()
-        .or_else(|| {
-            embed_start.and_then(|e| {
-                e.payload["profile_id"]
-                    .as_str()
-                    .or_else(|| e.payload["agent"].as_str())
-            })
-        })
-        .map(|s| s.trim().trim_start_matches('@'))
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("@{s}"));
+    let agent_handle = resolve_brief_actor(ui, embed_start, bot_names);
 
     let mut meta_parts: Vec<String> = Vec::new();
     if is_worker_brief {

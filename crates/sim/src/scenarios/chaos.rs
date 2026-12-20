@@ -62,7 +62,7 @@ const WEB_CHAOS_THEMES: [&str; 6] = [
     "one-dark",
 ];
 
-const CHAOS_WORKFLOW_YAML: &str = r#"schema: 12
+const CHAOS_WORKFLOW_YAML: &str = r#"schema: 15
 id: chaos-flow
 name: Chaos Flow
 workspace:
@@ -76,7 +76,7 @@ steps:
   - id: plan
     uses: agent
     with:
-      profile: codex
+      runtime: codex
       instruction: Execute chaos step
     next: approve
   - id: approve
@@ -89,7 +89,7 @@ steps:
     uses: complete
 "#;
 
-const CHAOS_DELIVERY_WORKFLOW_YAML: &str = r#"schema: 12
+const CHAOS_DELIVERY_WORKFLOW_YAML: &str = r#"schema: 15
 id: chaos-flow
 name: Chaos Delivery Flow
 workspace:
@@ -118,7 +118,7 @@ steps:
     stage: develop
     uses: agent
     with:
-      profile: codex
+      runtime: codex
       instruction: Execute chaos step in worktree
     next: ship
   - id: ship
@@ -138,7 +138,7 @@ steps:
     uses: complete
 "#;
 
-const CHAOS_REVIEW_WORKTREE_YAML: &str = r#"schema: 12
+const CHAOS_REVIEW_WORKTREE_YAML: &str = r#"schema: 15
 id: chaos-review-flow
 name: Chaos Review Worktree Flow
 workspace:
@@ -154,7 +154,7 @@ steps:
     uses: complete
 "#;
 
-const CHAOS_CRON_YAML: &str = r#"schema: 12
+const CHAOS_CRON_YAML: &str = r#"schema: 15
 id: chaos-cron
 name: Chaos Cron Flow
 workspace:
@@ -184,7 +184,7 @@ steps:
   - id: cron_work
     uses: agent
     with:
-      profile: codex
+      runtime: codex
       instruction: Run scheduled chaos task
     next: cron_done
   - id: cron_done
@@ -5004,7 +5004,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                             "review.run_agent",
                                             json!({
                                                 "card_id": cid,
-                                                "profile_id": "developer",
+                                                "runtime_id": "codex",
                                                 "focus": format!("chaos review focus #{tag}"),
                                             }),
                                             Some(&pid),
@@ -5093,7 +5093,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                             json!({
                                                 "mode": "card",
                                                 "card_id": w_cid,
-                                                "profile_id": "developer",
+                                                "runtime_id": "codex",
                                                 "move_to_develop": false,
                                                 "context_label": format!("chaos review #{tag}"),
                                                 "summary": format!("Chaos inline review #{tag}"),
@@ -5110,7 +5110,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                             json!({
                                                 "mode": "terminal",
                                                 "project_id": w_pid,
-                                                "profile_id": "developer",
+                                                "runtime_id": "codex",
                                                 "context_label": format!("chaos review term #{tag}"),
                                                 "summary": format!("Chaos terminal review #{tag}"),
                                                 "comments": [],
@@ -6319,6 +6319,10 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             ),
                         )? && !is_offline_queued(&res)
                         {
+                            ensure!(
+                                res.get("assignee").is_none(),
+                                "legacy assignee must never persist on card.update: {res}"
+                            );
                             oracle.observe_write_receipt(PRIMARY_CLIENT, &host, &res)?;
                             oracle.record_ui_write_receipt(
                                 PRIMARY_CLIENT,

@@ -117,19 +117,300 @@ pub struct BotAskOption {
     pub style: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+fn clean_target_opt(val: Option<String>) -> Option<String> {
+    val.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn resolve_wire_targets(
+    bot: Option<String>,
+    runtime: Option<String>,
+    legacy: &[Option<String>],
+) -> (Option<String>, Option<String>) {
+    let bot = clean_target_opt(bot);
+    let runtime = clean_target_opt(runtime);
+    if bot.is_some() || runtime.is_some() {
+        return (bot, runtime);
+    }
+    for candidate in legacy {
+        if let Some(raw) = candidate
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return crate::classify_legacy_target(raw);
+        }
+    }
+    (None, None)
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+enum WorkflowStepWire {
+    Agent {
+        #[serde(default)]
+        bot: Option<String>,
+        #[serde(default)]
+        runtime: Option<String>,
+        #[serde(default)]
+        default_agent: Option<String>,
+        #[serde(default, rename = "override")]
+        override_agent: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
+        instruction: String,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        next: Option<String>,
+    },
+    Script {
+        run: String,
+        #[serde(default)]
+        shell: Option<String>,
+        #[serde(default)]
+        working_directory: Option<String>,
+        #[serde(default)]
+        timeout_minutes: Option<u32>,
+        #[serde(default)]
+        timeout_seconds: Option<u64>,
+        #[serde(default)]
+        continue_on_error: bool,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+        #[serde(default)]
+        next: Option<String>,
+        #[serde(default)]
+        on_failure: Option<String>,
+    },
+    Move {
+        column: String,
+        next: Option<String>,
+    },
+    Approval {
+        title: String,
+        next: Option<String>,
+        rework: Option<String>,
+    },
+    Deliver {
+        #[serde(default)]
+        bot: Option<String>,
+        #[serde(default)]
+        runtime: Option<String>,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        target_branch: Option<String>,
+        #[serde(default)]
+        strategy: MergeStrategy,
+        #[serde(default = "default_sync_upstream")]
+        sync_upstream: bool,
+        #[serde(default = "default_merge_batch_size")]
+        batch_size: u32,
+        #[serde(default)]
+        test_command: Option<String>,
+        #[serde(default)]
+        next: Option<String>,
+        #[serde(default)]
+        rework: Option<String>,
+        #[serde(default = "default_max_conflict_attempts")]
+        max_conflict_attempts: u32,
+    },
+    Condition {
+        pointer: String,
+        equals: Value,
+        then: String,
+        otherwise: String,
+    },
+    Notify {
+        message: String,
+        next: Option<String>,
+    },
+    Admit {
+        #[serde(default = "default_sync_upstream")]
+        agent_slot: bool,
+        #[serde(default)]
+        max_ready: Option<u32>,
+        #[serde(default)]
+        next: Option<String>,
+    },
+    BotPost {
+        #[serde(default)]
+        bot: String,
+        message: String,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        embed: Option<Value>,
+        #[serde(default)]
+        next: Option<String>,
+    },
+    BotAsk {
+        #[serde(default)]
+        bot: String,
+        title: String,
+        message: String,
+        options: Vec<BotAskOption>,
+        #[serde(default)]
+        timeout_seconds: Option<u64>,
+        #[serde(default)]
+        on_timeout: Option<String>,
+        #[serde(default)]
+        default_choice: Option<String>,
+        #[serde(default)]
+        next: Option<String>,
+    },
+    Complete,
+}
+
+impl From<WorkflowStepWire> for WorkflowStep {
+    fn from(wire: WorkflowStepWire) -> Self {
+        match wire {
+            WorkflowStepWire::Agent {
+                bot,
+                runtime,
+                default_agent,
+                override_agent,
+                profile,
+                instruction,
+                env,
+                next,
+            } => {
+                let (bot, runtime) =
+                    resolve_wire_targets(bot, runtime, &[override_agent, default_agent, profile]);
+                Self::Agent {
+                    bot,
+                    runtime,
+                    instruction,
+                    env,
+                    next,
+                }
+            }
+            WorkflowStepWire::Script {
+                run,
+                shell,
+                working_directory,
+                timeout_minutes,
+                timeout_seconds,
+                continue_on_error,
+                env,
+                next,
+                on_failure,
+            } => Self::Script {
+                run,
+                shell,
+                working_directory,
+                timeout_minutes,
+                timeout_seconds,
+                continue_on_error,
+                env,
+                next,
+                on_failure,
+            },
+            WorkflowStepWire::Move { column, next } => Self::Move { column, next },
+            WorkflowStepWire::Approval {
+                title,
+                next,
+                rework,
+            } => Self::Approval {
+                title,
+                next,
+                rework,
+            },
+            WorkflowStepWire::Deliver {
+                bot,
+                runtime,
+                profile,
+                target_branch,
+                strategy,
+                sync_upstream,
+                batch_size,
+                test_command,
+                next,
+                rework,
+                max_conflict_attempts,
+            } => {
+                let (bot, runtime) = resolve_wire_targets(bot, runtime, &[profile]);
+                Self::Deliver {
+                    bot,
+                    runtime,
+                    target_branch,
+                    strategy,
+                    sync_upstream,
+                    batch_size,
+                    test_command,
+                    next,
+                    rework,
+                    max_conflict_attempts,
+                }
+            }
+            WorkflowStepWire::Condition {
+                pointer,
+                equals,
+                then,
+                otherwise,
+            } => Self::Condition {
+                pointer,
+                equals,
+                then,
+                otherwise,
+            },
+            WorkflowStepWire::Notify { message, next } => Self::Notify { message, next },
+            WorkflowStepWire::Admit {
+                agent_slot,
+                max_ready,
+                next,
+            } => Self::Admit {
+                agent_slot,
+                max_ready,
+                next,
+            },
+            WorkflowStepWire::BotPost {
+                bot,
+                message,
+                title,
+                embed,
+                next,
+            } => Self::BotPost {
+                bot,
+                message,
+                title,
+                embed,
+                next,
+            },
+            WorkflowStepWire::BotAsk {
+                bot,
+                title,
+                message,
+                options,
+                timeout_seconds,
+                on_timeout,
+                default_choice,
+                next,
+            } => Self::BotAsk {
+                bot,
+                title,
+                message,
+                options,
+                timeout_seconds,
+                on_timeout,
+                default_choice,
+                next,
+            },
+            WorkflowStepWire::Complete => Self::Complete,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case", from = "WorkflowStepWire")]
 pub enum WorkflowStep {
     Agent {
-        #[serde(
-            default,
-            alias = "profile",
-            alias = "bot",
-            skip_serializing_if = "Option::is_none"
-        )]
-        default_agent: Option<String>,
-        #[serde(default, rename = "override", skip_serializing_if = "Option::is_none")]
-        override_agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime: Option<String>,
         instruction: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
@@ -165,7 +446,9 @@ pub enum WorkflowStep {
     },
     Deliver {
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        profile: Option<String>,
+        bot: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        runtime: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_branch: Option<String>,
         #[serde(default, skip_serializing_if = "is_default_merge_strategy")]
@@ -183,8 +466,9 @@ pub enum WorkflowStep {
         next: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rework: Option<String>,
-        /// Automatic merge-conflict hand-offs to `@merger` (or `profile`) per run before
-        /// pausing for a human. `0` disables automatic conflict resolution.
+        /// Automatic merge-conflict hand-offs to the configured target (`bot` or `runtime`)
+        /// or host default runtime per run before pausing for a human. `0` disables automatic
+        /// conflict resolution.
         #[serde(
             default = "default_max_conflict_attempts",
             skip_serializing_if = "is_default_max_conflict_attempts"
@@ -261,15 +545,44 @@ impl WorkflowStep {
         }
     }
 
-    pub fn agent_fallback_profile(&self) -> Option<&str> {
+    pub fn agent_bot(&self) -> Option<&str> {
         match self {
-            Self::Agent {
-                override_agent,
-                default_agent,
-                ..
-            } => override_agent.as_deref().or(default_agent.as_deref()),
+            Self::Agent { bot, .. } => bot.as_deref().map(str::trim).filter(|s| !s.is_empty()),
             _ => None,
         }
+    }
+
+    pub fn agent_runtime(&self) -> Option<&str> {
+        match self {
+            Self::Agent { runtime, .. } => {
+                runtime.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn agent_target(&self) -> Option<&str> {
+        self.agent_bot().or_else(|| self.agent_runtime())
+    }
+
+    pub fn deliver_bot(&self) -> Option<&str> {
+        match self {
+            Self::Deliver { bot, .. } => bot.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            _ => None,
+        }
+    }
+
+    pub fn deliver_runtime(&self) -> Option<&str> {
+        match self {
+            Self::Deliver { runtime, .. } => {
+                runtime.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn deliver_target(&self) -> Option<&str> {
+        self.deliver_bot().or_else(|| self.deliver_runtime())
     }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -893,7 +1206,7 @@ pub struct MergeBatchItem {
     pub evicted: bool,
 }
 
-/// Persistent record for a batch merge-queue execution (including any `@merger` resolution session).
+/// Persistent record for a batch merge-queue execution (including any conflict resolution session).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct MergeBatch {
     pub id: String,
@@ -932,7 +1245,7 @@ pub struct MergeBatch {
     pub queued_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<u64>,
-    /// Number of automatic re-queues performed after unexpected `@merger` ACP child crashes.
+    /// Number of automatic re-queues performed after unexpected conflict-agent ACP child crashes.
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub crash_retry_count: u32,
     pub created_at: u64,
@@ -1030,5 +1343,133 @@ mod cardless_and_settings_tests {
             assert_eq!(run.card_id.as_deref(), expected);
             assert_eq!(run.is_cardless(), expected.is_none());
         }
+
+        // Verify backward-compatible WorkflowStep deserialization from legacy SQLite JSON.
+        let step: WorkflowStep = serde_json::from_value(json!({
+            "type": "agent",
+            "default_agent": "developer",
+            "instruction": "do work",
+            "next": null
+        }))
+        .unwrap();
+        assert_eq!(step.agent_bot(), None);
+        assert_eq!(step.agent_runtime(), None);
+        let ser = serde_json::to_value(&step).unwrap();
+        assert!(ser.get("default_agent").is_none());
+        assert!(ser.get("override").is_none());
+        assert!(ser.get("profile").is_none());
+
+        let step: WorkflowStep = serde_json::from_value(json!({
+            "type": "agent",
+            "override": "reviewer",
+            "instruction": "review",
+            "next": null
+        }))
+        .unwrap();
+        assert_eq!((step.agent_bot(), step.agent_runtime()), (None, None));
+
+        let step: WorkflowStep = serde_json::from_value(json!({
+            "type": "agent",
+            "default_agent": "codex",
+            "instruction": "code",
+            "next": null
+        }))
+        .unwrap();
+        assert_eq!(
+            (step.agent_bot(), step.agent_runtime()),
+            (None, Some("codex"))
+        );
+
+        let step: WorkflowStep = serde_json::from_value(json!({
+            "type": "agent",
+            "default_agent": "herdr-custom",
+            "instruction": "code",
+            "next": null
+        }))
+        .unwrap();
+        assert_eq!(
+            (step.agent_bot(), step.agent_runtime()),
+            (None, Some("herdr-custom"))
+        );
+
+        let step: WorkflowStep = serde_json::from_value(json!({
+            "type": "agent",
+            "profile": "ops-bot",
+            "instruction": "ops",
+            "next": null
+        }))
+        .unwrap();
+        assert_eq!(
+            (step.agent_bot(), step.agent_runtime()),
+            (Some("ops-bot"), None)
+        );
+
+        let deliver_legacy: WorkflowStep = serde_json::from_value(json!({
+            "type": "deliver",
+            "profile": "merger"
+        }))
+        .unwrap();
+        assert_eq!(
+            (
+                deliver_legacy.deliver_bot(),
+                deliver_legacy.deliver_runtime()
+            ),
+            (None, None)
+        );
+
+        let deliver_rt: WorkflowStep = serde_json::from_value(json!({
+            "type": "deliver",
+            "profile": "agy"
+        }))
+        .unwrap();
+        assert_eq!(
+            (deliver_rt.deliver_bot(), deliver_rt.deliver_runtime()),
+            (None, Some("agy"))
+        );
+
+        let deliver_bot: WorkflowStep = serde_json::from_value(json!({
+            "type": "deliver",
+            "profile": "release-bot"
+        }))
+        .unwrap();
+        assert_eq!(
+            (deliver_bot.deliver_bot(), deliver_bot.deliver_runtime()),
+            (Some("release-bot"), None)
+        );
+
+        assert!(
+            serde_json::from_value::<WorkflowStep>(json!({
+                "type": "agent",
+                "bogus_field": 1,
+                "instruction": "x",
+                "next": null
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<WorkflowStep>(json!({
+                "type": "deliver",
+                "bogus_field": 1
+            }))
+            .is_err()
+        );
+        let legacy_card: Card = serde_json::from_value(json!({
+            "id": "c1",
+            "project_id": "p1",
+            "number": 1,
+            "title": "Legacy",
+            "body": "",
+            "assignee": "developer",
+            "stage": "backlog",
+            "revision": 1,
+            "attention": null,
+            "archived_at": null,
+            "archive": null,
+            "archive_error": null,
+            "worktree": null,
+            "created_at": 1
+        }))
+        .unwrap();
+        assert_eq!(legacy_card.id, "c1");
     }
 }

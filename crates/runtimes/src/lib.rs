@@ -299,7 +299,7 @@ fn resolve_inner(mut config: Config, home: &Path) -> Result<Config> {
             if let Some(tpl) = name.strip_prefix("herdr:") {
                 ensure!(
                     !tpl.trim().is_empty(),
-                    "Empty Herdr template name for @{}",
+                    "Empty Herdr template name for '{}'",
                     profile.id
                 );
                 if profile.argv.is_none() {
@@ -406,7 +406,7 @@ fn resolve_inner(mut config: Config, home: &Path) -> Result<Config> {
                         .or_else(|| peer_preset.and_then(|pp| pp.effort.clone()));
                 }
             } else {
-                bail!("Unknown preset {name} for @{}", profile.id);
+                bail!("Unknown preset {name} for '{}'", profile.id);
             }
         }
         canonicalize_agy_orchestrator(profile, true);
@@ -421,13 +421,13 @@ fn resolve_inner(mut config: Config, home: &Path) -> Result<Config> {
         }
         ensure!(
             !profile.command().is_empty(),
-            "Runtime @{} needs a launch command",
+            "Runtime '{}' needs a launch command",
             profile.id
         );
         if let Some(ExitAction::Input { text }) = &profile.exit {
             ensure!(
                 !text.trim().is_empty(),
-                "Runtime @{} has an empty exit input",
+                "Runtime '{}' has an empty exit input",
                 profile.id
             );
         }
@@ -709,38 +709,14 @@ pub fn migrate(value: &mut Value) -> Result<bool> {
     let profiles = value[key]
         .as_array_mut()
         .context("runtimes must be an array")?;
-    for p in profiles {
+    let mut developer_acp_preset: Option<String> = None;
+    for p in profiles.iter_mut() {
         ensure!(p.is_object(), "Runtime must be an object");
-        if let Some((old_role, new_role)) = match p["id"].as_str() {
-            Some("developer") => Some((
-                "You are the Card's development Agent. Implement the agreed task, preserve relevant project conventions, and explain your changes and validation.",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../prompts/profiles/role_developer.txt"
-                ))
-                .trim_end(),
-            )),
-            Some("reviewer") => Some((
-                "You are the Card's independent review Agent. Inspect the actual changes critically, identify correctness issues and missing validation, and report findings. Do not implement changes unless explicitly asked.",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../prompts/profiles/role_reviewer.txt"
-                ))
-                .trim_end(),
-            )),
-            Some("planner") => Some((
-                "You are the Card's planning Agent. Analyze the task and relevant repository files in read-only mode, identify risks, and write a concise implementation plan without modifying source files.",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../prompts/profiles/role_planner.txt"
-                ))
-                .trim_end(),
-            )),
-            _ => None,
-        } && p["role_instruction"].as_str().map(str::trim) == Some(old_role)
+        if p["id"].as_str() == Some("developer")
+            && let Some(preset) = p["preset"].as_str().map(str::trim)
+            && matches!(preset, "agy" | "codex" | "pi")
         {
-            p["role_instruction"] = json!(new_role);
-            changed = true;
+            developer_acp_preset = Some(preset.to_owned());
         }
         let program = p["argv"][0]
             .as_str()
@@ -779,7 +755,7 @@ pub fn migrate(value: &mut Value) -> Result<bool> {
         }
         if p["template"].is_string() {
             bail!(
-                "Runtime @{} uses a legacy Herdr template. Replace it with explicit argv/resume_argv; the original configuration has not been changed",
+                "Runtime '{}' uses a legacy Herdr template. Replace it with explicit argv/resume_argv; the original configuration has not been changed",
                 p["id"]
             );
         }
@@ -817,10 +793,19 @@ pub fn migrate(value: &mut Value) -> Result<bool> {
         changed = true;
     }
 
-    // Upgrade pre-@merger configs that already have the three built-in role identities
-    // (`developer`, `reviewer`, `planner`) so `@merger` appears automatically in Agent settings,
-    // Project Agent overrides, and Queue Merge conflict resolution without losing the user's
-    // configured engine.
+    // Preserve legacy `developer`'s ACP backend preset as `default_acp_agent` when unset,
+    // strip built-in legacy role identities (`developer`, `reviewer`, `planner`, `merger`),
+    // and migrate `default_agent` if it pointed to a stripped legacy role.
+    if value
+        .get("default_acp_agent")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+        && let Some(preset) = developer_acp_preset
+    {
+        value["default_acp_agent"] = json!(preset);
+        changed = true;
+    }
     let key = if value.get("runtimes").is_some() {
         "runtimes"
     } else {
@@ -829,34 +814,37 @@ pub fn migrate(value: &mut Value) -> Result<bool> {
     let profiles = value[key]
         .as_array_mut()
         .context("runtimes must be an array")?;
-    let has_merger = profiles.iter().any(|p| p["id"].as_str() == Some("merger"));
-    let has_legacy_builtin_roles = ["developer", "reviewer", "planner"]
+    let before_len = profiles.len();
+    profiles.retain(|p| {
+        let is_legacy_role = p["id"]
+            .as_str()
+            .is_some_and(canban_types::is_legacy_role_id);
+        !is_legacy_role
+    });
+    if profiles.len() != before_len {
+        changed = true;
+    }
+    let remaining_enabled: Vec<String> = profiles
         .iter()
-        .all(|id| profiles.iter().any(|p| p["id"].as_str() == Some(*id)));
-    if !has_merger && has_legacy_builtin_roles {
-        let dev = profiles
-            .iter()
-            .find(|p| p["id"].as_str() == Some("developer"));
-        let preset = dev
-            .and_then(|p| p["preset"].as_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("codex")
-            .to_owned();
-        let enabled = dev.and_then(|p| p["enabled"].as_bool()).unwrap_or(true);
-        let mut merger = json!({
-            "id": "merger",
-            "identity": true,
-            "preset": preset,
-            "role_instruction": include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../prompts/profiles/role_merger.txt"
-            ))
-            .trim_end(),
-        });
-        if !enabled {
-            merger["enabled"] = json!(false);
-        }
-        profiles.push(merger);
+        .filter(|p| p.get("enabled").and_then(Value::as_bool).unwrap_or(true))
+        .filter_map(|p| {
+            let id = p["id"].as_str()?.trim();
+            (!id.is_empty()).then(|| id.to_owned())
+        })
+        .collect();
+    if let Some(da) = value.get("default_agent").and_then(Value::as_str)
+        && canban_types::is_legacy_role_id(da)
+    {
+        let default_acp = value
+            .get("default_acp_agent")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let replacement = default_acp
+            .filter(|acp| remaining_enabled.iter().any(|id| id == acp))
+            .or_else(|| remaining_enabled.first().map(String::as_str))
+            .unwrap_or("");
+        value["default_agent"] = json!(replacement);
         changed = true;
     }
     Ok(changed)
@@ -925,7 +913,7 @@ pub fn command_with_agy_models(
     let base_args: Vec<String> = if !fresh && session.is_some() {
         ensure!(
             !profile.resume_command().is_empty(),
-            "Runtime @{} does not support Resume; choose Start with retained Card context explicitly",
+            "Runtime '{}' does not support Resume; choose Start with retained Card context explicitly",
             profile.id
         );
         profile.resume_command().to_vec()
@@ -934,7 +922,7 @@ pub fn command_with_agy_models(
     };
     ensure!(
         !base_args.is_empty(),
-        "Runtime @{} has no command",
+        "Runtime '{}' has no command",
         profile.id
     );
 
@@ -1174,9 +1162,14 @@ mod tests {
     fn overrides_replace_whole_commands_and_presets_do_not_install_hooks() {
         let dir = tempfile::tempdir().unwrap();
         let mut c = Config::default();
-        c.runtimes[2].argv = Some(vec!["own-codex-wrapper".into(), "{prompt}".into()]);
-        c.runtimes[2].resume_argv = Some(vec![]);
-        c.runtimes[2].exit = Some(ExitAction::Manual);
+        c.runtimes.push(RuntimeConfig {
+            id: "custom-codex".into(),
+            preset: Some("codex".into()),
+            argv: Some(vec!["own-codex-wrapper".into(), "{prompt}".into()]),
+            resume_argv: Some(vec![]),
+            exit: Some(ExitAction::Manual),
+            ..Default::default()
+        });
         let c = resolve(c, dir.path()).unwrap();
         assert_eq!(c.runtimes[2].command()[0], "own-codex-wrapper");
         assert!(command(&c.runtimes[2], Some("thread"), false, &[]).is_err());
@@ -1286,6 +1279,20 @@ mod tests {
             enabled: false,
             ..Default::default()
         });
+        c.runtimes.push(RuntimeConfig {
+            id: "custom-dev".into(),
+            identity: true,
+            preset: Some("codex".into()),
+            role_instruction: "Build carefully.".into(),
+            ..Default::default()
+        });
+        c.runtimes.push(RuntimeConfig {
+            id: "custom-rev".into(),
+            identity: true,
+            preset: Some("codex".into()),
+            role_instruction: "Review carefully.".into(),
+            ..Default::default()
+        });
         let c = resolve(c, dir.path()).unwrap();
         let qa = c.runtimes.iter().find(|p| p.id == "qa").unwrap();
         assert_eq!(qa.command()[0], "agy");
@@ -1298,11 +1305,11 @@ mod tests {
             delivery_mode: Default::default(),
             agent_overrides: BTreeMap::from([
                 (
-                    "developer".into(),
+                    "custom-dev".into(),
                     canban_types::ProjectAgentOverride::from_agent("agy"),
                 ),
                 (
-                    "reviewer".into(),
+                    "custom-rev".into(),
                     canban_types::ProjectAgentOverride::from_agent("gemini"),
                 ), // disabled globally -> ignored!
             ]),
@@ -1314,18 +1321,18 @@ mod tests {
             target_branch: None,
             created_at: 0,
         };
-        let dev = c.runtimes.iter().find(|p| p.id == "developer").unwrap();
+        let dev = c.runtimes.iter().find(|p| p.id == "custom-dev").unwrap();
         let overridden = apply_project_override(&c, Some(&proj), dev);
-        assert_eq!(overridden.id, "developer");
+        assert_eq!(overridden.id, "custom-dev");
         assert_eq!(overridden.role_instruction, dev.role_instruction);
         assert_eq!(overridden.command()[0], "agy");
 
-        let rev = c.runtimes.iter().find(|p| p.id == "reviewer").unwrap();
+        let rev = c.runtimes.iter().find(|p| p.id == "custom-rev").unwrap();
         let disabled_ignored = apply_project_override(&c, Some(&proj), rev);
         assert_eq!(disabled_ignored.command()[0], "codex");
 
         proj.agent_overrides.insert(
-            "developer".into(),
+            "custom-dev".into(),
             canban_types::ProjectAgentOverride::from_agent("herdr:my-tpl"),
         );
         let tpl_override = apply_project_override(&c, Some(&proj), dev);
@@ -1481,7 +1488,7 @@ mod tests {
                 .any(|m| m.id == "gemini-4-carbon-high" || m.id == "gemini-4-hydrogen-high")
         );
 
-        // Inherited effort (`medium` from `@agy`) is omitted when `@merger` overrides to
+        // Inherited effort (`medium` from `agy`) is omitted when a child identity overrides to
         // `gemini-pro-orchestrator` (canonicalized to `"orchestrator"`) or when `xhigh` is paired
         // with `gemini-4-carbon`.
         let mut cfg = Config::default();
@@ -1492,12 +1499,16 @@ mod tests {
             effort: Some("medium".into()),
             ..Default::default()
         });
-        if let Some(merger) = cfg.runtimes.iter_mut().find(|p| p.id == "merger") {
-            merger.preset = Some("agy".into());
-            merger.model = Some("gemini-pro-orchestrator".into());
-        }
+        cfg.runtimes.push(RuntimeConfig {
+            id: "custom-orch".into(),
+            identity: true,
+            preset: Some("agy".into()),
+            model: Some("gemini-pro-orchestrator".into()),
+            role_instruction: "Coordinate tasks.".into(),
+            ..Default::default()
+        });
         let cfg = resolve(cfg, dir.path()).unwrap();
-        let merger = cfg.runtimes.iter().find(|p| p.id == "merger").unwrap();
+        let merger = cfg.runtimes.iter().find(|p| p.id == "custom-orch").unwrap();
         assert_eq!(merger.model.as_deref(), Some("orchestrator"));
         assert_eq!(merger.effort, None);
         assert_eq!(
@@ -1598,13 +1609,11 @@ mod tests {
             }),
             ..Default::default()
         });
-        // @developer inherits full orchestrator config; @planner overrides only worker_effort;
-        // @reviewer overrides planner_model to claude-opus-5-5 without leaking xhigh effort;
-        // @merger switches back to single model.
+        // Custom identities inherit full orchestrator config and support partial overrides.
         for (id, model, orch) in [
-            ("developer", None, None),
+            ("custom-dev", None, None),
             (
-                "planner",
+                "custom-plan",
                 None,
                 Some(OrchestratorConfig {
                     worker_effort: Some("medium".into()),
@@ -1612,23 +1621,28 @@ mod tests {
                 }),
             ),
             (
-                "reviewer",
+                "custom-rev",
                 Some("orchestrator"),
                 Some(OrchestratorConfig {
                     planner_model: Some("claude-opus-5-5".into()),
                     ..Default::default()
                 }),
             ),
-            ("merger", Some("gemini-4-carbon"), None),
+            ("custom-single", Some("gemini-4-carbon"), None),
         ] {
-            let p = cfg.runtimes.iter_mut().find(|p| p.id == id).unwrap();
-            p.preset = Some("agy".into());
-            p.model = model.map(str::to_owned);
-            p.orchestrator = orch;
+            cfg.runtimes.push(RuntimeConfig {
+                id: id.into(),
+                identity: true,
+                preset: Some("agy".into()),
+                model: model.map(str::to_owned),
+                orchestrator: orch,
+                role_instruction: format!("Role {id}"),
+                ..Default::default()
+            });
         }
         let cfg = resolve(cfg, dir.path()).unwrap();
 
-        let dev = cfg.runtimes.iter().find(|p| p.id == "developer").unwrap();
+        let dev = cfg.runtimes.iter().find(|p| p.id == "custom-dev").unwrap();
         assert_eq!(dev.model.as_deref(), Some("orchestrator"));
         assert_eq!(dev.effort, None);
         assert_eq!(
@@ -1640,7 +1654,7 @@ mod tests {
                 .orchestrator
         );
 
-        let planner = cfg.runtimes.iter().find(|p| p.id == "planner").unwrap();
+        let planner = cfg.runtimes.iter().find(|p| p.id == "custom-plan").unwrap();
         assert_eq!(
             planner.orchestrator,
             Some(OrchestratorConfig {
@@ -1651,7 +1665,7 @@ mod tests {
             })
         );
 
-        let rev = cfg.runtimes.iter().find(|p| p.id == "reviewer").unwrap();
+        let rev = cfg.runtimes.iter().find(|p| p.id == "custom-rev").unwrap();
         assert_eq!(
             rev.orchestrator,
             Some(OrchestratorConfig {
@@ -1662,7 +1676,11 @@ mod tests {
             })
         );
 
-        let merger = cfg.runtimes.iter().find(|p| p.id == "merger").unwrap();
+        let merger = cfg
+            .runtimes
+            .iter()
+            .find(|p| p.id == "custom-single")
+            .unwrap();
         assert_eq!(merger.model.as_deref(), Some("gemini-4-carbon"));
         assert_eq!(merger.orchestrator, None);
 
@@ -1761,7 +1779,7 @@ mod tests {
             delivery_mode: Default::default(),
             agent_overrides: BTreeMap::from([
                 (
-                    "developer".into(),
+                    "custom-dev".into(),
                     canban_types::ProjectAgentOverride {
                         agent: None,
                         model: None,
@@ -1774,7 +1792,7 @@ mod tests {
                     },
                 ),
                 (
-                    "planner".into(),
+                    "custom-plan".into(),
                     canban_types::ProjectAgentOverride {
                         agent: Some("codex".into()),
                         model: None,
@@ -1811,7 +1829,7 @@ mod tests {
 
         // Global single-model agy -> project Orchestrator override
         proj.agent_overrides.insert(
-            "merger".into(),
+            "custom-single".into(),
             canban_types::ProjectAgentOverride {
                 agent: Some("agy".into()),
                 model: Some("orchestrator".into()),
@@ -1837,7 +1855,7 @@ mod tests {
             })
         );
 
-        // migrate() converts legacy gemini-pro-orchestrator* slugs idempotently.
+        // migrate() converts legacy gemini-pro-orchestrator* slugs and strips legacy role identities idempotently.
         let mut legacy = json!({
             "profiles": [
                 {
@@ -1866,6 +1884,8 @@ mod tests {
                 "worker_effort": "high"
             })
         );
+        assert_eq!(legacy["default_acp_agent"], json!("agy"));
+        assert_eq!(legacy["profiles"].as_array().unwrap().len(), 1);
         assert!(!migrate(&mut legacy).unwrap());
     }
 
@@ -1877,13 +1897,27 @@ mod tests {
         cfg.runtimes[0].effort = Some("xhigh".into());
         cfg.runtimes[1].model = Some("opus".into());
         cfg.runtimes[1].effort = Some("max".into());
-        // Override @developer explicitly while @reviewer inherits from @codex
-        cfg.runtimes[2].model = Some("gpt-5.4".into());
-        cfg.runtimes[2].effort = Some("medium".into());
+        // Override custom-dev explicitly while custom-rev inherits from codex
+        cfg.runtimes.push(RuntimeConfig {
+            id: "custom-dev".into(),
+            identity: true,
+            preset: Some("codex".into()),
+            model: Some("gpt-5.4".into()),
+            effort: Some("medium".into()),
+            role_instruction: "Dev".into(),
+            ..Default::default()
+        });
+        cfg.runtimes.push(RuntimeConfig {
+            id: "custom-rev".into(),
+            identity: true,
+            preset: Some("codex".into()),
+            role_instruction: "Rev".into(),
+            ..Default::default()
+        });
 
         let cfg = resolve(cfg, dir.path()).unwrap();
-        let dev = cfg.runtimes.iter().find(|p| p.id == "developer").unwrap();
-        let rev = cfg.runtimes.iter().find(|p| p.id == "reviewer").unwrap();
+        let dev = cfg.runtimes.iter().find(|p| p.id == "custom-dev").unwrap();
+        let rev = cfg.runtimes.iter().find(|p| p.id == "custom-rev").unwrap();
         let claude = cfg.runtimes.iter().find(|p| p.id == "claude").unwrap();
         assert_eq!(dev.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(dev.effort.as_deref(), Some("medium"));
@@ -1929,7 +1963,7 @@ mod tests {
             github_disconnected: false,
             delivery_mode: Default::default(),
             agent_overrides: BTreeMap::from([(
-                "developer".into(),
+                "custom-dev".into(),
                 canban_types::ProjectAgentOverride::from_agent("agy"),
             )]),
             tags: Default::default(),
@@ -1946,7 +1980,7 @@ mod tests {
 
         // Explicit Project model & effort overrides take precedence over global identity/engine defaults
         proj.agent_overrides.insert(
-            "developer".into(),
+            "custom-dev".into(),
             canban_types::ProjectAgentOverride {
                 agent: Some("agy".into()),
                 model: Some("gemini-4-carbon-low".into()),
@@ -1961,7 +1995,7 @@ mod tests {
 
         // Model/effort-only Project override keeps global backing Agent (codex)
         proj.agent_overrides.insert(
-            "reviewer".into(),
+            "custom-rev".into(),
             canban_types::ProjectAgentOverride {
                 agent: None,
                 model: Some("gpt-5.4-mini".into()),
@@ -2025,9 +2059,9 @@ mod tests {
         });
         let cfg = resolve(cfg, dir.path()).unwrap();
 
-        let dev = cfg.runtimes.iter().find(|p| p.id == "developer").unwrap();
+        let codex = cfg.runtimes.iter().find(|p| p.id == "codex").unwrap();
         let codex_args = interactive_command(
-            dev,
+            codex,
             Some("ignored-resume-id"),
             &[("home", "/tmp/home"), ("cwd", "/tmp/worktree")],
         )
@@ -2102,45 +2136,54 @@ mod tests {
     }
 
     #[test]
-    fn migrate_upgrades_unmodified_builtin_role_instructions_and_preserves_custom_ones() {
+    fn migrate_strips_legacy_builtin_roles_and_preserves_custom_identities() {
         let mut legacy = json!({
+            "default_agent": "developer",
             "profiles": [
+                {
+                    "id": "codex",
+                    "preset": "codex",
+                    "enabled": true
+                },
                 {
                     "id": "developer",
                     "preset": "codex",
                     "identity": true,
-                    "role_instruction": "You are the Card's development Agent. Implement the agreed task, preserve relevant project conventions, and explain your changes and validation."
+                    "role_instruction": "Old dev"
                 },
                 {
                     "id": "reviewer",
                     "preset": "codex",
                     "identity": true,
-                    "role_instruction": "Custom security-focused reviewer prompt."
+                    "role_instruction": "Old reviewer"
+                },
+                {
+                    "id": "qa",
+                    "preset": "codex",
+                    "identity": true,
+                    "role_instruction": "Custom QA prompt."
                 }
             ]
         });
         assert!(migrate(&mut legacy).unwrap());
-        assert_eq!(
-            legacy["profiles"][0]["role_instruction"].as_str(),
-            Some(
-                Config::default()
-                    .runtimes
-                    .iter()
-                    .find(|p| p.id == "developer")
-                    .unwrap()
-                    .role_instruction
-                    .as_str()
-            )
-        );
+        let ids: Vec<&str> = legacy["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["id"].as_str())
+            .collect();
+        assert_eq!(ids, vec!["codex", "qa"]);
+        assert_eq!(legacy["default_acp_agent"], json!("codex"));
+        assert_eq!(legacy["default_agent"], json!("codex"));
         assert_eq!(
             legacy["profiles"][1]["role_instruction"].as_str(),
-            Some("Custom security-focused reviewer prompt.")
+            Some("Custom QA prompt.")
         );
         assert!(!migrate(&mut legacy).unwrap());
     }
 
     #[test]
-    fn migrate_adds_builtin_merger_role_inheriting_developer_engine_for_existing_configs() {
+    fn migrate_captures_default_acp_agent_from_legacy_developer_and_migrates_default_agent() {
         let mut onboarded = json!({
             "onboarded": true,
             "default_agent": "developer",
@@ -2148,23 +2191,16 @@ mod tests {
                 { "id": "agy", "preset": "agy", "enabled": true },
                 { "id": "developer", "preset": "agy", "identity": true, "role_instruction": "Dev" },
                 { "id": "reviewer", "preset": "agy", "identity": true, "role_instruction": "Rev" },
-                { "id": "planner", "preset": "agy", "identity": true, "role_instruction": "Plan" }
+                { "id": "planner", "preset": "agy", "identity": true, "role_instruction": "Plan" },
+                { "id": "merger", "preset": "agy", "identity": true, "role_instruction": "Merge" }
             ]
         });
         assert!(migrate(&mut onboarded).unwrap());
         let profiles = onboarded["profiles"].as_array().unwrap();
-        let merger = profiles
-            .iter()
-            .find(|p| p["id"].as_str() == Some("merger"))
-            .expect("@merger added by migration");
-        assert_eq!(merger["identity"], json!(true));
-        assert_eq!(merger["preset"], json!("agy"));
-        assert!(
-            merger["role_instruction"]
-                .as_str()
-                .unwrap()
-                .contains("merge queue Agent")
-        );
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0]["id"], json!("agy"));
+        assert_eq!(onboarded["default_acp_agent"], json!("agy"));
+        assert_eq!(onboarded["default_agent"], json!("agy"));
         // Idempotent on second pass.
         assert!(!migrate(&mut onboarded).unwrap());
     }

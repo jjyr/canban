@@ -1342,7 +1342,7 @@ fn gallery_archived_projects(host_id: &str) -> Vec<crate::projects::ArchivedProj
                 archived_cards: 120,
                 total_cards: 132,
                 files_count: 18,
-                required_profiles: vec!["developer".into(), "reviewer".into()],
+                required_profiles: vec!["codex".into(), "claude".into()],
                 secret_keys: vec!["GITHUB_PAT".into()],
             },
             crate::projects::ArchivedProjectSummary {
@@ -1373,7 +1373,7 @@ fn gallery_archived_projects(host_id: &str) -> Vec<crate::projects::ArchivedProj
             archived_cards: 9,
             total_cards: 15,
             files_count: 5,
-            required_profiles: vec!["developer".into()],
+            required_profiles: vec!["codex".into()],
             secret_keys: Vec::new(),
         }]
     }

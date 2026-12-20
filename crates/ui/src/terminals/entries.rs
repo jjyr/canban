@@ -249,8 +249,8 @@ impl Entry {
             }
             let who = self
                 .profile()
-                .map(|p| format!("@{p}"))
-                .unwrap_or_else(|| "Agent".into());
+                .map(|p| crate::sessions::bot_or_runtime_label(&s.bots, p))
+                .unwrap_or_else(|| "Task Agent".into());
             let detail = match status {
                 "working" | "running" => format!("{who} is currently running a turn."),
                 "blocked" => format!("{who} is waiting for your input in this terminal."),
@@ -274,9 +274,9 @@ impl Entry {
             if rt.connection == "connected" && matches!(status, "done" | "idle") {
                 return None;
             }
+            let who = crate::sessions::bot_or_runtime_label(&s.bots, &cfg.profile_id);
             return Some(format!(
-                "Configuration Agent @{} is still active (not done). Closing this terminal terminates its live process.",
-                cfg.profile_id
+                "Configuration Agent ({who}) is still active (not done). Closing this terminal terminates its live process."
             ));
         }
         if let Some(batch) = s
@@ -288,9 +288,9 @@ impl Entry {
             if rt.state == "finished" || rt.state == "closing" || rt.terminal.is_none() {
                 return None;
             }
+            let who = crate::sessions::bot_or_runtime_label(&s.bots, &batch.profile_id);
             return Some(format!(
-                "Merge batch Agent @{} is resolving {} Card(s). Closing this terminal cancels the batch and pauses those Cards for human review.",
-                batch.profile_id,
+                "Merge batch Agent ({who}) is resolving {} Card(s). Closing this terminal cancels the batch and pauses those Cards for human review.",
                 batch.items.iter().filter(|i| !i.evicted).count()
             ));
         }
@@ -306,8 +306,8 @@ impl Entry {
             let who = sr
                 .profile_id
                 .as_deref()
-                .map(|p| format!("@{p}"))
-                .unwrap_or_else(|| "Agent".into());
+                .map(|p| crate::sessions::bot_or_runtime_label(&s.bots, p))
+                .unwrap_or_else(|| "Task Agent".into());
             return Some(format!(
                 "Scheduled task `{}` #{} ({who}) is still running. Closing this terminal cancels the scheduled run.",
                 sr.workflow_name, sr.number
@@ -498,10 +498,12 @@ impl Entry {
                 lines.push(context);
             }
             lines.push(format!(
-                "{} · {} · @{}",
+                "{} · {} · {}",
                 self.stage.as_deref().unwrap_or("Unknown stage"),
                 self.provider().map(|(_, p)| p).unwrap_or_default(),
-                self.profile().unwrap_or("unknown"),
+                self.profile()
+                    .map(crate::sessions::runtime_display_label)
+                    .unwrap_or_else(|| "Task Agent".into()),
             ));
         }
         lines.push(format!("Status: {}", self.display_status()));

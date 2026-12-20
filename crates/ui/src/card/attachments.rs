@@ -206,32 +206,45 @@ pub fn controls(
             },
         ))
         .child(when(
-            move || comment && !ui.mention_targets().is_empty(),
+            move || comment && ui.bots.with(|bots| bots.iter().any(|b| b.enabled)),
             move || {
                 let anchor = element_ref();
                 chrome_button_disabled(
                     Icon::Agent,
-                    "Mention an Agent (@)",
+                    "Mention a Bot (@)",
                     move || ui.current_card().is_none_or(|c| c.archived_at.is_some()),
                     move |_| {
                         use nsh_core::element::desktop::{MenuItem, popup_menu_at};
-                        let targets = ui.mention_targets_untracked();
+                        let bots = ui.snapshot.with_untracked(|s| {
+                            let mut list: Vec<String> = s
+                                .bots
+                                .iter()
+                                .filter(|b| b.enabled)
+                                .map(|b| {
+                                    let slug = b.slug.trim();
+                                    if slug.is_empty() {
+                                        b.id.clone()
+                                    } else {
+                                        slug.to_owned()
+                                    }
+                                })
+                                .filter(|s| !s.is_empty())
+                                .collect();
+                            list.sort();
+                            list.dedup();
+                            list
+                        });
                         ui.spawn(async move {
                             let Some(bounds) = anchor.measure().await else {
                                 return;
                             };
-                            let items = targets
+                            let items = bots
                                 .into_iter()
-                                .map(|p| {
-                                    let id = p.id.clone();
-                                    MenuItem::new(format!("@{id}")).on_select(move || {
+                                .map(|slug| {
+                                    MenuItem::new(format!("@{slug}")).on_select(move || {
                                         draft.update(|d| {
-                                            d.suppressed_recipients.retain(|r| r != &id);
-                                            if !d.recipients.contains(&id) {
-                                                d.recipients.push(id.clone());
-                                            }
-                                            let token = format!("@{id} ");
-                                            if !d.comment.contains(&format!("@{id}")) {
+                                            let token = format!("@{slug} ");
+                                            if !d.comment.contains(&format!("@{slug}")) {
                                                 if d.comment.is_empty()
                                                     || d.comment.ends_with(char::is_whitespace)
                                                 {

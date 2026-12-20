@@ -767,16 +767,12 @@ fn drive_at<Q: QueueHandler>(
             .push(json!({"step":key,"visit":run.visit,"at":now_ms,"event":"entered"}));
         match step {
             WorkflowStep::Agent {
-                default_agent,
-                override_agent,
+                bot,
+                runtime,
                 instruction,
                 next: continuation,
                 ..
             } => {
-                let bot_ref = override_agent
-                    .clone()
-                    .or_else(|| card.assignee.clone())
-                    .or_else(|| default_agent.clone());
                 let rework_label = match run.inputs["rework_origin"].as_str() {
                     Some("merge_conflict") => "Merge conflict to resolve before delivery",
                     Some("script_failure") => "Workflow script failure to fix",
@@ -814,16 +810,15 @@ fn drive_at<Q: QueueHandler>(
                 run.inputs["pending_agent"] = json!({
                     "step": key,
                     "visit": run.visit,
-                    "bot_ref": bot_ref,
-                    "default_agent": default_agent,
-                    "override_agent": override_agent,
+                    "bot": bot,
+                    "runtime": runtime,
                     "instruction": full_instruction,
                 });
                 record_at(
                     db,
                     run,
                     "workflow.agent_queued",
-                    &format!("Queued bot agent step {key}"),
+                    &format!("Queued agent step {key}"),
                     now_ms,
                 )?;
             }
@@ -1738,7 +1733,7 @@ pub fn admit_at(
 }
 
 /// Dispatches a delivery merge conflict directly to the Deliver step's conflict
-/// Agent (`profile`, defaulting to `@merger` when enabled) so it resolves the
+/// target (`bot` or `runtime`, falling back to the host default ACP runtime) so it resolves the
 /// conflict in the Card worktree while keeping the run at the `Deliver` step.
 /// Returns `false` (caller should hold for a human) when the attempt budget is
 /// spent or the conflict Agent cannot be queued.
@@ -1790,7 +1785,8 @@ pub fn rework_conflict_at(
     }
     let key = run.step.clone().context("Missing Deliver step")?;
     let Some(WorkflowStep::Deliver {
-        profile,
+        bot,
+        runtime,
         strategy,
         next: continuation,
         rework,
@@ -1804,25 +1800,97 @@ pub fn rework_conflict_at(
     if attempts >= max_conflict_attempts {
         return Ok(false);
     }
-    let conflict_profile = profile
-        .filter(|p| !p.trim().is_empty())
-        .or_else(|| {
-            config
-                .runtimes
-                .iter()
-                .any(|p| p.id == "merger" && p.enabled)
-                .then(|| "merger".to_owned())
-        })
-        .or_else(|| {
-            rework.as_ref().and_then(|to| {
-                run.definition
-                    .steps
-                    .get(to)
-                    .and_then(|step| step.agent_fallback_profile())
-                    .filter(|p| config.runtimes.iter().any(|x| x.id == *p && x.enabled))
-                    .map(str::to_owned)
-            })
+    let is_disabled = |id: &str| config.runtimes.iter().any(|r| r.id == id && !r.enabled);
+    let resolve_runtime_candidate = |id: &str| -> Option<(String, Option<RuntimeConfig>)> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() || canban_types::is_legacy_role_id(trimmed) || is_disabled(trimmed) {
+            return None;
+        }
+        if config
+            .runtimes
+            .iter()
+            .any(|r| r.id == trimmed && r.enabled && !r.is_identity())
+        {
+            return Some((trimmed.to_owned(), None));
+        }
+        canban_runtimes::resolve_engine(config, trimmed, None)
+            .ok()
+            .map(|resolved| (resolved.id.clone(), Some(resolved)))
+    };
+
+    let mut conflict_bot_name: Option<String> = None;
+    let mut conflict_bot_id: Option<String> = None;
+    let resolved_target: Option<(String, Option<RuntimeConfig>)> = if let Some(bot_ref) =
+        bot.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
+        let bot_opt = db.list_bots().ok().and_then(|bots| {
+            bots.into_iter()
+                .find(|b| b.enabled && (b.id == bot_ref || b.slug.eq_ignore_ascii_case(bot_ref)))
         });
+        let Some(matched_bot) = bot_opt else {
+            return Ok(false);
+        };
+        let display = matched_bot.name.trim();
+        conflict_bot_name = Some(if display.is_empty() {
+            matched_bot.slug.clone()
+        } else {
+            display.to_owned()
+        });
+        conflict_bot_id = Some(matched_bot.id.clone());
+        resolve_runtime_candidate(&matched_bot.acp_agent)
+            .or_else(|| {
+                config
+                    .default_acp_agent
+                    .as_deref()
+                    .and_then(resolve_runtime_candidate)
+            })
+            .or_else(|| {
+                config
+                    .runtimes
+                    .iter()
+                    .find(|r| r.enabled && !r.is_identity())
+                    .map(|r| (r.id.clone(), None))
+            })
+    } else {
+        runtime
+            .as_deref()
+            .and_then(resolve_runtime_candidate)
+            .or_else(|| {
+                config
+                    .default_acp_agent
+                    .as_deref()
+                    .and_then(resolve_runtime_candidate)
+            })
+            .or_else(|| {
+                rework.as_ref().and_then(|to| {
+                    run.definition
+                        .steps
+                        .get(to)
+                        .and_then(WorkflowStep::agent_runtime)
+                        .and_then(resolve_runtime_candidate)
+                })
+            })
+            .or_else(|| {
+                config
+                    .runtimes
+                    .iter()
+                    .find(|r| r.enabled && !r.is_identity())
+                    .map(|r| (r.id.clone(), None))
+            })
+    };
+
+    let mut effective_config_owned: Option<Config> = None;
+    let conflict_profile = match resolved_target {
+        Some((id, Some(resolved_rt))) => {
+            let mut cloned = config.clone();
+            cloned.runtimes.push(resolved_rt);
+            effective_config_owned = Some(cloned);
+            Some(id)
+        }
+        Some((id, None)) => Some(id),
+        None => None,
+    };
+    let enqueue_config = effective_config_owned.as_ref().unwrap_or(config);
     let files_summary = if files.is_empty() {
         "(inspect `git status` in the Card worktree)".to_owned()
     } else {
@@ -1865,7 +1933,7 @@ pub fn rework_conflict_at(
     };
     let Some(mut entry) = queue.enqueue(
         db,
-        config,
+        enqueue_config,
         card,
         &project,
         &stage,
@@ -1903,13 +1971,16 @@ pub fn rework_conflict_at(
     run.inputs["title"] = json!(card.title);
     run.inputs["body"] = json!(card.body);
     run.inputs["pending_next"] = json!(continuation);
-    run.outputs.insert(
-        key.clone(),
-        json!({"state":"conflict","target_branch":target_branch,"target_head":target_head,"files":files,"conflict_round":attempts + 1,"profile_id":agent_id}),
-    );
-    run.history.push(
-        json!({"step":key,"visit":run.visit,"decision":"merge_conflict","profile_id":agent_id,"files":files,"at":now_ms}),
-    );
+    let mut out_val = json!({"state":"conflict","target_branch":target_branch,"target_head":target_head,"files":files,"conflict_round":attempts + 1,"profile_id":agent_id});
+    if let Some(bid) = &conflict_bot_id {
+        out_val["bot_id"] = json!(bid);
+    }
+    run.outputs.insert(key.clone(), out_val);
+    let mut hist_val = json!({"step":key,"visit":run.visit,"decision":"merge_conflict","profile_id":agent_id,"files":files,"at":now_ms});
+    if let Some(bid) = &conflict_bot_id {
+        hist_val["bot_id"] = json!(bid);
+    }
+    run.history.push(hist_val);
     card.human_gate = None;
     card.attention = None;
     card.revision += 1;
@@ -1918,17 +1989,30 @@ pub fn rework_conflict_at(
     run.error = None;
     run.input_digest = digest(db, card);
     run.updated_at = now_ms;
+    let conflict_who = if let Some(bot_name) = conflict_bot_name {
+        bot_name
+    } else if let Some(rt_name) = canban_runtimes::display_name(&agent_id) {
+        rt_name.to_owned()
+    } else if !agent_id.trim().is_empty() && !canban_types::is_legacy_role_id(&agent_id) {
+        agent_id.clone()
+    } else {
+        "Merge Agent".to_owned()
+    };
+    let mut ev_data = json!({"workflow_run_id":run.id,"target_branch":target_branch,"target_head":target_head,"files":files,"conflict_round":attempts + 1,"profile_id":agent_id});
+    if let Some(bid) = &conflict_bot_id {
+        ev_data["bot_id"] = json!(bid);
+    }
     log_at(
         db,
         card,
         "review.merge_conflict",
         "system",
         &format!(
-            "Merge conflict with {target_branch}; @{agent_id} will resolve it (round {}/{max_conflict_attempts})",
+            "Merge conflict with {target_branch}; {conflict_who} will resolve it (round {}/{max_conflict_attempts})",
             attempts + 1
         ),
         Some(&entry.id),
-        json!({"workflow_run_id":run.id,"target_branch":target_branch,"target_head":target_head,"files":files,"conflict_round":attempts + 1,"profile_id":agent_id}),
+        ev_data,
         now_ms,
     )?;
     db.save(run)?;
@@ -1992,7 +2076,7 @@ pub fn next_merge_queued_at_ms(db: Db<'_>, project_id: &str, now_ms: u64) -> Res
 
 /// Re-queues a failed, blocked, or stopped `Deliver` workflow run at the tail of its
 /// Project's FIFO merge queue (`waiting_delivery`) rather than bypassing active queue members
-/// or re-launching `@merger` out of order.
+/// or re-launching a conflict agent out of order.
 pub fn requeue_delivery(db: Db<'_>, card: &mut Card, run: &mut WorkflowRun) -> Result<()> {
     requeue_delivery_at(db, card, run, now())
 }
@@ -2293,13 +2377,12 @@ pub fn drive_cardless_at(db: Db<'_>, run: &mut WorkflowRun, now_ms: u64) -> Resu
                 );
             }
             WorkflowStep::Agent {
-                default_agent,
-                override_agent,
+                bot,
+                runtime,
                 instruction,
                 next: continuation,
                 ..
             } => {
-                let profile = override_agent.or(default_agent);
                 let rework_label = match run.inputs["rework_origin"].as_str() {
                     Some("script_failure") => "Workflow script failure to fix",
                     _ => "Feedback for this visit",
@@ -2329,7 +2412,8 @@ pub fn drive_cardless_at(db: Db<'_>, run: &mut WorkflowRun, now_ms: u64) -> Resu
                 }
                 run.inputs["pending_next"] = json!(continuation);
                 run.inputs["pending_agent"] = json!({
-                    "profile": profile,
+                    "bot": bot,
+                    "runtime": runtime,
                     "instruction": full_instruction,
                 });
                 run.state = "waiting_agent".into();
@@ -3021,7 +3105,8 @@ mod cardless_runtime_tests {
             (
                 "deliver",
                 WorkflowStep::Deliver {
-                    profile: None,
+                    bot: None,
+                    runtime: None,
                     target_branch: None,
                     strategy: MergeStrategy::Rebase,
                     sync_upstream: true,

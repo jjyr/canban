@@ -643,11 +643,16 @@ impl AppServer {
                     } else {
                         doc.columns.iter().map(|c| c.id.clone()).collect()
                     };
-                    let valid_targets = {
+                    let (valid_bots, valid_runtimes) = {
                         let store = self.store.lock().unwrap();
-                        crate::sessions::valid_agent_target_ids(Some(store.db()), &config)
+                        crate::sessions::valid_bot_and_runtime_ids(Some(store.db()), &config)
                     };
-                    canban_workflow_engine::validate_definition(&compiled, &cols, &valid_targets)?;
+                    canban_workflow_engine::validate_definition(
+                        &compiled,
+                        &cols,
+                        &valid_bots,
+                        &valid_runtimes,
+                    )?;
                 }
                 let (resolved_source_pid, effective_remote) = {
                     let mut store = self.store.lock().unwrap();
@@ -880,15 +885,6 @@ impl AppServer {
                     c.created_by = self
                         .active_github_login()
                         .unwrap_or_else(|| "Local".into());
-                    if let Some(assignee) = crate::sessions::parse_assignee_param(
-                        db,
-                        &config,
-                        Some(&project),
-                        &self.home,
-                        &p,
-                    )? {
-                        c.assignee = assignee;
-                    }
                     db.save(&c)?;
                     if let Some(note_id) = p["source_note_id"].as_str() {
                         let note: Note = db.get(note_id)?;
@@ -907,17 +903,8 @@ impl AppServer {
                             self.id_gen.as_ref(),
                         )?;
                     }
-                    let title_text = c.title.clone();
-                    let body_text = c.body.clone();
-                    started_stage = self.finalize_card_creation_in_tx(
-                        db,
-                        &config,
-                        &mut c,
-                        &project,
-                        &p,
-                        &[&title_text, &body_text],
-                        now_ms,
-                    )?;
+                    started_stage =
+                        self.finalize_card_creation_in_tx(db, &mut c, &project, &p, now_ms)?;
                     Ok(serde_json::to_value(c)?)
                 })?;
                 if started_stage {
@@ -955,12 +942,16 @@ impl AppServer {
                         None
                     };
                     let actor = if is_agent {
+                        let default_runtime = crate::bots::resolve_default_acp_agent(
+                            &config,
+                            self.exec_runner.as_ref(),
+                        );
                         let pid = active_entry
                             .as_ref()
                             .and_then(|t| t.agent.as_ref())
                             .map(|a| a.profile.id.as_str())
                             .or(profile_opt)
-                            .unwrap_or(&config.default_agent);
+                            .unwrap_or(default_runtime.as_str());
                         format!("agent:{pid}")
                     } else {
                         "user".to_owned()
@@ -984,24 +975,11 @@ impl AppServer {
                     if let Some(mode) = p.get("delivery_mode") {
                         c.delivery_mode = serde_json::from_value(mode.clone())?;
                     }
-                    if p.get("assignee").is_some() {
-                        let project = super::load_card_project(db, &self.home, &c.project_id)?;
-                        if let Some(assignee) = crate::sessions::parse_assignee_param(
-                            db,
-                            &config,
-                            Some(&project),
-                            &self.home,
-                            &p,
-                        )? {
-                            c.assignee = assignee;
-                        }
-                    }
                     c.revision += 1;
                     let now_ms = self.now_ms();
                     let changed_fields: Vec<&str> = [
                         (c.title != before.title).then_some("title"),
                         (c.body != before.body).then_some("body"),
-                        (c.assignee != before.assignee).then_some("assignee"),
                         (c.delivery_mode != before.delivery_mode).then_some("delivery_mode"),
                     ]
                     .into_iter()
@@ -1014,7 +992,7 @@ impl AppServer {
                         &actor,
                         "Card updated",
                         active_entry.as_ref().map(|t| t.id.clone()),
-                        json!({"title":c.title,"body":c.body,"assignee":c.assignee,"changed_fields":changed_fields,"before_revision":before.revision,"after_revision":c.revision}),
+                        json!({"title":c.title,"body":c.body,"changed_fields":changed_fields,"before_revision":before.revision,"after_revision":c.revision}),
                         now_ms,
                     )?;
                     db.save(&c)?;
@@ -1270,9 +1248,8 @@ impl AppServer {
                 Ok(serde_json::to_value(card)?)
             }),
             "comment.add" => self.mutate(method, &p, |db| {
-                let mut c = super::resolve_card(db, &p)?;
+                let c = super::resolve_card(db, &p)?;
                 ensure!(c.active(), "Restore the Card before commenting");
-                let before = c.clone();
                 let body = strp(&p, "body")?;
                 ensure!(!body.trim().is_empty(), "Comment is empty");
                 let explicit_id = p
@@ -1306,106 +1283,15 @@ impl AppServer {
                     ev.id = self.next_id();
                 }
                 let event = db.append(ev)?;
-                let project = super::load_card_project(db, &self.home, &c.project_id)?;
-                let stage = canban_workflow_engine::stage(&project.workflow, &c.stage)?;
-                let mut mentions = strings(&p, "mentions");
-                // Explicit recipients distinguish addressing an Agent from discussing its name.
-                // When `mentions` is omitted, explicit `@bot` / `@runtime` mentions take precedence;
-                // only fall back to `card.assignee` for human comments without explicit `@mentions`.
-                let is_agent_caller =
-                    p.get("execution").is_some_and(|v| !v.is_null()) || p["agent"] == true;
-                if p.get("mentions").is_none() {
-                    for name in crate::sessions::addressed_targets(db, &config, body) {
-                        if !mentions.contains(&name) {
-                            mentions.push(name);
-                        }
-                    }
-                    if mentions.is_empty()
-                        && !is_agent_caller
-                        && let Some(assignee) = c.assignee.as_deref()
-                        && crate::sessions::is_enabled_agent_target(db, &config, assignee)
-                    {
-                        mentions.push(assignee.to_owned());
-                    }
-                }
-                mentions.sort();
-                mentions.dedup();
-                for agent in mentions {
-                    let resolved = crate::sessions::resolve_agent_target(
-                        db,
-                        &config,
-                        Some(&project),
-                        &self.home,
-                        &agent,
-                    )?;
-                    let runtime = resolved.into_runtime();
-                    let context = crate::sessions::conversation(db, &c, &runtime, now_ms)?;
-                    let active = db.get::<TerminalEntry>(&context.id).ok().filter(|t| {
-                        t.agent.as_ref().is_some_and(|a| {
-                            a.card_id == c.id
-                                && a.profile.id == runtime.id
-                                && (!(c.human_gate.is_some()
-                                    && a.state == "queued"
-                                    && a.trigger.is_automatic())
-                                    && matches!(
-                                        a.state.as_str(),
-                                        "queued" | "starting" | "running" | "working" | "blocked"
-                                    )
-                                    || matches!(a.state.as_str(), "completed" | "backlog")
-                                        && a.profile == runtime
-                                        && a.terminal.is_some()
-                                        && !a.finished())
-                        })
-                    });
-                    let entry = if let Some(entry) = active {
-                        entry
-                    } else {
-                        let instruction = crate::sessions::render_card_mention_instruction(
-                            &runtime.id,
-                            Some(body),
-                        );
-                        enqueue_runtime(
-                            db,
-                            &mut c,
-                            &project,
-                            stage,
-                            ExecutionTrigger::Comment {
-                                comment_id: event.id.clone(),
-                            },
-                            runtime.clone(),
-                            true,
-                            Some(instruction),
-                            now_ms,
-                        )?
-                        .context("Question not queued")?
-                    };
-                    let question = Question {
-                        id: format!("{}:{}", event.id, runtime.id),
-                        project_id: c.project_id.clone(),
-                        card_id: c.id.clone(),
-                        profile_id: runtime.id,
-                        comment_id: event.id.clone(),
-                        body: body.into(),
-                        terminal_id: Some(entry.id.clone()),
-                        state: "pending".into(),
-                        error: None,
-                        reply_path: None,
-                        created_at: now_ms,
-                    };
-                    db.save(&question)?;
-                }
-                if c != before {
-                    c.revision += 1;
-                    db.save(&c)?;
-                }
+                // Option 1: @mentions in task comments are passive references only; do not
+                // auto-create `Question` records or spawn agent executions from comments.
                 let mut result = serde_json::to_value(event)?;
                 result["card_revision"] = json!(c.revision);
                 Ok(result)
             }),
             "comment.update" => self.mutate(method, &p, |db| {
-                let mut c = super::resolve_card(db, &p)?;
+                let c = super::resolve_card(db, &p)?;
                 ensure!(c.active(), "Restore the Card before editing comments");
-                let before = c.clone();
                 let comment_id = strp(&p, "comment_id")?;
                 let body = strp(&p, "body")?;
                 ensure!(!body.trim().is_empty(), "Comment is empty");
@@ -1436,130 +1322,8 @@ impl AppServer {
                 event.data["edited_at"] = json!(edited_at);
                 db.save(&event)?;
 
-                for mut question in db.list::<Question>()?.into_iter().filter(|q| {
-                    q.card_id == c.id && q.comment_id == event.id && q.state == "pending"
-                }) {
-                    let instruction = crate::sessions::render_card_mention_instruction(
-                        &question.profile_id,
-                        Some(body),
-                    );
-                    question.body = body.into();
-                    db.save(&question)?;
-                    if let Some(tid) = question.terminal_id.as_deref()
-                        && let Ok(mut entry) = db.get::<TerminalEntry>(tid)
-                        && let Some(agent) = entry.agent.as_mut()
-                    {
-                        let mut entry_changed = false;
-                        if agent.state == "queued"
-                            && matches!(
-                                &agent.trigger,
-                                ExecutionTrigger::Comment { comment_id: cid } if cid == &event.id
-                            )
-                        {
-                            agent.instruction = instruction.clone();
-                            agent.updated_at = edited_at;
-                            entry_changed = true;
-                        }
-                        if let Some(pending) = agent.pending.as_mut()
-                            && matches!(
-                                &pending.trigger,
-                                ExecutionTrigger::Comment { comment_id: cid } if cid == &event.id
-                            )
-                        {
-                            pending.instruction = instruction.clone();
-                            entry_changed = true;
-                        }
-                        if entry_changed {
-                            db.save(&entry)?;
-                        }
-                    }
-                }
-
-                // Preserve existing mentions without redelivery; allow newly added @Agent mentions.
-                if p.get("mentions").is_some() {
-                    let project = super::load_card_project(db, &self.home, &c.project_id)?;
-                    let stage = canban_workflow_engine::stage(&project.workflow, &c.stage)?;
-                    let mut mentions = strings(&p, "mentions");
-                    mentions.sort();
-                    mentions.dedup();
-                    for agent in mentions {
-                        let resolved = crate::sessions::resolve_agent_target(
-                            db,
-                            &config,
-                            Some(&project),
-                            &self.home,
-                            &agent,
-                        )?;
-                        let runtime = resolved.into_runtime();
-                        let qid = format!("{}:{}", event.id, runtime.id);
-                        if db.get::<Question>(&qid).is_ok() {
-                            continue;
-                        }
-                        let context = crate::sessions::conversation(db, &c, &runtime, edited_at)?;
-                        let active = db.get::<TerminalEntry>(&context.id).ok().filter(|t| {
-                            t.agent.as_ref().is_some_and(|a| {
-                                a.card_id == c.id
-                                    && a.profile.id == runtime.id
-                                    && (!(c.human_gate.is_some()
-                                        && a.state == "queued"
-                                        && a.trigger.is_automatic())
-                                        && matches!(
-                                            a.state.as_str(),
-                                            "queued"
-                                                | "starting"
-                                                | "running"
-                                                | "working"
-                                                | "blocked"
-                                        )
-                                        || matches!(a.state.as_str(), "completed" | "backlog")
-                                            && a.profile == runtime
-                                            && a.terminal.is_some()
-                                            && !a.finished())
-                            })
-                        });
-                        let entry = if let Some(entry) = active {
-                            entry
-                        } else {
-                            let instruction = crate::sessions::render_card_mention_instruction(
-                                &runtime.id,
-                                Some(body),
-                            );
-                            enqueue_runtime(
-                                db,
-                                &mut c,
-                                &project,
-                                stage,
-                                ExecutionTrigger::Comment {
-                                    comment_id: event.id.clone(),
-                                },
-                                runtime.clone(),
-                                true,
-                                Some(instruction),
-                                edited_at,
-                            )?
-                            .context("Question not queued")?
-                        };
-                        let question = Question {
-                            id: qid,
-                            project_id: c.project_id.clone(),
-                            card_id: c.id.clone(),
-                            profile_id: runtime.id,
-                            comment_id: event.id.clone(),
-                            body: body.into(),
-                            terminal_id: Some(entry.id.clone()),
-                            state: "pending".into(),
-                            error: None,
-                            reply_path: None,
-                            created_at: edited_at,
-                        };
-                        db.save(&question)?;
-                    }
-                }
-
-                if c != before {
-                    c.revision += 1;
-                    db.save(&c)?;
-                }
+                // Option 1: editing a task comment never spawns new `Question` records or
+                // dispatches agent executions.
                 let mut update_ev = canban_timeline::event_at(
                     &c.project_id,
                     &c.id,
@@ -1895,19 +1659,14 @@ impl AppServer {
     }
 
     /// Finalizes `card.create` / `github.issue.add`: optionally transitions to `stage`
-    /// (`Create & Start` via standard `card.stage_changed` workflow dispatch) or wakes initial mentions/assignee.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Transaction-scoped creation context, project, params, prose sources, and clock"
-    )]
+    /// (`Create & Start` via standard `card.stage_changed` workflow dispatch).
+    /// Under Option 1, `@bot` mentions in task title/body are passive references only.
     pub(crate) fn finalize_card_creation_in_tx(
         &self,
         db: Db<'_>,
-        config: &Config,
         c: &mut Card,
         project: &Project,
         p: &Value,
-        prose_sources: &[&str],
         now_ms: u64,
     ) -> Result<bool> {
         let requested_stage = p["stage"].as_str().map(str::trim).filter(|s| !s.is_empty());
@@ -1944,16 +1703,6 @@ impl AppServer {
                 return Ok(true);
             }
         }
-        crate::sessions::queue_card_mentions(
-            db,
-            config,
-            &self.home,
-            c,
-            project,
-            p,
-            prose_sources,
-            now_ms,
-        )?;
         Ok(false)
     }
 }

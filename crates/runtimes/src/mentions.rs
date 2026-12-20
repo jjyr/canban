@@ -130,9 +130,11 @@ mod tests {
     #[test]
     fn prose_mentions_are_addressed_while_code_and_quotes_are_ignored() {
         let mut runtimes = Config::default().runtimes;
-        if let Some(p) = runtimes.iter_mut().find(|p| p.id == "planner") {
-            p.enabled = false;
-        }
+        runtimes.push(RuntimeConfig {
+            id: "helper".into(),
+            enabled: false,
+            ..Default::default()
+        });
         assert_eq!(
             addressed("@codex @claude explain this", &runtimes),
             vec!["codex", "claude"]
@@ -141,7 +143,7 @@ mod tests {
             addressed("Please ask @claude, and let (@codex) review.", &runtimes),
             vec!["claude", "codex"]
         );
-        assert!(addressed("Disabled @planner ignored", &runtimes).is_empty());
+        assert!(addressed("Disabled @helper ignored", &runtimes).is_empty());
         assert!(addressed("> @claude quoted", &runtimes).is_empty());
         assert!(addressed("Use `@claude` inline or email user@codex", &runtimes).is_empty());
         assert!(addressed("```md\n@claude in fence\n```", &runtimes).is_empty());

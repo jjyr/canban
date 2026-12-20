@@ -45,18 +45,13 @@ fn ordered_steps(definition: &WorkflowDefinition, root: Option<&str>) -> Vec<Str
 
 fn step_badge_label(id: &str, step: &WorkflowStep) -> String {
     match step {
-        step @ WorkflowStep::Agent {
-            override_agent,
-            default_agent,
-            ..
-        } => {
+        WorkflowStep::Agent { bot, runtime, .. } => {
             let role = id.strip_prefix("agent:").unwrap_or(id);
-            if let Some(p) = override_agent.as_deref() {
-                format!("{role} (@{p} · override)")
-            } else if let Some(p) = default_agent.as_deref() {
-                format!("{role} (@{p})")
+            if let Some(b) = bot.as_deref() {
+                format!("{role} (@{b})")
+            } else if let Some(rt) = runtime.as_deref() {
+                format!("{role} ({})", crate::sessions::runtime_display_label(rt))
             } else {
-                let _ = step;
                 role.to_owned()
             }
         }
@@ -124,7 +119,7 @@ struct WorkflowPanelModel {
     had_previous_run: bool,
     att_profiles: std::collections::BTreeMap<String, (String, Option<u64>, bool, Option<String>)>,
     queue_info: Option<MergeQueueInfo>,
-    active_batch: Option<(canban_types::MergeBatch, usize, usize)>,
+    active_batch: Option<(canban_types::MergeBatch, usize, usize, String)>,
 }
 
 pub fn render(ui: Ui) -> impl IntoElement {
@@ -172,7 +167,12 @@ pub fn render(ui: Ui) -> impl IntoElement {
                     });
                     Some((
                         t.id.clone(),
-                        (a.profile.id.clone(), started_at, retryable, err),
+                        (
+                            crate::sessions::bot_or_runtime_label(&s.bots, &a.profile.id),
+                            started_at,
+                            retryable,
+                            err,
+                        ),
                     ))
                 })
                 .collect();
@@ -245,7 +245,10 @@ pub fn render(ui: Ui) -> impl IntoElement {
             });
             let active_batch = s
                 .active_merge_batch_for_card(&card_id)
-                .map(|(b, idx, total)| (b.clone(), idx, total));
+                .map(|(b, idx, total)| {
+                    let actor = crate::sessions::bot_or_runtime_label(&s.bots, &b.profile_id);
+                    (b.clone(), idx, total, actor)
+                });
             (
                 active_visible,
                 any_active,
@@ -471,9 +474,10 @@ pub fn render(ui: Ui) -> impl IntoElement {
                             && matches!(step, WorkflowStep::Deliver { .. })
                             && matches!(run.state.as_str(), "waiting_agent" | "running")
                             && !deliver_retryable
-                            && let Some(prof) = active_profile
+                            && let Some(actor) = active_profile
+                            && actor != "Task Agent"
                         {
-                            badge_label = format!("{badge_label} (@{prof})");
+                            badge_label = format!("{badge_label} ({actor})");
                         }
                         if let Some(out) = script_out {
                             if out["timed_out"] == true {
@@ -723,7 +727,7 @@ pub fn render(ui: Ui) -> impl IntoElement {
                                 .disabled(pending_action),
                             );
                         }
-                        if let Some((ref batch, _, _)) = active_batch
+                        if let Some((ref batch, _, _, _)) = active_batch
                             && matches!(batch.state.as_str(), "queued" | "running")
                         {
                             let thread_id = batch.thread_id.clone().or_else(|| {
@@ -789,31 +793,38 @@ pub fn render(ui: Ui) -> impl IntoElement {
                     let batch_state_label = |batch: &canban_types::MergeBatch,
                                              idx: usize,
                                              total: usize,
+                                             actor: &str,
                                              fallback: String| match batch.state.as_str() {
                         "integrating" => format!("Integrating batch ({idx} of {total})…"),
                         "testing" => format!("Testing batch ({idx} of {total})…"),
-                        "queued" => format!(
-                            "Batch queued for @{} ({idx} of {total})…",
-                            batch.profile_id
-                        ),
-                        "running" => format!(
-                            "Resolving batch (@{} · {idx} of {total})…",
-                            batch.profile_id
-                        ),
+                        "queued" if actor != "Task Agent" => {
+                            format!("Batch queued for {actor} ({idx} of {total})…")
+                        }
+                        "queued" => format!("Batch queued ({idx} of {total})…"),
+                        "running" if actor != "Task Agent" => {
+                            format!("Resolving batch ({actor} · {idx} of {total})…")
+                        }
+                        "running" => format!("Resolving batch ({idx} of {total})…"),
                         _ => fallback,
                     };
                     let state_label = match run.state.as_str() {
                         "stale" => "Changes required".to_owned(),
                         "waiting_batch" => {
-                            if let Some((ref batch, idx, total)) = active_batch {
-                                batch_state_label(batch, idx, total, format!("Batch {idx} of {total}…"))
+                            if let Some((ref batch, idx, total, ref actor)) = active_batch {
+                                batch_state_label(
+                                    batch,
+                                    idx,
+                                    total,
+                                    actor,
+                                    format!("Batch {idx} of {total}…"),
+                                )
                             } else {
                                 "In merge batch…".to_owned()
                             }
                         }
                         "waiting_delivery" => {
-                            if let Some((ref batch, idx, total)) = active_batch {
-                                batch_state_label(batch, idx, total, "Merging…".to_owned())
+                            if let Some((ref batch, idx, total, ref actor)) = active_batch {
+                                batch_state_label(batch, idx, total, actor, "Merging…".to_owned())
                             } else if let Some(q) = &queue_info {
                                 if q.pos > 1 {
                                     if q.head_resolving {
@@ -847,8 +858,10 @@ pub fn render(ui: Ui) -> impl IntoElement {
                             } else if agent_retryable {
                                 "Agent interrupted".to_owned()
                             } else if run.inputs["conflict_attempts"].as_u64().unwrap_or(0) > 0 {
-                                if let Some(prof) = active_profile {
-                                    format!("Resolving merge conflict (@{prof})…")
+                                if let Some(actor) = active_profile
+                                    && actor != "Task Agent"
+                                {
+                                    format!("Resolving merge conflict ({actor})…")
                                 } else {
                                     "Resolving merge conflict…".to_owned()
                                 }
@@ -930,7 +943,7 @@ pub fn render(ui: Ui) -> impl IntoElement {
                         )
                         .child(stepper);
 
-                    if let Some((ref batch, idx, total)) = active_batch {
+                    if let Some((ref batch, idx, total, ref actor)) = active_batch {
                         let nums = batch
                             .items
                             .iter()
@@ -946,14 +959,14 @@ pub fn render(ui: Ui) -> impl IntoElement {
                                 let cmd = batch.test_command.as_deref().unwrap_or("batch tests");
                                 format!("Running `{cmd}` for batch ({idx} of {total}: {nums})")
                             }
-                            "queued" => format!(
-                                "Batch queued for @{} ({idx} of {total}: {nums})",
-                                batch.profile_id
+                            "queued" if actor != "Task Agent" => format!(
+                                "Batch queued for {actor} ({idx} of {total}: {nums})"
                             ),
-                            "running" => format!(
-                                "@{} resolving batch ({idx} of {total}: {nums})",
-                                batch.profile_id
-                            ),
+                            "queued" => format!("Batch queued ({idx} of {total}: {nums})"),
+                            "running" if actor != "Task Agent" => {
+                                format!("{actor} resolving batch ({idx} of {total}: {nums})")
+                            }
+                            "running" => format!("Resolving batch ({idx} of {total}: {nums})"),
                             _ => format!("Merge batch ({idx} of {total}: {nums})"),
                         };
                         if batch.failure_kind.as_deref() == Some("conflict")

@@ -59,6 +59,35 @@ fn default_profile_id(ui: Ui) -> String {
     crate::sessions::default_profile(ui)
 }
 
+/// Encoded value stored in `submit_profile`: `""` (default), `"bot:<slug>"`, or `"runtime:<id>"`.
+fn parse_submit_target(raw: &str, bots: &[canban_types::Bot]) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    if let Some(b) = trimmed
+        .strip_prefix("bot:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return (Some(b.to_owned()), None);
+    }
+    if let Some(rt) = trimmed
+        .strip_prefix("runtime:")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
+    {
+        return (None, Some(rt.to_owned()));
+    }
+    if canban_types::is_legacy_role_id(trimmed) {
+        return (None, None);
+    }
+    if let Some(bot) = bots.iter().find(|b| b.id == trimmed || b.slug == trimmed) {
+        return (Some(bot.slug.clone()), None);
+    }
+    (None, Some(trimmed.to_owned()))
+}
+
 pub fn context_label_untracked(ui: Ui) -> String {
     let st = ui.review_state;
     let mode = st.mode.get_untracked();
@@ -93,8 +122,9 @@ pub fn context_label_untracked(ui: Ui) -> String {
 
 pub fn open_submit_panel(ui: Ui) {
     let st = ui.review_state;
-    if st.submit_profile.get_untracked().is_empty() {
-        st.submit_profile.set(default_profile_id(ui));
+    let cur = st.submit_profile.get_untracked();
+    if !cur.is_empty() && canban_types::is_legacy_role_id(cur.trim()) {
+        st.submit_profile.set(String::new());
     }
     let has_card = ui.current_card().is_some()
         && (st.compact.get_untracked() || st.mode.get_untracked() != "git");
@@ -593,65 +623,128 @@ fn host_profiles_for_review(ui: Ui) -> Vec<canban_types::RuntimeConfig> {
     let list: Vec<canban_types::RuntimeConfig> = crate::backend::config_for_host(&hid)
         .runtimes
         .into_iter()
-        .filter(|p| p.enabled)
+        .filter(|p| p.enabled && !p.is_identity())
         .collect();
     if list.is_empty() {
-        ui.runtimes.get_untracked()
+        ui.runtimes
+            .get_untracked()
+            .into_iter()
+            .filter(|p| p.enabled && !p.is_identity())
+            .collect()
     } else {
         list
     }
 }
 
+fn enabled_bots_for_review(ui: Ui) -> Vec<canban_types::Bot> {
+    let proj_id = untracked(|| ui.current_project().map(|p| p.id));
+    ui.bots
+        .get_untracked()
+        .into_iter()
+        .filter(|b| {
+            b.enabled
+                && (b.scope != canban_types::BotScope::Project
+                    || proj_id.is_none()
+                    || b.scope_id.as_deref() == proj_id.as_deref())
+        })
+        .collect()
+}
+
 fn profile_picker(ui: Ui, selected: Signal<String>) -> impl IntoElement {
     let trigger = computed(move || {
         let profiles = host_profiles_for_review(ui);
+        let bots = ui.bots.get();
         let current = selected.get();
-        let display = if current.is_empty() {
-            default_profile_id(ui)
+        let (bot_opt, rt_opt) = parse_submit_target(&current, &bots);
+        if let Some(b_ref) = bot_opt {
+            if let Some(bot) = bots.iter().find(|b| b.id == b_ref || b.slug == b_ref) {
+                let mark = crate::runtimes::agent_icon(&bot.acp_agent);
+                return (mark, format!("{} (@{})", bot.name, bot.slug));
+            }
+            return (Icon::Agent, format!("@{b_ref}"));
+        }
+        if let Some(rt_id) = rt_opt {
+            let proj_for_icon = ui.current_project();
+            let mark = profiles
+                .iter()
+                .find(|p| p.id == rt_id)
+                .map(|p| crate::runtimes::effective_provider(p, proj_for_icon.as_ref()).0)
+                .unwrap_or_else(|| crate::runtimes::agent_icon(&rt_id));
+            let title = profiles
+                .iter()
+                .find(|p| p.id == rt_id)
+                .and_then(|p| p.name.clone().filter(|n| !n.trim().is_empty()))
+                .unwrap_or_else(|| crate::sessions::runtime_display_label(&rt_id));
+            return (mark, title);
+        }
+        let default_id = default_profile_id(ui);
+        if default_id.is_empty() {
+            (Icon::Agent, "Default".to_owned())
         } else {
-            current
-        };
-        let proj_for_icon = ui.current_project();
-        let mark = profiles
-            .iter()
-            .find(|p| p.id == display)
-            .map(|p| crate::runtimes::effective_provider(p, proj_for_icon.as_ref()).0)
-            .unwrap_or(Icon::Agent);
-        (mark, display)
+            let mark = crate::runtimes::agent_icon(&default_id);
+            (
+                mark,
+                format!(
+                    "Default ({})",
+                    crate::sessions::runtime_display_label(&default_id)
+                ),
+            )
+        }
     });
     dynamic(move || {
         let (mark, display) = trigger.get();
         action_with_icon(
             mark,
-            format!("@{display} ▾"),
+            format!("{display} ▾"),
             Variant::Secondary,
             move |_| {
+                let bots = enabled_bots_for_review(ui);
                 let list = host_profiles_for_review(ui);
+                let proj = untracked(|| ui.current_project());
+                let def_id = default_profile_id(ui);
                 ui.spawn(async move {
-                    let items: Vec<MenuItem> = if list.is_empty() {
-                        vec![MenuItem::new("@developer").on_select(move || {
-                            selected.try_set("developer".into());
-                        })]
+                    let default_lbl = if def_id.is_empty() {
+                        "Default".to_owned()
                     } else {
-                        let proj = untracked(|| ui.current_project());
-                        list.into_iter()
-                            .map(|p| {
-                                let pid = p.id.clone();
-                                let (prov, overridden) =
-                                    crate::runtimes::effective_provider_name(&p, proj.as_ref());
-                                let suffix = if overridden {
-                                    format!("{prov} · Project override")
-                                } else {
-                                    prov
-                                };
-                                MenuItem::new(format!("@{} ({suffix})", p.id)).on_select(
-                                    move || {
-                                        selected.try_set(pid.clone());
-                                    },
-                                )
-                            })
-                            .collect()
+                        format!(
+                            "Default ({})",
+                            crate::sessions::runtime_display_label(&def_id)
+                        )
                     };
+                    let mut items: Vec<MenuItem> =
+                        vec![MenuItem::new(default_lbl).on_select(move || {
+                            selected.try_set(String::new());
+                        })];
+                    for bot in bots {
+                        let slug = bot.slug.clone();
+                        items.push(
+                            MenuItem::new(format!("{} (@{})", bot.name, bot.slug)).on_select(
+                                move || {
+                                    selected.try_set(format!("bot:{slug}"));
+                                },
+                            ),
+                        );
+                    }
+                    for p in list {
+                        let pid = p.id.clone();
+                        let title = p
+                            .name
+                            .clone()
+                            .filter(|n| !n.trim().is_empty())
+                            .unwrap_or_else(|| crate::sessions::runtime_display_label(&p.id));
+                        let (prov, overridden) =
+                            crate::runtimes::effective_provider_name(&p, proj.as_ref());
+                        let label_text = if overridden {
+                            format!("{title} ({prov} · Project override)")
+                        } else if prov.eq_ignore_ascii_case(&title) {
+                            title
+                        } else {
+                            format!("{title} ({prov})")
+                        };
+                        items.push(MenuItem::new(label_text).on_select(move || {
+                            selected.try_set(format!("runtime:{pid}"));
+                        }));
+                    }
                     popup_menu(items).await;
                 });
             },
@@ -765,14 +858,9 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
             return;
         }
 
-        let profile_id = {
-            let p = st.submit_profile.get_untracked();
-            if p.is_empty() {
-                default_profile_id(ui)
-            } else {
-                p
-            }
-        };
+        let (bot_opt, runtime_opt) = ui
+            .bots
+            .with_untracked(|bots| parse_submit_target(&st.submit_profile.get_untracked(), bots));
         let project_id = ui
             .current_card()
             .map(|c| c.project_id)
@@ -780,7 +868,7 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
             .unwrap_or_else(|| ui.project.get_untracked());
         let ctx_label = context_label_untracked(ui);
 
-        let payload = match action_kind.as_str() {
+        let mut payload = match action_kind.as_str() {
             "card_comment" => json!({
                 "mode": "card",
                 "card_id": ui.card.get_untracked(),
@@ -792,7 +880,7 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
             "card_agent" => json!({
                 "mode": "card",
                 "card_id": ui.card.get_untracked(),
-                "profile_id": profile_id,
+                "ask_agent": true,
                 "summary": summary,
                 "comments": inline_json,
                 "context_label": ctx_label,
@@ -801,7 +889,7 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
             "new_card" => json!({
                 "mode": "new_card",
                 "project_id": project_id,
-                "profile_id": profile_id,
+                "ask_agent": true,
                 "title": st.submit_new_card_title.get_untracked(),
                 "summary": summary,
                 "comments": inline_json,
@@ -827,7 +915,6 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
                 json!({
                     "mode": "terminal",
                     "project_id": project_id,
-                    "profile_id": profile_id,
                     "compare_ref": st.compare_ref.get_untracked(),
                     "create_worktree": st.submit_create_worktree.get_untracked(),
                     "cwd": effective_cwd,
@@ -837,6 +924,13 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
                 })
             }
         };
+        if action_kind != "card_comment" {
+            if let Some(bot_id) = bot_opt {
+                payload["bot_id"] = json!(bot_id);
+            } else if let Some(runtime_id) = runtime_opt {
+                payload["runtime_id"] = json!(runtime_id);
+            }
+        }
 
         let clear_scope = submitted_scope;
         dispatch_then(ui, "review.send_agent", payload, move |res| {

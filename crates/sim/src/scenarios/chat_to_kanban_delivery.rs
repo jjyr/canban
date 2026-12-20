@@ -202,7 +202,7 @@ steps:
     uses: complete
 "#;
 
-const BOT_ALIAS_WORKFLOW_YAML: &str = r#"schema: 14
+const BOT_ALIAS_WORKFLOW_YAML: &str = r#"schema: 15
 id: bot-agent-flow
 name: Bot Alias Agent Flow
 workspace:
@@ -217,8 +217,8 @@ steps:
     stage: develop
     uses: agent
     with:
-      bot: developer
-      instruction: Implement the promoted card using the unified developer bot.
+      bot: main
+      instruction: Implement the promoted card using the main bot.
     next: finish
   - id: finish
     stage: develop
@@ -1105,9 +1105,10 @@ pub fn run(seed: u64) -> Result<u64> {
             .find(|m| unqualified_entity_id(&m.id) == raw_card_aid)
             .context("assistant card message missing")?;
         ensure!(
-            assistant_card_msg.sender_id == "developer"
-                && assistant_card_msg.profile_id.as_deref() == Some("developer"),
-            "expected assistant card message to attribute specialist profile developer, got: {assistant_card_msg:?}"
+            assistant_card_msg.sender_kind == canban_bots::ChatSenderKind::Agent
+                && assistant_card_msg.sender_id == "task_agent"
+                && assistant_card_msg.profile_id.as_deref() == Some("agy"),
+            "expected assistant card message to attribute Task Agent on agy runtime, got: {assistant_card_msg:?}"
         );
         let card_text: String = assistant_card_msg
             .parts
@@ -1193,7 +1194,7 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("chat_delivery.chat_message_promoted_to_card");
 
-        // Verify (c): Workflow YAML v14 `uses: agent` with `with: { bot: developer }` compiles
+        // Verify (c): Workflow YAML v15 `uses: agent` with `with: { bot: main }` compiles
         // and runs cleanly to completion on the promoted Card.
         let bot_run_val = remote_call(
             world,

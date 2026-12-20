@@ -9744,7 +9744,9 @@ fn render_mobile_card_embed(ui: Ui, state: MobileState, embed: &RichEmbed) -> Vi
                     } else if run.state == "failed" || run.error.is_some() {
                         Some(("Failed".to_owned(), Tone::Danger, false))
                     } else if let Some(agent) = active_agent {
-                        Some((format!("Running @{}", agent.profile.id), Tone::Info, true))
+                        let actor =
+                            crate::sessions::bot_or_runtime_label(&s.bots, &agent.profile.id);
+                        Some((format!("Running {actor}"), Tone::Info, true))
                     } else {
                         Some(("Running".to_owned(), Tone::Info, true))
                     }
@@ -9754,7 +9756,11 @@ fn render_mobile_card_embed(ui: Ui, state: MobileState, embed: &RichEmbed) -> Vi
                             Some(("Needs you".to_owned(), Tone::Attention, true))
                         }
                         "failed" => Some(("Failed".to_owned(), Tone::Danger, false)),
-                        _ => Some((format!("Running @{}", agent.profile.id), Tone::Info, true)),
+                        _ => {
+                            let actor =
+                                crate::sessions::bot_or_runtime_label(&s.bots, &agent.profile.id);
+                            Some((format!("Running {actor}"), Tone::Info, true))
+                        }
                     }
                 } else {
                     None
@@ -9948,24 +9954,25 @@ fn render_mobile_message(
     let is_user = msg.sender_kind == ChatSenderKind::User;
     let (sender_name, sender_color) = match msg.sender_kind {
         ChatSenderKind::User => ("You".to_owned(), ACCENT),
-        ChatSenderKind::Bot | ChatSenderKind::Agent => {
-            if let Some((name, is_main)) = bot_names.get(&msg.sender_id) {
+        ChatSenderKind::Bot => {
+            let bare = chat_state::strip_host_prefix(&msg.sender_id);
+            if let Some((name, is_main)) = bot_names
+                .get(&msg.sender_id)
+                .or_else(|| bot_names.get(bare))
+            {
                 (format_bot_title(name, *is_main), TEXT)
-            } else if is_main_bot_id(&msg.sender_id) {
+            } else if is_main_bot_id(bare) {
                 let main_name = bot_names
                     .values()
                     .find(|(_, is_main)| *is_main)
                     .map(|(name, _)| name.as_str())
                     .unwrap_or("Bot");
                 (format_bot_title(main_name, true), TEXT)
-            } else if let Some(prof) = msg.profile_id.as_deref().filter(|p| !p.is_empty()) {
-                (format!("@{prof}"), TEXT)
-            } else if !msg.sender_id.trim().is_empty() {
-                (format!("@{}", msg.sender_id), TEXT)
             } else {
                 ("Bot".to_owned(), TEXT)
             }
         }
+        ChatSenderKind::Agent => ("Task Agent".to_owned(), TEXT),
         ChatSenderKind::System => ("System".to_owned(), MUTED),
         ChatSenderKind::External => {
             let label = msg
@@ -10025,9 +10032,11 @@ fn render_mobile_message(
 
     if is_mobile_workflow_task_start_message(msg) {
         return row.child(render_mobile_workflow_task_start(
+            ui,
             msg,
             &msg_timestamp,
             expanded_tools,
+            bot_names,
         ));
     }
 
@@ -11661,10 +11670,53 @@ fn extract_mobile_workflow_brief_summary(raw: &str) -> String {
     "Workflow prompt".to_owned()
 }
 
+fn resolve_mobile_brief_actor(
+    ui: Ui,
+    embed_start: Option<&canban_types::RichEmbed>,
+    bot_names: &BTreeMap<String, (String, bool)>,
+) -> Option<String> {
+    let embed = embed_start?;
+    if let Some(bot_ref) = embed.payload["bot_id"]
+        .as_str()
+        .or_else(|| embed.payload["bot"].as_str())
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty())
+    {
+        let bare = chat_state::strip_host_prefix(bot_ref);
+        if let Some((name, is_main)) = bot_names.get(bot_ref).or_else(|| bot_names.get(bare)) {
+            return Some(format_bot_title(name, *is_main));
+        }
+        if let Some(name) = ui.snapshot.with_untracked(|s| {
+            s.bots
+                .iter()
+                .find(|b| {
+                    b.id == bot_ref
+                        || chat_state::strip_host_prefix(&b.id) == bare
+                        || b.slug.trim() == bare
+                })
+                .map(|b| format_bot_title(&b.name, is_main_bot(b)))
+        }) {
+            return Some(name);
+        }
+    }
+    embed.payload["runtime"]
+        .as_str()
+        .or_else(|| embed.payload["runtime_id"].as_str())
+        .map(|s| s.trim().trim_start_matches('@'))
+        .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
+        .map(|s| {
+            canban_runtimes::display_name(s)
+                .map(str::to_owned)
+                .unwrap_or_else(|| s.to_owned())
+        })
+}
+
 fn render_mobile_workflow_task_start(
+    ui: Ui,
     msg: &ChatMessage,
     timestamp: &str,
     expanded_tools: Signal<BTreeSet<String>>,
+    bot_names: &BTreeMap<String, (String, bool)>,
 ) -> AnyElement {
     let embed_start = msg.parts.iter().find_map(|part| match part {
         ChatContentPart::RichEmbed(embed) if embed.kind.eq_ignore_ascii_case("task_step_start") => {
@@ -11706,33 +11758,39 @@ fn render_mobile_workflow_task_start(
                     .map(str::to_owned)
             })
         });
-    let agent_handle = msg
-        .profile_id
-        .as_deref()
-        .or_else(|| {
-            embed_start.and_then(|e| {
-                e.payload["profile_id"]
-                    .as_str()
-                    .or_else(|| e.payload["agent"].as_str())
-            })
-        })
-        .map(|s| s.trim().trim_start_matches('@'))
-        .filter(|s| !s.is_empty())
-        .map(|s| format!("@{s}"));
+    let agent_handle = resolve_mobile_brief_actor(ui, embed_start, bot_names);
 
     let mut meta_parts: Vec<String> = Vec::new();
-    let sender_trimmed = msg.sender_id.trim();
+    let sender_trimmed = chat_state::strip_host_prefix(msg.sender_id.trim());
     let req_key_trimmed = msg
         .client_request_key
         .as_deref()
         .map(str::trim)
         .unwrap_or("");
-    if sender_trimmed.starts_with("schedule:") || req_key_trimmed.starts_with("schedule:") {
-        meta_parts.push("Schedule".to_owned());
+    if sender_trimmed.starts_with("schedule:")
+        || req_key_trimmed.starts_with("schedule:")
+        || req_key_trimmed.starts_with("sched:")
+    {
+        let sched_label = sender_trimmed
+            .strip_prefix("schedule:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.rsplit(':').next().unwrap_or(s));
+        match sched_label {
+            Some(name) if !name.is_empty() => meta_parts.push(format!("Schedule · {name}")),
+            _ => meta_parts.push("Schedule".to_owned()),
+        }
     } else if sender_trimmed.starts_with("merge_batch:")
         || req_key_trimmed.starts_with("merge_batch:")
     {
-        meta_parts.push("Merge Batch".to_owned());
+        let batch_label = sender_trimmed
+            .strip_prefix("merge_batch:")
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match batch_label {
+            Some(name) => meta_parts.push(format!("Merge Batch · {name}")),
+            None => meta_parts.push("Merge Batch".to_owned()),
+        }
     } else {
         match step_name {
             Some(step) => meta_parts.push(format!("Step · {step}")),

@@ -1172,7 +1172,7 @@ fn extract_profile_from_terminal_or_actor<'a>(
     {
         return profile.to_owned();
     }
-    "developer".into()
+    "task_agent".into()
 }
 
 fn reconstruct_runs(
@@ -1221,7 +1221,7 @@ fn reconstruct_runs(
                     .filter(|s| !s.is_empty())
                     .map(|p| format!("{}:{p}", ev.card_id))
             })
-            .unwrap_or_else(|| format!("{}:developer", ev.card_id));
+            .unwrap_or_else(|| format!("{}:task_agent", ev.card_id));
         let profile_id =
             extract_profile_from_terminal_or_actor(&ev.card_id, &terminal_id, &ev.actor);
         let explicit_num = ev.data["run_number"].as_u64().unwrap_or(0) as u32;
@@ -1629,7 +1629,7 @@ fn reconstruct_runs(
             _ => OutcomeKind::Active,
         };
         let profile_id = if batch.profile_id.trim().is_empty() {
-            "merger".into()
+            "task_agent".into()
         } else {
             batch.profile_id.clone()
         };
@@ -1994,7 +1994,7 @@ pub fn timeline_lanes<Tz: TimeZone>(
                         if agent.profile_id == "manual" {
                             format!("Manual ({})", agent.provider)
                         } else {
-                            format!("@{}", agent.profile_id)
+                            crate::sessions::bot_or_runtime_label(&snapshot.bots, &agent.profile_id)
                         },
                         Some(agent.provider.clone()),
                     ),
@@ -3052,11 +3052,13 @@ pub fn compute_dashboard_scoped<Tz: TimeZone>(
                     .entry(group_key.clone())
                     .or_default()
                     .push(exec_dur);
-                if run.profile_id == "developer" {
+                if !matches!(run.profile_id.as_str(), "reviewer" | "merger" | "manual") {
                     develop_exec_cur.push(exec_dur);
                 }
             }
-            if previous(ended) && run.profile_id == "developer" {
+            if previous(ended)
+                && !matches!(run.profile_id.as_str(), "reviewer" | "merger" | "manual")
+            {
                 develop_exec_prev.push(exec_dur);
             }
         }
@@ -5355,8 +5357,8 @@ mod tests {
         assert_eq!(dev.total_runs, 1);
         assert_eq!(dev.working_ms, 30 * 60_000);
 
-        // Timeline lanes: 3 Me lanes + 2 Agent lanes (@developer, @reviewer)
-        assert_eq!(d1.timeline.lanes.len(), 5);
+        // Timeline lanes: 3 Me lanes + 1 Task Agent lane (legacy developer & reviewer collapse cleanly)
+        assert_eq!(d1.timeline.lanes.len(), 4);
         assert_eq!(d1.timeline.lanes[0].blocks.len(), 1); // merged checkpoint blocks
         assert_eq!(d1.timeline.lanes[0].total_ms, 20 * 60_000);
         assert_eq!(d1.timeline.merges.len(), 1);

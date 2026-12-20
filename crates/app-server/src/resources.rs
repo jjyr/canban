@@ -627,12 +627,15 @@ impl AppServer {
                 None
             };
             let actor = if is_agent {
+                let default_runtime =
+                    crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref());
                 let pid = active_entry
                     .as_ref()
                     .and_then(|t| t.agent.as_ref())
                     .map(|a| a.profile.id.as_str())
                     .or(profile_opt)
-                    .unwrap_or(&config.default_agent);
+                    .filter(|id| !canban_types::is_legacy_role_id(id))
+                    .unwrap_or(default_runtime.as_str());
                 format!("agent:{pid}")
             } else {
                 "user".to_owned()

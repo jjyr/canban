@@ -21,7 +21,7 @@ pub(crate) fn busy(ui: Ui) -> bool {
 
 fn actor_label(actor: &str) -> String {
     if let Some(profile) = actor.strip_prefix("agent:") {
-        format!("@{profile}")
+        crate::sessions::runtime_display_label(profile)
     } else if actor == "user" {
         "user".into()
     } else {
@@ -395,7 +395,7 @@ mod tests {
         });
         assert_eq!(
             tooltip(&c).as_deref(),
-            Some("Resolved by @developer · Already fixed in #130\nAuto-archives the next day")
+            Some("Resolved by Task Agent · Already fixed in #130\nAuto-archives the next day")
         );
 
         // Merged Cards still use the "Resolved by ..." wording rather than "Merged into ...".

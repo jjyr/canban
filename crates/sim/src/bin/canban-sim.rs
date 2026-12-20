@@ -951,10 +951,11 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     // Phase 1A: backend DST migrations
     "card_automation.rank_move_compaction",
     "card_automation.resolve_reopen_auto_archive",
-    "card_automation.legacy_profiles_config_compat",
-    "card_automation.card_bot_slug_mention",
-    "card_automation.card_runtime_mention_role_free",
-    "card_automation.role_free_runtime_and_bot_workflow",
+    "profile_removal.workflow_v15_migration_and_validation",
+    "profile_removal.workflow_dispatch_modes_no_leaks",
+    "profile_removal.task_chat_attribution_and_bot_only_mentions",
+    "profile_removal.option1_passive_refs_and_legacy_tolerance",
+    "profile_removal.config_migration_strips_roles",
     "env_sync.secret_masking_and_warm_pty",
     "workflow_faults.external_secret_stripping",
     "herdr.standalone_git_workbench",
@@ -1001,10 +1002,8 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "client_pages.remote_last_project_preference",
     "client_pages.cross_host_entity_scoping",
     "client_pages.remote_agent_terminal_host_routing",
-    "client_pages.assignee_picker_projection",
-    // Card #180: card agent assignee & workflow default_agent/override
-    "assignee.workflow_default_agent",
-    "assignee.workflow_override_preserved",
+    "profile_removal.ui_task_agent_and_bot_only_mentions",
+    "profile_removal.mobile_board_filter_mine",
     // GitHub Issue #3: API polling efficiency, identity caching, tiered focus & rate-limit backoff
     "oracle.github_polling_checked",
     "github.cli.cached_identity",
@@ -1512,7 +1511,8 @@ const CLIENT_PAGES_REQUIRED_COVERAGE: &[&str] = &[
     "client_pages.remote_last_project_preference",
     "client_pages.cross_host_entity_scoping",
     "client_pages.remote_agent_terminal_host_routing",
-    "client_pages.assignee_picker_projection",
+    "profile_removal.ui_task_agent_and_bot_only_mentions",
+    "profile_removal.mobile_board_filter_mine",
     "mobile_ui.rapid_nav_dom_bounded",
     "mobile_ui.multihost_bots_parity_verified",
     canban_sim::scenarios::MOBILE_COMPOSER_QUEUE_BAR_COVERAGE,
@@ -3188,8 +3188,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            378,
-            "full suite coverage gate must require 378 properties"
+            395,
+            "full suite coverage gate must require 395 properties"
         );
         assert_eq!(
             unique.len(),
@@ -3247,8 +3247,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            99,
-            "chaos random coverage gate must require 99 properties"
+            104,
+            "chaos random coverage gate must require 104 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -3264,8 +3264,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            105,
-            "chaos 24-seed coverage gate must require 105 properties"
+            110,
+            "chaos 24-seed coverage gate must require 110 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),

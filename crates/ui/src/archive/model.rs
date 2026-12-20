@@ -185,13 +185,19 @@ fn groups_for_project(
         let mut providers = BTreeSet::new();
         if let Some(convs) = conv_by_card.get(card.id.as_str()) {
             for (profile_id, provider) in convs {
-                agents.insert(format!("@{profile_id}"));
+                agents.insert(crate::sessions::bot_or_runtime_label(
+                    &snapshot.bots,
+                    profile_id,
+                ));
                 providers.insert((*provider).to_owned());
             }
         }
         if let Some(terms) = term_by_card.get(card.id.as_str()) {
             for (profile_id, cmd) in terms {
-                agents.insert(format!("@{profile_id}"));
+                agents.insert(crate::sessions::bot_or_runtime_label(
+                    &snapshot.bots,
+                    profile_id,
+                ));
                 providers.insert(cmd.clone());
             }
         }

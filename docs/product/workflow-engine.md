@@ -1,10 +1,10 @@
 # Unified Workflow Engine, Scheduling, and Delivery
 
-This is the canonical product and engineering contract for Canban's Workflow Engine (`schema: 14`), Visual Studio, Scheduler admission, workspace/worktree lifecycle, and code delivery (FIFO Batch Merge Queue and manual Review/Merge). [Events and Notifications](events-and-notifications.md) owns the durable event journal and trigger delivery.
+This is the canonical product and engineering contract for Canban's Workflow Engine (`schema: 15`), Visual Studio, Scheduler admission, workspace/worktree lifecycle, and code delivery (FIFO Batch Merge Queue and manual Review/Merge). [Events and Notifications](events-and-notifications.md) owns the durable event journal and trigger delivery.
 
 ## Core Design Principles
 
-1. **Single source of truth and one runtime:** Declarative YAML stored in SQLite (`workflow_sources` + immutable `workflow_revisions`) is the sole workflow definition and authoring model (`schema: 14`, sequentially migrated via `crates/workflow-engine/src/migrations.rs`). Manual YAML edits, Visual Studio edits, and **Edit with agent** submissions all pass through the same schema validation, optimistic concurrency revision checks, and transactional publication path.
+1. **Single source of truth and one runtime:** Declarative YAML stored in SQLite (`workflow_sources` + immutable `workflow_revisions`) is the sole workflow definition and authoring model (`schema: 15`, sequentially migrated via `crates/workflow-engine/src/migrations.rs`). Manual YAML edits, Visual Studio edits, and **Edit with agent** submissions all pass through the same schema validation, optimistic concurrency revision checks, and transactional publication path.
 2. **Unified `WorkflowRun` & thin `ScheduledRun`:** Every workflow execution—Task-bound runs, cardless GitHub event runs (`script -> condition -> agent` with `$CANBAN_OUTPUT`), and cardless scheduled runs—executes as a first-class **`WorkflowRun`** (`card_id: Option<String>`, optional `trigger_event_id`) in `canban-workflow-engine`. Task-only steps (`card.move`, `approval`, `deliver`, `admit`) require `card_id`, while `script`, `condition`, `agent`, `notify`, and `complete` run identically with or without a Task. `ScheduledRun` is the thin cron firing, overlap (`skip` / `queue` / `allow`), and bounded 50-row audit ledger pointing to `workflow_run_id`.
 3. **Graph-derived, non-destructive Visual Studio:** Visual Studio renders one Stage lane per Board column directly from the active YAML graph (`canban_workflow_engine::stages`). Structural edits (add/move/disable/delete steps, set Stage exits, add/rename/reorder/remove columns) splice only the affected edges while preserving custom columns, custom steps, prompts, and rework/branch references.
 4. **Independent axes of Task state:**
@@ -17,7 +17,7 @@ This is the canonical product and engineering contract for Canban's Workflow Eng
    - **Backlog (quiet intake):** Entering Backlog does not automatically run an Agent by default. Optional **Backlog Auto-Analyze** and **Backlog Auto-Start Develop** (Immediate or When Agent Free via `uses: admit`) can be enabled in Studio or YAML.
    - **Develop (automated implementation):** Entering Develop runs an ACP implementation step in an isolated managed worktree and moves the Task to `Review`.
    - **Review (Queue Merge & upstream sync):** By default Review enters **Queue Merge (`deliver:review`, `sync_upstream: true`)**, integrating clean worktrees onto the target branch and syncing upstream. Teams can switch to **Manual Review** (`approval:review`) or **Merge Only (Local)** (`sync_upstream: false`). Untrusted external PRs (`card.source_trust == "external_pr"`) route to human approval by default.
-6. **100% ACP AI execution & embedded PTY scripts:** All AI agents (including Task agents and `@merger`) execute over **100% ACP** (`canban-acp`). `uses: script` steps and manual `>_ Shell` sessions run on embedded `canban-pty` (`libghostty-vt`).
+6. **100% ACP AI execution & embedded PTY scripts:** All AI agents (including Task agents and Merge Batch conflict resolution) execute over **100% ACP** (`canban-acp`). Legacy built-in role identities (`developer`, `reviewer`, `planner`, `merger`) and `Card.assignee` are removed; `uses: agent` and `uses: deliver` accept optional mutually exclusive `bot` or `runtime` fields, defaulting to the host's `default_acp_agent`. `uses: script` steps and manual `>_ Shell` sessions run on embedded `canban-pty` (`libghostty-vt`).
 7. **Explicit completion & frozen revisions:** Only an Agent's bound CLI `completed` report (or structured turn outcome) advances its owning step. Each `WorkflowRun` and queued `EventDelivery` captures the published definition revision at creation so publishing new YAML never mutates in-flight runs.
 
 ## Project, Board, and Worktree Lifecycle
@@ -36,12 +36,12 @@ workspace:
 - **Reuse across stages:** The managed worktree is reused across Develop, Review, and rework—never recreated per step.
 - **Standalone managed worktrees:** `canban-workspaces` also supports standalone Project worktrees (`worktree.create`, `worktree.status`, `worktree.promote`, `worktree.remove`) that can be promoted into Tasks without moving files.
 
-## YAML Language (`schema: 14`)
+## YAML Language (`schema: 15`)
 
-YAML 1.2 parsing uses `serde_yaml_ng` with `deny_unknown_fields`. Duplicate keys, unknown fields, missing step targets, undeclared columns, and automatic cycles fail validation before publication.
+YAML 1.2 parsing uses `serde_yaml_ng` with `deny_unknown_fields`. Duplicate keys, unknown fields, legacy `default_agent`/`override`/`profile` keys, specifying both `bot` and `runtime` together, missing step targets, undeclared columns, and automatic cycles fail validation before publication.
 
 ```yaml
-schema: 14
+schema: 15
 id: delivery:example
 name: Development
 enabled: true
@@ -125,12 +125,12 @@ max_steps: 100
 
 | `uses` | Arguments and Behavior |
 | --- | --- |
-| `agent` | Runs an ACP agent step (`canban-acp` + `canban-runtimes`), supporting optional `bot` / runtime override, `instruction` (built-in default prompt when omitted), and `env`. Injects merged workflow/step/`$CANBAN_ENV` variables. |
+| `agent` | Runs an ACP agent step (`canban-acp` + `canban-runtimes`), supporting optional mutually exclusive `bot` (enabled Bot slug/ID) or `runtime` (direct runtime ID, defaulting to the host's `default_acp_agent`), `instruction` (built-in default prompt when omitted), and `env`. Injects merged workflow/step/`$CANBAN_ENV` variables. |
 | `script` (or `run:`) | Runs a shell/interpreter script (`bash -eo pipefail` default, `sh -e` fallback, `zsh`, `python3`, etc.) via embedded `canban-pty` without consuming `scheduler.max_agents` slots. Supports `working_directory`, `timeout_minutes`/`timeout_seconds`, `continue_on_error`, `env`, `on_failure` (at most 1 automatic fallback before pausing in `waiting_approval`), `$CANBAN_ENV`, and `$CANBAN_OUTPUT`. |
 | `card.move` | Moves the Task to `column` (or `$next`) with `origin: "workflow"`, continuing the active run without duplicate column-entry triggers. |
 | `condition` | Evaluates a JSON `pointer` into `{inputs, outputs, card}` against `equals`, branching to `then` or `otherwise`. |
 | `approval` | Pauses in `waiting_approval` and sets `Card.human_gate` with `title` and optional `on_changes_requested` rework target. |
-| `deliver` | Enters the Project's FIFO Batch Merge Queue (`waiting_delivery`). Supports `strategy` (`rebase` default \| `squash` \| `merge`), `target_branch`, `sync_upstream` (default `true`), `batch_size` (`1..=50`, default `5`), `test_command`, `max_conflict_attempts` (default `3`), and `on_changes_requested`. |
+| `deliver` | Enters the Project's FIFO Batch Merge Queue (`waiting_delivery`). Supports optional mutually exclusive `bot` or `runtime` conflict-resolution target (defaulting to the host's `default_acp_agent`), `strategy` (`rebase` default \| `squash` \| `merge`), `target_branch`, `sync_upstream` (default `true`), `batch_size` (`1..=50`, default `5`), `test_command`, `max_conflict_attempts` (default `3`), and `on_changes_requested`. |
 | `admit` | Enters `waiting_capacity`; supports `agent_slot` (wait for a free global Agent slot) and `max_ready` (`1..=100`, cap ready Tasks in the column). |
 | `notify` | Appends a `workflow.notification` Timeline event with `message`. |
 | `complete` | Terminal node ending the `WorkflowRun` as `completed`. |
@@ -163,8 +163,8 @@ Trust-scoped host environment policy:
 
 1. Eligible `waiting_delivery` runs drain in strict FIFO order (`inputs.queued_at`), grouping up to `batch_size` compatible queue-head Tasks (`target_branch`, `strategy`, `sync_upstream`, `test_command`) into `<home>/worktrees/<project-ns>/_merge_queue` with zero artificial wait delay.
 2. Each batch commits clean Task worktrees, integrates them onto `target_branch` via `strategy` (`rebase` default, `squash`, or `--first-parent` `merge`), and—when `test_command` is set—runs it once against the integrated batch worktree.
-3. Clean batches fast-forward the Project target branch once and push once (if `sync_upstream: true` and a remote exists) without spawning `@merger`.
-4. On conflict or batch test failure, AppServer persists a `MergeBatch` (`merge-queue:<pid>:<short_id>`) with an ACP chat thread (`MergeBatch.thread_id`), writes Git safety refs `refs/canban/batch/<short_id>/{target,card-<N>}`, transitions participating runs to `waiting_batch`, and dispatches a single Project-scoped **ACP `@merger`** session in `_merge_queue`. `@merger` resolves in place or evicts incompatible Tasks via `canban batch report --state completed --evict <number>`, after which the remaining batch re-verifies once and lands.
+3. Clean batches fast-forward the Project target branch once and push once (if `sync_upstream: true` and a remote exists) without spawning a conflict-resolution session.
+4. On conflict or batch test failure, AppServer persists a `MergeBatch` (`merge-queue:<pid>:<short_id>`) with an ACP chat thread (`MergeBatch.thread_id`), writes Git safety refs `refs/canban/batch/<short_id>/{target,card-<N>}`, transitions participating runs to `waiting_batch`, and dispatches a single Project-scoped **ACP Merge Agent** session (or the `deliver` step's configured `bot` / `runtime`) in `_merge_queue`. It resolves in place or evicts incompatible Tasks via `canban batch report --state completed --evict <number>`, after which the remaining batch re-verifies once and lands.
 5. Per-Task **Hold auto-merge** (`card.hold_auto_merge`), dirty target checkouts, or upstream push failures (`review.upstream_sync_failed`) pause safely in `waiting_approval`.
 
 ### Manual Review, Quick Merge, and Retry Contract
@@ -187,7 +187,7 @@ Trust-scoped host environment policy:
 | `workflow.default.get` / `.set` / `.reset` | Manage global default workflow template for new Projects |
 | `workflow.list` / `.get` / `.runs` / `.run` | Inspect immutable revision history and active/historical `WorkflowRun`s |
 | `workflow.start` / `.decide` / `.deliver` / `.stop` | Start runs, submit human approval/rework, retry Queue Merge, or cancel runs |
-| `batch.bind` / `batch.report` | Bind ACP `@merger` (`MergeBatch.thread_id`) and report resolution or `--evict` |
+| `batch.bind` / `batch.report` | Bind ACP Merge Agent (`MergeBatch.thread_id`) and report resolution or `--evict` |
 | `card.hold_auto_merge` / `card.continue` | Toggle auto-merge hold or approve/continue a human gate |
 | `review.preview` / `review.merge` | Read-only diff preview token and idempotent local merge |
 | `schedule.list` / `.runs` / `.trigger` / `.toggle` | Inspect and control cron schedules and bounded run history |
@@ -196,6 +196,6 @@ Trust-scoped host environment policy:
 
 ## Migrations and Verification
 
-Linear YAML schema migrations live in `crates/workflow-engine/src/migrations.rs` (`BASELINE = 1`, `CURRENT = 14`). `source::parse`, `workflow.apply`, and `AppServer` startup automatically upgrade older supported YAML revisions to `CURRENT` while keeping historical revisions immutable and in-flight runs pinned to their captured revision.
+Linear YAML schema migrations live in `crates/workflow-engine/src/migrations.rs` (`BASELINE = 1`, `CURRENT = 15`). `source::parse`, `workflow.apply`, and `AppServer` startup automatically upgrade older supported YAML revisions to `CURRENT` while keeping historical revisions immutable and in-flight runs pinned to their captured revision. Schema 15 removes `default_agent`, `override`, and `profile` on `uses: agent` and `uses: deliver` — stripping legacy role identities (`developer`, `reviewer`, `planner`, `merger`) to default runtime, mapping known runtimes to `with.runtime`, and mapping custom Bot slugs to `with.bot`.
 
 Verification is driven by `canban-sim` (`workflow_faults`, `review_and_events`, `merge_queue`, `chaos`) and retained `mise run test` suites.

@@ -297,22 +297,13 @@ struct CardHeaderModel {
     approval_run: Option<(String, u32, bool)>, // (run_id, visit, is_deliver)
     retry_info: Option<(WorkflowRetryKind, String)>,
     stages: Vec<(String, String)>,
-    assignee: Option<String>,
-    assignee_icon: Option<Icon>,
     active: bool,
     hold_auto_merge: bool,
     workflow_strip: Option<MobileWorkflowStrip>,
     pr_info: Option<MobilePrInfo>,
-    profiles: Vec<(String, Icon)>,
 }
 
 fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
-    let all_targets = ui.mention_targets();
-    let profiles: Vec<(String, Icon)> = all_targets
-        .iter()
-        .filter(|p| p.enabled)
-        .map(|p| (p.id.clone(), crate::runtimes::provider(p).0))
-        .collect();
     ui.snapshot.with(|s| {
         let card: &Card = s.cards.iter().find(|c| c.id == card_id)?;
         let host_id = s.card_host(&card.id).to_owned();
@@ -430,14 +421,6 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
                 ("done".to_owned(), "Done".to_owned()),
             ];
         }
-        let assignee_icon = card.assignee.as_deref().map(|aid| {
-            all_targets
-                .iter()
-                .find(|p| p.id == aid)
-                .map(|p| crate::runtimes::provider(p).0)
-                .unwrap_or_else(|| crate::runtimes::agent_icon(aid))
-        });
-
         let queue =
             s.merge_queue_status(&card.id)
                 .map(|(pos, total, head)| MobileMergeQueueStatus {
@@ -594,13 +577,10 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
             approval_run,
             retry_info,
             stages,
-            assignee: card.assignee.clone(),
-            assignee_icon,
             active: card.active(),
             hold_auto_merge: card.hold_auto_merge,
             workflow_strip,
             pr_info,
-            profiles,
         })
     })
 }
@@ -789,27 +769,6 @@ fn conversation_view(
             let (lbl, tone) = crate::hosts::sync_chip_spec(mark);
             status(lbl, tone)
         });
-        let assignee_chip = m.assignee.as_ref().map(|a| {
-            let ic = m
-                .assignee_icon
-                .unwrap_or_else(|| crate::runtimes::agent_icon(a));
-            let (bg, fg) = tone_colors(Tone::Neutral);
-            view()
-                .px_2()
-                .py_0p5()
-                .rounded_full()
-                .bg(bg)
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(icon_tinted(ic, fg).w(px(12.)).h(px(12.)).flex_shrink_0())
-                .child(
-                    text(format!("@{a}"))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(fg),
-                )
-        });
         let context_body = m.body.clone();
         let has_body = !context_body.trim().is_empty();
         let branch_label = m.branch.clone();
@@ -837,7 +796,6 @@ fn conversation_view(
                         .gap_1p5()
                         .child(status(stage_label, Tone::Neutral))
                         .child(status(m.project_name.clone(), Tone::Neutral))
-                        .children(assignee_chip)
                         .children(sync_chip)
                         .children(
                             branch_label
@@ -1481,33 +1439,6 @@ pub(crate) fn pushed_page(
             );
             if !stage_items.is_empty() {
                 items.push(MenuItem::submenu("Move to…", stage_items).symbol("arrow.right.circle"));
-            }
-            if m.active && !m.profiles.is_empty() {
-                let mut assign_items: Vec<MenuItem> = m
-                    .profiles
-                    .iter()
-                    .map(|(pid, _)| {
-                        let cid_assign = cid_m.clone();
-                        let assign_pid = pid.clone();
-                        MenuItem::new(format!("@{pid}"))
-                            .checked(m.assignee.as_deref() == Some(pid.as_str()))
-                            .on_select(move || {
-                                trigger_haptic(Haptic::Selection);
-                                assign_card(ui, &cid_assign, Some(&assign_pid));
-                            })
-                    })
-                    .collect();
-                if m.assignee.is_some() {
-                    let cid_unassign = cid_m.clone();
-                    assign_items.push(MenuItem::separator());
-                    assign_items.push(MenuItem::new("Unassign").on_select(move || {
-                        trigger_haptic(Haptic::Selection);
-                        assign_card(ui, &cid_unassign, None);
-                    }));
-                }
-                items.push(
-                    MenuItem::submenu("Assign Agent", assign_items).symbol("person.badge.key"),
-                );
             }
             items.push(
                 MenuItem::new("Return for rework")

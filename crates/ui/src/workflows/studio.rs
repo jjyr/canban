@@ -51,8 +51,8 @@ struct StepModel {
     /// "If …" / "Otherwise" when this card starts a condition branch.
     branch: Option<String>,
     pills: Vec<String>,
-    agent_override: bool,
-    profile: String,
+    bot: Option<String>,
+    runtime: Option<String>,
     instruction: String,
     default_prompt: bool,
     strategy: MergeStrategy,
@@ -196,22 +196,22 @@ fn step_model(
         .cloned()
         .unwrap_or_else(|| step.id.clone());
     let kind = step.kind();
-    let (agent_override, profile) = if kind == "agent" {
-        if let Some(forced) = with_str(step, "override") {
-            (true, forced.to_owned())
-        } else {
-            let def = with_str(step, "default_agent")
-                .or_else(|| with_str(step, "profile"))
-                .unwrap_or("");
-            (false, def.to_owned())
-        }
+    let bot = with_str(step, "bot")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let runtime = if bot.is_some() {
+        None
     } else {
-        (false, with_str(step, "profile").unwrap_or("").to_owned())
+        with_str(step, "runtime")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     };
     let raw_instruction = with_str(step, "instruction").unwrap_or("");
-    let is_default = is_default_step_prompt(&step.id, Some(&profile), raw_instruction);
+    let is_default = is_default_step_prompt(&step.id, raw_instruction);
     let instruction = if is_default {
-        default_step_prompt(&step.id, Some(&profile)).to_owned()
+        default_step_prompt(&step.id).to_owned()
     } else {
         raw_instruction.to_owned()
     };
@@ -292,12 +292,12 @@ fn step_model(
     let (icon, tint, badge, summary) = match kind {
         "agent" => {
             let custom = !is_default;
-            let who = if agent_override {
-                format!("@{profile} · override")
-            } else if profile.is_empty() {
-                "Assignee / Default".to_owned()
+            let who = if let Some(b) = bot.as_deref() {
+                format!("@{b}")
+            } else if let Some(rt) = runtime.as_deref() {
+                crate::sessions::runtime_display_label(rt)
             } else {
-                format!("Assignee / @{profile}")
+                "Default".to_owned()
             };
             (
                 Icon::Agent,
@@ -332,15 +332,17 @@ fn step_model(
                 .to_owned(),
         ),
         "deliver" => {
-            let conflict_agent = if profile.is_empty() {
-                "merger"
+            let conflict_target = if let Some(b) = bot.as_deref() {
+                format!("@{b}")
+            } else if let Some(rt) = runtime.as_deref() {
+                crate::sessions::runtime_display_label(rt)
             } else {
-                profile.as_str()
+                "Default".to_owned()
             };
             let conflict_summary = if max_conflict == 0 {
                 "conflicts → human".to_owned()
             } else {
-                format!("conflicts → @{conflict_agent} ×{max_conflict}")
+                format!("conflicts → {conflict_target} ×{max_conflict}")
             };
             let strategy_tag = match strategy {
                 MergeStrategy::Rebase => "Rebase",
@@ -469,8 +471,8 @@ fn step_model(
         branch,
         pills,
         default_prompt: is_default,
-        profile,
-        agent_override,
+        bot,
+        runtime,
         instruction,
         strategy,
         sync_upstream,
@@ -1690,128 +1692,8 @@ fn step_settings(ctx: Ctx, node: ReadSignal<StepModel>) -> AnyElement {
     match model.uses.as_str() {
         "agent" => {
             let pid = id.clone();
-            let agent_profiles = computed(move || {
-                let profiles = ui.runtimes.get();
-                let proj = ui.current_project();
-                profiles
-                    .into_iter()
-                    .filter(|prof| prof.enabled)
-                    .map(|prof| {
-                        let (mark, _, _) =
-                            crate::runtimes::effective_provider(&prof, proj.as_ref());
-                        (prof.id, mark)
-                    })
-                    .collect::<Vec<_>>()
-            });
             form = form
-                .child(dynamic(move || {
-                    let profiles = agent_profiles.get();
-                    let is_override = node.with(|n| n.agent_override);
-                    let mode_pid_def = pid.clone();
-                    let mode_pid_ovr = pid.clone();
-                    let first_prof = profiles
-                        .first()
-                        .map(|(id, _)| id.clone())
-                        .unwrap_or_else(|| "developer".into());
-                    let mode_row = segmented()
-                        .child(segment(
-                            "Default (Assignee first)",
-                            None,
-                            move || node.with(|n| !n.agent_override),
-                            move |_| {
-                                let cur_prof = node.with_untracked(|n| n.profile.clone());
-                                let step_id = mode_pid_def.clone();
-                                ctx.edit(move |d| {
-                                    stages::set_step_with(d, &step_id, "override", None)?;
-                                    let val = (!cur_prof.is_empty()).then(|| json!(cur_prof));
-                                    stages::set_step_with(d, &step_id, "default_agent", val)
-                                });
-                            },
-                        ))
-                        .child(segment(
-                            "Override (Fixed)",
-                            None,
-                            move || node.with(|n| n.agent_override),
-                            move |_| {
-                                let cur_prof = node.with_untracked(|n| n.profile.clone());
-                                let fallback = first_prof.clone();
-                                let step_id = mode_pid_ovr.clone();
-                                ctx.edit(move |d| {
-                                    stages::set_step_with(d, &step_id, "default_agent", None)?;
-                                    let chosen = if cur_prof.is_empty() {
-                                        fallback
-                                    } else {
-                                        cur_prof
-                                    };
-                                    stages::set_step_with(
-                                        d,
-                                        &step_id,
-                                        "override",
-                                        Some(json!(chosen)),
-                                    )
-                                });
-                            },
-                        ));
-                    let mut seg = view().flex_row().flex_wrap().gap_1();
-                    if !is_override {
-                        let step_id = pid.clone();
-                        seg = seg.child(compact_segment(
-                            "Global default",
-                            Some(Icon::Agent),
-                            move || node.with(|n| !n.agent_override && n.profile.is_empty()),
-                            move |_| {
-                                let step_id = step_id.clone();
-                                ctx.edit(move |d| {
-                                    stages::set_step_with(d, &step_id, "override", None)?;
-                                    stages::set_step_with(d, &step_id, "default_agent", None)
-                                });
-                            },
-                        ));
-                    }
-                    for (prof_id, mark) in profiles {
-                        let (sel, chosen) = (prof_id.clone(), prof_id.clone());
-                        let step_id = pid.clone();
-                        seg = seg.child(compact_segment(
-                            format!("@{prof_id}"),
-                            Some(mark),
-                            move || node.with(|n| n.profile == sel),
-                            move |_| {
-                                let step_id = step_id.clone();
-                                let chosen = chosen.clone();
-                                ctx.edit(move |d| {
-                                    if is_override {
-                                        stages::set_step_with(d, &step_id, "default_agent", None)?;
-                                        stages::set_step_with(
-                                            d,
-                                            &step_id,
-                                            "override",
-                                            Some(json!(chosen)),
-                                        )
-                                    } else {
-                                        stages::set_step_with(d, &step_id, "override", None)?;
-                                        stages::set_step_with(
-                                            d,
-                                            &step_id,
-                                            "default_agent",
-                                            Some(json!(chosen)),
-                                        )
-                                    }
-                                });
-                            },
-                        ));
-                    }
-                    let caption = if is_override {
-                        "Always runs this Agent, ignoring Card Assignee."
-                    } else {
-                        "Uses Card Assignee first; falls back to this Agent when unassigned."
-                    };
-                    view()
-                        .gap_1()
-                        .child(muted("Agent mode").text_size(px(12.)))
-                        .child(mode_row)
-                        .child(seg)
-                        .child(muted(caption).text_size(px(11.)))
-                }))
+                .child(target_picker(ui, ctx, node, pid, "Target"))
                 .child(
                     view().p_2().rounded(px(RADIUS)).bg(INSET).child(
                         muted(move || {
@@ -2181,61 +2063,12 @@ fn step_settings(ctx: Ctx, node: ReadSignal<StepModel>) -> AnyElement {
                         },
                     ),
                 ))
-                .child({
-                    let conflict_profiles = computed(move || {
-                        if node.with(|n| n.max_conflict == 0) {
-                            return None;
-                        }
-                        let profiles = ui.runtimes.get();
-                        let proj = ui.current_project();
-                        Some(
-                            profiles
-                                .into_iter()
-                                .map(|prof| {
-                                    let (mark, _, _) =
-                                        crate::runtimes::effective_provider(&prof, proj.as_ref());
-                                    (prof.id, mark)
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                    });
-                    dynamic(move || {
-                        let Some(profiles) = conflict_profiles.get() else {
-                            return view().into_element();
-                        };
-                        let mut seg = view().flex_row().flex_wrap().gap_1();
-                        for (prof_id, mark) in profiles {
-                            let (sel, chosen) = (prof_id.clone(), prof_id.clone());
-                            let pid = pid.clone();
-                            seg = seg.child(compact_segment(
-                                format!("@{prof_id}"),
-                                Some(mark),
-                                move || {
-                                    node.with(|n| {
-                                        let active = if n.profile.is_empty() {
-                                            "merger"
-                                        } else {
-                                            n.profile.as_str()
-                                        };
-                                        active == sel
-                                    })
-                                },
-                                move |_| {
-                                    ctx.set_with(
-                                        &pid,
-                                        "profile",
-                                        (chosen != "merger").then(|| json!(chosen.clone())),
-                                    )
-                                },
-                            ));
-                        }
-                        view()
-                            .gap_1()
-                            .child(muted("Conflict Agent").text_size(px(12.)))
-                            .child(seg)
-                            .into_element()
-                    })
-                })
+                .child(dynamic(move || {
+                    if node.with(|n| n.max_conflict == 0) {
+                        return view().into_element();
+                    }
+                    target_picker(ui, ctx, node, pid.clone(), "Conflict target").into_element()
+                }))
                 .child(rework());
         }
         "approval" => {
@@ -2311,6 +2144,117 @@ fn step_settings(ctx: Ctx, node: ReadSignal<StepModel>) -> AnyElement {
     .into_element()
 }
 
+fn target_picker(
+    ui: Ui,
+    ctx: Ctx,
+    node: ReadSignal<StepModel>,
+    step_id: String,
+    heading_label: &'static str,
+) -> impl IntoElement {
+    let options = computed(move || {
+        let proj = ui.current_project();
+        let proj_id = proj.as_ref().map(|p| p.id.as_str());
+        let bots = ui
+            .bots
+            .get()
+            .into_iter()
+            .filter(|b| {
+                b.enabled
+                    && (b.scope != canban_types::BotScope::Project
+                        || proj_id.is_none()
+                        || b.scope_id.as_deref() == proj_id)
+            })
+            .map(|b| {
+                let mark = crate::runtimes::agent_icon(&b.acp_agent);
+                (b.id, b.slug, b.name, mark)
+            })
+            .collect::<Vec<_>>();
+        let runtimes = ui
+            .runtimes
+            .get()
+            .into_iter()
+            .filter(|prof| prof.enabled && !prof.is_identity())
+            .map(|prof| {
+                let (mark, _, _) = crate::runtimes::effective_provider(&prof, proj.as_ref());
+                let title = prof
+                    .name
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| crate::sessions::runtime_display_label(&prof.id));
+                (prof.id, title, mark)
+            })
+            .collect::<Vec<_>>();
+        (bots, runtimes)
+    });
+    dynamic(move || {
+        let (bots, runtimes) = options.get();
+        let mut seg = view().flex_row().flex_wrap().gap_1();
+        let sid_def = step_id.clone();
+        seg = seg.child(compact_segment(
+            "Default",
+            Some(Icon::Agent),
+            move || node.with(|n| n.bot.is_none() && n.runtime.is_none()),
+            move |_| {
+                let sid = sid_def.clone();
+                ctx.edit(move |d| {
+                    stages::set_step_with(d, &sid, "bot", None)?;
+                    stages::set_step_with(d, &sid, "runtime", None)
+                });
+            },
+        ));
+        for (bot_id, bot_slug, bot_name, mark) in bots {
+            let sid = step_id.clone();
+            let chosen_slug = bot_slug.clone();
+            let match_slug = bot_slug.clone();
+            let match_id = bot_id.clone();
+            seg = seg.child(compact_segment(
+                format!("{bot_name} (@{bot_slug})"),
+                Some(mark),
+                move || {
+                    node.with(|n| {
+                        n.bot.as_deref() == Some(match_slug.as_str())
+                            || n.bot.as_deref() == Some(match_id.as_str())
+                    })
+                },
+                move |_| {
+                    let sid = sid.clone();
+                    let val = chosen_slug.clone();
+                    ctx.edit(move |d| {
+                        stages::set_step_with(d, &sid, "runtime", None)?;
+                        stages::set_step_with(d, &sid, "bot", Some(json!(val)))
+                    });
+                },
+            ));
+        }
+        for (rt_id, rt_title, mark) in runtimes {
+            let sid = step_id.clone();
+            let chosen_rt = rt_id.clone();
+            let match_rt = rt_id.clone();
+            seg = seg.child(compact_segment(
+                rt_title,
+                Some(mark),
+                move || {
+                    node.with(|n| {
+                        n.bot.is_none() && n.runtime.as_deref() == Some(match_rt.as_str())
+                    })
+                },
+                move |_| {
+                    let sid = sid.clone();
+                    let val = chosen_rt.clone();
+                    ctx.edit(move |d| {
+                        stages::set_step_with(d, &sid, "bot", None)?;
+                        stages::set_step_with(d, &sid, "runtime", Some(json!(val)))
+                    });
+                },
+            ));
+        }
+        view()
+            .gap_1()
+            .child(muted(heading_label).text_size(px(12.)))
+            .child(seg)
+    })
+}
+
 fn prompt_dialog(ctx: Ctx) -> impl IntoElement {
     let id = ctx.prompt.get_untracked();
     let model = ctx.graph.with_untracked(|g| {
@@ -2327,9 +2271,15 @@ fn prompt_dialog(ctx: Ctx) -> impl IntoElement {
     let text = signal(model.instruction.clone());
     let editor = canban_ui_kit::markdown::MarkdownInput::new();
     let close = move || ctx.prompt.set(String::new());
-    let (save_id, reset_profile) = (id.clone(), model.profile.clone());
-    let apply_profile = reset_profile.clone();
+    let save_id = id.clone();
     let reset_id = id.clone();
+    let target_badge = if let Some(b) = model.bot.as_deref() {
+        format!("@{b}")
+    } else if let Some(rt) = model.runtime.as_deref() {
+        crate::sessions::runtime_display_label(rt)
+    } else {
+        "Default".to_owned()
+    };
     super::workflow_dialog(
         view()
             .flex_1()
@@ -2342,13 +2292,7 @@ fn prompt_dialog(ctx: Ctx) -> impl IntoElement {
                     .gap_3()
                     .child(icon(Icon::Agent))
                     .child(heading(format!("Prompt · {}", model.title)))
-                    .child(badge(if model.agent_override {
-                        format!("@{} · override", model.profile)
-                    } else if model.profile.is_empty() {
-                        "Assignee / Default".to_owned()
-                    } else {
-                        format!("Assignee / @{}", model.profile)
-                    }))
+                    .child(badge(target_badge))
                     .child(view().flex_1())
                     .child(chrome_button(
                         Icon::Close,
@@ -2379,15 +2323,14 @@ fn prompt_dialog(ctx: Ctx) -> impl IntoElement {
                     .flex_wrap()
                     .gap_2()
                     .child(action("Reset to default", Variant::Secondary, move |_| {
-                        text.set(default_step_prompt(&reset_id, Some(&reset_profile)).to_owned())
+                        text.set(default_step_prompt(&reset_id).to_owned())
                     }))
                     .child(view().flex_1())
                     .child(action("Cancel", Variant::Quiet, move |_| close()))
                     .child(action("Apply", Variant::Primary, move |_| {
                         let value = text.get_untracked();
                         let next_val =
-                            (!is_default_step_prompt(&save_id, Some(&apply_profile), &value))
-                                .then(|| json!(value));
+                            (!is_default_step_prompt(&save_id, &value)).then(|| json!(value));
                         ctx.set_with(&save_id, "instruction", next_val);
                         close();
                     })),
@@ -2761,7 +2704,6 @@ steps:
     stage: develop
     uses: agent
     with:
-      profile: developer
       env:
         AGENT_FLAG: "true"
   - id: __end

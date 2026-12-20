@@ -161,7 +161,11 @@ pub fn attach_with_commands(
                     .insert_text
                     .as_ref()
                     .is_some_and(|text| text.as_ref() == format!("@{id} "))
-                    && ui.mention_targets_untracked().iter().any(|p| p.id == id)
+                    && ui.snapshot.with_untracked(|s| {
+                        s.bots
+                            .iter()
+                            .any(|b| b.enabled && (b.slug.trim() == id || b.id == id))
+                    })
                 {
                     on_mention(id);
                 }
@@ -371,7 +375,7 @@ fn local_candidates(
 #[allow(clippy::too_many_arguments)]
 pub fn local_candidates_with_format(
     snapshot: &canban_types::Snapshot,
-    runtimes: &[canban_types::RuntimeConfig],
+    _runtimes: &[canban_types::RuntimeConfig],
     local_tags: &BTreeSet<String>,
     target: &str,
     trigger: char,
@@ -435,30 +439,6 @@ pub fn local_candidates_with_format(
                 slug.to_owned(),
                 detail,
                 format!("@{slug} "),
-                range,
-                order,
-            ));
-        }
-        let project = snapshot.projects.iter().find(|p| p.id == target);
-        for p in runtimes.iter().filter(|p| p.enabled) {
-            if !seen_slugs.insert(p.id.clone()) {
-                continue;
-            }
-            let (prov, overridden) = crate::runtimes::effective_provider_name(p, project);
-            let detail = if p.is_identity() {
-                if overridden {
-                    format!("Bot · {prov} (Project override)")
-                } else {
-                    format!("Bot · {prov}")
-                }
-            } else {
-                format!("Runtime · {prov}")
-            };
-            let order = out.len();
-            out.push(item(
-                p.id.clone(),
-                detail,
-                format!("@{} ", p.id),
                 range,
                 order,
             ));
@@ -662,6 +642,19 @@ mod tests {
             nsh_base::editor::EditorPosition::new(0, 5),
         );
 
+        let mut bot: canban_types::Bot = serde_json::from_value(json!({
+            "id": "bot-helper",
+            "slug": "helper",
+            "name": "Helper",
+            "scope": "global",
+            "enabled": true,
+            "acp_agent": "codex",
+            "created_at": 1,
+            "updated_at": 1
+        }))
+        .unwrap();
+        bot.enabled = true;
+        s.bots.push(bot);
         let mention_items = local_candidates_with_format(
             &s,
             &profiles,
@@ -675,7 +668,12 @@ mod tests {
         assert!(
             mention_items
                 .iter()
-                .any(|item| item.insert_text.as_deref() == Some("@developer "))
+                .any(|item| item.insert_text.as_deref() == Some("@helper "))
+        );
+        assert!(
+            !mention_items
+                .iter()
+                .any(|item| item.insert_text.as_deref() == Some("@codex "))
         );
 
         let mut hash_items = local_candidates_with_format(

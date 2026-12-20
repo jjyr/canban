@@ -350,7 +350,7 @@ pub struct CachedPreview {
 #[derive(Clone, Debug, PartialEq)]
 enum Destination {
     Card(String),
-    RuntimeConfig(String),
+    Bot(String),
     Tag(String),
     Attachment(String),
     Web(String),
@@ -360,8 +360,8 @@ fn destination(raw: &str) -> Destination {
     if let Some(id) = raw.strip_prefix("card:").filter(|id| !id.is_empty()) {
         return Destination::Card(id.into());
     }
-    if let Some(id) = raw.strip_prefix("profile:").filter(|id| !id.is_empty()) {
-        return Destination::RuntimeConfig(id.into());
+    if let Some(id) = raw.strip_prefix("bot:").filter(|id| !id.is_empty()) {
+        return Destination::Bot(id.into());
     }
     if let Some(tag) = raw
         .strip_prefix("tag:")
@@ -458,18 +458,29 @@ fn local_preview(ui: Ui, url: &str, title: &str) -> Preview {
                     value.excerpt = "This local Card is unavailable.".into();
                 }
             }
-            Destination::RuntimeConfig(id) => {
-                if let Some(p) = ui
-                    .mention_targets_untracked()
-                    .into_iter()
-                    .find(|p| p.id == id)
-                {
-                    value.title = format!("@{}", p.id);
-                    value.detail = format!("{} · Runtime", crate::runtimes::provider(&p).1);
-                    value.excerpt = if p.role_instruction.is_empty() {
-                        "Open runtime settings".into()
+            Destination::Bot(id) => {
+                if let Some(bot) = s.bots.iter().find(|b| b.id == id || b.slug.trim() == id) {
+                    let display = crate::chats::state::bot_display_name(bot);
+                    let slug = bot.slug.trim();
+                    let rt_raw = bot.acp_agent.trim();
+                    let rt_label = if rt_raw.is_empty() {
+                        String::new()
                     } else {
-                        excerpt(&p.role_instruction)
+                        canban_runtimes::display_name(rt_raw)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| rt_raw.to_owned())
+                    };
+                    value.title = display;
+                    value.detail = match (!slug.is_empty(), !rt_label.is_empty()) {
+                        (true, true) => format!("@{slug} · {rt_label}"),
+                        (true, false) => format!("@{slug}"),
+                        (false, true) => rt_label,
+                        (false, false) => "Bot".into(),
+                    };
+                    value.excerpt = if bot.role_instruction.trim().is_empty() {
+                        "Open Bot chat".into()
+                    } else {
+                        excerpt(&bot.role_instruction)
                     };
                 }
             }
@@ -545,12 +556,14 @@ pub fn open(ui: Ui, url: &str) {
                     .set("This local Card is unavailable".into());
             }
         }
-        Destination::RuntimeConfig(id) => {
-            if ui
-                .runtimes
-                .with_untracked(|profiles| profiles.iter().any(|p| p.id == id))
-            {
-                ui.open_settings_section("agents");
+        Destination::Bot(id) => {
+            if let Some(tid) = ui.snapshot.with_untracked(|s| {
+                s.bots
+                    .iter()
+                    .find(|b| b.id == id || b.slug.trim() == id)
+                    .map(|bot| crate::chats::state::find_bot_primary_thread_id(s, bot))
+            }) {
+                crate::chats::state::open_thread(ui, tid);
             }
         }
         Destination::Tag(tag) => ui.open_tag_search(&tag),
@@ -987,8 +1000,8 @@ pub fn reader(ui: Ui, body: impl Fn() -> String + 'static) -> nsh_base::TextView
         let lookup = ui.link_lookup.get();
         let proj = project.get();
         let known_tags = ui.known_tags.with(|kt| kt.for_project(Some(&proj)));
-        ui.runtimes.with(|profiles| {
-            document::decorate_indexed(&mut document, &lookup, profiles, &known_tags, &proj);
+        ui.bots.with(|bots| {
+            document::decorate_indexed(&mut document, &lookup, bots, &known_tags, &proj);
         });
         document
     });
@@ -1009,10 +1022,8 @@ mod tests {
     #[test]
     fn destinations_keep_local_references_local_and_only_open_web_schemes() {
         assert_eq!(destination("card:abc"), Destination::Card("abc".into()));
-        assert_eq!(
-            destination("profile:developer"),
-            Destination::RuntimeConfig("developer".into())
-        );
+        assert_eq!(destination("bot:abc"), Destination::Bot("abc".into()));
+        assert_eq!(destination("profile:developer"), Destination::Other);
         assert_eq!(destination("tag:ui-kit"), Destination::Tag("ui-kit".into()));
         assert_eq!(destination("tag:#前端"), Destination::Tag("前端".into()));
         assert_eq!(destination("tag:123"), Destination::Other);

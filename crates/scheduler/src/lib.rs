@@ -11,15 +11,65 @@ pub fn select_in_project(
     project: Option<&Project>,
     explicit: Option<&str>,
 ) -> Result<RuntimeConfig> {
-    let id = explicit.unwrap_or(&config.default_agent);
-    let profile = config
-        .runtimes
-        .iter()
-        .find(|p| p.id == id)
-        .ok_or_else(|| anyhow::anyhow!("Unknown agent @{id}"))?;
-    if !profile.enabled {
-        anyhow::bail!("Agent @{id} is disabled; enable it in Settings before dispatching");
-    }
+    let profile = if let Some(id) = explicit {
+        let p = config
+            .runtimes
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Unknown runtime '{id}'"))?;
+        if !p.enabled {
+            anyhow::bail!("Runtime '{id}' is disabled; enable it in Settings before dispatching");
+        }
+        p
+    } else {
+        let acp = config
+            .default_acp_agent
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let def = {
+            let trimmed = config.default_agent.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        };
+        let pick = acp
+            .and_then(|id| {
+                config
+                    .runtimes
+                    .iter()
+                    .find(|p| p.id == id && p.enabled && !p.is_identity())
+            })
+            .or_else(|| {
+                def.and_then(|id| {
+                    config
+                        .runtimes
+                        .iter()
+                        .find(|p| p.id == id && p.enabled && !p.is_identity())
+                })
+            })
+            .or_else(|| {
+                config
+                    .runtimes
+                    .iter()
+                    .find(|p| p.enabled && !p.is_identity())
+            });
+        match pick {
+            Some(p) => p,
+            None => {
+                let fallback_id = acp.or(def).unwrap_or("");
+                if let Some(disabled) = config
+                    .runtimes
+                    .iter()
+                    .find(|p| p.id == fallback_id && !p.enabled)
+                {
+                    anyhow::bail!(
+                        "Runtime '{}' is disabled; enable it in Settings before dispatching",
+                        disabled.id
+                    );
+                }
+                anyhow::bail!("Unknown runtime '{fallback_id}'");
+            }
+        }
+    };
     Ok(canban_runtimes::apply_project_override(
         config, project, profile,
     ))
@@ -292,25 +342,26 @@ mod tests {
     use super::*;
     #[test]
     fn profile_selection_uses_explicit_then_stage_then_global_default() {
-        let config = Config::default();
+        let mut config = Config::default();
         assert_eq!(
-            select_for_stage(&config, Some("reviewer"), Some("claude"))
+            select_for_stage(&config, Some("codex"), Some("claude"))
                 .unwrap()
                 .id,
             "claude"
         );
         assert_eq!(
-            select_for_stage(&config, Some("reviewer"), None)
-                .unwrap()
-                .id,
-            "reviewer"
+            select_for_stage(&config, Some("claude"), None).unwrap().id,
+            "claude"
         );
-        assert_eq!(
-            select_for_stage(&config, None, None).unwrap().id,
-            config.default_agent
-        );
-        assert!(select_for_stage(&config, Some("missing"), None).is_err());
-        assert!(select_for_stage(&config, Some("reviewer"), Some("missing")).is_err());
+        // Empty default_agent + unset default_acp_agent falls back to first enabled non-identity runtime.
+        assert_eq!(select_for_stage(&config, None, None).unwrap().id, "codex");
+        config.default_acp_agent = Some("claude".into());
+        assert_eq!(select_for_stage(&config, None, None).unwrap().id, "claude");
+        let missing_err = select_for_stage(&config, Some("missing"), None)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(missing_err, "Unknown runtime 'missing'");
+        assert!(select_for_stage(&config, Some("codex"), Some("missing")).is_err());
 
         let mut disabled = config.clone();
         disabled
@@ -319,8 +370,23 @@ mod tests {
             .find(|p| p.id == "claude")
             .unwrap()
             .enabled = false;
-        assert!(select_for_stage(&disabled, None, Some("claude")).is_err());
+        let disabled_err = select_for_stage(&disabled, None, Some("claude"))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            disabled_err,
+            "Runtime 'claude' is disabled; enable it in Settings before dispatching"
+        );
+        // Default resolution skips disabled default_acp_agent and picks first enabled runtime.
+        assert_eq!(select_for_stage(&disabled, None, None).unwrap().id, "codex");
 
+        config.runtimes.push(RuntimeConfig {
+            id: "custom-dev".into(),
+            identity: true,
+            preset: Some("codex".into()),
+            role_instruction: "Dev".into(),
+            ..Default::default()
+        });
         let dir = tempfile::tempdir().unwrap();
         let resolved = canban_runtimes::resolve(config, dir.path()).unwrap();
         let mut proj = Project {
@@ -329,7 +395,7 @@ mod tests {
             github_disconnected: false,
             delivery_mode: Default::default(),
             agent_overrides: std::collections::BTreeMap::from([(
-                "developer".into(),
+                "custom-dev".into(),
                 canban_types::ProjectAgentOverride {
                     agent: Some("agy".into()),
                     model: Some("gemini-4-carbon-low".into()),
@@ -345,13 +411,13 @@ mod tests {
             target_branch: None,
             created_at: 0,
         };
-        let selected = select_in_project(&resolved, Some(&proj), Some("developer")).unwrap();
-        assert_eq!(selected.id, "developer");
+        let selected = select_in_project(&resolved, Some(&proj), Some("custom-dev")).unwrap();
+        assert_eq!(selected.id, "custom-dev");
         assert_eq!(selected.command()[0], "agy");
         assert_eq!(selected.model.as_deref(), Some("gemini-4-carbon-low"));
         assert_eq!(selected.effort.as_deref(), Some("low"));
         proj.agent_overrides.clear();
-        let fallback = select_in_project(&resolved, Some(&proj), Some("developer")).unwrap();
+        let fallback = select_in_project(&resolved, Some(&proj), Some("custom-dev")).unwrap();
         assert_eq!(fallback.command()[0], "codex");
     }
 }

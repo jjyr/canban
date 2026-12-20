@@ -8,11 +8,34 @@ fn admission_projection_matches_full_state_without_loading_history() {
         json!({"view":"full","card_id":c.id,"stage":"develop","revision":c.revision}),
     )
     .unwrap();
-    app.call(
-        "comment.add",
-        json!({"view":"full","card_id":c.id,"body":"Question","mentions":["codex"]}),
-    )
-    .unwrap();
+    let comment = app
+        .call(
+            "comment.add",
+            json!({"view":"full","card_id":c.id,"body":"Question","mentions":["codex"]}),
+        )
+        .unwrap();
+    // Under Option 1, comments never auto-create Question rows; seed a legacy row directly
+    // to keep verifying admission_snapshot parity for persisted Question records.
+    let comment_id = comment["id"].as_str().unwrap().to_owned();
+    app.store
+        .lock()
+        .unwrap()
+        .write(|db| {
+            db.save(&Question {
+                id: format!("{comment_id}:codex"),
+                project_id: p.id.clone(),
+                card_id: c.id.clone(),
+                profile_id: "codex".into(),
+                comment_id,
+                body: "Question".into(),
+                terminal_id: None,
+                state: "pending".into(),
+                error: None,
+                reply_path: None,
+                created_at: app.now_ms(),
+            })
+        })
+        .unwrap();
     let other = app
         .call(
             "card.create",

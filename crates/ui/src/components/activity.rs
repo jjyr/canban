@@ -494,7 +494,15 @@ pub(crate) fn card_status_specs_indexed(
             "integrating" => "Merging".to_owned(),
             "testing" => "Testing batch".to_owned(),
             "queued" => "Batch queued".to_owned(),
-            "running" => format!("Merging (@{})", batch.profile_id),
+            "running" => {
+                let actor =
+                    crate::sessions::bot_or_runtime_label(&snapshot.bots, &batch.profile_id);
+                if actor == "Task Agent" {
+                    "Merging".to_owned()
+                } else {
+                    format!("Merging ({actor})")
+                }
+            }
             _ => "Merging".to_owned(),
         };
         specs.push((label_text, Tone::Info, true));
@@ -548,11 +556,8 @@ pub(crate) fn card_status_specs_indexed(
         }
     }
     for attempt in latest.values().filter(|a| a.state == "failed") {
-        specs.push((
-            format!("@{} failed", attempt.profile.id),
-            Tone::Danger,
-            false,
-        ));
+        let actor = crate::sessions::bot_or_runtime_label(&snapshot.bots, &attempt.profile.id);
+        specs.push((format!("{actor} failed"), Tone::Danger, false));
     }
     specs
 }
@@ -785,7 +790,7 @@ mod tests {
             card_status_specs(&snapshot, &card2, false),
             vec![("Queue #2".into(), Tone::Info, false)]
         );
-        // Retried failed delivery behind an active head-of-line @merger shows `Queue #2` and not `Merging`.
+        // Retried failed delivery behind an active head-of-line merge conflict shows `Queue #2` and not `Merging`.
         snapshot.workflow_runs[0].state = "waiting_agent".into();
         snapshot.workflow_runs[0].inputs =
             serde_json::json!({"queued_at": 150, "conflict_attempts": 1});
@@ -897,8 +902,8 @@ mod tests {
                 "name": "Development",
                 "entries": {"backlog": "agent:plan"},
                 "steps": {
-                    "agent:plan": {"type": "agent", "profile": "planner", "instruction": "Plan", "next": "agent:develop"},
-                    "agent:develop": {"type": "agent", "profile": "developer", "instruction": "Dev", "next": "deliver:review"},
+                    "agent:plan": {"type": "agent", "instruction": "Plan", "next": "agent:develop"},
+                    "agent:develop": {"type": "agent", "instruction": "Dev", "next": "deliver:review"},
                     "deliver:review": {"type": "deliver", "sync_upstream": true, "max_conflict_attempts": 3, "next": "done"},
                     "done": {"type": "complete"}
                 }
@@ -1050,7 +1055,7 @@ mod tests {
             ("integrating", "Merging"),
             ("testing", "Testing batch"),
             ("queued", "Batch queued"),
-            ("running", "Merging (@merger)"),
+            ("running", "Merging"),
         ] {
             snapshot.merge_batches = vec![make_batch(state)];
             assert!(is_merging(&snapshot, &batch_card));

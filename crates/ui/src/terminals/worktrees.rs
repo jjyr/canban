@@ -1294,10 +1294,14 @@ fn create_modal(ui: Ui) -> impl IntoElement {
                                                     crate::backend::config_for_host(&hid)
                                                         .runtimes
                                                         .into_iter()
-                                                        .filter(|p| p.enabled)
+                                                        .filter(|p| p.enabled && !p.is_identity())
                                                         .collect::<Vec<_>>();
                                                 let profiles = if profiles.is_empty() {
-                                                    ui.runtimes.get()
+                                                    ui.runtimes
+                                                        .get()
+                                                        .into_iter()
+                                                        .filter(|p| p.enabled && !p.is_identity())
+                                                        .collect::<Vec<_>>()
                                                 } else {
                                                     profiles
                                                 };
@@ -1307,8 +1311,15 @@ fn create_modal(ui: Ui) -> impl IntoElement {
                                                         .map(|p| {
                                                             let id = p.id.clone();
                                                             let check = id.clone();
+                                                            let title = p
+                                                                .name
+                                                                .clone()
+                                                                .filter(|n| !n.trim().is_empty())
+                                                                .unwrap_or_else(|| {
+                                                                    crate::sessions::runtime_display_label(&p.id)
+                                                                });
                                                             compact_segment(
-                                                                format!("@{}", p.id),
+                                                                title,
                                                                 None,
                                                                 move || profile_id.get() == check,
                                                                 move |_| profile_id.set(id.clone()),

@@ -89,13 +89,18 @@ impl AppServer {
                 "cwd": path_str,
             });
             if launch_mode == "agent" {
-                let profile_id = p["profile_id"]
+                let profile_id = p["runtime_id"]
                     .as_str()
-                    .filter(|s| !s.is_empty())
+                    .or_else(|| p["profile_id"].as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
                     .map(str::to_owned)
-                    .unwrap_or_else(|| self.config().default_agent);
-                launch_params["profile_id"] = json!(profile_id.clone());
-                launch_params["name"] = json!(format!("{} · @{profile_id}", saved_wt.branch));
+                    .unwrap_or_else(|| self.default_acp_agent());
+                let runtime_label = canban_runtimes::display_name(&profile_id)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| profile_id.clone());
+                launch_params["profile_id"] = json!(profile_id);
+                launch_params["name"] = json!(format!("{} · {runtime_label}", saved_wt.branch));
             } else {
                 launch_params["name"] = json!(saved_wt.branch.clone());
             }

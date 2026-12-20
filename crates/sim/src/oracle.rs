@@ -153,7 +153,7 @@ pub struct InvariantOracle {
     pub committed_env: BTreeMap<(String, String), EnvEntryMeta>,
     /// Committed `WorkflowRun`s that must survive crashes/bounces with monotonic `visit`.
     pub committed_workflow_runs: BTreeMap<(String, String), CommittedWorkflowRunExpectation>,
-    /// Committed persistent `MergeBatch`es (`@merger` batches) per `(host_name, raw_batch_id)` -> `raw_project_id`.
+    /// Committed persistent `MergeBatch`es per `(host_name, raw_batch_id)` -> `raw_project_id`.
     pub committed_merge_batches: BTreeMap<(String, String), String>,
     /// Committed `ScheduledRun`s per `(host_name, raw_run_id)` -> `(raw_project_id, rule_id)`.
     pub committed_scheduled_runs: BTreeMap<(String, String), (String, String)>,
@@ -364,7 +364,7 @@ impl InvariantOracle {
             });
     }
 
-    /// Records a committed persistent `MergeBatch` (`@merger` batch) that must survive bounces.
+    /// Records a committed persistent `MergeBatch` that must survive bounces.
     pub fn record_committed_merge_batch(
         &mut self,
         host_name: &str,
@@ -2633,21 +2633,33 @@ impl InvariantOracle {
                             run.id
                         )
                     })?;
-                    if let Some(WorkflowStep::Agent {
-                        override_agent: Some(ov),
-                        ..
-                    }) = run
+                    if let Some(WorkflowStep::Agent { bot, runtime, .. }) = run
                         .step
                         .as_deref()
                         .and_then(|s| run.definition.steps.get(s))
                         && let Some(agent) = term.agent.as_ref()
                     {
-                        ensure!(
-                            agent.profile.id == *ov,
-                            "[{host_name}] WorkflowRun {} waiting_agent on override=@{ov} step bound terminal {tid} with profile={:?}",
-                            run.id,
-                            agent.profile.id
-                        );
+                        if let Some(expected_bot) = bot.as_deref() {
+                            let clean_expected = expected_bot.trim().trim_start_matches('@');
+                            let bot_matches = agent.profile.id == clean_expected
+                                || snap.bots.iter().any(|b| {
+                                    (b.id == clean_expected || b.slug == clean_expected)
+                                        && (agent.profile.id == b.id || agent.profile.id == b.slug)
+                                });
+                            ensure!(
+                                bot_matches,
+                                "[{host_name}] WorkflowRun {} waiting_agent on bot={expected_bot} step bound terminal {tid} with profile={:?}",
+                                run.id,
+                                agent.profile.id
+                            );
+                        } else if let Some(rt) = runtime.as_deref() {
+                            ensure!(
+                                agent.profile.id == rt,
+                                "[{host_name}] WorkflowRun {} waiting_agent on runtime={rt} step bound terminal {tid} with profile={:?}",
+                                run.id,
+                                agent.profile.id
+                            );
+                        }
                     }
                 }
             }
@@ -3909,101 +3921,56 @@ impl InvariantOracle {
                 );
             }
 
-            // Assignee picker projection invariants (frequent ranking, inline deduplication,
-            // option uniqueness, and grouping threshold).
+            // Bot-only `@` completion invariants: `@` autocomplete candidates contain
+            // enabled Bots on the target host only (never runtimes or legacy role identities).
             {
-                use canban_ui::components::assignee_picker::{
-                    AssigneePickerMode, GROUPING_MIN_PROFILES, MAX_DROPDOWN_FREQUENT,
-                    MAX_INLINE_FREQUENT, UNASSIGNED_OPTION_ID, build_assignee_options,
-                    frequent_assignees, inline_frequent_assignees,
-                };
                 let default_runtimes = canban_types::Config::default().runtimes;
-                let enabled_ids: BTreeSet<&str> = default_runtimes
-                    .iter()
-                    .filter(|p| p.enabled)
-                    .map(|p| p.id.as_str())
-                    .collect();
-                for proj in &reused.project_order {
-                    let freq = frequent_assignees(
-                        reused.cards.values(),
-                        Some(&proj.id),
+                let local_tags = BTreeSet::new();
+                for proj in &merged.projects {
+                    let target_host = merged.project_host(&proj.id);
+                    let expected_enabled_bot_slugs: BTreeSet<&str> = merged
+                        .bots
+                        .iter()
+                        .filter(|b| {
+                            b.enabled
+                                && merged.host_of(&b.id) == target_host
+                                && !b.slug.trim().is_empty()
+                        })
+                        .map(|b| b.slug.trim())
+                        .collect();
+                    let cands = canban_ui::references::local_candidates_with_format(
+                        merged,
                         &default_runtimes,
-                        Some("developer"),
-                        MAX_DROPDOWN_FREQUENT,
+                        &local_tags,
+                        &proj.id,
+                        '@',
+                        "",
+                        nsh_base::EditorRange::new(
+                            nsh_base::EditorPosition::new(0, 0),
+                            nsh_base::EditorPosition::new(0, 0),
+                        ),
+                        canban_ui::references::ReferenceFormat::Markdown,
                     );
+                    let mut seen_slugs = BTreeSet::new();
+                    for item in &cands {
+                        let slug = item.label.trim_start_matches('@');
+                        ensure!(
+                            expected_enabled_bot_slugs.contains(slug),
+                            "[{client_name}] '@' completion leaked non-bot or disabled candidate {:?} for project {}",
+                            item.label,
+                            proj.id
+                        );
+                        ensure!(
+                            seen_slugs.insert(slug.to_owned()),
+                            "[{client_name}] duplicate '@' completion candidate {:?}",
+                            item.label
+                        );
+                    }
                     ensure!(
-                        freq.len() <= MAX_DROPDOWN_FREQUENT,
-                        "[{client_name}] frequent_assignees exceeded cap for {}: {}",
-                        proj.id,
-                        freq.len()
+                        seen_slugs.len() == expected_enabled_bot_slugs.len(),
+                        "[{client_name}] '@' completion missing enabled bots for {}: got={seen_slugs:?} expected={expected_enabled_bot_slugs:?}",
+                        proj.id
                     );
-                    let mut freq_ids = BTreeSet::new();
-                    for item in &freq {
-                        ensure!(
-                            enabled_ids.contains(item.profile_id.as_str()),
-                            "[{client_name}] frequent_assignees returned disabled/unknown profile {}",
-                            item.profile_id
-                        );
-                        ensure!(
-                            freq_ids.insert(item.profile_id.as_str()),
-                            "[{client_name}] frequent_assignees returned duplicate {}",
-                            item.profile_id
-                        );
-                    }
-                    let inline_none = inline_frequent_assignees(&freq, None);
-                    ensure!(
-                        inline_none.len() <= MAX_INLINE_FREQUENT,
-                        "[{client_name}] inline_frequent_assignees(None) exceeded cap: {}",
-                        inline_none.len()
-                    );
-                    if let Some(first) = freq.first() {
-                        let inline_dedup =
-                            inline_frequent_assignees(&freq, Some(&first.profile_id));
-                        ensure!(
-                            inline_dedup.len() <= MAX_INLINE_FREQUENT
-                                && !inline_dedup
-                                    .iter()
-                                    .any(|f| f.profile_id == first.profile_id),
-                            "[{client_name}] inline_frequent_assignees failed to exclude current {}",
-                            first.profile_id
-                        );
-                    }
-                    let expect_grouped =
-                        enabled_ids.len() >= GROUPING_MIN_PROFILES && !freq.is_empty();
-                    for mode in [AssigneePickerMode::Draft, AssigneePickerMode::Card] {
-                        for cur in [None, Some("codex")] {
-                            let opts = build_assignee_options(
-                                &default_runtimes,
-                                Some(proj),
-                                &freq,
-                                cur,
-                                mode,
-                            );
-                            let mut seen_opts = BTreeSet::new();
-                            for opt in &opts {
-                                ensure!(
-                                    seen_opts.insert(opt.id.as_str()),
-                                    "[{client_name}] duplicate assignee option id {:?}",
-                                    opt.id
-                                );
-                                if opt.id != UNASSIGNED_OPTION_ID {
-                                    ensure!(
-                                        opt.group.is_some() == expect_grouped,
-                                        "[{client_name}] unexpected grouping state for {:?}: {:?}",
-                                        opt.id,
-                                        opt.group
-                                    );
-                                }
-                            }
-                            let has_unassigned = opts.iter().any(|o| o.id == UNASSIGNED_OPTION_ID);
-                            let expect_unassigned =
-                                mode == AssigneePickerMode::Draft || cur.is_some();
-                            ensure!(
-                                has_unassigned == expect_unassigned,
-                                "[{client_name}] unexpected unassigned option presence for ({mode:?}, {cur:?})"
-                            );
-                        }
-                    }
                 }
             }
 
@@ -4629,7 +4596,6 @@ fn assert_card_substantive_parity(ctx: &str, raw_id: &str, sc: &Card, mc: &Card)
             && mc.title == sc.title
             && mc.body == sc.body
             && mc.stage == sc.stage
-            && mc.assignee == sc.assignee
             && mc.revision == sc.revision
             && mc.archived_at == sc.archived_at
             && mc.removed_at == sc.removed_at
@@ -4650,12 +4616,11 @@ fn assert_card_substantive_parity(ctx: &str, raw_id: &str, sc: &Card, mc: &Card)
             && mc.github_links == sc.github_links
             && mc.context_notes == sc.context_notes
             && mc.archive_error == sc.archive_error,
-        "[{ctx}] Card {raw_id} diverged at quiescence:\n  server: proj={:?} title={:?} body_len={} stage={:?} assignee={:?} rev={} archived={:?} removed={:?} res={:?} attn={:?} gate={:?} delivery={:?} mode={:?} pr={:?} pr_hist={} gh_links={} notes={:?} content={:?} ws={:?} wt={:?} branch={:?} base={:?} archive_err={:?} order={:?} hold={}\n  client: proj={:?} title={:?} body_len={} stage={:?} assignee={:?} rev={} archived={:?} removed={:?} res={:?} attn={:?} gate={:?} delivery={:?} mode={:?} pr={:?} pr_hist={} gh_links={} notes={:?} content={:?} ws={:?} wt={:?} branch={:?} base={:?} archive_err={:?} order={:?} hold={}",
+        "[{ctx}] Card {raw_id} diverged at quiescence:\n  server: proj={:?} title={:?} body_len={} stage={:?} rev={} archived={:?} removed={:?} res={:?} attn={:?} gate={:?} delivery={:?} mode={:?} pr={:?} pr_hist={} gh_links={} notes={:?} content={:?} ws={:?} wt={:?} branch={:?} base={:?} archive_err={:?} order={:?} hold={}\n  client: proj={:?} title={:?} body_len={} stage={:?} rev={} archived={:?} removed={:?} res={:?} attn={:?} gate={:?} delivery={:?} mode={:?} pr={:?} pr_hist={} gh_links={} notes={:?} content={:?} ws={:?} wt={:?} branch={:?} base={:?} archive_err={:?} order={:?} hold={}",
         sc_proj,
         sc.title,
         sc.body.len(),
         sc.stage,
-        sc.assignee,
         sc.revision,
         sc.archived_at,
         sc.removed_at,
@@ -4680,7 +4645,6 @@ fn assert_card_substantive_parity(ctx: &str, raw_id: &str, sc: &Card, mc: &Card)
         mc.title,
         mc.body.len(),
         mc.stage,
-        mc.assignee,
         mc.revision,
         mc.archived_at,
         mc.removed_at,
@@ -5503,7 +5467,6 @@ pub fn canonical_state_digest(world: &SimWorld) -> u64 {
             mix_str(&mut h, &c.title);
             mix_str(&mut h, &c.body);
             mix_str(&mut h, &c.stage);
-            mix_str(&mut h, c.assignee.as_deref().unwrap_or(""));
             mix_u64(&mut h, c.revision);
             mix_u64(&mut h, u64::from(c.archived_at.is_some()));
             mix_u64(&mut h, u64::from(c.removed_at.is_some()));

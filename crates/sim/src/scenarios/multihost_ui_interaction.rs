@@ -4883,7 +4883,7 @@ pub fn run(seed: u64) -> Result<u64> {
             );
             {
                 let cid_b = conc_card_b.clone();
-                s.act(move |ui| canban_ui::presenter::assign_card(ui, &cid_b, Some("main")))?;
+                s.act(move |ui| canban_ui::presenter::hold_auto_merge(ui, &cid_b, 1, true))?;
             }
             s.step_world(world, false)?;
             let desk_conc_err = s.read(|ui| ui.operation_error.get_untracked())?;
@@ -4914,7 +4914,7 @@ pub fn run(seed: u64) -> Result<u64> {
             );
             {
                 let cid_a = conc_card_a.clone();
-                ms.act(move |ui, _| canban_ui::presenter::assign_card(ui, &cid_a, Some("main")))?;
+                ms.act(move |ui, _| canban_ui::presenter::hold_auto_merge(ui, &cid_a, 1, true))?;
             }
             ms.step_world(world, false)?;
             let mob_conc_err = ms.read(|ui, _| ui.operation_error.get_untracked())?;
@@ -4935,17 +4935,17 @@ pub fn run(seed: u64) -> Result<u64> {
                 devpc_conc_snap
                     .cards
                     .iter()
-                    .any(|c| c.id == raw_a && c.stage == "review" && c.assignee.is_some())
+                    .any(|c| c.id == raw_a && c.stage == "review" && c.hold_auto_merge)
                     && devpc_conc_snap
                         .cards
                         .iter()
-                        .any(|c| c.id == raw_b && c.stage == "review" && c.assignee.is_some()),
+                        .any(|c| c.id == raw_b && c.stage == "review" && c.hold_auto_merge),
                 "Phase 7d-3 Desktop/Mobile concurrent edits did not all commit on devpc: {:?}",
                 devpc_conc_snap
                     .cards
                     .iter()
                     .filter(|c| c.id == raw_a || c.id == raw_b)
-                    .map(|c| (&c.id, &c.stage, &c.assignee, c.revision))
+                    .map(|c| (&c.id, &c.stage, c.hold_auto_merge, c.revision))
                     .collect::<Vec<_>>()
             );
         }
@@ -8720,13 +8720,13 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
                     && sess.mounted.find_button("Allow once").is_some())
             })?;
             web.set_offline(world, true)?;
-            // Drive REAL mounted controls offline: `action.resolve`, `card.move`, `card.update`!
+            // Drive REAL mounted controls offline: `action.resolve`, `card.move`, `card.hold_auto_merge`!
             web.press_enabled_button("Allow once")?;
             {
                 let cid = chaos_card_id.clone();
                 web.act(move |ui, _| {
                     canban_ui::presenter::move_card(ui, &cid, "review");
-                    canban_ui::presenter::assign_card(ui, &cid, Some("main"));
+                    canban_ui::presenter::hold_auto_merge(ui, &cid, 1, true);
                 })?;
             }
             web.step_world(world, false)?;

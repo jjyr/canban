@@ -3,15 +3,15 @@
 Canban is a native Rust desktop workbench (macOS AppKit/Metal and Linux GTK4 via NSH) with a standalone `AppServer` (`canban serve` / remote `canband`), a Mobile Web App (PWA) served by `canban-web` / `canban-web-app`, 100% ACP agent execution, embedded `canban-pty` (`libghostty-vt`) shells, outbound-only Bot Channels, and Deterministic Simulation Testing (`crates/sim`).
 
 Current protocol & schema baselines:
-- **Workflow YAML schema:** `schema: 14` (`crates/workflow-engine/src/migrations.rs`)
-- **Desktop API:** `DESKTOP_API = 119` (`crates/updater/src/lib.rs`)
+- **Workflow YAML schema:** `schema: 15` (`crates/workflow-engine/src/migrations.rs`)
+- **Desktop API:** `DESKTOP_API = 129` (`crates/updater/src/lib.rs`)
 - **NSH pin:** `cf062a0c0d944174a28f8f4e31bf5ab6487f3f3d` (`Cargo.toml`)
 
 ## Shipped Core Capabilities
 
 ### Two-Layer Bot & Task Architecture
 - **Layer 1 Bots (`canban-bots`, `canban-chat`):** `Main` + Custom Bots with dedicated directories (`~/.canban/bots/<bot_id>/`), streaming ACP chat feeds, status-only Task embeds, and cross-bot trust routing. See [Two-Layer Architecture](product/bot-and-task-bot.md).
-- **Layer 2 Tasks (`Task === Card`):** Each Task owns a Project-local number, isolated Git worktree (`<dir>-<proj4>/<number>`), unified Timeline, and 100% ACP Task Bot thread (`canban-acp`, `canban-runtimes` catalog supporting `agy`, `codex`, `pi`, and custom ACP runtimes).
+- **Layer 2 Tasks (`Task === Card`):** Each Task owns a Project-local number, isolated Git worktree (`<dir>-<proj4>/<number>`), unified Timeline, and 100% ACP Task Conversation thread (`canban-acp`, `canban-runtimes` catalog supporting `agy`, `codex`, `pi`, and custom ACP runtimes; no `Card.assignee` or legacy built-in role identities `developer`/`reviewer`/`planner`/`merger`). Default Task turns display sender label **`Task Agent`**; Bot-only `@<bot-slug>` mentions route to and display the Bot's name without an `@` prefix. Task titles, bodies, and comments treat `@` references as passive links only (no background `Question` rows or turns).
 - **Unified Right Workbench (`[Tasks | Diff | Files | >_ Shell]`):** Embedded `canban-pty` (`libghostty-vt`) powers manual `>_ Shell` sessions and `uses: script` workflow steps with zero external PTY daemon required. See [UI Architecture](ui-architecture.md).
 
 ### Bot Channels (Telegram, Discord, Slack, Feishu)
@@ -19,9 +19,9 @@ Current protocol & schema baselines:
 - Credentials are encrypted at rest in SQLite Vault (`XChaCha20-Poly1305`) and redacted in DTOs/RPCs. Inbound routing enforces `Topic > Group > Direct > Account > default_bot_id` precedence, anti-bot-loop hops, DM pairing (`XXXX-XX` via `canban pairing list|approve|reject`), and turn-completion replies. See [Bot Channels](bot-channels.md).
 
 ### Workflow Engine, Scheduler & FIFO Batch Merge Queue
-- Declarative YAML (`schema: 14`) stored in SQLite (`workflow_sources` + immutable `workflow_revisions`) with Visual Studio, Step Inspector, and **Edit with agent**.
-- Supports `agent`, `script`/`run`, `card.move`, `condition`, `approval`, `deliver`, `admit`, `notify`, and `complete` steps, cron schedules (`Schedules`), `XChaCha20-Poly1305` Vault secrets, and trust-scoped host environments.
-- **FIFO Batch Merge Queue (`deliver`):** Integrates clean worktrees via `rebase` (default), `squash`, or `merge` in `_merge_queue`, optionally runs `test_command`, syncs upstream (`sync_upstream: true`), and dispatches a single Project-scoped **ACP `@merger`** (`MergeBatch.thread_id`) on conflicts or test failures. See [Workflow Engine](product/workflow-engine.md).
+- Declarative YAML (`schema: 15`) stored in SQLite (`workflow_sources` + immutable `workflow_revisions`) with Visual Studio, Step Inspector, and **Edit with agent**.
+- Supports `agent` (optional mutually exclusive `bot` or `runtime`, otherwise host default ACP runtime), `script`/`run`, `card.move`, `condition`, `approval`, `deliver` (optional mutually exclusive `bot` or `runtime`, otherwise host default ACP runtime), `admit`, `notify`, and `complete` steps, cron schedules (`Schedules`), `XChaCha20-Poly1305` Vault secrets, and trust-scoped host environments.
+- **FIFO Batch Merge Queue (`deliver`):** Integrates clean worktrees via `rebase` (default), `squash`, or `merge` in `_merge_queue`, optionally runs `test_command`, syncs upstream (`sync_upstream: true`), and dispatches a single Project-scoped **ACP Merge Agent** session (`MergeBatch.thread_id`, or the configured `bot` / `runtime`) on conflicts or test failures. See [Workflow Engine](product/workflow-engine.md).
 
 ### Multi-Host `Noise_XX` E2EE, Sync & Mobile Web App
 - **Mandatory `Noise_XX_25519_ChaChaPoly_BLAKE2s` E2EE** over `yamux/1` TCP (`canban-transport`, zero plaintext downgrade) with pure X25519 public-key auth (`authorized_devices.json`), strict `?pk=` host-key pinning, Tailscale `WhoIs` auto-auth, and on-demand Tailnet discovery (`host.discover_canban`). See [Multi-Host Daemons](multi-host.md).

@@ -1,4 +1,4 @@
-//! Batch merge-queue integration, `@merger` session dispatch, and `batch.report` handling.
+//! Batch merge-queue integration, merge-agent session dispatch, and `batch.report` handling.
 
 use super::*;
 use canban_types::{
@@ -21,7 +21,8 @@ struct DeliverConfig {
     sync_upstream: bool,
     batch_size: u32,
     test_command: Option<String>,
-    conflict_profile: String,
+    conflict_bot: Option<String>,
+    conflict_runtime: Option<String>,
     max_conflict_attempts: u32,
 }
 
@@ -31,53 +32,48 @@ fn trimmed_opt(s: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn deliver_config(run: &WorkflowRun, config: &Config) -> DeliverConfig {
+fn merge_actor_display(db: Db<'_>, target: &str) -> String {
+    let clean = target.trim().trim_start_matches('@');
+    if !clean.is_empty()
+        && let Ok(Some(bot)) = crate::sessions::find_bot_by_target(db, clean)
+    {
+        return bot.name;
+    }
+    "Merge Agent".to_owned()
+}
+
+fn deliver_config(run: &WorkflowRun) -> DeliverConfig {
     let step = run
         .step
         .as_ref()
         .and_then(|k| run.definition.steps.get(k))
         .cloned();
     if let Some(WorkflowStep::Deliver {
-        profile,
+        bot,
+        runtime,
         target_branch,
         strategy,
         sync_upstream,
         batch_size,
         test_command,
-        rework,
         max_conflict_attempts,
         ..
     }) = step
     {
-        let conflict_profile = profile
-            .as_deref()
-            .and_then(|p| trimmed_opt(Some(p)))
-            .or_else(|| {
-                config
-                    .runtimes
-                    .iter()
-                    .any(|p| p.id == "merger" && p.enabled)
-                    .then(|| "merger".to_owned())
-            })
-            .or_else(|| {
-                rework
-                    .as_ref()
-                    .and_then(|to| match run.definition.steps.get(to) {
-                        Some(step @ WorkflowStep::Agent { .. }) => step
-                            .agent_fallback_profile()
-                            .filter(|p| config.runtimes.iter().any(|x| x.id == *p && x.enabled))
-                            .map(str::to_owned),
-                        _ => None,
-                    })
-            })
-            .unwrap_or_else(|| config.default_agent.clone());
+        let conflict_bot = trimmed_opt(bot.as_deref());
+        let conflict_runtime = if conflict_bot.is_some() {
+            None
+        } else {
+            trimmed_opt(runtime.as_deref()).filter(|r| !canban_types::is_legacy_role_id(r))
+        };
         return DeliverConfig {
             target_branch: trimmed_opt(target_branch.as_deref()),
             strategy,
             sync_upstream,
             batch_size: batch_size.clamp(1, 50),
             test_command: trimmed_opt(test_command.as_deref()),
-            conflict_profile,
+            conflict_bot,
+            conflict_runtime,
             max_conflict_attempts,
         };
     }
@@ -86,15 +82,6 @@ fn deliver_config(run: &WorkflowRun, config: &Config) -> DeliverConfig {
         .as_str()
         .and_then(|s| serde_json::from_value::<MergeStrategy>(json!(s)).ok())
         .unwrap_or_default();
-    let conflict_profile = if config
-        .runtimes
-        .iter()
-        .any(|p| p.id == "merger" && p.enabled)
-    {
-        "merger".to_owned()
-    } else {
-        config.default_agent.clone()
-    };
     DeliverConfig {
         target_branch: trimmed_opt(run.inputs["target_branch"].as_str()),
         strategy,
@@ -104,7 +91,8 @@ fn deliver_config(run: &WorkflowRun, config: &Config) -> DeliverConfig {
             .unwrap_or(canban_types::DEFAULT_MERGE_BATCH_SIZE as u64) as u32)
             .clamp(1, 50),
         test_command: trimmed_opt(run.inputs["test_command"].as_str()),
-        conflict_profile,
+        conflict_bot: None,
+        conflict_runtime: None,
         max_conflict_attempts: canban_types::DEFAULT_MAX_CONFLICT_ATTEMPTS,
     }
 }
@@ -147,7 +135,8 @@ fn same_batch_config(a: &DeliverConfig, b: &DeliverConfig) -> bool {
         && a.strategy == b.strategy
         && a.sync_upstream == b.sync_upstream
         && a.test_command == b.test_command
-        && a.conflict_profile == b.conflict_profile
+        && a.conflict_bot == b.conflict_bot
+        && a.conflict_runtime == b.conflict_runtime
 }
 
 fn delete_batch_row(db: Db<'_>, batch_id: &str) -> Result<()> {
@@ -274,7 +263,6 @@ impl AppServer {
     /// Selects either a single-card delivery (for held/no-worktree/single-without-tests) or a
     /// compatible FIFO batch of up to `batch_size` `waiting_delivery` runs for `project_id`.
     pub(super) fn collect_compatible_batch(&self, project_id: &str) -> Result<BatchSelection> {
-        let config = self.config();
         let store = self.store.lock().unwrap();
         let db = store.db();
         if db
@@ -308,7 +296,7 @@ impl AppServer {
         let (head_pending, head_settling) =
             card_agent_busy_or_settling(&terminals, &head_card.id, head.updated_at, now_ms);
         let ops = self.ops();
-        let head_cfg = deliver_config(head, &config);
+        let head_cfg = deliver_config(head);
         if !head_card.active()
             || head_card.hold_auto_merge
             || head_card.worktree.is_none()
@@ -347,7 +335,7 @@ impl AppServer {
             if pending || settling {
                 break;
             }
-            if !same_batch_config(&head_cfg, &deliver_config(run, &config)) {
+            if !same_batch_config(&head_cfg, &deliver_config(run)) {
                 break;
             }
             selected.push(run.id.clone());
@@ -361,7 +349,7 @@ impl AppServer {
 
     /// Executes one batch delivery cycle for `run_ids` in `project_id`.
     /// Returns `Ok((advance_queue, mutated))`: `advance_queue` is `true` when the queue can
-    /// continue advancing, `false` when the queue head is paused or handed off to `@merger`;
+    /// continue advancing, `false` when the queue head is paused or handed off to the Merge Agent;
     /// `mutated` is `true` when DB state changed.
     pub(super) fn execute_batch_delivery(
         &self,
@@ -399,7 +387,7 @@ impl AppServer {
         }
         let card_ids: Vec<String> = candidates.iter().map(|(c, _)| c.id.clone()).collect();
         let _merging = self.track_merging_many(&card_ids);
-        let cfg = deliver_config(&candidates[0].1, &config);
+        let cfg = deliver_config(&candidates[0].1);
         let head_card_id = candidates[0].0.id.clone();
         let head_run_id = candidates[0].1.id.clone();
         let ops = self.ops();
@@ -515,10 +503,17 @@ impl AppServer {
                 evicted: false,
             })
             .collect();
+        let default_acp_agent =
+            crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref());
+        let batch_target_id = cfg
+            .conflict_bot
+            .clone()
+            .or_else(|| cfg.conflict_runtime.clone())
+            .unwrap_or(default_acp_agent);
         let mut batch = MergeBatch {
             id: batch_id.clone(),
             project_id: project_id.to_owned(),
-            profile_id: cfg.conflict_profile.clone(),
+            profile_id: batch_target_id,
             provider_session_id: None,
             thread_id: None,
             target_branch: resolved_branch.clone(),
@@ -745,16 +740,45 @@ impl AppServer {
         let attempts_used = offending.1.inputs["conflict_attempts"]
             .as_u64()
             .unwrap_or(0) as u32;
-        let profile_res = canban_scheduler::select_in_project(
-            &config,
-            Some(project),
-            Some(&cfg.conflict_profile),
-        );
+        let target_res: Result<()> = (|| {
+            if let Some(ref bot_ref) = cfg.conflict_bot {
+                let bot = {
+                    let store = self.store.lock().unwrap();
+                    crate::sessions::find_bot_by_target(store.db(), bot_ref)?
+                }
+                .with_context(|| format!("Bot not found: {bot_ref}"))?;
+                ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+                return Ok(());
+            }
+            let rt_id = cfg.conflict_runtime.clone().unwrap_or_else(|| {
+                crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref())
+            });
+            if let Some(disabled_rt) = config
+                .runtimes
+                .iter()
+                .find(|r| r.id == rt_id && !r.is_identity() && !r.enabled)
+            {
+                bail!(
+                    "Runtime '{}' is disabled; enable it in Settings before dispatching",
+                    disabled_rt.id
+                );
+            }
+            if config
+                .runtimes
+                .iter()
+                .any(|r| r.id == rt_id && !r.is_identity())
+            {
+                canban_scheduler::select_in_project(&config, Some(project), Some(&rt_id))?;
+            } else {
+                canban_runtimes::resolve_engine(&config, &rt_id, Some(&self.home))?;
+            }
+            Ok(())
+        })();
         let budget_exhausted = attempts_used >= cfg.max_conflict_attempts;
 
-        if profile_res.is_err() || budget_exhausted {
+        if target_res.is_err() || budget_exhausted {
             let _ = ops.ensure_merge_queue_worktree(&self.home, project, &batch.target_head);
-            let reason = match profile_res {
+            let reason = match target_res {
                 Err(err) => format!("Auto-merge paused: {err}"),
                 Ok(_) if is_conflict => format!(
                     "Merge conflict with {} in batch after {} automatic attempt(s); resolve manually before merging",
@@ -885,15 +909,14 @@ impl AppServer {
                     "at": now_ms,
                 }));
                 db.save(&current_run)?;
+                let display_label = merge_actor_display(db, &batch.profile_id);
                 let msg = if is_conflict {
                     format!(
-                        "Batch merge conflict on Card #{offending_num}; @{} queued in _merge_queue",
-                        batch.profile_id
+                        "Batch merge conflict on Card #{offending_num}; {display_label} queued in _merge_queue"
                     )
                 } else {
                     format!(
-                        "Batch test verification failed; @{} queued in _merge_queue",
-                        batch.profile_id
+                        "Batch test verification failed; {display_label} queued in _merge_queue"
                     )
                 };
                 log(
@@ -1160,20 +1183,45 @@ impl AppServer {
                         .flatten()
                 })
                 .flatten();
-            if let Some(ref bot) = matched_bot {
+            let (bot_id_opt, profile_id_opt) = if let Some(ref bot) = matched_bot {
                 ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+                (Some(bot.id.clone()), None)
             } else {
-                let _ = canban_scheduler::select_in_project(
-                    &config,
-                    Some(&project),
-                    Some(&batch.profile_id),
-                )?;
-            }
-            let bot_id_opt = matched_bot.as_ref().map(|b| b.id.clone());
-            let profile_id_opt = if bot_id_opt.is_some() {
-                None
-            } else {
-                (!raw_target.is_empty()).then(|| raw_target.to_owned())
+                let effective_rt = if raw_target.is_empty()
+                    || canban_types::is_legacy_role_id(raw_target)
+                {
+                    crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref())
+                } else {
+                    raw_target.to_owned()
+                };
+                if let Some(disabled_rt) = config
+                    .runtimes
+                    .iter()
+                    .find(|r| r.id == effective_rt && !r.is_identity() && !r.enabled)
+                {
+                    bail!(
+                        "Runtime '{}' is disabled; enable it in Settings before dispatching",
+                        disabled_rt.id
+                    );
+                }
+                if config
+                    .runtimes
+                    .iter()
+                    .any(|r| r.id == effective_rt && !r.is_identity())
+                {
+                    let _ = canban_scheduler::select_in_project(
+                        &config,
+                        Some(&project),
+                        Some(&effective_rt),
+                    )?;
+                } else {
+                    let _ = canban_runtimes::resolve_engine(
+                        &config,
+                        &effective_rt,
+                        Some(&self.home),
+                    )?;
+                }
+                (None, Some(effective_rt))
             };
 
             let has_prior_session = db.latest_acp_session_for_thread(&thread_id)?.is_some();
@@ -1338,7 +1386,7 @@ impl AppServer {
         Ok(())
     }
 
-    /// Marks any legacy PTY-backed `running` merge batch whose `@merger` terminal exited without
+    /// Marks any legacy PTY-backed `running` merge batch whose merge agent terminal exited without
     /// calling `batch.report` as `failed`. ACP-backed batches (`thread_id.is_some()`) are handled
     /// directly by `MergeBatchTurnHook`.
     pub(super) fn reconcile_merge_batches(&self) -> Result<()> {
@@ -1377,16 +1425,16 @@ impl AppServer {
                 .runtime
                 .as_ref()
                 .is_some_and(|r| r.connection == "replaced");
+            let display_label = {
+                let store = self.store.lock().unwrap();
+                merge_actor_display(store.db(), &batch.profile_id)
+            };
             let reason = if replaced {
                 format!(
-                    "Batch merger @{} terminal lost after Herdr restart without calling `canban batch report`",
-                    batch.profile_id
+                    "{display_label} terminal lost after Herdr restart without calling `canban batch report`"
                 )
             } else {
-                format!(
-                    "Batch merger @{} exited without calling `canban batch report`",
-                    batch.profile_id
-                )
+                format!("{display_label} exited without calling `canban batch report`")
             };
             batch.state = "failed".into();
             batch.error = Some(reason.clone());
@@ -1398,11 +1446,11 @@ impl AppServer {
         Ok(())
     }
 
-    /// Maximum automatic re-queues for a `MergeBatch` whose `@merger` ACP child process
+    /// Maximum automatic re-queues for a `MergeBatch` whose Merge Agent ACP child process
     /// crashes unexpectedly before failing the batch permanently.
     pub(crate) const MAX_MERGE_BATCH_CRASH_RETRIES: u32 = 3;
 
-    /// Handles an active `MergeBatch` when its `@merger` ACP turn completes, is interrupted,
+    /// Handles an active `MergeBatch` when its Merge Agent ACP turn completes, is interrupted,
     /// or fails while `batch.state == "running"` without having called `batch.report`.
     ///
     /// When `unexpected_exit` is `true` (unexpected ACP child crash / EOF / transport failure,
@@ -1427,6 +1475,10 @@ impl AppServer {
         if batch.state != "running" {
             return;
         }
+        let display_label = {
+            let store = self.store.lock().unwrap();
+            merge_actor_display(store.db(), &batch.profile_id)
+        };
         let reason = error
             .as_deref()
             .map(str::trim)
@@ -1435,14 +1487,10 @@ impl AppServer {
             .unwrap_or_else(|| {
                 if msg_status == canban_bots::ChatMessageStatus::Interrupted {
                     format!(
-                        "Batch merger @{} turn interrupted without calling `canban batch report`",
-                        batch.profile_id
+                        "{display_label} turn interrupted without calling `canban batch report`"
                     )
                 } else {
-                    format!(
-                        "Batch merger @{} finished without calling `canban batch report`",
-                        batch.profile_id
-                    )
+                    format!("{display_label} finished without calling `canban batch report`")
                 }
             });
         if unexpected_exit
@@ -1455,8 +1503,7 @@ impl AppServer {
             batch.started_at = None;
             batch.queued_at = Some(now_ms);
             batch.error = Some(format!(
-                "Transient @{} ACP crash (retry {}/{}): {reason}",
-                batch.profile_id,
+                "Transient {display_label} ACP crash (retry {}/{}): {reason}",
                 batch.crash_retry_count,
                 Self::MAX_MERGE_BATCH_CRASH_RETRIES
             ));
@@ -1480,8 +1527,7 @@ impl AppServer {
         let final_reason =
             if unexpected_exit && batch.crash_retry_count >= Self::MAX_MERGE_BATCH_CRASH_RETRIES {
                 format!(
-                    "Batch merger @{} exceeded crash retry limit ({}/{}): {reason}",
-                    batch.profile_id,
+                    "{display_label} exceeded crash retry limit ({}/{}): {reason}",
                     batch.crash_retry_count,
                     Self::MAX_MERGE_BATCH_CRASH_RETRIES
                 )
@@ -1739,7 +1785,7 @@ impl AppServer {
     }
 
     /// `batch.report`: handles `working | completed | blocked | failed` outcomes (and optional
-    /// `--evict` card numbers) from the batch `@merger` session.
+    /// `--evict` card numbers) from the batch Merge Agent session.
     pub(super) fn batch_report(&self, p: Value) -> Result<Value> {
         let state = strp(&p, "state")?;
         ensure!(
@@ -1799,12 +1845,20 @@ impl AppServer {
         } else {
             None
         };
-        let profile_label = p["profile_id"]
+        let raw_actor_id = p["profile_id"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(&batch.profile_id);
-        let actor = format!("agent:{profile_label}");
+        let display_label = {
+            let store = self.store.lock().unwrap();
+            merge_actor_display(store.db(), raw_actor_id)
+        };
+        let actor = if canban_types::is_legacy_role_id(raw_actor_id) {
+            "agent:merge_agent".to_owned()
+        } else {
+            format!("agent:{raw_actor_id}")
+        };
 
         if state == "working" {
             let primary_card = batch
@@ -1894,9 +1948,9 @@ impl AppServer {
                 updated_batch.state = "completed".into();
                 updated_batch.updated_at = self.now_ms();
                 let evict_reason = if message.is_empty() {
-                    format!("Evicted from merge batch by @{profile_label}")
+                    format!("Evicted from merge batch by {display_label}")
                 } else {
-                    format!("Evicted from merge batch by @{profile_label}: {message}")
+                    format!("Evicted from merge batch by {display_label}: {message}")
                 };
                 self.hold_evicted_batch_items(&mut updated_batch, &actor, &evict_reason, true)?;
                 self.save_batch_report_record(
@@ -1978,9 +2032,9 @@ impl AppServer {
             ops.cleanup_batch_refs(&project, updated_batch.short_id());
 
             let evict_reason = if message.is_empty() {
-                format!("Evicted from merge batch by @{profile_label}")
+                format!("Evicted from merge batch by {display_label}")
             } else {
-                format!("Evicted from merge batch by @{profile_label}: {message}")
+                format!("Evicted from merge batch by {display_label}: {message}")
             };
             let evicted_count = updated_batch.items.iter().filter(|i| i.evicted).count();
             if evicted_count > 0 {
@@ -2022,9 +2076,9 @@ impl AppServer {
         let _ = ops.ensure_merge_queue_worktree(&self.home, &project, &updated_batch.target_head);
         ops.cleanup_batch_refs(&project, updated_batch.short_id());
         let reason = if message.is_empty() {
-            format!("Batch merge {state} (reported by @{profile_label})")
+            format!("Batch merge {state} (reported by {display_label})")
         } else {
-            format!("@{profile_label}: {message}")
+            format!("{display_label}: {message}")
         };
         updated_batch.state = state.into();
         updated_batch.error = Some(reason.clone());

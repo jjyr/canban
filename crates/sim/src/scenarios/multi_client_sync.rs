@@ -282,18 +282,24 @@ pub fn run(seed: u64) -> Result<u64> {
         })?;
         world.hit("multi_client.client_bounce_dirty_outbox");
 
-        // 6. Offline `assignee` 3-way disjoint merge (`title` on Client 2 + `assignee` on Client 1)
-        //    and concurrent `assignee` conflict + `UseMine` resolution!
+        // 6. Offline `body` / `title` 3-way disjoint merge (`title` on Client 2 + `body` on Client 1)
+        //    and concurrent `body` conflict + `UseMine` resolution!
+        //    Also send legacy `"assignee"` in `card.create` / `card.update` to prove it is ignored cleanly.
         let assign_c = world.client_call_on(
             "ui-client",
             "card.create",
             json!({
                 "project_id": pid,
-                "title": "Assignee Merge Base",
+                "title": "Body Title Merge Base",
                 "body": "Initial body",
+                "assignee": "developer",
             }),
             Some(&pid),
         )?;
+        ensure!(
+            assign_c.get("assignee").is_none(),
+            "legacy assignee must not persist on card.create: {assign_c}"
+        );
         let assign_cid = assign_c["id"].as_str().unwrap().to_owned();
         let assign_base_rev = assign_c["revision"].as_u64().unwrap();
         world.wait_until(15_000, |w| {
@@ -306,23 +312,28 @@ pub fn run(seed: u64) -> Result<u64> {
 
         world.partition("ui-client-2", "remote-a");
         world.advance(Duration::from_millis(120))?;
-        let _ = world.client_call_on(
+        let upd_res = world.client_call_on(
             "ui-client",
             "card.update",
             json!({
                 "card_id": assign_cid,
                 "revision": assign_base_rev,
-                "assignee": "developer",
+                "body": "Merged offline body",
+                "assignee": "reviewer",
             }),
             Some(&pid),
         )?;
+        ensure!(
+            upd_res.get("assignee").is_none(),
+            "legacy assignee must not persist on card.update receipt: {upd_res}"
+        );
         let _ = world.client_call_on(
             "ui-client-2",
             "card.update",
             json!({
                 "card_id": assign_cid,
                 "revision": assign_base_rev,
-                "title": "Assignee Merge Title",
+                "title": "Disjoint Merge Title",
             }),
             Some(&pid),
         )?;
@@ -332,12 +343,12 @@ pub fn run(seed: u64) -> Result<u64> {
             let snap = world.client_merged_snapshot_on(client_name)?;
             let c = snap.cards.iter().find(|c| c.id == assign_cid).unwrap();
             ensure!(
-                c.title == "Assignee Merge Title" && c.assignee.as_deref() == Some("developer"),
-                "Client {client_name} disjoint title+assignee auto-merge failed: {c:?}"
+                c.title == "Disjoint Merge Title" && c.body == "Merged offline body",
+                "Client {client_name} disjoint title+body auto-merge failed: {c:?}"
             );
         }
 
-        // Now force competing offline `assignee` edits at the same base revision and resolve via UseMine.
+        // Now force competing offline `body` edits at the same base revision and resolve via UseMine.
         let assign_rev2 = world
             .client_merged_snapshot_on("ui-client")?
             .cards
@@ -353,7 +364,7 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({
                 "card_id": assign_cid,
                 "revision": assign_rev2,
-                "assignee": "reviewer",
+                "body": "Client 2 competing body",
             }),
             Some(&pid),
         )?;
@@ -363,7 +374,7 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({
                 "card_id": assign_cid,
                 "revision": assign_rev2,
-                "assignee": "codex",
+                "body": "Client 1 competing body",
             }),
             Some(&pid),
         )?;
@@ -389,12 +400,12 @@ pub fn run(seed: u64) -> Result<u64> {
             let snap = world.client_merged_snapshot_on(client_name)?;
             let c = snap.cards.iter().find(|c| c.id == assign_cid).unwrap();
             ensure!(
-                c.assignee.as_deref() == Some("reviewer"),
-                "Client {client_name} did not converge on UseMine assignee=reviewer: {:?}",
-                c.assignee
+                c.body == "Client 2 competing body",
+                "Client {client_name} did not converge on UseMine body: {:?}",
+                c.body
             );
         }
-        world.hit("assignee.offline_sync_converged");
+        world.hit("sync.body_title_offline_sync_converged");
 
         // 7. Device-local pure-remote preferences isolation (theme & daily cutoff):
         //    Changing theme or daily cutoff on a pure-remote (mobile) client must persist locally

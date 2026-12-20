@@ -78,38 +78,55 @@ steps:
     uses: complete
 "#;
 
-const LEGACY_V12_ASSIGNEE_YAML: &str = r#"schema: 12
-id: v12-assignee-migrate
-name: Legacy v12 Assignee Migration
+const LEGACY_V14_MIGRATION_YAML: &str = r#"schema: 14
+id: v14-bot-runtime-migrate
+name: Legacy v14 Bot and Runtime Migration
 workspace:
   create_worktree: false
   sync_base: false
 on:
   develop:
     event: card.column_entered
-    start_at: dev
+    start_at: dev_role
     match:
       column: develop
 steps:
-  - id: dev
+  - id: dev_role
     uses: agent
     with:
-      profile: developer
+      default_agent: developer
       instruction: Build task
-    next: review_step
-  - id: review_step
+    next: rev_role
+  - id: rev_role
     uses: agent
     with:
-      profile: reviewer
+      override: reviewer
       instruction: Review task
+    next: explicit_rt
+  - id: explicit_rt
+    uses: agent
+    with:
+      override: codex
+      instruction: Run on codex
+    next: explicit_bot
+  - id: explicit_bot
+    uses: agent
+    with:
+      bot: sec-auditor
+      instruction: Audit with bot
+    next: ship
+  - id: ship
+    uses: deliver
+    with:
+      profile: merger
     next: finish
   - id: finish
     uses: complete
 "#;
 
-const ASSIGNEE_PRECEDENCE_YAML: &str = r#"schema: 13
-id: assignee-precedence-flow
-name: Assignee Precedence Flow
+const V15_DEFAULT_DISPATCH_YAML: &str = r#"schema: 15
+id: v15-default-dispatch-flow
+name: V15 Default Dispatch Flow
 workspace:
   create_worktree: false
   sync_base: false
@@ -128,8 +145,7 @@ steps:
   - id: build
     uses: agent
     with:
-      default_agent: developer
-      instruction: Build with card assignee or default developer
+      instruction: Build with default ACP runtime
     next: to_review
   - id: to_review
     uses: card.move
@@ -139,8 +155,8 @@ steps:
   - id: check
     uses: agent
     with:
-      override: reviewer
-      instruction: Mandatory reviewer check
+      runtime: codex
+      instruction: Explicit codex check
     next: finish
   - id: finish
     uses: complete
@@ -196,8 +212,8 @@ pub fn run(seed: u64) -> Result<u64> {
             .and_then(|s| s["source"].as_str())
             .unwrap_or("");
         ensure!(
-            migrated_yaml.contains("schema: 14"),
-            "Expected schema: 1 workflow to migrate to schema: 14 on publish, got:\n{migrated_yaml}"
+            migrated_yaml.contains("schema: 15"),
+            "Expected schema: 1 workflow to migrate to schema: 15 on publish, got:\n{migrated_yaml}"
         );
         world.hit("workflow.schema_migrated_v1_to_v12");
 
@@ -474,12 +490,24 @@ pub fn run(seed: u64) -> Result<u64> {
 
         {
             // ---------------------------------------------------------------------
-            // Assignee & workflow (`default_agent` vs `override`) + v12->v13 + Create & Start
+            // Schema 14 -> 15 migration, mutual exclusivity (`bot` vs `runtime`),
+            // legacy JSON tolerance, and default/bot/runtime dispatch checks.
             // ---------------------------------------------------------------------
-            let dir2 = world.project_dir("wf-assignee")?;
+            let _ = world.client_call(
+                "bot.create",
+                json!({
+                    "host_id": "remote-a",
+                    "name": "Migrate Bot",
+                    "slug": "sec-auditor-mig",
+                    "acp_agent": "agy",
+                    "role_instruction": "Audit migrated workflows.",
+                }),
+                None,
+            )?;
+            let dir2 = world.project_dir("wf-v15-migration")?;
             let proj2 = world.client_call(
                 "project.create",
-                json!({ "host_id": "remote-a", "name": "Assignee Precedence", "directory": dir2 }),
+                json!({ "host_id": "remote-a", "name": "Schema V15 Migration", "directory": dir2 }),
                 None,
             )?;
             let pid2 = proj2["id"].as_str().unwrap().to_owned();
@@ -489,9 +517,9 @@ pub fn run(seed: u64) -> Result<u64> {
                 Some(&pid2),
             )?;
 
-            // 1. Mutual exclusivity: reject `default_agent` + `override` specified together.
-            let invalid_dual = r#"schema: 13
-id: invalid-dual
+            // 1a. Reject specifying BOTH `bot` and `runtime` on `uses: agent`.
+            let invalid_dual_agent = r#"schema: 15
+id: invalid-dual-agent
 name: Invalid Dual Agent Step
 on:
   start:
@@ -501,39 +529,114 @@ steps:
   - id: bad
     uses: agent
     with:
-      default_agent: developer
-      override: reviewer
+      bot: sec-auditor-mig
+      runtime: codex
     next: finish
   - id: finish
     uses: complete
 "#;
-            let dual_err = world
+            let dual_agent_err = world
                 .client_call(
                     "workflow.apply",
                     json!({
                         "project_id": pid2,
                         "revision": src2["revision"],
-                        "sources": [{ "filename": "bad.yaml", "source": invalid_dual }],
+                        "sources": [{ "filename": "bad-agent.yaml", "source": invalid_dual_agent }],
                     }),
                     Some(&pid2),
                 )
-                .expect_err("Expected workflow.apply to reject both default_agent and override");
+                .expect_err(
+                    "Expected workflow.apply to reject both bot and runtime on uses: agent",
+                );
             ensure!(
-                format!("{dual_err:#}").contains("default_agent")
-                    && format!("{dual_err:#}").contains("override"),
-                "Unexpected dual default_agent+override error: {dual_err:#}"
+                format!("{dual_agent_err:#}").contains("bot")
+                    && format!("{dual_agent_err:#}").contains("runtime"),
+                "Unexpected dual bot+runtime agent error: {dual_agent_err:#}"
             );
 
-            // 2. Apply v12 migration fixture (`profile: developer` -> `default_agent`,
-            //    `profile: reviewer` -> `override`) alongside schema v13 precedence workflow.
+            // 1b. Reject specifying BOTH `bot` and `runtime` on `uses: deliver`.
+            let invalid_dual_deliver = r#"schema: 15
+id: invalid-dual-deliver
+name: Invalid Dual Deliver Step
+workspace:
+  create_worktree: true
+  sync_base: false
+on:
+  start:
+    event: manual
+    start_at: ship
+steps:
+  - id: ship
+    uses: deliver
+    with:
+      bot: sec-auditor-mig
+      runtime: codex
+    next: finish
+  - id: finish
+    uses: complete
+"#;
+            let dual_deliver_err = world
+                .client_call(
+                    "workflow.apply",
+                    json!({
+                        "project_id": pid2,
+                        "revision": src2["revision"],
+                        "sources": [{ "filename": "bad-deliver.yaml", "source": invalid_dual_deliver }],
+                    }),
+                    Some(&pid2),
+                )
+                .expect_err("Expected workflow.apply to reject both bot and runtime on uses: deliver");
+            ensure!(
+                format!("{dual_deliver_err:#}").contains("bot")
+                    && format!("{dual_deliver_err:#}").contains("runtime"),
+                "Unexpected dual bot+runtime deliver error: {dual_deliver_err:#}"
+            );
+
+            // 1c. Reject legacy `default_agent` / `override` / `profile` keys on schema 15 YAML.
+            let invalid_legacy_v15 = r#"schema: 15
+id: invalid-legacy-v15
+name: Invalid Legacy Keys in V15
+on:
+  start:
+    event: manual
+    start_at: bad
+steps:
+  - id: bad
+    uses: agent
+    with:
+      default_agent: developer
+    next: finish
+  - id: finish
+    uses: complete
+"#;
+            ensure!(
+                world
+                    .client_call(
+                        "workflow.apply",
+                        json!({
+                            "project_id": pid2,
+                            "revision": src2["revision"],
+                            "sources": [{ "filename": "bad-legacy.yaml", "source": invalid_legacy_v15 }],
+                        }),
+                        Some(&pid2),
+                    )
+                    .is_err(),
+                "schema: 15 must reject legacy default_agent"
+            );
+
+            // 2. Apply schema 14 migration fixture (`default_agent: developer`, `override: reviewer`,
+            //    `profile: merger` stripped; `override: codex` -> `runtime: codex`;
+            //    custom `bot: sec-auditor-mig` preserved as `bot: sec-auditor-mig`).
+            let v14_with_slug =
+                LEGACY_V14_MIGRATION_YAML.replace("bot: sec-auditor", "bot: sec-auditor-mig");
             let _ = world.client_call(
                 "workflow.apply",
                 json!({
                     "project_id": pid2,
                     "revision": src2["revision"],
                     "sources": [
-                        { "filename": "v12-migrate.yaml", "source": LEGACY_V12_ASSIGNEE_YAML },
-                        { "filename": "assignee-precedence.yaml", "source": ASSIGNEE_PRECEDENCE_YAML },
+                        { "filename": "v14-migrate.yaml", "source": v14_with_slug },
+                        { "filename": "v15-default.yaml", "source": V15_DEFAULT_DISPATCH_YAML },
                     ],
                 }),
                 Some(&pid2),
@@ -543,42 +646,126 @@ steps:
                 json!({ "project_id": pid2 }),
                 Some(&pid2),
             )?;
-            let v12_yaml = migrated2["sources"]
+            let v14_yaml = migrated2["sources"]
                 .as_array()
                 .into_iter()
                 .flatten()
-                .find(|s| s["filename"] == "v12-migrate.yaml")
+                .find(|s| s["filename"] == "v14-migrate.yaml")
                 .and_then(|s| s["source"].as_str())
                 .unwrap_or("");
             ensure!(
-                v12_yaml.contains("schema: 14")
-                    && v12_yaml.contains("default_agent: developer")
-                    && v12_yaml.contains("override: reviewer"),
-                "Expected v12->v14 migration to preserve default_agent & override, got:\n{v12_yaml}"
+                v14_yaml.contains("schema: 15")
+                    && !v14_yaml.contains("default_agent:")
+                    && !v14_yaml.contains("override:")
+                    && !v14_yaml.contains("profile:")
+                    && !v14_yaml.contains("developer")
+                    && !v14_yaml.contains("reviewer")
+                    && !v14_yaml.contains("merger")
+                    && v14_yaml.contains("runtime: codex")
+                    && v14_yaml.contains("bot: sec-auditor-mig"),
+                "Expected schema 14->15 migration to strip legacy roles and preserve runtime/bot, got:\n{v14_yaml}"
             );
 
-            // Wait a moment & disable v12-migrate so only `assignee-precedence-flow` fires cleanly.
+            // Also verify direct `canban_workflow_engine::source::parse` migration for custom bot slug
+            // in legacy `profile:`/`override:`/`default_agent:` fields.
+            let custom_slug_v14 = r#"schema: 14
+id: v14-custom-slug
+name: Custom Slug V14
+on:
+  start:
+    event: manual
+    start_at: a
+steps:
+  - id: a
+    uses: agent
+    with:
+      default_agent: sec-auditor-mig
+      instruction: Custom bot slug
+    next: b
+  - id: b
+    uses: deliver
+    with:
+      profile: sec-auditor-mig
+    next: finish
+  - id: finish
+    uses: complete
+"#;
+            let mig_custom_yaml =
+                canban_workflow_engine::migrations::upgrade_yaml(custom_slug_v14)?
+                    .context("expected schema 14 custom slug YAML to upgrade to schema 15")?;
+            ensure!(
+                mig_custom_yaml.contains("schema: 15")
+                    && mig_custom_yaml.matches("bot: sec-auditor-mig").count() == 2
+                    && !mig_custom_yaml.contains("default_agent:")
+                    && !mig_custom_yaml.contains("profile:"),
+                "Expected legacy custom bot slug to migrate to with.bot on both agent & deliver:\n{mig_custom_yaml}"
+            );
+
+            // Verify legacy persisted SQLite JSON for `WorkflowStep` (`default_agent`, `override`, `profile`).
+            let legacy_wf_json = json!({
+                "id": "legacy-sql-wf",
+                "name": "Legacy SQL WF",
+                "entries": {},
+                "steps": {
+                    "s_dev": { "type": "agent", "default_agent": "developer", "instruction": "a", "next": "s_rt" },
+                    "s_rt": { "type": "agent", "override": "codex", "instruction": "b", "next": "s_bot" },
+                    "s_bot": { "type": "agent", "default_agent": "my-custom-bot", "instruction": "c", "next": "s_del" },
+                    "s_del": { "type": "deliver", "profile": "merger", "next": "end" },
+                    "end": { "type": "complete" }
+                }
+            });
+            let parsed_wf: canban_types::WorkflowDefinition =
+                serde_json::from_value(legacy_wf_json)
+                    .context("legacy WorkflowDefinition JSON with default_agent/override/profile must deserialize")?;
+            ensure!(
+                (
+                    parsed_wf.steps["s_dev"].agent_bot(),
+                    parsed_wf.steps["s_dev"].agent_runtime()
+                ) == (None, None)
+                    && (
+                        parsed_wf.steps["s_rt"].agent_bot(),
+                        parsed_wf.steps["s_rt"].agent_runtime(),
+                    ) == (None, Some("codex"))
+                    && (
+                        parsed_wf.steps["s_bot"].agent_bot(),
+                        parsed_wf.steps["s_bot"].agent_runtime(),
+                    ) == (Some("my-custom-bot"), None)
+                    && (
+                        parsed_wf.steps["s_del"].deliver_bot(),
+                        parsed_wf.steps["s_del"].deliver_runtime(),
+                    ) == (None, None),
+                "unexpected legacy WorkflowStepWire mapping: {:?}",
+                parsed_wf.steps
+            );
+            // Unknown field must still be rejected by deny_unknown_fields.
+            let bad_step_json = json!({ "type": "agent", "bogus_field": 1, "instruction": "x" });
+            ensure!(
+                serde_json::from_value::<canban_types::WorkflowStep>(bad_step_json).is_err(),
+                "WorkflowStepWire must still reject unknown fields"
+            );
+            world.hit("profile_removal.workflow_v15_migration_and_validation");
+
+            // Keep only `v15-default.yaml` enabled for execution check.
             let _ = world.client_call(
                 "workflow.apply",
                 json!({
                     "project_id": pid2,
                     "revision": migrated2["revision"],
                     "sources": [
-                        { "filename": "assignee-precedence.yaml", "source": ASSIGNEE_PRECEDENCE_YAML },
+                        { "filename": "v15-default.yaml", "source": V15_DEFAULT_DISPATCH_YAML },
                     ],
                 }),
                 Some(&pid2),
             )?;
 
-            // 3. Assigned Card (`assignee: "codex"`) created directly in `develop` ("Create & Start"):
-            //    must trigger `develop` workflow ONCE running `@codex` (`default_agent: developer` defers to assignee)
-            //    and zero duplicate Backlog wakes!
+            // 3. Legacy `card.create` containing `"assignee": "codex"` is tolerated cleanly without
+            //    persisting an assignee, and runs default ACP step + explicit `runtime: codex` step.
             let ca = world.client_call(
                 "card.create",
                 json!({
                     "view": "full",
                     "project_id": pid2,
-                    "title": "Assigned Create & Start",
+                    "title": "Create & Start V15 Default",
                     "body": "Implement directly in develop",
                     "assignee": "codex",
                     "stage": "develop",
@@ -586,36 +773,14 @@ steps:
                 Some(&pid2),
             )?;
             ensure!(
-                ca["assignee"].as_str() == Some("codex") && ca["stage"].as_str() == Some("develop"),
-                "Expected Create & Start receipt with assignee=codex & stage=develop, got {ca}"
+                ca.get("assignee").is_none() && ca["stage"].as_str() == Some("develop"),
+                "Expected Create & Start receipt without assignee & stage=develop, got {ca}"
             );
             let raw_ca = canban_types::unqualified_entity_id(ca["id"].as_str().unwrap()).to_owned();
-            // `develop` -> `review` -> `completed` via Bot ACP (zero PTY-Agent terminals).
             world.wait_until(10_000, |w| {
                 let snap = w.server("remote-a").unwrap().snapshot()?;
                 Ok(snap.workflow_runs.iter().any(|r| {
                     r.card_id.as_deref() == Some(raw_ca.as_str()) && r.state == "completed"
-                }))
-            })?;
-            world.hit("assignee.workflow_default_agent");
-            world.hit("assignee.workflow_override_preserved");
-
-            // 4. Unassigned Card entering `develop` falls back to `default_agent: developer`.
-            let cb = world.client_call(
-                "card.create",
-                json!({
-                    "view": "full",
-                    "project_id": pid2,
-                    "title": "Unassigned Default Agent",
-                    "stage": "develop",
-                }),
-                Some(&pid2),
-            )?;
-            let raw_cb = canban_types::unqualified_entity_id(cb["id"].as_str().unwrap()).to_owned();
-            world.wait_until(10_000, |w| {
-                let snap = w.server("remote-a").unwrap().snapshot()?;
-                Ok(snap.workflow_runs.iter().any(|r| {
-                    r.card_id.as_deref() == Some(raw_cb.as_str()) && r.state == "completed"
                 }))
             })?;
             world.heal_and_quiesce(15_000)?;
@@ -1276,8 +1441,9 @@ steps:
             let res_meta = c.resolution.as_ref().unwrap();
             ensure!(
                 res_meta.kind == "agent"
-                    && res_meta.actor == "agent:developer"
-                    && res_meta.reason.as_deref() == Some("Duplicate of #130")
+                    && res_meta.actor == "agent:agy"
+                    && res_meta.reason.as_deref() == Some("Duplicate of #130"),
+                "unexpected card.resolve metadata for legacy profile_id='developer': {res_meta:?}"
             );
             ensure!(
                 snap.workflow_runs
@@ -1390,49 +1556,52 @@ steps:
         );
         world.hit("card_automation.resolve_reopen_auto_archive");
 
-        // =====================================================================
-        // Unified Card `@<bot-slug>` / `@<runtime-id>` Mentions, Role-Free
-        // Workflows, and Legacy `config.json` `"profiles"` Deserialization
-        // =====================================================================
+        // ---------------------------------------------------------------------
+        // Plan A invariants: config migration stripping legacy role identities,
+        // Option 1 passive references & legacy SQLite/RPC tolerance,
+        // workflow default/bot/runtime dispatch with zero @profile leaks,
+        // and Bot-only `@` routing in Task Conversation.
+        // ---------------------------------------------------------------------
         {
-            // 1. Legacy `config.json` compatibility: `"profiles": [...]` deserializes into
-            //    `Config.runtimes`, while re-serialization emits `"runtimes"`.
-            let mut legacy_val = serde_json::to_value(canban_types::Config::default())?;
-            let legacy_obj = legacy_val
+            // Invariant 5: legacy `config/agents.json` with `"profiles"` alias and 4 built-in
+            // role identities strips them on `canban_runtimes::migrate` and preserves `developer`'s
+            // ACP backend (`pi`) in `default_acp_agent` when unset (and keeps explicit value when set).
+            let mut legacy_cfg_val = serde_json::to_value(canban_types::Config::default())?;
+            let legacy_obj = legacy_cfg_val
                 .as_object_mut()
                 .context("Config default must serialize to JSON object")?;
             legacy_obj.remove("runtimes");
-            legacy_obj.insert("default_agent".into(), json!("codex"));
+            legacy_obj.remove("default_acp_agent");
+            legacy_obj.insert("default_agent".into(), json!("developer"));
             legacy_obj.insert(
                 "profiles".into(),
                 json!([
-                    {
-                        "id": "codex",
-                        "preset": "codex",
-                        "model": "gpt-5.4",
-                        "effort": "high",
-                        "enabled": true
-                    },
-                    {
-                        "id": "agy",
-                        "preset": "agy",
-                        "model": "gemini-4-neon",
-                        "effort": "medium",
-                        "enabled": true
-                    }
+                    { "id": "developer", "preset": "pi", "identity": true, "enabled": true },
+                    { "id": "reviewer", "preset": "codex", "identity": true, "enabled": true },
+                    { "id": "planner", "preset": "agy", "identity": true, "enabled": true },
+                    { "id": "merger", "preset": "agy", "identity": true, "enabled": true },
+                    { "id": "codex", "preset": "codex", "model": "gpt-5.4", "effort": "high", "enabled": true },
+                    { "id": "agy", "preset": "agy", "model": "gemini-4-neon", "effort": "medium", "enabled": true }
                 ]),
             );
-            let legacy_json = serde_json::to_string(&legacy_val)?;
-            let legacy_cfg: canban_types::Config = serde_json::from_str(&legacy_json)
-                .context("legacy config JSON with 'profiles' key must deserialize into Config")?;
+            let migrated_changed = canban_runtimes::migrate(&mut legacy_cfg_val)?;
+            ensure!(
+                migrated_changed,
+                "expected migrate() to report changes for legacy config"
+            );
+            ensure!(
+                legacy_cfg_val["default_acp_agent"] == "pi",
+                "expected developer preset 'pi' preserved in default_acp_agent, got: {legacy_cfg_val}"
+            );
+            let legacy_cfg: canban_types::Config = serde_json::from_value(legacy_cfg_val)
+                .context("migrated legacy config must deserialize into Config")?;
             ensure!(
                 legacy_cfg.runtimes.len() == 2
-                    && legacy_cfg.runtimes[0].id == "codex"
-                    && legacy_cfg.runtimes[0].model.as_deref() == Some("gpt-5.4")
-                    && legacy_cfg.runtimes[0].effort.as_deref() == Some("high")
-                    && legacy_cfg.runtimes[1].id == "agy"
-                    && legacy_cfg.runtimes[1].model.as_deref() == Some("gemini-4-neon"),
-                "legacy 'profiles' JSON did not populate Config.runtimes faithfully: {:?}",
+                    && legacy_cfg
+                        .runtimes
+                        .iter()
+                        .all(|r| !canban_types::is_legacy_role_id(&r.id)),
+                "expected 4 built-in legacy role identities stripped, got: {:?}",
                 legacy_cfg.runtimes
             );
             let serialized = serde_json::to_value(&legacy_cfg)?;
@@ -1440,10 +1609,22 @@ steps:
                 serialized.get("runtimes").is_some() && serialized.get("profiles").is_none(),
                 "Config serialization must emit 'runtimes' (not legacy 'profiles'): {serialized}"
             );
-            world.hit("card_automation.legacy_profiles_config_compat");
+            let mut preset_already_val = json!({
+                "default_acp_agent": "codex",
+                "default_agent": "developer",
+                "profiles": [
+                    { "id": "developer", "preset": "pi", "identity": true, "enabled": true },
+                    { "id": "codex", "preset": "codex", "enabled": true }
+                ]
+            });
+            let _ = canban_runtimes::migrate(&mut preset_already_val)?;
+            ensure!(
+                preset_already_val["default_acp_agent"] == "codex",
+                "migrate() must not overwrite already-set default_acp_agent: {preset_already_val}"
+            );
+            world.hit("profile_removal.config_migration_strips_roles");
 
-            // 2. Create a custom enabled Bot (`sec-auditor`) on `remote-a` with explicit
-            //    engine, model, reasoning effort, and role instruction.
+            // Create a custom enabled Bot (`sec-auditor`) on `remote-a`.
             let sec_bot_resp = world.client_call(
                 "bot.create",
                 json!({
@@ -1482,11 +1663,11 @@ steps:
                 Some(&pid_u),
             )?;
 
-            // 3. Role-free Workflow targeting BOTH a direct Runtime (`override: agy`) and
-            //    a custom Bot (`bot: sec-auditor`) with zero legacy Profile!
-            let role_free_wf_yaml = r#"schema: 14
-id: role-free-unified-flow
-name: Role-Free Runtime and Bot Flow
+            // Invariant 2: Workflow executing all 3 `uses: agent` modes:
+            //   default (empty `with`), explicit `runtime: codex`, explicit `bot: sec-auditor`.
+            let three_mode_wf_yaml = r#"schema: 15
+id: three-mode-unified-flow
+name: Three-Mode Default Runtime and Bot Flow
 workspace:
   create_worktree: false
   sync_base: false
@@ -1495,13 +1676,18 @@ on:
     event: card.column_entered
     match:
       column: develop
-    start_at: agent:runtime_step
+    start_at: agent:default_step
 steps:
+  - id: agent:default_step
+    uses: agent
+    with:
+      instruction: Implement with default ACP runtime.
+    next: agent:runtime_step
   - id: agent:runtime_step
     uses: agent
     with:
-      override: codex
-      instruction: Implement directly using role-free codex runtime.
+      runtime: codex
+      instruction: Implement directly using codex runtime.
     next: agent:bot_step
   - id: agent:bot_step
     uses: agent
@@ -1517,166 +1703,123 @@ steps:
                 json!({
                     "project_id": pid_u,
                     "revision": src_u["revision"],
-                    "sources": [{ "filename": "role-free.yaml", "source": role_free_wf_yaml }],
+                    "sources": [{ "filename": "three-mode.yaml", "source": three_mode_wf_yaml }],
                 }),
                 Some(&pid_u),
             )?;
 
-            // 4a. Card `@<bot-slug>` mention (prose scanning without explicit `mentions` array):
-            //     resolves and dispatches `sec-auditor` with its configured engine/model/effort/instruction.
+            // Invariant 4: Option 1 passive references on create, update, and comment +
+            // legacy SQLite/RPC `"assignee"` tolerance.
             let c_mention = world.client_call(
                 "card.create",
                 json!({
                     "view": "full",
                     "project_id": pid_u,
-                    "title": "Unified Mention Dispatch",
+                    "title": "Passive ref @sec-auditor and @codex",
+                    "body": "Initial body mentioning @sec-auditor and @developer",
+                    "assignee": "developer",
                     "stage": "backlog",
                 }),
                 Some(&pid_u),
             )?;
+            ensure!(
+                c_mention.get("assignee").is_none(),
+                "legacy assignee must not persist on card.create: {c_mention}"
+            );
             let cid_m = c_mention["id"].as_str().unwrap().to_owned();
             let raw_cm = strip(&cid_m);
-            let bot_cmt = world.client_call(
-                "comment.add",
+            let c_mention_upd = world.client_call(
+                "card.update",
                 json!({
+                    "view": "full",
                     "card_id": cid_m,
-                    "body": "Please check auth boundary @sec-auditor",
+                    "revision": c_mention["revision"],
+                    "title": "Updated ref @sec-auditor and @agy",
+                    "body": "Updated body mentioning @codex and @reviewer",
+                    "assignee": "reviewer",
                 }),
                 Some(&pid_u),
             )?;
-            let bot_cmt_id = bot_cmt["id"].as_str().context("bot comment id")?.to_owned();
-            {
-                let snap = world.server("remote-a").unwrap().snapshot()?;
-                let qs: Vec<_> = snap
-                    .questions
-                    .iter()
-                    .filter(|q| q.card_id == raw_cm && q.comment_id == bot_cmt_id)
-                    .collect();
-                ensure!(
-                    qs.len() == 1 && qs[0].profile_id == "sec-auditor",
-                    "expected exactly 1 Question for @sec-auditor mention, got {qs:?}"
-                );
-                let tid = qs[0]
-                    .terminal_id
-                    .as_deref()
-                    .context("@sec-auditor Question missing terminal_id")?;
-                let term = snap
-                    .terminals
-                    .iter()
-                    .find(|t| t.id == tid)
-                    .context("@sec-auditor TerminalEntry missing")?;
-                let rt = &term
-                    .agent
-                    .as_ref()
-                    .context("@sec-auditor TerminalEntry missing agent")?
-                    .profile;
-                ensure!(
-                    rt.id == "sec-auditor"
-                        && rt.is_identity()
-                        && rt.is_agy()
-                        && rt.model.as_deref() == Some("gemini-4-neon")
-                        && rt.effort.as_deref() == Some("high")
-                        && rt.role_instruction == "Audit security boundaries strictly.",
-                    "dispatched @sec-auditor runtime config mismatch: {rt:?}"
-                );
-            }
-            // Disabled Bot must be rejected when explicitly mentioned, then re-enabled.
-            let _ = world.client_call(
-                "bot.update",
-                json!({ "host_id": "remote-a", "bot_id": sec_bot_id, "enabled": false }),
-                None,
-            )?;
-            let disabled_err = world
-                .client_call(
-                    "comment.add",
-                    json!({
-                        "card_id": cid_m,
-                        "body": "Ping disabled @sec-auditor",
-                        "mentions": ["sec-auditor"],
-                    }),
-                    Some(&pid_u),
-                )
-                .expect_err("disabled Bot mention must be rejected");
             ensure!(
-                format!("{disabled_err:#}")
-                    .to_lowercase()
-                    .contains("disabled"),
-                "expected disabled Bot error, got: {disabled_err:#}"
+                c_mention_upd.get("assignee").is_none(),
+                "legacy assignee must not persist on card.update: {c_mention_upd}"
             );
             let _ = world.client_call(
-                "bot.update",
-                json!({ "host_id": "remote-a", "bot_id": sec_bot_id, "enabled": true }),
-                None,
+                "comment.add",
+                json!({
+                    "card_id": cid_m,
+                    "body": "Please check auth boundary @sec-auditor and @codex",
+                }),
+                Some(&pid_u),
             )?;
-            world.hit("card_automation.card_bot_slug_mention");
-
-            // 4b. Card `@<runtime-id>` mention (prose scanning without explicit `mentions` array):
-            //     dispatches role-free directly using configured `@codex` and `@claude` runtimes.
-            let rt_cmt = world.client_call(
+            let _ = world.client_call(
                 "comment.add",
                 json!({
                     "card_id": cid_m,
                     "body": "Compare directly with @codex and @claude",
+                    "mentions": ["codex", "claude"],
                 }),
                 Some(&pid_u),
             )?;
-            let rt_cmt_id = rt_cmt["id"]
-                .as_str()
-                .context("runtime comment id")?
-                .to_owned();
+            world.advance(Duration::from_millis(300))?;
             {
                 let snap = world.server("remote-a").unwrap().snapshot()?;
-                let qs: Vec<_> = snap
-                    .questions
-                    .iter()
-                    .filter(|q| q.card_id == raw_cm && q.comment_id == rt_cmt_id)
-                    .collect();
                 ensure!(
-                    qs.len() == 2,
-                    "expected 2 Questions for @codex and @claude mentions, got {qs:?}"
+                    snap.questions.iter().all(|q| q.card_id != raw_cm),
+                    "Option 1: create/update/comment with @bot/@runtime must NOT create Question rows: {:?}",
+                    snap.questions
                 );
-                for expected_rt in ["codex", "claude"] {
-                    let q = qs
+                ensure!(
+                    snap.terminals
                         .iter()
-                        .find(|q| q.profile_id == expected_rt)
-                        .with_context(|| format!("missing @{expected_rt} Question: {qs:?}"))?;
-                    let tid = q
-                        .terminal_id
-                        .as_deref()
-                        .with_context(|| format!("@{expected_rt} Question missing terminal_id"))?;
-                    let term = snap
-                        .terminals
+                        .all(|t| t.agent.as_ref().is_none_or(|a| a.card_id != raw_cm)),
+                    "Option 1: create/update/comment must NOT spawn background ACP/PTY turns"
+                );
+                ensure!(
+                    snap.chat_threads.iter().all(|t| {
+                        !matches!(&t.owner, canban_bots::ThreadOwner::Resource(r) if r.kind == "card" && r.id == raw_cm)
+                    }),
+                    "Option 1: create/update/comment must NOT spawn a background card ACP thread"
+                );
+                // Legacy SQLite `cards` JSON containing `"assignee"` deserializes cleanly.
+                let mut legacy_card_json = serde_json::to_value(
+                    snap.cards
                         .iter()
-                        .find(|t| t.id == tid)
-                        .with_context(|| format!("@{expected_rt} TerminalEntry missing"))?;
-                    let rt = &term
-                        .agent
-                        .as_ref()
-                        .context("runtime TerminalEntry missing agent")?
-                        .profile;
-                    ensure!(
-                        rt.id == expected_rt
-                            && !rt.is_identity()
-                            && rt.role_instruction.trim().is_empty(),
-                        "expected role-free @{expected_rt} runtime dispatch, got {rt:?}"
-                    );
-                }
+                        .find(|c| c.id == raw_cm)
+                        .context("c_mention missing")?,
+                )?;
+                legacy_card_json["assignee"] = json!("developer");
+                let deser_card: Card = serde_json::from_value(legacy_card_json)
+                    .context("legacy Card JSON with assignee must deserialize")?;
+                let reser_card = serde_json::to_value(&deser_card)?;
+                ensure!(
+                    reser_card.get("assignee").is_none(),
+                    "Card re-serialization must drop legacy assignee: {reser_card}"
+                );
             }
-            world.hit("card_automation.card_runtime_mention_role_free");
+            world.hit("profile_removal.option1_passive_refs_and_legacy_tolerance");
 
-            // 5. Run the role-free Workflow (`override: codex` -> `bot: sec-auditor`) on a fresh
-            //    unassigned Card entering `develop` and verify both steps complete cleanly!
+            // Invariant 2 (live): Run the 3-mode workflow (`default` -> `runtime: codex` -> `bot: sec-auditor`)
+            // and verify zero `@developer`/`@reviewer`/`@planner`/`@merger`/`@codex`/`@agy` leaks!
+            let default_acp_rt = world
+                .server("remote-a")
+                .unwrap()
+                .config()
+                .default_acp_agent
+                .clone()
+                .unwrap_or_else(|| "agy".into());
             let c_wf = world.client_call(
                 "card.create",
                 json!({
                     "view": "full",
                     "project_id": pid_u,
-                    "title": "Role-Free Workflow Card",
+                    "title": "Three-Mode Workflow Card",
                     "stage": "develop",
                 }),
                 Some(&pid_u),
             )?;
-            let raw_cwf = strip(c_wf["id"].as_str().unwrap());
+            let cid_wf = c_wf["id"].as_str().unwrap().to_owned();
+            let raw_cwf = strip(&cid_wf);
             world.wait_until(15_000, |w| {
                 let snap = w.server("remote-a").unwrap().snapshot()?;
                 Ok(snap.workflow_runs.iter().any(|r| {
@@ -1696,7 +1839,7 @@ steps:
                                     if r.kind == "card" && r.id == raw_cwf
                             )
                         })
-                        .context("role-free workflow card thread missing")?;
+                        .context("three-mode workflow card thread missing")?;
                     (card_thread.id.clone(), card_thread.bot_id.clone())
                 };
                 let msgs_resp = world.client_call(
@@ -1706,18 +1849,24 @@ steps:
                 )?;
                 let msgs: Vec<canban_bots::ChatMessage> =
                     serde_json::from_value(msgs_resp["messages"].clone())
-                        .context("deserialize role-free workflow messages")?;
-                let has_role_free_codex = msgs.iter().any(|m| {
+                        .context("deserialize three-mode workflow messages")?;
+                let has_default_rt = msgs.iter().any(|m| {
                     m.sender_kind == canban_bots::ChatSenderKind::Agent
                         && m.status == canban_bots::ChatMessageStatus::Completed
-                        && m.sender_id == "codex"
+                        && m.sender_id == "task_agent"
+                        && m.profile_id.as_deref() == Some(default_acp_rt.as_str())
+                });
+                let has_explicit_codex = msgs.iter().any(|m| {
+                    m.sender_kind == canban_bots::ChatSenderKind::Agent
+                        && m.status == canban_bots::ChatMessageStatus::Completed
+                        && m.sender_id == "task_agent"
                         && m.profile_id.as_deref() == Some("codex")
                 });
                 let has_sec_bot = msgs.iter().any(|m| {
                     m.sender_kind == canban_bots::ChatSenderKind::Bot
                         && m.status == canban_bots::ChatMessageStatus::Completed
                         && strip(&m.sender_id) == sec_bot_id
-                        && m.profile_id.as_deref() == Some("agy")
+                        && m.profile_id.is_none()
                 });
                 ensure!(
                     card_thread_bot_id.is_none(),
@@ -1725,24 +1874,395 @@ steps:
                     card_thread_bot_id
                 );
                 ensure!(
-                    has_role_free_codex && has_sec_bot,
-                    "role-free workflow must complete both role-free codex step and sec-auditor bot step; msgs={msgs:?}"
+                    has_default_rt && has_explicit_codex && has_sec_bot,
+                    "three-mode workflow must run default ({default_acp_rt}), explicit codex, and bot sec-auditor with profile_id=None; msgs={msgs:?}"
                 );
+                let tl_resp = world.client_call(
+                    "timeline.list",
+                    json!({ "host_id": "remote-a", "card_id": cid_wf, "limit": 100, "view": "full" }),
+                    Some(&pid_u),
+                )?;
+                let leak_blob = format!("{} {}", msgs_resp["messages"], tl_resp["events"]);
+                for forbidden in [
+                    "@developer",
+                    "@reviewer",
+                    "@planner",
+                    "@merger",
+                    "@codex",
+                    "@agy",
+                ] {
+                    ensure!(
+                        !leak_blob.contains(forbidden),
+                        "workflow dispatch leaked '{forbidden}' in chat/timeline: {leak_blob}"
+                    );
+                }
             }
-            world.hit("card_automation.role_free_runtime_and_bot_workflow");
 
-            // 6. Card `chat.send` regression checks:
-            //    (a) `@codex` after a Bot turn on the same Card thread runs role-free
-            //        (`bot_id == None`, `ChatSenderKind::Agent`, no Bot identity/role leakage).
-            //    (b) Targeting a disabled Runtime via `chat.send` is rejected cleanly.
+            // Invariant 2 (live `uses: deliver`): Execute `MergeBatch` conflict dispatch under
+            // all 3 modes (`default`, `runtime: codex`, `bot: sec-auditor`) and verify exact
+            // target attribution + zero `@` leaks in `MergeBatch.thread_id` messages, trigger
+            // headers (`batch.prompt` / `thread.title`), and timeline events.
+            ensure!(
+                default_acp_rt != "codex",
+                "deliver 3-mode test requires default_acp_rt != 'codex', got {default_acp_rt:?}"
+            );
+            struct DeliverMode<'a> {
+                name: &'a str,
+                target_yaml: &'a str,
+                expected_batch_target: &'a str,
+                expected_profile_id: Option<&'a str>,
+                expected_sender_kind: canban_bots::ChatSenderKind,
+                expected_sender_id: &'a str,
+            }
+            let deliver_modes = [
+                DeliverMode {
+                    name: "default",
+                    target_yaml: "",
+                    expected_batch_target: default_acp_rt.as_str(),
+                    expected_profile_id: Some(default_acp_rt.as_str()),
+                    expected_sender_kind: canban_bots::ChatSenderKind::Agent,
+                    expected_sender_id: "task_agent",
+                },
+                DeliverMode {
+                    name: "runtime",
+                    target_yaml: "      runtime: codex\n",
+                    expected_batch_target: "codex",
+                    expected_profile_id: Some("codex"),
+                    expected_sender_kind: canban_bots::ChatSenderKind::Agent,
+                    expected_sender_id: "task_agent",
+                },
+                DeliverMode {
+                    name: "bot",
+                    target_yaml: "      bot: sec-auditor\n",
+                    expected_batch_target: "sec-auditor",
+                    expected_profile_id: None,
+                    expected_sender_kind: canban_bots::ChatSenderKind::Bot,
+                    expected_sender_id: sec_bot_id.as_str(),
+                },
+            ];
+            for DeliverMode {
+                name: mode_name,
+                target_yaml,
+                expected_batch_target,
+                expected_profile_id,
+                expected_sender_kind,
+                expected_sender_id,
+            } in deliver_modes
+            {
+                let deliv_dir = world.project_dir(&format!("deliver-mode-{mode_name}-{seed}"))?;
+                exec_remote.register_git_repo(&deliv_dir, SimGitRepo::default());
+                let deliv_proj = world.client_call(
+                    "project.create",
+                    json!({
+                        "host_id": "remote-a",
+                        "name": format!("Deliver Mode {mode_name}"),
+                        "directory": deliv_dir,
+                        "workspace": { "create_worktree": true, "sync_base": false },
+                    }),
+                    None,
+                )?;
+                let pid_d = deliv_proj["id"].as_str().unwrap().to_owned();
+                let raw_pid_d = strip(&pid_d);
+                let src_d = world.client_call(
+                    "workflow.sources",
+                    json!({ "project_id": pid_d }),
+                    Some(&pid_d),
+                )?;
+                let deliver_wf_yaml = format!(
+                    r#"schema: 15
+id: deliver-mode-{mode_name}
+name: Deliver Mode {mode_name}
+workspace:
+  create_worktree: true
+  sync_base: false
+on:
+  start:
+    event: manual
+    start_at: prep
+steps:
+  - id: prep
+    uses: agent
+    with:
+      instruction: Prepare commit for {mode_name} delivery.
+    next: ship
+  - id: ship
+    uses: deliver
+    with:
+{target_yaml}      target_branch: main
+      strategy: rebase
+      sync_upstream: false
+      test_command: sim-cargo-test --workspace
+      max_conflict_attempts: 3
+    next: __end
+  - id: __end
+    uses: complete
+"#
+                );
+                let _ = world.client_call(
+                    "workflow.apply",
+                    json!({
+                        "project_id": pid_d,
+                        "revision": src_d["revision"],
+                        "sources": [{ "filename": "deliver-mode.yaml", "source": deliver_wf_yaml }],
+                    }),
+                    Some(&pid_d),
+                )?;
+                let deliv_card = world.client_call(
+                    "card.create",
+                    json!({
+                        "view": "full",
+                        "project_id": pid_d,
+                        "title": format!("Deliver Mode Card {mode_name}"),
+                    }),
+                    Some(&pid_d),
+                )?;
+                let cid_d = deliv_card["id"].as_str().unwrap().to_owned();
+                let raw_cid_d = strip(&cid_d);
+                let tc_id = format!("tc-deliver-mode-{mode_name}-{seed}");
+                if let Some(acp) = world.acp("remote-a") {
+                    acp.enqueue_turn(SimAcpScriptedTurn {
+                        updates: vec![json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": format!("prep-{mode_name}-done") }
+                        })],
+                        permission_request: Some(SimAcpPermissionSpec {
+                            tool_call: json!({
+                                "toolCallId": tc_id,
+                                "title": "Prepare commit",
+                                "kind": "edit",
+                            }),
+                            ..SimAcpPermissionSpec::default()
+                        }),
+                        ..SimAcpScriptedTurn::default()
+                    });
+                }
+                let _ = world.client_call(
+                    "workflow.start",
+                    json!({
+                        "project_id": pid_d,
+                        "workflow_id": format!("deliver-mode-{mode_name}"),
+                        "entry": "start",
+                        "card_id": cid_d,
+                        "request_key": format!("deliver-mode-start-{mode_name}-{seed}"),
+                    }),
+                    Some(&pid_d),
+                )?;
+                let mut wt_d = String::new();
+                let mut perm_d = String::new();
+                world.wait_until(15_000, |w| {
+                    let snap = w.server("remote-a").unwrap().snapshot()?;
+                    let wt = snap
+                        .cards
+                        .iter()
+                        .find(|c| c.id == raw_cid_d)
+                        .and_then(|c| c.worktree.as_deref())
+                        .filter(|p| std::path::Path::new(p).is_dir());
+                    let perm = snap.pending_actions.iter().find(|a| {
+                        a.status.is_open()
+                            && a.kind == "permission"
+                            && a.payload
+                                .get("tool_call")
+                                .and_then(|tc| tc.get("toolCallId"))
+                                .and_then(|v| v.as_str())
+                                == Some(tc_id.as_str())
+                    });
+                    if let (Some(wt_path), Some(pa)) = (wt, perm) {
+                        wt_d = wt_path.to_owned();
+                        perm_d = pa.id.clone();
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })?;
+                let c_sha = exec_remote.commit_in_worktree(
+                    &wt_d,
+                    &format!("feat: conflict commit for deliver {mode_name}"),
+                )?;
+                exec_remote.inject_merge_conflict_for_commit(
+                    &deliv_dir,
+                    &c_sha,
+                    vec!["src/shared_api.rs".into()],
+                );
+                if let Some(acp) = world.acp("remote-a") {
+                    acp.set_hold_merge_queue_turns(true);
+                }
+                let _ = world.client_call(
+                    "action.resolve",
+                    json!({
+                        "host_id": "remote-a",
+                        "action_id": perm_d,
+                        "option_id": "allow_once",
+                        "resolution_request_key": format!("deliver-mode-allow-{mode_name}-{seed}"),
+                    }),
+                    None,
+                )?;
+                let mut batch_info: Option<(String, String, String, String)> = None;
+                let mut batch_perm_id = String::new();
+                let wait_mb = world.wait_until(20_000, |w| {
+                    let snap = w.server("remote-a").unwrap().snapshot()?;
+                    if let Some(b) = snap.merge_batches.iter().find(|b| {
+                        b.project_id == raw_pid_d
+                            && b.failure_kind.as_deref() == Some("conflict")
+                            && b.state == "running"
+                            && b.thread_id.is_some()
+                    }) {
+                        let tid = b.thread_id.clone().unwrap();
+                        if let Some(pa) = snap
+                            .pending_actions
+                            .iter()
+                            .find(|a| a.thread_id == tid && a.status.is_open())
+                        {
+                            let title = snap
+                                .chat_threads
+                                .iter()
+                                .find(|t| t.id == tid)
+                                .map(|t| t.title.clone())
+                                .unwrap_or_default();
+                            batch_perm_id = pa.id.clone();
+                            batch_info = Some((tid, b.profile_id.clone(), b.prompt.clone(), title));
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                });
+                if let Some(acp) = world.acp("remote-a") {
+                    acp.set_hold_merge_queue_turns(false);
+                }
+                if let Err(err) = wait_mb {
+                    let snap = world.server("remote-a").unwrap().snapshot()?;
+                    anyhow::bail!(
+                        "deliver mode '{mode_name}' waiting for conflict MergeBatch failed: {err:#} | wf_runs={:?} | merge_batches={:?} | cards={:?}",
+                        snap.workflow_runs
+                            .iter()
+                            .filter(|r| r.project_id == raw_pid_d)
+                            .map(|r| (&r.id, &r.state, &r.step, &r.error))
+                            .collect::<Vec<_>>(),
+                        snap.merge_batches
+                            .iter()
+                            .filter(|b| b.project_id == raw_pid_d)
+                            .collect::<Vec<_>>(),
+                        snap.cards
+                            .iter()
+                            .filter(|c| c.id == raw_cid_d)
+                            .map(|c| (&c.id, &c.stage, &c.worktree, &c.human_gate, &c.attention))
+                            .collect::<Vec<_>>()
+                    );
+                }
+                let (batch_tid, batch_profile_id, batch_prompt, thread_title) =
+                    batch_info.context("conflict MergeBatch info missing")?;
+                ensure!(
+                    batch_profile_id == expected_batch_target,
+                    "deliver mode '{mode_name}' expected MergeBatch.profile_id={expected_batch_target:?}, got {batch_profile_id:?}"
+                );
+                let _ = world.client_call(
+                    "action.resolve",
+                    json!({
+                        "host_id": "remote-a",
+                        "action_id": batch_perm_id,
+                        "option_id": "allow_once",
+                        "resolution_request_key": format!("deliver-mode-mb-allow-{mode_name}-{seed}"),
+                    }),
+                    None,
+                )?;
+                let wait_reply = world.wait_until(20_000, |w| {
+                    let srv = w.server("remote-a").unwrap();
+                    let resp = srv.call("chat.messages.list", json!({ "thread_id": batch_tid }))?;
+                    let msgs: Vec<canban_bots::ChatMessage> =
+                        serde_json::from_value(resp["messages"].clone())?;
+                    Ok(msgs.iter().any(|m| {
+                        m.sender_kind != canban_bots::ChatSenderKind::System
+                            && m.status == canban_bots::ChatMessageStatus::Completed
+                    }))
+                });
+                if let Err(err) = wait_reply {
+                    let srv = world.server("remote-a").unwrap();
+                    let resp = srv.call("chat.messages.list", json!({ "thread_id": batch_tid }))?;
+                    let snap = srv.snapshot()?;
+                    anyhow::bail!(
+                        "deliver mode '{mode_name}' waiting for MergeBatch reply failed: {err:#} | msgs={} | batches={:?} | sessions={:?}",
+                        resp["messages"],
+                        snap.merge_batches
+                            .iter()
+                            .filter(|b| b.project_id == raw_pid_d)
+                            .collect::<Vec<_>>(),
+                        snap.acp_sessions
+                            .iter()
+                            .filter(|s| s.thread_id == batch_tid)
+                            .collect::<Vec<_>>()
+                    );
+                }
+                let msgs_d_resp = world.client_call(
+                    "chat.messages.list",
+                    json!({ "host_id": "remote-a", "thread_id": batch_tid }),
+                    Some(&pid_d),
+                )?;
+                let msgs_d: Vec<canban_bots::ChatMessage> =
+                    serde_json::from_value(msgs_d_resp["messages"].clone())
+                        .context("deserialize deliver MergeBatch messages")?;
+                let has_trigger = msgs_d.iter().any(|m| {
+                    m.sender_kind == canban_bots::ChatSenderKind::System
+                        && m.profile_id.as_deref() == expected_profile_id
+                });
+                let has_expected_reply = msgs_d.iter().any(|m| {
+                    m.sender_kind == expected_sender_kind
+                        && m.status == canban_bots::ChatMessageStatus::Completed
+                        && strip(&m.sender_id) == expected_sender_id
+                        && m.profile_id.as_deref() == expected_profile_id
+                });
+                ensure!(
+                    has_trigger && has_expected_reply,
+                    "deliver mode '{mode_name}' MergeBatch attribution mismatch (expected trigger profile={expected_profile_id:?}, reply=({expected_sender_kind:?}, {expected_sender_id}, {expected_profile_id:?})); msgs={msgs_d:?}"
+                );
+                let tl_d_resp = world.client_call(
+                    "timeline.list",
+                    json!({ "host_id": "remote-a", "card_id": cid_d, "limit": 100, "view": "full" }),
+                    Some(&pid_d),
+                )?;
+                ensure!(
+                    tl_d_resp["events"].as_array().is_some_and(|evs| evs
+                        .iter()
+                        .any(|e| e["kind"] == "review.merge_conflict")),
+                    "deliver mode '{mode_name}' missing review.merge_conflict timeline event: {}",
+                    tl_d_resp["events"]
+                );
+                let deliver_leak_blob = format!(
+                    "{} {} {} {}",
+                    thread_title, batch_prompt, msgs_d_resp["messages"], tl_d_resp["events"]
+                );
+                for forbidden in [
+                    "@developer",
+                    "@reviewer",
+                    "@planner",
+                    "@merger",
+                    "@codex",
+                    "@agy",
+                ] {
+                    ensure!(
+                        !deliver_leak_blob.contains(forbidden),
+                        "deliver mode '{mode_name}' leaked '{forbidden}' in MergeBatch thread/prompt/timeline: {deliver_leak_blob}"
+                    );
+                }
+                world.wait_until(10_000, |w| {
+                    let snap = w.server("remote-a").unwrap().snapshot()?;
+                    Ok(snap
+                        .merge_batches
+                        .iter()
+                        .all(|b| b.project_id != raw_pid_d || b.state != "running"))
+                })?;
+            }
+            world.hit("profile_removal.workflow_dispatch_modes_no_leaks");
+
+            // Invariant 3 (server-side): Task Conversation attribution & Bot-only `@`:
+            //   (a) `@sec-auditor` routes to Bot (`sender_kind=Bot`, `sender_id=sec_bot_id`, `profile_id=None`).
+            //   (b) `@codex`, `@agy`, `@developer` in text do NOT switch runtime or produce
+            //       `@codex`/`@developer` sender labels — runs on host `default_acp_agent` as `task_agent`.
+            //   (c) Targeting a disabled Runtime via explicit `runtime_id` is rejected cleanly.
             let card_tid = format!("thread:card:{raw_cwf}");
             let bot_chat = world.client_call(
                 "chat.send",
                 json!({
                     "host_id": "remote-a",
                     "thread_id": card_tid,
-                    "bot_id": sec_bot_id,
-                    "text": "Audit this card before role-free follow-up",
+                    "text": "@sec-auditor audit this card before follow-up",
                     "trigger_turn": true,
                 }),
                 Some(&pid_u),
@@ -1753,7 +2273,6 @@ steps:
                     .context("bot chat.send missing assistant_message_id")?,
             );
             world.wait_until(10_000, |w| {
-                // [B-ORACLE] Authoritative poll of remote-a thread messages inside immutable wait_until.
                 let resp = w
                     .server("remote-a")
                     .unwrap()
@@ -1770,7 +2289,7 @@ steps:
                 json!({
                     "host_id": "remote-a",
                     "thread_id": card_tid,
-                    "text": "@codex check role-free dispatch after bot turn",
+                    "text": "@codex @agy @developer follow up as default task agent",
                     "trigger_turn": true,
                 }),
                 Some(&pid_u),
@@ -1781,7 +2300,6 @@ steps:
                     .context("runtime chat.send missing assistant_message_id")?,
             );
             world.wait_until(10_000, |w| {
-                // [B-ORACLE] Authoritative poll of remote-a thread messages inside immutable wait_until.
                 let resp = w
                     .server("remote-a")
                     .unwrap()
@@ -1793,19 +2311,17 @@ steps:
                 }))
             })?;
             {
-                {
-                    let snap = world.server("remote-a").unwrap().snapshot()?;
-                    let ct = snap
-                        .chat_threads
-                        .iter()
-                        .find(|t| t.id == card_tid)
-                        .context("card thread missing after chat.send")?;
-                    ensure!(
-                        ct.bot_id.is_none(),
-                        "Card thread bot_id must stay None after Bot + @codex chat turns, got {:?}",
-                        ct.bot_id
-                    );
-                }
+                let snap = world.server("remote-a").unwrap().snapshot()?;
+                let ct = snap
+                    .chat_threads
+                    .iter()
+                    .find(|t| t.id == card_tid)
+                    .context("card thread missing after chat.send")?;
+                ensure!(
+                    ct.bot_id.is_none(),
+                    "Card thread bot_id must stay None after Bot + @codex/@developer chat turns, got {:?}",
+                    ct.bot_id
+                );
                 let resp = world.client_call(
                     "chat.messages.list",
                     json!({ "host_id": "remote-a", "thread_id": card_tid }),
@@ -1813,17 +2329,28 @@ steps:
                 )?;
                 let msgs: Vec<canban_bots::ChatMessage> =
                     serde_json::from_value(resp["messages"].clone())?;
+                let bot_msg = msgs
+                    .iter()
+                    .find(|m| strip(&m.id) == bot_asst_id)
+                    .context("@sec-auditor chat reply missing")?;
+                ensure!(
+                    bot_msg.sender_kind == canban_bots::ChatSenderKind::Bot
+                        && strip(&bot_msg.sender_id) == sec_bot_id
+                        && bot_msg.profile_id.is_none(),
+                    "@sec-auditor chat turn must attribute Bot with profile_id=None, got {bot_msg:?}"
+                );
                 let rt_msg = msgs
                     .iter()
                     .find(|m| strip(&m.id) == rt_asst_id)
-                    .context("role-free @codex chat reply missing")?;
+                    .context("default task agent chat reply missing")?;
                 ensure!(
                     rt_msg.sender_kind == canban_bots::ChatSenderKind::Agent
-                        && rt_msg.sender_id == "codex"
-                        && rt_msg.profile_id.as_deref() == Some("codex"),
-                    "Card chat.send @codex after Bot turn must run role-free without Bot leakage, got {rt_msg:?}"
+                        && rt_msg.sender_id == "task_agent"
+                        && rt_msg.profile_id.as_deref() == Some(default_acp_rt.as_str()),
+                    "@codex/@agy/@developer text must NOT switch runtime; expected task_agent on {default_acp_rt}, got {rt_msg:?}"
                 );
             }
+            world.hit("profile_removal.task_chat_attribution_and_bot_only_mentions");
 
             let _ = world.client_call(
                 "config.agents.save",
@@ -1841,7 +2368,7 @@ steps:
                     json!({
                         "host_id": "remote-a",
                         "thread_id": card_tid,
-                        "profile_id": "claude",
+                        "runtime_id": "claude",
                         "text": "Should fail while claude runtime is disabled",
                         "trigger_turn": true,
                     }),
@@ -1864,6 +2391,548 @@ steps:
                 }),
                 None,
             )?;
+
+            // Red-Team remediation regression checks (#19):
+            // (1) Default schema: 15 workflow template (`default_document`) compiles without `with.profile`.
+            let default_doc = canban_workflow_engine::source::default_document(
+                "rt-default-v15",
+                canban_types::WorkspaceSettings::default(),
+            );
+            let default_yaml = canban_workflow_engine::source::encode(&default_doc)?;
+            ensure!(
+                default_yaml.contains("schema: 15") && !default_yaml.contains("profile:"),
+                "default schema 15 workflow must omit with.profile:\n{default_yaml}"
+            );
+            let reparsed_default = canban_workflow_engine::source::parse(&default_yaml)?;
+            let compiled_default = reparsed_default.compile()?;
+            canban_workflow_engine::definition::validate_definition(
+                &compiled_default,
+                &["backlog".into(), "develop".into(), "review".into()],
+                &[],
+                &["codex".into(), "agy".into()],
+            )?;
+            let new_wf_yaml = format!(
+                "schema: {}\nid: workflow-check\nname: New workflow\non:\n  manual:\n    event: manual\n    start_at: explain\nsteps:\n  - id: explain\n    uses: agent\n    with:\n      instruction: |\n        Read the Card and propose a concrete plan.\n",
+                canban_workflow_engine::migrations::CURRENT
+            );
+            let parsed_new_wf = canban_workflow_engine::source::parse(&new_wf_yaml)?;
+            let _ = parsed_new_wf.compile()?;
+
+            // (2) `rework_conflict_at` honors `default_acp_agent` absent from `config.runtimes`,
+            //     skips explicitly disabled ones, and logs zero `@` prefixes on runtime IDs.
+            {
+                let capture = |out: std::rc::Rc<std::cell::RefCell<(Option<String>, bool)>>| {
+                    move |_db: canban_storage::Db<'_>,
+                          cfg: &canban_types::Config,
+                          card: &mut Card,
+                          project: &canban_types::Project,
+                          stage: &canban_types::Stage,
+                          _trigger: canban_types::ExecutionTrigger,
+                          _explicit: Option<&str>,
+                          _context: Option<String>,
+                          now_ms: u64|
+                          -> Result<Option<canban_types::TerminalEntry>> {
+                        let saw_in_cfg = stage
+                            .profile
+                            .as_deref()
+                            .is_some_and(|id| cfg.runtimes.iter().any(|r| r.id == id && r.enabled));
+                        *out.borrow_mut() = (stage.profile.clone(), saw_in_cfg);
+                        let rt = stage
+                            .profile
+                            .as_deref()
+                            .and_then(|id| cfg.runtimes.iter().find(|r| r.id == id).cloned())
+                            .unwrap_or_else(|| cfg.runtimes[0].clone());
+                        let entry: canban_types::TerminalEntry = serde_json::from_value(json!({
+                            "id": format!("sim-conflict-{now_ms}"),
+                            "conversation_id": null,
+                            "number": card.number,
+                            "name": rt.id,
+                            "origin_card_id": card.id,
+                            "runtime": null,
+                            "agent": {
+                                "card_id": card.id,
+                                "card_number": card.number,
+                                "project_id": project.id,
+                                "number": 1,
+                                "stage": card.stage,
+                                "profile": rt,
+                                "trigger": "workflow",
+                                "state": "queued",
+                                "core_id": "sim-core",
+                                "queued_at": now_ms,
+                            },
+                            "created_at": now_ms,
+                        }))?;
+                        Ok(Some(entry))
+                    }
+                };
+                let tmp_db = tempfile::tempdir()?;
+                let mut store = canban_storage::Store::open(tmp_db.path())?;
+                let proj_obj: canban_types::Project = serde_json::from_value(json!({
+                    "id": "p-conflict",
+                    "name": "Conflict Test",
+                    "directory": tmp_db.path().to_string_lossy(),
+                    "workflow": canban_types::Workflow::default(),
+                    "created_at": 1_000,
+                }))?;
+                let deliver_def: canban_types::WorkflowDefinition =
+                    serde_json::from_value(json!({
+                        "id": "conflict-wf",
+                        "name": "Conflict WF",
+                        "entries": {},
+                        "steps": {
+                            "ship": {
+                                "type": "deliver",
+                                "target_branch": "main",
+                                "strategy": "rebase",
+                                "sync_upstream": false,
+                                "batch_size": 1,
+                                "max_conflict_attempts": 3,
+                                "next": "done"
+                            },
+                            "done": { "type": "complete" }
+                        }
+                    }))?;
+                let mut cfg_absent = canban_types::Config {
+                    default_acp_agent: Some("agy".into()),
+                    default_agent: String::new(),
+                    runtimes: vec![serde_json::from_value(json!({
+                        "id": "codex",
+                        "name": "Codex",
+                        "enabled": true,
+                        "preset": "codex",
+                    }))?],
+                    ..Default::default()
+                };
+                let out_absent = std::rc::Rc::new(std::cell::RefCell::new((None, false)));
+                store.write(|db| {
+                    db.save(&proj_obj)?;
+                    let mut card_a: Card = serde_json::from_value(json!({
+                        "id": "c-conflict-a",
+                        "project_id": proj_obj.id,
+                        "number": 1,
+                        "title": "Conflict A",
+                        "body": "",
+                        "stage": "review",
+                        "revision": 1,
+                        "created_at": 1_000,
+                    }))?;
+                    db.save(&card_a)?;
+                    let mut run_a: canban_types::WorkflowRun = serde_json::from_value(json!({
+                        "id": "r-conflict-a",
+                        "project_id": proj_obj.id,
+                        "card_id": card_a.id,
+                        "workflow_id": deliver_def.id,
+                        "definition_revision": 1,
+                        "definition": deliver_def,
+                        "state": "waiting_delivery",
+                        "step": "ship",
+                        "visit": 0,
+                        "input_digest": "",
+                        "inputs": {},
+                        "outputs": {},
+                        "history": [],
+                        "error": null,
+                        "created_at": 1_000,
+                        "updated_at": 1_000,
+                    }))?;
+                    let ok = canban_workflow_engine::runtime::rework_conflict_at(
+                        db,
+                        &cfg_absent,
+                        &mut card_a,
+                        &mut run_a,
+                        "main",
+                        "abc123",
+                        &["src/lib.rs".into()],
+                        capture(std::rc::Rc::clone(&out_absent)),
+                        1_000,
+                    )?;
+                    ensure!(
+                        ok,
+                        "rework_conflict_at must succeed for default_acp_agent absent from runtimes"
+                    );
+                    let evs = db.events_for_card(&card_a.id)?;
+                    let conflict_ev = evs
+                        .iter()
+                        .find(|e| e.kind == "review.merge_conflict")
+                        .context("missing review.merge_conflict event for case A")?;
+                    ensure!(
+                        !conflict_ev.message.contains('@'),
+                        "review.merge_conflict must not leak '@' prefix: {}",
+                        conflict_ev.message
+                    );
+                    Ok(())
+                })?;
+                let (prof_absent, in_cfg_absent) = out_absent.borrow().clone();
+                ensure!(
+                    prof_absent.as_deref() == Some("agy") && in_cfg_absent,
+                    "rework_conflict_at must resolve & inject absent default_acp_agent='agy': profile={prof_absent:?} in_cfg={in_cfg_absent}"
+                );
+
+                cfg_absent.runtimes.push(serde_json::from_value(json!({
+                    "id": "agy",
+                    "name": "Agy",
+                    "enabled": false,
+                    "preset": "agy",
+                }))?);
+                let out_disabled = std::rc::Rc::new(std::cell::RefCell::new((None, false)));
+                store.write(|db| {
+                    let mut card_b: Card = serde_json::from_value(json!({
+                        "id": "c-conflict-b",
+                        "project_id": proj_obj.id,
+                        "number": 2,
+                        "title": "Conflict B",
+                        "body": "",
+                        "stage": "review",
+                        "revision": 1,
+                        "created_at": 2_000,
+                    }))?;
+                    db.save(&card_b)?;
+                    let mut run_b: canban_types::WorkflowRun = serde_json::from_value(json!({
+                        "id": "r-conflict-b",
+                        "project_id": proj_obj.id,
+                        "card_id": card_b.id,
+                        "workflow_id": deliver_def.id,
+                        "definition_revision": 1,
+                        "definition": deliver_def,
+                        "state": "waiting_delivery",
+                        "step": "ship",
+                        "visit": 0,
+                        "input_digest": "",
+                        "inputs": {},
+                        "outputs": {},
+                        "history": [],
+                        "error": null,
+                        "created_at": 2_000,
+                        "updated_at": 2_000,
+                    }))?;
+                    let ok = canban_workflow_engine::runtime::rework_conflict_at(
+                        db,
+                        &cfg_absent,
+                        &mut card_b,
+                        &mut run_b,
+                        "main",
+                        "def456",
+                        &["src/main.rs".into()],
+                        capture(std::rc::Rc::clone(&out_disabled)),
+                        2_000,
+                    )?;
+                    ensure!(
+                        ok,
+                        "rework_conflict_at must fall back when default_acp_agent is disabled"
+                    );
+                    let evs = db.events_for_card(&card_b.id)?;
+                    let conflict_ev = evs
+                        .iter()
+                        .find(|e| e.kind == "review.merge_conflict")
+                        .context("missing review.merge_conflict event for case B")?;
+                    ensure!(
+                        !conflict_ev.message.contains('@'),
+                        "review.merge_conflict fallback must not leak '@' prefix: {}",
+                        conflict_ev.message
+                    );
+                    Ok(())
+                })?;
+                let (prof_disabled, _) = out_disabled.borrow().clone();
+                ensure!(
+                    prof_disabled.as_deref() == Some("codex"),
+                    "rework_conflict_at must skip disabled 'agy' and fall back to 'codex', got {prof_disabled:?}"
+                );
+            }
+
+            // (3) `review.send_agent` with `ask_agent: true` and Default (`bot_id`/`runtime_id` omitted)
+            //     dispatches using host `default_acp_agent`.
+            {
+                let ask_card = world.client_call(
+                    "card.create",
+                    json!({
+                        "view": "full",
+                        "project_id": pid_u,
+                        "title": "Review Default Ask Agent",
+                        "stage": "backlog",
+                    }),
+                    Some(&pid_u),
+                )?;
+                let ask_cid = ask_card["id"].as_str().unwrap().to_owned();
+                let raw_ask_cid = strip(&ask_cid);
+                let ask_tid = format!("thread:card:{raw_ask_cid}");
+                let expected_ask_rt = world
+                    .server("remote-a")
+                    .unwrap()
+                    .config()
+                    .default_acp_agent
+                    .clone()
+                    .unwrap_or_else(|| "agy".into());
+                let send_default = world.client_call(
+                    "review.send_agent",
+                    json!({
+                        "mode": "card",
+                        "card_id": ask_cid,
+                        "ask_agent": true,
+                        "context_label": "default-ask-agent",
+                        "summary": "Check default ACP dispatch.",
+                        "comments": [],
+                        "request_key": format!("rt-ask-default-{seed}"),
+                    }),
+                    Some(&pid_u),
+                )?;
+                ensure!(
+                    send_default["state"] == "sent",
+                    "review.send_agent default failed: {send_default}"
+                );
+                world.wait_until(10_000, |w| {
+                    let resp = w
+                        .server("remote-a")
+                        .unwrap()
+                        .call("chat.messages.list", json!({ "thread_id": ask_tid }))?;
+                    let msgs: Vec<canban_bots::ChatMessage> =
+                        serde_json::from_value(resp["messages"].clone())?;
+                    Ok(msgs.iter().any(|m| {
+                        m.sender_kind == canban_bots::ChatSenderKind::Agent
+                            && m.sender_id == "task_agent"
+                            && m.profile_id.as_deref() == Some(expected_ask_rt.as_str())
+                            && m.status == canban_bots::ChatMessageStatus::Completed
+                    }))
+                })?;
+            }
+
+            // (4) `upsert_identity` rejected; `agent.setup` rejects legacy role IDs;
+            //     `toggle_agent`, `delete_profile`, `replace_profiles` clear/update `default_acp_agent`;
+            //     `resolve_review_profile` falls through cleanly when `default_acp_agent` is disabled.
+            let upsert_err = world
+                .client_call(
+                    "config.agents.save",
+                    json!({
+                        "host_id": "remote-a",
+                        "op": "upsert_identity",
+                        "id": "qa",
+                        "engine": "codex",
+                        "role_instruction": "Legacy identity attempt.",
+                    }),
+                    None,
+                )
+                .expect_err("upsert_identity must be rejected");
+            ensure!(
+                format!("{upsert_err:#}")
+                    .to_lowercase()
+                    .contains("no longer supported"),
+                "unexpected upsert_identity error: {upsert_err:#}"
+            );
+            for legacy_role in ["developer", "reviewer", "planner", "merger"] {
+                ensure!(
+                    world
+                        .client_call(
+                            "agent.setup",
+                            json!({
+                                "host_id": "remote-a",
+                                "enabled_agents": [legacy_role],
+                                "default_engine": legacy_role,
+                            }),
+                            None,
+                        )
+                        .is_err(),
+                    "agent.setup must reject legacy role '{legacy_role}'"
+                );
+            }
+            // Replace with `[codex, agy]`, set default `agy`, then test BOTH:
+            //   (1) direct `config/agents.json` with `default_acp_agent: "agy"` and `agy.enabled: false`
+            //       + `config.reload`, proving `resolve_review_profile`'s disabled-default fallthrough
+            //       branch selects `"codex"` on implicit `review.run_agent`;
+            //   (2) `toggle_agent("agy", enabled: false)` updating `default_acp_agent` away from `"agy"`.
+            let _ = world.client_call(
+                "config.agents.save",
+                json!({
+                    "host_id": "remote-a",
+                    "op": "replace_profiles",
+                    "profiles": [
+                        { "id": "codex", "preset": "codex", "enabled": true },
+                        { "id": "agy", "preset": "agy", "enabled": true }
+                    ],
+                    "default_agent": "agy",
+                }),
+                None,
+            )?;
+            let agents_json_path = world
+                .server("remote-a")
+                .unwrap()
+                .home
+                .join("config/agents.json");
+            let mut agents_cfg: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&agents_json_path)?)?;
+            agents_cfg["default_acp_agent"] = json!("agy");
+            if let Some(runtimes) = agents_cfg["runtimes"].as_array_mut() {
+                for rt in runtimes {
+                    match rt["id"].as_str() {
+                        Some("agy") => rt["enabled"] = json!(false),
+                        Some("codex") => rt["enabled"] = json!(true),
+                        _ => {}
+                    }
+                }
+            }
+            std::fs::write(&agents_json_path, serde_json::to_vec_pretty(&agents_cfg)?)?;
+            let _ = world.client_call("config.reload", json!({ "host_id": "remote-a" }), None)?;
+            {
+                let cfg_after_reload = world.server("remote-a").unwrap().config();
+                ensure!(
+                    cfg_after_reload.default_acp_agent.as_deref() == Some("agy")
+                        && cfg_after_reload
+                            .runtimes
+                            .iter()
+                            .any(|r| r.id == "agy" && !r.enabled)
+                        && cfg_after_reload
+                            .runtimes
+                            .iter()
+                            .any(|r| r.id == "codex" && r.enabled),
+                    "expected reloaded config with disabled default_acp_agent='agy' and enabled 'codex', got default={:?} runtimes={:?}",
+                    cfg_after_reload.default_acp_agent,
+                    cfg_after_reload
+                        .runtimes
+                        .iter()
+                        .map(|r| (&r.id, r.enabled))
+                        .collect::<Vec<_>>()
+                );
+            }
+            let fallthrough_card = world.client_call(
+                "card.create",
+                json!({
+                    "view": "full",
+                    "project_id": pid_u,
+                    "title": "Review Fallthrough Disabled Default",
+                }),
+                Some(&pid_u),
+            )?;
+            let ft_res = world.client_call(
+                "review.run_agent",
+                json!({
+                    "card_id": fallthrough_card["id"],
+                    "focus": "fallthrough check",
+                }),
+                Some(&pid_u),
+            )?;
+            ensure!(
+                ft_res["state"] == "queued"
+                    && ft_res["profile_id"] == "codex"
+                    && ft_res["terminal"]["agent"]["profile"]["id"] == "codex",
+                "review.run_agent must fall through to enabled 'codex' when default_acp_agent='agy' is disabled: {ft_res}"
+            );
+            let _ = world.client_call(
+                "config.agents.save",
+                json!({
+                    "host_id": "remote-a",
+                    "op": "replace_profiles",
+                    "profiles": [
+                        { "id": "codex", "preset": "codex", "enabled": true },
+                        { "id": "agy", "preset": "agy", "enabled": true }
+                    ],
+                    "default_agent": "agy",
+                }),
+                None,
+            )?;
+            let _ = world.client_call(
+                "config.agents.save",
+                json!({ "host_id": "remote-a", "op": "toggle_agent", "id": "agy", "enabled": false }),
+                None,
+            )?;
+            ensure!(
+                world
+                    .server("remote-a")
+                    .unwrap()
+                    .config()
+                    .default_acp_agent
+                    .as_deref()
+                    != Some("agy"),
+                "toggle_agent disabling default_acp_agent must not leave it dangling on 'agy'"
+            );
+            let _ = world.client_call(
+                "config.agents.save",
+                json!({ "host_id": "remote-a", "op": "toggle_agent", "id": "codex", "enabled": false }),
+                None,
+            )?;
+            ensure!(
+                world
+                    .server("remote-a")
+                    .unwrap()
+                    .config()
+                    .default_acp_agent
+                    .is_none(),
+                "disabling last enabled runtime must clear default_acp_agent to None"
+            );
+            let _ = world.client_call(
+                "config.agents.save",
+                json!({
+                    "host_id": "remote-a",
+                    "op": "replace_profiles",
+                    "profiles": [
+                        { "id": "codex", "preset": "codex", "enabled": true },
+                        { "id": "claude", "preset": "claude", "enabled": true }
+                    ],
+                    "default_agent": "claude",
+                }),
+                None,
+            )?;
+            let _ = world.client_call(
+                "config.agents.save",
+                json!({ "host_id": "remote-a", "op": "delete_profile", "id": "claude" }),
+                None,
+            )?;
+            ensure!(
+                world
+                    .server("remote-a")
+                    .unwrap()
+                    .config()
+                    .default_acp_agent
+                    .as_deref()
+                    == Some("codex"),
+                "delete_profile of default_acp_agent must shift default_acp_agent to remaining enabled runtime"
+            );
+            // Unmaterialized ACP backend (`pi` not listed in `config.runtimes`) stays preserved
+            // across `replace_profiles` and `toggle_agent` of unrelated runtimes.
+            let _ = world.client_call(
+                "agent.setup",
+                json!({
+                    "host_id": "remote-a",
+                    "enabled_agents": ["codex", "claude", "pi"],
+                    "default_engine": "pi",
+                }),
+                None,
+            )?;
+            let _ = world.client_call(
+                "config.agents.save",
+                json!({
+                    "host_id": "remote-a",
+                    "op": "replace_profiles",
+                    "profiles": [
+                        { "id": "codex", "preset": "codex", "enabled": true },
+                        { "id": "claude", "preset": "claude", "enabled": true }
+                    ],
+                }),
+                None,
+            )?;
+            ensure!(
+                world
+                    .server("remote-a")
+                    .unwrap()
+                    .config()
+                    .default_acp_agent
+                    .as_deref()
+                    == Some("pi"),
+                "replace_profiles must preserve unmaterialized default_acp_agent='pi'"
+            );
+            let _ = world.client_call(
+                "config.agents.save",
+                json!({ "host_id": "remote-a", "op": "toggle_agent", "id": "claude", "enabled": false }),
+                None,
+            )?;
+            ensure!(
+                world
+                    .server("remote-a")
+                    .unwrap()
+                    .config()
+                    .default_acp_agent
+                    .as_deref()
+                    == Some("pi"),
+                "toggle_agent of unrelated runtime must preserve unmaterialized default_acp_agent='pi'"
+            );
         }
 
         world.heal_and_quiesce(10_000)?;

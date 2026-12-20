@@ -902,7 +902,14 @@ fn new_workflow(ui: Ui) {
         let mut n = 1;
         while draft.sources.contains_key(&format!("workflow-{n}.yaml")) { n += 1; }
         name = format!("workflow-{n}.yaml");
-        draft.sources.insert(name.clone(), format!("schema: {}\nid: workflow-{}\nname: New workflow\non:\n  manual:\n    event: manual\n    start_at: explain\nsteps:\n  - id: explain\n    uses: agent\n    with:\n      profile: {}\n      instruction: |\n        Read the Card and propose a concrete plan.\n", canban_workflow_engine::migrations::CURRENT, canban_types::id(), ui.runtimes.with_untracked(|p| p.first().map(|p| p.id.clone()).unwrap_or_default())));
+        draft.sources.insert(
+            name.clone(),
+            format!(
+                "schema: {}\nid: workflow-{}\nname: New workflow\non:\n  manual:\n    event: manual\n    start_at: explain\nsteps:\n  - id: explain\n    uses: agent\n    with:\n      instruction: |\n        Read the Card and propose a concrete plan.\n",
+                canban_workflow_engine::migrations::CURRENT,
+                canban_types::id()
+            ),
+        );
         draft.selected = name.clone();
     });
     state.selected.set(name);
@@ -1139,7 +1146,14 @@ pub fn agent_panel(ui: Ui) -> impl IntoElement {
                     .gap_3()
                     .child(icon(Icon::Agent))
                     .child(heading("Edit with agent"))
-                    .child(badge(move || format!("@{}", default_prof.get())))
+                    .child(badge(move || {
+                        let def = default_prof.get();
+                        if def.is_empty() {
+                            "Default".to_owned()
+                        } else {
+                            crate::sessions::runtime_display_label(&def)
+                        }
+                    }))
                     .child(view().flex_1())
                     .child(chrome_button(
                         Icon::Close,

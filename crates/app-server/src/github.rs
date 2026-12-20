@@ -531,7 +531,6 @@ impl AppServer {
                             .is_some_and(|s| s.generation == source.generation),
                         "Project source changed; search again"
                     );
-                    let config = self.config();
                     let instructions = p["instructions"].as_str().unwrap_or("");
                     let now_ms = self.now_ms();
                     let mut card = integration::upsert_at(
@@ -546,16 +545,6 @@ impl AppServer {
                         instructions,
                         now_ms,
                     )?;
-                    if let Some(assignee) = crate::sessions::parse_assignee_param(
-                        db,
-                        &config,
-                        Some(&current),
-                        &self.home,
-                        &p,
-                    )? {
-                        card.assignee = assignee;
-                        db.save(&card)?;
-                    }
                     if let Some(note_id) = p["source_note_id"].as_str() {
                         let note: Note = db.get(note_id)?;
                         ensure!(
@@ -576,15 +565,8 @@ impl AppServer {
                             self.id_gen.as_ref(),
                         )?;
                     }
-                    started_stage = self.finalize_card_creation_in_tx(
-                        db,
-                        &config,
-                        &mut card,
-                        &current,
-                        &p,
-                        &[instructions],
-                        now_ms,
-                    )?;
+                    started_stage =
+                        self.finalize_card_creation_in_tx(db, &mut card, &current, &p, now_ms)?;
                     Ok(serde_json::to_value(card)?)
                 })?;
                 if started_stage {

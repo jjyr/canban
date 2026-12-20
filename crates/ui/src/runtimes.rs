@@ -1,109 +1,8 @@
 //! Registry projections reused by Settings and the Card mention composer.
 pub use canban_runtimes::{addressed, remove_address};
-use canban_types::{Bot, RuntimeConfig};
+use canban_types::RuntimeConfig;
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
-
-/// Materialize a `RuntimeConfig` view for an enabled `Bot` so Card `@mention`
-/// autocomplete, recipient resolution, and Assignee pickers treat `@<bot.slug>`
-/// and `@<runtime.id>` uniformly.
-pub fn bot_as_runtime(bot: &Bot) -> RuntimeConfig {
-    let id = if !bot.slug.trim().is_empty() {
-        bot.slug.trim().to_owned()
-    } else {
-        bot.id.clone()
-    };
-    let engine = if !bot.acp_agent.trim().is_empty() {
-        Some(bot.acp_agent.trim().to_owned())
-    } else if !bot.profile_id.trim().is_empty() {
-        Some(bot.profile_id.trim().to_owned())
-    } else {
-        None
-    };
-    RuntimeConfig {
-        id,
-        name: Some(bot.name.clone()),
-        enabled: bot.enabled,
-        identity: true,
-        preset: engine,
-        model: bot.model.clone(),
-        effort: bot.reasoning_effort.clone(),
-        orchestrator: bot.orchestrator.clone(),
-        role_instruction: bot.role_instruction.clone(),
-        ..RuntimeConfig::default()
-    }
-}
-
-/// Merge enabled `Bot`s (`@<bot.slug>`) and enabled `RuntimeConfig`s (`@<runtime.id>`)
-/// into a single deduplicated target list (enabled Bots take precedence on id collisions).
-pub fn merged_targets(runtimes: &[RuntimeConfig], bots: &[Bot]) -> Vec<RuntimeConfig> {
-    let mut out = Vec::with_capacity(bots.len() + runtimes.len());
-    for bot in bots.iter().filter(|b| b.enabled) {
-        let rt = bot_as_runtime(bot);
-        if !rt.id.is_empty()
-            && !out
-                .iter()
-                .any(|existing: &RuntimeConfig| existing.id == rt.id)
-        {
-            out.push(rt);
-        }
-    }
-    for rt in runtimes.iter().filter(|r| r.enabled) {
-        if !rt.id.is_empty() && !out.iter().any(|existing| existing.id == rt.id) {
-            out.push(rt.clone());
-        }
-    }
-    out
-}
-
-/// Merge `@runtime` / `@bot` mentions from one or more prose sources with explicit selections,
-/// excluding any recipients suppressed by chip dismissal.
-pub fn active_recipients(
-    sources: &[&str],
-    explicit: &[String],
-    suppressed: &[String],
-    runtimes: &[RuntimeConfig],
-) -> Vec<String> {
-    let mut ids = Vec::new();
-    for source in sources {
-        for id in addressed(source, runtimes) {
-            if !ids.contains(&id) {
-                ids.push(id);
-            }
-        }
-    }
-    for id in explicit {
-        if runtimes.iter().any(|p| p.enabled && p.id == *id) && !ids.contains(id) {
-            ids.push(id.clone());
-        }
-    }
-    ids.retain(|id| !suppressed.contains(id));
-    ids
-}
-
-/// Resolve recipients while respecting explicit-`@` exclusion for `assignee`:
-/// when any Agent is explicitly addressed in `sources` or `explicit`, ONLY those
-/// explicit recipients receive the message (do not CC `assignee`). Otherwise, an
-/// enabled `assignee` is included unless listed in `suppressed`.
-pub fn active_recipients_with_assignee(
-    sources: &[&str],
-    explicit: &[String],
-    assignee: Option<&str>,
-    suppressed: &[String],
-    runtimes: &[RuntimeConfig],
-) -> Vec<String> {
-    let base = active_recipients(sources, explicit, &[], runtimes);
-    if !base.is_empty() {
-        return active_recipients(sources, explicit, suppressed, runtimes);
-    }
-    if let Some(aid) = assignee
-        && runtimes.iter().any(|p| p.enabled && p.id == aid)
-        && !suppressed.iter().any(|s| s == aid)
-    {
-        return vec![aid.to_owned()];
-    }
-    Vec::new()
-}
 
 pub fn registry(runtimes: Signal<Vec<RuntimeConfig>>) -> SectionGroup {
     settings_section("Runtimes", "").child(registry_items(runtimes))
@@ -143,9 +42,14 @@ pub fn registry_items(runtimes: Signal<Vec<RuntimeConfig>>) -> impl IntoElement 
                                 .min_w(px(0.))
                                 .child(icon(provider_icon).w(px(14.)).h(px(14.)).flex_shrink_0())
                                 .child(
-                                    label(format!("@{}", runtime.id))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .truncate(),
+                                    label(
+                                        canban_runtimes::display_name(&runtime.id)
+                                            .map(str::to_owned)
+                                            .or_else(|| runtime.name.clone())
+                                            .unwrap_or_else(|| runtime.id.clone()),
+                                    )
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate(),
                                 )
                                 .child(badge(provider_name))
                                 .child(if let Some(m) = model_badge {

@@ -35,7 +35,7 @@ fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-const ENV_MASK_WORKFLOW_YAML: &str = r#"schema: 12
+const ENV_MASK_WORKFLOW_YAML: &str = r#"schema: 15
 id: env-mask-wf
 name: Env Masking Workflow
 columns:
@@ -57,7 +57,7 @@ steps:
     env:
       WF_SEC_REF: "${{ secrets.P_SEC }}"
     with:
-      profile: codex
+      runtime: codex
       instruction: Check launch isolation
     next: script:ok
   - id: script:ok
@@ -80,7 +80,7 @@ workspace:
   sync_base: false
 "#;
 
-const WARM_PTY_WORKFLOW_YAML: &str = r#"schema: 12
+const WARM_PTY_WORKFLOW_YAML: &str = r#"schema: 15
 id: warm-pty-wf
 name: Warm PTY Workflow
 columns:
@@ -105,13 +105,13 @@ steps:
   - id: agent:dev
     uses: agent
     with:
-      profile: developer
+      runtime: codex
       instruction: Implement task
     next: __end
   - id: agent:review
     uses: agent
     with:
-      profile: developer
+      runtime: codex
       instruction: Review task with rotated secret
     next: __end
   - id: __end
@@ -325,7 +325,7 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         let preview = world.client_call(
             "env.preview",
-            json!({ "project_id": pid, "profile_id": "developer" }),
+            json!({ "project_id": pid, "profile_id": "codex" }),
             Some(&pid),
         )?;
         let rows: Vec<EnvPreviewRow> = serde_json::from_value(preview["rows"].clone())?;
@@ -411,10 +411,9 @@ pub fn run(seed: u64) -> Result<u64> {
         }
         oracle.check_committed_durability(world)?;
 
-        // 5. Env layering precedence (`Global < Agent < Identity < Project < Workflow`),
-        //    `Unset` overrides, `CANBAN_*` core-var protection, `project.agents` backing-engine
-        //    override (`developer -> claude`), script stdout/stderr/`$CANBAN_OUTPUT` masking,
-        //    write-only secret isolation scan, warm-PTY invalidation on secret rotation, and
+        // 5. Env layering precedence (`Global < Agent < Project < Workflow`),
+        //    `Unset` overrides, `CANBAN_*` core-var protection, script stdout/stderr/`$CANBAN_OUTPUT`
+        //    masking, write-only secret isolation scan, warm-PTY invalidation on secret rotation, and
         //    `replace_profiles` preserving SQLite agent env & secrets!
         let local_srv = world.server("local").context("local server missing")?;
         let local_home = world.servers["local-server"].home.clone();
@@ -446,19 +445,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "sources": [{ "filename": "env-mask-wf.yaml", "source": ENV_MASK_WORKFLOW_YAML }],
             }),
             Some(&layer_pid),
-        )?;
-
-        // Ensure `@developer` backs onto `codex` initially.
-        let _ = world.client_call(
-            "config.agents.save",
-            json!({
-                "host_id": "local",
-                "op": "upsert_identity",
-                "id": "developer",
-                "engine": "codex",
-                "enabled": true,
-            }),
-            None,
         )?;
 
         let sec_global = format!("GLOBAL_SECRET_SENTINEL_9f8e7d_{seed}");
@@ -533,20 +519,6 @@ pub fn run(seed: u64) -> Result<u64> {
             "env.save",
             json!({
                 "host_id": "local",
-                "scope": "agent",
-                "target_id": "developer",
-                "entries": BTreeMap::<String, EnvWriteEntry>::from([
-                    ("ROLE_ONLY".into(), EnvWriteEntry::Plain { value: "role".into() }),
-                    ("SHARED".into(), EnvWriteEntry::Plain { value: "role".into() }),
-                    ("CLI_OR_ROLE".into(), EnvWriteEntry::Unset),
-                ]),
-            }),
-            None,
-        )?;
-        let _ = world.client_call(
-            "env.save",
-            json!({
-                "host_id": "local",
                 "scope": "project",
                 "target_id": layer_pid,
                 "entries": BTreeMap::<String, EnvWriteEntry>::from([
@@ -571,10 +543,10 @@ pub fn run(seed: u64) -> Result<u64> {
             "Expected vault.key permissions 0600, got {key_mode:#o}"
         );
 
-        // `env.preview` provenance + secret desensitization across all layers.
+        // `env.preview` provenance + secret desensitization across all layers (direct runtime `codex`).
         let layer_preview = world.client_call(
             "env.preview",
-            json!({ "project_id": layer_pid, "profile_id": "developer" }),
+            json!({ "project_id": layer_pid, "profile_id": "codex" }),
             Some(&layer_pid),
         )?;
         let preview_rows: Vec<EnvPreviewRow> =
@@ -586,16 +558,14 @@ pub fn run(seed: u64) -> Result<u64> {
                 .unwrap_or_else(|| panic!("Missing env.preview row {k}"))
         };
         ensure!(find_row("SHARED").source_layer == "Project");
-        ensure!(find_row("ROLE_ONLY").source_layer == "Identity (@developer)");
-        ensure!(find_row("CLI_ONLY").source_layer == "Agent (@codex)");
+        ensure!(find_row("CLI_ONLY").source_layer == "Runtime (codex)");
         ensure!(find_row("GLOBAL_ONLY").source_layer == "Global");
-        ensure!(find_row("CLI_OR_ROLE").is_unset);
         ensure!(find_row("CLI_UNSET_AT_PROJ").is_unset);
         let sec_prev = find_row("SEC_GLOBAL");
         ensure!(
             sec_prev.is_secret
                 && sec_prev.configured
-                && sec_prev.source_layer == "Agent (@codex)"
+                && sec_prev.source_layer == "Runtime (codex)"
                 && !sec_prev.display_value.contains(&sec_codex_ov),
             "SEC_GLOBAL preview mismatch or leak: {sec_prev:?}"
         );
@@ -603,7 +573,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // `resolve_runtime_env`: all 10 protected `CANBAN_*` keys stay immutable & never unset!
         {
             let cfg = local_srv.config();
-            let dev_prof = cfg.runtimes.iter().find(|p| p.id == "developer").unwrap();
+            let codex_prof = cfg.runtimes.iter().find(|p| p.id == "codex").unwrap();
             let project_obj = local_srv
                 .snapshot()?
                 .projects
@@ -622,7 +592,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 ("CARD_ID".into(), "card-uuid-42".into()),
                 ("CANBAN_RUN_DIR".into(), "/tmp/run-dir".into()),
                 ("CANBAN_SESSION_ID".into(), "sess-1".into()),
-                ("CANBAN_PROFILE_ID".into(), "developer".into()),
+                ("CANBAN_PROFILE_ID".into(), "codex".into()),
                 ("CANBAN_SOURCE_TRUST".into(), "local".into()),
             ]);
             let wf_env = BTreeMap::from([
@@ -631,7 +601,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 ("SHARED".into(), "step".into()),
             ]);
             let resolved = local_srv.resolve_runtime_env(
-                Some(dev_prof),
+                Some(codex_prof),
                 Some(&project_obj),
                 &protected,
                 Some(&wf_env),
@@ -642,13 +612,10 @@ pub fn run(seed: u64) -> Result<u64> {
             ensure!(
                 resolved.env.get("WF_FROM_SEC").map(String::as_str) == Some(sec_codex_ov.as_str())
             );
-            ensure!(resolved.env.get("ROLE_ONLY").map(String::as_str) == Some("role"));
             ensure!(resolved.env.get("CLI_ONLY").map(String::as_str) == Some("codex"));
             ensure!(resolved.env.get("PROJECT_ONLY").map(String::as_str) == Some("proj"));
             ensure!(resolved.env.get("GLOBAL_ONLY").map(String::as_str) == Some("g"));
-            ensure!(!resolved.env.contains_key("CLI_OR_ROLE"));
             ensure!(!resolved.env.contains_key("CLI_UNSET_AT_PROJ"));
-            ensure!(resolved.unset_keys.contains("CLI_OR_ROLE"));
             ensure!(resolved.unset_keys.contains("CLI_UNSET_AT_PROJ"));
             for (k, v) in &protected {
                 ensure!(
@@ -657,26 +624,17 @@ pub fn run(seed: u64) -> Result<u64> {
                 );
             }
 
-            // `project.agents` backing-engine override (`developer -> claude`) switches Agent env!
-            let updated_proj_val = world.client_call(
-                "project.agents",
-                json!({
-                    "project_id": layer_pid,
-                    "agent_overrides": { "developer": "claude" },
-                }),
-                Some(&layer_pid),
-            )?;
-            let updated_proj: canban_types::Project = serde_json::from_value(updated_proj_val)?;
+            // Direct `claude` runtime resolves its own Agent env layer independently of `codex`.
+            let claude_prof = cfg.runtimes.iter().find(|p| p.id == "claude").unwrap();
             let resolved_claude = local_srv.resolve_runtime_env(
-                Some(dev_prof),
-                Some(&updated_proj),
+                Some(claude_prof),
+                Some(&project_obj),
                 &protected,
                 Some(&wf_env),
                 Some("local"),
             )?;
             ensure!(resolved_claude.env.get("CLAUDE_ONLY").map(String::as_str) == Some("claude"));
             ensure!(!resolved_claude.env.contains_key("CLI_ONLY"));
-            ensure!(resolved_claude.env.get("ROLE_ONLY").map(String::as_str) == Some("role"));
             ensure!(
                 resolved_claude.env.get("WF_FROM_SEC").map(String::as_str)
                     == Some(sec_global.as_str())
@@ -894,7 +852,7 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({
                 "host_id": "local",
                 "scope": "agent",
-                "target_id": "developer",
+                "target_id": "codex",
                 "entries": BTreeMap::<String, EnvWriteEntry>::from([
                     ("AGENT_PLAIN".into(), EnvWriteEntry::Plain { value: "v1".into() }),
                     ("AGENT_UNSET".into(), EnvWriteEntry::Unset),
@@ -918,7 +876,7 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             Some(&warm_pid),
         )?;
-        // `develop` runs via Bot ACP with zero PTY-Agent terminals, then rotates `developer` secret
+        // `develop` runs via Bot ACP with zero PTY-Agent terminals, then rotates `codex` secret
         // and moves to `review`.
         world.wait_until(10_000, |w| {
             let snap = w.server("local").unwrap().snapshot()?;
@@ -927,13 +885,13 @@ pub fn run(seed: u64) -> Result<u64> {
                 .iter()
                 .any(|r| r.card_id.as_deref() == Some(warm_cid.as_str()) && r.state == "completed"))
         })?;
-        // Rotate `developer` secret -> move to `review` -> completes via Bot ACP with new env!
+        // Rotate `codex` secret -> move to `review` -> completes via Bot ACP with new env!
         let _ = world.client_call(
             "env.save",
             json!({
                 "host_id": "local",
                 "scope": "agent",
-                "target_id": "developer",
+                "target_id": "codex",
                 "entries": BTreeMap::<String, EnvWriteEntry>::from([
                     ("AGENT_PLAIN".into(), EnvWriteEntry::Plain { value: "v1".into() }),
                     ("AGENT_UNSET".into(), EnvWriteEntry::Unset),
@@ -983,25 +941,25 @@ pub fn run(seed: u64) -> Result<u64> {
             None,
         )?;
         let snap_after_replace = local_srv.snapshot()?;
-        let dev_meta = snap_after_replace.agent_env("local", "developer");
+        let codex_meta = snap_after_replace.agent_env("local", "codex");
         ensure!(
-            dev_meta.get("AGENT_PLAIN") == Some(&EnvEntryMeta::Plain { value: "v1".into() })
-                && dev_meta.get("AGENT_UNSET") == Some(&EnvEntryMeta::Unset)
+            codex_meta.get("AGENT_PLAIN") == Some(&EnvEntryMeta::Plain { value: "v1".into() })
+                && codex_meta.get("AGENT_UNSET") == Some(&EnvEntryMeta::Unset)
                 && matches!(
-                    dev_meta.get("API_TOKEN"),
+                    codex_meta.get("API_TOKEN"),
                     Some(EnvEntryMeta::Secret {
                         configured: true,
                         ..
                     })
                 ),
-            "replace_profiles clobbered SQLite agent env: {dev_meta:?}"
+            "replace_profiles clobbered SQLite agent env: {codex_meta:?}"
         );
         {
-            let dev_prof = local_srv
+            let codex_prof = local_srv
                 .config()
                 .runtimes
                 .into_iter()
-                .find(|p| p.id == "developer")
+                .find(|p| p.id == "codex")
                 .unwrap();
             let warm_proj = snap_after_replace
                 .projects
@@ -1009,7 +967,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .find(|p| p.id == warm_pid)
                 .unwrap();
             let resolved_after = local_srv.resolve_runtime_env(
-                Some(&dev_prof),
+                Some(&codex_prof),
                 Some(&warm_proj),
                 &BTreeMap::new(),
                 None,
@@ -1018,7 +976,7 @@ pub fn run(seed: u64) -> Result<u64> {
             ensure!(
                 resolved_after.env.get("API_TOKEN").map(String::as_str)
                     == Some(tok_warm_v2.as_str()),
-                "replace_profiles lost rotated developer secret!"
+                "replace_profiles lost rotated codex secret!"
             );
         }
 

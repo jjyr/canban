@@ -120,7 +120,8 @@ pub fn expand_env_templates(
 pub fn validate_definition(
     flow: &WorkflowDefinition,
     columns: &[String],
-    profiles: &[String],
+    bots: &[String],
+    runtimes: &[String],
 ) -> Result<()> {
     ensure!(
         !flow.id.trim().is_empty() && !flow.name.trim().is_empty(),
@@ -177,26 +178,23 @@ pub fn validate_definition(
         }
         match step {
             WorkflowStep::Agent {
-                default_agent,
-                override_agent,
+                bot,
+                runtime,
                 instruction,
                 env,
                 ..
             } => {
                 ensure!(!instruction.trim().is_empty(), "Empty instruction at {id}");
                 ensure!(
-                    !(default_agent.is_some() && override_agent.is_some()),
-                    "Step {id} cannot specify both `default_agent` and `override`"
+                    !(bot.is_some() && runtime.is_some()),
+                    "Step {id} cannot specify both `bot` and `runtime`"
                 );
                 validate_env_map(env, &format!("step {id}"))?;
-                for profile in [default_agent.as_ref(), override_agent.as_ref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    ensure!(
-                        profiles.contains(profile),
-                        "Unknown agent @{profile} at {id}"
-                    );
+                if let Some(b) = bot {
+                    ensure!(bots.contains(b), "Unknown bot @{b} at {id}");
+                }
+                if let Some(rt) = runtime {
+                    ensure!(runtimes.contains(rt), "Unknown runtime '{rt}' at {id}");
                 }
             }
             WorkflowStep::Script {
@@ -275,17 +273,22 @@ pub fn validate_definition(
                 }
             }
             WorkflowStep::Deliver {
-                profile,
+                bot,
+                runtime,
                 batch_size,
                 test_command,
                 rework,
                 ..
             } => {
-                if let Some(profile) = profile {
-                    ensure!(
-                        profiles.contains(profile),
-                        "Unknown agent @{profile} at {id}"
-                    );
+                ensure!(
+                    !(bot.is_some() && runtime.is_some()),
+                    "Step {id} cannot specify both `bot` and `runtime`"
+                );
+                if let Some(b) = bot {
+                    ensure!(bots.contains(b), "Unknown bot @{b} at {id}");
+                }
+                if let Some(rt) = runtime {
+                    ensure!(runtimes.contains(rt), "Unknown runtime '{rt}' at {id}");
                 }
                 ensure!(
                     (1..=50).contains(batch_size),

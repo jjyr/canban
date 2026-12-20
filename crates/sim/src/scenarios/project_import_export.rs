@@ -71,7 +71,6 @@ steps:
   - id: work
     uses: agent
     with:
-      default_agent: developer
       instruction: Work on imported project copy
     next: gate
   - id: gate
@@ -823,10 +822,10 @@ pub fn run(seed: u64) -> Result<u64> {
                 .iter()
                 .find(|c| c.id == cid1_local)
                 .with_context(|| format!("[{host}] missing imported card c1 ({cid1_local})"))?;
+            let imported_c1_json = serde_json::to_value(imported_c1)?;
             ensure!(
-                imported_c1.assignee.as_deref() == Some("developer"),
-                "[{host}] imported card c1 lost assignee=developer: {:?}",
-                imported_c1.assignee
+                imported_c1_json.get("assignee").is_none(),
+                "[{host}] imported card c1 must not carry legacy assignee: {imported_c1_json}"
             );
         }
 
@@ -2752,7 +2751,7 @@ steps:
             }),
             None,
         )?)?;
-        let raw_copy_p5_id = unqualified_entity_id(&copy_p5.id).to_owned();
+        let _raw_copy_p5_id = unqualified_entity_id(&copy_p5.id).to_owned();
         ensure!(copy_p5.workflow.stages.len() == 3);
         let wf_reset = world.client_call(
             "workflow.default.reset",
@@ -2802,23 +2801,22 @@ steps:
                 "host_id": "remote-b",
                 "enabled_agents": ["codex", "agy"],
                 "default_engine": "agy",
-                "default_agent": "developer",
             }),
             None,
         )?;
         ensure!(
-            setup_res["onboarded"] == true && setup_res["default_agent"] == "developer",
+            setup_res["onboarded"] == true
+                && setup_res["default_acp_agent"] == "agy"
+                && setup_res["default_agent"] == "agy",
             "agent.setup mismatch: {setup_res}"
         );
         ensure!(
-            world
-                .client_call(
-                    "config.agents.save",
-                    json!({ "host_id": "remote-b", "op": "delete_profile", "id": "merger" }),
-                    None,
-                )
-                .is_err(),
-            "Built-in @merger cannot be deleted"
+            setup_res["runtimes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|r| r["identity"].as_bool() != Some(true)),
+            "agent.setup must strip legacy role identities: {setup_res}"
         );
         let ob_card = world.client_call(
             "card.create",
@@ -2839,35 +2837,23 @@ steps:
                 .snapshot()?
                 .questions
                 .iter()
-                .any(|q| q.card_id == raw_ob_cid && q.profile_id == "claude"),
-            "Disabled @claude must not queue from prose"
+                .any(|q| q.card_id == raw_ob_cid),
+            "Option 1: comments must not create Question rows"
         );
-        let explicit_disabled_err = world
-            .client_call(
-                "comment.add",
-                json!({ "host_id": "remote-b", "card_id": ob_cid, "body": "Explicit @claude", "mentions": ["claude"] }),
-                Some(&copy_p5.id),
-            )
-            .expect_err("Explicit disabled @claude mention must fail");
-        ensure!(explicit_disabled_err.to_string().contains("disabled"));
-
-        // Custom identity `@qa` survives re-running `agent.setup`.
-        let _ = world.client_call(
-            "config.agents.save",
-            json!({
-                "host_id": "remote-b",
-                "op": "upsert_identity",
-                "id": "qa",
-                "engine": "codex",
-                "role_instruction": "Run edge-case QA checks thoroughly.",
-            }),
-            None,
-        )?;
+        // Switching default ACP runtime via `config.agents.save(op: "set_default")` updates both
+        // `default_acp_agent` and `default_agent`; re-running `agent.setup` respects `default_engine`.
         let _ = world.client_call(
             "config.agents.save",
             json!({ "host_id": "remote-b", "op": "set_default", "default_agent": "codex" }),
             None,
         )?;
+        {
+            let cfg = world.server("remote-b").unwrap().config();
+            ensure!(
+                cfg.default_acp_agent.as_deref() == Some("codex") && cfg.default_agent == "codex",
+                "set_default must update default_acp_agent and default_agent"
+            );
+        }
         let _ = world.client_call(
             "agent.setup",
             json!({ "host_id": "remote-b", "enabled_agents": ["codex", "agy"], "default_engine": "agy" }),
@@ -2875,15 +2861,12 @@ steps:
         )?;
         {
             let cfg = world.server("remote-b").unwrap().config();
-            ensure!(cfg.default_agent == "developer");
-            let qa = cfg
-                .runtimes
-                .iter()
-                .find(|p| p.id == "qa")
-                .context("qa missing")?;
-            ensure!(qa.is_identity() && qa.enabled && qa.command()[0] == "codex");
+            ensure!(
+                cfg.default_acp_agent.as_deref() == Some("agy") && cfg.default_agent == "agy",
+                "agent.setup must set default_acp_agent/default_agent to default_engine"
+            );
         }
-        // Workflow with explicit `profile: null` routes to `default_agent` (`@developer -> agy`)!
+        // Legacy workflow with explicit `profile: null` migrates to schema 15 and runs default runtime (`agy`)!
         let null_prof_proj: Project = serde_json::from_value(world.client_call(
             "project.create",
             json!({
@@ -2913,59 +2896,6 @@ steps:
                 r.card_id.as_deref() == Some(raw_null_prof_cid.as_str()) && r.state == "completed"
             }))
         })?;
-
-        // `project.agents` rejects direct CLI agent & codex orchestrator, applies identity overrides!
-        ensure!(
-            world
-                .client_call(
-                    "project.agents",
-                    json!({
-                        "host_id": "remote-b",
-                        "project_id": copy_p5.id,
-                        "agent_overrides": { "codex": { "model": "gpt-6.1-sol" } },
-                    }),
-                    Some(&copy_p5.id),
-                )
-                .is_err()
-                && world
-                    .client_call(
-                        "project.agents",
-                        json!({
-                            "host_id": "remote-b",
-                            "project_id": copy_p5.id,
-                            "agent_overrides": { "developer": { "agent": "codex", "model": "orchestrator" } },
-                        }),
-                        Some(&copy_p5.id),
-                    )
-                    .is_err(),
-            "Direct CLI agent and codex orchestrator must be rejected in project.agents"
-        );
-        let _ = world.client_call(
-            "project.agents",
-            json!({
-                "host_id": "remote-b",
-                "project_id": copy_p5.id,
-                "agent_overrides": {
-                    "developer": { "agent": "codex", "model": "gpt-5.4", "effort": "high" },
-                    "reviewer": { "model": "gemini-4-carbon-low", "effort": "low" },
-                },
-            }),
-            Some(&copy_p5.id),
-        )?;
-        {
-            let snap = world.server("remote-b").unwrap().snapshot()?;
-            let proj = snap
-                .projects
-                .iter()
-                .find(|p| p.id == raw_copy_p5_id)
-                .context("copy_p5 missing after project.agents")?;
-            ensure!(
-                proj.agent_overrides.contains_key("developer")
-                    && proj.agent_overrides.contains_key("reviewer"),
-                "project.agents overrides not persisted: {:?}",
-                proj.agent_overrides
-            );
-        }
 
         // `set_profile_options`: model/effort inheritance, orchestrator mode, custom argv + reset!
         let _ = world.client_call(
@@ -3012,27 +2942,13 @@ steps:
             None,
         )?;
         {
-            {
-                let cfg = world.server("remote-b").unwrap().config();
-                let rev = cfg.runtimes.iter().find(|p| p.id == "reviewer").unwrap();
-                ensure!(
-                    rev.command()[0] == "/bin/agy-modified"
-                        && rev.resume_command()[0] == "/bin/agy-modified"
-                        && rev.model.as_deref() == Some("orchestrator"),
-                    "agy options & custom argv must propagate to reviewer identity"
-                );
-            }
-            let cat_after_agy =
-                world.client_call("agent.catalog", json!({ "host_id": "remote-b" }), None)?;
-            let raw_rev = cat_after_agy["raw_profiles"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|p| p["id"] == "reviewer")
-                .context("raw reviewer profile missing")?;
+            let cfg = world.server("remote-b").unwrap().config();
+            let agy = cfg.runtimes.iter().find(|p| p.id == "agy").unwrap();
             ensure!(
-                raw_rev.get("model").is_none() || raw_rev["model"].is_null(),
-                "Inherited engine model must not persist as explicit identity override: {raw_rev}"
+                agy.command()[0] == "/bin/agy-modified"
+                    && agy.resume_command()[0] == "/bin/agy-modified"
+                    && agy.model.as_deref() == Some("orchestrator"),
+                "agy options & custom argv must persist on agy runtime"
             );
         }
         let _ = world.client_call(

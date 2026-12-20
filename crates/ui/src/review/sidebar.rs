@@ -1572,8 +1572,9 @@ pub fn render_card_delivery_banner(ui: Ui) -> impl IntoElement {
             None
         };
         let default_prof = if c.active() && !c.resolved() && active_review.is_none() {
+            let _ = ui.snapshot.with(|s| s.default_acp_agent.clone());
             let _ = ui.default_agent.get();
-            crate::sessions::default_review_profile(ui)
+            crate::sessions::default_profile(ui)
         } else {
             String::new()
         };
@@ -1786,7 +1787,19 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
                                 )
                             })
                             .unwrap_or_default();
-                        format!("@{prof} reviewing{elapsed}")
+                        let review_actor =
+                            if prof.is_empty() || canban_types::is_legacy_role_id(&prof) {
+                                None
+                            } else {
+                                let lbl = ui.bots.with(|bots| {
+                                    crate::sessions::bot_or_runtime_label(bots, &prof)
+                                });
+                                (lbl != "Task Agent").then_some(lbl)
+                            };
+                        match review_actor {
+                            Some(lbl) => format!("{lbl} reviewing{elapsed}"),
+                            None => format!("Reviewing{elapsed}"),
+                        }
                     })
                     .text_size(px(11.5))
                     .text_color(ACCENT),
@@ -1794,14 +1807,26 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
         );
     } else if c.active() && !c.resolved() {
         let cid_quick = c.id.clone();
-        let default_prof = model.default_prof;
+        let default_label = if model.default_prof.is_empty()
+            || canban_types::is_legacy_role_id(&model.default_prof)
+        {
+            None
+        } else {
+            Some(crate::sessions::runtime_display_label(&model.default_prof))
+        };
         right_controls = right_controls.child(
             compact_action(
                 move || {
                     if ui.is_method_pending("review.run_agent") {
-                        format!("Starting @{default_prof}…")
+                        match &default_label {
+                            Some(lbl) => format!("Starting {lbl}…"),
+                            None => "Starting…".to_owned(),
+                        }
                     } else {
-                        format!("Ask @{default_prof}")
+                        match &default_label {
+                            Some(lbl) => format!("Ask {lbl}"),
+                            None => "Ask Agent".to_owned(),
+                        }
                     }
                 },
                 Variant::Secondary,

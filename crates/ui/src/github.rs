@@ -380,7 +380,6 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
                 !draft.get().title.trim().is_empty()
             }
     });
-    let instructions_suppressed = signal(Vec::<String>::new());
     // Button, command help and keyboard all dispatch the same scoped form intent.
     let seen_submit = stored(ui.card_submit.get_untracked());
     effect(move || {
@@ -396,29 +395,11 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         let d = draft.get_untracked();
         let is_github = kind.get_untracked() != "local";
         let submit_project = target.get_untracked();
-        let profiles = ui.runtimes.get_untracked();
         let mut params = if is_github {
-            let mentions = crate::runtimes::active_recipients_with_assignee(
-                &[&d.instructions],
-                &[],
-                d.assignee.as_deref(),
-                &instructions_suppressed.get_untracked(),
-                &profiles,
-            );
-            json!({"project_id":submit_project,"number":d.selected_issue.as_ref().map(|r|&r["issue"]["number"]),"source_generation":d.selected_issue.as_ref().map(|r|&r["source_generation"]),"instructions":d.instructions,"kind":kind.get_untracked(),"mentions":mentions})
+            json!({"project_id":submit_project,"number":d.selected_issue.as_ref().map(|r|&r["issue"]["number"]),"source_generation":d.selected_issue.as_ref().map(|r|&r["source_generation"]),"instructions":d.instructions,"kind":kind.get_untracked()})
         } else {
-            let mentions = crate::runtimes::active_recipients_with_assignee(
-                &[&d.title, &d.body],
-                &d.recipients,
-                d.assignee.as_deref(),
-                &d.suppressed_recipients,
-                &profiles,
-            );
-            json!({"project_id":submit_project,"title":d.title,"body":d.body,"mentions":mentions})
+            json!({"project_id":submit_project,"title":d.title,"body":d.body})
         };
-        if let Some(assignee) = d.assignee.as_deref() {
-            params["assignee"] = json!(assignee);
-        }
         params["request_key"] = json!(format!(
             "{}:{}",
             submit_key,
@@ -441,22 +422,14 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
                             ui.drafts
                                 .with(|m| m.get(&key).cloned().unwrap_or(d.clone()))
                         });
-                        if latest.assignee == d.assignee {
-                            latest.assignee = None;
-                        }
                         if is_github {
                             if latest.instructions == d.instructions {
                                 latest.instructions.clear();
-                                instructions_suppressed.try_set(Vec::new());
                             }
                             if latest.selected_issue == d.selected_issue {
                                 latest.selected_issue = None;
                             }
                         } else {
-                            if latest.title == d.title && latest.body == d.body {
-                                latest.recipients.clear();
-                                latest.suppressed_recipients.clear();
-                            }
                             if latest.title == d.title {
                                 latest.title.clear();
                             }
@@ -499,45 +472,8 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
             instructions.set(value);
         }
     });
-    effect(move || {
-        let profiles = ui.runtimes.get();
-        let t = local_title.get();
-        let b = local.get();
-        let assigned = draft.with(|d| d.assignee.clone());
-        let cur = draft.with_untracked(|d| d.suppressed_recipients.clone());
-        if cur.is_empty() {
-            return;
-        }
-        let assigned_slice: Vec<String> = assigned.into_iter().collect();
-        let present =
-            crate::runtimes::active_recipients(&[&t, &b], &assigned_slice, &[], &profiles);
-        let next: Vec<String> = cur.into_iter().filter(|id| present.contains(id)).collect();
-        if next != draft.with_untracked(|d| d.suppressed_recipients.clone()) {
-            draft.update(|d| d.suppressed_recipients = next);
-        }
-    });
-    effect(move || {
-        let profiles = ui.runtimes.get();
-        let text = instructions.get();
-        let assigned = draft.with(|d| d.assignee.clone());
-        let cur = instructions_suppressed.get_untracked();
-        if cur.is_empty() {
-            return;
-        }
-        let assigned_slice: Vec<String> = assigned.into_iter().collect();
-        let present = crate::runtimes::active_recipients(&[&text], &assigned_slice, &[], &profiles);
-        let next: Vec<String> = cur.into_iter().filter(|id| present.contains(id)).collect();
-        if next != instructions_suppressed.get_untracked() {
-            instructions_suppressed.set(next);
-        }
-    });
     let height = signal(280.);
     let active = computed(move || ui.page.get() == "new-card");
-    let on_local_mention: std::rc::Rc<dyn Fn(String)> = std::rc::Rc::new(move |id| {
-        draft.update(|d| {
-            d.suppressed_recipients.retain(|p| p != &id);
-        });
-    });
     let (title_editor, title_view) = crate::editor::title(
         ui,
         local_title,
@@ -546,7 +482,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         true,
         || false,
         move || ui.card_submit.update(|n| *n += 1),
-        Some(on_local_mention.clone()),
+        None,
     );
     let (local_editor, local_view) = crate::editor::body_with_mentions(
         ui,
@@ -555,7 +491,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         computed(move || active.get() && kind.get() == "local"),
         height,
         move || ui.card_submit.update(|n| *n += 1),
-        Some(on_local_mention),
+        None,
     );
     let (instructions_editor, instructions_view) = crate::editor::body_with_mentions(
         ui,
@@ -564,9 +500,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         computed(move || active.get() && kind.get() != "local"),
         height,
         move || ui.card_submit.update(|n| *n += 1),
-        Some(std::rc::Rc::new(move |id| {
-            instructions_suppressed.update(|list| list.retain(|p| p != &id));
-        })),
+        None,
     );
     effect(move || {
         if !active.get() {
@@ -612,46 +546,24 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
                     .p_3()
                     .gap_3()
                     .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                action(
-                                    move || {
-                                        format!(
-                                            "Project: {} ▾",
-                                            ui.snapshot.with(|s| s
-                                                .projects
-                                                .iter()
-                                                .find(|p| p.id == target.get())
-                                                .map(|p| p.name.clone())
-                                                .unwrap_or_else(|| "Choose Project".into()))
-                                        )
-                                    },
-                                    Variant::Secondary,
-                                    move |_| crate::utilities::open(ui, "card-project"),
-                                )
-                                .accessibility_label(|| Some("Choose target Project".into())),
-                            )
-                            .child(crate::components::assignee_picker::draft_assignee_picker(
-                                ui,
-                                computed(move || target.get()),
-                                computed(move || draft.with(|d| d.assignee.clone())),
-                                move |next| match next {
-                                    Some(pid) => {
-                                        let retain = pid.clone();
-                                        draft.update(|d| {
-                                            d.assignee = Some(pid);
-                                            d.suppressed_recipients.retain(|x| x != &retain);
-                                        });
-                                        instructions_suppressed
-                                            .update(|list| list.retain(|x| x != &retain));
-                                    }
-                                    None => draft.update(|d| d.assignee = None),
+                        view().flex_row().flex_wrap().items_center().gap_2().child(
+                            action(
+                                move || {
+                                    format!(
+                                        "Project: {} ▾",
+                                        ui.snapshot.with(|s| s
+                                            .projects
+                                            .iter()
+                                            .find(|p| p.id == target.get())
+                                            .map(|p| p.name.clone())
+                                            .unwrap_or_else(|| "Choose Project".into()))
+                                    )
                                 },
-                            )),
+                                Variant::Secondary,
+                                move |_| crate::utilities::open(ui, "card-project"),
+                            )
+                            .accessibility_label(|| Some("Choose target Project".into())),
+                        ),
                     )
                     .child(
                         segmented()
@@ -686,43 +598,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
                             .style_when(move || kind.get() != "local", |s| s.hidden())
                             .accessibility_elements_hidden(move || kind.get() != "local")
                             .child(title_view)
-                            .child(local_view)
-                            .child(when(
-                                move || {
-                                    let profiles = ui.runtimes.get();
-                                    let d = draft.get();
-                                    !crate::runtimes::active_recipients_with_assignee(
-                                        &[&d.title, &d.body],
-                                        &d.recipients,
-                                        d.assignee.as_deref(),
-                                        &d.suppressed_recipients,
-                                        &profiles,
-                                    )
-                                    .is_empty()
-                                },
-                                move || {
-                                    crate::editor::recipient_chips_with_assignee(
-                                        ui,
-                                        vec![local_title, local],
-                                        move || draft.with(|d| d.recipients.clone()),
-                                        move || draft.with(|d| d.assignee.clone()),
-                                        move || draft.with(|d| d.suppressed_recipients.clone()),
-                                        move |id, still_in_prose| {
-                                            let is_assignee =
-                                                draft.get_untracked().assignee.as_deref()
-                                                    == Some(id.as_str());
-                                            draft.update(|d| {
-                                                d.recipients.retain(|p| p != &id);
-                                                if (still_in_prose || is_assignee)
-                                                    && !d.suppressed_recipients.contains(&id)
-                                                {
-                                                    d.suppressed_recipients.push(id);
-                                                }
-                                            });
-                                        },
-                                    )
-                                },
-                            )),
+                            .child(local_view),
                     )
                     .child(
                         view()
@@ -832,43 +708,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
                                     .into_element()
                             }))
                             .child(muted("Additional instructions · local to Canban"))
-                            .child(instructions_view)
-                            .child(when(
-                                move || {
-                                    let profiles = ui.runtimes.get();
-                                    let text = instructions.get();
-                                    let assigned = draft.with(|d| d.assignee.clone());
-                                    !crate::runtimes::active_recipients_with_assignee(
-                                        &[&text],
-                                        &[],
-                                        assigned.as_deref(),
-                                        &instructions_suppressed.get(),
-                                        &profiles,
-                                    )
-                                    .is_empty()
-                                },
-                                move || {
-                                    crate::editor::recipient_chips_with_assignee(
-                                        ui,
-                                        vec![instructions],
-                                        Vec::new,
-                                        move || draft.with(|d| d.assignee.clone()),
-                                        move || instructions_suppressed.get(),
-                                        move |id, still_in_prose| {
-                                            let is_assignee =
-                                                draft.get_untracked().assignee.as_deref()
-                                                    == Some(id.as_str());
-                                            if still_in_prose || is_assignee {
-                                                instructions_suppressed.update(|list| {
-                                                    if !list.contains(&id) {
-                                                        list.push(id);
-                                                    }
-                                                });
-                                            }
-                                        },
-                                    )
-                                },
-                            )),
+                            .child(instructions_view),
                     )
                     .child(crate::editor::draft_status(ui, key.clone(), draft))
                     .child(when(

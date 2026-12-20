@@ -85,20 +85,12 @@ impl MutationKind {
     }
 }
 
-fn is_false(v: &bool) -> bool {
-    !*v
-}
-
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateBase {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub has_assignee: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub assignee: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -551,12 +543,6 @@ impl Outbox {
                     create.sent_params["body"] = Value::String(body.to_owned());
                 }
             }
-            if let Some(assignee) = mutation.params.get("assignee") {
-                create.params["assignee"] = assignee.clone();
-                if !create.sent_params.is_null() {
-                    create.sent_params["assignee"] = assignee.clone();
-                }
-            }
             let updated = create.clone();
             save_or_rollback(self)?;
             return Ok((updated, true));
@@ -650,5 +636,21 @@ mod tests {
             ))
             .unwrap_err();
         assert!(err.to_string().contains("Offline queue is full"));
+
+        // Legacy persisted UpdateBase JSON with assignee/has_assignee still deserializes cleanly.
+        let legacy_base: UpdateBase = serde_json::from_value(json!({
+            "title": "Old",
+            "body": "Body",
+            "has_assignee": true,
+            "assignee": "developer"
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_base,
+            UpdateBase {
+                title: Some("Old".into()),
+                body: Some("Body".into()),
+            }
+        );
     }
 }

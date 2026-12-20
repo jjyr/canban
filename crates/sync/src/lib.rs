@@ -52,7 +52,6 @@ pub fn classify_remote_mutation(method: &str, params: &Value) -> QueueDecision {
                         | "revision"
                         | "title"
                         | "body"
-                        | "assignee"
                         | "view"
                         | "fields"
                         | "request_key"
@@ -309,17 +308,7 @@ pub fn build_update_base(snapshot: &Snapshot, card_id: &str, params: &Value) -> 
     } else {
         None
     };
-    let (has_assignee, assignee) = if params.get("assignee").is_some() {
-        (true, card.and_then(|c| c.assignee.clone()))
-    } else {
-        (false, None)
-    };
-    UpdateBase {
-        title,
-        body,
-        has_assignee,
-        assignee,
-    }
+    UpdateBase { title, body }
 }
 
 /// Whether `method` responses are stored in and served from the per-host bounded read cache.

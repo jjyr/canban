@@ -85,7 +85,7 @@ fn body_with_mentions_focused(
             .source(
                 text,
                 "Task description",
-                "Describe the task in Markdown… @Agent, #Task or #tag",
+                "Describe the task in Markdown… @Bot, #Task or #tag",
             )
             .auto_focus(should_auto_focus),
         text,
@@ -130,7 +130,7 @@ pub fn title(
         .line_source(
             text,
             "Card title",
-            "Task title · @Agent, #Task or #tag",
+            "Task title · @Bot, #Task or #tag",
             move || disabled_src(),
         )
         .auto_focus(should_auto_focus);
@@ -153,65 +153,6 @@ pub fn title(
     )
 }
 
-pub fn recipient_chips_with_assignee(
-    ui: Ui,
-    sources: Vec<Signal<String>>,
-    explicit: impl Fn() -> Vec<String> + 'static,
-    assignee: impl Fn() -> Option<String> + 'static,
-    suppressed: impl Fn() -> Vec<String> + 'static,
-    on_dismiss: impl Fn(String, bool) + 'static,
-) -> impl IntoElement {
-    let on_dismiss = std::rc::Rc::new(on_dismiss);
-    dynamic(move || {
-        let targets = ui.mention_targets();
-        let texts: Vec<String> = sources.iter().map(|s| s.get()).collect();
-        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        let assigned = assignee();
-        let exp = explicit();
-        let sup = suppressed();
-        let has_explicit =
-            !crate::runtimes::active_recipients(&refs, &exp, &[], &targets).is_empty();
-        let recipients = crate::runtimes::active_recipients_with_assignee(
-            &refs,
-            &exp,
-            assigned.as_deref(),
-            &sup,
-            &targets,
-        );
-        view().flex_row().flex_wrap().gap_1().children(
-            recipients
-                .into_iter()
-                .map(|id| {
-                    let sources = sources.clone();
-                    let on_dismiss = on_dismiss.clone();
-                    let is_auto_assignee =
-                        !has_explicit && assigned.as_deref() == Some(id.as_str());
-                    let chip_label = if is_auto_assignee {
-                        format!("@{id} (assigned) ×")
-                    } else {
-                        format!("@{id} ×")
-                    };
-                    action(chip_label, Variant::Quiet, move |_| {
-                        let targets = ui.mention_targets_untracked();
-                        let mut still_in_prose = false;
-                        for src in &sources {
-                            let cur = src.get_untracked();
-                            let updated = crate::runtimes::remove_address(&cur, &id, &targets);
-                            if updated != cur {
-                                src.set(updated.clone());
-                            }
-                            if crate::runtimes::addressed(&updated, &targets).contains(&id) {
-                                still_in_prose = true;
-                            }
-                        }
-                        on_dismiss(id.clone(), still_in_prose);
-                    })
-                    .into_element()
-                })
-                .collect::<Vec<_>>(),
-        )
-    })
-}
 pub fn reader(ui: Ui, body: impl Fn() -> String + 'static) -> nsh_base::TextViewElement {
     crate::links::reader(ui, body)
 }

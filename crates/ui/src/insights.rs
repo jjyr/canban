@@ -2505,7 +2505,8 @@ fn render_agents(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                 let title = if p.profile_id == "manual" {
                     "Manual".to_owned()
                 } else {
-                    format!("@{}", p.profile_id)
+                    ui.bots
+                        .with(|bots| crate::sessions::bot_or_runtime_label(bots, &p.profile_id))
                 };
                 let avg_task_ms = p.avg_exec_ms.or_else(|| {
                     (p.total_runs > 0 && p.working_ms > 0)

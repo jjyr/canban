@@ -337,7 +337,7 @@ pub(super) fn post_bot_message_db(
         client_request_key,
         sender_kind: ChatSenderKind::Bot,
         sender_id: bot.id,
-        profile_id: Some(bot.profile_id),
+        profile_id: None,
         external_sender: None,
         parts,
         status: ChatMessageStatus::Completed,
@@ -382,7 +382,7 @@ pub(super) fn create_bot_ask_action_db(
         client_request_key,
         sender_kind: ChatSenderKind::Bot,
         sender_id: bot.id.clone(),
-        profile_id: Some(bot.profile_id.clone()),
+        profile_id: None,
         external_sender: None,
         parts: vec![ChatContentPart::ActionCard(ActionCard {
             action_id: action_id.clone(),
@@ -720,8 +720,8 @@ impl AppServer {
                     continue;
                 };
                 let Some(WorkflowStep::Agent {
-                    default_agent,
-                    override_agent,
+                    bot: step_bot,
+                    runtime: step_runtime,
                     instruction: step_instruction,
                     ..
                 }) = run.definition.steps.get(&step_key).cloned()
@@ -747,19 +747,53 @@ impl AppServer {
                     .as_deref()
                     .and_then(|cid| db.get::<Card>(cid).ok());
                 let pending_agent = run.inputs.get("pending_agent");
-                let bot_ref_owned = pending_agent
-                    .and_then(|v| v.get("bot_ref"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-                    .or(override_agent)
-                    .or_else(|| card.as_ref().and_then(|c| c.assignee.clone()))
-                    .or(default_agent)
-                    .or_else(|| {
+                let clean_opt = |s: Option<&str>| {
+                    s.map(str::trim)
+                        .map(|v| v.trim_start_matches('@'))
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                };
+                let pending_bot = clean_opt(
+                    pending_agent
+                        .and_then(|v| v.get("bot"))
+                        .and_then(Value::as_str),
+                );
+                let pending_runtime = clean_opt(
+                    pending_agent
+                        .and_then(|v| v.get("runtime"))
+                        .and_then(Value::as_str),
+                );
+                let (target_bot_raw, target_runtime_raw) =
+                    if pending_bot.is_some() || pending_runtime.is_some() {
+                        (pending_bot, pending_runtime)
+                    } else if step_bot.is_some() || step_runtime.is_some() {
+                        (
+                            clean_opt(step_bot.as_deref()),
+                            clean_opt(step_runtime.as_deref()),
+                        )
+                    } else if let Some(legacy) = clean_opt(
                         pending_agent
-                            .and_then(|v| v.get("profile"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    });
+                            .and_then(|v| v.get("bot_ref"))
+                            .and_then(Value::as_str),
+                    )
+                    .or_else(|| {
+                        clean_opt(
+                            pending_agent
+                                .and_then(|v| v.get("profile"))
+                                .and_then(Value::as_str),
+                        )
+                    }) {
+                        if let Some(bot) = crate::sessions::find_bot_by_target(db, &legacy)
+                            .ok()
+                            .flatten()
+                        {
+                            (Some(bot.id), None)
+                        } else {
+                            canban_types::classify_legacy_target(&legacy)
+                        }
+                    } else {
+                        (None, None)
+                    };
                 let raw_instruction = pending_agent
                     .and_then(|v| v.get("instruction"))
                     .and_then(Value::as_str)
@@ -789,24 +823,28 @@ impl AppServer {
                         {
                             continue;
                         }
-                        let matched_bot = bot_ref_owned.as_deref().and_then(|raw| {
-                            crate::sessions::find_bot_by_target(db, raw).ok().flatten()
-                        });
-                        if let Some(ref bot) = matched_bot
-                            && !bot.enabled
+                        let (bot_id_opt, profile_id_opt) = if let Some(ref raw_bot) = target_bot_raw
                         {
-                            anyhow::bail!("Bot '{}' is disabled", bot.name);
-                        }
-                        if matched_bot.is_none()
-                            && let Some(raw) = bot_ref_owned
-                                .as_deref()
-                                .map(|s| s.trim().trim_start_matches('@'))
-                                .filter(|s| !s.is_empty())
-                            && let Some(disabled_rt) =
-                                config.runtimes.iter().find(|r| r.id == raw && !r.enabled)
-                        {
-                            anyhow::bail!("Runtime '{}' is disabled", disabled_rt.id);
-                        }
+                            let bot = crate::sessions::find_bot_by_target(db, raw_bot)?
+                                .with_context(|| format!("Bot not found: {raw_bot}"))?;
+                            ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+                            (Some(bot.id), None)
+                        } else if let Some(ref raw_rt) = target_runtime_raw {
+                            if canban_types::is_legacy_role_id(raw_rt) {
+                                (None, None)
+                            } else {
+                                if let Some(disabled_rt) = config
+                                    .runtimes
+                                    .iter()
+                                    .find(|r| r.id == *raw_rt && !r.is_identity() && !r.enabled)
+                                {
+                                    anyhow::bail!("Runtime '{}' is disabled", disabled_rt.id);
+                                }
+                                (None, Some(raw_rt.clone()))
+                            }
+                        } else {
+                            (None, None)
+                        };
                         if db.get_chat_thread(&card_thread_id)?.is_none() {
                             let created = canban_bots::ChatThread {
                                 id: card_thread_id.clone(),
@@ -831,16 +869,6 @@ impl AppServer {
                             };
                             db.save_chat_thread(&created)?;
                         }
-                        let bot_id_opt = matched_bot.as_ref().map(|b| b.id.clone());
-                        let profile_id_opt = if bot_id_opt.is_some() {
-                            None
-                        } else {
-                            bot_ref_owned
-                                .as_deref()
-                                .map(|s| s.trim().trim_start_matches('@'))
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                        };
                         let retry_attempt = run
                             .inputs
                             .get("bot_retry_attempt")
@@ -873,34 +901,33 @@ impl AppServer {
                         let (saved, created) = db.append_chat_message(&msg)?;
                         (bot_id_opt, profile_id_opt, card_thread_id, saved, created)
                     } else {
-                        let clean_target = bot_ref_owned
-                            .as_deref()
-                            .map(|s| s.trim().trim_start_matches('@'))
-                            .filter(|s| !s.is_empty());
-                        let matched_bot = clean_target.and_then(|raw| {
-                            crate::sessions::find_bot_by_target(db, raw).ok().flatten()
-                        });
-                        if let Some(ref bot) = matched_bot
-                            && !bot.enabled
+                        let matched_bot = if let Some(ref raw_bot) = target_bot_raw {
+                            let bot = crate::sessions::find_bot_by_target(db, raw_bot)?
+                                .with_context(|| format!("Bot not found: {raw_bot}"))?;
+                            ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+                            Some(bot)
+                        } else {
+                            None
+                        };
+                        let role_free_runtime_id = if matched_bot.is_none()
+                            && let Some(ref raw_rt) = target_runtime_raw
+                            && !canban_types::is_legacy_role_id(raw_rt)
                         {
-                            anyhow::bail!("Bot '{}' is disabled", bot.name);
-                        }
-                        let role_free_runtime_id = if matched_bot.is_none() {
-                            if let Some(raw) = clean_target {
-                                if let Some(rt) = config.runtimes.iter().find(|r| r.id == raw) {
-                                    ensure!(rt.enabled, "Runtime '{}' is disabled", rt.id);
-                                    Some(rt.id.clone())
-                                } else if canban_runtimes::resolve_engine(
-                                    &config,
-                                    raw,
-                                    Some(&self.home),
-                                )
-                                .is_ok()
-                                {
-                                    Some(raw.to_owned())
-                                } else {
-                                    None
-                                }
+                            if let Some(rt) = config
+                                .runtimes
+                                .iter()
+                                .find(|r| r.id == *raw_rt && !r.is_identity())
+                            {
+                                ensure!(rt.enabled, "Runtime '{}' is disabled", rt.id);
+                                Some(rt.id.clone())
+                            } else if canban_runtimes::resolve_engine(
+                                &config,
+                                raw_rt,
+                                Some(&self.home),
+                            )
+                            .is_ok()
+                            {
+                                Some(raw_rt.clone())
                             } else {
                                 None
                             }
@@ -936,23 +963,44 @@ impl AppServer {
                         } else {
                             format!("wf:{}:agent:{}:{}", run.id, step_key, run.visit)
                         };
-                        let saved = post_bot_message_db(
-                            db,
-                            self.id_gen.as_ref(),
-                            Some(bot.id.as_str()),
-                            Some(run.project_id.as_str()),
-                            None,
-                            Some(&title),
-                            &prompt_text,
-                            None,
-                            resource_ref,
-                            Some(bot_req_key),
-                            now_ms,
-                        )?;
                         if let Some(rt_id) = role_free_runtime_id {
-                            (None, Some(rt_id), thread.id, saved, true)
+                            let msg = ChatMessage {
+                                id: self.id_gen.next_id(),
+                                thread_id: thread.id.clone(),
+                                sequence: 0,
+                                client_request_key: Some(bot_req_key),
+                                sender_kind: canban_bots::ChatSenderKind::System,
+                                sender_id: format!("workflow:{}", run.id),
+                                profile_id: Some(rt_id.clone()),
+                                external_sender: None,
+                                parts: vec![canban_bots::ChatContentPart::Text {
+                                    text: prompt_text.clone(),
+                                }],
+                                status: canban_bots::ChatMessageStatus::Completed,
+                                created_at: now_ms,
+                                updated_at: now_ms,
+                            };
+                            let (saved, created) = db.append_chat_message(&msg)?;
+                            (None, Some(rt_id), thread.id, saved, created)
                         } else {
-                            (Some(bot.id), None, thread.id, saved, true)
+                            let saved = post_bot_message_db(
+                                db,
+                                self.id_gen.as_ref(),
+                                Some(bot.id.as_str()),
+                                Some(run.project_id.as_str()),
+                                None,
+                                Some(&title),
+                                &prompt_text,
+                                None,
+                                resource_ref,
+                                Some(bot_req_key),
+                                now_ms,
+                            )?;
+                            if let Some(explicit_bot) = matched_bot {
+                                (Some(explicit_bot.id), None, thread.id, saved, true)
+                            } else {
+                                (None, None, thread.id, saved, true)
+                            }
                         }
                     };
 
@@ -1239,14 +1287,14 @@ impl AppServer {
                     "workflow.sources":{"project_id":"Project ID or `__global`"},
                     "workflow.check / workflow.apply":{"project_id":"Project ID or `__global`","revision":"collection revision from workflow.sources","sources":[{"filename":"name.yaml","source":"original YAML"}]},
                     "workflow.prompt":{"project_id":"Project ID or `__global`"},
-                    "configuration.open":{"project_id":"Project ID or `__global`","profile_id":"optional Runtime or Bot ID; defaults to config.default_agent","prompt":"optional reviewed Prompt","fresh":"explicit new conversation","auto_fresh":"start fresh when an ended session lacks exact resume"}
+                    "configuration.open":{"project_id":"Project ID or `__global`","runtime_id":"optional Runtime ID; defaults to host default_acp_agent","prompt":"optional reviewed Prompt","fresh":"explicit new conversation","auto_fresh":"start fresh when an ended session lacks exact resume"}
                 });
                 let step_types = json!({
-                    "agent":{"default_agent":"optional Runtime or Bot ID; Card.assignee runs first when assigned and falls back to default_agent -> global default_agent (mutually exclusive with override)","override":"optional Runtime or Bot ID; always runs this Runtime or Bot and ignores Card.assignee (mutually exclusive with default_agent)","instruction":"optional string; uses built-in role/step default prompt when omitted","env":"optional { KEY: VALUE } map layered after workflow env and $CANBAN_ENV","next":"optional step ID"},
+                    "agent":{"bot":"optional Bot slug/ID (mutually exclusive with runtime)","runtime":"optional direct Runtime ID (mutually exclusive with bot); when both are omitted, uses the thread or host default ACP runtime","instruction":"optional string; uses built-in step default prompt when omitted","env":"optional { KEY: VALUE } map layered after workflow env and $CANBAN_ENV","next":"optional step ID"},
                     "script":{"run":"command or multi-line script body (either top-level `run:` shorthand or `uses: script` + `with.run`)","shell":"optional interpreter (default bash with -eo pipefail, fallback sh -e; supports zsh, python3, etc.)","working_directory":"optional relative path inside the Card worktree (or Project dir)","timeout_minutes":"optional integer timeout in minutes (default 60)","timeout_seconds":"optional integer timeout in seconds","continue_on_error":"optional boolean, default false; proceed even on non-zero exit","on_failure":"optional target step ID jumped to ONCE on first failure (carries exit code and log tail in rework feedback); second consecutive failure pauses for human action","env":"optional { KEY: VALUE } map layered on top of workflow env and $CANBAN_ENV","outputs":"writes KEY=VALUE pairs or multiline delimiters to $CANBAN_OUTPUT (stored at outputs.<step_id>.<key>) and $CANBAN_ENV (shared with subsequent script & agent steps)","next":"optional step ID"},
                     "card.move":{"column":"column ID, or $next for the column after the step's stage","next":"optional step ID or $entry"},
                     "approval":{"title":"string","next":"optional step ID","rework":"optional step ID"},
-                    "deliver":{"profile":"optional Runtime or Bot ID for automatic merge-conflict / batch-failure resolution (defaults to @merger when enabled)","target_branch":"optional target branch","strategy":"optional: rebase (default) | squash | merge","sync_upstream":"optional boolean, default true (false merges locally without pushing upstream)","batch_size":"optional integer 1..50, default 5; combines up to N queued Cards into one integration + test + push batch","test_command":"optional non-empty shell command executed once per integrated batch before fast-forward and push","max_conflict_attempts":"optional integer, default 3; merge conflicts or failed batch checks automatically route to @merger (or deliver.with.profile) up to this many times per run, then pause for a human; 0 disables","next":"optional step ID","rework":"optional step ID (human Request changes target)"},
+                    "deliver":{"bot":"optional Bot slug/ID for automatic merge-conflict / batch-failure resolution (mutually exclusive with runtime)","runtime":"optional direct Runtime ID for automatic merge-conflict / batch-failure resolution (mutually exclusive with bot); defaults to host default ACP runtime","target_branch":"optional target branch","strategy":"optional: rebase (default) | squash | merge","sync_upstream":"optional boolean, default true (false merges locally without pushing upstream)","batch_size":"optional integer 1..50, default 5; combines up to N queued Cards into one integration + test + push batch","test_command":"optional non-empty shell command executed once per integrated batch before fast-forward and push","max_conflict_attempts":"optional integer, default 3; merge conflicts or failed batch checks automatically route to the configured Bot, Runtime, or host default ACP runtime up to this many times per run, then pause for a human; 0 disables","next":"optional step ID","rework":"optional step ID (human Request changes target)"},
                     "admit":{"agent_slot":"optional boolean, default true; wait for a free automatic Agent slot (scheduler.max_agents)","max_ready":"optional integer 1..100; at most this many Cards that passed this gate may remain in its column","next":"optional step ID","note":"waiting runs are admitted in Board order within their column"},
                     "condition":{"pointer":"JSON pointer into inputs/outputs/card (e.g. /card/source_trust or /outputs/<step_id>/<key>)","equals":"JSON value (e.g. external_pr | collaborator | local)","then":"step ID","otherwise":"step ID"},
                     "notify":{"message":"string","next":"optional step ID"},
@@ -1271,7 +1319,7 @@ impl AppServer {
                     "workflow.stop":{"run_id":"WorkflowRun ID"},
                     "schedule.list":{"project_id":"optional Project ID or `__global`"},
                     "schedule.runs":{"project_id":"optional Project ID or `__global`","schedule_id":"optional ScheduleState ID","limit":"optional 1..200"},
-                    "schedule.create":{"scope":"optional: global | project (default global if project_id omitted)","project_id":"Project ID or `__global`","name":"string","cron":"5-field cron or preset","timezone":"optional timezone","overlap":"optional: skip | queue | allow","mode":"script | script_agent | agent | card","script":"script body (for script modes)","shell":"optional shell","working_directory":"optional relative working dir","profile_id":"optional Agent profile","instruction":"optional Agent instruction","card_column":"optional Card column","card_title":"optional Card title template","card_body":"optional Card body template","enabled":"optional bool","request_key":"optional idempotency key"},
+                    "schedule.create":{"scope":"optional: global | project (default global if project_id omitted)","project_id":"Project ID or `__global`","name":"string","cron":"5-field cron or preset","timezone":"optional timezone","overlap":"optional: skip | queue | allow","mode":"script | script_agent | agent | card","script":"script body (for script modes)","shell":"optional shell","working_directory":"optional relative working dir","bot_id":"optional Bot slug/ID","runtime_id":"optional direct Runtime ID","instruction":"optional Agent instruction","card_column":"optional Card column","card_title":"optional Card title template","card_body":"optional Card body template","enabled":"optional bool","request_key":"optional idempotency key"},
                     "schedule.trigger":{"schedule_id":"ScheduleState ID (or project_id + filename/workflow_id + rule_id)","request_key":"optional idempotency key"},
                     "schedule.toggle":{"schedule_id":"ScheduleState ID (or project_id + filename + rule_id)","enabled":"boolean","request_key":"optional idempotency key"},
                     "schedule.delete":{"schedule_id":"ScheduleState ID (or project_id + filename + rule_id)","request_key":"optional idempotency key"},

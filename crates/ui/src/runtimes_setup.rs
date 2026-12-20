@@ -358,99 +358,6 @@ fn apply_op_to_catalog(cat: &mut Value, payload: &Value, resolved_cfg: Option<&C
                 }
             }
         }
-        "upsert_identity" => {
-            if let Some(id) = payload["id"]
-                .as_str()
-                .map(|s| s.trim().trim_start_matches('@'))
-                .filter(|s| !s.is_empty())
-                && let Some(arr) = cat["raw_profiles"].as_array_mut()
-            {
-                let engine = trim_non_empty(payload.get("engine"));
-                let item =
-                    if let Some(existing) = arr.iter_mut().find(|v| v["id"].as_str() == Some(id)) {
-                        existing
-                    } else {
-                        arr.push(json!({ "id": id, "identity": true }));
-                        arr.last_mut().unwrap()
-                    };
-                if let Some(obj) = item.as_object_mut() {
-                    let prev_preset = obj.get("preset").and_then(Value::as_str).map(str::to_owned);
-                    let engine_changed = engine.as_deref() != prev_preset.as_deref();
-                    obj.insert("identity".into(), json!(true));
-                    obj.insert(
-                        "enabled".into(),
-                        json!(payload["enabled"].as_bool().unwrap_or(true)),
-                    );
-                    if let Some(eng) = engine {
-                        obj.insert("preset".into(), json!(eng));
-                    }
-                    if let Some(m) = payload.get("model") {
-                        match trim_non_empty(Some(m)) {
-                            Some(s) if is_orchestrator_model_id(&s) => {
-                                obj.insert("model".into(), json!(ORCHESTRATOR_MODEL_ID));
-                                obj.remove("effort");
-                                if let Some(leg) = legacy_agy_orchestrator_preset(&s)
-                                    && payload.get("orchestrator").is_none()
-                                    && obj.get("orchestrator").is_none_or(Value::is_null)
-                                {
-                                    obj.insert("orchestrator".into(), json!(leg));
-                                }
-                            }
-                            Some(s) => {
-                                obj.insert("model".into(), json!(s));
-                                if payload.get("orchestrator").is_none() {
-                                    obj.remove("orchestrator");
-                                }
-                            }
-                            None => {
-                                obj.remove("model");
-                                if payload.get("orchestrator").is_none() {
-                                    obj.remove("orchestrator");
-                                }
-                            }
-                        }
-                    } else if engine_changed {
-                        obj.remove("model");
-                    }
-                    if let Some(e) = payload.get("effort") {
-                        let is_orch = obj
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .is_some_and(is_orchestrator_model_id);
-                        if is_orch {
-                            obj.remove("effort");
-                        } else {
-                            match trim_non_empty(Some(e)) {
-                                Some(s) => {
-                                    obj.insert("effort".into(), json!(s));
-                                }
-                                None => {
-                                    obj.remove("effort");
-                                }
-                            }
-                        }
-                    } else if engine_changed {
-                        obj.remove("effort");
-                    }
-                    if let Some(o) = payload.get("orchestrator") {
-                        match trim_orchestrator(Some(o)) {
-                            Some(orch) => {
-                                obj.insert("orchestrator".into(), json!(orch));
-                                obj.remove("effort");
-                            }
-                            None => {
-                                obj.remove("orchestrator");
-                            }
-                        }
-                    } else if engine_changed {
-                        obj.remove("orchestrator");
-                    }
-                    if let Some(instr) = payload.get("role_instruction") {
-                        obj.insert("role_instruction".into(), instr.clone());
-                    }
-                }
-            }
-        }
         "delete_profile" => {
             if let Some(id) = payload["id"]
                 .as_str()
@@ -583,11 +490,10 @@ fn merge_orchestrator_pair(
 }
 
 fn fallback_default_agent(all: &[RuntimeConfig], default_agent: &mut String) {
-    if !all.iter().any(|p| p.id == *default_agent && p.enabled)
-        && let Some(fallback) = all
-            .iter()
-            .find(|p| p.id == "developer" && p.enabled)
-            .or_else(|| all.iter().find(|p| p.enabled))
+    if !all
+        .iter()
+        .any(|p| p.id == *default_agent && p.enabled && !p.is_identity())
+        && let Some(fallback) = all.iter().find(|p| p.enabled && !p.is_identity())
     {
         *default_agent = fallback.id.clone();
     }
@@ -762,90 +668,6 @@ fn apply_op_to_profiles(
                             }
                         }
                     }
-                }
-            }
-        }
-        "upsert_identity" => {
-            if let Some(id) = payload["id"]
-                .as_str()
-                .map(|s| s.trim().trim_start_matches('@').to_owned())
-                .filter(|s| !s.is_empty())
-                && let Some(engine) = trim_non_empty(payload.get("engine"))
-            {
-                if !all.iter().any(|p| p.id == engine && !p.is_identity())
-                    && let Some(seed) = builtin_profile_seed(&engine)
-                {
-                    all.push(seed);
-                }
-                let peer = all
-                    .iter()
-                    .find(|p| p.id == engine && !p.is_identity())
-                    .cloned();
-                let preset_ref = peer
-                    .as_ref()
-                    .and_then(|p| p.preset.clone())
-                    .unwrap_or_else(|| engine.clone());
-                let enabled = payload["enabled"].as_bool().unwrap_or(true);
-                if let Some(existing) = all.iter_mut().find(|p| p.id == id) {
-                    let engine_changed = existing.preset.as_deref() != Some(preset_ref.as_str());
-                    existing.identity = true;
-                    existing.enabled = enabled;
-                    existing.preset = Some(preset_ref);
-                    if let Some(peer_p) = &peer {
-                        existing.argv = peer_p.argv.clone();
-                    }
-                    if let Some(m) = payload.get("model") {
-                        existing.model = trim_non_empty(Some(m))
-                            .or_else(|| peer.as_ref().and_then(|p| p.model.clone()));
-                    } else if engine_changed {
-                        existing.model = peer.as_ref().and_then(|p| p.model.clone());
-                    }
-                    if let Some(e) = payload.get("effort") {
-                        existing.effort = trim_non_empty(Some(e))
-                            .or_else(|| peer.as_ref().and_then(|p| p.effort.clone()));
-                    } else if engine_changed {
-                        existing.effort = peer.as_ref().and_then(|p| p.effort.clone());
-                    }
-                    if let Some(o) = payload.get("orchestrator") {
-                        existing.orchestrator = merge_orchestrator_pair(
-                            trim_orchestrator(Some(o)),
-                            peer.as_ref().and_then(|p| p.orchestrator.clone()),
-                        );
-                    } else if engine_changed {
-                        existing.orchestrator = peer.as_ref().and_then(|p| p.orchestrator.clone());
-                    }
-                    if !existing.is_orchestrator() {
-                        existing.orchestrator = None;
-                    } else {
-                        existing.effort = None;
-                    }
-                    if let Some(instr) = payload["role_instruction"].as_str() {
-                        existing.role_instruction = instr.trim().to_owned();
-                    }
-                } else {
-                    all.push(RuntimeConfig {
-                        id: id.clone(),
-                        name: trim_non_empty(payload.get("name")),
-                        enabled,
-                        identity: true,
-                        preset: Some(preset_ref),
-                        model: trim_non_empty(payload.get("model"))
-                            .or_else(|| peer.as_ref().and_then(|p| p.model.clone())),
-                        effort: trim_non_empty(payload.get("effort"))
-                            .or_else(|| peer.as_ref().and_then(|p| p.effort.clone())),
-                        orchestrator: merge_orchestrator_pair(
-                            trim_orchestrator(payload.get("orchestrator")),
-                            peer.as_ref().and_then(|p| p.orchestrator.clone()),
-                        ),
-                        role_instruction: payload["role_instruction"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("You are the Card's {id} Agent.")),
-                        argv: peer.and_then(|p| p.argv),
-                        ..Default::default()
-                    });
                 }
             }
         }
@@ -2318,15 +2140,15 @@ fn agent_tile(
         .active(|s| s.opacity(0.75))
         .accessibility_label(Some(
             format!(
-                "{} @{}{} · {}",
+                "{} ({}{} ) · {}",
                 display,
                 id,
                 if installed {
                     ""
                 } else if probing {
-                    " (checking)"
+                    " checking"
                 } else {
-                    " (not installed)"
+                    " not installed"
                 },
                 if checked { "enabled" } else { "disabled" }
             )
@@ -2362,11 +2184,11 @@ fn agent_tile(
                         )
                         .child(
                             muted(if installed {
-                                format!("@{id}")
+                                id.clone()
                             } else if probing {
-                                format!("@{id} · checking…")
+                                format!("{id} · checking…")
                             } else {
-                                format!("@{id} · missing")
+                                format!("{id} · missing")
                             })
                             .text_size(px(11.))
                             .truncate()
@@ -2432,10 +2254,9 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
             chosen.insert("codex".into());
         }
 
-        let current_dev_engine = all
-            .iter()
-            .find(|p| p.id == "developer")
-            .and_then(|p| p.preset.clone())
+        let current_primary = ui
+            .snapshot
+            .with_untracked(|s| s.default_acp_agent.clone())
             .filter(|e| chosen.contains(e))
             .unwrap_or_else(|| {
                 chosen
@@ -2446,7 +2267,7 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
             });
 
         enabled_set.set(chosen);
-        primary_engine.set(current_dev_engine);
+        primary_engine.set(current_primary);
         seeded.replace(true);
     });
 
@@ -2632,7 +2453,6 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                                     let enabled: Vec<String> =
                                         enabled_set.get_untracked().into_iter().collect();
                                     let primary = primary_engine.get_untracked();
-                                    let primary_for_cb = primary.clone();
                                     dispatch_then(
                                         ui,
                                         "agent.setup",
@@ -2651,25 +2471,15 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                                                     if let Some(arr) =
                                                         cat["raw_profiles"].as_array_mut()
                                                     {
+                                                        arr.retain(|item| {
+                                                            item["identity"].as_bool() != Some(true)
+                                                        });
                                                         for item in arr.iter_mut() {
                                                             let Some(id) = item["id"].as_str().map(str::to_owned) else {
                                                                 continue;
                                                             };
-                                                            if let Some(prof) = cfg.runtimes.iter().find(|p| p.id == id) {
+                                                            if let Some(prof) = cfg.runtimes.iter().find(|p| p.id == id && !p.is_identity()) {
                                                                 item["enabled"] = json!(prof.enabled);
-                                                                if prof.is_identity() {
-                                                                    let new_eng = prof.preset.clone().or_else(|| Some(primary_for_cb.clone()));
-                                                                    if let Some(eng) = new_eng {
-                                                                        if item["preset"].as_str() != Some(eng.as_str())
-                                                                            && let Some(obj) = item.as_object_mut()
-                                                                        {
-                                                                            obj.remove("model");
-                                                                            obj.remove("effort");
-                                                                            obj.remove("orchestrator");
-                                                                        }
-                                                                        item["preset"] = json!(eng);
-                                                                    }
-                                                                }
                                                             }
                                                         }
                                                     }
@@ -2866,61 +2676,6 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                     });
                 },
             )),
-    )
-    .child(
-        settings_group().row(settings_row(
-            "Default Runtime",
-            "",
-            dynamic(move || {
-                let current_default = ui.default_agent.get();
-                let all_enabled = ui.runtimes.get();
-                let direct_enabled: Vec<RuntimeConfig> = all_enabled
-                    .iter()
-                    .filter(|p| !p.is_identity())
-                    .cloned()
-                    .collect();
-                let enabled_runtimes = if direct_enabled.is_empty() {
-                    all_enabled
-                } else {
-                    direct_enabled
-                };
-                let cur_mark = enabled_runtimes
-                    .iter()
-                    .find(|p| p.id == current_default)
-                    .map(|p| crate::runtimes::provider(p).0)
-                    .unwrap_or(Icon::Agent);
-                compact_action_with_icon(
-                    cur_mark,
-                    format!("@{current_default} ▾"),
-                    Variant::Secondary,
-                    move |_| {
-                        use nsh_core::element::desktop::{MenuItem, popup_menu};
-                        let list = enabled_runtimes.clone();
-                        ui.spawn(async move {
-                            let items: Vec<MenuItem> = list
-                                .into_iter()
-                                .map(|p| {
-                                    let pid = p.id.clone();
-                                    let (_, prov) = crate::runtimes::provider(&p);
-                                    MenuItem::new(format!("@{} · {prov}", p.id)).on_select(
-                                        move || {
-                                            dispatch_agents_save(
-                                                ui,
-                                                json!({"op": "set_default", "default_agent": pid}),
-                                                |_| {},
-                                            );
-                                        },
-                                    )
-                                })
-                                .collect();
-                            if !items.is_empty() {
-                                popup_menu(items).await;
-                            }
-                        });
-                    },
-                )
-            }),
-        )),
     )
     .child(
         view()
@@ -3253,11 +3008,26 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                                                                     .h(px(15.)),
                                                             )
                                                             .child(
-                                                                label(format!("@{pid}"))
-                                                                    .font_weight(FontWeight::MEDIUM),
+                                                                label(
+                                                                    prof.name
+                                                                        .clone()
+                                                                        .filter(|n| !n.trim().is_empty())
+                                                                        .unwrap_or_else(|| {
+                                                                            crate::sessions::runtime_display_label(&pid)
+                                                                        }),
+                                                                )
+                                                                .font_weight(FontWeight::MEDIUM),
                                                             )
                                                             .child(
-                                                                muted(prov_name).text_size(px(12.)),
+                                                                if prov_name.eq_ignore_ascii_case(
+                                                                    &crate::sessions::runtime_display_label(&pid),
+                                                                ) {
+                                                                    muted(pid.clone())
+                                                                        .text_size(px(12.))
+                                                                } else {
+                                                                    muted(prov_name)
+                                                                        .text_size(px(12.))
+                                                                },
                                                             )
                                                             .child(if has_custom_cmd {
                                                                 badge("Custom").into_element()
@@ -3512,65 +3282,57 @@ mod tests {
                 {"id": "agy", "enabled": false, "configured": false, "installed": true, "supports_orchestrator": true},
             ],
             "raw_profiles": [
-                {"id": "codex", "enabled": true, "identity": false, "preset": "codex", "model": "gpt-5.4", "effort": "medium"},
-                {"id": "developer", "enabled": true, "identity": true, "preset": "codex"}
+                {"id": "codex", "enabled": true, "identity": false, "preset": "codex", "model": "gpt-5.4", "effort": "medium"}
             ]
         });
-        let mut profiles = vec![
-            RuntimeConfig {
-                id: "codex".into(),
-                enabled: true,
-                identity: false,
-                preset: Some("codex".into()),
-                model: Some("gpt-5.4".into()),
-                effort: Some("medium".into()),
-                ..Default::default()
-            },
-            RuntimeConfig {
-                id: "developer".into(),
-                enabled: true,
-                identity: true,
-                preset: Some("codex".into()),
-                model: Some("gpt-5.4".into()),
-                effort: Some("medium".into()),
-                ..Default::default()
-            },
-        ];
-        let mut default_agent = "developer".to_owned();
+        let mut profiles = vec![RuntimeConfig {
+            id: "codex".into(),
+            enabled: true,
+            identity: false,
+            preset: Some("codex".into()),
+            model: Some("gpt-5.4".into()),
+            effort: Some("medium".into()),
+            ..Default::default()
+        }];
+        let mut default_agent = "codex".to_owned();
 
-        // 1. Set explicit model on @developer -> updates both `profiles` and `raw_profiles` immediately.
+        // 1. Set explicit model on codex -> updates both `profiles` and `raw_profiles` immediately.
         let set_model = json!({
             "op": "set_profile_options",
-            "id": "developer",
+            "id": "codex",
             "model": "gpt-5.4-mini",
         });
         apply_op_to_profiles(&mut profiles, &mut default_agent, &set_model, &catalog);
         apply_op_to_catalog(&mut catalog, &set_model, None);
         assert_eq!(
-            raw_profile_options(&catalog, "developer"),
+            raw_profile_options(&catalog, "codex"),
             Some(RawProfileOptions {
                 model: Some("gpt-5.4-mini".into()),
-                effort: None,
+                effort: Some("medium".into()),
                 orchestrator: None,
             })
         );
-        assert_eq!(profiles[1].model.as_deref(), Some("gpt-5.4-mini"));
+        assert_eq!(profiles[0].model.as_deref(), Some("gpt-5.4-mini"));
 
-        // 2. Clear explicit model on @developer -> `raw_profiles` becomes None while `profiles` inherits peer model.
+        // 2. Clear explicit model on codex -> `raw_profiles` and `profiles` become None.
         let clear_model = json!({
             "op": "set_profile_options",
-            "id": "developer",
+            "id": "codex",
             "model": Value::Null,
         });
         apply_op_to_profiles(&mut profiles, &mut default_agent, &clear_model, &catalog);
         apply_op_to_catalog(&mut catalog, &clear_model, None);
         assert_eq!(
-            raw_profile_options(&catalog, "developer"),
-            Some(RawProfileOptions::default())
+            raw_profile_options(&catalog, "codex"),
+            Some(RawProfileOptions {
+                model: None,
+                effort: Some("medium".into()),
+                orchestrator: None,
+            })
         );
-        assert_eq!(profiles[1].model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(profiles[0].model, None);
 
-        // 3. Toggle @agy enabled -> both `profiles` and `catalog["agents"]` reflect enabled immediately.
+        // 3. Toggle agy enabled -> both `profiles` and `catalog["agents"]` reflect enabled immediately.
         let enable_agy = json!({
             "op": "toggle_agent",
             "id": "agy",
@@ -3582,29 +3344,7 @@ mod tests {
         assert_eq!(catalog["agents"][1]["enabled"], json!(true));
         assert_eq!(catalog["agents"][1]["configured"], json!(true));
 
-        // 4. Switch @developer backing engine to agy -> clears stale explicit options and switches preset.
-        let switch_eng = json!({
-            "op": "upsert_identity",
-            "id": "developer",
-            "engine": "agy",
-            "enabled": true,
-        });
-        apply_op_to_profiles(&mut profiles, &mut default_agent, &switch_eng, &catalog);
-        apply_op_to_catalog(&mut catalog, &switch_eng, None);
-        assert_eq!(
-            profiles
-                .iter()
-                .find(|p| p.id == "developer")
-                .and_then(|p| p.preset.as_deref()),
-            Some("agy")
-        );
-        assert_eq!(
-            raw_profile_options(&catalog, "developer"),
-            Some(RawProfileOptions::default())
-        );
-
-        // 5. Switch @agy to Orchestrator mode -> propagates to inheriting @developer, allows partial override,
-        //    and clears cleanly when switching back to a single model or another engine.
+        // 4. Switch agy to Orchestrator mode and back to single model.
         let set_agy_orch = json!({
             "op": "set_profile_options",
             "id": "agy",
@@ -3622,40 +3362,18 @@ mod tests {
         assert_eq!(
             profiles
                 .iter()
-                .find(|p| p.id == "developer")
+                .find(|p| p.id == "agy")
                 .and_then(|p| p.model.as_deref()),
             Some("orchestrator")
         );
         assert_eq!(
             profiles
                 .iter()
-                .find(|p| p.id == "developer")
+                .find(|p| p.id == "agy")
                 .and_then(|p| p.orchestrator.as_ref())
                 .and_then(|o| o.planner_model.as_deref()),
             Some("claude-opus-5-5")
         );
-
-        let override_dev_worker = json!({
-            "op": "set_profile_options",
-            "id": "developer",
-            "orchestrator": { "worker_effort": "medium" }
-        });
-        apply_op_to_profiles(
-            &mut profiles,
-            &mut default_agent,
-            &override_dev_worker,
-            &catalog,
-        );
-        apply_op_to_catalog(&mut catalog, &override_dev_worker, None);
-        let dev_orch = profiles
-            .iter()
-            .find(|p| p.id == "developer")
-            .unwrap()
-            .orchestrator
-            .clone()
-            .unwrap();
-        assert_eq!(dev_orch.planner_model.as_deref(), Some("claude-opus-5-5"));
-        assert_eq!(dev_orch.worker_effort.as_deref(), Some("medium"));
 
         let agy_single = json!({
             "op": "set_profile_options",
@@ -3669,7 +3387,7 @@ mod tests {
         assert_eq!(
             profiles
                 .iter()
-                .find(|p| p.id == "developer")
+                .find(|p| p.id == "agy")
                 .unwrap()
                 .orchestrator,
             None

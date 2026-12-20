@@ -689,7 +689,7 @@ fn enqueue(
     clippy::too_many_arguments,
     reason = "Transaction-scoped composition of resolved runtime, stage and optional mention task"
 )]
-fn enqueue_runtime(
+pub(crate) fn enqueue_runtime(
     db: Db<'_>,
     card: &mut Card,
     project: &Project,
@@ -774,12 +774,13 @@ fn enqueue_runtime(
         number
     };
     db.save(&entry)?;
+    let queued_label = canban_runtimes::display_name(&profile_id).unwrap_or(&profile_id);
     log(
         db,
         card,
         "execution.queued",
         "system",
-        &format!("Queued @{profile_id}"),
+        &format!("Queued {queued_label}"),
         Some(entry.id.clone()),
         json!({"trigger":trigger,"stage":stage.id,"run_number":run_number}),
         now_ms,
@@ -1245,7 +1246,7 @@ impl AppServer {
             ensure!(!p.command().is_empty(), "Runtime needs a launch command");
         }
         ensure!(
-            ids.contains(&c.default_agent),
+            c.default_agent.is_empty() || ids.contains(&c.default_agent),
             "Default agent is not configured"
         );
         Ok(())
@@ -1256,9 +1257,9 @@ impl AppServer {
             canban_workflow_engine::validate(&project.workflow)
                 .with_context(|| format!("Project {} workflow", project.name))?;
         }
-        let valid_ids = {
+        let (valid_bots, valid_runtimes) = {
             let store = self.store.lock().unwrap();
-            crate::sessions::valid_agent_target_ids(Some(store.db()), config)
+            crate::sessions::valid_bot_and_runtime_ids(Some(store.db()), config)
         };
         for source in &snapshot.workflow_sources {
             let project = snapshot
@@ -1279,7 +1280,8 @@ impl AppServer {
                     .iter()
                     .map(|s| s.id.clone())
                     .collect::<Vec<_>>(),
-                &valid_ids,
+                &valid_bots,
+                &valid_runtimes,
             )
             .with_context(|| format!("Project '{}' ({})", project.name, source.filename))?;
         }

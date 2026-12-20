@@ -786,7 +786,7 @@ pub fn describe_unread_update(latest: Option<&canban_notifications::Reminder>) -
     let matched_event = latest.and_then(|rem| rem.event.as_ref());
     let agent_tag = matched_event
         .and_then(|e| e.actor.strip_prefix("agent:"))
-        .map(|a| format!("@{a}"));
+        .map(crate::sessions::runtime_display_label);
 
     if let Some(ev) = matched_event {
         if ev.kind == "github.pr.ci_succeeded" {
@@ -1347,7 +1347,9 @@ fn prepare_overview_row(
     show_project: bool,
 ) -> PreparedOverviewRow {
     let event = describe_row_at(s, &row, ui.now_ms());
-    let profile_tag = row.agent().map(|a| format!("@{}", a.profile.id));
+    let profile_tag = row
+        .agent()
+        .map(|a| crate::sessions::bot_or_runtime_label(&s.bots, &a.profile.id));
     let card_host = s.card_host(&row.card.id);
     let remote_host = (card_host != "local" && !card_host.is_empty())
         .then(|| crate::hosts::host_name(ui, card_host));
@@ -1768,11 +1770,17 @@ pub fn describe_standalone_terminal(
         };
     }
     if let Some(batch) = merge_batch {
+        let actor = crate::sessions::runtime_display_label(&batch.profile_id);
+        let headline = if actor == "Task Agent" {
+            "Merging batch".to_owned()
+        } else {
+            format!("Merging batch ({actor})")
+        };
         return RowEvent {
             icon: Icon::Branch,
             tone: Tone::Info,
             live: batch.active(),
-            headline: format!("Merging batch (@{})", batch.profile_id),
+            headline,
             detail: Some(entry.display_status()),
         };
     }

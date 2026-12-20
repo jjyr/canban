@@ -777,24 +777,15 @@ impl AppServer {
                 }
                 for step in rev.definition.steps.values() {
                     match step {
-                        WorkflowStep::Agent {
-                            default_agent,
-                            override_agent,
-                            ..
-                        } => {
-                            for prof in [override_agent.as_deref(), default_agent.as_deref()]
+                        WorkflowStep::Agent { bot, runtime, .. }
+                        | WorkflowStep::Deliver { bot, runtime, .. } => {
+                            for target in [bot.as_deref(), runtime.as_deref()]
                                 .into_iter()
                                 .flatten()
                                 .filter(|s| !s.trim().is_empty())
                             {
-                                required_profiles_set.insert(prof.to_owned());
+                                required_profiles_set.insert(target.to_owned());
                             }
-                        }
-                        WorkflowStep::Deliver {
-                            profile: Some(prof),
-                            ..
-                        } if !prof.trim().is_empty() => {
-                            required_profiles_set.insert(prof.clone());
                         }
                         _ => {}
                     }

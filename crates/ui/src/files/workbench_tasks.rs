@@ -82,6 +82,16 @@ fn task_bot_running_icon(st: canban_types::AcpSessionState) -> TaskStatusIcon {
     }
 }
 
+fn clean_actor_label(raw: &str) -> String {
+    let trimmed = raw.trim().trim_start_matches('@');
+    if trimmed.is_empty() || canban_types::is_legacy_role_id(trimmed) {
+        return "Agent".to_owned();
+    }
+    canban_runtimes::display_name(trimmed)
+        .map(str::to_owned)
+        .unwrap_or_else(|| trimmed.to_owned())
+}
+
 fn has_blocked_running_agent(digest: Option<&crate::index::CardStatusDigest>) -> bool {
     digest.is_some_and(|d| {
         d.running
@@ -125,10 +135,11 @@ pub(crate) fn task_status_icon(
         });
     }
     if let Some(profile_id) = digest.and_then(|d| d.failed_agent_profile.as_deref()) {
+        let label = clean_actor_label(profile_id);
         return Some(TaskStatusIcon {
             icon: Icon::TriangleAlert,
             tone: TaskStatusTone::Danger,
-            tooltip: format!("@{profile_id} failed"),
+            tooltip: format!("{label} failed"),
         });
     }
 
@@ -171,7 +182,13 @@ pub(crate) fn task_status_icon(
                 (Icon::GitMerge, "Testing merge batch".to_owned())
             }
             crate::index::MergeBatchDigest::Running(profile_id) => {
-                (Icon::GitMerge, format!("Merging (@{profile_id})"))
+                let raw = profile_id.trim().trim_start_matches('@');
+                let tip = if raw.is_empty() || canban_types::is_legacy_role_id(raw) {
+                    "Merging".to_owned()
+                } else {
+                    format!("Merging ({})", clean_actor_label(raw))
+                };
+                (Icon::GitMerge, tip)
             }
             crate::index::MergeBatchDigest::Other => (Icon::GitMerge, "Merging".to_owned()),
         };
@@ -397,7 +414,6 @@ struct TaskRowModel {
     number: u64,
     title: String,
     stage_name: String,
-    assignee: Option<String>,
     branch: Option<String>,
     worktree_path: Option<String>,
     pr_number: Option<u64>,
@@ -763,8 +779,6 @@ pub(super) fn workbench_tasks(
                                     || c.created_by == *bot_slug
                                     || c.created_by == format!("bot:{bot_id}")
                                     || c.created_by == format!("@{bot_slug}")
-                                    || c.assignee.as_deref() == Some(bot_slug.as_str())
-                                    || c.assignee.as_deref() == Some(bot_id.as_str())
                                     || (is_main_bot && tb_state.is_some());
                                 if !matches_bot {
                                     return None;
@@ -816,22 +830,12 @@ pub(super) fn workbench_tasks(
                                         .map(|w| w.path.clone())
                                         .filter(|p| !p.trim().is_empty())
                                 });
-                            let assignee = c
-                                .assignee
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|a| !a.is_empty())
-                                .map(|a| a.trim_start_matches('@').to_owned());
-
                             // Text query filter
                             if !query.is_empty() {
                                 let num_str = format!("#{}", c.number);
                                 let hit = c.title.to_ascii_lowercase().contains(&query)
                                     || num_str.contains(&query)
                                     || stage_name.to_ascii_lowercase().contains(&query)
-                                    || assignee
-                                        .as_deref()
-                                        .is_some_and(|a| a.to_ascii_lowercase().contains(&query))
                                     || branch
                                         .as_deref()
                                         .is_some_and(|b| b.to_ascii_lowercase().contains(&query));
@@ -853,7 +857,6 @@ pub(super) fn workbench_tasks(
                                 number: c.number,
                                 title: c.title.clone(),
                                 stage_name,
-                                assignee,
                                 branch,
                                 worktree_path,
                                 pr_number: c.pull_request.as_ref().map(|pr| pr.number),
@@ -1312,13 +1315,6 @@ fn render_task_row(
                 .text_size(px(11.))
                 .truncate()
                 .max_w(px(96.))
-                .flex_shrink_0(),
-        );
-    }
-    if let Some(assignee) = row.assignee {
-        meta_row = meta_row.child(
-            muted(format!("@{assignee}"))
-                .text_size(px(11.))
                 .flex_shrink_0(),
         );
     }

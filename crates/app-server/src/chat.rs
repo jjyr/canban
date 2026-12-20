@@ -386,8 +386,10 @@ impl AppServer {
                     let a = b.acp_agent.trim();
                     let raw = if !a.is_empty() {
                         a
-                    } else {
+                    } else if !canban_types::is_legacy_role_id(&b.profile_id) {
                         b.profile_id.trim()
+                    } else {
+                        ""
                     };
                     crate::bots::normalize_acp_agent_from_input(raw, &cfg)
                 })
@@ -653,7 +655,8 @@ impl AppServer {
             .unwrap_or("user")
             .to_owned();
         let profile_override = p
-            .get("profile_id")
+            .get("runtime_id")
+            .or_else(|| p.get("profile_id"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1087,44 +1090,34 @@ impl AppServer {
                     && mention_bot_override.is_none()
                     && mention_profile_override.is_none()
                     && thread_id.starts_with("thread:card:")
+                    && let Some(bot) = crate::sessions::addressed_bots(db, &text)
+                        .into_iter()
+                        .next()
                 {
-                    let card_project = thread
-                        .scope_id
+                    mention_bot_override = Some(bot.id);
+                    mention_profile_override = None;
+                }
+                if mention_bot_override.is_none()
+                    && let Some(raw_pid) = mention_profile_override
                         .as_deref()
-                        .and_then(|pid| db.get::<Project>(pid).ok());
-                    if let Some(first_mention) =
-                        crate::sessions::addressed_targets(db, &config, &text)
-                            .into_iter()
-                            .next()
-                        && let Ok(resolved) = crate::sessions::resolve_agent_target(
-                            db,
-                            &config,
-                            card_project.as_ref(),
-                            &self.home,
-                            &first_mention,
-                        )
-                    {
-                        match resolved {
-                            crate::sessions::ResolvedAgentTarget::Bot { bot, .. } => {
-                                mention_bot_override = Some(bot.id);
-                            }
-                            crate::sessions::ResolvedAgentTarget::Runtime(runtime) => {
-                                mention_profile_override = Some(runtime.id);
-                            }
-                        }
+                        .map(|s| s.trim().trim_start_matches('@'))
+                        .filter(|s| !s.is_empty())
+                {
+                    if let Some(bot) = crate::sessions::find_bot_by_target(db, raw_pid)? {
+                        mention_bot_override = Some(bot.id);
+                        mention_profile_override = None;
+                    } else if canban_types::is_legacy_role_id(raw_pid) {
+                        mention_profile_override = None;
                     }
                 }
                 if trigger_turn {
-                    let target_bid = mention_bot_override
-                        .as_deref()
-                        .or_else(|| {
-                            if mention_profile_override.is_some() {
-                                None
-                            } else {
-                                thread.bot_id.as_deref()
-                            }
-                        })
-                        .or(mention_profile_override.as_deref());
+                    let target_bid = mention_bot_override.as_deref().or_else(|| {
+                        if mention_profile_override.is_some() {
+                            None
+                        } else {
+                            thread.bot_id.as_deref()
+                        }
+                    });
                     let mut matched_bot = false;
                     if let Some(bid) = target_bid {
                         let cbid = crate::bots::canonical_bot_id(bid);
@@ -1138,12 +1131,19 @@ impl AppServer {
                             .as_deref()
                             .map(|s| s.trim().trim_start_matches('@'))
                             .filter(|s| !s.is_empty())
-                        && let Some(disabled_rt) =
-                            config.runtimes.iter().find(|r| r.id == pid && !r.enabled)
+                        && let Some(disabled_rt) = config
+                            .runtimes
+                            .iter()
+                            .find(|r| r.id == pid && !r.is_identity() && !r.enabled)
                     {
-                        anyhow::bail!("Runtime @{} is disabled", disabled_rt.id);
+                        anyhow::bail!("Runtime '{}' is disabled", disabled_rt.id);
                     }
                 }
+                let msg_profile_id = if mention_bot_override.is_some() {
+                    None
+                } else {
+                    mention_profile_override.clone()
+                };
                 let msg = ChatMessage {
                     id: format!("msg-{}", self.next_id()),
                     thread_id: thread.id.clone(),
@@ -1151,7 +1151,7 @@ impl AppServer {
                     client_request_key: client_request_key.clone(),
                     sender_kind,
                     sender_id: sender_id.clone(),
-                    profile_id: mention_profile_override.clone(),
+                    profile_id: msg_profile_id,
                     external_sender: None,
                     parts,
                     status: ChatMessageStatus::Completed,

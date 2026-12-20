@@ -1,8 +1,6 @@
 pub mod activity;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod agent_popover;
-#[cfg(not(target_arch = "wasm32"))]
-pub mod assignee_picker;
 pub mod composer;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod env_table;
@@ -28,8 +26,11 @@ pub use timeline_item::timeline_item;
 pub fn run_panel(ui: Ui, entry: TerminalEntry) -> impl IntoElement {
     let run = entry.agent.expect("run_panel requires an Agent terminal");
     let id = entry.id;
+    let actor = ui
+        .snapshot
+        .with_untracked(|s| crate::sessions::bot_or_runtime_label(&s.bots, &run.profile.id));
     let mut panel = panel()
-        .child(label(format!("@{} · {}", run.profile.id, run.state)))
+        .child(label(format!("{actor} · {}", run.state)))
         .child(muted(format!("{} · {}", run.stage, run.trigger)));
     panel = panel.child(read_text(run.instruction.clone()));
     let (card_active, is_deliver_agent, already_queued_for_merge) =

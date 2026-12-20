@@ -609,7 +609,10 @@ fn render_narrative(
     let actor = event
         .actor
         .strip_prefix("agent:")
-        .map(|a| format!("@{a}"))
+        .map(|a| {
+            ui.bots
+                .with_untracked(|bots| crate::sessions::bot_or_runtime_label(bots, a))
+        })
         .or_else(|| event.actor.strip_prefix("github:").map(|g| format!("@{g}")))
         .unwrap_or_else(|| {
             if event.actor == "user" {
@@ -1201,8 +1204,11 @@ fn avatar(ui: Ui, event: &Event) -> AnyElement {
     };
     if let Some(profile) = event.actor.strip_prefix("agent:") {
         let mark = agent_avatar_icon(ui, event, profile);
+        let tip = ui
+            .bots
+            .with_untracked(|bots| crate::sessions::bot_or_runtime_label(bots, profile));
         return frame()
-            .tooltip(hint_tooltip(format!("@{profile}")))
+            .tooltip(hint_tooltip(tip))
             .child(icon_colored(mark, 16.))
             .into_element();
     }

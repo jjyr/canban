@@ -273,7 +273,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "review.run_agent",
             json!({
                 "card_id": cid_a1,
-                "profile_id": "developer",
+                "runtime_id": "codex",
                 "focus": format!("Check lock ordering and edge cases ({focus_code})"),
             }),
             Some(&pid_rev),
@@ -362,7 +362,7 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({
                 "mode": "card",
                 "card_id": cid_a1,
-                "profile_id": "developer",
+                "runtime_id": "codex",
                 "move_to_develop": true,
                 "context_label": format!("main <- card-a1 ({focus_code})"),
                 "summary": format!("Tighten error handling for seed {seed}."),
@@ -385,13 +385,12 @@ pub fn run(seed: u64) -> Result<u64> {
             send_card["card_record"]["stage"] == "develop",
             "review.send_agent(card) should move card to develop: {send_card}"
         );
+        // Option 1: review.send_agent(card) adds a passive comment without creating legacy Question rows.
         {
             let snap = world.server("remote-a").unwrap().snapshot()?;
             ensure!(
-                snap.questions
-                    .iter()
-                    .any(|q| q.card_id == raw_cid_a1 && q.profile_id == "developer"),
-                "review.send_agent(card) must create a @developer Question"
+                snap.questions.iter().all(|q| q.card_id != raw_cid_a1),
+                "review.send_agent(card) must not create legacy Question rows under Option 1"
             );
         }
 
@@ -401,7 +400,7 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({
                 "mode": "terminal",
                 "project_id": pid_rev,
-                "profile_id": "developer",
+                "runtime_id": "codex",
                 "context_label": format!("Diff Review Terminal {focus_code}"),
                 "summary": "Inspect worktree diff interactively.",
                 "comments": [],
@@ -2185,7 +2184,8 @@ pub fn run(seed: u64) -> Result<u64> {
         let herdr_a = world.herdr("remote-a").unwrap();
         herdr_a.set_offline(true);
 
-        // Explicit `mentions: []` suppresses prose `@codex`.
+        // Option 1: comments with `@codex`, `@reviewer`, or explicit legacy `mentions` are passive
+        // references only — they NEVER spawn `Question` rows or background AgentRuns.
         let _ = world.client_call(
             "comment.add",
             json!({
@@ -2195,18 +2195,6 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             Some(&pid_cnt),
         )?;
-        ensure!(
-            !world
-                .server("remote-a")
-                .unwrap()
-                .snapshot()?
-                .questions
-                .iter()
-                .any(|q| q.card_id == raw_cid_e1),
-            "Explicit mentions: [] must suppress prose @codex scanning"
-        );
-
-        // Explicit `mentions: ["codex"]` overrides prose `@reviewer and @codex` & does not bump card rev.
         let cmt_1_val = world.client_call(
             "comment.add",
             json!({
@@ -2223,19 +2211,29 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         {
             let snap = world.server("remote-a").unwrap().snapshot()?;
-            let e1_qs: Vec<_> = snap
-                .questions
-                .iter()
-                .filter(|q| q.card_id == raw_cid_e1)
-                .collect();
             ensure!(
-                e1_qs.len() == 1 && e1_qs[0].profile_id == "codex",
-                "Explicit mentions: [codex] must create exactly 1 @codex Question: {e1_qs:?}"
+                snap.questions.iter().all(|q| q.card_id != raw_cid_e1),
+                "Option 1: comments must never create Question rows: {:?}",
+                snap.questions
+            );
+            ensure!(
+                snap.chat_threads.iter().all(|t| !matches!(
+                    &t.owner,
+                    canban_bots::ThreadOwner::Resource(r)
+                        if r.kind == "card" && r.id == raw_cid_e1
+                )),
+                "Option 1: comments must never spawn Card chat threads"
+            );
+            ensure!(
+                snap.terminals
+                    .iter()
+                    .all(|t| t.agent.as_ref().is_none_or(|a| a.card_id != raw_cid_e1)),
+                "Option 1: comments must never spawn background AgentRuns"
             );
         }
 
-        // `comment.update`: preserves sequence, bumps revision to 2, idempotent replay, updates
-        // existing `@codex` Question in place, adds `@reviewer` Question, rejects empty body.
+        // `comment.update`: preserves sequence, bumps revision to 2, idempotent replay, rejects
+        // empty body, and still spawns ZERO Question rows.
         let cmt_1_seq = cmt_1_val["sequence"].as_u64().unwrap_or(0);
         let upd_req = json!({
             "card_id": cid_e1,
@@ -2282,31 +2280,33 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         {
             let snap = world.server("remote-a").unwrap().snapshot()?;
-            let codex_qs: Vec<_> = snap
-                .questions
-                .iter()
-                .filter(|q| q.comment_id == cmt_1_id && q.profile_id == "codex")
-                .collect();
-            let rev_qs: Vec<_> = snap
-                .questions
-                .iter()
-                .filter(|q| q.comment_id == cmt_1_id && q.profile_id == "reviewer")
-                .collect();
             ensure!(
-                codex_qs.len() == 1
-                    && codex_qs[0].body.contains("Refined thought")
-                    && rev_qs.len() == 1,
-                "comment.update must update @codex in-place and add @reviewer: codex={codex_qs:?} rev={rev_qs:?}"
+                snap.questions.iter().all(|q| q.card_id != raw_cid_e1),
+                "Option 1: comment.update must never create Question rows: {:?}",
+                snap.questions
+            );
+            ensure!(
+                snap.chat_threads.iter().all(|t| !matches!(
+                    &t.owner,
+                    canban_bots::ThreadOwner::Resource(r)
+                        if r.kind == "card" && r.id == raw_cid_e1
+                )),
+                "Option 1: comment.update must never spawn Card chat threads"
+            );
+            ensure!(
+                snap.terminals
+                    .iter()
+                    .all(|t| t.agent.as_ref().is_none_or(|a| a.card_id != raw_cid_e1)),
+                "Option 1: comment.update must never spawn background AgentRuns"
             );
         }
 
-        // `comment.delete` on queued mention comment: tombstones in place, idempotent replay,
-        // cancels pending Question & queued AgentRun, rejects second delete with new key!
+        // `comment.delete` tombstones in place, idempotent replay, rejects second delete with new key!
         let cmt_del_val = world.client_call(
             "comment.add",
             json!({
                 "card_id": cid_e1,
-                "body": "Disposable question for @planner https://github.com/a/b/issues/55",
+                "body": "Disposable passive ref for @planner https://github.com/a/b/issues/55",
                 "mentions": ["planner"],
             }),
             Some(&pid_cnt),
@@ -2338,26 +2338,11 @@ pub fn run(seed: u64) -> Result<u64> {
             "Deleting an already-deleted comment with a new key must fail"
         );
         {
-            {
-                let snap = world.server("remote-a").unwrap().snapshot()?;
-                ensure!(
-                    snap.questions
-                        .iter()
-                        .find(|q| q.comment_id == cmt_del_id)
-                        .is_some_and(|q| q.state == "cancelled"),
-                    "comment.delete must cancel pending Question"
-                );
-                ensure!(
-                    snap.terminals.iter().any(|t| {
-                        t.agent.as_ref().is_some_and(|a| {
-                            a.card_id == raw_cid_e1
-                                && a.profile.id == "planner"
-                                && a.state == "cancelled"
-                        })
-                    }),
-                    "comment.delete must cancel still-queued AgentRun"
-                );
-            }
+            let snap = world.server("remote-a").unwrap().snapshot()?;
+            ensure!(
+                snap.questions.iter().all(|q| q.comment_id != cmt_del_id),
+                "Option 1: passive comment must not have Question rows"
+            );
             let tl = world.client_call(
                 "timeline.list",
                 json!({ "host_id": "remote-a", "card_id": cid_e1, "limit": 50, "view": "full" }),
@@ -2934,13 +2919,13 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         ensure!(fetch_res["remote"] == "origin");
 
-        // Ad-hoc `review.send_agent(mode: "new_card")` creates a brand-new Card & assigns `@developer`.
+        // Ad-hoc `review.send_agent(mode: "new_card")` creates a brand-new Card without assignee.
         let adhoc_card = world.client_call(
             "review.send_agent",
             json!({
                 "mode": "new_card",
                 "project_id": pid_git,
-                "profile_id": "developer",
+                "runtime_id": "codex",
                 "title": format!("Address compare review ({seed})"),
                 "context_label": "main <- feat/git-ui",
                 "summary": "Follow up on branch diff.",

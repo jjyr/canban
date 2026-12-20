@@ -630,18 +630,12 @@ enum CardCmd {
         #[arg(long, env = "CANBAN_PROJECT")]
         project: Option<String>,
     },
-    /// Update the current task's (Kanban card's) title, Markdown body, and/or Agent assignee.
+    /// Update the current task's (Kanban card's) title and/or Markdown body.
     Update {
         #[arg(long)]
         title: Option<String>,
         #[arg(long)]
         file: Option<PathBuf>,
-        /// Assign an enabled Bot or Runtime ID (task replies sync automatically).
-        #[arg(long, conflicts_with = "unassign")]
-        assignee: Option<String>,
-        /// Clear the task's assigned Bot or Runtime.
-        #[arg(long, conflicts_with = "assignee")]
-        unassign: bool,
         #[arg(long, env = "CANBAN_CARD")]
         card: u64,
         #[arg(long, env = "CANBAN_PROJECT")]
@@ -1402,15 +1396,13 @@ fn run() -> Result<()> {
             CardCmd::Update {
                 title,
                 file,
-                assignee,
-                unassign,
                 card,
                 project,
                 request_key,
             } => {
                 anyhow::ensure!(
-                    title.is_some() || file.is_some() || assignee.is_some() || unassign,
-                    "Supply --title, --file, --assignee, or --unassign to update the Card"
+                    title.is_some() || file.is_some(),
+                    "Supply --title or --file to update the Card"
                 );
                 let mut params = card_scope(Some(card), project);
                 params["agent"] = json!(true);
@@ -1422,11 +1414,6 @@ fn run() -> Result<()> {
                 }
                 if let Some(f) = file {
                     params["body"] = json!(input_body(Some(f))?);
-                }
-                if let Some(a) = assignee {
-                    params["assignee"] = json!(a);
-                } else if unassign {
-                    params["assignee"] = Value::Null;
                 }
                 ("card.update".into(), params)
             }

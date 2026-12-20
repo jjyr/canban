@@ -238,12 +238,13 @@ fn find_start_mode(
         }
         first = false;
         if kind == "agent" {
-            let profile = step
+            let target = step
                 .with
-                .get("profile")
+                .get("bot")
+                .or_else(|| step.with.get("runtime"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
                 .map(str::to_owned);
             let instruction = step
                 .with
@@ -254,7 +255,7 @@ fn find_start_mode(
             return (
                 starts_with_script,
                 Some(step.id.clone()),
-                profile,
+                target,
                 instruction,
             );
         }
@@ -755,7 +756,6 @@ pub fn add_schedule_rule_to_file(ui: Ui, filename: &str) {
         return;
     }
     ensure_draft_initialized(ui, &project);
-    let default_prof = crate::sessions::default_profile(ui);
     let mut added_rule_id = String::new();
     mutate_workflow_file(ui, &project, filename, |doc| {
         let mut idx = 1usize;
@@ -781,17 +781,13 @@ pub fn add_schedule_rule_to_file(ui: Ui, filename: &str) {
                 .or_else(|| doc.steps.first().map(|s| s.id.clone()))
                 .unwrap_or_else(|| {
                     let step_id = "agent:scheduled".to_owned();
-                    let mut with = BTreeMap::new();
-                    if !default_prof.is_empty() {
-                        with.insert("profile".into(), json!(default_prof.clone()));
-                    }
                     doc.steps.insert(
                         0,
                         Step {
                             id: step_id.clone(),
                             name: Some("Scheduled Agent".into()),
                             uses: "agent".into(),
-                            with,
+                            with: BTreeMap::new(),
                             ..Default::default()
                         },
                     );
@@ -814,9 +810,6 @@ pub fn add_schedule_rule_to_file(ui: Ui, filename: &str) {
                 .unwrap_or_else(|| {
                     let step_id = "agent:run".to_owned();
                     let mut with = BTreeMap::new();
-                    if !default_prof.is_empty() {
-                        with.insert("profile".into(), json!(default_prof.clone()));
-                    }
                     with.insert(
                         "instruction".into(),
                         json!("Run the scheduled maintenance check and report findings."),
@@ -1178,7 +1171,6 @@ pub fn trigger_schedule(ui: Ui, item: &ScheduleItem) {
                         hold_auto_merge: false,
                         github_links: Vec::new(),
                         created_by: format!("schedule:{wf_name}"),
-                        assignee: None,
                         content: Default::default(),
                         removed_at: None,
                         pull_request: None,
@@ -3212,7 +3204,6 @@ fn execution_mode_section(
     let rid_card = rid_mode.clone();
     let is_global = item.is_global();
     let wf_title_default = format!("{} · {{{{date}}}}", item.workflow_name);
-    let default_prof = crate::sessions::default_profile(ui);
 
     view()
         .gap_2p5()
@@ -3234,7 +3225,6 @@ fn execution_mode_section(
                             Some(Icon::Terminal),
                             move || !creates_card,
                             move |_| {
-                                let dprof = default_prof.clone();
                                 let rid_inner = rid_agent.clone();
                                 mutate_workflow_file(ui, &pid_agent, &fname_agent, move |doc| {
                                     let entry_agent = doc
@@ -3245,9 +3235,6 @@ fn execution_mode_section(
                                         .unwrap_or_else(|| {
                                             let sid = "agent:run".to_owned();
                                             let mut with = BTreeMap::new();
-                                            if !dprof.is_empty() {
-                                                with.insert("profile".into(), json!(dprof));
-                                            }
                                             with.insert(
                                                 "instruction".into(),
                                                 json!(
@@ -3335,14 +3322,31 @@ fn cardless_mode_fields(ui: Ui, item: &ScheduleItem) -> impl IntoElement {
     let host_profs: Vec<_> = crate::backend::config_for_host(&item.host_id)
         .runtimes
         .into_iter()
-        .filter(|p| p.enabled)
+        .filter(|p| p.enabled && !p.is_identity())
         .collect();
-    let profiles = if host_profs.is_empty() {
-        ui.runtimes.get()
+    let profiles: Vec<_> = if host_profs.is_empty() {
+        ui.runtimes
+            .get()
+            .into_iter()
+            .filter(|p| p.enabled && !p.is_identity())
+            .collect()
     } else {
         host_profs
     };
+    let proj_id = (!item.is_global()).then(|| item.project_id.clone());
+    let bots: Vec<_> = ui
+        .bots
+        .get()
+        .into_iter()
+        .filter(|b| {
+            b.enabled
+                && (b.scope != canban_types::BotScope::Project
+                    || proj_id.is_none()
+                    || b.scope_id.as_deref() == proj_id.as_deref())
+        })
+        .collect();
     let cur_prof = item.profile_id.clone().unwrap_or_default();
+    let cur_is_default = cur_prof.is_empty() || canban_types::is_legacy_role_id(&cur_prof);
     let step_id = item.agent_step_id.clone();
     let instruction = item.agent_instruction.clone();
     let pid = draft_key(&item.project_id, &item.host_id);
@@ -3351,46 +3355,100 @@ fn cardless_mode_fields(ui: Ui, item: &ScheduleItem) -> impl IntoElement {
     let fname_inst = item.filename.clone();
     let step_for_inst = step_id.clone();
 
+    let mut target_buttons = view().flex_row().flex_wrap().gap_1p5();
+    {
+        let scope = pid.clone();
+        let f = fname.clone();
+        let st = step_id.clone();
+        target_buttons = target_buttons.child(compact_action(
+            "Default",
+            if cur_is_default {
+                Variant::Primary
+            } else {
+                Variant::Secondary
+            },
+            move |_| {
+                let target_step = st.clone();
+                mutate_workflow_file(ui, &scope, &f, move |doc| {
+                    if let Some(sid) = target_step
+                        && let Some(step) = doc.steps.iter_mut().find(|s| s.id == sid)
+                    {
+                        step.with.remove("profile");
+                        step.with.remove("bot");
+                        step.with.remove("runtime");
+                    }
+                });
+            },
+        ));
+    }
+    for bot in bots {
+        let slug = bot.slug.clone();
+        let selected = !cur_is_default && (cur_prof == bot.slug || cur_prof == bot.id);
+        let scope = pid.clone();
+        let f = fname.clone();
+        let st = step_id.clone();
+        target_buttons = target_buttons.child(compact_action(
+            format!("{} (@{})", bot.name, bot.slug),
+            if selected {
+                Variant::Primary
+            } else {
+                Variant::Secondary
+            },
+            move |_| {
+                let bval = slug.clone();
+                let target_step = st.clone();
+                mutate_workflow_file(ui, &scope, &f, move |doc| {
+                    if let Some(sid) = target_step
+                        && let Some(step) = doc.steps.iter_mut().find(|s| s.id == sid)
+                    {
+                        step.with.remove("profile");
+                        step.with.remove("runtime");
+                        step.with.insert("bot".into(), json!(bval));
+                    }
+                });
+            },
+        ));
+    }
+    for prof in profiles {
+        let prof_id = prof.id.clone();
+        let selected = !cur_is_default && prof_id == cur_prof;
+        let title = prof
+            .name
+            .clone()
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| crate::sessions::runtime_display_label(&prof.id));
+        let scope = pid.clone();
+        let f = fname.clone();
+        let st = step_id.clone();
+        target_buttons = target_buttons.child(compact_action(
+            title,
+            if selected {
+                Variant::Primary
+            } else {
+                Variant::Secondary
+            },
+            move |_| {
+                let pval = prof_id.clone();
+                let target_step = st.clone();
+                mutate_workflow_file(ui, &scope, &f, move |doc| {
+                    if let Some(sid) = target_step
+                        && let Some(step) = doc.steps.iter_mut().find(|s| s.id == sid)
+                    {
+                        step.with.remove("profile");
+                        step.with.remove("bot");
+                        step.with.insert("runtime".into(), json!(pval));
+                    }
+                });
+            },
+        ));
+    }
+
     view()
         .gap_2p5()
         .pl_3()
         .border_l_1()
         .border_color(BORDER)
-        .child(
-            view().gap_1().child(muted("Runtime")).child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .gap_1p5()
-                    .children(profiles.into_iter().map(|prof| {
-                        let prof_id = prof.id.clone();
-                        let selected = prof_id == cur_prof;
-                        let scope = pid.clone();
-                        let f = fname.clone();
-                        let st = step_id.clone();
-                        compact_action(
-                            format!("@{}", prof.id),
-                            if selected {
-                                Variant::Primary
-                            } else {
-                                Variant::Secondary
-                            },
-                            move |_| {
-                                let pval = prof_id.clone();
-                                let target_step = st.clone();
-                                mutate_workflow_file(ui, &scope, &f, move |doc| {
-                                    if let Some(sid) = target_step
-                                        && let Some(step) =
-                                            doc.steps.iter_mut().find(|s| s.id == sid)
-                                    {
-                                        step.with.insert("profile".into(), json!(pval));
-                                    }
-                                });
-                            },
-                        )
-                    })),
-            ),
-        )
+        .child(view().gap_1().child(muted("Target")).child(target_buttons))
         .child(if let Some(sid) = step_for_inst {
             view()
                 .gap_1()
@@ -3637,7 +3695,12 @@ fn history_panel_section(
                                                 .text_size(px(11.5)),
                                             )
                                             .child(if let Some(prof) = &run.profile_id {
-                                                muted(format!("@{prof}"))
+                                                let lbl = ui.bots.with(|bots| {
+                                                    crate::sessions::bot_or_runtime_label(
+                                                        bots, prof,
+                                                    )
+                                                });
+                                                muted(lbl)
                                                     .font_family(MONO_FONT)
                                                     .text_size(px(11.5))
                                                     .into_element()
@@ -3755,7 +3818,9 @@ fn history_panel_section(
                                     .children(run.steps.iter().enumerate().map(|(idx, st)| {
                                         let prefix = if idx > 0 { "→ " } else { "" };
                                         let kind_lbl = if let Some(prof) = &st.profile_id {
-                                            format!("@{prof}")
+                                            ui.bots.with(|bots| {
+                                                crate::sessions::bot_or_runtime_label(bots, prof)
+                                            })
                                         } else {
                                             st.step_id.clone()
                                         };
@@ -4050,7 +4115,7 @@ mod tests {
             creates_card: true,
             starts_with_script: false,
             target_column: Some("develop".into()),
-            profile_id: Some("developer".into()),
+            profile_id: Some("codex".into()),
             enabled: true,
             last_scheduled_at: None,
             next_run_at: Some(now_ms + 5_000_000),

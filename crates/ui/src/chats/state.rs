@@ -8001,11 +8001,6 @@ fn send_payload_with_queue_restore_and_error(
         return;
     }
 
-    let profile_id = ui
-        .snapshot
-        .with_untracked(|s| bot_for_thread(s, &thread_id).map(|b| b.profile_id))
-        .filter(|id| !id.trim().is_empty());
-
     let mut params = json!({
         "thread_id": thread_id,
         "text": text,
@@ -8013,9 +8008,6 @@ fn send_payload_with_queue_restore_and_error(
     });
     if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
         params["host_id"] = json!(host_id);
-    }
-    if let Some(pid) = profile_id {
-        params["profile_id"] = json!(pid);
     }
     if !images.is_empty() {
         let encoded: Vec<Value> = images

@@ -660,18 +660,8 @@ pub fn move_column(doc: &mut Document, column: &str, to: usize) -> Result<()> {
 pub fn template(kind: &str) -> Option<Step> {
     let (id, name, uses, with): (&str, &str, &str, Vec<(&str, Value)>) = match kind {
         "agent" => ("agent", "Agent", "agent", vec![]),
-        "plan" => (
-            "agent:plan",
-            "Plan task",
-            "agent",
-            vec![("default_agent", json!("developer"))],
-        ),
-        "review" => (
-            "agent:review",
-            "Review",
-            "agent",
-            vec![("override", json!("reviewer"))],
-        ),
+        "plan" => ("agent:plan", "Plan task", "agent", vec![]),
+        "review" => ("agent:review", "Review", "agent", vec![]),
         "approval" => (
             "approval",
             "Human approval",
@@ -744,12 +734,8 @@ mod tests {
     }
     fn compiles(d: &Document) -> canban_types::WorkflowDefinition {
         let flow = d.compile().unwrap();
-        crate::definition::validate_definition(
-            &flow,
-            &[],
-            &["developer".into(), "reviewer".into()],
-        )
-        .unwrap();
+        crate::definition::validate_definition(&flow, &[], &[], &["codex".into(), "claude".into()])
+            .unwrap();
         flow
     }
 

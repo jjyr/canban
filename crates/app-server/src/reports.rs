@@ -39,10 +39,11 @@ impl AppServer {
         );
         let key = strp(&p, "request_key")?;
         let fingerprint = canban_context::digest(&serde_json::to_vec(&p)?);
-        let requested_profile = p["profile_id"]
+        let requested_profile = p["runtime_id"]
             .as_str()
+            .or_else(|| p["profile_id"].as_str())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
             .map(str::to_owned);
         // Validate association and duplicate key before publishing any report file.
         let (entry_opt, card, project) = {
@@ -225,7 +226,10 @@ impl AppServer {
                 .and_then(|t| t.agent.as_ref())
                 .map(|r| r.profile.id.clone())
                 .or_else(|| requested_profile.clone())
-                .unwrap_or_else(|| config.default_agent.clone());
+                .filter(|id| !canban_types::is_legacy_role_id(id))
+                .unwrap_or_else(|| {
+                    crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref())
+                });
             let actor = format!("agent:{profile_label}");
             let terminal_id = entry_opt.as_ref().map(|t| t.id.clone());
             let run_number = entry_opt
@@ -437,12 +441,15 @@ impl AppServer {
                 card.revision += 1;
                 db.save(&card)?;
                 if let Some(from) = returned_from {
+                    let return_actor = canban_runtimes::display_name(&profile_label)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| "Task Agent".to_owned());
                     log(
                         db,
                         &card,
                         "card.stage_changed",
                         &actor,
-                        &format!("{from} → {} (returned by @{profile_label})", card.stage),
+                        &format!("{from} → {} (returned by {return_actor})", card.stage),
                         terminal_id.clone(),
                         json!({
                             "from": from,

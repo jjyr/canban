@@ -7,7 +7,7 @@ use crate::source::Document;
 use anyhow::{Result, ensure};
 
 pub const BASELINE: u32 = 1;
-pub const CURRENT: u32 = 14;
+pub const CURRENT: u32 = 15;
 
 pub struct Migration {
     pub version: u32,
@@ -66,6 +66,10 @@ const STEPS: &[Migration] = &[
     Migration {
         version: 14,
         up: v14_bot_steps_and_triggers,
+    },
+    Migration {
+        version: 15,
+        up: v15_agent_bot_and_runtime,
     },
 ];
 
@@ -434,6 +438,116 @@ fn v14_bot_steps_and_triggers(doc: &mut Document) -> Result<()> {
     Ok(())
 }
 
+fn is_known_runtime_id(raw: &str) -> bool {
+    let id = raw.trim();
+    if id.is_empty() {
+        return false;
+    }
+    matches!(id, "codex" | "claude" | "agy" | "pi")
+        || id.starts_with("herdr-")
+        || canban_runtimes::builtin_catalog()
+            .iter()
+            .any(|entry| entry.id == id)
+}
+
+fn classify_legacy_target(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || canban_types::is_legacy_role_id(trimmed) {
+        (None, None)
+    } else if is_known_runtime_id(trimmed) {
+        (None, Some(trimmed.to_owned()))
+    } else {
+        (Some(trimmed.to_owned()), None)
+    }
+}
+
+fn take_trimmed_string(
+    map: &mut std::collections::BTreeMap<String, serde_json::Value>,
+    key: &str,
+) -> Option<String> {
+    map.remove(key).and_then(|v| {
+        v.as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    })
+}
+
+fn normalize_optional_target_key(
+    map: &mut std::collections::BTreeMap<String, serde_json::Value>,
+    key: &str,
+) -> Option<String> {
+    let val = map.get(key)?;
+    match val {
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim().to_owned();
+            if trimmed.is_empty() {
+                map.remove(key);
+                None
+            } else {
+                if trimmed != *s {
+                    map.insert(key.to_owned(), serde_json::json!(trimmed));
+                }
+                Some(trimmed)
+            }
+        }
+        serde_json::Value::Null => {
+            map.remove(key);
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Schema 15: Remove legacy `profile`, `default_agent`, and `override` keys from `agent` and
+/// `deliver` steps in favor of explicit `with.bot` and `with.runtime`. Built-in legacy roles
+/// (`developer`, `reviewer`, `planner`, `merger`) are dropped (default runtime); known runtime
+/// IDs map to `with.runtime`; all other custom IDs map to `with.bot`.
+fn v15_agent_bot_and_runtime(doc: &mut Document) -> Result<()> {
+    for step in &mut doc.steps {
+        match step.kind() {
+            "agent" => {
+                let legacy_override = take_trimmed_string(&mut step.with, "override");
+                let legacy_default = take_trimmed_string(&mut step.with, "default_agent");
+                let legacy_profile = take_trimmed_string(&mut step.with, "profile");
+                let explicit_bot = normalize_optional_target_key(&mut step.with, "bot");
+                let explicit_runtime = normalize_optional_target_key(&mut step.with, "runtime");
+                if explicit_bot.is_none()
+                    && explicit_runtime.is_none()
+                    && let Some(raw) = legacy_override.or(legacy_default).or(legacy_profile)
+                {
+                    let (bot, runtime) = classify_legacy_target(&raw);
+                    if let Some(b) = bot {
+                        step.with.insert("bot".to_owned(), serde_json::json!(b));
+                    } else if let Some(rt) = runtime {
+                        step.with
+                            .insert("runtime".to_owned(), serde_json::json!(rt));
+                    }
+                }
+            }
+            "deliver" => {
+                let legacy_profile = take_trimmed_string(&mut step.with, "profile");
+                let explicit_bot = normalize_optional_target_key(&mut step.with, "bot");
+                let explicit_runtime = normalize_optional_target_key(&mut step.with, "runtime");
+                if explicit_bot.is_none()
+                    && explicit_runtime.is_none()
+                    && let Some(raw) = legacy_profile
+                {
+                    let (bot, runtime) = classify_legacy_target(&raw);
+                    if let Some(b) = bot {
+                        step.with.insert("bot".to_owned(), serde_json::json!(b));
+                    } else if let Some(rt) = runtime {
+                        step.with
+                            .insert("runtime".to_owned(), serde_json::json!(rt));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,10 +588,24 @@ steps:
             !doc.steps[0].with.contains_key("instruction"),
             "unmodified v1 default prompt is stripped"
         );
+        assert!(
+            !doc.steps[0].with.contains_key("profile")
+                && !doc.steps[0].with.contains_key("default_agent")
+                && !doc.steps[0].with.contains_key("override")
+                && !doc.steps[0].with.contains_key("bot")
+                && !doc.steps[0].with.contains_key("runtime"),
+            "legacy developer role is dropped on v15 upgrade"
+        );
         assert_eq!(
             doc.steps[1].with["instruction"].as_str(),
             Some("Check security invariants specifically."),
             "custom prompt is preserved verbatim"
+        );
+        assert!(
+            !doc.steps[1].with.contains_key("override")
+                && !doc.steps[1].with.contains_key("bot")
+                && !doc.steps[1].with.contains_key("runtime"),
+            "legacy reviewer role is dropped on v15 upgrade"
         );
         assert!(
             upgrade_yaml(&upgraded).unwrap().is_none(),
@@ -711,5 +839,84 @@ steps:
             Some("${{ secrets.STAGING_TOKEN }}")
         );
         assert!(upgrade_yaml(&upgraded).unwrap().is_none());
+
+        // Verify v14 -> v15 maps legacy roles -> unset, known runtimes -> runtime, custom IDs -> bot.
+        let v14 = r#"schema: 14
+id: migration:v15
+name: Migration V15
+on:
+  develop:
+    event: card.column_entered
+    start_at: a_role
+steps:
+  - id: a_role
+    uses: agent
+    with:
+      default_agent: developer
+    next: a_rt
+  - id: a_rt
+    uses: agent
+    with:
+      override: codex
+    next: a_herdr
+  - id: a_herdr
+    uses: agent
+    with:
+      default_agent: herdr-custom
+    next: a_bot
+  - id: a_bot
+    uses: agent
+    with:
+      default_agent: ops-bot
+    next: d_legacy
+  - id: d_legacy
+    uses: deliver
+    with:
+      profile: merger
+    next: d_rt
+  - id: d_rt
+    uses: deliver
+    with:
+      profile: agy
+    next: d_bot
+  - id: d_bot
+    uses: deliver
+    with:
+      profile: release-bot
+    next: __end
+  - id: __end
+    uses: complete
+"#;
+        let upgraded_v14 = upgrade_yaml(v14)
+            .unwrap()
+            .expect("v14 should upgrade to v15");
+        let d15 = crate::source::parse(&upgraded_v14).unwrap();
+        assert_eq!(d15.schema, 15);
+        assert!(d15.steps[0].with.is_empty());
+        assert_eq!(
+            d15.steps[1].with.get("runtime"),
+            Some(&serde_json::json!("codex"))
+        );
+        assert!(!d15.steps[1].with.contains_key("override"));
+        assert_eq!(
+            d15.steps[2].with.get("runtime"),
+            Some(&serde_json::json!("herdr-custom"))
+        );
+        assert_eq!(
+            d15.steps[3].with.get("bot"),
+            Some(&serde_json::json!("ops-bot"))
+        );
+        assert!(!d15.steps[4].with.contains_key("profile"));
+        assert!(!d15.steps[4].with.contains_key("bot"));
+        assert!(!d15.steps[4].with.contains_key("runtime"));
+        assert_eq!(
+            d15.steps[5].with.get("runtime"),
+            Some(&serde_json::json!("agy"))
+        );
+        assert_eq!(
+            d15.steps[6].with.get("bot"),
+            Some(&serde_json::json!("release-bot"))
+        );
+        assert!(upgrade_yaml(&upgraded_v14).unwrap().is_none());
     }
 }

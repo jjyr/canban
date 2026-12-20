@@ -201,7 +201,9 @@ pub(super) fn sync_scope_schedules(
                 })
             });
             let profile_id = if rule.card.is_none() {
-                canban_workflow_engine::source::schedule_agent_profile(&rev.definition, rule_id)
+                let (bot_opt, rt_opt) =
+                    canban_workflow_engine::source::schedule_agent_target(&rev.definition, rule_id);
+                bot_opt.or(rt_opt)
             } else {
                 None
             };
@@ -616,13 +618,33 @@ pub(super) fn fire_schedule(
             .and_then(|sid| rev.definition.steps.get(sid));
         let starts_with_agent = matches!(start_step_def, Some(WorkflowStep::Agent { .. }));
         let step_prof = start_step_def
-            .and_then(WorkflowStep::agent_fallback_profile)
+            .and_then(|s| s.agent_runtime().or_else(|| s.agent_bot()))
+            .filter(|id| !canban_types::is_legacy_role_id(id))
             .map(str::to_owned);
         let selected_profile = if starts_with_agent {
+            let explicit_rt = if let Some(ref target) = step_prof {
+                if let Some(bot) = crate::sessions::find_bot_by_target(db, target)? {
+                    ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+                    let a = bot.acp_agent.trim();
+                    if !a.is_empty() {
+                        Some(a.to_owned())
+                    } else if !canban_types::is_legacy_role_id(&bot.profile_id)
+                        && !bot.profile_id.trim().is_empty()
+                    {
+                        Some(bot.profile_id.trim().to_owned())
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(target.clone())
+                }
+            } else {
+                None
+            };
             Some(canban_scheduler::select_in_project(
                 config,
                 project_opt.as_ref(),
-                step_prof.as_deref(),
+                explicit_rt.as_deref(),
             )?)
         } else {
             None
@@ -2712,15 +2734,47 @@ impl AppServer {
                     env: step_env,
                     ..
                 } => {
-                    let step_prof = step.agent_fallback_profile().map(str::to_owned);
+                    let step_prof = step
+                        .agent_runtime()
+                        .or_else(|| step.agent_bot())
+                        .filter(|id| !canban_types::is_legacy_role_id(id))
+                        .map(str::to_owned);
                     // Lazy admission: if this run started as a `script` without a TerminalEntry,
                     // allocate the TerminalEntry now and verify `scheduler.max_agents` capacity.
                     if run.terminal_id.is_none() {
                         let config = self.config();
+                        let explicit_rt = step_prof
+                            .as_deref()
+                            .or(run.profile_id.as_deref())
+                            .filter(|id| !canban_types::is_legacy_role_id(id));
+                        let resolved_rt = {
+                            let store = self.store.lock().unwrap();
+                            let db = store.db();
+                            if let Some(target) = explicit_rt {
+                                if let Some(bot) = crate::sessions::find_bot_by_target(db, target)?
+                                {
+                                    ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+                                    let a = bot.acp_agent.trim();
+                                    if !a.is_empty() {
+                                        Some(a.to_owned())
+                                    } else if !canban_types::is_legacy_role_id(&bot.profile_id)
+                                        && !bot.profile_id.trim().is_empty()
+                                    {
+                                        Some(bot.profile_id.trim().to_owned())
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    Some(target.to_owned())
+                                }
+                            } else {
+                                None
+                            }
+                        };
                         let prof = canban_scheduler::select_in_project(
                             &config,
                             project,
-                            step_prof.as_deref().or(run.profile_id.as_deref()),
+                            resolved_rt.as_deref(),
                         )?;
                         let mut deferred = false;
                         let mut aborted_cancelled = false;
@@ -3138,11 +3192,11 @@ impl AppServer {
     ) -> String {
         let scope_line = match project {
             Some(proj) => format!(
-                "You are running as scheduled Terminal Agent `@{}` for Project `{}` (`{}`).",
+                "You are running as scheduled Terminal Agent `{}` for Project `{}` (`{}`).",
                 profile.id, proj.name, proj.id
             ),
             None => format!(
-                "You are running as a host-level Global scheduled Terminal Agent `@{}`.",
+                "You are running as a host-level Global scheduled Terminal Agent `{}`.",
                 profile.id
             ),
         };
@@ -3280,13 +3334,15 @@ impl AppServer {
                 .profile_id
                 .clone()
                 .or_else(|| {
-                    p["profile_id"]
+                    p["runtime_id"]
                         .as_str()
+                        .or_else(|| p["profile_id"].as_str())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                 })
-                .unwrap_or_else(|| self.config().default_agent);
+                .filter(|id| !canban_types::is_legacy_role_id(id))
+                .unwrap_or_else(|| self.default_acp_agent());
             let actor = format!("agent:{profile_label}");
             let now_ms = self.now_ms();
             let report = Report {
@@ -3472,12 +3528,39 @@ impl AppServer {
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
                     let timeout_minutes = p["timeout_minutes"].as_u64().map(|v| v as u32);
-                    let profile = p["profile_id"]
+                    let explicit_bot = p["bot_id"]
+                        .as_str()
+                        .or_else(|| p["bot"].as_str())
+                        .map(str::trim)
+                        .map(|s| s.trim_start_matches('@'))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let explicit_runtime = p["runtime_id"]
+                        .as_str()
+                        .or_else(|| p["runtime"].as_str())
+                        .map(str::trim)
+                        .map(|s| s.trim_start_matches('@'))
+                        .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
+                        .map(str::to_owned);
+                    let (bot, runtime) = if explicit_bot.is_some() {
+                        (explicit_bot, None)
+                    } else if explicit_runtime.is_some() {
+                        (None, explicit_runtime)
+                    } else if let Some(legacy) = p["profile_id"]
                         .as_str()
                         .or_else(|| p["profile"].as_str())
                         .map(str::trim)
+                        .map(|s| s.trim_start_matches('@'))
                         .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
+                    {
+                        if let Some(found_bot) = crate::sessions::find_bot_by_target(db, legacy)? {
+                            (Some(found_bot.slug), None)
+                        } else {
+                            canban_types::classify_legacy_target(legacy)
+                        }
+                    } else {
+                        (None, None)
+                    };
                     let instruction = p["instruction"].as_str().unwrap_or("").trim().to_owned();
                     let script_body = p["script"].as_str().unwrap_or("").trim().to_owned();
 
@@ -3498,13 +3581,15 @@ impl AppServer {
                                 shell,
                                 working_directory,
                                 timeout_minutes,
-                                profile,
+                                bot,
+                                runtime,
                                 instruction,
                             }
                         }
                         "agent" => {
                             canban_workflow_engine::source::ScheduledWorkflowMode::AgentOnly {
-                                profile,
+                                bot,
+                                runtime,
                                 instruction,
                             }
                         }
@@ -3529,7 +3614,8 @@ impl AppServer {
                                     .map(str::trim)
                                     .filter(|s| !s.is_empty())
                                     .map(str::to_owned),
-                                profile,
+                                bot,
+                                runtime,
                                 instruction,
                             }
                         }

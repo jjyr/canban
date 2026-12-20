@@ -133,7 +133,12 @@ fn thread_overrides_bot_backend(
         if !a.is_empty() {
             a
         } else {
-            bot.profile_id.trim()
+            let p = bot.profile_id.trim();
+            if canban_types::is_legacy_role_id(p) {
+                ""
+            } else {
+                p
+            }
         }
     };
     let effective_bot_agent = if bot_raw.is_empty() {
@@ -618,7 +623,7 @@ pub(crate) struct WorkflowTurnHook {
     pub thread_id: String,
 }
 
-/// Callback metadata for failing an active `MergeBatch` if its `@merger` ACP turn
+/// Callback metadata for failing an active `MergeBatch` if its Merge Agent ACP turn
 /// finishes or fails while `batch.state == "running"` without calling `batch.report`.
 #[derive(Clone, Debug)]
 pub(crate) struct MergeBatchTurnHook {
@@ -967,7 +972,7 @@ impl Drop for ActiveTurnGuard {
             && can_lock_store
         {
             // On graceful shutdown, leave `MergeBatch` in `running` so `reconcile_startup_db`
-            // re-queues and resumes `@merger` on restart without discarding merge progress.
+            // re-queues and resumes the Merge Agent on restart without discarding merge progress.
             self.server.apply_merge_batch_turn_outcome(
                 &mb_hook,
                 ChatMessageStatus::Failed,
@@ -1503,7 +1508,7 @@ pub(crate) fn reconcile_startup_db(db: Db<'_>, now_ms: u64) -> Result<ReconcileR
     }
     // Re-queue any in-flight ACP-backed `MergeBatch` (`state == "running"`, `thread_id.is_some()`)
     // whose in-memory `MergeBatchTurnHook` and ACP process were lost across a restart so
-    // `pump_merge_batches` automatically resumes `@merger` on the preserved `_merge_queue`
+    // `pump_merge_batches` automatically resumes the Merge Agent on the preserved `_merge_queue`
     // worktree with a fresh live hook (and zero leaked `max_agents` slots while queued).
     for mut batch in db.list::<canban_types::MergeBatch>()? {
         if batch.state == "running" && batch.thread_id.is_some() {
@@ -2699,8 +2704,12 @@ impl AppServer {
                     if let Some(bot) = db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?) {
                         let agent = if !bot.acp_agent.trim().is_empty() {
                             bot.acp_agent
-                        } else {
+                        } else if !canban_types::is_legacy_role_id(&bot.profile_id)
+                            && !bot.profile_id.trim().is_empty()
+                        {
                             bot.profile_id
+                        } else {
+                            self.default_acp_agent()
                         };
                         return Ok(CommandsQuery {
                             bot_id: Some(bot.id),
@@ -2711,11 +2720,7 @@ impl AppServer {
                     }
                 }
             }
-            let fallback = if !cfg.default_agent.trim().is_empty() {
-                cfg.default_agent
-            } else {
-                "agy".to_owned()
-            };
+            let fallback = self.default_acp_agent();
             return Ok(CommandsQuery {
                 bot_id: None,
                 acp_agent: fallback,
@@ -2741,8 +2746,12 @@ impl AppServer {
                 .with_context(|| format!("Bot not found: {raw_id}"))?;
             let agent = if !bot.acp_agent.trim().is_empty() {
                 bot.acp_agent
-            } else {
+            } else if !canban_types::is_legacy_role_id(&bot.profile_id)
+                && !bot.profile_id.trim().is_empty()
+            {
                 bot.profile_id
+            } else {
+                self.default_acp_agent()
             };
             return Ok(CommandsQuery {
                 bot_id: Some(bot.id),
@@ -2752,11 +2761,7 @@ impl AppServer {
             });
         }
 
-        let fallback = if !cfg.default_agent.trim().is_empty() {
-            cfg.default_agent
-        } else {
-            "agy".to_owned()
-        };
+        let fallback = self.default_acp_agent();
         Ok(CommandsQuery {
             bot_id: None,
             acp_agent: fallback,
@@ -3143,14 +3148,19 @@ impl AppServer {
         });
     }
 
-    /// Resolves a runtime ID strictly against configured runtimes and `canban_runtimes::resolve_engine`,
-    /// without ever silently falling back to `config.default_agent` or `config.runtimes.first()`.
+    /// Resolves a runtime ID strictly against configured direct runtimes and
+    /// `canban_runtimes::resolve_engine`, never returning legacy role identities or
+    /// silently falling back to `config.default_agent` or `config.runtimes.first()`.
     fn resolve_acp_runtime(&self, config: &Config, runtime_id: &str) -> Result<RuntimeConfig> {
         let trimmed = runtime_id.trim();
         if trimmed.is_empty() {
             anyhow::bail!("Runtime not found: {runtime_id}");
         }
-        if let Some(runtime) = config.runtimes.iter().find(|p| p.id == trimmed) {
+        if let Some(runtime) = config
+            .runtimes
+            .iter()
+            .find(|p| p.id == trimmed && !p.is_identity())
+        {
             return Ok(runtime.clone());
         }
         if let Ok(runtime) = canban_runtimes::resolve_engine(config, trimmed, Some(&self.home)) {
@@ -3747,48 +3757,41 @@ impl AppServer {
         let thread = db
             .get_chat_thread(canonical_tid)?
             .with_context(|| format!("Chat thread not found: {}", req.thread_id))?;
-        let role_free_runtime = req.bot_id.is_none()
-            && req
-                .profile_id
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-        let explicit_bot_id = if role_free_runtime {
-            None
+        let default_acp_agent = bots::resolve_default_acp_agent(config, self.exec_runner.as_ref());
+        let raw_req_profile = req
+            .profile_id
+            .as_deref()
+            .map(str::trim)
+            .map(|s| s.trim_start_matches('@'))
+            .filter(|s| !s.is_empty());
+        // If `req.profile_id` matches a user-created Bot, honor that Bot first (even if its slug
+        // happens to match a legacy role alias). Otherwise, treat legacy role aliases
+        // (`developer`/`reviewer`/`planner`/`merger`) as no explicit override.
+        let profile_bot_match = if req.bot_id.is_none()
+            && let Some(candidate) = raw_req_profile
+        {
+            let cbid = bots::canonical_bot_id(candidate);
+            db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?)
         } else {
-            req.bot_id.as_deref().or(thread.bot_id.as_deref())
+            None
         };
-        let (bot_opt, matched_via_role_alias) = match explicit_bot_id {
-            Some(bid) => {
-                let cbid = bots::canonical_bot_id(bid);
-                let found = db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?);
-                (found, false)
-            }
-            None => {
-                let candidate = req
-                    .profile_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(config.default_agent.as_str());
-                let found = if candidate.is_empty() {
-                    None
-                } else {
-                    let cbid = bots::canonical_bot_id(candidate);
-                    db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?)
-                };
-                let matched = found.is_some();
-                (found, matched)
-            }
+        let req_profile_id = raw_req_profile
+            .filter(|rp| profile_bot_match.is_some() || !canban_types::is_legacy_role_id(rp));
+        let role_free_runtime = req.bot_id.is_none() && req_profile_id.is_some();
+        let (bot_opt, matched_via_role_alias) = if let Some(found) = profile_bot_match {
+            (Some(found), true)
+        } else if role_free_runtime {
+            (None, false)
+        } else if let Some(bid) = req.bot_id.as_deref().or(thread.bot_id.as_deref()) {
+            let cbid = bots::canonical_bot_id(bid);
+            let found = db.get_bot(cbid)?.or(db.get_bot_by_slug(cbid)?);
+            (found, false)
+        } else {
+            (None, false)
         };
         if let Some(ref bot) = bot_opt {
             anyhow::ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
         }
-        let req_profile_id = req
-            .profile_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
         let req_matches_bot_alias = bot_opt
             .as_ref()
             .is_some_and(|b| req_profile_id.is_some_and(|rp| rp == b.id || rp == b.slug));
@@ -3796,44 +3799,33 @@ impl AppServer {
             .acp_agent
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s));
+        let bot_agent = || {
+            bot_opt
+                .as_ref()
+                .map(|b| {
+                    let agent = b.acp_agent.trim();
+                    if !agent.is_empty() {
+                        agent
+                    } else {
+                        b.profile_id.trim()
+                    }
+                })
+                .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
+        };
         let resolved_profile_id =
             if matched_via_role_alias || req_matches_bot_alias || req_profile_id.is_none() {
                 thread_acp_agent
-                    .or_else(|| {
-                        bot_opt
-                            .as_ref()
-                            .map(|b| {
-                                let agent = b.acp_agent.trim();
-                                if !agent.is_empty() {
-                                    agent
-                                } else {
-                                    b.profile_id.trim()
-                                }
-                            })
-                            .filter(|s| !s.is_empty())
-                    })
-                    .or(req_profile_id)
+                    .or_else(bot_agent)
+                    .or(req_profile_id.filter(|rp| !canban_types::is_legacy_role_id(rp)))
                     .map(str::to_owned)
-                    .unwrap_or_else(|| config.default_agent.clone())
+                    .unwrap_or_else(|| default_acp_agent.clone())
             } else {
                 req_profile_id
                     .or(thread_acp_agent)
-                    .or_else(|| {
-                        bot_opt
-                            .as_ref()
-                            .map(|b| {
-                                let agent = b.acp_agent.trim();
-                                if !agent.is_empty() {
-                                    agent
-                                } else {
-                                    b.profile_id.trim()
-                                }
-                            })
-                            .filter(|s| !s.is_empty())
-                    })
+                    .or_else(bot_agent)
                     .map(str::to_owned)
-                    .unwrap_or_else(|| config.default_agent.clone())
+                    .unwrap_or_else(|| default_acp_agent.clone())
             };
         let profile = self.resolve_acp_runtime(config, &resolved_profile_id)?;
         let backend_kind = canban_runtimes::acp_backend_for_runtime(&profile)
@@ -4022,15 +4014,14 @@ impl AppServer {
         db.save_acp_session(&session_rec)?;
         let resumable_prev_session = if can_resume_prev { prev_session } else { None };
 
-        let sender_kind = if bot_opt.is_some() {
-            ChatSenderKind::Bot
-        } else {
-            ChatSenderKind::Agent
+        let (sender_kind, sender_id, msg_profile_id) = match bot_opt.as_ref() {
+            Some(bot) => (ChatSenderKind::Bot, bot.id.clone(), None),
+            None => (
+                ChatSenderKind::Agent,
+                "task_agent".to_owned(),
+                Some(profile.id.clone()),
+            ),
         };
-        let sender_id = bot_opt
-            .as_ref()
-            .map(|b| b.id.clone())
-            .unwrap_or_else(|| profile.id.clone());
         let assistant_msg = ChatMessage {
             id: format!("msg-{}", self.next_id()),
             thread_id: thread.id.clone(),
@@ -4038,7 +4029,7 @@ impl AppServer {
             client_request_key: None,
             sender_kind,
             sender_id,
-            profile_id: Some(profile.id.clone()),
+            profile_id: msg_profile_id,
             external_sender: None,
             parts: Vec::new(),
             status: ChatMessageStatus::Streaming,
@@ -7833,56 +7824,53 @@ impl AppServer {
     )> {
         let config = self.config();
         let default_agent = self.default_acp_agent();
-        let (thread, bot_opt, matched_via_role_alias) = {
+        let raw_req_profile = profile_override
+            .map(str::trim)
+            .map(|s| s.trim_start_matches('@'))
+            .filter(|s| !s.is_empty());
+        let (thread, bot_opt, matched_via_role_alias, req_profile_id) = {
             let store = self.store.lock().ok()?;
             let db = store.db();
             let thread = db.get_chat_thread(thread_id).ok()??;
-            let role_free_runtime = bot_override.is_none()
-                && profile_override
-                    .map(str::trim)
-                    .is_some_and(|s| !s.is_empty());
-            let explicit_bot_id = if role_free_runtime {
-                None
+            let profile_bot_match = if bot_override.is_none()
+                && let Some(candidate) = raw_req_profile
+            {
+                let cbid = bots::canonical_bot_id(candidate);
+                db.get_bot(cbid)
+                    .ok()
+                    .flatten()
+                    .or_else(|| db.get_bot_by_slug(cbid).ok().flatten())
             } else {
+                None
+            };
+            let req_profile_id = raw_req_profile
+                .filter(|rp| profile_bot_match.is_some() || !canban_types::is_legacy_role_id(rp));
+            let role_free_runtime = bot_override.is_none() && req_profile_id.is_some();
+            let (bot_opt, matched_via_role_alias) = if let Some(found) = profile_bot_match {
+                (Some(found), true)
+            } else if role_free_runtime {
+                (None, false)
+            } else if let Some(bid) =
                 bot_override
                     .or(thread.bot_id.as_deref())
                     .or(match &thread.owner {
                         canban_bots::ThreadOwner::Bot { bot_id } => Some(bot_id.as_str()),
                         canban_bots::ThreadOwner::Resource(_) => None,
                     })
+            {
+                let cbid = bots::canonical_bot_id(bid);
+                let found = db
+                    .get_bot(cbid)
+                    .ok()
+                    .flatten()
+                    .or_else(|| db.get_bot_by_slug(cbid).ok().flatten());
+                (found, false)
+            } else {
+                (None, false)
             };
-            let (bot_opt, matched_via_role_alias) = match explicit_bot_id {
-                Some(bid) => {
-                    let cbid = bots::canonical_bot_id(bid);
-                    let found = db
-                        .get_bot(cbid)
-                        .ok()
-                        .flatten()
-                        .or_else(|| db.get_bot_by_slug(cbid).ok().flatten());
-                    (found, false)
-                }
-                None => {
-                    let candidate = profile_override
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(config.default_agent.as_str());
-                    let found = if candidate.is_empty() {
-                        None
-                    } else {
-                        let cbid = bots::canonical_bot_id(candidate);
-                        db.get_bot(cbid)
-                            .ok()
-                            .flatten()
-                            .or_else(|| db.get_bot_by_slug(cbid).ok().flatten())
-                    };
-                    let matched = found.is_some();
-                    (found, matched)
-                }
-            };
-            (thread, bot_opt, matched_via_role_alias)
+            (thread, bot_opt, matched_via_role_alias, req_profile_id)
         };
 
-        let req_profile_id = profile_override.map(str::trim).filter(|s| !s.is_empty());
         let req_matches_bot_alias = bot_opt
             .as_ref()
             .is_some_and(|b| req_profile_id.is_some_and(|rp| rp == b.id || rp == b.slug));
@@ -7890,7 +7878,7 @@ impl AppServer {
             .acp_agent
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty());
+            .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s));
         let bot_agent = || {
             bot_opt
                 .as_ref()
@@ -7902,21 +7890,21 @@ impl AppServer {
                         b.profile_id.trim()
                     }
                 })
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
         };
         let resolved_profile_id =
             if matched_via_role_alias || req_matches_bot_alias || req_profile_id.is_none() {
                 thread_acp_agent
                     .or_else(bot_agent)
-                    .or(req_profile_id)
+                    .or(req_profile_id.filter(|rp| !canban_types::is_legacy_role_id(rp)))
                     .map(str::to_owned)
-                    .unwrap_or_else(|| config.default_agent.clone())
+                    .unwrap_or_else(|| default_agent.clone())
             } else {
                 req_profile_id
                     .or(thread_acp_agent)
                     .or_else(bot_agent)
                     .map(str::to_owned)
-                    .unwrap_or_else(|| config.default_agent.clone())
+                    .unwrap_or_else(|| default_agent.clone())
             };
         let profile = self
             .resolve_acp_runtime(&config, &resolved_profile_id)

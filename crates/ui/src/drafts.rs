@@ -29,14 +29,9 @@ pub struct Draft {
     pub instructions: String,
     pub title: String,
     pub body: String,
-    #[serde(default)]
-    pub assignee: Option<String>,
     pub comment: String,
     #[serde(skip)]
     pub comment_error: String,
-    pub recipients: Vec<String>,
-    #[serde(default)]
-    pub suppressed_recipients: Vec<String>,
     #[cfg(not(target_arch = "wasm32"))]
     #[serde(skip)]
     pub uploads: Vec<crate::card::attachments::Upload>,
@@ -66,12 +61,9 @@ impl Draft {
             !self.title.is_empty()
                 || !self.body.is_empty()
                 || !self.instructions.is_empty()
-                || !self.recipients.is_empty()
-                || self.assignee.is_some()
                 || self.selected_issue.is_some()
         } else {
-            key.starts_with("card:")
-                && (self.dirty() || !self.comment.is_empty() || !self.recipients.is_empty())
+            key.starts_with("card:") && (self.dirty() || !self.comment.is_empty())
         }
     }
     pub fn dirty(&self) -> bool {

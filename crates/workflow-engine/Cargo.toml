@@ -22,6 +22,7 @@ runtime = [
 
 [dependencies]
 anyhow.workspace = true
+canban-runtimes = { workspace = true, default-features = false }
 canban-types.workspace = true
 serde_json.workspace = true
 canban-storage = { workspace = true, optional = true }
