@@ -9108,7 +9108,10 @@ fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
         let wire_chunks: Vec<String> = devpc_acp
             .untainted_emitted_parent_replies()
             .into_iter()
-            .filter(|e| e.thread_id.as_deref() == Some(raw_tid.as_str()))
+            .filter(|e| {
+                e.kind == crate::acp_fake::SimAcpEmittedPartKind::Text
+                    && e.thread_id.as_deref() == Some(raw_tid.as_str())
+            })
             .map(|e| e.text)
             .collect();
         ensure!(
@@ -10091,7 +10094,10 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             let web_wire_chunks: Vec<String> = web_acp
                 .untainted_emitted_parent_replies()
                 .into_iter()
-                .filter(|e| e.thread_id.as_deref() == Some(web_steer_tid.as_str()))
+                .filter(|e| {
+                    e.kind == crate::acp_fake::SimAcpEmittedPartKind::Text
+                        && e.thread_id.as_deref() == Some(web_steer_tid.as_str())
+                })
                 .map(|e| e.text)
                 .collect();
             ensure!(
@@ -10731,7 +10737,10 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
         let desk_wire_chunks: Vec<String> = desk_acp
             .untainted_emitted_parent_replies()
             .into_iter()
-            .filter(|e| e.thread_id.as_deref() == Some(steer_raw_tid.as_str()))
+            .filter(|e| {
+                e.kind == crate::acp_fake::SimAcpEmittedPartKind::Text
+                    && e.thread_id.as_deref() == Some(steer_raw_tid.as_str())
+            })
             .map(|e| e.text)
             .collect();
         ensure!(
@@ -10989,7 +10998,10 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
         let mob_wire_chunks: Vec<String> = mob_acp
             .untainted_emitted_parent_replies()
             .into_iter()
-            .filter(|e| e.thread_id.as_deref() == Some(steer_raw_tid.as_str()))
+            .filter(|e| {
+                e.kind == crate::acp_fake::SimAcpEmittedPartKind::Text
+                    && e.thread_id.as_deref() == Some(steer_raw_tid.as_str())
+            })
             .map(|e| e.text)
             .collect();
         ensure!(

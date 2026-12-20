@@ -2396,7 +2396,10 @@ fn verify_mounted_webui_live_steer_dom_parity(
         .untainted_emitted_parent_replies();
     let wire_texts: Vec<String> = emitted
         .into_iter()
-        .filter(|e| e.thread_id.as_deref() == Some(steer_tid.as_str()))
+        .filter(|e| {
+            e.kind == crate::acp_fake::SimAcpEmittedPartKind::Text
+                && e.thread_id.as_deref() == Some(steer_tid.as_str())
+        })
         .map(|e| e.text)
         .collect();
     ensure!(

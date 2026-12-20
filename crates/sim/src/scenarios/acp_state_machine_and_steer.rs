@@ -3624,7 +3624,10 @@ pub fn run(seed: u64) -> Result<u64> {
             let pi_wire_texts: Vec<String> = acp
                 .untainted_emitted_parent_replies()
                 .into_iter()
-                .filter(|e| e.thread_id.as_deref() == Some(pi_raw_tid.as_str()))
+                .filter(|e| {
+                    e.kind == crate::acp_fake::SimAcpEmittedPartKind::Text
+                        && e.thread_id.as_deref() == Some(pi_raw_tid.as_str())
+                })
                 .map(|e| e.text)
                 .collect();
             ensure!(
