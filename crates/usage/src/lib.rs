@@ -1,5 +1,6 @@
 //! Local subscription quota readings. Never returns or persists credentials.
 use canban_exec::CommandRunner;
+pub use canban_types::is_usage_provider_enabled;
 use canban_types::{Clock, Config};
 use serde_json::{Value, json};
 use std::{
@@ -9,6 +10,7 @@ use std::{
 };
 
 const PROBE: &str = include_str!("probe.py");
+const USAGE_PROVIDERS: [&str; 3] = ["codex", "claude", "agy"];
 const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(20);
 const MIN_REQUEST_SPACING_MS: u64 = 10_000;
 const REFRESH_INTERVAL_MS: u64 = 600_000;
@@ -16,6 +18,27 @@ const REJECTED_BACKOFF_MS: u64 = 1_800_000;
 const ERROR_BACKOFF_MS: u64 = 300_000;
 
 type UsageUpdateHook = Arc<dyn Fn(Value) + Send + Sync>;
+
+fn enabled_providers(config: &Config) -> [bool; 3] {
+    USAGE_PROVIDERS.map(|p| is_usage_provider_enabled(&config.runtimes, p))
+}
+
+fn provider_index(provider: &str) -> Option<usize> {
+    match provider {
+        "codex" => Some(0),
+        "claude" => Some(1),
+        "agy" => Some(2),
+        _ => None,
+    }
+}
+
+fn is_provider_in_mask(mask: [bool; 3], provider: &str) -> bool {
+    provider_index(provider).is_some_and(|idx| mask[idx])
+}
+
+fn has_newly_enabled_provider(previous: Option<[bool; 3]>, current: [bool; 3]) -> bool {
+    previous.is_some_and(|prev| (0..3).any(|idx| !prev[idx] && current[idx]))
+}
 
 #[derive(Default)]
 struct Entry {
@@ -26,6 +49,8 @@ struct Entry {
     updated: Option<u64>,
     due_ms: Option<u64>,
     requested_ms: Option<u64>,
+    last_enabled: Option<[bool; 3]>,
+    pending_refresh: Option<Config>,
     on_update: Option<UsageUpdateHook>,
 }
 
@@ -37,6 +62,28 @@ impl Entry {
             "updated_at": self.updated,
             "error": self.error,
         })
+    }
+
+    fn prune_disabled(&mut self, enabled: [bool; 3], now_ms: u64) -> bool {
+        let before = self.readings.len();
+        self.readings.retain(|r| {
+            r["provider"]
+                .as_str()
+                .is_some_and(|p| is_provider_in_mask(enabled, p))
+        });
+        let mut changed = self.readings.len() != before;
+        let any_enabled = enabled.iter().any(|&v| v);
+        if !any_enabled {
+            if self.error.take().is_some() {
+                changed = true;
+            }
+            self.access_blocked = false;
+            self.due_ms = None;
+        }
+        if changed {
+            self.updated = Some(self.updated.map_or(now_ms, |prev| prev.max(now_ms)));
+        }
+        changed
     }
 }
 
@@ -66,37 +113,126 @@ impl Service {
         self.entry.lock().unwrap().on_update = Some(Arc::new(hook));
     }
 
-    pub fn request(&self, config: Config, refresh: bool) -> Value {
+    /// Seeds the initial enabled-provider mask at startup without triggering probes.
+    pub fn sync_initial_config(&self, config: &Config) {
+        let mut e = self.entry.lock().unwrap();
+        if e.last_enabled.is_none() {
+            e.last_enabled = Some(enabled_providers(config));
+        }
+    }
+
+    /// Immediately reconciles cached readings when runtime configuration changes:
+    /// prunes disabled providers (publishing an update) and bypasses cooldown/spacing to probe
+    /// promptly whenever any provider transitions from disabled to enabled.
+    pub fn on_config_changed(&self, config: Config) {
         let now_ms = self.clock.now_ms();
-        let should_run = {
+        let enabled = enabled_providers(&config);
+        let any_enabled = enabled.iter().any(|&v| v);
+
+        let (pruned_publish, should_run) = {
             let mut e = self.entry.lock().unwrap();
-            let due = e.due_ms.is_none_or(|t| now_ms >= t);
-            let spaced = e
-                .requested_ms
-                .is_none_or(|t| now_ms.saturating_sub(t) >= MIN_REQUEST_SPACING_MS);
-            if !e.busy && spaced && (due || refresh) && (!e.access_blocked || refresh) {
-                e.busy = true;
-                e.requested_ms = Some(now_ms);
-                true
+            let newly_enabled = has_newly_enabled_provider(e.last_enabled, enabled);
+            e.last_enabled = Some(enabled);
+            let pruned = e.prune_disabled(enabled, now_ms);
+
+            if !any_enabled {
+                e.pending_refresh = None;
+                let publish = pruned.then(|| (e.on_update.clone(), e.payload()));
+                (publish, false)
+            } else if newly_enabled {
+                e.due_ms = None;
+                e.access_blocked = false;
+                if e.busy {
+                    e.pending_refresh = Some(config.clone());
+                    let publish = pruned.then(|| (e.on_update.clone(), e.payload()));
+                    (publish, false)
+                } else {
+                    let publish = (pruned && self.runner.is_system())
+                        .then(|| (e.on_update.clone(), e.payload()));
+                    e.busy = true;
+                    e.requested_ms = Some(now_ms);
+                    (publish, true)
+                }
             } else {
-                false
+                let publish = pruned.then(|| (e.on_update.clone(), e.payload()));
+                (publish, false)
             }
         };
 
+        if let Some((Some(hook), payload)) = pruned_publish {
+            hook(payload);
+        }
+
         if should_run {
-            let shared = self.entry.clone();
-            let clock = self.clock.clone();
-            let runner = self.runner.clone();
-            if runner.is_system() {
-                std::thread::spawn(move || {
-                    execute_probe_and_publish(shared, clock, runner, config);
-                });
+            self.dispatch_probe(config);
+        }
+    }
+
+    pub fn request(&self, config: Config, refresh: bool) -> Value {
+        let now_ms = self.clock.now_ms();
+        let enabled = enabled_providers(&config);
+        let any_enabled = enabled.iter().any(|&v| v);
+
+        let (pruned_publish, should_run) = {
+            let mut e = self.entry.lock().unwrap();
+            let newly_enabled = has_newly_enabled_provider(e.last_enabled, enabled);
+            e.last_enabled = Some(enabled);
+            let pruned = e.prune_disabled(enabled, now_ms);
+
+            if !any_enabled {
+                e.pending_refresh = None;
+                let publish = pruned.then(|| (e.on_update.clone(), e.payload()));
+                (publish, false)
             } else {
-                // Simulated/deterministic runners execute inline without OS worker threads.
-                execute_probe_and_publish(shared, clock, runner, config);
+                if newly_enabled {
+                    e.due_ms = None;
+                    e.access_blocked = false;
+                }
+                let due = e.due_ms.is_none_or(|t| now_ms >= t);
+                let spaced = e
+                    .requested_ms
+                    .is_none_or(|t| now_ms.saturating_sub(t) >= MIN_REQUEST_SPACING_MS);
+                if !e.busy
+                    && (newly_enabled
+                        || (spaced && (due || refresh) && (!e.access_blocked || refresh)))
+                {
+                    let publish = (pruned && self.runner.is_system())
+                        .then(|| (e.on_update.clone(), e.payload()));
+                    e.busy = true;
+                    e.requested_ms = Some(now_ms);
+                    (publish, true)
+                } else {
+                    if e.busy && newly_enabled {
+                        e.pending_refresh = Some(config.clone());
+                    }
+                    let publish = pruned.then(|| (e.on_update.clone(), e.payload()));
+                    (publish, false)
+                }
             }
+        };
+
+        if let Some((Some(hook), payload)) = pruned_publish {
+            hook(payload);
+        }
+
+        if should_run {
+            self.dispatch_probe(config);
         }
         self.entry.lock().unwrap().payload()
+    }
+
+    fn dispatch_probe(&self, config: Config) {
+        let shared = self.entry.clone();
+        let clock = self.clock.clone();
+        let runner = self.runner.clone();
+        if runner.is_system() {
+            std::thread::spawn(move || {
+                execute_probe_and_publish(shared, clock, runner, config);
+            });
+        } else {
+            // Simulated/deterministic runners execute inline without OS worker threads.
+            execute_probe_and_publish(shared, clock, runner, config);
+        }
     }
 }
 
@@ -109,102 +245,160 @@ fn execute_probe_and_publish(
     shared: Arc<Mutex<Entry>>,
     clock: Arc<dyn Clock>,
     runner: Arc<dyn CommandRunner>,
-    config: Config,
+    mut config: Config,
 ) {
-    let host = canban_exec::host::Host::with_runner(config, runner.clone());
-    let (python_result, agy_outcome) = if runner.is_system() {
-        std::thread::scope(|scope| {
-            let py_handle = scope.spawn(|| host.python(PROBE, &[]));
-            let agy_handle = scope.spawn(|| probe_agy(&host));
-            let py = py_handle
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("usage python probe panicked")));
-            let agy = agy_handle.join().unwrap_or_else(|_| {
-                AgyProbeOutcome::Row(row(
-                    "agy",
-                    "unavailable",
-                    None,
-                    Vec::new(),
-                    Some("Usage service unavailable"),
-                ))
-            });
-            (py, agy)
-        })
-    } else {
-        (host.python(PROBE, &[]), probe_agy(&host))
-    };
+    loop {
+        let enabled = enabled_providers(&config);
+        let mut py_providers: Vec<&'static str> = Vec::with_capacity(2);
+        if enabled[0] {
+            py_providers.push("codex");
+        }
+        if enabled[1] {
+            py_providers.push("claude");
+        }
+        let run_python = !py_providers.is_empty();
+        let run_agy = enabled[2];
 
-    let incoming_rows: Option<Vec<Value>> = match (python_result, agy_outcome) {
-        (Ok(Value::Array(mut rows)), AgyProbeOutcome::NotInstalled) => {
-            rows.push(row("agy", "none", None, Vec::new(), None));
-            Some(rows)
-        }
-        (Ok(Value::Array(mut rows)), AgyProbeOutcome::Row(agy_row)) => {
-            rows.push(agy_row);
-            Some(rows)
-        }
-        (_, AgyProbeOutcome::Row(agy_row)) if agy_row["auth"].as_str() == Some("present") => {
-            Some(vec![
-                row(
-                    "codex",
-                    "unavailable",
-                    None,
-                    Vec::new(),
-                    Some("Usage unavailable"),
-                ),
-                row(
-                    "claude",
-                    "unavailable",
-                    None,
-                    Vec::new(),
-                    Some("Usage unavailable"),
-                ),
-                agy_row,
-            ])
-        }
-        _ => None,
-    };
+        let host = canban_exec::host::Host::with_runner(config, runner.clone());
+        let (python_result, agy_outcome) = if run_python && run_agy {
+            if runner.is_system() {
+                std::thread::scope(|scope| {
+                    let py_args = &py_providers;
+                    let py_handle = scope.spawn(|| host.python(PROBE, py_args));
+                    let agy_handle = scope.spawn(|| probe_agy(&host));
+                    let py = py_handle
+                        .join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("usage python probe panicked")));
+                    let agy = agy_handle.join().unwrap_or_else(|_| {
+                        AgyProbeOutcome::Row(row(
+                            "agy",
+                            "unavailable",
+                            None,
+                            Vec::new(),
+                            Some("Usage service unavailable"),
+                        ))
+                    });
+                    (Some(py), Some(agy))
+                })
+            } else {
+                (
+                    Some(host.python(PROBE, &py_providers)),
+                    Some(probe_agy(&host)),
+                )
+            }
+        } else if run_python {
+            (Some(host.python(PROBE, &py_providers)), None)
+        } else if run_agy {
+            (None, Some(probe_agy(&host)))
+        } else {
+            (None, None)
+        };
 
-    let completed_ms = clock.now_ms();
-    let (hook, payload) = {
-        let mut e = shared.lock().unwrap();
-        e.busy = false;
-        match incoming_rows {
-            Some(rows) => {
-                e.access_blocked = rows.iter().any(|r| {
-                    r["error"]
-                        .as_str()
-                        .is_some_and(|s| s.contains("Credential access"))
-                });
-                e.readings = reconcile(&e.readings, &rows);
-                e.error = None;
-                e.updated = Some(completed_ms);
-                let rejected = e.readings.iter().any(|r| {
-                    r["error"].as_str().is_some_and(|s| {
-                        s.contains("401")
-                            || s.contains("403")
-                            || s.contains("429")
-                            || s.contains("Credential")
+        let incoming_rows: Option<Vec<Value>> = match (python_result, agy_outcome) {
+            (Some(Ok(Value::Array(mut rows))), Some(AgyProbeOutcome::NotInstalled)) => {
+                rows.push(row("agy", "none", None, Vec::new(), None));
+                Some(rows)
+            }
+            (Some(Ok(Value::Array(mut rows))), Some(AgyProbeOutcome::Row(agy_row))) => {
+                rows.push(agy_row);
+                Some(rows)
+            }
+            (Some(_), Some(AgyProbeOutcome::Row(agy_row)))
+                if agy_row["auth"].as_str() == Some("present") =>
+            {
+                let mut rows: Vec<Value> = py_providers
+                    .iter()
+                    .map(|p| {
+                        row(
+                            p,
+                            "unavailable",
+                            None,
+                            Vec::new(),
+                            Some("Usage unavailable"),
+                        )
                     })
-                });
-                e.due_ms = Some(completed_ms.saturating_add(if rejected {
-                    REJECTED_BACKOFF_MS
-                } else {
-                    REFRESH_INTERVAL_MS
-                }));
+                    .collect();
+                rows.push(agy_row);
+                Some(rows)
             }
-            None => {
-                e.error = Some("Usage unavailable".into());
-                for r in &mut e.readings {
-                    r["stale"] = json!(true);
+            (Some(Ok(Value::Array(rows))), None) => Some(rows),
+            (None, Some(AgyProbeOutcome::NotInstalled)) => {
+                Some(vec![row("agy", "none", None, Vec::new(), None)])
+            }
+            (None, Some(AgyProbeOutcome::Row(agy_row))) => Some(vec![agy_row]),
+            (None, None) => Some(Vec::new()),
+            _ => None,
+        };
+
+        let completed_ms = clock.now_ms();
+        let (hook, payload, next_config) = {
+            let mut e = shared.lock().unwrap();
+            let active_enabled = e.last_enabled.unwrap_or(enabled);
+            let any_active = active_enabled.iter().any(|&v| v);
+            if !any_active {
+                e.prune_disabled(active_enabled, completed_ms);
+            } else {
+                match incoming_rows {
+                    Some(rows) => {
+                        let filtered: Vec<Value> = rows
+                            .into_iter()
+                            .filter(|r| {
+                                r["provider"]
+                                    .as_str()
+                                    .is_some_and(|p| is_provider_in_mask(active_enabled, p))
+                            })
+                            .collect();
+                        e.access_blocked = filtered.iter().any(|r| {
+                            r["error"]
+                                .as_str()
+                                .is_some_and(|s| s.contains("Credential access"))
+                        });
+                        e.readings = reconcile(&e.readings, &filtered);
+                        e.error = None;
+                        e.updated = Some(completed_ms);
+                        let rejected = e.readings.iter().any(|r| {
+                            r["error"].as_str().is_some_and(|s| {
+                                s.contains("401")
+                                    || s.contains("403")
+                                    || s.contains("429")
+                                    || s.contains("Credential")
+                            })
+                        });
+                        e.due_ms = Some(completed_ms.saturating_add(if rejected {
+                            REJECTED_BACKOFF_MS
+                        } else {
+                            REFRESH_INTERVAL_MS
+                        }));
+                    }
+                    None => {
+                        e.prune_disabled(active_enabled, completed_ms);
+                        e.error = Some("Usage unavailable".into());
+                        for r in &mut e.readings {
+                            r["stale"] = json!(true);
+                        }
+                        e.due_ms = Some(completed_ms.saturating_add(ERROR_BACKOFF_MS));
+                    }
                 }
-                e.due_ms = Some(completed_ms.saturating_add(ERROR_BACKOFF_MS));
             }
+            let next = e
+                .pending_refresh
+                .take()
+                .filter(|cfg| enabled_providers(cfg).iter().any(|&v| v));
+            if next.is_some() {
+                e.busy = true;
+                e.requested_ms = Some(completed_ms);
+            } else {
+                e.busy = false;
+            }
+            (e.on_update.clone(), e.payload(), next)
+        };
+        if let Some(hook) = hook {
+            hook(payload);
         }
-        (e.on_update.clone(), e.payload())
-    };
-    if let Some(hook) = hook {
-        hook(payload);
+        match next_config {
+            Some(next) => config = next,
+            None => break,
+        }
     }
 }
 

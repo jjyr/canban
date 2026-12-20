@@ -369,14 +369,18 @@ fn usage_quota_section(ui: Ui) -> impl IntoElement {
     let usage_model = computed(move || {
         let now_secs = ui.utility_clock.get();
         let loading = ui.usage_loading.get() || ui.usage.with(|v| v["busy"] == true);
+        let enabled = crate::utilities::enabled_usage_providers_tracked(ui);
         let all_readings = ui.usage.with(crate::utilities::readings);
         let providers = [
-            ("agy", "Antigravity", Icon::Agy),
-            ("codex", "Codex", Icon::Codex),
-            ("claude", "Claude", Icon::Claude),
+            (2_usize, "agy", "Antigravity", Icon::Agy),
+            (0_usize, "codex", "Codex", Icon::Codex),
+            (1_usize, "claude", "Claude", Icon::Claude),
         ];
         let mut items = Vec::new();
-        for (pid, name, ic) in providers {
+        for (enabled_idx, pid, name, ic) in providers {
+            if !enabled[enabled_idx] {
+                continue;
+            }
             let rows: Vec<Value> = all_readings
                 .iter()
                 .filter(|r| r["provider"] == pid)

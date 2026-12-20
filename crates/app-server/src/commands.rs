@@ -549,8 +549,9 @@ impl AppServer {
                     self.fs_durability,
                     self.id_gen.as_ref(),
                 )?;
-                *self.config.write().unwrap() = c;
+                *self.config.write().unwrap() = c.clone();
                 self.emit("configuration", None);
+                self.utilities.usage.on_config_changed(c);
                 Ok(json!({"reloaded":true}))
             }
             "herdr.status" => {

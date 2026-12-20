@@ -241,6 +241,18 @@ fn HoverProbe(props: ProbeProps) -> impl IntoElement {
         host("local", "Desktop", now_ms),
         host("remote", "Build host", now_ms),
     ]);
+    ui.all_runtimes.update(|runtimes| {
+        if !runtimes.iter().any(|r| !r.is_identity() && r.id == "agy") {
+            runtimes.push(canban_types::RuntimeConfig {
+                id: "agy".into(),
+                name: Some("Antigravity".into()),
+                enabled: true,
+                identity: false,
+                preset: Some("agy".into()),
+                ..Default::default()
+            });
+        }
+    });
     ui.usage.set(json!({"readings": [
         {"provider": "codex", "account": "engineering", "windows": [
             {"name": "Weekly", "used": 41, "resets_at": "2026-07-27T12:02:00Z"}

@@ -1041,6 +1041,7 @@ impl AppServer {
         {
             let usage_push_seq = push_seq.clone();
             let usage_push_tx = push_tx.clone();
+            utilities.usage.sync_initial_config(&config);
             utilities.usage.set_on_update(move |state| {
                 let seq = usage_push_seq.fetch_add(1, Ordering::SeqCst) + 1;
                 let _ = usage_push_tx.send(state::PushEvent::UsageChanged { seq, state });

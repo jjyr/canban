@@ -2057,13 +2057,63 @@ pub fn run(seed: u64) -> Result<u64> {
             resync_plan.usage_resync_hosts
         );
 
-        // Deterministic end-to-end `usage.refresh` probe via SimExec covering Codex/Claude +
-        // `agy usage --json` (Gemini weekly summary, disabled 3p-5h bucket, stale timeout, logout,
-        // and uninstalled skip).
+        // Deterministic end-to-end `usage.refresh` probe via SimExec covering enabled-runtime
+        // gating for Codex/Claude/Antigravity, `agy usage --json` (Gemini weekly summary, disabled
+        // 3p-5h bucket, stale timeout, logout, and uninstalled skip), immediate pruning on
+        // `toggle_agent` (even while role identities like `developer` keep `preset: "codex"`), and
+        // skipping all probes when all three providers are disabled.
         let local_exec = world
             .exec_runner("local-server")
             .context("missing local-server SimExec")?;
         local_exec.register_executable("agy", "/sim/bin/agy");
+        let agy_usage_ok_stdout = serde_json::to_vec(&json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.3142279386520386,
+                                    "reset_time": "2026-12-19T22:19:43Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.8200648427009583,
+                                    "reset_time": "2026-12-17T18:35:15Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0,
+                                    "reset_time": "2026-12-19T00:15:42Z"
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "disabled": true,
+                                    "remaining_fraction": 1
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        }))?;
         local_exec.set_usage_python_response(Ok(canban_exec::ExecOutput {
             status_code: 0,
             stdout: serde_json::to_vec(&json!([
@@ -2090,65 +2140,75 @@ pub fn run(seed: u64) -> Result<u64> {
         }));
         local_exec.set_agy_usage_response(Ok(canban_exec::ExecOutput {
             status_code: 0,
-            stdout: serde_json::to_vec(&json!({
-                "status": "SUCCESS",
-                "command": {
-                    "name": "usage",
-                    "data": {
-                        "groups": [
-                            {
-                                "name": "Gemini Models",
-                                "buckets": [
-                                    {
-                                        "id": "gemini-weekly",
-                                        "name": "Weekly Limit Remaining",
-                                        "window": "weekly",
-                                        "remaining_fraction": 0.3142279386520386,
-                                        "reset_time": "2026-12-19T22:19:43Z"
-                                    },
-                                    {
-                                        "id": "gemini-5h",
-                                        "name": "Five Hour Limit Remaining",
-                                        "window": "5h",
-                                        "remaining_fraction": 0.8200648427009583,
-                                        "reset_time": "2026-12-17T18:35:15Z"
-                                    }
-                                ]
-                            },
-                            {
-                                "name": "Claude and GPT models",
-                                "buckets": [
-                                    {
-                                        "id": "3p-weekly",
-                                        "name": "Weekly Limit Remaining",
-                                        "window": "weekly",
-                                        "remaining_fraction": 0,
-                                        "reset_time": "2026-12-19T00:15:42Z"
-                                    },
-                                    {
-                                        "id": "3p-5h",
-                                        "name": "Five Hour Limit Remaining",
-                                        "window": "5h",
-                                        "disabled": true,
-                                        "remaining_fraction": 1
-                                    }
-                                ]
-                            }
-                        ]
-                    }
-                }
-            }))?,
+            stdout: agy_usage_ok_stdout.clone(),
             stderr: Vec::new(),
         }));
 
-        let usage_res = world.client_call("usage.refresh", json!({ "host_id": "local" }), None)?;
+        // Default config has codex + claude enabled and agy NOT enabled: `usage.refresh` must NOT
+        // spawn `agy usage --json` and must NOT return an `agy` reading.
+        local_exec.clear_recorded_commands();
+        let default_usage_res =
+            world.client_call("usage.refresh", json!({ "host_id": "local" }), None)?;
+        let default_rows = default_usage_res["readings"]
+            .as_array()
+            .context("default usage.refresh must return readings array")?;
+        ensure!(
+            default_rows.iter().any(|r| r["provider"] == "codex")
+                && default_rows.iter().any(|r| r["provider"] == "claude")
+                && default_rows.iter().all(|r| r["provider"] != "agy"),
+            "default config with agy disabled must return codex/claude only: {default_usage_res:?}"
+        );
+        let default_cmds = local_exec.recorded_commands();
+        ensure!(
+            default_cmds.iter().all(|c| {
+                !c.program.ends_with("agy")
+                    && !(c.args.first().map(String::as_str) == Some("usage")
+                        && c.args.get(1).map(String::as_str) == Some("--json"))
+            }),
+            "agy usage --json must not be spawned when agy runtime is disabled: {default_cmds:?}"
+        );
+        ensure!(
+            default_cmds.iter().any(|c| {
+                c.program.ends_with("python3")
+                    && c.args
+                        .iter()
+                        .skip(2)
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        == vec!["codex", "claude"]
+            }),
+            "python usage probe must request only enabled providers [codex, claude]: {default_cmds:?}"
+        );
+
+        // Enabling `agy` via `config.agents.save` must immediately bypass the 10m cooldown and
+        // 10s request spacing to probe `agy` and populate its reading.
+        local_exec.clear_recorded_commands();
+        world.client_call(
+            "config.agents.save",
+            json!({
+                "host_id": "local",
+                "op": "toggle_agent",
+                "id": "agy",
+                "enabled": true,
+            }),
+            None,
+        )?;
+        let after_enable_cmds = local_exec.recorded_commands();
+        ensure!(
+            after_enable_cmds
+                .iter()
+                .any(|c| c.program.ends_with("agy") && c.args == vec!["usage", "--json"]),
+            "enabling agy must trigger an immediate agy usage probe bypassing cooldown/spacing: {after_enable_cmds:?}"
+        );
+
+        let usage_res = world.client_call("usage.status", json!({ "host_id": "local" }), None)?;
         let usage_rows = usage_res["readings"]
             .as_array()
-            .context("usage.refresh must return readings array")?;
+            .context("usage.status must return readings array")?;
         let agy_row = usage_rows
             .iter()
             .find(|r| r["provider"] == "agy")
-            .context("usage.refresh missing agy provider reading")?;
+            .context("usage.status missing agy provider reading after enabling agy")?;
         let agy_windows = agy_row["windows"]
             .as_array()
             .context("agy reading missing windows")?;
@@ -2187,7 +2247,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let codex_row = usage_rows
             .iter()
             .find(|r| r["provider"] == "codex")
-            .context("usage.refresh missing codex provider reading")?;
+            .context("usage.status missing codex provider reading")?;
         let codex_tip =
             canban_ui::utilities::usage_tooltip_lines(std::slice::from_ref(codex_row), tip_now);
         ensure!(
@@ -2238,6 +2298,165 @@ pub fn run(seed: u64) -> Result<u64> {
                 .is_some_and(|rows| rows.iter().all(|r| r["provider"] != "agy")),
             "uninstalled agy must stay hidden: {uninstalled_res:?}"
         );
+
+        // Disabling `codex` (even while built-in `developer` identity still has `preset: "codex"`)
+        // must immediately prune `codex` from `usage.status`, publish `UsageChanged`, and omit
+        // `"codex"` from subsequent Python usage probes.
+        local_exec.register_executable("agy", "/sim/bin/agy");
+        local_exec.set_agy_usage_response(Ok(canban_exec::ExecOutput {
+            status_code: 0,
+            stdout: agy_usage_ok_stdout,
+            stderr: Vec::new(),
+        }));
+        world.advance(Duration::from_secs(11))?;
+        let restored_all =
+            world.client_call("usage.refresh", json!({ "host_id": "local" }), None)?;
+        ensure!(
+            restored_all["readings"].as_array().is_some_and(|rows| rows
+                .iter()
+                .any(|r| r["provider"] == "codex")
+                && rows.iter().any(|r| r["provider"] == "claude")
+                && rows.iter().any(|r| r["provider"] == "agy")),
+            "expected all three providers before disabling codex: {restored_all:?}"
+        );
+        let _ = world.drain_client_events();
+        let disabled_codex_cfg = world.client_call(
+            "config.agents.save",
+            json!({
+                "host_id": "local",
+                "op": "toggle_agent",
+                "id": "codex",
+                "enabled": false,
+            }),
+            None,
+        )?;
+        ensure!(
+            disabled_codex_cfg["runtimes"]
+                .as_array()
+                .is_some_and(|rts| rts.iter().any(|r| r["id"] == "developer"
+                    && r["identity"] == true
+                    && r["preset"] == "codex")),
+            "developer identity must still reference codex preset when direct codex runtime is disabled: {disabled_codex_cfg:?}"
+        );
+        let after_disable_codex =
+            world.client_call("usage.status", json!({ "host_id": "local" }), None)?;
+        ensure!(
+            after_disable_codex["readings"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(|r| r["provider"] != "codex")
+                    && rows.iter().any(|r| r["provider"] == "claude")
+                    && rows.iter().any(|r| r["provider"] == "agy")),
+            "disabling codex must immediately prune codex from usage.status while keeping claude/agy: {after_disable_codex:?}"
+        );
+        world.advance(Duration::from_millis(100))?;
+        let saw_pruned_push = world.drain_client_events().into_iter().any(|ev| {
+            matches!(
+                ev,
+                canban_client::ClientEvent::UsageChanged { host_id, state }
+                    if host_id == "local"
+                        && state["readings"]
+                            .as_array()
+                            .is_some_and(|rows| rows.iter().all(|r| r["provider"] != "codex")
+                                && rows.iter().any(|r| r["provider"] == "claude"))
+            )
+        });
+        ensure!(
+            saw_pruned_push,
+            "disabling codex must immediately publish UsageChanged without codex"
+        );
+        world.advance(Duration::from_secs(11))?;
+        local_exec.clear_recorded_commands();
+        let claude_agy_only =
+            world.client_call("usage.refresh", json!({ "host_id": "local" }), None)?;
+        ensure!(
+            claude_agy_only["readings"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(|r| r["provider"] != "codex")
+                    && rows.iter().any(|r| r["provider"] == "claude")
+                    && rows.iter().any(|r| r["provider"] == "agy")),
+            "usage.refresh with codex disabled must return claude + agy only: {claude_agy_only:?}"
+        );
+        let claude_only_cmds = local_exec.recorded_commands();
+        ensure!(
+            claude_only_cmds.iter().any(|c| {
+                c.program.ends_with("python3")
+                    && c.args
+                        .iter()
+                        .skip(2)
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        == vec!["claude"]
+            }),
+            "python usage probe must only pass enabled provider [claude] when codex is disabled: {claude_only_cmds:?}"
+        );
+
+        // Disabling the remaining providers (claude + agy) must immediately clear cached readings
+        // and skip both Python and agy probes completely.
+        world.client_call(
+            "config.agents.save",
+            json!({
+                "host_id": "local",
+                "op": "toggle_agent",
+                "id": "claude",
+                "enabled": false,
+            }),
+            None,
+        )?;
+        world.client_call(
+            "config.agents.save",
+            json!({
+                "host_id": "local",
+                "op": "toggle_agent",
+                "id": "agy",
+                "enabled": false,
+            }),
+            None,
+        )?;
+        let all_disabled_status =
+            world.client_call("usage.status", json!({ "host_id": "local" }), None)?;
+        ensure!(
+            all_disabled_status["readings"]
+                .as_array()
+                .is_some_and(|rows| rows.is_empty()),
+            "disabling all usage providers must clear cached readings immediately: {all_disabled_status:?}"
+        );
+        world.advance(Duration::from_secs(11))?;
+        local_exec.clear_recorded_commands();
+        let all_disabled_refresh =
+            world.client_call("usage.refresh", json!({ "host_id": "local" }), None)?;
+        ensure!(
+            all_disabled_refresh["readings"]
+                .as_array()
+                .is_some_and(|rows| rows.is_empty()),
+            "usage.refresh with all providers disabled must stay empty: {all_disabled_refresh:?}"
+        );
+        let all_disabled_cmds = local_exec.recorded_commands();
+        ensure!(
+            all_disabled_cmds.is_empty(),
+            "usage.refresh with all providers disabled must not spawn python3 or agy: {all_disabled_cmds:?}"
+        );
+
+        // Restore default enabled runtimes (codex + claude enabled, agy disabled) for remaining checks.
+        world.client_call(
+            "config.agents.save",
+            json!({
+                "host_id": "local",
+                "op": "toggle_agent",
+                "id": "codex",
+                "enabled": true,
+            }),
+            None,
+        )?;
+        world.client_call(
+            "config.agents.save",
+            json!({
+                "host_id": "local",
+                "op": "toggle_agent",
+                "id": "claude",
+                "enabled": true,
+            }),
+            None,
+        )?;
 
         // `global_env_sync`-only bumps env_sync_epoch without refreshing; `resync` sets all flags;
         // runtime-only escalates to Full when `!snapshot_ready`.
@@ -4774,6 +4993,18 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         let snapshot: Snapshot =
             serde_json::from_value(props.snapshot.get_untracked()).expect("usage snapshot");
         batch(move || {
+            ui.all_runtimes.update(|runtimes| {
+                if !runtimes.iter().any(|r| !r.is_identity() && r.id == "agy") {
+                    runtimes.push(canban_types::RuntimeConfig {
+                        id: "agy".into(),
+                        name: Some("Antigravity".into()),
+                        enabled: true,
+                        identity: false,
+                        preset: Some("agy".into()),
+                        ..Default::default()
+                    });
+                }
+            });
             ui.snapshot.set(snapshot);
             ui.snapshot_ready.set(true);
         });
@@ -5127,6 +5358,83 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         seen_labels.contains("Refresh Codex subscription usage")
             && seen_labels.contains("Refresh Antigravity subscription usage"),
         "utilities::bar must render both Codex and Antigravity usage chips once populated; seen={seen_labels:?}"
+    );
+    let current_labels = |mounted: &SimMountedTree| -> BTreeSet<String> {
+        mounted
+            .nodes
+            .values()
+            .filter_map(|n| n.label.clone())
+            .collect()
+    };
+    let both_visible = current_labels(&mounted);
+    ensure!(
+        both_visible.contains("Refresh Codex subscription usage")
+            && both_visible.contains("Refresh Antigravity subscription usage"),
+        "expected both Codex and Antigravity chips currently mounted; got={both_visible:?}"
+    );
+
+    // 5a. Disabling a direct runtime (`codex` or `agy`) in `ui.all_runtimes` must immediately hide
+    //     its usage chip even when readings remain present and role identities (`developer`) keep
+    //     `preset: Some("codex")`.
+    run_act(
+        &mut core,
+        &mut mounted,
+        &mut seen_labels,
+        Box::new(|ui| {
+            ui.all_runtimes.update(|runtimes| {
+                for r in runtimes.iter_mut() {
+                    if !r.is_identity() && r.id == "codex" {
+                        r.enabled = false;
+                    }
+                }
+            });
+        }),
+    )?;
+    let after_codex_disabled = current_labels(&mounted);
+    ensure!(
+        !after_codex_disabled.contains("Refresh Codex subscription usage")
+            && after_codex_disabled.contains("Refresh Antigravity subscription usage"),
+        "disabling direct codex runtime must immediately hide Codex chip while keeping Antigravity chip; got={after_codex_disabled:?}"
+    );
+    run_act(
+        &mut core,
+        &mut mounted,
+        &mut seen_labels,
+        Box::new(|ui| {
+            ui.all_runtimes.update(|runtimes| {
+                for r in runtimes.iter_mut() {
+                    if !r.is_identity() && r.id == "agy" {
+                        r.enabled = false;
+                    }
+                }
+            });
+        }),
+    )?;
+    let after_agy_disabled = current_labels(&mounted);
+    ensure!(
+        !after_agy_disabled.contains("Refresh Codex subscription usage")
+            && !after_agy_disabled.contains("Refresh Antigravity subscription usage"),
+        "disabling direct agy runtime must immediately hide Antigravity chip too; got={after_agy_disabled:?}"
+    );
+    run_act(
+        &mut core,
+        &mut mounted,
+        &mut seen_labels,
+        Box::new(|ui| {
+            ui.all_runtimes.update(|runtimes| {
+                for r in runtimes.iter_mut() {
+                    if !r.is_identity() && matches!(r.id.as_str(), "codex" | "agy") {
+                        r.enabled = true;
+                    }
+                }
+            });
+        }),
+    )?;
+    let restored_chips = current_labels(&mounted);
+    ensure!(
+        restored_chips.contains("Refresh Codex subscription usage")
+            && restored_chips.contains("Refresh Antigravity subscription usage"),
+        "re-enabling codex and agy runtimes must immediately restore both usage chips; got={restored_chips:?}"
     );
 
     // 5b. Unrelated snapshot update on the same host must NOT over-invalidate `target` or emit new RPCs.

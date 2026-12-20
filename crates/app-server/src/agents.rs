@@ -569,6 +569,7 @@ impl AppServer {
         )?;
         *self.config.write().unwrap() = resolved.clone();
         self.emit("configuration", None);
+        self.utilities.usage.on_config_changed(resolved.clone());
         Ok(resolved)
     }
 

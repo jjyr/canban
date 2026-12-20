@@ -123,11 +123,14 @@ def cswap():
     except (ValueError,AttributeError,TypeError):return []
 
 if __name__=='__main__':
+    requested=set(sys.argv[1:]) if len(sys.argv)>1 else {'codex','claude'}
     rows=[]
     for provider,read in [('codex',codex),('claude',claude)]:
+        if provider not in requested:continue
         try:rows.append(read())
         except Exception:rows.append(row(provider,'unavailable',error='Credential or usage response unavailable'))
-    extra=cswap()
-    for r in extra:
-        if not any(x['provider']==r['provider'] and x['auth']=='present' and x['account']==r['account'] for x in rows):rows.append(r)
+    if 'claude' in requested:
+        extra=cswap()
+        for r in extra:
+            if not any(x['provider']==r['provider'] and x['auth']=='present' and x['account']==r['account'] for x in rows):rows.append(r)
     print(json.dumps(rows))

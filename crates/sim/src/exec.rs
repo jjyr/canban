@@ -3255,9 +3255,28 @@ impl CommandRunner for SimExec {
                         .get(1)
                         .is_some_and(|script| script.contains("Subscription readers")) =>
             {
-                st.usage_python_response
-                    .clone()
-                    .map_err(|msg| anyhow::anyhow!(msg))
+                let requested: Vec<&str> = spec.args.iter().skip(2).map(String::as_str).collect();
+                match st.usage_python_response.clone() {
+                    Ok(mut out) if !requested.is_empty() && out.status_code == 0 => {
+                        if let Ok(serde_json::Value::Array(rows)) =
+                            serde_json::from_slice::<serde_json::Value>(&out.stdout)
+                        {
+                            let filtered: Vec<serde_json::Value> = rows
+                                .into_iter()
+                                .filter(|r| {
+                                    r["provider"]
+                                        .as_str()
+                                        .is_some_and(|p| requested.contains(&p))
+                                })
+                                .collect();
+                            if let Ok(bytes) = serde_json::to_vec(&filtered) {
+                                out.stdout = bytes;
+                            }
+                        }
+                        Ok(out)
+                    }
+                    res => res.map_err(|msg| anyhow::anyhow!(msg)),
+                }
             }
             "agy"
                 if spec.args.len() == 2 && spec.args[0] == "usage" && spec.args[1] == "--json" =>

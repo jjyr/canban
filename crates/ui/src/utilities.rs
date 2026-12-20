@@ -657,12 +657,47 @@ pub fn bar(ui: Ui) -> impl IntoElement {
             move |_| report::open(ui),
         ))
 }
+/// Returns `[codex, claude, agy]` enabled flags for the active usage host, subscribing to the
+/// relevant reactive host/config signals so toggling a runtime in Settings or switching hosts
+/// updates usage display immediately.
+pub(crate) fn enabled_usage_providers_tracked(ui: Ui) -> [bool; 3] {
+    let usage_host = host(ui);
+    if usage_host.trim().is_empty() {
+        return [false, false, false];
+    }
+    let page = ui.page.get();
+    let cfg_host = if page == "settings" || page == "agent-setup" {
+        let h = ui.settings_host.get();
+        if h.is_empty() { "local".to_owned() } else { h }
+    } else {
+        usage_host.clone()
+    };
+
+    if usage_host == cfg_host {
+        ui.all_runtimes.with(|runtimes| {
+            ["codex", "claude", "agy"]
+                .map(|provider| canban_types::is_usage_provider_enabled(runtimes, provider))
+        })
+    } else {
+        let _ = ui.hosts.with(Vec::len);
+        let _ = ui.snapshot.with(|s| s.host_summaries.len());
+        let _ = ui.all_runtimes.with(Vec::len);
+        let runtimes = ui.config_for_host(&usage_host).runtimes;
+        ["codex", "claude", "agy"]
+            .map(|provider| canban_types::is_usage_provider_enabled(&runtimes, provider))
+    }
+}
+
 fn usage_summary(ui: Ui) -> impl IntoElement {
     let visible = computed(move || {
+        let enabled = enabled_usage_providers_tracked(ui);
         ui.usage.with(|usage| {
             let rows = usage["readings"].as_array().into_iter().flatten();
-            ["codex", "claude", "agy"]
-                .map(|provider| rows.clone().any(|row| row["provider"] == provider))
+            [
+                enabled[0] && rows.clone().any(|row| row["provider"] == "codex"),
+                enabled[1] && rows.clone().any(|row| row["provider"] == "claude"),
+                enabled[2] && rows.clone().any(|row| row["provider"] == "agy"),
+            ]
         })
     });
     let has_usage = computed(move || visible.get().into_iter().any(|present| present));

@@ -290,6 +290,18 @@ impl RuntimeConfig {
             .to_owned()
     }
 }
+
+/// Returns `true` iff a direct (non-identity) runtime in `runtimes` is enabled for the given
+/// subscription usage provider (`"codex"`, `"claude"`, or `"agy"`).
+///
+/// Role identities (such as `@developer` with `preset: Some("codex")`) are explicitly excluded so
+/// disabling a direct runtime in Settings -> Runtimes always disables its quota probing and UI.
+pub fn is_usage_provider_enabled(runtimes: &[RuntimeConfig], provider: &str) -> bool {
+    runtimes.iter().any(|r| {
+        !r.is_identity() && r.enabled && (r.id == provider || r.preset.as_deref() == Some(provider))
+    })
+}
+
 pub fn default_idle_minutes() -> u64 {
     15
 }
