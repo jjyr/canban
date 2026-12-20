@@ -932,18 +932,21 @@ fn find_next_json_secret(src: &str, start_from: usize) -> Option<(usize, usize)>
     let bytes = src.as_bytes();
     let mut from = start_from;
     while from < bytes.len()
-        && let Some(rel) = src[from..].find('"')
+        && let Some(rel) = bytes[from..].iter().position(|&b| b == b'"')
     {
         let q1 = from + rel;
         let escaped = q1 > 0 && bytes[q1 - 1] == b'\\';
         let key_start = q1 + 1;
         let search_limit = bytes.len().min(key_start.saturating_add(96));
-        let Some(q2_rel) = src[key_start..search_limit].find('"') else {
+        let Some(q2_rel) = bytes[key_start..search_limit]
+            .iter()
+            .position(|&b| b == b'"')
+        else {
             from = key_start;
             continue;
         };
         let q2 = key_start + q2_rel;
-        if src[key_start..q2].contains('\n') {
+        if bytes[key_start..q2].contains(&b'\n') {
             from = q2;
             continue;
         }
@@ -1004,7 +1007,10 @@ fn find_next_json_secret(src: &str, start_from: usize) -> Option<(usize, usize)>
             let mut val_end = None;
             while cur < bytes.len() {
                 if bytes[cur] == b'\\' {
-                    cur = cur.saturating_add(2);
+                    cur += 1;
+                    if cur < bytes.len() && bytes[cur].is_ascii() {
+                        cur += 1;
+                    }
                     continue;
                 }
                 if bytes[cur] == b'"' {

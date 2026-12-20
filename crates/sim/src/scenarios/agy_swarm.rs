@@ -747,6 +747,53 @@ fn verify_pure_agy_parsers_and_guards() -> Result<()> {
             && huge_text.contains("[REDACTED]"),
         "pre-bounded huge GENERIC step must stay <= {MAX_TRANSCRIPT_TEXT_CHARS} chars with 0 secret leaks"
     );
+
+    // UTF-8 multi-byte boundary safety across `find_next_json_secret` (straddling byte offset 96
+    // for every alignment 0..4, CJK/em-dash/emoji, backslash+UTF-8) and `slice_pre_redaction_prefix`.
+    for pad in 0..4usize {
+        let prefix_pad = "a".repeat(pad);
+        let cjk_straddle = format!(
+            "\"{prefix_pad}{}\" and \"password\": \"\\中utf8_secret_val\" and {{\"apiKey\": \"utf8_tail_secret_{pad}\"}}",
+            "中".repeat(40)
+        );
+        let emoji_straddle = format!(
+            "\"{prefix_pad}{}\" {{\"x-api-key\": \"emoji_tail_secret_{pad}\"}}",
+            "🔥—→…".repeat(12)
+        );
+        let r1 = redact_transcript_text(&cjk_straddle);
+        let r2 = redact_transcript_text(&emoji_straddle);
+        ensure!(
+            !r1.contains("utf8_secret_val")
+                && !r1.contains(&format!("utf8_tail_secret_{pad}"))
+                && r1.contains("[REDACTED]")
+                && !r2.contains(&format!("emoji_tail_secret_{pad}"))
+                && r2.contains("[REDACTED]"),
+            "UTF-8 boundary redaction failed for pad={pad}: r1={r1}, r2={r2}"
+        );
+    }
+    let long_utf8_prefix_content = format!(
+        "\"{} sk-utf8prefixsecret123456 {}",
+        "中🔥—".repeat(3_000),
+        "尾部".repeat(500)
+    );
+    let utf8_jsonl = json!({
+        "step_index": 0,
+        "source": "MODEL",
+        "type": "GENERIC",
+        "status": "DONE",
+        "created_at": "2026-12-17T11:36:00Z",
+        "exit_code": 0,
+        "content": long_utf8_prefix_content,
+    })
+    .to_string();
+    let utf8_page =
+        parse_agy_transcript_jsonl("worker-conv-utf8", &utf8_jsonl, None, None, 10, 10_000);
+    let utf8_text = utf8_page.items[0].text.as_deref().unwrap_or("");
+    ensure!(
+        utf8_text.chars().count() <= MAX_TRANSCRIPT_TEXT_CHARS
+            && !utf8_text.contains("sk-utf8prefixsecret123456"),
+        "multi-byte UTF-8 pre-redaction slice must not panic or leak secrets"
+    );
     Ok(())
 }
 
