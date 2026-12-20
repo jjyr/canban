@@ -3081,13 +3081,20 @@ fn render_message(
         return row.child(
             view()
                 .w_full()
+                .min_w(px(0.))
                 .py_1()
                 .flex_row()
                 .items_center()
                 .gap_3()
-                .child(view().flex_1().h(px(1.)).bg(BORDER))
-                .child(muted(notice.clone()).text_size(px(11.5)).flex_shrink_0())
-                .child(view().flex_1().h(px(1.)).bg(BORDER)),
+                .child(view().flex_1().min_w(px(12.)).h(px(1.)).bg(BORDER))
+                .child(
+                    muted(notice.clone())
+                        .text_size(px(11.5))
+                        .min_w(px(0.))
+                        .max_w(Percentage(0.85))
+                        .truncate(),
+                )
+                .child(view().flex_1().min_w(px(12.)).h(px(1.)).bg(BORDER)),
         );
     }
 
@@ -4192,18 +4199,27 @@ fn format_tool_status(raw: &str) -> (&'static str, Tone) {
 
 fn extract_tool_inline_summary(arguments: &serde_json::Value) -> Option<String> {
     let obj = arguments.as_object()?;
-    for key in [
+    for target in [
+        "toolsummary",
+        "commandline",
         "command",
         "cmd",
         "path",
         "file_path",
-        "filePath",
+        "filepath",
+        "targetfile",
         "pattern",
         "query",
+        "searchpath",
+        "searchdirectory",
         "url",
         "detail",
     ] {
-        if let Some(val) = obj.get(key).and_then(serde_json::Value::as_str) {
+        if let Some(val) = obj
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target))
+            .and_then(|(_, v)| v.as_str())
+        {
             let norm = normalize_inline_text(val);
             if !norm.is_empty() {
                 if norm.chars().count() > 80 {

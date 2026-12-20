@@ -3784,8 +3784,8 @@ fn verify_transcript_chat_parity_projection_and_dom(trace: &mut EventTrace) -> R
                 "thinking": "Inspect inspector_roster.rs first to locate coarse dynamic.",
                 "tool_calls": ["read_file", "run_command"],
                 "tool_call_details": [
-                    {"name": "read_file", "args": {"path": "crates/ui/src/chats/orchestration/inspector_roster.rs"}},
-                    {"name": "run_command", "args": {"command": "cargo check -p canban-ui"}}
+                    {"name": "read_file", "args": {"Path": "crates/ui/src/chats/orchestration/inspector_roster.rs"}},
+                    {"name": "run_command", "args": {"CommandLine": "cargo check -p canban-ui", "toolSummary": "Check UI compilation"}}
                 ]
             }),
             created_at: NOW_MS - 50_000,
@@ -3884,6 +3884,38 @@ fn verify_transcript_chat_parity_projection_and_dom(trace: &mut EventTrace) -> R
         matches!(&msgs[3].parts[3], ChatContentPart::Text { text } if text == "Swarm hover flicker resolved."),
         "final planner_response prose must follow grouped tools: {:?}",
         msgs[3].parts[3]
+    );
+
+    // 1b. Unclosed or mid-prose XML tag mentions must NOT delete user text to EOF (MINOR #5),
+    //     and single-line system notices > 60 chars must collapse via wf:worker:brief (MINOR #6).
+    let unclosed_res = orchestration::strip_agy_user_input_wrappers(
+        "Please fix `<ADDITIONAL_METADATA>` handling and keep trailing text intact.",
+    );
+    ensure!(
+        unclosed_res
+            == "Please fix `<ADDITIONAL_METADATA>` handling and keep trailing text intact.",
+        "unclosed/mid-prose XML mention must never truncate user text: {unclosed_res:?}"
+    );
+    let long_single_line_sys = project_transcript_to_messages(
+        "run-sys-1",
+        SWARM_THREAD_ID,
+        &[ChildTranscriptItem {
+            sequence: 1,
+            kind: "system_message".to_owned(),
+            role: Some("system".to_owned()),
+            text: Some(
+                "This single-line worker notice exceeds sixty characters and should collapse cleanly in narrow workbench."
+                    .to_owned(),
+            ),
+            created_at: NOW_MS - 1_000,
+            ..Default::default()
+        }],
+        false,
+    );
+    ensure!(
+        long_single_line_sys.len() == 1
+            && long_single_line_sys[0].client_request_key.as_deref() == Some("wf:worker:brief"),
+        "single-line system_message > 60 chars must use collapsible wf:worker:brief"
     );
 
     // 2. Legacy `tool_calls` string array fallback + active streaming unpaired trailing tool call
@@ -4202,13 +4234,19 @@ fn verify_transcript_chat_parity_projection_and_dom(trace: &mut EventTrace) -> R
         "rendered Worker Transcript must render final Markdown prose: {vis:?}"
     );
 
-    // Expanding the collapsed tool group reveals individual tool names & inline path/command summaries!
+    // Expanding the collapsed tool group reveals individual tool names & AGY PascalCase inline path/command summaries!
     mounted.press_text_exact(&mut core, &clock, "Ran 2 tools (1 failed)")?;
     let expanded_vis = mounted.all_visible_texts();
     ensure!(
         expanded_vis.iter().any(|t| t == "read_file")
-            && expanded_vis.iter().any(|t| t == "run_command"),
-        "expanding Worker Transcript tool group must reveal grouped tool rows: {expanded_vis:?}"
+            && expanded_vis.iter().any(|t| t == "run_command")
+            && expanded_vis
+                .iter()
+                .any(|t| t.contains("crates/ui/src/chats/orchestration/inspector_roster.rs"))
+            && expanded_vis
+                .iter()
+                .any(|t| t.contains("Check UI compilation")),
+        "expanding Worker Transcript tool group must reveal grouped tool rows AND AGY PascalCase inline summaries: {expanded_vis:?}"
     );
 
     trace.mix_u64(0x5A01_0006);

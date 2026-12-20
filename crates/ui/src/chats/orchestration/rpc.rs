@@ -788,7 +788,7 @@ pub fn fetch_swarm_list(ui: Ui, thread_id: Option<String>, include_completed: bo
         move |(swarms_opt, subagent_runs_opt)| {
             let both_ok = swarms_opt.is_some() && subagent_runs_opt.is_some();
             let needs_update = orch.swarm_list.with_untracked(|d| {
-                d.thread_id != apply_tid
+                !same_session_thread(&d.thread_id, &apply_tid)
                     || d.loading
                     || (both_ok && !d.loaded_once)
                     || swarms_opt
@@ -922,15 +922,19 @@ pub fn fetch_swarm_board_page(
     let pre_needs_update = orch.board_data.with_untracked(|b| {
         b.swarm_id != swarm_id
             || (before_seq.is_some() && !b.loading_older)
-            || (before_seq.is_none() && b.messages.is_empty() && !b.loading)
+            || (before_seq.is_none() && b.messages.is_empty() && !b.loaded_once && !b.loading)
             || !b.error.is_empty()
     });
     if pre_needs_update {
         orch.board_data.update(|b| {
+            let switched = b.swarm_id != swarm_id;
             b.swarm_id = swarm_id.clone();
+            if switched {
+                b.loaded_once = false;
+            }
             if before_seq.is_some() {
                 b.loading_older = true;
-            } else if b.messages.is_empty() {
+            } else if b.messages.is_empty() && !b.loaded_once {
                 b.loading = true;
             }
             b.error.clear();
@@ -970,6 +974,7 @@ pub fn fetch_swarm_board_page(
                         };
                         let changed = b.loading
                             || b.loading_older
+                            || !b.loaded_once
                             || !b.error.is_empty()
                             || merged != b.messages
                             || next_head != b.head_seq
@@ -1003,6 +1008,7 @@ pub fn fetch_swarm_board_page(
                         orch.board_data.update(|b| {
                             b.loading = false;
                             b.loading_older = false;
+                            b.loaded_once = true;
                             b.error.clear();
                             b.messages = merged_messages;
                             b.head_seq = next_head;
@@ -1093,16 +1099,20 @@ pub fn fetch_run_transcript_page(
         t.thread_id != thread_id
             || t.selected_run_id != run_id
             || (before_sequence.is_some() && !t.loading_older)
-            || (before_sequence.is_none() && t.items.is_empty() && !t.loading)
+            || (before_sequence.is_none() && t.items.is_empty() && !t.loaded_once && !t.loading)
             || !t.error.is_empty()
     });
     if pre_needs_update {
         orch.transcript_data.update(|t| {
+            let switched = t.thread_id != thread_id || t.selected_run_id != run_id;
             t.thread_id = thread_id.clone();
             t.selected_run_id = run_id.clone();
+            if switched {
+                t.loaded_once = false;
+            }
             if before_sequence.is_some() {
                 t.loading_older = true;
-            } else if t.items.is_empty() {
+            } else if t.items.is_empty() && !t.loaded_once {
                 t.loading = true;
             }
             t.error.clear();
@@ -1142,6 +1152,7 @@ pub fn fetch_run_transcript_page(
                         };
                         let changed = t.loading
                             || t.loading_older
+                            || !t.loaded_once
                             || !t.error.is_empty()
                             || !opt_run_visible_eq(t.run.as_ref(), Some(&resp.run))
                             || merged != t.items
@@ -1156,6 +1167,7 @@ pub fn fetch_run_transcript_page(
                 orch.transcript_data.update(|t| {
                     t.loading = false;
                     t.loading_older = false;
+                    t.loaded_once = true;
                     t.error.clear();
                     t.run = Some(resp.run);
                     t.items = merged_items;

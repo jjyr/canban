@@ -3145,15 +3145,36 @@ fn render_mobile_transcript_item(item: &ChildTranscriptItem) -> View {
         .or(item.detail.as_deref())
         .map(str::trim)
         .unwrap_or("");
-    if body.is_empty() {
-        return view();
+    if !body.is_empty() {
+        return view().w_full().min_w(px(0.)).py_0p5().child(
+            text(body.to_owned())
+                .text_size(px(13.5))
+                .text_color(TEXT)
+                .select_text(),
+        );
     }
-    view().w_full().min_w(px(0.)).py_0p5().child(
-        text(body.to_owned())
-            .text_size(px(13.5))
-            .text_color(TEXT)
-            .select_text(),
-    )
+    if let Some(thinking) = item
+        .payload
+        .get("thinking")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return view()
+            .w_full()
+            .min_w(px(0.))
+            .pl_2()
+            .py_0p5()
+            .border_l(px(2.))
+            .border_color(BORDER)
+            .child(
+                text(thinking.to_owned())
+                    .text_size(px(12.5))
+                    .text_color(MUTED)
+                    .select_text(),
+            );
+    }
+    view()
 }
 
 // ---------------------------------------------------------------------------
