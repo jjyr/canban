@@ -1149,6 +1149,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.non_hol_per_entity_outbox",
     "web_flaky.network_health_degraded_and_watchdog",
     "web_flaky.drafts_and_acp_runtimes_session_isolation",
+    "web_flaky.webui_live_steer_dom_order_and_reload_parity",
     "multihost_ui.issue1_zero_lag_remote_chat_and_deltas",
     "multihost_ui.issue2_composer_input_history",
     "multihost_ui.issue3_offline_local_intent_and_fifo_replay",
@@ -1163,6 +1164,10 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_ui.steer_switch_thread_causal_order_verified",
     "multihost_ui.steer_background_unread_count_verified",
     "multihost_ui.mobile_steer_switch_thread_causal_order_verified",
+    "multihost_ui.all_4_acp_backends_wire_to_dom_parity_verified",
+    "multihost_ui.tool_error_output_desktop_mobile_parity_verified",
+    "multihost_ui.empty_plan_header_desktop_mobile_parity_verified",
+    "multihost_ui.pending_placeholder_full_page_merge_order_preserved",
     "workflow_bot_acp.completed_verified",
     "workflow_bot_acp.retry_verified",
     "workflow_bot_acp.cancel_verified",
@@ -1299,6 +1304,10 @@ const MULTIHOST_UI_INTERACTION_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_ui.steer_switch_thread_causal_order_verified",
     "multihost_ui.steer_background_unread_count_verified",
     "multihost_ui.mobile_steer_switch_thread_causal_order_verified",
+    "multihost_ui.all_4_acp_backends_wire_to_dom_parity_verified",
+    "multihost_ui.tool_error_output_desktop_mobile_parity_verified",
+    "multihost_ui.empty_plan_header_desktop_mobile_parity_verified",
+    "multihost_ui.pending_placeholder_full_page_merge_order_preserved",
 ];
 
 fn full_suite_required_coverage() -> Vec<&'static str> {
@@ -1501,6 +1510,7 @@ const WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE: &[&str] = &[
     "web_flaky.non_hol_per_entity_outbox",
     "web_flaky.network_health_degraded_and_watchdog",
     "web_flaky.drafts_and_acp_runtimes_session_isolation",
+    "web_flaky.webui_live_steer_dom_order_and_reload_parity",
 ];
 
 const CLIENT_PAGES_REQUIRED_COVERAGE: &[&str] = &[
@@ -1746,8 +1756,11 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.ranked_card_move",
     "chaos.natural_quiesce_recovered",
     "chaos.ui_wan_swarm.desktop",
+    "chaos.ui_wan_swarm.desktop_steer_causal_order",
     "chaos.ui_wan_swarm.mobile",
+    "chaos.ui_wan_swarm.mobile_steer_causal_order",
     "chaos.ui_wan_swarm.webui",
+    "chaos.ui_wan_swarm.webui_steer_causal_order",
     "chaos.wan.asymmetric_jitter_spike",
     "chaos.wire_and_app_state_budget_checked",
 ];
@@ -3203,8 +3216,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            398,
-            "full suite coverage gate must require 398 properties"
+            403,
+            "full suite coverage gate must require 403 properties"
         );
         assert_eq!(
             unique.len(),
@@ -3262,8 +3275,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            116,
-            "chaos random coverage gate must require 116 properties"
+            119,
+            "chaos random coverage gate must require 119 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -3279,8 +3292,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            122,
-            "chaos 24-seed coverage gate must require 122 properties"
+            125,
+            "chaos 24-seed coverage gate must require 125 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),
