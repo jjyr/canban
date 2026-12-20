@@ -6369,21 +6369,36 @@ fn verify_mobile_chat_ux_regressions(
             None,
         ),
     ];
-    let tid_reopen = thread_id.clone();
-    act(
-        &mut core,
-        &mut mounted,
-        Box::new(move |ui, st| {
-            ui.chats.threads.update(|m| {
-                m.remove(&tid_reopen);
-            });
-            ui.chats.pending_turns.update(|m| {
-                m.remove(&tid_reopen);
-            });
-            st.pop();
-            st.push_chat(tid_reopen);
-        }),
-    )?;
+    let reopen_chat = |core: &mut Core<ApproxTextEngine>,
+                       mounted: &mut Mounted,
+                       clear_pending: bool|
+     -> Result<()> {
+        let tid_pop = thread_id.clone();
+        act(
+            core,
+            mounted,
+            Box::new(move |ui, st| {
+                ui.chats.threads.update(|m| {
+                    m.remove(&tid_pop);
+                });
+                if clear_pending {
+                    ui.chats.pending_turns.update(|m| {
+                        m.remove(&tid_pop);
+                    });
+                }
+                st.pop();
+            }),
+        )?;
+        let tid_push = thread_id.clone();
+        act(
+            core,
+            mounted,
+            Box::new(move |_, st| {
+                st.push_chat(tid_push);
+            }),
+        )
+    };
+    reopen_chat(&mut core, &mut mounted, true)?;
     drain_rpcs(&driver, &current_msgs);
     mounted.pump(&mut core, &clock);
     ensure!(
@@ -6402,18 +6417,7 @@ fn verify_mobile_chat_ux_regressions(
         }],
         None,
     ));
-    let tid_reopen_2 = thread_id.clone();
-    act(
-        &mut core,
-        &mut mounted,
-        Box::new(move |ui, st| {
-            ui.chats.threads.update(|m| {
-                m.remove(&tid_reopen_2);
-            });
-            st.pop();
-            st.push_chat(tid_reopen_2);
-        }),
-    )?;
+    reopen_chat(&mut core, &mut mounted, false)?;
     drain_rpcs(&driver, &current_msgs);
     mounted.pump(&mut core, &clock);
     ensure!(
@@ -6446,18 +6450,7 @@ fn verify_mobile_chat_ux_regressions(
             None,
         ),
     ];
-    let tid_reopen_3 = thread_id.clone();
-    act(
-        &mut core,
-        &mut mounted,
-        Box::new(move |ui, st| {
-            ui.chats.threads.update(|m| {
-                m.remove(&tid_reopen_3);
-            });
-            st.pop();
-            st.push_chat(tid_reopen_3);
-        }),
-    )?;
+    reopen_chat(&mut core, &mut mounted, false)?;
     drain_rpcs(&driver, &current_msgs);
     mounted.pump(&mut core, &clock);
     ensure!(
@@ -6474,18 +6467,7 @@ fn verify_mobile_chat_ux_regressions(
         }],
         None,
     ));
-    let tid_reopen_4 = thread_id.clone();
-    act(
-        &mut core,
-        &mut mounted,
-        Box::new(move |ui, st| {
-            ui.chats.threads.update(|m| {
-                m.remove(&tid_reopen_4);
-            });
-            st.pop();
-            st.push_chat(tid_reopen_4);
-        }),
-    )?;
+    reopen_chat(&mut core, &mut mounted, false)?;
     drain_rpcs(&driver, &current_msgs);
     mounted.pump(&mut core, &clock);
     ensure!(
@@ -6515,6 +6497,12 @@ fn verify_mobile_chat_ux_regressions(
         &mut mounted,
         Box::new(move |_, st| {
             st.pop();
+        }),
+    )?;
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |_, st| {
             st.push_card(cid_diff, CardSegment::Diff);
         }),
     )?;

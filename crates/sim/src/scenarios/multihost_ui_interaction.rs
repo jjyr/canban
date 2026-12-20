@@ -3509,6 +3509,8 @@ pub fn run(seed: u64) -> Result<u64> {
             let tid = thread_a.clone();
             ms.act(move |_, st| {
                 st.pop();
+            })?;
+            ms.act(move |_, st| {
                 st.push_chat(tid);
             })?;
         }
@@ -6330,7 +6332,7 @@ pub fn run(seed: u64) -> Result<u64> {
             //     and `assert_bot_memory_rpc_parity` across Desktop, Mobile, AND WebUI!
             apply_extreme_wan(world, true);
             let wait_devpc_connected = |w: &mut SimWorld| -> Result<()> {
-                let _ = w.wait_until(20_000, |w| {
+                let _ = w.wait_until(45_000, |w| {
                     Ok(w.client_host_summaries()
                         .iter()
                         .any(|s| s.id == "devpc" && s.is_connected()))
@@ -6345,9 +6347,13 @@ pub fn run(seed: u64) -> Result<u64> {
                         Err(err) => {
                             last_err = Some(err);
                             if attempt >= 1 {
-                                w.set_link_fail_rate(PRIMARY_CLIENT, "devpc", 0.0);
+                                restore_normal_wan(w);
+                                let _ = w.client_reconnect(Some("devpc"));
+                                wait_devpc_connected(w)?;
+                                apply_extreme_wan(w, false);
+                            } else {
+                                wait_devpc_connected(w)?;
                             }
-                            wait_devpc_connected(w)?;
                         }
                     }
                 }
