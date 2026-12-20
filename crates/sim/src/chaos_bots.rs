@@ -24,9 +24,10 @@ use serde_json::{Value, json};
 use crate::{
     acp_fake::{
         FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR, FP_ACP_EOF_ON_CONNECT, FP_ACP_EOF_ON_INITIALIZE,
-        FP_ACP_EOF_WAITING_PERMISSION, SimAcpPermissionSpec, SimAcpScriptedTurn,
+        FP_ACP_EOF_WAITING_PERMISSION, FP_ACP_INFLIGHT_PRE_STEER_CHUNK, FP_ACP_NATIVE_STEER_REJECT,
+        FP_ACP_POST_CANCEL_TRAILING_UPDATE, SimAcpPermissionSpec, SimAcpScriptedTurn,
         claude_nested_subagent_turn, claude_teams_turn, gemini_coarse_subagent_turn,
-        opencode_task_turn, pi_normal_task_tool_turn,
+        opencode_task_turn, pi_normal_task_tool_turn, pi_rich_acp_v1_turn,
     },
     exec::SimGitRepo,
     oracle_bots,
@@ -138,7 +139,7 @@ pub enum BotChaosOp {
 
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
 pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
-    match rng.random_range(0..24) {
+    match rng.random_range(0..30) {
         0 => BotChaosOp::ConversationLifecycleOp {
             op_pick: rng.random_range(0..3),
             thread_pick: rng.random_range(0..16),
@@ -162,7 +163,7 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
             tag,
         },
         5 => {
-            if rng.random_bool(0.50) {
+            if rng.random_bool(0.65) {
                 BotChaosOp::ChatSteer {
                     thread_pick: rng.random_range(0..16),
                     with_image: rng.random_bool(0.50),
@@ -223,19 +224,24 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
             op_pick: rng.random_range(0..2),
             tag,
         },
-        18 => BotChaosOp::AcpFaultChaos {
+        18 | 24 | 25 | 26 | 28 => BotChaosOp::AcpFaultChaos {
             thread_pick: rng.random_range(0..16),
-            fault_pick: rng.random_range(0..6),
+            fault_pick: rng.random_range(0..12),
             tag,
         },
-        19 => {
+        19 | 27 => {
             let pick = rng.random_range(0..6);
             BotChaosOp::AgySwarmSessionLifecycle {
                 target_kind: pick % 3,
-                followup_flush: pick >= 4,
+                followup_flush: pick >= 3,
                 tag,
             }
         }
+        29 => BotChaosOp::ChatSteer {
+            thread_pick: rng.random_range(0..16),
+            with_image: rng.random_bool(0.50),
+            tag,
+        },
         _ => BotChaosOp::ProjectBotGitObserve {
             op_pick: rng.random_range(0..2),
             tag,
@@ -2956,10 +2962,17 @@ pub fn execute_bot_chaos_op(
                 .iter()
                 .filter(|t| snap.host_of(&t.id) == host && !t.archived)
                 .collect();
-            let thread_id = if host_threads.is_empty() {
-                MAIN_THREAD_ID.to_owned()
-            } else {
+            let idle_threads: Vec<_> = host_threads
+                .iter()
+                .copied()
+                .filter(|t| t.active_acp_state.is_none_or(|s| !s.is_active()))
+                .collect();
+            let thread_id = if !idle_threads.is_empty() {
+                idle_threads[*thread_pick % idle_threads.len()].id.clone()
+            } else if !host_threads.is_empty() {
                 host_threads[*thread_pick % host_threads.len()].id.clone()
+            } else {
+                MAIN_THREAD_ID.to_owned()
             };
             let Some(acp) = world.acp(&host) else {
                 return Ok(());
@@ -2973,7 +2986,7 @@ pub fn execute_bot_chaos_op(
             let host_for_wait = host.clone();
             let fp = world.failpoints(&host);
             let mut executed = false;
-            match fault_pick % 7 {
+            match fault_pick % 12 {
                 0 => {
                     // Cancel returns JSON-RPC -32800 error under active chaos network delay
                     // (uses non-native-steer ACP v1 `"pi"` so `session/cancel` fires honestly).
@@ -3138,13 +3151,14 @@ pub fn execute_bot_chaos_op(
                         }
                     }
                 }
-                6 => {
-                    // `Agy` native non-interrupting prompt-steer under chaos (combining prior
-                    // unexpected Agy EOF -> continue -> steer on odd tags): verify ZERO
-                    // `session/cancel` for this session, `native_steer == true`, and strict causal
-                    // message ordering (`send.seq < steer.seq < steered_reply.seq`).
+                6 | 7 => {
+                    // Arm 6a (6) & Arm 6b (7): `Agy` native non-interrupting prompt-steer under
+                    // chaos (Arm 6b combines prior unexpected Agy EOF -> continue -> steer):
+                    // verify ZERO `session/cancel` for this session, `native_steer == true`,
+                    // strict causal ordering (`send.seq < pre.seq < steer.seq < steered_reply.seq`),
+                    // and occasional `FP_ACP_INFLIGHT_PRE_STEER_CHUNK` injection (Bug #1 seam).
                     let mut did_prior_eof = false;
-                    if tag % 2 == 1 {
+                    if fault_pick % 12 == 7 {
                         acp.enqueue_turn(SimAcpScriptedTurn {
                             updates: vec![json!({
                                 "sessionUpdate": "agent_message_chunk",
@@ -3192,12 +3206,14 @@ pub fn execute_bot_chaos_op(
                     } else {
                         format!("Chaos agy prompt-steer send {tag}")
                     };
+                    let pre_marker = format!("Chaos agy steer pre {tag}");
                     let steer_marker = format!("Chaos agy native steered {tag}");
+                    let inject_inflight = fault_pick % 12 == 6 && tag.is_multiple_of(2);
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![
                             json!({
                                 "sessionUpdate": "agent_message_chunk",
-                                "content": { "type": "text", "text": format!("Chaos agy steer pre {tag}") }
+                                "content": { "type": "text", "text": pre_marker.clone() }
                             }),
                             json!({
                                 "sessionUpdate": "agent_message_chunk",
@@ -3249,11 +3265,19 @@ pub fn execute_bot_chaos_op(
                             acp.enqueue_turn(SimAcpScriptedTurn {
                                 updates: vec![json!({
                                     "sessionUpdate": "agent_message_chunk",
-                                    "content": { "type": "text", "text": steer_marker }
+                                    "content": { "type": "text", "text": steer_marker.clone() }
                                 })],
                                 ..SimAcpScriptedTurn::default()
                             });
-                            if let Ok(r) = world.client_call(
+                            if inject_inflight {
+                                fp.arm(
+                                    FP_ACP_INFLIGHT_PRE_STEER_CHUNK,
+                                    canban_types::FailpointAction::FailOnce(
+                                        "chaos agy inflight pre-steer chunk".into(),
+                                    ),
+                                );
+                            }
+                            let steer_res = world.client_call(
                                 "chat.steer",
                                 json!({
                                     "host_id": host,
@@ -3263,7 +3287,9 @@ pub fn execute_bot_chaos_op(
                                     "text": format!("Chaos agy prompt-steer next {tag}"),
                                 }),
                                 None,
-                            ) && r["offline_queued"] != true
+                            );
+                            if let Ok(r) = steer_res
+                                && r["offline_queued"] != true
                                 && r["native_steer"] == true
                             {
                                 ensure!(
@@ -3306,11 +3332,10 @@ pub fn execute_bot_chaos_op(
                                         "chat.messages.list",
                                         json!({ "thread_id": raw_tid, "limit": 200 }),
                                     )
-                                    && let Ok(msgs) = serde_json::from_value::<
-                                        Vec<canban_bots::ChatMessage>,
-                                    >(
-                                        list["messages"].clone()
-                                    )
+                                    && let Ok(msgs) =
+                                        serde_json::from_value::<Vec<canban_bots::ChatMessage>>(
+                                            list["messages"].clone(),
+                                        )
                                 {
                                     let text_of = |m: &canban_bots::ChatMessage| -> String {
                                         m.parts
@@ -3344,13 +3369,491 @@ pub fn execute_bot_chaos_op(
                                             reply_m.id,
                                             steer_m.id
                                         );
+                                        ensure!(
+                                            !text_of(reply_m).contains(&pre_marker),
+                                            "CHAOS AGY NATIVE STEER PRE-STEER LEAK VIOLATION (host={host}, thread={raw_tid}): pre-steer text leaked into post-steer reply_m '{}'",
+                                            reply_m.id
+                                        );
                                     }
+                                }
+                                if inject_inflight {
+                                    fp.disarm(FP_ACP_INFLIGHT_PRE_STEER_CHUNK);
                                 }
                                 world.hit("chaos.bots.agy_native_prompt_steer");
                                 if did_prior_eof {
                                     world.hit("chaos.bots.agy_eof_continue_steer");
                                 }
                                 executed = true;
+                            } else if inject_inflight {
+                                fp.disarm(FP_ACP_INFLIGHT_PRE_STEER_CHUNK);
+                            }
+                        }
+                    }
+                }
+                8 | 9 => {
+                    // Arm 7a (8) & Arm 7b (9): **Codex** mid-stream native `turn/steer` (with Arm
+                    // 7b injecting `FP_ACP_NATIVE_STEER_REJECT` -> `-32002` warm fallback, and
+                    // periodic `FP_ACP_INFLIGHT_PRE_STEER_CHUNK` Bug #1 seam) with strict causal
+                    // order & content completeness checks.
+                    let inject_reject = fault_pick % 12 == 9;
+                    let inject_inflight = tag.is_multiple_of(2);
+                    let pre_marker = format!("Chaos codex pre-steer {tag}");
+                    let steer_prompt = format!("Chaos codex native steer {tag}");
+                    let fallback_marker = format!("Chaos codex reject fallback {tag}");
+                    acp.enqueue_turn(SimAcpScriptedTurn {
+                        updates: vec![
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": pre_marker.clone() }
+                            }),
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!(" codex-tail-{tag}") }
+                            }),
+                        ],
+                        inter_chunk_delay_ms: 4_000,
+                        ..SimAcpScriptedTurn::default()
+                    });
+                    if let Ok(send_res) = world.client_call(
+                        "chat.send",
+                        json!({
+                            "host_id": host,
+                            "thread_id": thread_id,
+                            "profile_id": "codex",
+                            "client_request_key": format!("chaos-codex-steer-send-{host}-{tag}"),
+                            "text": format!("Chaos codex initial prompt {tag}"),
+                        }),
+                        None,
+                    ) && send_res["offline_queued"] != true
+                        && send_res["assistant_message_id"].is_string()
+                    {
+                        let send_user_id = send_res["message"]["id"]
+                            .as_str()
+                            .map(|id| canban_types::unqualified_entity_id(id).to_owned());
+                        let in_prompt = world
+                            .wait_until(2_000, |w| {
+                                Ok(w.server(&host_for_wait)
+                                    .and_then(|s| s.live_acp_session_phase(&raw_tid))
+                                    .is_some_and(|p| p.can_native_steer()))
+                            })
+                            .is_ok();
+                        if in_prompt {
+                            if inject_reject {
+                                acp.enqueue_turn(SimAcpScriptedTurn {
+                                    updates: vec![json!({
+                                        "sessionUpdate": "agent_message_chunk",
+                                        "content": { "type": "text", "text": fallback_marker.clone() }
+                                    })],
+                                    ..SimAcpScriptedTurn::default()
+                                });
+                                fp.arm(
+                                    FP_ACP_NATIVE_STEER_REJECT,
+                                    canban_types::FailpointAction::FailOnce(
+                                        "chaos codex native steer reject".into(),
+                                    ),
+                                );
+                            }
+                            if inject_inflight {
+                                fp.arm(
+                                    FP_ACP_INFLIGHT_PRE_STEER_CHUNK,
+                                    canban_types::FailpointAction::FailOnce(
+                                        "chaos codex inflight pre-steer chunk".into(),
+                                    ),
+                                );
+                            }
+                            let steer_res = world.client_call(
+                                "chat.steer",
+                                json!({
+                                    "host_id": host,
+                                    "thread_id": thread_id,
+                                    "profile_id": "codex",
+                                    "client_request_key": format!("chaos-codex-steer-next-{host}-{tag}"),
+                                    "text": steer_prompt.clone(),
+                                }),
+                                None,
+                            );
+                            if let Ok(r) = steer_res
+                                && r["offline_queued"] != true
+                                && r["steered"] == true
+                            {
+                                ensure!(
+                                    r["native_steer"] == true && r["cancelled_previous"] == false,
+                                    "CHAOS CODEX NATIVE STEER VIOLATION: expected initial native_steer=true, cancelled_previous=false: {r}"
+                                );
+                                let steer_user_id = r["message"]["id"]
+                                    .as_str()
+                                    .map(|id| canban_types::unqualified_entity_id(id).to_owned());
+                                let settled = world
+                                    .wait_until(8_000, |w| {
+                                        let Some(srv) = w.server(&host_for_wait) else {
+                                            return Ok(true);
+                                        };
+                                        let list = srv.call(
+                                            "chat.messages.list",
+                                            json!({ "thread_id": raw_tid, "limit": 200 }),
+                                        )?;
+                                        let msgs: Vec<canban_bots::ChatMessage> =
+                                            serde_json::from_value(list["messages"].clone())?;
+                                        Ok(!msgs.iter().any(|m| {
+                                            m.status == canban_bots::ChatMessageStatus::Streaming
+                                        }))
+                                    })
+                                    .is_ok();
+                                if settled
+                                    && let (Some(send_uid), Some(steer_uid), Some(srv)) = (
+                                        send_user_id.as_ref(),
+                                        steer_user_id.as_ref(),
+                                        world.server(&host),
+                                    )
+                                    && let Ok(list) = srv.call(
+                                        "chat.messages.list",
+                                        json!({ "thread_id": raw_tid, "limit": 200 }),
+                                    )
+                                    && let Ok(msgs) =
+                                        serde_json::from_value::<Vec<canban_bots::ChatMessage>>(
+                                            list["messages"].clone(),
+                                        )
+                                {
+                                    let text_of = |m: &canban_bots::ChatMessage| -> String {
+                                        m.parts
+                                            .iter()
+                                            .filter_map(|p| match p {
+                                                canban_bots::ChatContentPart::Text { text } => {
+                                                    Some(text.as_str())
+                                                }
+                                                _ => None,
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("")
+                                    };
+                                    let expected_reply = if inject_reject {
+                                        fallback_marker.clone()
+                                    } else {
+                                        format!("[steered: {steer_prompt}]")
+                                    };
+                                    if let (Some(send_m), Some(steer_m), Some(reply_m)) = (
+                                        msgs.iter().find(|m| m.id == *send_uid),
+                                        msgs.iter().find(|m| m.id == *steer_uid),
+                                        msgs.iter().find(|m| {
+                                            m.sender_kind != canban_bots::ChatSenderKind::User
+                                                && m.status
+                                                    == canban_bots::ChatMessageStatus::Completed
+                                                && text_of(m).contains(&expected_reply)
+                                        }),
+                                    ) {
+                                        ensure!(
+                                            send_m.sequence < steer_m.sequence
+                                                && steer_m.sequence < reply_m.sequence,
+                                            "CHAOS CODEX NATIVE STEER CAUSAL ORDER VIOLATION (host={host}, thread={raw_tid}, reject={inject_reject}): send.seq={} steer.seq={} reply.seq={}",
+                                            send_m.sequence,
+                                            steer_m.sequence,
+                                            reply_m.sequence
+                                        );
+                                        ensure!(
+                                            !text_of(reply_m).contains(&pre_marker),
+                                            "CHAOS CODEX NATIVE STEER PRE-STEER LEAK VIOLATION (host={host}, thread={raw_tid}, reject={inject_reject}): pre-steer text leaked into post-steer reply '{}'",
+                                            reply_m.id
+                                        );
+                                    }
+                                }
+                                if inject_reject {
+                                    fp.disarm(FP_ACP_NATIVE_STEER_REJECT);
+                                    world.hit("chaos.bots.codex_native_steer_reject_fallback");
+                                }
+                                if inject_inflight {
+                                    fp.disarm(FP_ACP_INFLIGHT_PRE_STEER_CHUNK);
+                                }
+                                world.hit("chaos.bots.codex_native_steer");
+                                executed = true;
+                            } else {
+                                if inject_reject {
+                                    fp.disarm(FP_ACP_NATIVE_STEER_REJECT);
+                                }
+                                if inject_inflight {
+                                    fp.disarm(FP_ACP_INFLIGHT_PRE_STEER_CHUNK);
+                                }
+                            }
+                        }
+                    }
+                }
+                10 | 11 => {
+                    // Arm 8 (10 | 11): **Pi** (`pi-acp`) mid-stream steer (cancel-then-prompt
+                    // with warm session reuse — NEVER Agy concurrent `session/prompt`), full ACP
+                    // v1 rich turn content & causal order verification (exposing BUG-P1/P2), and
+                    // on arm 11 also `chat.cancel` + `FP_ACP_POST_CANCEL_TRAILING_UPDATE` (BUG-P3).
+                    let pi_tag = format!("chaos-pi-{tag}");
+                    let pre_marker = format!("Chaos pi pre-steer {tag}");
+                    let expected_reply = format!("Pi rich ACP v1 reply ({pi_tag}).");
+                    let expected_thought = format!("Pi thinking through {pi_tag}.");
+                    let expected_tool_id = format!("pi_acp_v1_tool_{pi_tag}");
+                    acp.enqueue_turn(SimAcpScriptedTurn {
+                        updates: vec![
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": pre_marker.clone() }
+                            }),
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": " pi-tail" }
+                            }),
+                        ],
+                        inter_chunk_delay_ms: 4_000,
+                        ..SimAcpScriptedTurn::default()
+                    });
+                    if let Ok(send_res) = world.client_call(
+                        "chat.send",
+                        json!({
+                            "host_id": host,
+                            "thread_id": thread_id,
+                            "profile_id": "pi",
+                            "client_request_key": format!("chaos-pi-steer-send-{host}-{tag}"),
+                            "text": format!("Chaos pi initial prompt {tag}"),
+                        }),
+                        None,
+                    ) && send_res["offline_queued"] != true
+                        && send_res["assistant_message_id"].is_string()
+                    {
+                        let send_user_id = send_res["message"]["id"]
+                            .as_str()
+                            .map(|id| canban_types::unqualified_entity_id(id).to_owned());
+                        let in_prompt = world
+                            .wait_until(2_000, |w| {
+                                Ok(w.server(&host_for_wait)
+                                    .and_then(|s| s.live_acp_session_phase(&raw_tid))
+                                    .is_some_and(|p| {
+                                        matches!(
+                                            p,
+                                            canban_app_server::agent_state_machine::AgentSessionPhase::RunningPrompt { .. }
+                                        )
+                                    }))
+                            })
+                            .is_ok();
+                        if in_prompt {
+                            let proc_id_before = world.server(&host).and_then(|s| {
+                                s.live_acp_session_snapshots()
+                                    .into_iter()
+                                    .find(|(t, _, _, _)| t == &raw_tid)
+                                    .map(|(_, pid, _, _)| pid)
+                            });
+                            acp.enqueue_turn(pi_rich_acp_v1_turn(&pi_tag));
+                            if let Ok(r) = world.client_call(
+                                "chat.steer",
+                                json!({
+                                    "host_id": host,
+                                    "thread_id": thread_id,
+                                    "profile_id": "pi",
+                                    "client_request_key": format!("chaos-pi-steer-next-{host}-{tag}"),
+                                    "text": format!("Chaos pi steer {tag}"),
+                                }),
+                                None,
+                            ) && r["offline_queued"] != true
+                                && r["steered"] == true
+                            {
+                                ensure!(
+                                    r["cancelled_previous"] == true
+                                        && r["native_steer"].as_bool() != Some(true),
+                                    "CHAOS PI STEER PROTOCOL VIOLATION (host={host}, thread={raw_tid}): Pi MUST use cancel-then-prompt (cancelled_previous=true, native_steer!=true), got {r}"
+                                );
+                                let steer_user_id = r["message"]["id"]
+                                    .as_str()
+                                    .map(|id| canban_types::unqualified_entity_id(id).to_owned());
+                                let settled = world
+                                    .wait_until(6_000, |w| {
+                                        let Some(srv) = w.server(&host_for_wait) else {
+                                            return Ok(true);
+                                        };
+                                        let list = srv.call(
+                                            "chat.messages.list",
+                                            json!({ "thread_id": raw_tid, "limit": 200 }),
+                                        )?;
+                                        let msgs: Vec<canban_bots::ChatMessage> =
+                                            serde_json::from_value(list["messages"].clone())?;
+                                        Ok(!msgs.iter().any(|m| {
+                                            m.status == canban_bots::ChatMessageStatus::Streaming
+                                        }))
+                                    })
+                                    .is_ok();
+                                if settled
+                                    && let (Some(send_uid), Some(steer_uid), Some(srv)) = (
+                                        send_user_id.as_ref(),
+                                        steer_user_id.as_ref(),
+                                        world.server(&host),
+                                    )
+                                {
+                                    // Warm session reuse check: live process ID on this thread
+                                    // stayed identical across cancel-then-prompt steer!
+                                    if let Some(ref before_pid) = proc_id_before
+                                        && let Some(after_pid) = srv
+                                            .live_acp_session_snapshots()
+                                            .into_iter()
+                                            .find(|(t, _, _, _)| t == &raw_tid)
+                                            .map(|(_, pid, _, _)| pid)
+                                    {
+                                        ensure!(
+                                            after_pid == *before_pid,
+                                            "CHAOS PI WARM REUSE VIOLATION (host={host}, thread={raw_tid}): Pi steer respawned process ({before_pid} -> {after_pid})"
+                                        );
+                                    }
+                                    if let Ok(list) = srv.call(
+                                        "chat.messages.list",
+                                        json!({ "thread_id": raw_tid, "limit": 200 }),
+                                    ) && let Ok(msgs) = serde_json::from_value::<
+                                        Vec<canban_bots::ChatMessage>,
+                                    >(
+                                        list["messages"].clone()
+                                    ) {
+                                        let text_of = |m: &canban_bots::ChatMessage| -> String {
+                                            m.parts
+                                                .iter()
+                                                .filter_map(|p| match p {
+                                                    canban_bots::ChatContentPart::Text { text } => {
+                                                        Some(text.as_str())
+                                                    }
+                                                    _ => None,
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join("")
+                                        };
+                                        let thinking_of = |m: &canban_bots::ChatMessage| -> String {
+                                            m.parts
+                                                .iter()
+                                                .filter_map(|p| match p {
+                                                    canban_bots::ChatContentPart::Thinking {
+                                                        text,
+                                                    } => Some(text.as_str()),
+                                                    _ => None,
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join("")
+                                        };
+                                        if let (Some(send_m), Some(steer_m), Some(reply_m)) = (
+                                            msgs.iter().find(|m| m.id == *send_uid),
+                                            msgs.iter().find(|m| m.id == *steer_uid),
+                                            msgs.iter().find(|m| {
+                                                m.sender_kind != canban_bots::ChatSenderKind::User
+                                                    && m.status
+                                                        == canban_bots::ChatMessageStatus::Completed
+                                                    && text_of(m).contains(&expected_reply)
+                                            }),
+                                        ) {
+                                            ensure!(
+                                                send_m.sequence < steer_m.sequence
+                                                    && steer_m.sequence < reply_m.sequence,
+                                                "CHAOS PI STEER CAUSAL ORDER VIOLATION (host={host}, thread={raw_tid}): send.seq={} steer.seq={} reply.seq={}",
+                                                send_m.sequence,
+                                                steer_m.sequence,
+                                                reply_m.sequence
+                                            );
+                                            ensure!(
+                                                thinking_of(reply_m).contains(&expected_thought),
+                                                "CHAOS PI STEER THOUGHT COMPLETENESS VIOLATION (host={host}, thread={raw_tid}): missing thought {:?} in reply '{}'",
+                                                expected_thought,
+                                                reply_m.id
+                                            );
+                                            ensure!(
+                                                reply_m.parts.iter().any(|p| matches!(
+                                                    p,
+                                                    canban_bots::ChatContentPart::ToolCall { id, .. }
+                                                        if id == &expected_tool_id
+                                                )),
+                                                "CHAOS PI STEER TOOL CALL COMPLETENESS VIOLATION (host={host}, thread={raw_tid}): missing tool_call '{}' in reply '{}'",
+                                                expected_tool_id,
+                                                reply_m.id
+                                            );
+                                            ensure!(
+                                                !reply_m.parts.iter().any(|p| matches!(
+                                                    p,
+                                                    canban_bots::ChatContentPart::Subagent { .. }
+                                                        | canban_bots::ChatContentPart::SwarmAnchor { .. }
+                                                )),
+                                                "CHAOS PI NEGATIVE-GATING VIOLATION (host={host}, thread={raw_tid}): Pi reply '{}' emitted Subagent/SwarmAnchor part",
+                                                reply_m.id
+                                            );
+                                        }
+                                    }
+                                }
+                                world.hit("chaos.bots.pi_steer");
+                                executed = true;
+                            }
+                        }
+                    }
+                    // On arm 11, also exercise `Pi` `chat.cancel` with post-cancel trailing
+                    // `session/update` (BUG-P3 seam) on the warm session when the link is healthy
+                    // and the thread is idle (avoiding synthetic outbox-vs-busy-thread collisions).
+                    let thread_idle_now = world.server(&host).is_some_and(|s| {
+                        s.live_acp_session_phase(&raw_tid).is_none_or(|p| {
+                            matches!(
+                                p,
+                                canban_app_server::agent_state_machine::AgentSessionPhase::Idle { .. }
+                            )
+                        })
+                    });
+                    if fault_pick % 12 == 11
+                        && thread_idle_now
+                        && !world.link_has_active_net_fault(PRIMARY_CLIENT, &host)
+                    {
+                        acp.enqueue_turn(SimAcpScriptedTurn {
+                            updates: vec![
+                                json!({
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": format!("Chaos pi cancel-trail pre {tag}") }
+                                }),
+                                json!({
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": " tail" }
+                                }),
+                            ],
+                            inter_chunk_delay_ms: 4_000,
+                            ..SimAcpScriptedTurn::default()
+                        });
+                        if let Ok(c_res) = world.client_call(
+                            "chat.send",
+                            json!({
+                                "host_id": host,
+                                "thread_id": thread_id,
+                                "profile_id": "pi",
+                                "client_request_key": format!("chaos-pi-cancel-trail-{host}-{tag}"),
+                                "text": format!("Chaos pi cancel trail prompt {tag}"),
+                            }),
+                            None,
+                        ) && c_res["offline_queued"] != true
+                            && c_res["assistant_message_id"].is_string()
+                        {
+                            let in_prompt = world
+                                .wait_until(2_000, |w| {
+                                    Ok(w.server(&host_for_wait)
+                                        .and_then(|s| s.live_acp_session_phase(&raw_tid))
+                                        .is_some_and(|p| {
+                                            matches!(
+                                                p,
+                                                canban_app_server::agent_state_machine::AgentSessionPhase::RunningPrompt { .. }
+                                            )
+                                        }))
+                                })
+                                .is_ok();
+                            if in_prompt {
+                                fp.arm(
+                                    FP_ACP_POST_CANCEL_TRAILING_UPDATE,
+                                    canban_types::FailpointAction::FailOnce(
+                                        "chaos pi post-cancel trailing update".into(),
+                                    ),
+                                );
+                                let cancel_ok = matches!(
+                                    world.client_call(
+                                        "chat.cancel",
+                                        json!({
+                                            "host_id": host,
+                                            "thread_id": thread_id,
+                                        }),
+                                        None,
+                                    ),
+                                    Ok(ref r) if r["offline_queued"] != true
+                                );
+                                if cancel_ok {
+                                    let _ = world.advance(std::time::Duration::from_millis(300));
+                                } else {
+                                    fp.disarm(FP_ACP_POST_CANCEL_TRAILING_UPDATE);
+                                }
                             }
                         }
                     }
@@ -3382,7 +3885,7 @@ pub fn execute_bot_chaos_op(
                 }
                 3 | 4 => {
                     // Handshake EOF (`connect` or `initialize`) after context reset.
-                    let fp_name = if fault_pick % 7 == 3 {
+                    let fp_name = if fault_pick % 12 == 3 {
                         FP_ACP_EOF_ON_CONNECT
                     } else {
                         FP_ACP_EOF_ON_INITIALIZE
@@ -3719,17 +4222,21 @@ pub fn execute_bot_chaos_op(
             }
 
             if *followup_flush {
-                // Exercise warm-reuse `FlushAndPark` right behind the idle final reply.
-                // On odd tags, also exercise mid-stream Agy native `chat.steer` and assert strict
-                // causal message sequence ordering on the swarm coordinator thread.
-                let _ = world.advance(std::time::Duration::from_millis(60));
+                // Exercise warm-reuse `FlushAndPark` right behind the idle final reply:
+                // - On even tags, invoke `chat.send` immediately (0ms advance) while the idle
+                //   unsolicited reply is still buffered in `event_rx` before `async_msg_id` is
+                //   created (reproducing Bug #2 `FlushAndPark` unsolicited ordering inversion!).
+                // - On odd tags, advance 60ms so the idle reply starts persisting and exercise
+                //   mid-stream Agy native `chat.steer` with strict causal order checks.
                 if tag % 2 == 1 {
+                    let _ = world.advance(std::time::Duration::from_millis(60));
+                    let pre_marker = format!("Chaos {kind_label} swarm followup pre ({tag}) ");
                     let steer_marker = format!("Chaos {kind_label} swarm steered reply ({tag}).");
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![
                             json!({
                                 "sessionUpdate": "agent_message_chunk",
-                                "content": { "type": "text", "text": format!("Chaos {kind_label} swarm followup pre ({tag}) ") }
+                                "content": { "type": "text", "text": pre_marker.clone() }
                             }),
                             json!({
                                 "sessionUpdate": "agent_message_chunk",
@@ -3764,7 +4271,7 @@ pub fn execute_bot_chaos_op(
                             acp.enqueue_turn(SimAcpScriptedTurn {
                                 updates: vec![json!({
                                     "sessionUpdate": "agent_message_chunk",
-                                    "content": { "type": "text", "text": steer_marker }
+                                    "content": { "type": "text", "text": steer_marker.clone() }
                                 })],
                                 ..SimAcpScriptedTurn::default()
                             });
@@ -3782,6 +4289,10 @@ pub fn execute_bot_chaos_op(
                                 && sres["native_steer"] == true
                                 && let Some(suid_raw) = sres["message"]["id"].as_str()
                             {
+                                ensure!(
+                                    sres["cancelled_previous"] == false,
+                                    "CHAOS AGY SWARM STEER VIOLATION: cancelled_previous must be false when native_steer is true: {sres}"
+                                );
                                 let steer_uid =
                                     canban_types::unqualified_entity_id(suid_raw).to_owned();
                                 let settled = world
@@ -3800,17 +4311,17 @@ pub fn execute_bot_chaos_op(
                                         }))
                                     })
                                     .is_ok();
-                                if settled
-                                    && let Some(srv) = world.server(&host)
-                                    && let Ok(list) = srv.call(
+                                if let Some(srv) = world.server(&host) {
+                                    ensure!(
+                                        settled,
+                                        "CHAOS AGY SWARM STEER VIOLATION (host={host}, thread={raw_tid}): steered turn failed to settle within 6000ms"
+                                    );
+                                    let list = srv.call(
                                         "chat.messages.list",
                                         json!({ "thread_id": raw_tid, "limit": 200 }),
-                                    )
-                                    && let Ok(msgs) =
-                                        serde_json::from_value::<Vec<canban_bots::ChatMessage>>(
-                                            list["messages"].clone(),
-                                        )
-                                {
+                                    )?;
+                                    let msgs: Vec<canban_bots::ChatMessage> =
+                                        serde_json::from_value(list["messages"].clone())?;
                                     let text_of = |m: &canban_bots::ChatMessage| -> String {
                                         m.parts
                                             .iter()
@@ -3823,27 +4334,52 @@ pub fn execute_bot_chaos_op(
                                             .collect::<Vec<_>>()
                                             .join("")
                                     };
-                                    if let (Some(send_m), Some(steer_m), Some(reply_m)) = (
-                                        msgs.iter().find(|m| m.id == send_uid),
-                                        msgs.iter().find(|m| m.id == steer_uid),
-                                        msgs.iter().find(|m| {
+                                    let send_m = msgs
+                                        .iter()
+                                        .find(|m| m.id == send_uid)
+                                        .ok_or_else(|| {
+                                            anyhow::anyhow!(
+                                                "CHAOS AGY SWARM STEER VIOLATION (host={host}, thread={raw_tid}): missing send user msg '{send_uid}'"
+                                            )
+                                        })?;
+                                    let steer_m = msgs
+                                        .iter()
+                                        .find(|m| m.id == steer_uid)
+                                        .ok_or_else(|| {
+                                            anyhow::anyhow!(
+                                                "CHAOS AGY SWARM STEER VIOLATION (host={host}, thread={raw_tid}): missing steer user msg '{steer_uid}'"
+                                            )
+                                        })?;
+                                    let reply_m = msgs
+                                        .iter()
+                                        .find(|m| {
                                             m.sender_kind != canban_bots::ChatSenderKind::User
                                                 && m.status
                                                     == canban_bots::ChatMessageStatus::Completed
                                                 && text_of(m).contains(&steer_marker)
-                                        }),
-                                    ) {
-                                        ensure!(
-                                            send_m.sequence < steer_m.sequence
-                                                && steer_m.sequence < reply_m.sequence,
-                                            "CHAOS AGY SWARM STEER CAUSAL ORDER VIOLATION (host={host}, thread={raw_tid}): send.seq={} steer.seq={} reply.seq={} (reply_id={}, steer_id={})",
-                                            send_m.sequence,
-                                            steer_m.sequence,
-                                            reply_m.sequence,
-                                            reply_m.id,
-                                            steer_m.id
-                                        );
-                                    }
+                                        })
+                                        .ok_or_else(|| {
+                                            anyhow::anyhow!(
+                                                "CHAOS AGY SWARM STEER VIOLATION (host={host}, thread={raw_tid}): steered reply marker {:?} missing after steer succeeded",
+                                                steer_marker
+                                            )
+                                        })?;
+                                    ensure!(
+                                        send_m.sequence < steer_m.sequence
+                                            && steer_m.sequence < reply_m.sequence,
+                                        "CHAOS AGY SWARM STEER CAUSAL ORDER VIOLATION (host={host}, thread={raw_tid}): send.seq={} steer.seq={} reply.seq={} (reply_id={}, steer_id={})",
+                                        send_m.sequence,
+                                        steer_m.sequence,
+                                        reply_m.sequence,
+                                        reply_m.id,
+                                        steer_m.id
+                                    );
+                                    ensure!(
+                                        !text_of(reply_m).contains(&pre_marker),
+                                        "CHAOS AGY SWARM STEER PRE-STEER LEAK VIOLATION (host={host}, thread={raw_tid}): pre-steer text leaked into steered reply '{}'",
+                                        reply_m.id
+                                    );
+                                    world.hit("chaos.bots.agy_swarm_native_steer");
                                 }
                             }
                         } else if let Some(faid) = fres["assistant_message_id"].as_str() {

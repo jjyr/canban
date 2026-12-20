@@ -1026,6 +1026,10 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.session_completeness_bot_checked",
     "oracle.acp_wire_reply_completeness_checked",
     "oracle.acp_wire_reply_causal_order_checked",
+    "oracle.acp_pre_steer_boundary_checked",
+    "oracle.acp_unsolicited_idle_order_checked",
+    "oracle.acp_tool_call_fidelity_checked",
+    "oracle.acp_post_cancel_no_ghost_checked",
     "oracle.channel_protocol_invariants_checked",
     "desktop_live_chat.chat_topic_preserved",
     "desktop_live_chat.chat_delta_streamed",
@@ -1664,6 +1668,10 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.session_completeness_bot_checked",
     "oracle.acp_wire_reply_completeness_checked",
     "oracle.acp_wire_reply_causal_order_checked",
+    "oracle.acp_pre_steer_boundary_checked",
+    "oracle.acp_unsolicited_idle_order_checked",
+    "oracle.acp_tool_call_fidelity_checked",
+    "oracle.acp_post_cancel_no_ghost_checked",
     "oracle.channel_protocol_invariants_checked",
     "oracle.interactive_latency_budget_checked",
     "oracle.interactive_latency_budget_verified",
@@ -1677,6 +1685,12 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.bots.conversation_lifecycle",
     "chaos.bots.dispatch_card_mcp",
     "chaos.bots.chat_send_idempotent",
+    "chaos.bots.chat_steer",
+    "chaos.bots.agy_native_prompt_steer",
+    "chaos.bots.agy_eof_continue_steer",
+    "chaos.bots.codex_native_steer",
+    "chaos.bots.pi_steer",
+    "chaos.bots.agy_swarm_native_steer",
     "chaos.bots.remote_client_chat_op",
     "chaos.bots.mcp_tool_call",
     "chaos.bots.config_updated",
@@ -3188,8 +3202,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            395,
-            "full suite coverage gate must require 395 properties"
+            399,
+            "full suite coverage gate must require 399 properties"
         );
         assert_eq!(
             unique.len(),
@@ -3247,8 +3261,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            104,
-            "chaos random coverage gate must require 104 properties"
+            114,
+            "chaos random coverage gate must require 114 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -3264,8 +3278,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            110,
-            "chaos 24-seed coverage gate must require 110 properties"
+            120,
+            "chaos 24-seed coverage gate must require 120 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),

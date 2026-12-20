@@ -27,7 +27,11 @@ use canban_mcp::{
 };
 use serde_json::{Value, json};
 
-use crate::{oracle::StepSnapshotCache, world::SimWorld};
+use crate::{
+    acp_fake::{SimAcpEmittedPartKind, SimAcpEmittedReply},
+    oracle::StepSnapshotCache,
+    world::SimWorld,
+};
 
 /// Runs all universal Bot/Chat/ACP/MCP invariants across every live server and client in `world`.
 pub fn check_bots_invariants(world: &SimWorld) -> Result<()> {
@@ -2229,6 +2233,95 @@ fn combined_message_text(msg: &ChatMessage) -> String {
     out
 }
 
+fn combined_message_thinking(msg: &ChatMessage) -> String {
+    let mut out = String::new();
+    for part in &msg.parts {
+        if let ChatContentPart::Thinking { text } = part {
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+fn message_matches_wire_part(msg: &ChatMessage, reply: &SimAcpEmittedReply) -> bool {
+    match reply.kind {
+        SimAcpEmittedPartKind::Text => combined_message_text(msg).contains(reply.text.as_str()),
+        SimAcpEmittedPartKind::Thought => {
+            combined_message_thinking(msg).contains(reply.text.as_str())
+        }
+        SimAcpEmittedPartKind::ToolCall => {
+            let Some(call_id) = reply.tool_call_id.as_deref() else {
+                return false;
+            };
+            msg.parts.iter().any(|p| match p {
+                ChatContentPart::ToolCall { id, .. } | ChatContentPart::Subagent { id, .. } => {
+                    id == call_id
+                }
+                _ => false,
+            })
+        }
+    }
+}
+
+fn assert_tool_call_part_fidelity(
+    world: &SimWorld,
+    host_name: &str,
+    tid: &str,
+    msg: &ChatMessage,
+    reply: &SimAcpEmittedReply,
+) -> Result<()> {
+    if reply.kind != SimAcpEmittedPartKind::ToolCall {
+        return Ok(());
+    }
+    let Some(call_id) = reply.tool_call_id.as_deref() else {
+        return Ok(());
+    };
+    let Some(ChatContentPart::ToolCall {
+        id, status, output, ..
+    }) = msg
+        .parts
+        .iter()
+        .find(|p| matches!(p, ChatContentPart::ToolCall { id, .. } if id == call_id))
+    else {
+        return Ok(());
+    };
+    if let Some(ref expected) = reply.expected_tool_status
+        && matches!(
+            expected.to_ascii_lowercase().as_str(),
+            "completed" | "failed" | "cancelled" | "error"
+        )
+    {
+        ensure!(
+            !matches!(
+                status.to_ascii_lowercase().as_str(),
+                "running" | "in_progress" | "pending"
+            ),
+            "[{host_name}] ACP TOOL CALL STATUS CLOBBER VIOLATION (BUG-P1, thread='{tid}', msg='{}', tool_call_id='{}'): wire tool call reached terminal status='{expected}' but persisted ChatContentPart::ToolCall reverted to status='{status}'",
+            msg.id,
+            id
+        );
+    }
+    if let Some(ref marker) = reply.expected_tool_output_marker {
+        let persisted_out = output
+            .as_ref()
+            .map(|v| match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .unwrap_or_default();
+        ensure!(
+            persisted_out.contains(marker.as_str()),
+            "[{host_name}] ACP TOOL CALL OUTPUT/CONTENT LOSS VIOLATION (BUG-P2, thread='{tid}', msg='{}', tool_call_id='{}'): wire tool call emitted output/content marker {:?} but persisted ChatContentPart::ToolCall output was {:?}",
+            msg.id,
+            id,
+            marker,
+            output
+        );
+    }
+    world.hit("oracle.acp_tool_call_fidelity_checked");
+    Ok(())
+}
+
 /// Universal quiescence session-completeness & reboot invariants for Conversation, Task (Card),
 /// Bot, and External Channel threads:
 /// when a live server has zero in-flight ACP prompts and zero open permission actions at
@@ -2315,6 +2408,19 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                         msg.sequence
                     );
                 }
+                let mut seen_tool_call_ids = BTreeSet::new();
+                for part in &msg.parts {
+                    if let ChatContentPart::ToolCall { id, .. } = part {
+                        ensure!(
+                            seen_tool_call_ids.insert(id.as_str()),
+                            "[{host_name}] ACP DUPLICATE TOOL CALL PART VIOLATION: thread '{}' msg '{}' (seq={}) contains duplicate ChatContentPart::ToolCall id='{}'",
+                            thread.id,
+                            msg.id,
+                            msg.sequence,
+                            id
+                        );
+                    }
+                }
             }
             if has_completed_assistant {
                 match classify_session_owner_kind(&thread.owner, &thread.id) {
@@ -2354,7 +2460,12 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                 }
             }
             let untainted_replies = handle.acp.untainted_emitted_parent_replies();
-            if !untainted_replies.is_empty() {
+            let inflight_pre_steer = handle.acp.inflight_pre_steer_replies();
+            let post_cancel_trailing = handle.acp.post_cancel_trailing_emissions();
+            if !untainted_replies.is_empty()
+                || !inflight_pre_steer.is_empty()
+                || !post_cancel_trailing.is_empty()
+            {
                 let prompt_telemetry = handle.acp.prompt_telemetry();
                 let steer_telemetry = handle.acp.steer_telemetry();
                 let steer_req_keys: BTreeSet<String> = steer_telemetry
@@ -2387,8 +2498,8 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
 
                 // Per-thread trigger sequences for native steers vs separate turns, used to
                 // bound each reply's causal window to `(trig_msg.sequence, upper_bound_seq)` so
-                // neither identical text in a later turn nor a later turn's failure can mask an
-                // inversion or swallowed reply in an earlier turn.
+                // neither pre-steer leakage across a steer boundary (Bug #1) nor identical text
+                // in a later turn can mask an inversion or swallowed reply.
                 let mut steer_trigger_seqs_by_thread: BTreeMap<String, BTreeSet<u64>> =
                     BTreeMap::new();
                 for reply in &untainted_replies {
@@ -2432,6 +2543,8 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
 
                 let mut non_steer_turn_seqs_by_thread: BTreeMap<String, BTreeSet<u64>> =
                     BTreeMap::new();
+                let mut prompt_triggers_by_session: BTreeMap<String, Vec<(u64, u64)>> =
+                    BTreeMap::new();
                 for tel in &prompt_telemetry {
                     let tid_opt = tel
                         .thread_id
@@ -2447,6 +2560,10 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                             tel.client_request_key.as_deref(),
                         )
                     {
+                        prompt_triggers_by_session
+                            .entry(tel.session_id.clone())
+                            .or_default()
+                            .push((tel.prompt_seq, trig.sequence));
                         let is_native_steer = steer_trigger_seqs_by_thread
                             .get(&tid)
                             .is_some_and(|s| s.contains(&trig.sequence));
@@ -2479,6 +2596,19 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                     }
                 }
 
+                // Union of all turn triggers AND steer triggers per thread:
+                // fixes Blind Spot A so pre-steer `P1` chunks are strictly bounded above by
+                // `S1.sequence` (cannot leak into a post-steer message at `sequence > S1.sequence`),
+                // and chained steers `S1` -> `S2` are strictly bounded above by `S2.sequence`.
+                let mut all_trigger_seqs_by_thread: BTreeMap<String, BTreeSet<u64>> =
+                    non_steer_turn_seqs_by_thread.clone();
+                for (tid, steer_seqs) in &steer_trigger_seqs_by_thread {
+                    all_trigger_seqs_by_thread
+                        .entry(tid.clone())
+                        .or_default()
+                        .extend(steer_seqs.iter().copied());
+                }
+
                 let mut combined_text_by_thread: BTreeMap<String, String> = BTreeMap::new();
                 for (tid, (_, msgs)) in &messages_by_thread {
                     let mut all_text = String::new();
@@ -2491,8 +2621,13 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                     }
                     combined_text_by_thread.insert(tid.clone(), all_text);
                 }
+
+                type OrderedTextGroupKey = (String, String, u64, bool, u64, Option<u64>);
                 let mut verified_any_wire_reply = false;
                 let mut verified_any_causal_order = false;
+                let mut ordered_text_groups: BTreeMap<OrderedTextGroupKey, Vec<String>> =
+                    BTreeMap::new();
+
                 for reply in &untainted_replies {
                     let tid_opt = reply
                         .thread_id
@@ -2521,20 +2656,53 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                         // `latest_sess.created_at`: warm session reuse preserves the original
                         // `created_at`, so a later failed turn on the same warm session would
                         // otherwise mask earlier turns! Rely strictly on per-turn tainting +
-                        // the bounded causal window `(trig_msg.sequence, upper_bound_seq)`.
-                        let upper_bound_seq: Option<u64> = non_steer_turn_seqs_by_thread
+                        // the bounded causal window `(trig_msg.sequence, upper_bound_seq)` where
+                        // `upper_bound_seq` includes BOTH steer triggers and later turn triggers
+                        // (Blind Spot A fix).
+                        let upper_bound_seq: Option<u64> = all_trigger_seqs_by_thread
                             .get(&tid)
                             .and_then(|seqs| seqs.range((trig_msg.sequence + 1)..).next().copied());
+                        let upper_bound_is_steer = upper_bound_seq.is_some_and(|ub| {
+                            steer_trigger_seqs_by_thread
+                                .get(&tid)
+                                .is_some_and(|s| s.contains(&ub))
+                        });
                         let in_window = |seq: u64| -> bool {
                             seq > trig_msg.sequence && upper_bound_seq.is_none_or(|ub| seq < ub)
                         };
-                        let has_causal_reply = msgs.iter().any(|m| {
+                        let matched_msg = msgs.iter().find(|m| {
                             m.sender_kind != ChatSenderKind::User
                                 && m.status == ChatMessageStatus::Completed
                                 && in_window(m.sequence)
-                                && combined_message_text(m).contains(reply.text.as_str())
+                                && message_matches_wire_part(m, reply)
                         });
-                        if !has_causal_reply {
+                        if let Some(persisted_msg) = matched_msg {
+                            assert_tool_call_part_fidelity(
+                                world,
+                                host_name,
+                                &tid,
+                                persisted_msg,
+                                reply,
+                            )?;
+                            if upper_bound_is_steer {
+                                world.hit("oracle.acp_pre_steer_boundary_checked");
+                            }
+                            if reply.kind == SimAcpEmittedPartKind::Text {
+                                ordered_text_groups
+                                    .entry((
+                                        tid.clone(),
+                                        reply.session_id.clone(),
+                                        reply.prompt_seq,
+                                        reply.is_steer_reply,
+                                        trig_msg.sequence,
+                                        upper_bound_seq,
+                                    ))
+                                    .or_default()
+                                    .push(reply.text.clone());
+                            }
+                            verified_any_causal_order = true;
+                            verified_any_wire_reply = true;
+                        } else {
                             let dangling_in_window = !msgs.iter().any(|m| {
                                 m.sender_kind != ChatSenderKind::User && in_window(m.sequence)
                             });
@@ -2542,11 +2710,12 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                                 m.sender_kind != ChatSenderKind::User
                                     && m.status == ChatMessageStatus::Completed
                                     && m.sequence <= trig_msg.sequence
-                                    && combined_message_text(m).contains(reply.text.as_str())
+                                    && message_matches_wire_part(m, reply)
                             }) {
                                 bail!(
-                                    "[{host_name}] ACP CAUSAL MESSAGE-ORDERING VIOLATION ({owner_kind} thread='{tid}', provider_session_id='{}', is_steer_reply={}, prompt_seq={}, dangling_in_window={dangling_in_window}, window=({}, {:?})): wire-emitted reply {:?} triggered by {:?} message '{}' (seq={}, key={:?}) was persisted in earlier message '{}' at seq={} (<= trigger seq={}) — message order inverted!",
+                                    "[{host_name}] ACP CAUSAL MESSAGE-ORDERING VIOLATION ({owner_kind} thread='{tid}', provider_session_id='{}', kind={:?}, is_steer_reply={}, prompt_seq={}, dangling_in_window={dangling_in_window}, window=({}, {:?})): wire-emitted reply {:?} triggered by {:?} message '{}' (seq={}, key={:?}) was persisted in earlier message '{}' at seq={} (<= trigger seq={}) — message order inverted!",
                                     reply.session_id,
+                                    reply.kind,
                                     reply.is_steer_reply,
                                     reply.prompt_seq,
                                     trig_msg.sequence,
@@ -2559,6 +2728,29 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                                     inverted_msg.id,
                                     inverted_msg.sequence,
                                     trig_msg.sequence
+                                );
+                            }
+                            // Blind Spot A: detect pre-steer P1 chunk leaking into a post-steer
+                            // message (`sequence > upper_bound_seq` where `upper_bound_seq` is
+                            // the steer user message sequence)!
+                            if let Some(steer_ub) = upper_bound_seq.filter(|_| upper_bound_is_steer)
+                                && let Some(leaked_msg) = msgs.iter().find(|m| {
+                                    m.sender_kind != ChatSenderKind::User
+                                        && m.sequence > steer_ub
+                                        && message_matches_wire_part(m, reply)
+                                })
+                            {
+                                bail!(
+                                    "[{host_name}] ACP PRE-STEER BOUNDARY LEAK VIOLATION (Bug #1, {owner_kind} thread='{tid}', provider_session_id='{}', kind={:?}, pre_steer_inflight={}, prompt_seq={}, trigger_seq={}, steer_seq={steer_ub}): pre-steer P1 wire part {:?} leaked into post-steer message '{}' at seq={} (status={:?}, > steer seq={steer_ub})!",
+                                    reply.session_id,
+                                    reply.kind,
+                                    reply.pre_steer_inflight,
+                                    reply.prompt_seq,
+                                    trig_msg.sequence,
+                                    reply.text,
+                                    leaked_msg.id,
+                                    leaked_msg.sequence,
+                                    leaked_msg.status
                                 );
                             }
                             let aborted_in_window = msgs.iter().any(|m| {
@@ -2575,8 +2767,9 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                                     .map(String::as_str)
                                     .unwrap_or("");
                                 bail!(
-                                    "[{host_name}] ACP SESSION REPLY COMPLETENESS VIOLATION ({owner_kind} thread='{tid}', provider_session_id='{}', is_steer_reply={}, prompt_seq={}, dangling_in_window={dangling_in_window}, window=({}, {:?})): wire-emitted parent reply {:?} triggered by message '{}' (seq={}) missing from persisted completed ChatMessages in causal window (persisted={:?})",
+                                    "[{host_name}] ACP SESSION REPLY COMPLETENESS VIOLATION ({owner_kind} thread='{tid}', provider_session_id='{}', kind={:?}, is_steer_reply={}, prompt_seq={}, dangling_in_window={dangling_in_window}, window=({}, {:?})): wire-emitted parent part {:?} triggered by message '{}' (seq={}) missing from persisted completed ChatMessages in causal window (persisted={:?})",
                                     reply.session_id,
+                                    reply.kind,
                                     reply.is_steer_reply,
                                     reply.prompt_seq,
                                     trig_msg.sequence,
@@ -2587,9 +2780,6 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                                     persisted
                                 );
                             }
-                        } else {
-                            verified_any_causal_order = true;
-                            verified_any_wire_reply = true;
                         }
                     } else {
                         // Only apply the `latest_sess` unhealthy-generation guard to unsolicited
@@ -2605,22 +2795,271 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                         {
                             continue;
                         }
-                        let persisted = combined_text_by_thread
-                            .get(&tid)
-                            .map(String::as_str)
-                            .unwrap_or("");
-                        ensure!(
-                            persisted.contains(reply.text.as_str()),
-                            "[{host_name}] ACP SESSION REPLY COMPLETENESS VIOLATION ({owner_kind} thread='{}', provider_session_id='{}', unsolicited={}): wire-emitted parent agent_message_chunk {:?} missing from persisted completed ChatMessages (persisted={:?})",
-                            tid,
-                            reply.session_id,
-                            reply.unsolicited,
-                            reply.text,
-                            persisted
-                        );
-                        verified_any_wire_reply = true;
+
+                        // Blind Spot B: unsolicited idle replies emitted BEFORE a subsequent user
+                        // turn was created MUST NOT persist at `sequence > next_user_turn.sequence`
+                        // (catching `FlushAndPark` unsolicited idle summary inversion, Bug #2)!
+                        let later_prompt_trig_seqs: BTreeSet<u64> = prompt_triggers_by_session
+                            .get(&reply.session_id)
+                            .map(|pairs| {
+                                pairs
+                                    .iter()
+                                    .filter(|(p_seq, _)| *p_seq > reply.prompt_seq)
+                                    .map(|(_, trig_seq)| *trig_seq)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let next_user_turn = msgs.iter().find(|u| {
+                            u.sender_kind == ChatSenderKind::User
+                                && (u.created_at > reply.emitted_at_ms
+                                    || later_prompt_trig_seqs.contains(&u.sequence))
+                        });
+
+                        if let Some(next_u) = next_user_turn {
+                            if let Some(persisted_before) = msgs.iter().find(|m| {
+                                m.sender_kind != ChatSenderKind::User
+                                    && m.status == ChatMessageStatus::Completed
+                                    && m.sequence < next_u.sequence
+                                    && message_matches_wire_part(m, reply)
+                            }) {
+                                assert_tool_call_part_fidelity(
+                                    world,
+                                    host_name,
+                                    &tid,
+                                    persisted_before,
+                                    reply,
+                                )?;
+                                world.hit("oracle.acp_unsolicited_idle_order_checked");
+                                verified_any_wire_reply = true;
+                                verified_any_causal_order = true;
+                            } else if let Some(inverted_after) = msgs.iter().find(|m| {
+                                m.sender_kind != ChatSenderKind::User
+                                    && m.sequence > next_u.sequence
+                                    && message_matches_wire_part(m, reply)
+                            }) {
+                                bail!(
+                                    "[{host_name}] ACP UNSOLICITED IDLE ORDERING VIOLATION (Bug #2 / FlushAndPark, {owner_kind} thread='{tid}', provider_session_id='{}', kind={:?}, emitted_at_ms={}, after_prompt_seq={}): unsolicited idle reply {:?} emitted BEFORE user turn '{}' (seq={}, created_at={}) was persisted AFTER that user turn in message '{}' at seq={} (status={:?}, > {})!",
+                                    reply.session_id,
+                                    reply.kind,
+                                    reply.emitted_at_ms,
+                                    reply.prompt_seq,
+                                    reply.text,
+                                    next_u.id,
+                                    next_u.sequence,
+                                    next_u.created_at,
+                                    inverted_after.id,
+                                    inverted_after.sequence,
+                                    inverted_after.status,
+                                    next_u.sequence
+                                );
+                            } else {
+                                let persisted = combined_text_by_thread
+                                    .get(&tid)
+                                    .map(String::as_str)
+                                    .unwrap_or("");
+                                bail!(
+                                    "[{host_name}] ACP SESSION REPLY COMPLETENESS VIOLATION ({owner_kind} thread='{tid}', provider_session_id='{}', kind={:?}, unsolicited={}): wire-emitted parent part {:?} missing before next user turn '{}' (seq={}) (persisted={:?})",
+                                    reply.session_id,
+                                    reply.kind,
+                                    reply.unsolicited,
+                                    reply.text,
+                                    next_u.id,
+                                    next_u.sequence,
+                                    persisted
+                                );
+                            }
+                        } else if let Some(persisted_msg) = msgs.iter().find(|m| {
+                            m.sender_kind != ChatSenderKind::User
+                                && m.status == ChatMessageStatus::Completed
+                                && message_matches_wire_part(m, reply)
+                        }) {
+                            assert_tool_call_part_fidelity(
+                                world,
+                                host_name,
+                                &tid,
+                                persisted_msg,
+                                reply,
+                            )?;
+                            verified_any_wire_reply = true;
+                        } else {
+                            let persisted = combined_text_by_thread
+                                .get(&tid)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            bail!(
+                                "[{host_name}] ACP SESSION REPLY COMPLETENESS VIOLATION ({owner_kind} thread='{tid}', provider_session_id='{}', kind={:?}, unsolicited={}): wire-emitted parent part {:?} missing from persisted completed ChatMessages (persisted={:?})",
+                                reply.session_id,
+                                reply.kind,
+                                reply.unsolicited,
+                                reply.text,
+                                persisted
+                            );
+                        }
                     }
                 }
+
+                // Wire-to-persisted exact text order & zero-duplication verification within each
+                // turn's causal window (catches reordering, truncation, and intra-node duplication).
+                for ((tid, sid, pseq, is_steer, trig_seq, ub_seq), chunks) in &ordered_text_groups {
+                    let Some((_, msgs)) = messages_by_thread.get(tid) else {
+                        continue;
+                    };
+                    let mut window_text = String::new();
+                    for m in msgs {
+                        if m.sender_kind != ChatSenderKind::User
+                            && m.status == ChatMessageStatus::Completed
+                            && m.sequence > *trig_seq
+                            && ub_seq.is_none_or(|ub| m.sequence < ub)
+                        {
+                            window_text.push_str(&combined_message_text(m));
+                        }
+                    }
+                    let mut cursor = 0usize;
+                    for (idx, chunk) in chunks.iter().enumerate() {
+                        if let Some(rel) = window_text[cursor..].find(chunk.as_str()) {
+                            cursor += rel + chunk.len();
+                        } else {
+                            bail!(
+                                "[{host_name}] ACP WIRE TEXT CHUNK ORDER/COMPLETENESS VIOLATION (thread='{tid}', provider_session_id='{sid}', prompt_seq={pseq}, is_steer={is_steer}, window=({trig_seq}, {ub_seq:?})): chunk[{idx}] {:?} not found in order after offset {cursor} in persisted window text {:?}",
+                                chunk,
+                                window_text
+                            );
+                        }
+                    }
+                    // Intra-node / cross-message duplication check for substantial unique chunks
+                    // emitted within this causal window.
+                    let all_window_chunks: Vec<&str> = ordered_text_groups
+                        .iter()
+                        .filter(|((t, _, _, _, ts, ub), _)| {
+                            t == tid && ts == trig_seq && ub == ub_seq
+                        })
+                        .flat_map(|(_, cs)| cs.iter().map(String::as_str))
+                        .collect();
+                    let mut checked_unique = BTreeSet::new();
+                    for chunk in chunks {
+                        let c = chunk.as_str();
+                        if c.len() < 12 || !checked_unique.insert(c) {
+                            continue;
+                        }
+                        let overlapped_by_other = all_window_chunks
+                            .iter()
+                            .any(|&other| other != c && (other.contains(c) || c.contains(other)));
+                        if overlapped_by_other {
+                            continue;
+                        }
+                        let expected_count = all_window_chunks.iter().filter(|&&o| o == c).count();
+                        let actual_count = window_text.matches(c).count();
+                        ensure!(
+                            actual_count == expected_count,
+                            "[{host_name}] ACP WIRE TEXT DUPLICATION VIOLATION (thread='{tid}', provider_session_id='{sid}', prompt_seq={pseq}, is_steer={is_steer}, window=({trig_seq}, {ub_seq:?})): chunk {:?} emitted {expected_count} time(s) on wire but appeared {actual_count} time(s) in persisted window text {:?}",
+                            c,
+                            window_text
+                        );
+                    }
+                }
+
+                // Blind Spot A (in-flight pre-steer leak check across BOTH accepted steers AND
+                // rejected `-32603`/`-32002` steers whose P1 was later cancelled by fallback!):
+                for inflight in &inflight_pre_steer {
+                    let tid_opt = inflight
+                        .thread_id
+                        .as_deref()
+                        .map(|t| canban_types::unqualified_entity_id(t).to_owned())
+                        .filter(|t| messages_by_thread.contains_key(t))
+                        .or_else(|| thread_by_provider_sid.get(&inflight.session_id).cloned());
+                    let Some(tid) = tid_opt else {
+                        continue;
+                    };
+                    let Some((thread, msgs)) = messages_by_thread.get(&tid) else {
+                        continue;
+                    };
+                    let steer_msg = resolve_trigger_msg(
+                        msgs,
+                        inflight.steer_trigger_message_id.as_deref(),
+                        inflight.steer_client_request_key.as_deref(),
+                    )
+                    .or_else(|| {
+                        let trig = resolve_trigger_msg(
+                            msgs,
+                            inflight.trigger_message_id.as_deref(),
+                            inflight.client_request_key.as_deref(),
+                        )?;
+                        let next_seq = all_trigger_seqs_by_thread
+                            .get(&tid)?
+                            .range((trig.sequence + 1)..)
+                            .next()
+                            .copied()?;
+                        msgs.iter().find(|m| m.sequence == next_seq)
+                    });
+                    let Some(steer_m) = steer_msg else {
+                        continue;
+                    };
+                    let echoed_by_post_steer_reply = untainted_replies.iter().any(|r| {
+                        r.session_id == inflight.session_id
+                            && (r.is_steer_reply || r.prompt_seq > inflight.prompt_seq)
+                            && r.text.contains(inflight.text.as_str())
+                    });
+                    if !echoed_by_post_steer_reply
+                        && let Some(leaked) = msgs.iter().find(|m| {
+                            m.sender_kind != ChatSenderKind::User
+                                && m.sequence > steer_m.sequence
+                                && combined_message_text(m).contains(inflight.text.as_str())
+                        })
+                    {
+                        bail!(
+                            "[{host_name}] ACP INFLIGHT PRE-STEER CHUNK LEAK VIOLATION (Bug #1, {} thread='{tid}', provider_session_id='{}', prompt_seq={}, steer_msg='{}' seq={}): in-flight pre-steer P1 chunk {:?} leaked past steer boundary into message '{}' at seq={} (status={:?}, > steer seq={})!",
+                            classify_session_owner_kind(&thread.owner, &thread.id),
+                            inflight.session_id,
+                            inflight.prompt_seq,
+                            steer_m.id,
+                            steer_m.sequence,
+                            inflight.text,
+                            leaked.id,
+                            leaked.sequence,
+                            leaked.status,
+                            steer_m.sequence
+                        );
+                    }
+                    world.hit("oracle.acp_pre_steer_boundary_checked");
+                }
+
+                // Post-cancel trailing update ghost-message check (BUG-P3):
+                for trail in &post_cancel_trailing {
+                    let tid_opt = trail
+                        .thread_id
+                        .as_deref()
+                        .map(|t| canban_types::unqualified_entity_id(t).to_owned())
+                        .filter(|t| messages_by_thread.contains_key(t))
+                        .or_else(|| thread_by_provider_sid.get(&trail.session_id).cloned());
+                    let Some(tid) = tid_opt else {
+                        continue;
+                    };
+                    let Some((_, msgs)) = messages_by_thread.get(&tid) else {
+                        continue;
+                    };
+                    let legitimately_emitted = untainted_replies.iter().any(|r| {
+                        r.session_id == trail.session_id && r.text.contains(trail.text.as_str())
+                    });
+                    if !legitimately_emitted
+                        && let Some(ghost) = msgs.iter().find(|m| {
+                            m.sender_kind != ChatSenderKind::User
+                                && m.status == ChatMessageStatus::Completed
+                                && (combined_message_text(m).contains(trail.text.as_str())
+                                    || combined_message_thinking(m).contains(trail.text.as_str()))
+                        })
+                    {
+                        bail!(
+                            "[{host_name}] ACP POST-CANCEL GHOST MESSAGE VIOLATION (BUG-P3, thread='{tid}', provider_session_id='{}', prompt_seq={}): trailing post-cancel update {:?} spawned Completed ghost message '{}' (seq={})!",
+                            trail.session_id,
+                            trail.prompt_seq,
+                            trail.text,
+                            ghost.id,
+                            ghost.sequence
+                        );
+                    }
+                    world.hit("oracle.acp_post_cancel_no_ghost_checked");
+                }
+
                 if verified_any_wire_reply {
                     world.hit("oracle.acp_wire_reply_completeness_checked");
                 }

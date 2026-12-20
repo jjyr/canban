@@ -62,6 +62,14 @@ pub const FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR: &str = "acp.cancel_returns_jsonrp
 /// Failpoint: reject native Codex `turn/steer` with JSON-RPC `-32002` (`ActiveTurnNotSteerable`)
 /// to exercise automatic fallback to cancel-then-prompt.
 pub const FP_ACP_NATIVE_STEER_REJECT: &str = "acp.native_steer_reject";
+/// Failpoint: emit an in-flight pre-steer P1 `agent_message_chunk` (or Codex
+/// `item/agentMessage/delta`) right as a native steer (`Agy` concurrent `session/prompt` or
+/// `Codex` `turn/steer`) arrives — both when the steer is accepted and right before it is
+/// rejected (`-32603` / `-32002`).
+pub const FP_ACP_INFLIGHT_PRE_STEER_CHUNK: &str = "acp.inflight_pre_steer_chunk";
+/// Failpoint: emit a post-cancel trailing `session/update` right after `session/prompt`
+/// settles with `stopReason: "cancelled"` (mirroring `pi-acp` abort flush race, BUG-P3).
+pub const FP_ACP_POST_CANCEL_TRAILING_UPDATE: &str = "acp.post_cancel_trailing_update";
 /// Failpoint: fail `AgentTransport::connect` immediately with a simulated spawn crash error.
 pub const FP_ACP_EOF_ON_CONNECT: &str = "acp.eof.connect";
 /// Failpoint: drop duplex stream (EOF) during `initialize`.
@@ -145,6 +153,12 @@ pub struct SimAcpScriptedTurn {
     /// Optional deterministic virtual-clock delay after receiving `session/cancel` before
     /// replying with `cancelled` (simulates slow upstream LLM/network cancellation latency).
     pub cancel_settle_delay_ms: u64,
+    /// Optional in-flight P1 `agent_message_chunk` text emitted right as a native steer arrives
+    /// (both before accepting steer and right before rejecting with `-32603` / `-32002`).
+    pub inflight_pre_steer_chunk: Option<String>,
+    /// Optional trailing `session/update` frames emitted right AFTER `session/prompt` settles
+    /// with `stopReason: "cancelled"` (mirroring `pi-acp` abort flush race, BUG-P3).
+    pub post_cancel_trailing_updates: Vec<Value>,
 }
 
 impl Default for SimAcpScriptedTurn {
@@ -163,6 +177,8 @@ impl Default for SimAcpScriptedTurn {
             pre_first_chunk_delay_ms: 0,
             inter_chunk_delay_ms: 0,
             cancel_settle_delay_ms: 0,
+            inflight_pre_steer_chunk: None,
+            post_cancel_trailing_updates: Vec::new(),
         }
     }
 }
@@ -175,6 +191,7 @@ pub struct SimAcpPromptTelemetry {
     pub thread_id: Option<String>,
     pub trigger_message_id: Option<String>,
     pub client_request_key: Option<String>,
+    pub prompt_seq: u64,
     pub prompt_received_at_ms: u64,
     pub completed_at_ms: Option<u64>,
     pub chunk_emitted_at_ms: Vec<u64>,
@@ -298,10 +315,18 @@ pub enum SimAcpUnsolicitedAction {
     CloseStream,
 }
 
-/// A parent/coordinator `agent_message_chunk` text fragment emitted over the ACP wire by
-/// [`SimAcpTransport`], used by the universal session completeness and causal-ordering oracle
-/// to verify zero silently swallowed replies and strict causal message sequence order across
-/// Conversation, Task, and Bot threads.
+/// Kind of parent-session content part emitted on the ACP wire by [`SimAcpTransport`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SimAcpEmittedPartKind {
+    Text,
+    Thought,
+    ToolCall,
+}
+
+/// A parent/coordinator content part (`agent_message_chunk`, `agent_thought_chunk`, or
+/// parent `tool_call`) emitted over the ACP wire by [`SimAcpTransport`], used by the universal
+/// session completeness and causal-ordering oracle to verify zero silently swallowed replies
+/// and strict causal message sequence order across Conversation, Task, and Bot threads.
 #[derive(Clone, Debug)]
 pub struct SimAcpEmittedReply {
     pub session_id: String,
@@ -311,9 +336,29 @@ pub struct SimAcpEmittedReply {
     pub prompt_seq: u64,
     pub is_steer_reply: bool,
     pub emitted_at_ms: u64,
+    pub kind: SimAcpEmittedPartKind,
     pub text: String,
+    pub tool_call_id: Option<String>,
+    pub expected_tool_status: Option<String>,
+    pub expected_tool_output_marker: Option<String>,
+    pub pre_steer_inflight: bool,
+    pub steer_trigger_message_id: Option<String>,
+    pub steer_client_request_key: Option<String>,
     pub unsolicited: bool,
     pub tainted: bool,
+    pub conn_crashed: bool,
+}
+
+/// Trailing `session/update` emitted AFTER a cancelled `session/prompt` settled with
+/// `stopReason: "cancelled"` (e.g., `pi-acp` abort flush). Used by the oracle to assert
+/// zero ghost `ChatMessage` rows are created from post-cancel trailing updates (BUG-P3).
+#[derive(Clone, Debug)]
+pub struct SimAcpPostCancelTrailing {
+    pub session_id: String,
+    pub thread_id: Option<String>,
+    pub prompt_seq: u64,
+    pub emitted_at_ms: u64,
+    pub text: String,
 }
 
 /// Inspectable shared state for [`SimAcpTransport`].
@@ -345,6 +390,7 @@ pub struct SimAcpState {
     pub codex_model_list_page_size: Option<usize>,
     pub codex_thread_start_defaults: Option<(Option<String>, Option<String>)>,
     pub emitted_parent_replies: Vec<SimAcpEmittedReply>,
+    pub post_cancel_trailing_emissions: Vec<SimAcpPostCancelTrailing>,
     pub next_connection_id: u64,
     pub active_connections: std::collections::BTreeSet<u64>,
     pub active_session_by_conn: BTreeMap<u64, String>,
@@ -492,13 +538,14 @@ impl SimAcpTransport {
         for reply in &mut st.emitted_parent_replies {
             if live_sids.contains(&reply.session_id) {
                 reply.tainted = true;
+                reply.conn_crashed = true;
             }
         }
     }
 
-    /// Returns all parent-session `agent_message_chunk` replies emitted on untainted turns
-    /// (excluding replies from cancelled, EOF-aborted, or server-crashed turns/generations,
-    /// while preserving untainted post-recovery turns on the same `provider_session_id`).
+    /// Returns all parent-session parts emitted on untainted turns (excluding replies from
+    /// cancelled, EOF-aborted, or server-crashed turns/generations, while preserving untainted
+    /// post-recovery turns on the same `provider_session_id`).
     pub fn untainted_emitted_parent_replies(&self) -> Vec<SimAcpEmittedReply> {
         let st = self.state.lock().unwrap();
         st.emitted_parent_replies
@@ -512,6 +559,28 @@ impl SimAcpTransport {
             })
             .cloned()
             .collect()
+    }
+
+    /// Returns all in-flight pre-steer P1 chunks emitted right as a native steer arrived
+    /// (covering both accepted steers AND rejected steers whose P1 was later cancelled by
+    /// fallback), excluding only chunks from crashed/rebooted server connections.
+    pub fn inflight_pre_steer_replies(&self) -> Vec<SimAcpEmittedReply> {
+        let st = self.state.lock().unwrap();
+        st.emitted_parent_replies
+            .iter()
+            .filter(|r| r.pre_steer_inflight && !r.conn_crashed)
+            .cloned()
+            .collect()
+    }
+
+    /// Returns all post-cancel trailing `session/update` emissions sent AFTER `session/prompt`
+    /// settled with `stopReason: "cancelled"` (used to detect BUG-P3 ghost async messages).
+    pub fn post_cancel_trailing_emissions(&self) -> Vec<SimAcpPostCancelTrailing> {
+        self.state
+            .lock()
+            .unwrap()
+            .post_cancel_trailing_emissions
+            .clone()
     }
 
     /// When `true`, any ACP turn whose session `cwd` ends with `_merge_queue` automatically
@@ -918,22 +987,39 @@ async fn run_sim_acp_agent(
                             st.taint_unsolicited_for_session(&sid);
                             break;
                         }
-                        if let Some(text) =
-                            extract_parent_agent_message_chunk_text(&sid, &update)
+                        if let Some((kind, text, tool_call_id)) =
+                            extract_parent_emitted_part(backend_kind, &sid, &update)
                         {
+                            let expected_tool_status =
+                                (kind == SimAcpEmittedPartKind::ToolCall)
+                                    .then(|| extract_tool_status(&update))
+                                    .flatten();
+                            let expected_tool_output_marker =
+                                (kind == SimAcpEmittedPartKind::ToolCall)
+                                    .then(|| extract_tool_output_marker(&update))
+                                    .flatten();
                             let mut st = state.lock().unwrap();
                             let tainted = st.tainted_connections.contains(&connection_id);
+                            let prompt_seq = st.session_prompt_seq.get(&sid).copied().unwrap_or(0);
                             st.emitted_parent_replies.push(SimAcpEmittedReply {
                                 session_id: sid,
                                 thread_id: None,
                                 trigger_message_id: None,
                                 client_request_key: None,
-                                prompt_seq: 0,
+                                prompt_seq,
                                 is_steer_reply: false,
                                 emitted_at_ms: clock.now_ms(),
+                                kind,
                                 text,
+                                tool_call_id,
+                                expected_tool_status,
+                                expected_tool_output_marker,
+                                pre_steer_inflight: false,
+                                steer_trigger_message_id: None,
+                                steer_client_request_key: None,
                                 unsolicited: true,
                                 tainted,
+                                conn_crashed: tainted,
                             });
                         }
                     }
@@ -1451,6 +1537,7 @@ async fn run_sim_acp_agent(
                             thread_id: meta_thread_id.clone(),
                             trigger_message_id: meta_trigger_msg_id.clone(),
                             client_request_key: meta_client_req_key.clone(),
+                            prompt_seq,
                             prompt_received_at_ms,
                             completed_at_ms: None,
                             chunk_emitted_at_ms: Vec::new(),
@@ -1546,7 +1633,8 @@ async fn run_sim_acp_agent(
 
                     let mut cancelled = false;
                     let mut steered_next: Option<(Value, Value)> = None;
-                    let mut turn_parent_texts: Vec<(String, u64)> = Vec::new();
+                    let mut turn_parent_parts: Vec<TurnEmittedPart> = Vec::new();
+                    let mut inflight_pre_steer_chunk = turn.inflight_pre_steer_chunk;
 
                     if turn.pre_first_chunk_delay_ms > 0 {
                         let sleep = tokio::time::sleep(std::time::Duration::from_millis(
@@ -1582,6 +1670,44 @@ async fn run_sim_acp_agent(
                                             .unwrap()
                                             .received_requests
                                             .push(("session/prompt".to_owned(), steer_params.clone()));
+                                        if let Some(inflight_text) = take_inflight_pre_steer_text(
+                                            &mut inflight_pre_steer_chunk,
+                                            &failpoints,
+                                            prompt_seq,
+                                        ) {
+                                            let inflight_update = json!({
+                                                "sessionUpdate": "agent_message_chunk",
+                                                "content": { "type": "text", "text": inflight_text }
+                                            });
+                                            let (_, steer_trig_id, steer_req_key) =
+                                                extract_canban_meta(&steer_params);
+                                            let emitted_at = clock.now_ms();
+                                            {
+                                                let mut st = state.lock().unwrap();
+                                                if let Some(rec) = st.sessions.get_mut(&session_id) {
+                                                    rec.replay_history.push(inflight_update.clone());
+                                                }
+                                                if let Some(tel) = st.prompt_telemetry.get_mut(telemetry_idx) {
+                                                    tel.chunk_emitted_at_ms.push(emitted_at);
+                                                }
+                                            }
+                                            let note = build_session_update_note(&session_id, &inflight_update);
+                                            if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                                                abort_connection = true;
+                                                break;
+                                            }
+                                            turn_parent_parts.push(TurnEmittedPart {
+                                                kind: SimAcpEmittedPartKind::Text,
+                                                text: inflight_text,
+                                                tool_call_id: None,
+                                                expected_tool_status: None,
+                                                expected_tool_output_marker: None,
+                                                emitted_at_ms: emitted_at,
+                                                pre_steer_inflight: true,
+                                                steer_trigger_message_id: steer_trig_id,
+                                                steer_client_request_key: steer_req_key,
+                                            });
+                                        }
                                         if failpoints.check(FP_ACP_NATIVE_STEER_REJECT).is_err() {
                                             let err = json!({
                                                 "jsonrpc": JSONRPC_VERSION,
@@ -1597,6 +1723,24 @@ async fn run_sim_acp_agent(
                                             }
                                         } else {
                                             steered_next = Some((steer_req_id, steer_params));
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    if backend_kind != AcpBackendKind::Agy
+                                        && let Some((concurrent_req_id, concurrent_params)) =
+                                            extract_concurrent_prompt_for(&next_msg, &session_id)
+                                    {
+                                        state.lock().unwrap().received_requests.push((
+                                            "session/prompt".to_owned(),
+                                            concurrent_params,
+                                        ));
+                                        let err = concurrent_prompt_reject_error(
+                                            backend_kind,
+                                            concurrent_req_id,
+                                        );
+                                        if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                                            abort_connection = true;
                                             break;
                                         }
                                         continue;
@@ -1649,11 +1793,13 @@ async fn run_sim_acp_agent(
                                 reader_task.abort();
                                 return;
                             }
-                            if let Some(text) =
-                                extract_parent_agent_message_chunk_text(&session_id, pre_update)
-                            {
-                                turn_parent_texts.push((text, clock.now_ms()));
-                            }
+                            record_turn_update_part(
+                                backend_kind,
+                                &session_id,
+                                pre_update,
+                                clock.now_ms(),
+                                &mut turn_parent_parts,
+                            );
                         }
                     }
 
@@ -1694,6 +1840,52 @@ async fn run_sim_acp_agent(
                                         .unwrap()
                                         .received_requests
                                         .push(("session/prompt".to_owned(), steer_params.clone()));
+                                    if let Some(inflight_text) = take_inflight_pre_steer_text(
+                                        &mut inflight_pre_steer_chunk,
+                                        &failpoints,
+                                        prompt_seq,
+                                    ) {
+                                        let inflight_update = json!({
+                                            "sessionUpdate": "agent_message_chunk",
+                                            "content": { "type": "text", "text": inflight_text }
+                                        });
+                                        let (_, steer_trig_id, steer_req_key) =
+                                            extract_canban_meta(&steer_params);
+                                        let emitted_at = clock.now_ms();
+                                        {
+                                            let mut st = state.lock().unwrap();
+                                            if let Some(rec) = st.sessions.get_mut(&session_id) {
+                                                rec.replay_history.push(inflight_update.clone());
+                                            }
+                                            if let Some(tel) =
+                                                st.prompt_telemetry.get_mut(telemetry_idx)
+                                            {
+                                                tel.chunk_emitted_at_ms.push(emitted_at);
+                                            }
+                                        }
+                                        let note = build_session_update_note(
+                                            &session_id,
+                                            &inflight_update,
+                                        );
+                                        if write_json_line(&mut agent_tx, &note, chunk)
+                                            .await
+                                            .is_err()
+                                        {
+                                            abort_connection = true;
+                                            break;
+                                        }
+                                        turn_parent_parts.push(TurnEmittedPart {
+                                            kind: SimAcpEmittedPartKind::Text,
+                                            text: inflight_text,
+                                            tool_call_id: None,
+                                            expected_tool_status: None,
+                                            expected_tool_output_marker: None,
+                                            emitted_at_ms: emitted_at,
+                                            pre_steer_inflight: true,
+                                            steer_trigger_message_id: steer_trig_id,
+                                            steer_client_request_key: steer_req_key,
+                                        });
+                                    }
                                     if failpoints.check(FP_ACP_NATIVE_STEER_REJECT).is_err() {
                                         let err = json!({
                                             "jsonrpc": JSONRPC_VERSION,
@@ -1712,6 +1904,23 @@ async fn run_sim_acp_agent(
                                         }
                                     } else {
                                         steered_next = Some((steer_req_id, steer_params));
+                                    }
+                                } else if backend_kind != AcpBackendKind::Agy
+                                    && let Some((concurrent_req_id, concurrent_params)) =
+                                        extract_concurrent_prompt_for(&next_msg, &session_id)
+                                {
+                                    state
+                                        .lock()
+                                        .unwrap()
+                                        .received_requests
+                                        .push(("session/prompt".to_owned(), concurrent_params));
+                                    let err = concurrent_prompt_reject_error(
+                                        backend_kind,
+                                        concurrent_req_id,
+                                    );
+                                    if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                                        abort_connection = true;
+                                        break;
                                     }
                                 } else {
                                     record_inbound_permission_response(&next_msg, &state);
@@ -1800,23 +2009,26 @@ async fn run_sim_acp_agent(
                                 record_cancel(&state, &session_id, clock.now_ms());
                                 break;
                             }
-                            if backend_kind == AcpBackendKind::Agy
-                                && let Some((steer_req_id, steer_params)) =
-                                    extract_concurrent_prompt_for(&next_msg, &session_id)
+                            if let Some((steer_req_id, steer_params)) =
+                                extract_concurrent_prompt_for(&next_msg, &session_id)
                             {
                                 state
                                     .lock()
                                     .unwrap()
                                     .received_requests
                                     .push(("session/prompt".to_owned(), steer_params));
-                                let err = json!({
-                                    "jsonrpc": JSONRPC_VERSION,
-                                    "id": steer_req_id,
-                                    "error": {
-                                        "code": -32603,
-                                        "message": "Cannot steer while permission request is pending",
-                                    }
-                                });
+                                let err = if backend_kind == AcpBackendKind::Agy {
+                                    json!({
+                                        "jsonrpc": JSONRPC_VERSION,
+                                        "id": steer_req_id,
+                                        "error": {
+                                            "code": -32603,
+                                            "message": "Cannot steer while permission request is pending",
+                                        }
+                                    })
+                                } else {
+                                    concurrent_prompt_reject_error(backend_kind, steer_req_id)
+                                };
                                 if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
                                     abort_connection = true;
                                     break;
@@ -1870,6 +2082,44 @@ async fn run_sim_acp_agent(
                                                     "session/prompt".to_owned(),
                                                     steer_params.clone(),
                                                 ));
+                                                if let Some(inflight_text) = take_inflight_pre_steer_text(
+                                                    &mut inflight_pre_steer_chunk,
+                                                    &failpoints,
+                                                    prompt_seq,
+                                                ) {
+                                                    let inflight_update = json!({
+                                                        "sessionUpdate": "agent_message_chunk",
+                                                        "content": { "type": "text", "text": inflight_text }
+                                                    });
+                                                    let (_, steer_trig_id, steer_req_key) =
+                                                        extract_canban_meta(&steer_params);
+                                                    let emitted_at = clock.now_ms();
+                                                    {
+                                                        let mut st = state.lock().unwrap();
+                                                        if let Some(rec) = st.sessions.get_mut(&session_id) {
+                                                            rec.replay_history.push(inflight_update.clone());
+                                                        }
+                                                        if let Some(tel) = st.prompt_telemetry.get_mut(telemetry_idx) {
+                                                            tel.chunk_emitted_at_ms.push(emitted_at);
+                                                        }
+                                                    }
+                                                    let note = build_session_update_note(&session_id, &inflight_update);
+                                                    if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                                                        abort_connection = true;
+                                                        break;
+                                                    }
+                                                    turn_parent_parts.push(TurnEmittedPart {
+                                                        kind: SimAcpEmittedPartKind::Text,
+                                                        text: inflight_text,
+                                                        tool_call_id: None,
+                                                        expected_tool_status: None,
+                                                        expected_tool_output_marker: None,
+                                                        emitted_at_ms: emitted_at,
+                                                        pre_steer_inflight: true,
+                                                        steer_trigger_message_id: steer_trig_id,
+                                                        steer_client_request_key: steer_req_key,
+                                                    });
+                                                }
                                                 if failpoints.check(FP_ACP_NATIVE_STEER_REJECT).is_err() {
                                                     let err = json!({
                                                         "jsonrpc": JSONRPC_VERSION,
@@ -1887,6 +2137,24 @@ async fn run_sim_acp_agent(
                                                 }
                                                 steered_next = Some((steer_req_id, steer_params));
                                                 break;
+                                            }
+                                            if backend_kind != AcpBackendKind::Agy
+                                                && let Some((concurrent_req_id, concurrent_params)) =
+                                                    extract_concurrent_prompt_for(&next_msg, &session_id)
+                                            {
+                                                state.lock().unwrap().received_requests.push((
+                                                    "session/prompt".to_owned(),
+                                                    concurrent_params,
+                                                ));
+                                                let err = concurrent_prompt_reject_error(
+                                                    backend_kind,
+                                                    concurrent_req_id,
+                                                );
+                                                if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                                                    abort_connection = true;
+                                                    break;
+                                                }
+                                                continue;
                                             }
                                             record_inbound_permission_response(&next_msg, &state);
                                         }
@@ -1917,11 +2185,13 @@ async fn run_sim_acp_agent(
                                 reader_task.abort();
                                 return;
                             }
-                            if let Some(text) =
-                                extract_parent_agent_message_chunk_text(&session_id, update)
-                            {
-                                turn_parent_texts.push((text, clock.now_ms()));
-                            }
+                            record_turn_update_part(
+                                backend_kind,
+                                &session_id,
+                                update,
+                                clock.now_ms(),
+                                &mut turn_parent_parts,
+                            );
                         }
                         if abort_connection {
                             state
@@ -1965,7 +2235,7 @@ async fn run_sim_acp_agent(
                                 received_at_ms: clock.now_ms(),
                             });
                             let tainted = st.tainted_connections.contains(&connection_id);
-                            for (text, emitted_at_ms) in turn_parent_texts {
+                            for part in turn_parent_parts {
                                 st.emitted_parent_replies.push(SimAcpEmittedReply {
                                     session_id: session_id.clone(),
                                     thread_id: meta_thread_id.clone(),
@@ -1973,10 +2243,18 @@ async fn run_sim_acp_agent(
                                     client_request_key: meta_client_req_key.clone(),
                                     prompt_seq,
                                     is_steer_reply: is_steered_prompt,
-                                    emitted_at_ms,
-                                    text,
+                                    emitted_at_ms: part.emitted_at_ms,
+                                    kind: part.kind,
+                                    text: part.text,
+                                    tool_call_id: part.tool_call_id,
+                                    expected_tool_status: part.expected_tool_status,
+                                    expected_tool_output_marker: part.expected_tool_output_marker,
+                                    pre_steer_inflight: part.pre_steer_inflight,
+                                    steer_trigger_message_id: part.steer_trigger_message_id,
+                                    steer_client_request_key: part.steer_client_request_key,
                                     unsolicited: false,
                                     tainted,
+                                    conn_crashed: tainted,
                                 });
                             }
                             if let Some(tel) = st.prompt_telemetry.get_mut(telemetry_idx) {
@@ -2043,22 +2321,76 @@ async fn run_sim_acp_agent(
                     };
                     if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
                         abort_connection = true;
-                    } else if !is_cancelled_turn && !turn_parent_texts.is_empty() {
-                        let mut st = state.lock().unwrap();
-                        let tainted = st.tainted_connections.contains(&connection_id);
-                        for (text, emitted_at_ms) in turn_parent_texts {
-                            st.emitted_parent_replies.push(SimAcpEmittedReply {
-                                session_id: session_id.clone(),
-                                thread_id: meta_thread_id.clone(),
-                                trigger_message_id: meta_trigger_msg_id.clone(),
-                                client_request_key: meta_client_req_key.clone(),
-                                prompt_seq,
-                                is_steer_reply: is_steered_prompt,
-                                emitted_at_ms,
-                                text,
-                                unsolicited: false,
-                                tainted,
-                            });
+                    } else {
+                        if !turn_parent_parts.is_empty() {
+                            let mut st = state.lock().unwrap();
+                            let conn_tainted = st.tainted_connections.contains(&connection_id);
+                            for part in turn_parent_parts {
+                                if is_cancelled_turn && !part.pre_steer_inflight {
+                                    continue;
+                                }
+                                st.emitted_parent_replies.push(SimAcpEmittedReply {
+                                    session_id: session_id.clone(),
+                                    thread_id: meta_thread_id.clone(),
+                                    trigger_message_id: meta_trigger_msg_id.clone(),
+                                    client_request_key: meta_client_req_key.clone(),
+                                    prompt_seq,
+                                    is_steer_reply: is_steered_prompt,
+                                    emitted_at_ms: part.emitted_at_ms,
+                                    kind: part.kind,
+                                    text: part.text,
+                                    tool_call_id: part.tool_call_id,
+                                    expected_tool_status: part.expected_tool_status,
+                                    expected_tool_output_marker: part.expected_tool_output_marker,
+                                    pre_steer_inflight: part.pre_steer_inflight,
+                                    steer_trigger_message_id: part.steer_trigger_message_id,
+                                    steer_client_request_key: part.steer_client_request_key,
+                                    unsolicited: false,
+                                    tainted: conn_tainted || is_cancelled_turn,
+                                    conn_crashed: conn_tainted,
+                                });
+                            }
+                        }
+                        if cancelled {
+                            let mut trailing = turn.post_cancel_trailing_updates;
+                            if trailing.is_empty()
+                                && failpoints
+                                    .check(FP_ACP_POST_CANCEL_TRAILING_UPDATE)
+                                    .is_err()
+                            {
+                                trailing.push(json!({
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {
+                                        "type": "text",
+                                        "text": format!(" [post-cancel-trailing-flush-{prompt_seq}]")
+                                    }
+                                }));
+                            }
+                            for trail_update in trailing {
+                                // Yield briefly so the client settles `session/prompt` first,
+                                // reproducing the real `pi-acp` post-settle trailing flush race.
+                                tokio::task::yield_now().await;
+                                let note = build_session_update_note(&session_id, &trail_update);
+                                if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                                    abort_connection = true;
+                                    break;
+                                }
+                                if let Some((_, text, _)) = extract_parent_emitted_part(
+                                    backend_kind,
+                                    &session_id,
+                                    &trail_update,
+                                ) {
+                                    state.lock().unwrap().post_cancel_trailing_emissions.push(
+                                        SimAcpPostCancelTrailing {
+                                            session_id: session_id.clone(),
+                                            thread_id: meta_thread_id.clone(),
+                                            prompt_seq,
+                                            emitted_at_ms: clock.now_ms(),
+                                            text,
+                                        },
+                                    );
+                                }
+                            }
                         }
                     }
                     break;
@@ -2171,13 +2503,189 @@ fn record_cancel(state: &Arc<Mutex<SimAcpState>>, session_id: &str, now_ms: u64)
     }
 }
 
-fn extract_parent_agent_message_chunk_text(session_id: &str, update: &Value) -> Option<String> {
-    let kind = update
+struct TurnEmittedPart {
+    kind: SimAcpEmittedPartKind,
+    text: String,
+    tool_call_id: Option<String>,
+    expected_tool_status: Option<String>,
+    expected_tool_output_marker: Option<String>,
+    emitted_at_ms: u64,
+    pre_steer_inflight: bool,
+    steer_trigger_message_id: Option<String>,
+    steer_client_request_key: Option<String>,
+}
+
+fn concurrent_prompt_reject_error(backend_kind: AcpBackendKind, req_id: Value) -> Value {
+    let message = match backend_kind {
+        AcpBackendKind::Pi => {
+            "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
+        }
+        _ => "Agent is already processing an active prompt",
+    };
+    json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "id": req_id,
+        "error": {
+            "code": -32603,
+            "message": message,
+        }
+    })
+}
+
+fn extract_tool_status(update: &Value) -> Option<String> {
+    update
+        .get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn extract_tool_output_marker(update: &Value) -> Option<String> {
+    if let Some(raw) = update.get("rawOutput").or_else(|| update.get("output")) {
+        if let Some(s) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(s.to_owned());
+        }
+        if let Some(obj) = raw.as_object() {
+            for key in ["text", "summary", "output", "message"] {
+                if let Some(s) = obj
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(s.to_owned());
+                }
+            }
+        }
+    }
+    if let Some(items) = update.get("content").and_then(Value::as_array) {
+        for item in items {
+            let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "content"
+                && let Some(text) = item
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return Some(text.to_owned());
+            }
+            if kind == "diff"
+                && let Some(text) = item
+                    .get("newText")
+                    .or_else(|| item.get("path"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            {
+                return Some(text.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn record_turn_update_part(
+    backend_kind: AcpBackendKind,
+    session_id: &str,
+    update: &Value,
+    emitted_at_ms: u64,
+    parts: &mut Vec<TurnEmittedPart>,
+) {
+    let kind_str = update
         .get("sessionUpdate")
         .or_else(|| update.get("session_update"))
         .or_else(|| update.get("type"))
-        .and_then(Value::as_str)?;
-    if !matches!(kind, "agent_message_chunk" | "text_delta" | "text") {
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if kind_str == "tool_call_update" {
+        if let Some(call_id) = update
+            .get("toolCallId")
+            .or_else(|| update.get("tool_call_id"))
+            .or_else(|| update.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(existing) = parts.iter_mut().rev().find(|p| {
+                p.kind == SimAcpEmittedPartKind::ToolCall
+                    && p.tool_call_id.as_deref() == Some(call_id)
+            })
+        {
+            if let Some(status) = extract_tool_status(update) {
+                existing.expected_tool_status = Some(status);
+            }
+            if let Some(marker) = extract_tool_output_marker(update) {
+                existing.expected_tool_output_marker = Some(marker);
+            }
+        }
+        return;
+    }
+    if let Some((kind, text, tool_call_id)) =
+        extract_parent_emitted_part(backend_kind, session_id, update)
+    {
+        let expected_tool_status = (kind == SimAcpEmittedPartKind::ToolCall)
+            .then(|| extract_tool_status(update))
+            .flatten();
+        let expected_tool_output_marker = (kind == SimAcpEmittedPartKind::ToolCall)
+            .then(|| extract_tool_output_marker(update))
+            .flatten();
+        parts.push(TurnEmittedPart {
+            kind,
+            text,
+            tool_call_id,
+            expected_tool_status,
+            expected_tool_output_marker,
+            emitted_at_ms,
+            pre_steer_inflight: false,
+            steer_trigger_message_id: None,
+            steer_client_request_key: None,
+        });
+    }
+}
+
+fn take_inflight_pre_steer_text(
+    scripted: &mut Option<String>,
+    failpoints: &Failpoints,
+    prompt_seq: u64,
+) -> Option<String> {
+    if let Some(text) = scripted.take() {
+        return (!text.is_empty()).then_some(text);
+    }
+    if failpoints.check(FP_ACP_INFLIGHT_PRE_STEER_CHUNK).is_err() {
+        return Some(format!(" [inflight-pre-steer-p1-{prompt_seq}]"));
+    }
+    None
+}
+
+fn is_swarm_or_team_control_tool(title: &str) -> bool {
+    matches!(
+        title,
+        "swarm"
+            | "post_message"
+            | "read_board"
+            | "swarm_wait"
+            | "swarm_add"
+            | "swarm_kill"
+            | "TeamCreate"
+            | "TeammateTool"
+            | "TaskCreate"
+            | "SendMessage"
+            | "TaskUpdate"
+            | "TeamDelete"
+    )
+}
+
+fn extract_parent_emitted_part(
+    backend_kind: AcpBackendKind,
+    session_id: &str,
+    update: &Value,
+) -> Option<(SimAcpEmittedPartKind, String, Option<String>)> {
+    if update.get("codexNotification").is_some() {
+        return None;
+    }
+    if extract_frame_parent_correlation(update).is_some() {
         return None;
     }
     if let Some(override_sid) = update
@@ -2190,11 +2698,52 @@ fn extract_parent_agent_message_chunk_text(session_id: &str, update: &Value) -> 
     {
         return None;
     }
-    let chunk = update
-        .get("content")
-        .and_then(|c| c.get("text").and_then(Value::as_str).or_else(|| c.as_str()))
-        .or_else(|| update.get("text").and_then(Value::as_str))?;
-    (!chunk.is_empty()).then(|| chunk.to_owned())
+    let kind = update
+        .get("sessionUpdate")
+        .or_else(|| update.get("session_update"))
+        .or_else(|| update.get("type"))
+        .and_then(Value::as_str)?;
+    match kind {
+        "agent_message_chunk" | "text_delta" | "text" => {
+            let chunk = update
+                .get("content")
+                .and_then(|c| c.get("text").and_then(Value::as_str).or_else(|| c.as_str()))
+                .or_else(|| update.get("text").and_then(Value::as_str))?;
+            (!chunk.is_empty()).then(|| (SimAcpEmittedPartKind::Text, chunk.to_owned(), None))
+        }
+        "agent_thought_chunk" | "thinking_delta" | "thinking" => {
+            let chunk = update
+                .get("content")
+                .and_then(|c| c.get("text").and_then(Value::as_str).or_else(|| c.as_str()))
+                .or_else(|| update.get("text").and_then(Value::as_str))?;
+            (!chunk.is_empty()).then(|| (SimAcpEmittedPartKind::Thought, chunk.to_owned(), None))
+        }
+        "tool_call" => {
+            let call_id = update
+                .get("toolCallId")
+                .or_else(|| update.get("tool_call_id"))
+                .or_else(|| update.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?;
+            let title = update
+                .get("title")
+                .or_else(|| update.get("name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(call_id);
+            if backend_kind != AcpBackendKind::Pi && is_swarm_or_team_control_tool(title) {
+                return None;
+            }
+            Some((
+                SimAcpEmittedPartKind::ToolCall,
+                title.to_owned(),
+                Some(call_id.to_owned()),
+            ))
+        }
+        _ => None,
+    }
 }
 
 fn record_inbound_permission_response(
@@ -3022,12 +3571,14 @@ async fn run_sim_codex_app_server_agent(
                                 .iter()
                                 .filter(|t| t.session_id == thread_id)
                                 .count();
+                            let child_prompt_seq = st.next_prompt_seq(&thread_id);
                             st.prompt_telemetry.push(SimAcpPromptTelemetry {
                                 session_id: thread_id.clone(),
                                 acp_session_id: thread_id.clone(),
                                 thread_id: child_meta_tid.or_else(|| Some(thread_id.clone())),
                                 trigger_message_id: child_meta_trig,
                                 client_request_key: child_meta_key,
+                                prompt_seq: child_prompt_seq,
                                 prompt_received_at_ms: now_ms,
                                 completed_at_ms: Some(now_ms),
                                 chunk_emitted_at_ms: Vec::new(),
@@ -3147,6 +3698,7 @@ async fn run_sim_codex_app_server_agent(
                         thread_id: meta_thread_id.clone(),
                         trigger_message_id: meta_trigger_msg_id.clone(),
                         client_request_key: meta_client_req_key.clone(),
+                        prompt_seq: base_prompt_seq,
                         prompt_received_at_ms,
                         completed_at_ms: None,
                         chunk_emitted_at_ms: Vec::new(),
@@ -3217,6 +3769,7 @@ async fn run_sim_codex_app_server_agent(
                 let mut active_prompt_seq = base_prompt_seq;
                 let mut active_is_steer = false;
                 let mut codex_turn_replies: Vec<SimAcpEmittedReply> = Vec::new();
+                let mut inflight_pre_steer_chunk = turn.inflight_pre_steer_chunk;
 
                 if let Some(first_update) = turn.updates.first() {
                     if let Some(tel) = state
@@ -3242,9 +3795,15 @@ async fn run_sim_codex_app_server_agent(
                     if write_failed {
                         break;
                     }
-                    if let Some(text) =
-                        extract_parent_agent_message_chunk_text(&thread_id, first_update)
+                    if let Some((kind, text, tool_call_id)) =
+                        extract_parent_emitted_part(AcpBackendKind::Codex, &thread_id, first_update)
                     {
+                        let expected_tool_status = (kind == SimAcpEmittedPartKind::ToolCall)
+                            .then(|| extract_tool_status(first_update))
+                            .flatten();
+                        let expected_tool_output_marker = (kind == SimAcpEmittedPartKind::ToolCall)
+                            .then(|| extract_tool_output_marker(first_update))
+                            .flatten();
                         codex_turn_replies.push(SimAcpEmittedReply {
                             session_id: thread_id.clone(),
                             thread_id: meta_thread_id.clone(),
@@ -3253,9 +3812,17 @@ async fn run_sim_codex_app_server_agent(
                             prompt_seq: active_prompt_seq,
                             is_steer_reply: active_is_steer,
                             emitted_at_ms: clock.now_ms(),
+                            kind,
                             text,
+                            tool_call_id,
+                            expected_tool_status,
+                            expected_tool_output_marker,
+                            pre_steer_inflight: false,
+                            steer_trigger_message_id: None,
+                            steer_client_request_key: None,
                             unsolicited: false,
                             tainted: false,
+                            conn_crashed: false,
                         });
                     }
                 }
@@ -3396,6 +3963,56 @@ async fn run_sim_codex_app_server_agent(
                                             let steer_text = extract_codex_prompt_blocks(&steer_params).join("\n");
                                             let (steer_meta_tid, steer_meta_trig, meta_req_key) =
                                                 extract_canban_meta(&steer_params);
+                                            if let Some(inflight_text) = take_inflight_pre_steer_text(
+                                                &mut inflight_pre_steer_chunk,
+                                                &failpoints,
+                                                active_prompt_seq,
+                                            ) {
+                                                let inflight_delta = json!({
+                                                    "jsonrpc": JSONRPC_VERSION,
+                                                    "method": "item/agentMessage/delta",
+                                                    "params": {
+                                                        "threadId": thread_id,
+                                                        "turnId": turn_id,
+                                                        "itemId": item_id,
+                                                        "delta": inflight_text,
+                                                    }
+                                                });
+                                                if write_json_line(&mut agent_tx, &inflight_delta, chunk)
+                                                    .await
+                                                    .is_ok()
+                                                {
+                                                    let emitted_at = clock.now_ms();
+                                                    if let Some(tel) = state
+                                                        .lock()
+                                                        .unwrap()
+                                                        .prompt_telemetry
+                                                        .get_mut(telemetry_idx)
+                                                    {
+                                                        tel.chunk_emitted_at_ms.push(emitted_at);
+                                                    }
+                                                    codex_turn_replies.push(SimAcpEmittedReply {
+                                                        session_id: thread_id.clone(),
+                                                        thread_id: meta_thread_id.clone(),
+                                                        trigger_message_id: active_trigger_msg_id.clone(),
+                                                        client_request_key: active_client_req_key.clone(),
+                                                        prompt_seq: active_prompt_seq,
+                                                        is_steer_reply: active_is_steer,
+                                                        emitted_at_ms: emitted_at,
+                                                        kind: SimAcpEmittedPartKind::Text,
+                                                        text: inflight_text,
+                                                        tool_call_id: None,
+                                                        expected_tool_status: None,
+                                                        expected_tool_output_marker: None,
+                                                        pre_steer_inflight: true,
+                                                        steer_trigger_message_id: steer_meta_trig.clone(),
+                                                        steer_client_request_key: meta_req_key.clone(),
+                                                        unsolicited: false,
+                                                        tainted: false,
+                                                        conn_crashed: false,
+                                                    });
+                                                }
+                                            }
                                             let reject_steer = failpoints.check(FP_ACP_NATIVE_STEER_REJECT).is_err();
                                             if !reject_steer && steer_tid == thread_id && expected_tid == turn_id {
                                                 let steer_prompt_seq = {
@@ -3446,9 +4063,17 @@ async fn run_sim_codex_app_server_agent(
                                                         prompt_seq: active_prompt_seq,
                                                         is_steer_reply: true,
                                                         emitted_at_ms: clock.now_ms(),
+                                                        kind: SimAcpEmittedPartKind::Text,
                                                         text: steered_chunk,
+                                                        tool_call_id: None,
+                                                        expected_tool_status: None,
+                                                        expected_tool_output_marker: None,
+                                                        pre_steer_inflight: false,
+                                                        steer_trigger_message_id: None,
+                                                        steer_client_request_key: None,
                                                         unsolicited: false,
                                                         tainted: false,
+                                                        conn_crashed: false,
                                                     });
                                                 }
                                             } else if let Some(steer_id) = next_msg.get("id") {
@@ -3495,9 +4120,39 @@ async fn run_sim_codex_app_server_agent(
                                 return;
                             }
                         }
-                        if let Some(text) =
-                            extract_parent_agent_message_chunk_text(&thread_id, update)
+                        if update.get("sessionUpdate").and_then(Value::as_str)
+                            == Some("tool_call_update")
                         {
+                            if let Some(call_id) = update
+                                .get("toolCallId")
+                                .or_else(|| update.get("tool_call_id"))
+                                .or_else(|| update.get("id"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                && let Some(existing) =
+                                    codex_turn_replies.iter_mut().rev().find(|r| {
+                                        r.kind == SimAcpEmittedPartKind::ToolCall
+                                            && r.tool_call_id.as_deref() == Some(call_id)
+                                    })
+                            {
+                                if let Some(status) = extract_tool_status(update) {
+                                    existing.expected_tool_status = Some(status);
+                                }
+                                if let Some(marker) = extract_tool_output_marker(update) {
+                                    existing.expected_tool_output_marker = Some(marker);
+                                }
+                            }
+                        } else if let Some((kind, text, tool_call_id)) =
+                            extract_parent_emitted_part(AcpBackendKind::Codex, &thread_id, update)
+                        {
+                            let expected_tool_status = (kind == SimAcpEmittedPartKind::ToolCall)
+                                .then(|| extract_tool_status(update))
+                                .flatten();
+                            let expected_tool_output_marker = (kind
+                                == SimAcpEmittedPartKind::ToolCall)
+                                .then(|| extract_tool_output_marker(update))
+                                .flatten();
                             codex_turn_replies.push(SimAcpEmittedReply {
                                 session_id: thread_id.clone(),
                                 thread_id: meta_thread_id.clone(),
@@ -3506,9 +4161,17 @@ async fn run_sim_codex_app_server_agent(
                                 prompt_seq: active_prompt_seq,
                                 is_steer_reply: active_is_steer,
                                 emitted_at_ms: clock.now_ms(),
+                                kind,
                                 text,
+                                tool_call_id,
+                                expected_tool_status,
+                                expected_tool_output_marker,
+                                pre_steer_inflight: false,
+                                steer_trigger_message_id: None,
+                                steer_client_request_key: None,
                                 unsolicited: false,
                                 tainted: false,
+                                conn_crashed: false,
                             });
                         }
                     }
@@ -3554,11 +4217,15 @@ async fn run_sim_codex_app_server_agent(
                 {
                     break;
                 }
-                if !is_cancelled_codex_turn && !codex_turn_replies.is_empty() {
+                if !codex_turn_replies.is_empty() {
                     let mut st = state.lock().unwrap();
-                    let tainted = st.tainted_connections.contains(&connection_id);
+                    let conn_tainted = st.tainted_connections.contains(&connection_id);
                     for mut reply in codex_turn_replies {
-                        reply.tainted = tainted;
+                        if is_cancelled_codex_turn && !reply.pre_steer_inflight {
+                            continue;
+                        }
+                        reply.tainted = conn_tainted || is_cancelled_codex_turn;
+                        reply.conn_crashed = conn_tainted;
                         st.emitted_parent_replies.push(reply);
                     }
                 }
@@ -4613,6 +5280,75 @@ pub fn pi_normal_task_tool_turn(tag: &str) -> SimAcpScriptedTurn {
             json!({
                 "sessionUpdate": "agent_message_chunk",
                 "content": { "type": "text", "text": format!("Pi completed normal MCP task tool ({tag}).") }
+            }),
+        ],
+        ..SimAcpScriptedTurn::default()
+    }
+}
+
+/// Builds a wire-faithful `pi` (`pi-acp`) ACP v1 rich turn emitting:
+/// - `agent_thought_chunk` (coalesced thinking),
+/// - `tool_call` (`in_progress`),
+/// - `tool_call_update` (`completed` with standard ACP v1 `content` text + diff and NO `rawOutput`,
+///   exposing BUG-P2),
+/// - follow-up partial `tool_call_update` omitting `status` (only `locations`, exposing BUG-P1),
+/// - `usage_update` + `plan` + `available_commands_update`,
+/// - final `agent_message_chunk`.
+pub fn pi_rich_acp_v1_turn(tag: &str) -> SimAcpScriptedTurn {
+    let call_id = format!("pi_acp_v1_tool_{tag}");
+    SimAcpScriptedTurn {
+        updates: vec![
+            json!({
+                "sessionUpdate": "agent_thought_chunk",
+                "content": { "type": "text", "text": format!("Pi thinking through {tag}.") }
+            }),
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": call_id,
+                "title": "edit_file",
+                "name": "edit_file",
+                "kind": "edit",
+                "status": "in_progress",
+                "rawInput": { "path": "src/lib.rs" }
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id,
+                "status": "completed",
+                "content": [
+                    {
+                        "type": "content",
+                        "content": {
+                            "type": "text",
+                            "text": format!("Pi ACP v1 tool output ({tag})")
+                        }
+                    },
+                    {
+                        "type": "diff",
+                        "path": "src/lib.rs",
+                        "oldText": "let x = 1;",
+                        "newText": format!("let x = 2; // {tag}")
+                    }
+                ]
+            }),
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id,
+                "locations": [{ "path": "src/lib.rs", "line": 42 }]
+            }),
+            json!({
+                "sessionUpdate": "usage_update",
+                "usage": { "inputTokens": 64, "outputTokens": 28 }
+            }),
+            json!({
+                "sessionUpdate": "plan",
+                "entries": [
+                    { "content": format!("Verify Pi ACP v1 turn {tag}"), "status": "completed" }
+                ]
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": format!("Pi rich ACP v1 reply ({tag}).") }
             }),
         ],
         ..SimAcpScriptedTurn::default()
