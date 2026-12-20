@@ -1034,17 +1034,36 @@ impl EngineCatalogCaps {
     fn single_models(&self) -> Vec<canban_runtimes::ModelOption> {
         self.models
             .iter()
-            .filter(|m| !is_orchestrator_model_id(&m.id))
+            .filter(|m| !crate::chats::state::is_any_orchestrator_model_id(&m.id))
             .cloned()
             .collect()
     }
 
+    fn ordered_role_models(&self, preferred: &[&str]) -> Vec<canban_runtimes::ModelOption> {
+        let non_orch = self.single_models();
+        let mut out = Vec::with_capacity(non_orch.len());
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for &pref_id in preferred {
+            if let Some(opt) = non_orch.iter().find(|m| m.id.eq_ignore_ascii_case(pref_id))
+                && seen.insert(opt.id.to_ascii_lowercase())
+            {
+                out.push(opt.clone());
+            }
+        }
+        for opt in non_orch {
+            if seen.insert(opt.id.to_ascii_lowercase()) {
+                out.push(opt);
+            }
+        }
+        out
+    }
+
     fn planner_models(&self) -> Vec<canban_runtimes::ModelOption> {
-        canban_runtimes::agy_orchestrator_planner_models(&self.models)
+        self.ordered_role_models(crate::chats::state::AGY_PLANNER_PREFERRED_MODELS)
     }
 
     fn worker_models(&self) -> Vec<canban_runtimes::ModelOption> {
-        canban_runtimes::agy_orchestrator_worker_models(&self.models)
+        self.ordered_role_models(crate::chats::state::AGY_WORKER_PREFERRED_MODELS)
     }
 
     fn model_label(&self, model_id: &str) -> String {
@@ -2030,7 +2049,7 @@ fn orchestrator_subpanel(
     let planner_row = orchestrator_role_row(
         ui,
         OrchestratorRoleKind::Planner,
-        "Orchestrator",
+        "Planner",
         caps.planner_models(),
         exp.planner_model,
         inh.planner_model,
@@ -2065,11 +2084,13 @@ fn orchestrator_subpanel(
         let cb_save = on_update.clone();
         let cb_reset = on_update;
         let placeholder = match role {
-            OrchestratorRoleKind::Planner => "e.g. gemini-4-neon, claude-opus-5-5…",
-            OrchestratorRoleKind::Worker => "e.g. gemini-4-hydrogen, claude-sonnet-5-5…",
+            OrchestratorRoleKind::Planner => "e.g. gemini-4-neon, gemini-helium, claude-opus-5-5…",
+            OrchestratorRoleKind::Worker => {
+                "e.g. gemini-4-hydrogen, gemini-helium, claude-sonnet-5-5…"
+            }
         };
         let role_title = match role {
-            OrchestratorRoleKind::Planner => "Custom Orchestrator model ID",
+            OrchestratorRoleKind::Planner => "Custom Planner model ID",
             OrchestratorRoleKind::Worker => "Custom Worker model ID",
         };
         view()

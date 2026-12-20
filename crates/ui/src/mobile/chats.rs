@@ -31,9 +31,9 @@ use crate::presenter::*;
 use canban_types::{
     AcpSessionState, ActionCard, ActionCardOption, AppEvent, BotCommandInfo, ChatContentPart,
     ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
-    ExternalChannelMeta, GLOBAL_PROJECT_ID, MAIN_BOT_ID, ORCHESTRATOR_MODEL_ID, OrchestratorConfig,
-    PendingAction, PendingActionStatus, ResourceRef, RichEmbed, ThreadOwner,
-    is_orchestrator_model_id, legacy_agy_orchestrator_preset, next_chat_follow_state,
+    ExternalChannelMeta, GLOBAL_PROJECT_ID, MAIN_BOT_ID, OrchestratorConfig, PendingAction,
+    PendingActionStatus, ResourceRef, RichEmbed, ThreadOwner, is_orchestrator_model_id,
+    legacy_agy_orchestrator_preset, next_chat_follow_state,
 };
 use canban_ui_kit::{pull_refresh_scroll, tokens::*, *};
 use nsh_base::nav_page;
@@ -2665,12 +2665,12 @@ fn format_thread_acp_label(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     });
-    let eff_is_orch = eff_model.is_some_and(is_orchestrator_model_id)
+    let eff_is_orch = eff_model.is_some_and(chat_state::is_any_orchestrator_model_id)
         && (!runtimes.loaded || super::bots::runtime_supports_orchestrator(runtimes, agent));
     if eff_is_orch {
         return format!(
             "{agent} · {}",
-            OrchestratorConfig::format_summary(orchestrator)
+            chat_state::acp_orchestrator_pill_summary(orchestrator, runtimes.runtime(agent))
         );
     }
     let (norm_model, norm_effort) =
@@ -3315,6 +3315,7 @@ fn quick_picker_sub_model_dropdown(
     host_memo: Memo<String>,
     agent_memo: Memo<String>,
     selected_model_memo: Memo<String>,
+    is_planner: bool,
     on_select: Rc<dyn Fn(String)>,
 ) -> View {
     let dropdown_open = signal(false);
@@ -3323,9 +3324,16 @@ fn quick_picker_sub_model_dropdown(
         let cur_agent = agent_memo.get();
         let raw_rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
         let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
-        let mut models = super::bots::collapsed_models_for_agent(&rt_state, &cur_agent);
-        models.retain(|(id, _)| !is_orchestrator_model_id(id));
-        models
+        super::bots::orchestrator_role_models_for_agent(&rt_state, &cur_agent, is_planner)
+    });
+    let default_label_memo = computed(move || {
+        let cur_host = host_memo.get();
+        let cur_agent = agent_memo.get();
+        let raw_rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
+        let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+        let def_id = chat_state::default_orchestrator_role_model(is_planner);
+        let disp = chat_state::acp_model_display_name(rt_state.runtime(&cur_agent), def_id);
+        format!("Default ({disp})")
     });
 
     view()
@@ -3353,7 +3361,7 @@ fn quick_picker_sub_model_dropdown(
                     let cur = selected_model_memo.get();
                     let cur_trimmed = cur.trim();
                     if cur_trimmed.is_empty() {
-                        text("Default")
+                        text(default_label_memo.get())
                             .text_size(px(MOBILE_BODY))
                             .text_color(MUTED)
                             .truncate()
@@ -3404,6 +3412,7 @@ fn quick_picker_sub_model_dropdown(
                         let cur = selected_model_memo.get();
                         let mut rows: Vec<AnyElement> = Vec::new();
                         let def_active = cur.trim().is_empty();
+                        let def_label = default_label_memo.get();
                         let on_select_def = on_select.clone();
                         rows.push(
                             press_target()
@@ -3419,7 +3428,7 @@ fn quick_picker_sub_model_dropdown(
                                 .cursor_pointer()
                                 .active(|s| s.opacity(0.65))
                                 .child(
-                                    text("Default")
+                                    text(def_label)
                                         .text_size(px(14.))
                                         .font_weight(if def_active {
                                             FontWeight::SEMIBOLD
@@ -3585,9 +3594,10 @@ fn quick_model_picker_sheet_body(
                 &rt_state,
                 &m.bot_acp_agent,
             );
-            let pe = super::bots::validated_effort_for_model(
+            let pe = super::bots::validated_effort_for_orchestrator_role(
                 &rt_state,
                 &m.bot_acp_agent,
+                true,
                 (!pm.is_empty()).then_some(pm.as_str()),
                 pe_raw.as_deref(),
             );
@@ -3601,9 +3611,10 @@ fn quick_model_picker_sheet_body(
                 &rt_state,
                 &m.bot_acp_agent,
             );
-            let we = super::bots::validated_effort_for_model(
+            let we = super::bots::validated_effort_for_orchestrator_role(
                 &rt_state,
                 &m.bot_acp_agent,
+                false,
                 (!wm.is_empty()).then_some(wm.as_str()),
                 we_raw.as_deref(),
             );
@@ -3617,13 +3628,21 @@ fn quick_model_picker_sheet_body(
     let planner_eff_model_memo = computed(move || {
         planner_model_memo.with(|m| {
             let t = m.trim();
-            (!t.is_empty()).then(|| t.to_owned())
+            Some(if t.is_empty() {
+                chat_state::default_orchestrator_role_model(true).to_owned()
+            } else {
+                t.to_owned()
+            })
         })
     });
     let worker_eff_model_memo = computed(move || {
         worker_model_memo.with(|m| {
             let t = m.trim();
-            (!t.is_empty()).then(|| t.to_owned())
+            Some(if t.is_empty() {
+                chat_state::default_orchestrator_role_model(false).to_owned()
+            } else {
+                t.to_owned()
+            })
         })
     });
 
@@ -3689,7 +3708,13 @@ fn quick_model_picker_sheet_body(
             None => false,
         };
         let clear_orchestrator = !is_orch;
-        if !is_orch {
+        let has_efforts = !super::bots::supported_effort_options_for_model(
+            &rt_state,
+            &m.bot_acp_agent,
+            eff_model.as_deref(),
+        )
+        .is_empty();
+        if !is_orch && !has_efforts {
             let _ = open.try_set(false);
         }
         let kind = InFlightMutationKind::ThreadSettingsUpdate {
@@ -3802,9 +3827,10 @@ fn quick_model_picker_sheet_body(
         let (_, cur_pe, cur_wm, cur_we) = orch_parts_memo.get_untracked();
         let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &host_now);
         let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
-        let next_pe = super::bots::validated_effort_for_model(
+        let next_pe = super::bots::validated_effort_for_orchestrator_role(
             &rt_state,
             &agent_now,
+            true,
             (!next_pm.trim().is_empty()).then_some(next_pm.trim()),
             cur_pe.as_deref(),
         );
@@ -3821,9 +3847,10 @@ fn quick_model_picker_sheet_body(
         let (cur_pm, cur_pe, _, cur_we) = orch_parts_memo.get_untracked();
         let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &host_now);
         let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
-        let next_we = super::bots::validated_effort_for_model(
+        let next_we = super::bots::validated_effort_for_orchestrator_role(
             &rt_state,
             &agent_now,
+            false,
             (!next_wm.trim().is_empty()).then_some(next_wm.trim()),
             cur_we.as_deref(),
         );
@@ -3951,6 +3978,7 @@ fn quick_model_picker_sheet_body(
                                 host_memo,
                                 agent_memo,
                                 planner_model_memo,
+                                true,
                                 select_planner_model.clone(),
                             ))
                             .child(quick_picker_effort_row(
@@ -3976,6 +4004,7 @@ fn quick_model_picker_sheet_body(
                                 host_memo,
                                 agent_memo,
                                 worker_model_memo,
+                                false,
                                 select_worker_model.clone(),
                             ))
                             .child(quick_picker_effort_row(
@@ -4052,12 +4081,7 @@ fn quick_model_picker_sheet_body(
             let is_loading = raw_rt.loading;
             let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
 
-            let mut models = super::bots::collapsed_models_for_agent(&rt_state, &cur_agent);
-            if super::bots::runtime_supports_orchestrator(&rt_state, &cur_agent)
-                && !models.iter().any(|(id, _)| is_orchestrator_model_id(id))
-            {
-                models.push((ORCHESTRATOR_MODEL_ID.to_owned(), "Orchestrator".to_owned()));
-            }
+            let models = super::bots::collapsed_models_for_agent(&rt_state, &cur_agent);
 
             let q_raw = filter_query.get();
             let q_trimmed = q_raw.trim();

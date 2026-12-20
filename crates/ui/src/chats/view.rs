@@ -7,7 +7,7 @@ use crate::presenter::Ui;
 use canban_types::{
     ActionCard, ActionCardOption, ChannelPlatform, ChatContentPart, ChatMessage, ChatMessageStatus,
     ChatSenderKind, ExternalChannelMeta, GLOBAL_PROJECT_ID, OrchestratorConfig, PendingAction,
-    PendingActionStatus, RichEmbed, is_orchestrator_model_id,
+    PendingActionStatus, RichEmbed,
 };
 use canban_ui_kit::{markdown::MarkdownInput, tokens::*, *};
 use nsh_core::{file_dialog::OpenDialog, prelude::*};
@@ -27,6 +27,7 @@ struct ComposerModelPicker {
     effective_model: Option<String>,
     effective_effort: Option<String>,
     effective_orchestrator: Option<OrchestratorConfig>,
+    bot_default_model: Option<String>,
     bot_default_label: String,
     pill_label: String,
 }
@@ -360,6 +361,18 @@ fn build_composer_model_picker(ui: Ui) -> Option<ComposerModelPicker> {
             )
         };
 
+        let bot_default_model = bot.as_ref().and_then(|b| {
+            let bot_agent = state::bot_effective_acp_agent(b, &runtimes);
+            if acp_agent.trim().eq_ignore_ascii_case(bot_agent.trim()) {
+                b.model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            }
+        });
         let bot_default_label =
             state::thread_bot_default_model_label(&acp_agent, bot.as_ref(), &runtimes);
 
@@ -372,6 +385,7 @@ fn build_composer_model_picker(ui: Ui) -> Option<ComposerModelPicker> {
             effective_model,
             effective_effort,
             effective_orchestrator,
+            bot_default_model,
             bot_default_label,
             pill_label,
         })
@@ -521,7 +535,7 @@ fn acp_runtime_dropdown_pill(
             .font_weight(FontWeight::MEDIUM)
             .text_color(TEXT)
             .truncate()
-            .max_w(px(240.)),
+            .max_w(px(280.)),
         )
         .child(
             icon_tinted(Icon::ChevronDown, MUTED)
@@ -587,13 +601,12 @@ fn acp_runtime_popover_body(
         };
         rt_state
             .runtime(&p.acp_agent)
-            .and_then(|r| r.capabilities.as_ref())
-            .is_some_and(|c| !c.models.is_empty())
+            .is_some_and(|r| !state::acp_model_options_for_runtime(r).is_empty())
     });
 
     view()
-        .w(px(292.))
-        .max_h(px(520.))
+        .w(px(316.))
+        .max_h(px(540.))
         .bg(ELEVATED)
         .border_1()
         .border_color(BORDER)
@@ -663,6 +676,9 @@ fn acp_runtime_popover_body(
                                 .justify_center()
                                 .gap_1()
                                 .on_press(move || {
+                                    if is_sel {
+                                        return;
+                                    }
                                     search_query.set(String::new());
                                     state::update_conversation(
                                         ui,
@@ -783,116 +799,128 @@ fn acp_runtime_popover_body(
                 )
             },
         ))
-        // Scrollable model list
-        .child(
-            scroll()
-                .flex_1()
-                .min_h(px(0.))
-                .max_h(px(220.))
-                .child(dynamic(move || {
-                    let Some(p) = picker.get() else {
-                        return view().into_element();
-                    };
-                    let raw_rt = state::acp_runtimes_for_host(ui, &p.host_id);
-                    let is_loading = raw_rt.loading;
-                    let rt_state = if raw_rt.loaded {
-                        raw_rt
-                    } else {
-                        AcpRuntimesState::fallback_preview()
-                    };
-                    let active_runtime = rt_state.runtime(&p.acp_agent);
-                    let supports_orch = active_runtime.is_some_and(|r| r.supports_orchestrator);
-                    let raw_models = active_runtime
+        // Scrollable model list (natural height up to max_h; no flex_1 collapse)
+        .child(scroll().w_full().max_h(px(210.)).child(dynamic(move || {
+            let Some(p) = picker.get() else {
+                return view().into_element();
+            };
+            let raw_rt = state::acp_runtimes_for_host(ui, &p.host_id);
+            let is_loading = raw_rt.loading;
+            let rt_state = if raw_rt.loaded {
+                raw_rt
+            } else {
+                AcpRuntimesState::fallback_preview()
+            };
+            let active_runtime = rt_state.runtime(&p.acp_agent);
+            let supports_orch = active_runtime.is_some_and(|r| r.supports_orchestrator);
+            let models_list = active_runtime
+                .map(state::acp_model_options_for_runtime)
+                .unwrap_or_default();
+
+            let q = search_query.get().trim().to_ascii_lowercase();
+            let default_label = p.bot_default_label.clone();
+            let default_matches = q.is_empty()
+                || default_label.to_ascii_lowercase().contains(&q)
+                || "default".contains(&q);
+            let is_default_model = p.explicit_thread_model.is_none();
+            let current_explicit = p
+                .explicit_thread_model
+                .as_deref()
+                .map(|raw| normalize_selected_model_id(raw, &models_list).to_owned())
+                .unwrap_or_default();
+
+            let mut rows = view().w_full().px_1p5().pb_1p5().gap_0p5();
+            if default_matches {
+                let tid_def = p.thread_id.clone();
+                let eff_default_model = p.bot_default_model.as_deref().or_else(|| {
+                    active_runtime
                         .and_then(|r| r.capabilities.as_ref())
-                        .map(|c| c.models.as_slice())
-                        .unwrap_or(&[]);
-                    let models_list = collapse_acp_model_options(raw_models);
-
-                    let q = search_query.get().trim().to_ascii_lowercase();
-                    let default_label = p.bot_default_label.clone();
-                    let default_matches = q.is_empty()
-                        || default_label.to_ascii_lowercase().contains(&q)
-                        || "default".contains(&q);
-                    let is_default_model = p.explicit_thread_model.is_none();
-                    let current_explicit = p
-                        .explicit_thread_model
-                        .as_deref()
-                        .map(|raw| normalize_selected_model_id(raw, &models_list).to_owned())
-                        .unwrap_or_default();
-
-                    let mut rows = view().px_1p5().pb_1p5().gap_0p5();
-                    if default_matches {
-                        let tid_def = p.thread_id.clone();
-                        rows = rows.child(dropdown_option_row(
-                            default_label,
-                            is_default_model,
-                            move || {
-                                open.set(false);
-                                state::update_conversation(
-                                    ui,
-                                    tid_def.clone(),
-                                    None,
-                                    None,
-                                    None,
-                                    Some(None),
-                                );
-                            },
-                        ));
-                    }
-
-                    let mut matched = 0usize;
-                    for m in &models_list {
-                        let display = if m.name.trim().is_empty() {
-                            m.id.clone()
-                        } else {
-                            m.name.clone()
-                        };
-                        if !q.is_empty()
-                            && !display.to_ascii_lowercase().contains(&q)
-                            && !m.id.to_ascii_lowercase().contains(&q)
-                        {
-                            continue;
+                        .and_then(|c| c.current_model_id.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+                let keep_open_for_default = (supports_orch
+                    && eff_default_model.is_some_and(state::is_any_orchestrator_model_id))
+                    || active_runtime.is_some_and(|rt| {
+                        !supported_efforts_for_acp_model(rt, eff_default_model).is_empty()
+                    });
+                rows = rows.child(dropdown_option_row(
+                    default_label,
+                    is_default_model,
+                    move || {
+                        if !keep_open_for_default {
+                            open.set(false);
                         }
-                        matched += 1;
-                        let is_sel =
-                            !is_default_model && current_explicit.eq_ignore_ascii_case(&m.id);
-                        let tid = p.thread_id.clone();
-                        let mid = m.id.clone();
-                        let keep_open_for_orch = supports_orch && is_orchestrator_model_id(&mid);
-                        rows = rows.child(dropdown_option_row(display, is_sel, move || {
-                            if !keep_open_for_orch {
-                                open.set(false);
-                            }
+                        if !is_default_model {
                             state::update_conversation(
                                 ui,
-                                tid.clone(),
+                                tid_def.clone(),
                                 None,
                                 None,
                                 None,
-                                Some(Some(mid.clone())),
+                                Some(None),
                             );
-                        }));
-                    }
+                        }
+                    },
+                ));
+            }
 
-                    if models_list.is_empty() && is_loading {
-                        rows = rows.child(
-                            view()
-                                .px_2()
-                                .py_1()
-                                .child(muted("Loading models…").text_size(px(11.5))),
-                        );
-                    } else if matched == 0 && !q.is_empty() && !default_matches {
-                        rows = rows.child(
-                            view()
-                                .px_2()
-                                .py_1()
-                                .child(muted("No matching models").text_size(px(11.5))),
+            let mut matched = 0usize;
+            for m in &models_list {
+                let display = if m.name.trim().is_empty() {
+                    m.id.clone()
+                } else {
+                    m.name.clone()
+                };
+                if !q.is_empty()
+                    && !display.to_ascii_lowercase().contains(&q)
+                    && !m.id.to_ascii_lowercase().contains(&q)
+                {
+                    continue;
+                }
+                matched += 1;
+                let is_sel = !is_default_model && current_explicit.eq_ignore_ascii_case(&m.id);
+                let tid = p.thread_id.clone();
+                let mid = m.id.clone();
+                let keep_open = (supports_orch && state::is_any_orchestrator_model_id(&mid))
+                    || active_runtime.is_some_and(|rt| {
+                        !supported_efforts_for_acp_model(rt, Some(&mid)).is_empty()
+                    });
+                rows = rows.child(dropdown_option_row(display, is_sel, move || {
+                    if !keep_open {
+                        open.set(false);
+                    }
+                    if !is_sel {
+                        state::update_conversation(
+                            ui,
+                            tid.clone(),
+                            None,
+                            None,
+                            None,
+                            Some(Some(mid.clone())),
                         );
                     }
-                    rows.into_element()
-                })),
-        )
-        // Bottom: EFFORT pills or Orchestrator Planner/Worker selectors
+                }));
+            }
+
+            if models_list.is_empty() && is_loading {
+                rows = rows.child(
+                    view()
+                        .px_2()
+                        .py_1()
+                        .child(muted("Loading models…").text_size(px(11.5))),
+                );
+            } else if matched == 0 && !q.is_empty() && !default_matches {
+                rows = rows.child(
+                    view()
+                        .px_2()
+                        .py_1()
+                        .child(muted("No matching models").text_size(px(11.5))),
+                );
+            }
+            rows.into_element()
+        })))
+        // Bottom: EFFORT pills or Orchestrator Planner/Worker selectors (flat, no nested scroll)
         .child(dynamic(move || {
             let Some(p) = picker.get() else {
                 return view().into_element();
@@ -921,21 +949,34 @@ fn acp_runtime_popover_body(
                         .filter(|s| !s.is_empty())
                 });
             let is_orchestrator_mode =
-                supports_orch && effective_model.is_some_and(is_orchestrator_model_id);
+                supports_orch && effective_model.is_some_and(state::is_any_orchestrator_model_id);
 
             if is_orchestrator_mode {
                 if let Some(rt) = active_runtime {
                     let tid = p.thread_id.clone();
-                    let orch_cur = p.effective_orchestrator.clone();
-                    return scroll()
-                        .max_h(px(210.))
-                        .child(view().px_2().pb_2().child(acp_orchestrator_sections(
+                    return view()
+                        .px_2p5()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(BORDER)
+                        .gap_1p5()
+                        .child(
+                            muted("ORCHESTRATOR")
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD),
+                        )
+                        .child(acp_orchestrator_sections(
+                            ui,
                             rt,
-                            move || orch_cur.clone(),
+                            move || {
+                                picker.with(|p| {
+                                    p.as_ref().and_then(|m| m.effective_orchestrator.clone())
+                                })
+                            },
                             move |next_orch| {
                                 state::update_conversation_orchestrator(ui, tid.clone(), next_orch);
                             },
-                        )))
+                        ))
                         .into_element();
                 }
             } else if let Some(rt) = active_runtime.as_ref() {
@@ -955,7 +996,9 @@ fn acp_runtime_popover_body(
                     {
                         current_effort = eff.to_owned();
                     }
-                    let current_effort_val = (!current_effort.is_empty()).then_some(current_effort);
+                    let current_effort_val = (!current_effort.is_empty()
+                        && is_effort_supported(&supported_efforts, Some(&current_effort)))
+                    .then_some(current_effort);
                     let has_explicit_effort = p.explicit_thread_effort.is_some();
                     let tid = p.thread_id.clone();
                     let mut row = view().flex_row().flex_wrap().items_center().gap_1();
@@ -6557,9 +6600,11 @@ pub(super) fn acp_agent_selector_list(
 }
 
 use state::{
-    channel_platform_icon, collapse_acp_model_options, extract_collapsed_model_effort,
-    format_effort_label, is_effort_supported, normalize_selected_model_id,
-    supported_efforts_for_acp_model,
+    acp_model_display_name, acp_model_options_for_runtime, acp_orchestrator_role_models,
+    channel_platform_icon, default_effort_for_acp_model, default_orchestrator_role_model,
+    extract_collapsed_model_effort, format_effort_label, is_effort_supported,
+    normalize_selected_model_id, supported_efforts_for_acp_model,
+    supported_efforts_for_orchestrator_role,
 };
 
 pub(super) fn acp_model_combobox(
@@ -6581,16 +6626,13 @@ pub(super) fn acp_model_combobox(
         } else {
             AcpRuntimesState::fallback_preview()
         };
-        let Some(caps) = rt_state
-            .runtime(&agent)
-            .and_then(|r| r.capabilities.as_ref())
-        else {
+        let Some(rt_entry) = rt_state.runtime(&agent) else {
             return view().into_element();
         };
-        if caps.models.is_empty() {
+        let collapsed = acp_model_options_for_runtime(rt_entry);
+        if collapsed.is_empty() {
             return view().into_element();
         }
-        let collapsed = collapse_acp_model_options(&caps.models);
         let models_for_trigger = collapsed.clone();
         let models_for_list = collapsed;
 
@@ -6630,7 +6672,7 @@ pub(super) fn acp_model_combobox(
                                     normalize_selected_model_id(trimmed, &models_for_trigger);
                                 models_for_trigger
                                     .iter()
-                                    .find(|m| m.id == normalized)
+                                    .find(|m| m.id.eq_ignore_ascii_case(normalized))
                                     .map(|m| {
                                         if m.name.trim().is_empty() {
                                             m.id.clone()
@@ -6680,7 +6722,7 @@ pub(super) fn acp_model_combobox(
                                 .value(move || search_query.get())
                                 .on_change(move |v: &str| search_query.set(v.to_owned())),
                         )
-                        .child(scroll().max_h(px(180.)).child(dynamic(move || {
+                        .child(scroll().w_full().max_h(px(180.)).child(dynamic(move || {
                             let q = search_query.get().trim().to_ascii_lowercase();
                             let cur_raw = selected_model();
                             let cur = normalize_selected_model_id(
@@ -6712,7 +6754,7 @@ pub(super) fn acp_model_combobox(
                                     continue;
                                 }
                                 matched += 1;
-                                let is_sel = cur == opt.id;
+                                let is_sel = cur.eq_ignore_ascii_case(&opt.id);
                                 let id_click = opt.id.clone();
                                 list =
                                     list.child(dropdown_option_row(display, is_sel, move || {
@@ -6782,289 +6824,255 @@ pub(super) fn acp_effort_selector(
         .into_element()
 }
 
-fn acp_searchable_model_dropdown(
-    models: Vec<AcpChoiceOption>,
-    selected_model: impl Fn() -> Option<String> + Clone + 'static,
+/// Native Settings-style Orchestrator role row (Planner or Worker) with flat native
+/// `popup_menu` selectors for Model and Effort (no nested scrollbars or nested borders).
+#[allow(clippy::too_many_arguments)]
+fn acp_orchestrator_role_row(
+    ui: Ui,
+    rt: AcpRuntimeEntry,
+    is_planner: bool,
+    row_label: &'static str,
+    candidates: Vec<AcpChoiceOption>,
+    explicit_model: Option<String>,
+    explicit_effort: Option<String>,
     on_select_model: impl Fn(Option<String>) + Clone + 'static,
-) -> impl IntoElement {
-    let dropdown_open = signal(false);
-    let search_query = signal(String::new());
-    let models_for_trigger = models.clone();
-    let models_for_list = models;
-    let sel_for_trigger = selected_model.clone();
+    on_select_effort: impl Fn(Option<String>) + Clone + 'static,
+) -> AnyElement {
+    let default_model_id = default_orchestrator_role_model(is_planner);
+    let default_model_label = acp_model_display_name(Some(&rt), default_model_id);
+    let norm_explicit_model = explicit_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| normalize_selected_model_id(raw, &candidates).to_owned());
+    let model_btn_label = match norm_explicit_model.as_deref() {
+        Some(mid) => format!("{} ▾", acp_model_display_name(Some(&rt), mid)),
+        None => format!("{default_model_label} (default) ▾"),
+    };
+
+    let cand_for_menu = candidates;
+    let cur_exp_m = norm_explicit_model.clone();
+    let def_model_label_menu = default_model_label;
+    let on_m = on_select_model;
+    let model_btn = compact_action(
+        model_btn_label,
+        if norm_explicit_model.is_some() {
+            Variant::Secondary
+        } else {
+            Variant::Quiet
+        },
+        move |_| {
+            use nsh_core::element::desktop::{MenuItem, popup_menu};
+            let opts = cand_for_menu.clone();
+            let cur_m = cur_exp_m.clone();
+            let def_lbl = def_model_label_menu.clone();
+            let on_pick_m = on_m.clone();
+            ui.spawn(async move {
+                let mut items = Vec::new();
+                let def_title = if cur_m.is_none() {
+                    format!("✓ Default ({def_lbl})")
+                } else {
+                    format!("Default ({def_lbl})")
+                };
+                let on_clear = on_pick_m.clone();
+                items.push(MenuItem::new(def_title).on_select(move || {
+                    on_clear(None);
+                }));
+                items.push(MenuItem::separator());
+                for opt in opts {
+                    let display = if opt.name.trim().is_empty() {
+                        opt.id.clone()
+                    } else {
+                        opt.name.clone()
+                    };
+                    let checked = cur_m
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(&opt.id));
+                    let title = if checked {
+                        format!("✓ {display}")
+                    } else {
+                        display
+                    };
+                    let chosen = opt.id.clone();
+                    let on_opt = on_pick_m.clone();
+                    items.push(MenuItem::new(title).on_select(move || {
+                        on_opt(Some(chosen.clone()));
+                    }));
+                }
+                popup_menu(items).await;
+            });
+        },
+    );
+
+    let active_model = norm_explicit_model.as_deref().unwrap_or(default_model_id);
+    let role_efforts =
+        supported_efforts_for_orchestrator_role(&rt, is_planner, norm_explicit_model.as_deref());
+    let effort_btn = if !role_efforts.is_empty() {
+        let valid_exp_e = explicit_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|e| is_effort_supported(&role_efforts, Some(e)))
+            .map(str::to_ascii_lowercase);
+        let default_eff = default_effort_for_acp_model(&rt, active_model);
+        let eff_btn_label = match (&valid_exp_e, default_eff.as_deref()) {
+            (Some(e), _) => format!("{} ▾", format_effort_label(e)),
+            (None, Some(de)) => format!("{} (default) ▾", format_effort_label(de)),
+            (None, None) => "Default ▾".to_owned(),
+        };
+        let eff_opts = role_efforts;
+        let cur_exp_e = valid_exp_e.clone();
+        let def_eff_menu = default_eff;
+        let on_e = on_select_effort;
+        compact_action(
+            eff_btn_label,
+            if valid_exp_e.is_some() {
+                Variant::Secondary
+            } else {
+                Variant::Quiet
+            },
+            move |_| {
+                use nsh_core::element::desktop::{MenuItem, popup_menu};
+                let opts = eff_opts.clone();
+                let cur_e = cur_exp_e.clone();
+                let def_e = def_eff_menu.clone();
+                let on_pick_e = on_e.clone();
+                ui.spawn(async move {
+                    let mut items = Vec::new();
+                    let def_base = match def_e.as_deref() {
+                        Some(de) => format!("Default ({})", format_effort_label(de)),
+                        None => "Default".to_owned(),
+                    };
+                    let def_title = if cur_e.is_none() {
+                        format!("✓ {def_base}")
+                    } else {
+                        def_base
+                    };
+                    let on_clear = on_pick_e.clone();
+                    items.push(MenuItem::new(def_title).on_select(move || {
+                        on_clear(None);
+                    }));
+                    items.push(MenuItem::separator());
+                    for level in opts {
+                        let checked = cur_e
+                            .as_deref()
+                            .is_some_and(|e| e.eq_ignore_ascii_case(&level));
+                        let lbl = format_effort_label(&level);
+                        let title = if checked { format!("✓ {lbl}") } else { lbl };
+                        let chosen = level.clone();
+                        let on_opt = on_pick_e.clone();
+                        items.push(MenuItem::new(title).on_select(move || {
+                            on_opt(Some(chosen.clone()));
+                        }));
+                    }
+                    popup_menu(items).await;
+                });
+            },
+        )
+        .into_element()
+    } else {
+        view().into_element()
+    };
 
     view()
-        .gap_1()
+        .flex_row()
+        .flex_wrap()
+        .items_center()
+        .gap_1p5()
         .min_w(px(0.))
         .child(
-            press_target()
-                .w_full()
-                .h(px(30.))
-                .px_2p5()
-                .rounded(px(6.))
-                .bg(INSET)
-                .border_1()
-                .border_color(move || if dropdown_open.get() { ACCENT } else { BORDER })
-                .hover(|s| s.bg(SELECTED))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .on_press(move || {
-                    let next = !dropdown_open.get_untracked();
-                    dropdown_open.set(next);
-                    if !next {
-                        search_query.set(String::new());
-                    }
-                })
-                .child(
-                    label(move || {
-                        let cur = sel_for_trigger();
-                        let trimmed = cur.as_deref().map(str::trim).unwrap_or("");
-                        if trimmed.is_empty() {
-                            "Default".to_owned()
-                        } else {
-                            let normalized =
-                                normalize_selected_model_id(trimmed, &models_for_trigger);
-                            models_for_trigger
-                                .iter()
-                                .find(|m| m.id.eq_ignore_ascii_case(normalized))
-                                .map(|m| {
-                                    if m.name.trim().is_empty() {
-                                        m.id.clone()
-                                    } else {
-                                        m.name.clone()
-                                    }
-                                })
-                                .unwrap_or_else(|| normalized.to_owned())
-                        }
-                    })
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .truncate()
-                    .min_w(px(0.)),
-                )
-                .child(
-                    icon_tinted(Icon::ChevronDown, MUTED)
-                        .w(px(12.))
-                        .h(px(12.))
-                        .flex_shrink_0(),
-                ),
+            view().w(px(50.)).flex_shrink_0().child(
+                muted(row_label)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM),
+            ),
         )
-        .child(when(
-            move || dropdown_open.get(),
-            move || {
-                let models = models_for_list.clone();
-                let sel_fn = selected_model.clone();
-                let on_sel = on_select_model.clone();
-                view()
-                    .pt_1()
-                    .pb_1()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(BORDER)
-                    .bg(BACKGROUND)
-                    .child(
-                        nsh_base::input()
-                            .w_full()
-                            .h(px(28.))
-                            .px_2()
-                            .rounded(px(5.))
-                            .bg(INSET)
-                            .border_1()
-                            .border_color(BORDER)
-                            .focus(|s| s.border_color(ACCENT))
-                            .text_size(px(11.5))
-                            .text_color(TEXT)
-                            .placeholder("Filter models…")
-                            .value(move || search_query.get())
-                            .on_change(move |v: &str| search_query.set(v.to_owned())),
-                    )
-                    .child(scroll().max_h(px(160.)).child(dynamic(move || {
-                        let q = search_query.get().trim().to_ascii_lowercase();
-                        let cur_raw = sel_fn();
-                        let cur =
-                            normalize_selected_model_id(cur_raw.as_deref().unwrap_or(""), &models)
-                                .to_owned();
-                        let mut list = view().gap_0p5();
-                        if q.is_empty() || "default".contains(&q) {
-                            let is_def = cur.is_empty();
-                            let on_def = on_sel.clone();
-                            list = list.child(dropdown_option_row("Default", is_def, move || {
-                                on_def(None);
-                                search_query.set(String::new());
-                                dropdown_open.set(false);
-                            }));
-                        }
-                        let mut matched = 0usize;
-                        for opt in &models {
-                            let display = if opt.name.trim().is_empty() {
-                                opt.id.clone()
-                            } else {
-                                opt.name.clone()
-                            };
-                            if !q.is_empty()
-                                && !display.to_ascii_lowercase().contains(&q)
-                                && !opt.id.to_ascii_lowercase().contains(&q)
-                            {
-                                continue;
-                            }
-                            matched += 1;
-                            let is_sel = cur.eq_ignore_ascii_case(&opt.id);
-                            let id_click = opt.id.clone();
-                            let on_opt = on_sel.clone();
-                            list = list.child(dropdown_option_row(display, is_sel, move || {
-                                on_opt(Some(id_click.clone()));
-                                search_query.set(String::new());
-                                dropdown_open.set(false);
-                            }));
-                        }
-                        if matched == 0 && !q.is_empty() && !"default".contains(&q) {
-                            list = list.child(
-                                view()
-                                    .px_2()
-                                    .py_1()
-                                    .child(muted("No matching models").text_size(px(11.5))),
-                            );
-                        }
-                        list.into_element()
-                    })))
-            },
-        ))
+        .child(model_btn)
+        .child(effort_btn)
+        .into_element()
 }
 
 pub(super) fn acp_orchestrator_sections(
+    ui: Ui,
     rt: AcpRuntimeEntry,
     current: impl Fn() -> Option<OrchestratorConfig> + Clone + 'static,
     on_change: impl Fn(Option<OrchestratorConfig>) + Clone + 'static,
 ) -> impl IntoElement {
-    let raw_models = rt
-        .capabilities
-        .as_ref()
-        .map(|c| c.models.as_slice())
-        .unwrap_or(&[]);
-    let non_orch_models: Vec<AcpChoiceOption> = collapse_acp_model_options(raw_models)
-        .into_iter()
-        .filter(|m| !is_orchestrator_model_id(&m.id))
-        .collect();
+    let planner_candidates = acp_orchestrator_role_models(&rt, true);
+    let worker_candidates = acp_orchestrator_role_models(&rt, false);
 
-    let rt_planner_change = rt.clone();
-    let rt_planner_eff = rt.clone();
-    let cur_planner_model = current.clone();
-    let cur_planner_change = current.clone();
-    let on_planner_model = on_change.clone();
-    let cur_planner_eff_dyn = current.clone();
-    let on_planner_eff = on_change.clone();
+    dynamic(move || {
+        let cfg = current().unwrap_or_default().normalized();
 
-    let rt_worker_change = rt.clone();
-    let rt_worker_eff = rt;
-    let cur_worker_model = current.clone();
-    let cur_worker_change = current.clone();
-    let on_worker_model = on_change.clone();
-    let cur_worker_eff_dyn = current;
-    let on_worker_eff = on_change;
+        let rt_p_m = rt.clone();
+        let cur_p_m = current.clone();
+        let on_p_m = on_change.clone();
+        let cur_p_e = current.clone();
+        let on_p_e = on_change.clone();
 
-    view()
-        .gap_2()
-        .min_w(px(0.))
-        .child(
-            view()
-                .pt_2()
-                .border_t_1()
-                .border_color(BORDER)
-                .gap_1p5()
-                .min_w(px(0.))
-                .child(
-                    muted("Planner")
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(acp_searchable_model_dropdown(
-                    non_orch_models.clone(),
-                    move || cur_planner_model().and_then(|c| c.planner_model),
-                    move |next_model| {
-                        let mut cfg = cur_planner_change().unwrap_or_default();
-                        cfg.planner_model = next_model.clone();
-                        let supported = supported_efforts_for_acp_model(
-                            &rt_planner_change,
-                            next_model.as_deref(),
-                        );
-                        if !is_effort_supported(&supported, cfg.planner_effort.as_deref()) {
-                            cfg.planner_effort = None;
-                        }
-                        on_planner_model(cfg.into_non_empty());
-                    },
-                ))
-                .child(dynamic(move || {
-                    let pm = cur_planner_eff_dyn().and_then(|c| c.planner_model);
-                    let effs = supported_efforts_for_acp_model(&rt_planner_eff, pm.as_deref());
-                    if effs.is_empty() {
-                        return view().into_element();
-                    }
-                    let cur_eff = cur_planner_eff_dyn.clone();
-                    let cur_eff_set = cur_planner_eff_dyn.clone();
-                    let on_eff = on_planner_eff.clone();
-                    acp_effort_selector(
-                        effs,
-                        move || cur_eff().and_then(|c| c.planner_effort),
-                        move |next_eff| {
-                            let mut cfg = cur_eff_set().unwrap_or_default();
-                            cfg.planner_effort = next_eff;
-                            on_eff(cfg.into_non_empty());
-                        },
-                    )
-                    .into_element()
-                })),
-        )
-        .child(
-            view()
-                .pt_2()
-                .border_t_1()
-                .border_color(BORDER)
-                .gap_1p5()
-                .min_w(px(0.))
-                .child(
-                    muted("Worker")
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(acp_searchable_model_dropdown(
-                    non_orch_models,
-                    move || cur_worker_model().and_then(|c| c.worker_model),
-                    move |next_model| {
-                        let mut cfg = cur_worker_change().unwrap_or_default();
-                        cfg.worker_model = next_model.clone();
-                        let supported = supported_efforts_for_acp_model(
-                            &rt_worker_change,
-                            next_model.as_deref(),
-                        );
-                        if !is_effort_supported(&supported, cfg.worker_effort.as_deref()) {
-                            cfg.worker_effort = None;
-                        }
-                        on_worker_model(cfg.into_non_empty());
-                    },
-                ))
-                .child(dynamic(move || {
-                    let wm = cur_worker_eff_dyn().and_then(|c| c.worker_model);
-                    let effs = supported_efforts_for_acp_model(&rt_worker_eff, wm.as_deref());
-                    if effs.is_empty() {
-                        return view().into_element();
-                    }
-                    let cur_eff = cur_worker_eff_dyn.clone();
-                    let cur_eff_set = cur_worker_eff_dyn.clone();
-                    let on_eff = on_worker_eff.clone();
-                    acp_effort_selector(
-                        effs,
-                        move || cur_eff().and_then(|c| c.worker_effort),
-                        move |next_eff| {
-                            let mut cfg = cur_eff_set().unwrap_or_default();
-                            cfg.worker_effort = next_eff;
-                            on_eff(cfg.into_non_empty());
-                        },
-                    )
-                    .into_element()
-                })),
-        )
+        let rt_w_m = rt.clone();
+        let cur_w_m = current.clone();
+        let on_w_m = on_change.clone();
+        let cur_w_e = current.clone();
+        let on_w_e = on_change.clone();
+
+        let planner_row = acp_orchestrator_role_row(
+            ui,
+            rt.clone(),
+            true,
+            "Planner",
+            planner_candidates.clone(),
+            cfg.planner_model,
+            cfg.planner_effort,
+            move |next_model| {
+                let mut next = cur_p_m().unwrap_or_default();
+                next.planner_model = next_model.clone();
+                let supported =
+                    supported_efforts_for_orchestrator_role(&rt_p_m, true, next_model.as_deref());
+                if !is_effort_supported(&supported, next.planner_effort.as_deref()) {
+                    next.planner_effort = None;
+                }
+                on_p_m(next.into_non_empty());
+            },
+            move |next_eff| {
+                let mut next = cur_p_e().unwrap_or_default();
+                next.planner_effort = next_eff;
+                on_p_e(next.into_non_empty());
+            },
+        );
+
+        let worker_row = acp_orchestrator_role_row(
+            ui,
+            rt.clone(),
+            false,
+            "Worker",
+            worker_candidates.clone(),
+            cfg.worker_model,
+            cfg.worker_effort,
+            move |next_model| {
+                let mut next = cur_w_m().unwrap_or_default();
+                next.worker_model = next_model.clone();
+                let supported =
+                    supported_efforts_for_orchestrator_role(&rt_w_m, false, next_model.as_deref());
+                if !is_effort_supported(&supported, next.worker_effort.as_deref()) {
+                    next.worker_effort = None;
+                }
+                on_w_m(next.into_non_empty());
+            },
+            move |next_eff| {
+                let mut next = cur_w_e().unwrap_or_default();
+                next.worker_effort = next_eff;
+                on_w_e(next.into_non_empty());
+            },
+        );
+
+        view()
+            .gap_1p5()
+            .min_w(px(0.))
+            .child(planner_row)
+            .child(worker_row)
+            .into_element()
+    })
 }
 
 fn rename_conversation_modal(ui: Ui) -> impl IntoElement {

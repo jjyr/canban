@@ -5,9 +5,9 @@ use canban_types::{
     AcpSessionState, AppEvent, Bot, BotCommandInfo, BotScope, ChatContentPart, ChatDeltaPatch,
     ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
     GLOBAL_PROJECT_ID, HostConnectionState, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID,
-    OrchestratorConfig, PendingAction, PendingActionStatus, PermissionPreset, Project, ResourceRef,
-    RuntimeConfig, Snapshot, ThreadOwner, bot_thread_id, is_global_project_id,
-    is_orchestrator_model_id,
+    ORCHESTRATOR_MODEL_ID, OrchestratorConfig, PendingAction, PendingActionStatus,
+    PermissionPreset, Project, ResourceRef, RuntimeConfig, Snapshot, ThreadOwner, bot_thread_id,
+    is_global_project_id, is_orchestrator_model_id,
 };
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -95,6 +95,26 @@ pub struct AcpRuntimesState {
 
 impl AcpRuntimesState {
     pub fn fallback_preview() -> Self {
+        fn preview_choice(id: &str, name: &str, efforts: &[&str]) -> AcpChoiceOption {
+            let mut effort_labels = BTreeMap::new();
+            for &eff in efforts {
+                let tier = match eff {
+                    "low" => "Low",
+                    "medium" => "Medium",
+                    "high" => "High",
+                    "xhigh" => "XHigh",
+                    "max" => "Max",
+                    other => other,
+                };
+                effort_labels.insert(eff.to_owned(), format!("{name} ({tier})"));
+            }
+            AcpChoiceOption {
+                id: id.to_owned(),
+                name: name.to_owned(),
+                supported_efforts: efforts.iter().map(|s| (*s).to_owned()).collect(),
+                effort_labels,
+            }
+        }
         Self {
             default_acp_agent: "agy".to_owned(),
             runtimes: vec![
@@ -112,23 +132,43 @@ impl AcpRuntimesState {
                     capabilities: Some(AcpRuntimeCapabilities {
                         models: vec![
                             AcpChoiceOption {
-                                id: "gemini-2.5-pro".to_owned(),
-                                name: "Gemini 2.5 Pro".to_owned(),
-                                supported_efforts: vec![
-                                    "low".to_owned(),
-                                    "medium".to_owned(),
-                                    "high".to_owned(),
-                                ],
-                                effort_labels: BTreeMap::new(),
-                            },
-                            AcpChoiceOption {
-                                id: "claude-sonnet-4".to_owned(),
-                                name: "Claude Sonnet 4".to_owned(),
+                                id: ORCHESTRATOR_MODEL_ID.to_owned(),
+                                name: "Orchestrator".to_owned(),
                                 supported_efforts: vec![],
                                 effort_labels: BTreeMap::new(),
                             },
+                            preview_choice(
+                                "gemini-4-neon",
+                                "Gemini Neon",
+                                &["low", "medium", "high", "xhigh"],
+                            ),
+                            preview_choice(
+                                "gemini-4-carbon",
+                                "Gemini Carbon",
+                                &["low", "medium", "high"],
+                            ),
+                            preview_choice(
+                                "gemini-helium",
+                                "Gemini Helium",
+                                &["low", "medium", "high", "xhigh"],
+                            ),
+                            preview_choice(
+                                "gemini-4-hydrogen",
+                                "Gemini Hydrogen",
+                                &["low", "medium", "high", "xhigh"],
+                            ),
+                            preview_choice(
+                                "claude-opus-5-5",
+                                "Claude Opus 5.5",
+                                &["low", "medium", "high"],
+                            ),
+                            preview_choice(
+                                "claude-sonnet-5-5",
+                                "Claude Sonnet 5.5",
+                                &["low", "medium", "high"],
+                            ),
                         ],
-                        current_model_id: Some("gemini-2.5-pro".to_owned()),
+                        current_model_id: Some("gemini-4-neon".to_owned()),
                         modes: vec![
                             AcpChoiceOption {
                                 id: "code".to_owned(),
@@ -1755,6 +1795,61 @@ pub(crate) fn channel_platform_icon(
     }
 }
 
+pub(crate) const AGY_PLANNER_PREFERRED_MODELS: &[&str] = &[
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-helium",
+    "gemini-4-argon",
+    "claude-opus-5-5",
+];
+
+pub(crate) const AGY_WORKER_PREFERRED_MODELS: &[&str] =
+    &["gemini-4-hydrogen", "gemini-helium", "claude-sonnet-5-5"];
+
+const EFFORT_TIER_ORDER: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+
+pub(crate) fn is_any_orchestrator_model_id(model_id: &str) -> bool {
+    let trimmed = model_id.trim();
+    !trimmed.is_empty()
+        && (is_orchestrator_model_id(trimmed)
+            || trimmed.to_ascii_lowercase().contains("orchestrator"))
+}
+
+pub(crate) fn normalize_effort_tier(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "minimal" => Some("minimal"),
+        "low" => Some("low"),
+        "medium" | "med" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "x-high" => Some("xhigh"),
+        "max" => Some("max"),
+        _ => None,
+    }
+}
+
+fn sort_and_dedup_efforts(efforts: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(efforts.len());
+    for raw in efforts {
+        let trimmed = raw.trim().to_ascii_lowercase();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let canon = normalize_effort_tier(&trimmed)
+            .map(str::to_owned)
+            .unwrap_or(trimmed);
+        if !out.iter().any(|e| e.eq_ignore_ascii_case(&canon)) {
+            out.push(canon);
+        }
+    }
+    out.sort_by_key(|eff| {
+        EFFORT_TIER_ORDER
+            .iter()
+            .position(|candidate| candidate.eq_ignore_ascii_case(eff))
+            .unwrap_or(usize::MAX)
+    });
+    out
+}
+
 pub(crate) fn split_model_effort_suffix(model_id: &str) -> Option<(&str, &'static str)> {
     let trimmed = model_id.trim();
     let lower = trimmed.to_ascii_lowercase();
@@ -1767,8 +1862,8 @@ pub(crate) fn split_model_effort_suffix(model_id: &str) -> Option<(&str, &'stati
         ("/high", "high"),
         ("-low", "low"),
         ("/low", "low"),
-        ("-max", "xhigh"),
-        ("/max", "xhigh"),
+        ("-max", "max"),
+        ("/max", "max"),
     ] {
         if lower.ends_with(suffix) && trimmed.len() > suffix.len() {
             return Some((&trimmed[..trimmed.len() - suffix.len()], eff));
@@ -1781,8 +1876,8 @@ fn strip_model_effort_display_suffix(name: &str) -> String {
     let trimmed = name.trim();
     let lower = trimmed.to_ascii_lowercase();
     for suffix in [
-        "(xhigh)", "(medium)", "(high)", "(low)", "(max)", " xhigh", " medium", " high", " low",
-        " max",
+        "(xhigh)", "(x-high)", "(medium)", "(med)", "(high)", "(low)", "(max)", " xhigh",
+        " medium", " high", " low", " max",
     ] {
         if lower.ends_with(suffix) {
             let stripped = trimmed[..trimmed.len() - suffix.len()].trim_end();
@@ -1796,41 +1891,101 @@ fn strip_model_effort_display_suffix(name: &str) -> String {
 
 pub(crate) fn collapse_acp_model_options(models: &[AcpChoiceOption]) -> Vec<AcpChoiceOption> {
     let mut effort_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut family_efforts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut family_effort_labels: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     let mut unsuffixed_names: BTreeMap<String, String> = BTreeMap::new();
+    let mut unsuffixed_ids: BTreeMap<String, String> = BTreeMap::new();
 
     for m in models {
         let id = m.id.trim();
-        if id.is_empty() {
+        if id.is_empty() || is_any_orchestrator_model_id(id) {
             continue;
         }
-        if let Some((base, _)) = split_model_effort_suffix(id) {
-            *effort_counts.entry(base.to_owned()).or_insert(0) += 1;
+        if let Some((base, eff)) = split_model_effort_suffix(id) {
+            let key = base.to_ascii_lowercase();
+            *effort_counts.entry(key.clone()).or_insert(0) += 1;
+            let effs = family_efforts.entry(key.clone()).or_default();
+            effs.push(eff.to_owned());
+            effs.extend(m.supported_efforts.iter().cloned());
+            let labels = family_effort_labels.entry(key).or_default();
+            if !m.name.trim().is_empty() {
+                labels.insert(eff.to_owned(), m.name.trim().to_owned());
+            }
+            for (k, v) in &m.effort_labels {
+                if !v.trim().is_empty() {
+                    let ck = normalize_effort_tier(k)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| k.trim().to_ascii_lowercase());
+                    labels.entry(ck).or_insert_with(|| v.trim().to_owned());
+                }
+            }
         } else {
-            unsuffixed_names
-                .entry(id.to_owned())
-                .or_insert_with(|| m.name.trim().to_owned());
+            let key = id.to_ascii_lowercase();
+            unsuffixed_ids
+                .entry(key.clone())
+                .or_insert_with(|| id.to_owned());
+            if !m.name.trim().is_empty() {
+                unsuffixed_names
+                    .entry(key.clone())
+                    .or_insert_with(|| m.name.trim().to_owned());
+            }
+            if !m.supported_efforts.is_empty() {
+                family_efforts
+                    .entry(key.clone())
+                    .or_default()
+                    .extend(m.supported_efforts.iter().cloned());
+            }
+            if !m.effort_labels.is_empty() {
+                let labels = family_effort_labels.entry(key).or_default();
+                for (k, v) in &m.effort_labels {
+                    if !v.trim().is_empty() {
+                        let ck = normalize_effort_tier(k)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| k.trim().to_ascii_lowercase());
+                        labels.entry(ck).or_insert_with(|| v.trim().to_owned());
+                    }
+                }
+            }
         }
     }
 
     let mut out = Vec::with_capacity(models.len());
     let mut emitted: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_orch = false;
 
     for m in models {
         let id = m.id.trim();
         if id.is_empty() {
             continue;
         }
+        if is_any_orchestrator_model_id(id) {
+            if !emitted_orch {
+                emitted_orch = true;
+                out.push(AcpChoiceOption {
+                    id: ORCHESTRATOR_MODEL_ID.to_owned(),
+                    name: "Orchestrator".to_owned(),
+                    supported_efforts: Vec::new(),
+                    effort_labels: BTreeMap::new(),
+                });
+            }
+            continue;
+        }
         let base = split_model_effort_suffix(id).map(|(b, _)| b).unwrap_or(id);
-        let eff_count = effort_counts.get(base).copied().unwrap_or(0);
-        let has_unsuffixed = unsuffixed_names.contains_key(base);
+        let base_key = base.to_ascii_lowercase();
+        let eff_count = effort_counts.get(&base_key).copied().unwrap_or(0);
+        let has_unsuffixed = unsuffixed_ids.contains_key(&base_key);
         let should_collapse = eff_count >= 2 || (eff_count >= 1 && has_unsuffixed);
 
         if should_collapse {
-            if !emitted.insert(base.to_owned()) {
+            if !emitted.insert(base_key.clone()) {
                 continue;
             }
+            let canonical_id = unsuffixed_ids
+                .get(&base_key)
+                .cloned()
+                .unwrap_or_else(|| base.to_owned());
             let clean_name = unsuffixed_names
-                .get(base)
+                .get(&base_key)
                 .filter(|n| !n.is_empty())
                 .cloned()
                 .unwrap_or_else(|| {
@@ -1840,25 +1995,224 @@ pub(crate) fn collapse_acp_model_options(models: &[AcpChoiceOption]) -> Vec<AcpC
                         strip_model_effort_display_suffix(&m.name)
                     }
                 });
+            let merged_efforts =
+                sort_and_dedup_efforts(family_efforts.remove(&base_key).unwrap_or_default());
+            let merged_labels = family_effort_labels.remove(&base_key).unwrap_or_default();
             out.push(AcpChoiceOption {
-                id: base.to_owned(),
+                id: canonical_id,
                 name: clean_name,
-                supported_efforts: m.supported_efforts.clone(),
-                effort_labels: m.effort_labels.clone(),
+                supported_efforts: merged_efforts,
+                effort_labels: merged_labels,
             });
         } else {
-            if !emitted.insert(id.to_owned()) {
+            let id_key = id.to_ascii_lowercase();
+            if !emitted.insert(id_key.clone()) {
                 continue;
             }
+            let merged_efforts = sort_and_dedup_efforts(
+                family_efforts
+                    .remove(&id_key)
+                    .unwrap_or_else(|| m.supported_efforts.clone()),
+            );
+            let merged_labels = family_effort_labels
+                .remove(&id_key)
+                .unwrap_or_else(|| m.effort_labels.clone());
             out.push(AcpChoiceOption {
                 id: id.to_owned(),
                 name: m.name.trim().to_owned(),
-                supported_efforts: m.supported_efforts.clone(),
-                effort_labels: m.effort_labels.clone(),
+                supported_efforts: merged_efforts,
+                effort_labels: merged_labels,
             });
         }
     }
     out
+}
+
+/// Unified model list for an ACP runtime: collapsed single models plus a single
+/// `orchestrator` entry placed first whenever `rt.supports_orchestrator` is true
+/// (matching Settings' `Default -> Orchestrator -> single models` ordering).
+pub(crate) fn acp_model_options_for_runtime(rt: &AcpRuntimeEntry) -> Vec<AcpChoiceOption> {
+    let raw_models = rt
+        .capabilities
+        .as_ref()
+        .map(|c| c.models.as_slice())
+        .unwrap_or(&[]);
+    let collapsed = collapse_acp_model_options(raw_models);
+    let mut single_models: Vec<AcpChoiceOption> = collapsed
+        .into_iter()
+        .filter(|m| !is_any_orchestrator_model_id(&m.id))
+        .collect();
+    if rt.supports_orchestrator {
+        let mut out = Vec::with_capacity(single_models.len() + 1);
+        out.push(AcpChoiceOption {
+            id: ORCHESTRATOR_MODEL_ID.to_owned(),
+            name: "Orchestrator".to_owned(),
+            supported_efforts: Vec::new(),
+            effort_labels: BTreeMap::new(),
+        });
+        out.append(&mut single_models);
+        out
+    } else {
+        single_models
+    }
+}
+
+/// Candidate models for an AGY Orchestrator role (Planner or Worker):
+/// puts preferred models first and appends ALL remaining non-orchestrator
+/// discovered models in original order — never filtering out new models like `gemini-helium`.
+pub(crate) fn acp_orchestrator_role_models(
+    rt: &AcpRuntimeEntry,
+    is_planner: bool,
+) -> Vec<AcpChoiceOption> {
+    let raw_models = rt
+        .capabilities
+        .as_ref()
+        .map(|c| c.models.as_slice())
+        .unwrap_or(&[]);
+    let all_non_orch: Vec<AcpChoiceOption> = collapse_acp_model_options(raw_models)
+        .into_iter()
+        .filter(|m| !is_any_orchestrator_model_id(&m.id))
+        .collect();
+    let preferred = if is_planner {
+        AGY_PLANNER_PREFERRED_MODELS
+    } else {
+        AGY_WORKER_PREFERRED_MODELS
+    };
+    let mut out = Vec::with_capacity(all_non_orch.len());
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for &pref_id in preferred {
+        if let Some(opt) = all_non_orch
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(pref_id))
+            && seen.insert(opt.id.to_ascii_lowercase())
+        {
+            out.push(opt.clone());
+        }
+    }
+    for opt in all_non_orch {
+        if seen.insert(opt.id.to_ascii_lowercase()) {
+            out.push(opt);
+        }
+    }
+    out
+}
+
+pub(crate) fn default_orchestrator_role_model(is_planner: bool) -> &'static str {
+    if is_planner {
+        canban_runtimes::AGY_DEFAULT_PLANNER_MODEL
+    } else {
+        canban_runtimes::AGY_DEFAULT_WORKER_MODEL
+    }
+}
+
+pub(crate) fn supported_efforts_for_orchestrator_role(
+    rt: &AcpRuntimeEntry,
+    is_planner: bool,
+    selected_model: Option<&str>,
+) -> Vec<String> {
+    let active_model = selected_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_any_orchestrator_model_id(s))
+        .unwrap_or_else(|| default_orchestrator_role_model(is_planner));
+    supported_efforts_for_acp_model(rt, Some(active_model))
+}
+
+pub(crate) fn default_effort_for_acp_model(rt: &AcpRuntimeEntry, model_id: &str) -> Option<String> {
+    let levels = supported_efforts_for_acp_model(rt, Some(model_id));
+    for preferred in ["xhigh", "high", "medium", "low", "max"] {
+        if levels.iter().any(|l| l.eq_ignore_ascii_case(preferred)) {
+            return Some(preferred.to_owned());
+        }
+    }
+    levels.into_iter().next()
+}
+
+pub(crate) fn acp_model_display_name(rt: Option<&AcpRuntimeEntry>, model_id: &str) -> String {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if is_any_orchestrator_model_id(trimmed) {
+        return "Orchestrator".to_owned();
+    }
+    if let Some(caps) = rt.and_then(|r| r.capabilities.as_ref()) {
+        let collapsed = collapse_acp_model_options(&caps.models);
+        let norm = normalize_selected_model_id(trimmed, &collapsed);
+        if let Some(opt) = collapsed.iter().find(|m| m.id.eq_ignore_ascii_case(norm)) {
+            return if opt.name.trim().is_empty() {
+                opt.id.clone()
+            } else {
+                opt.name.clone()
+            };
+        }
+        if let Some(opt) = caps
+            .models
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(trimmed))
+            && !opt.name.trim().is_empty()
+        {
+            return opt.name.trim().to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+pub(crate) fn acp_orchestrator_pill_summary(
+    orch: Option<&OrchestratorConfig>,
+    rt: Option<&AcpRuntimeEntry>,
+) -> String {
+    fn short_model_name(id: &str, rt: Option<&AcpRuntimeEntry>) -> String {
+        let trimmed = id.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let base_lower = split_model_effort_suffix(&lower)
+            .map(|(b, _)| b)
+            .unwrap_or(lower.as_str());
+        match base_lower {
+            "gemini-4-neon" => return "Neon".to_owned(),
+            "gemini-4-carbon" => return "Carbon".to_owned(),
+            "gemini-4-argon" => return "Argon".to_owned(),
+            "gemini-4-hydrogen" => return "Hydrogen".to_owned(),
+            "gemini-helium" => return "Helium".to_owned(),
+            "gemini-3.8-flash" => return "Flash".to_owned(),
+            "claude-opus-5-5" => return "Opus 5.5".to_owned(),
+            "claude-sonnet-5-5" => return "Sonnet 5.5".to_owned(),
+            _ => {}
+        }
+        let disp = acp_model_display_name(rt, trimmed);
+        if let Some(rest) = disp
+            .strip_prefix("Gemini ")
+            .or_else(|| disp.strip_prefix("Claude "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return rest.to_owned();
+        }
+        disp
+    }
+    fn fmt_role(
+        model: Option<&str>,
+        effort: Option<&str>,
+        rt: Option<&AcpRuntimeEntry>,
+    ) -> Option<String> {
+        let eff_lbl = reasoning_effort_short_label(effort);
+        match (model, eff_lbl) {
+            (Some(m), Some(e)) => Some(format!("{} {e}", short_model_name(m, rt))),
+            (Some(m), None) => Some(short_model_name(m, rt)),
+            (None, Some(e)) => Some(format!("Default {e}")),
+            (None, None) => None,
+        }
+    }
+    let Some(n) = orch.map(OrchestratorConfig::normalized) else {
+        return "Orchestrator".to_owned();
+    };
+    let planner = fmt_role(n.planner_model.as_deref(), n.planner_effort.as_deref(), rt);
+    let worker = fmt_role(n.worker_model.as_deref(), n.worker_effort.as_deref(), rt);
+    match (planner, worker) {
+        (Some(p), Some(w)) => format!("Orchestrator ({p} / {w})"),
+        (Some(p), None) => format!("Orchestrator ({p})"),
+        (None, Some(w)) => format!("Orchestrator (Default / {w})"),
+        (None, None) => "Orchestrator".to_owned(),
+    }
 }
 
 pub(crate) fn extract_collapsed_model_effort<'a>(
@@ -1870,10 +2224,10 @@ pub(crate) fn extract_collapsed_model_effort<'a>(
     let mut has_unsuffixed = false;
     for m in raw_models {
         let id = m.id.trim();
-        if id == base {
+        if id.eq_ignore_ascii_case(base) {
             has_unsuffixed = true;
         } else if let Some((b, _)) = split_model_effort_suffix(id)
-            && b == base
+            && b.eq_ignore_ascii_case(base)
         {
             effort_count += 1;
         }
@@ -1893,11 +2247,19 @@ pub(crate) fn normalize_selected_model_id<'a>(
     if trimmed.is_empty() {
         return trimmed;
     }
-    if collapsed_models.iter().any(|m| m.id == trimmed) {
+    if is_any_orchestrator_model_id(trimmed) {
+        return ORCHESTRATOR_MODEL_ID;
+    }
+    if collapsed_models
+        .iter()
+        .any(|m| m.id.eq_ignore_ascii_case(trimmed))
+    {
         return trimmed;
     }
     if let Some((base, _)) = split_model_effort_suffix(trimmed)
-        && collapsed_models.iter().any(|m| m.id == base)
+        && collapsed_models
+            .iter()
+            .any(|m| m.id.eq_ignore_ascii_case(base))
     {
         return base;
     }
@@ -1995,11 +2357,11 @@ pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
                 .filter(|s| !s.is_empty())
         });
     if rt.is_some_and(|r| r.supports_orchestrator)
-        && raw_model.is_some_and(is_orchestrator_model_id)
+        && raw_model.is_some_and(is_any_orchestrator_model_id)
     {
         return format!(
             "{agent} · {}",
-            OrchestratorConfig::format_summary(bot.orchestrator.as_ref())
+            acp_orchestrator_pill_summary(bot.orchestrator.as_ref(), rt)
         );
     }
     let raw_models = caps.map(|c| c.models.as_slice()).unwrap_or(&[]);
@@ -2256,11 +2618,13 @@ pub fn format_acp_pill_label(
             .map(str::to_owned)
     });
     if rt.is_some_and(|r| r.supports_orchestrator)
-        && raw_model.as_deref().is_some_and(is_orchestrator_model_id)
+        && raw_model
+            .as_deref()
+            .is_some_and(is_any_orchestrator_model_id)
     {
         return format!(
             "{agent} · {}",
-            OrchestratorConfig::format_summary(orchestrator.as_ref())
+            acp_orchestrator_pill_summary(orchestrator.as_ref(), rt)
         );
     }
     let raw_models = caps.map(|c| c.models.as_slice()).unwrap_or(&[]);
@@ -4563,11 +4927,29 @@ pub fn update_conversation(
             "agy".to_owned()
         };
         let next_model: Option<String> = if let Some(ref model_opt) = acp_model {
-            model_opt
+            let explicit = model_opt
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned)
+                .map(str::to_owned);
+            explicit.or_else(|| {
+                if acp_agent.is_some() {
+                    None
+                } else {
+                    bot_snap.as_ref().and_then(|b| {
+                        let bot_agent = bot_effective_acp_agent(b, &rt_state);
+                        if next_agent.eq_ignore_ascii_case(&bot_agent) {
+                            b.model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        } else {
+                            None
+                        }
+                    })
+                }
+            })
         } else if acp_agent.is_some() {
             None
         } else {
@@ -4578,14 +4960,20 @@ pub fn update_conversation(
         let current_eff = thread_snap
             .as_ref()
             .and_then(|th| th.reasoning_effort.as_deref());
-        let supported = rt_state
-            .runtime(&next_agent)
-            .map(|r| supported_efforts_for_acp_model(r, next_model.as_deref()))
-            .unwrap_or_default();
-        let reset_eff = acp_agent.is_some() || !is_effort_supported(&supported, current_eff);
-        let clear_orch = acp_agent.is_some()
-            || (acp_model.is_some()
-                && !next_model.as_deref().is_some_and(is_orchestrator_model_id));
+        let next_is_orch = next_model
+            .as_deref()
+            .is_some_and(is_any_orchestrator_model_id);
+        let reset_eff = if acp_agent.is_some() || next_is_orch {
+            true
+        } else if let Some(rt) = rt_state.runtime(&next_agent)
+            && rt.capabilities.is_some()
+        {
+            let supported = supported_efforts_for_acp_model(rt, next_model.as_deref());
+            !is_effort_supported(&supported, current_eff)
+        } else {
+            false
+        };
+        let clear_orch = acp_agent.is_some() || (acp_model.is_some() && !next_is_orch);
         (reset_eff, clear_orch)
     } else {
         (false, false)

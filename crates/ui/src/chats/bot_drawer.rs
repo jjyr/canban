@@ -819,33 +819,40 @@ fn bot_drawer_body(
                                 .filter(|s| !s.is_empty())
                         });
                     if rt_entry.supports_orchestrator
-                        && effective_model.is_some_and(is_orchestrator_model_id)
+                        && effective_model.is_some_and(state::is_any_orchestrator_model_id)
                     {
-                        return acp_orchestrator_sections(
-                            rt_entry,
-                            move || {
-                                if create_mode.get() {
-                                    ui.chats.bot_settings.with(|s| s.orchestrator.clone())
-                                } else {
-                                    active_bot.get().and_then(|b| b.orchestrator)
-                                }
-                            },
-                            move |next_orch| {
-                                let is_create =
-                                    ui.chats.bot_settings.with_untracked(|s| s.create_mode);
-                                if is_create {
-                                    ui.chats.bot_settings.update(|s| {
-                                        s.orchestrator = next_orch;
-                                        s.dirty = true;
-                                    });
-                                } else {
-                                    let bot_id =
-                                        ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-                                    state::update_bot_orchestrator(ui, bot_id, next_orch);
-                                }
-                            },
-                        )
-                        .into_element();
+                        return view()
+                            .pt_1()
+                            .gap_1p5()
+                            .child(muted("Orchestrator").text_size(px(11.5)))
+                            .child(acp_orchestrator_sections(
+                                ui,
+                                rt_entry,
+                                move || {
+                                    if create_mode.get() {
+                                        ui.chats.bot_settings.with(|s| s.orchestrator.clone())
+                                    } else {
+                                        active_bot.get().and_then(|b| b.orchestrator)
+                                    }
+                                },
+                                move |next_orch| {
+                                    let is_create =
+                                        ui.chats.bot_settings.with_untracked(|s| s.create_mode);
+                                    if is_create {
+                                        ui.chats.bot_settings.update(|s| {
+                                            s.orchestrator = next_orch;
+                                            s.dirty = true;
+                                        });
+                                    } else {
+                                        let bot_id = ui
+                                            .chats
+                                            .bot_settings
+                                            .with_untracked(|s| s.bot_id.clone());
+                                        state::update_bot_orchestrator(ui, bot_id, next_orch);
+                                    }
+                                },
+                            ))
+                            .into_element();
                     }
                     let supported = state::supported_efforts_for_acp_model(
                         &rt_entry,
