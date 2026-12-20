@@ -169,6 +169,7 @@ struct PendingSteerGuard {
     active_prompt: Arc<StdMutex<Option<ActivePromptSlot>>>,
     turn_token: u64,
     steer_seq: u64,
+    steer_id: AcpJsonRpcId,
     armed: bool,
 }
 
@@ -186,12 +187,14 @@ impl Drop for PendingSteerGuard {
         let mut guard = self.active_prompt.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(slot) = guard.as_mut()
             && slot.turn_token == self.turn_token
-            && slot.pending_steer_seq == Some(self.steer_seq)
         {
-            slot.pending_steer_seq = None;
-            slot.pending_steer_id = None;
-            let _ = slot.baton_tx.send(None);
-            bump_state(&slot.state_tx);
+            slot.prompt_ids.remove(&self.steer_id);
+            if slot.pending_steer_seq == Some(self.steer_seq) {
+                slot.pending_steer_seq = None;
+                slot.pending_steer_id = None;
+                let _ = slot.baton_tx.send(None);
+                bump_state(&slot.state_tx);
+            }
         }
     }
 }
@@ -762,6 +765,7 @@ where
             active_prompt: Arc::clone(&self.active_prompt),
             turn_token,
             steer_seq: new_seq,
+            steer_id: id2.clone(),
             armed: true,
         };
 
@@ -830,6 +834,7 @@ where
                             if let Some(slot) = guard.as_mut()
                                 && slot.turn_token == turn_token
                             {
+                                slot.prompt_ids.remove(&id2);
                                 if slot.pending_steer_seq == Some(new_seq) {
                                     slot.pending_steer_seq = None;
                                     slot.pending_steer_id = None;
@@ -874,6 +879,7 @@ where
                         return Ok(AcpSessionSteerResult { turn_id: None });
                     }
                     if slot.closed || stream_dead || changed.is_err() {
+                        slot.prompt_ids.remove(&id2);
                         if slot.pending_steer_seq == Some(new_seq) {
                             slot.pending_steer_seq = None;
                             slot.pending_steer_id = None;

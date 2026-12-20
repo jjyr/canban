@@ -1048,6 +1048,12 @@ impl AppServer {
         let now_ms = self.now_ms();
         let config = self.config();
         let will_spawn = spawn_ctx.is_some();
+        // Synchronously drain any already-buffered idle ACP events BEFORE persisting U2/A2
+        // so buffered unsolicited idle messages naturally receive `sequence < U2.sequence`
+        // with strictly append-only immutable sequences (Bug #2).
+        if trigger_turn && will_spawn {
+            self.flush_buffered_idle_events_before_turn(&thread_id);
+        }
         let (saved_msg, created, prepared_turn) =
             self.store.lock().unwrap().write_topic("chat", |db| {
                 let mut thread = match db.get_chat_thread(&thread_id)? {

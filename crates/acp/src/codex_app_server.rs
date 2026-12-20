@@ -56,10 +56,11 @@ const MAX_PENDING_SPAWNS: usize = 256;
 
 struct PendingRequest {
     tx: oneshot::Sender<std::result::Result<Value, AcpJsonRpcError>>,
-    /// When true (`turn/steer` on the active parent turn), `run_reader` emits
-    /// `AcpEvent::SteerBoundary` strictly in stdout FIFO order upon receiving an `Ok`
-    /// response (never on error, and strictly after any in-flight pre-steer deltas).
-    emit_steer_boundary_on_ok: bool,
+    /// When `Some((thread_id, expected_turn_id))` (set strictly for parent-turn
+    /// `turn/steer`), `run_reader` emits `AcpEvent::SteerBoundary` in stdout FIFO
+    /// order upon receiving an `Ok` response only if `active_turn` still matches
+    /// that exact `(thread_id, expected_turn_id)`.
+    steer_boundary_target: Option<(String, String)>,
 }
 
 type PendingMap = BTreeMap<AcpJsonRpcId, PendingRequest>;
@@ -182,14 +183,14 @@ where
 
     /// Sends a JSON-RPC 2.0 request and awaits the correlated response.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
-        self.request_inner(method, params, false).await
+        self.request_inner(method, params, None).await
     }
 
     async fn request_inner(
         &self,
         method: &str,
         params: Value,
-        emit_steer_boundary_on_ok: bool,
+        steer_boundary_target: Option<(String, String)>,
     ) -> Result<Value> {
         let id = AcpJsonRpcId::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
         let frame = encode_jsonrpc_request(&id, method, params)?;
@@ -200,7 +201,7 @@ where
                 id.clone(),
                 PendingRequest {
                     tx,
-                    emit_steer_boundary_on_ok,
+                    steer_boundary_target,
                 },
             );
         }
@@ -696,10 +697,15 @@ where
             req.insert("_meta".to_owned(), meta_val);
         }
         // Emit `AcpEvent::SteerBoundary` strictly from `run_reader` when the `Ok` JSON-RPC
-        // response to `turn/steer` is read on stdout so any in-flight pre-steer deltas stay
-        // before the boundary and rejected `-32002` steers never emit a boundary.
+        // response to `turn/steer` is read on stdout AND `active_turn` still matches this exact
+        // `(thread_id, expected_turn_id)`, so in-flight pre-steer deltas stay before the boundary,
+        // rejected `-32002` steers emit no boundary, and delayed responses never leak onto a later turn.
         let resp = self
-            .request_inner("turn/steer", Value::Object(req), true)
+            .request_inner(
+                "turn/steer",
+                Value::Object(req),
+                Some((thread_id, expected_turn_id.clone())),
+            )
             .await?;
         let turn_id = resp
             .get("turnId")
@@ -1797,9 +1803,15 @@ async fn handle_raw_line(
                 let _ = pending_req.tx.send(Err(rpc_err));
             } else {
                 let result = obj.get("result").cloned().unwrap_or(Value::Null);
-                if pending_req.emit_steer_boundary_on_ok {
-                    let parent_active = active_turn.lock().await.is_some();
-                    if parent_active {
+                if let Some((expected_thread_id, expected_turn_id)) =
+                    pending_req.steer_boundary_target
+                {
+                    let matches_active_turn =
+                        active_turn.lock().await.as_ref().is_some_and(|current| {
+                            current.thread_id == expected_thread_id
+                                && current.turn_id.as_deref() == Some(expected_turn_id.as_str())
+                        });
+                    if matches_active_turn {
                         let _ = event_tx.send(AcpEvent::SteerBoundary).await;
                     }
                 }

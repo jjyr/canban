@@ -430,7 +430,11 @@ enum AcpPumpCmd {
     },
     /// Return a `Parked` (or pre-prompt cancelled) persistent pump back to `PumpMode::Idle` so
     /// unsolicited idle updates and unexpected idle EOFs continue to be observed.
-    ResumeIdle,
+    ResumeIdle {
+        /// When true (e.g. `PrepareCancelled`), suppress unsolicited idle message creation
+        /// until the next turn attaches while still observing unexpected EOF.
+        suppress_unsolicited: bool,
+    },
     /// Clear any unconsumed `pending_steer_rotate` on the active turn when a rejected native
     /// steer falls back to cancel-then-prompt so trailing pre-steer chunks never spuriously
     /// rotate ahead of the fallback turn.
@@ -566,30 +570,53 @@ fn extract_acp_tool_call_content_output(update: &Value) -> Option<Value> {
     }
 }
 
+const MAX_TOOL_CALL_CONTENT_OUTPUT_BYTES: usize = 256 * 1024;
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
 fn merge_tool_call_output(
     existing: &mut Option<Value>,
     incoming: Option<Value>,
     from_content_array: bool,
 ) {
-    let Some(next_val) = incoming else {
+    let Some(mut next_val) = incoming else {
         return;
     };
-    if from_content_array
-        && let Some(Value::String(prev)) = existing.as_mut()
-        && let Value::String(next) = &next_val
-    {
-        if next.is_empty() || prev.contains(next.as_str()) {
+    if from_content_array && let Value::String(ref mut next) = next_val {
+        if next.len() > MAX_TOOL_CALL_CONTENT_OUTPUT_BYTES {
+            *next = truncate_utf8_bytes(next, MAX_TOOL_CALL_CONTENT_OUTPUT_BYTES);
+        }
+        if let Some(Value::String(prev)) = existing.as_mut() {
+            if next.is_empty() || *prev == *next {
+                return;
+            }
+            if next.starts_with(prev.as_str()) {
+                *prev = next.clone();
+                return;
+            }
+            if prev.len() >= MAX_TOOL_CALL_CONTENT_OUTPUT_BYTES {
+                return;
+            }
+            if !prev.is_empty() {
+                prev.push('\n');
+            }
+            let remaining = MAX_TOOL_CALL_CONTENT_OUTPUT_BYTES.saturating_sub(prev.len());
+            if next.len() <= remaining {
+                prev.push_str(next);
+            } else {
+                prev.push_str(&truncate_utf8_bytes(next, remaining));
+            }
             return;
         }
-        if next.contains(prev.as_str()) {
-            *prev = next.clone();
-            return;
-        }
-        if !prev.is_empty() {
-            prev.push('\n');
-        }
-        prev.push_str(next);
-        return;
     }
     *existing = Some(next_val);
 }
@@ -656,6 +683,9 @@ struct LiveAcpSession {
     session: Arc<dyn StructuredSession>,
     /// Single-source-of-truth abstract lifecycle phase for this live session.
     phase: AgentSessionPhase,
+    /// True after a cancelled turn settles until the next turn attaches, suppressing late
+    /// post-cancel trailing updates from creating ghost async messages (BUG-P3).
+    suppress_unsolicited_idle: bool,
     /// Deterministic timestamp (`self.now_ms()`) of the last meaningful idle async activity.
     last_async_activity_ms: u64,
     /// Control channel to the single persistent per-session event pump task.
@@ -3947,6 +3977,7 @@ impl AppServer {
         let config = self.config();
         let now_ms = self.now_ms();
         let canonical_tid = bots::canonical_thread_id(&req.thread_id);
+        self.flush_buffered_idle_events_before_turn(canonical_tid);
         self.ensure_card_worktree_for_thread(canonical_tid, req.cwd.as_deref());
         let mut store = self.store.lock().unwrap();
         store.write_topic("chat", |db| {
@@ -4245,6 +4276,15 @@ impl AppServer {
             updated_at: now_ms,
         };
         let (inserted, _) = db.append_chat_message(&assistant_msg)?;
+        // Bind `(assistant_msg_id, trigger_message_id)` while still holding `store.lock()`
+        // (strict lock order `store -> active_turns`) so zero unlocked race window exists
+        // between committing `U2`/`A2` and an idle pump update seeing the queued turn.
+        self.acp_runtime.bind_active_turn_message(
+            canonical_tid,
+            &inserted.id,
+            req.trigger_message_id.clone(),
+            bot_opt.as_ref().map(|b| b.id.clone()),
+        );
         Ok(PreparedAcpTurn {
             assistant_msg: inserted,
             acp_session_id,
@@ -4303,6 +4343,7 @@ impl AppServer {
                     let bk = live.backend_kind;
                     let ptx = live.pump_cmd_tx.clone();
                     let effs = live.phase.transition(AgentEvent::PrepareCancelled);
+                    live.suppress_unsolicited_idle = true;
                     live.active_msg_id_cell = None;
                     let settle_tx = live.cancelling.take();
                     if live.phase.is_dead() {
@@ -4324,7 +4365,9 @@ impl AppServer {
             if dead_session.is_none() {
                 if resume_idle {
                     if let Some(tx) = live_pump_tx.as_ref().or(pump_attached_to_this_turn) {
-                        let _ = tx.send(AcpPumpCmd::ResumeIdle);
+                        let _ = tx.send(AcpPumpCmd::ResumeIdle {
+                            suppress_unsolicited: true,
+                        });
                     }
                 } else if keep_parked && let Some(tx) = pump_attached_to_this_turn {
                     // Return pump to `PumpMode::Parked` so no idle async message can slip in.
@@ -4763,6 +4806,7 @@ impl AppServer {
                         return Ok(());
                     }
                     if let Some(existing) = live.get_mut(&thread.id) {
+                        existing.suppress_unsolicited_idle = false;
                         existing.active_model = desired_model.clone();
                         existing.active_mode = desired_mode.clone();
                         existing.active_reasoning_effort = desired_effort.clone();
@@ -5185,6 +5229,7 @@ impl AppServer {
                             active_msg_id: assistant_msg_id.clone(),
                             invalidated: false,
                         },
+                        suppress_unsolicited_idle: false,
                         last_async_activity_ms: 0,
                         pump_cmd_tx: pump_cmd_tx.clone(),
                         session_cancel: session_cancel.clone(),
@@ -5526,6 +5571,7 @@ impl AppServer {
                         pump_alive,
                         close_reason,
                     });
+                    live.suppress_unsolicited_idle = was_cancelled;
                     live.active_msg_id_cell = None;
                     live.native_steer_tail = None;
                     let settle_tx = live.cancelling.take();
@@ -5691,6 +5737,7 @@ impl AppServer {
         tokio::spawn(async move {
             let mut mode = initial_mode;
             let mut suppress_unsolicited_idle = false;
+            let mut attached_completed_msg_id: Option<String> = None;
             let mut idle_thread = thread;
             let mut idle_acp_session_id = acp_session_id;
             let mut idle_bot_id = bot_id;
@@ -5733,6 +5780,7 @@ impl AppServer {
                                     if let Some(reason) = server.process_pump_event(
                                         &mut mode,
                                         suppress_unsolicited_idle,
+                                        &mut attached_completed_msg_id,
                                         &idle_thread,
                                         &idle_acp_session_id,
                                         backend_kind,
@@ -5767,6 +5815,7 @@ impl AppServer {
                                 idle_bot_id = state.bot_id.clone();
                                 idle_source_trust = state.source_trust;
                                 suppress_unsolicited_idle = false;
+                                attached_completed_msg_id = None;
                                 mode = PumpMode::ActiveTurn(state);
                                 let _ = ack_tx.send(());
                             }
@@ -5787,6 +5836,7 @@ impl AppServer {
                                             let _ = server.process_pump_event(
                                                 &mut mode,
                                                 false,
+                                                &mut attached_completed_msg_id,
                                                 &idle_thread,
                                                 &idle_acp_session_id,
                                                 backend_kind,
@@ -5810,6 +5860,7 @@ impl AppServer {
                                         live.closed_reason = Some(reason.clone());
                                     }
                                 }
+                                attached_completed_msg_id = None;
                                 mode = PumpMode::Parked;
                                 let _ = flushed_tx.send(closed_err.is_none());
                                 let resume_mode = tokio::select! {
@@ -5852,7 +5903,13 @@ impl AppServer {
                                     IdleResumeMode::StayParked => {}
                                 }
                             }
-                            AcpPumpCmd::ResumeIdle => {
+                            AcpPumpCmd::ResumeIdle {
+                                suppress_unsolicited,
+                            } => {
+                                if suppress_unsolicited {
+                                    suppress_unsolicited_idle = true;
+                                }
+                                attached_completed_msg_id = None;
                                 mode = PumpMode::Idle;
                             }
                             AcpPumpCmd::DisarmSteerRotate => {
@@ -5868,6 +5925,7 @@ impl AppServer {
                                 if let Some(reason) = server.process_pump_event(
                                     &mut mode,
                                     suppress_unsolicited_idle,
+                                    &mut attached_completed_msg_id,
                                     &idle_thread,
                                     &idle_acp_session_id,
                                     backend_kind,
@@ -5909,6 +5967,7 @@ impl AppServer {
         &self,
         mode: &mut PumpMode,
         suppress_unsolicited_idle: bool,
+        attached_completed_msg_id: &mut Option<String>,
         idle_thread: &ChatThread,
         idle_acp_session_id: &str,
         backend_kind: AcpBackendKind,
@@ -6032,6 +6091,7 @@ impl AppServer {
                                 idle_bot_id,
                                 cwd,
                                 flush_async_msg,
+                                Some(attached_completed_msg_id),
                                 &update,
                             );
                         }
@@ -6433,6 +6493,84 @@ impl AppServer {
         self.execute_agent_effects(&thread_id, backend_kind, Some(&mut old), effects);
     }
 
+    /// Synchronously drains any already-buffered idle ACP events for `thread_id` before
+    /// persisting a new user/assistant turn (`U2`/`A2`), without blocking or `.await`ing
+    /// (safe on single-threaded Tokio runtimes).
+    pub(crate) fn flush_buffered_idle_events_before_turn(&self, thread_id: &str) {
+        let canonical_tid = bots::canonical_thread_id(thread_id);
+        let idle_snapshot = {
+            let live_map = self.acp_runtime.live_sessions.lock().unwrap();
+            live_map.get(canonical_tid).and_then(|live| {
+                if !live.phase.has_active_turn()
+                    && !live.phase.is_dead()
+                    && live.closed_reason.is_none()
+                {
+                    Some((
+                        Arc::clone(&live.session),
+                        live.acp_session_id.clone(),
+                        live.backend_kind,
+                        live.profile_id.clone(),
+                        live.bot_id.clone(),
+                        live.cwd.clone(),
+                        live.suppress_unsolicited_idle,
+                    ))
+                } else {
+                    None
+                }
+            })
+        };
+        let Some((
+            session,
+            acp_session_id,
+            backend_kind,
+            profile_id,
+            bot_id,
+            cwd,
+            suppress_unsolicited,
+        )) = idle_snapshot
+        else {
+            return;
+        };
+        while let Some(ev) = session.try_next_event() {
+            match ev {
+                AcpEvent::SessionUpdate(update) => {
+                    if suppress_unsolicited {
+                        let _ = self.maybe_record_available_commands(
+                            bot_id.as_deref(),
+                            backend_kind,
+                            Some(&cwd),
+                            &update.update,
+                        );
+                    } else {
+                        self.handle_idle_acp_session_update(
+                            canonical_tid,
+                            &acp_session_id,
+                            backend_kind,
+                            &profile_id,
+                            bot_id.as_deref(),
+                            &cwd,
+                            None,
+                            None,
+                            &update,
+                        );
+                    }
+                }
+                AcpEvent::Closed { reason } => {
+                    let reason = reason.unwrap_or_else(|| "ACP session closed".to_owned());
+                    let mut mode = PumpMode::Idle;
+                    self.handle_pump_closed(&mut mode, canonical_tid, &acp_session_id, reason);
+                    break;
+                }
+                AcpEvent::PermissionRequest(perm_req) => {
+                    self.cancel_permission_responders(vec![Arc::new(perm_req.responder)]);
+                }
+                AcpEvent::ProtocolError { .. }
+                | AcpEvent::Notification { .. }
+                | AcpEvent::SteerBoundary => {}
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_idle_acp_session_update(
         &self,
@@ -6443,6 +6581,7 @@ impl AppServer {
         bot_id: Option<&str>,
         cwd: &str,
         mut flush_async_msg: Option<&mut Option<String>>,
+        attached_completed_msg_id: Option<&mut Option<String>>,
         update_params: &canban_acp::AcpSessionUpdateParams,
     ) {
         if self.maybe_record_available_commands(
@@ -6567,13 +6706,20 @@ impl AppServer {
                 owner_msg: Option<ChatMessage>,
                 orch_res: super::orchestration::OrchestrationApplyResult,
             },
+            AttachedToPriorCompleted {
+                msg: ChatMessage,
+                orch_res: Option<super::orchestration::OrchestrationApplyResult>,
+            },
             CreatedNewAsync {
                 msg: ChatMessage,
-                shifted_msgs: Vec<ChatMessage>,
                 orch_res: Option<super::orchestration::OrchestrationApplyResult>,
             },
         }
 
+        let canonical_tid = bots::canonical_thread_id(thread_id);
+        let prev_attached_id = attached_completed_msg_id
+            .as_deref()
+            .and_then(|opt| opt.clone());
         let mut next_id = || self.next_id();
         let db_res = {
             let mut store = self.store.lock().unwrap();
@@ -6672,6 +6818,121 @@ impl AppServer {
                         }
                     }
 
+                    // Bug #2 (immutable sequences): if a newly queued turn `(U2?, A2)` has already
+                    // been persisted on `thread_id` while this pre-turn unsolicited idle frame was
+                    // still in flight on stdout, NEVER append a new `async_msg` at `seq > U2.seq`
+                    // and NEVER retroactively shift `U2`/`A2`'s persisted sequences. Instead, attach
+                    // the pre-turn unsolicited update onto the immediately preceding `Completed`
+                    // assistant message (`seq < U2.seq`) in place with immutable sequences.
+                    // Strict lock order: `store` (held) -> `active_turns`.
+                    let queued_turn = {
+                        let active = self.acp_runtime.active_turns.lock().unwrap();
+                        active
+                            .get(canonical_tid)
+                            .filter(|ctx| !ctx.assistant_msg_id.is_empty())
+                            .map(|ctx| {
+                                (ctx.assistant_msg_id.clone(), ctx.trigger_message_id.clone())
+                            })
+                    };
+                    if let Some((queued_asst_id, queued_trigger_id)) = queued_turn
+                        && let Some(queued_asst) = db.get_chat_message(&queued_asst_id)?
+                        && queued_asst.thread_id == thread_id
+                        && queued_asst.status == ChatMessageStatus::Streaming
+                        && queued_asst.parts.is_empty()
+                        && queued_asst.sequence > 0
+                    {
+                        let mut before_seq = queued_asst.sequence;
+                        if let Some(ref trig_id) = queued_trigger_id
+                            && let Some(trig_msg) = db.get_chat_message(trig_id)?
+                            && trig_msg.thread_id == thread_id
+                            && trig_msg.sequence > 0
+                            && trig_msg.sequence < before_seq
+                        {
+                            before_seq = trig_msg.sequence;
+                        }
+                        let prior_id: Option<String> = db
+                            .conn
+                            .query_row(
+                                "SELECT id FROM chat_messages \
+                                 WHERE thread_id = ?1 AND sequence < ?2 \
+                                   AND sender_kind != 'user' AND status = 'completed' \
+                                 ORDER BY sequence DESC LIMIT 1",
+                                rusqlite::params![thread_id, before_seq as i64],
+                                |r| r.get(0),
+                            )
+                            .ok();
+                        if let Some(pid) = prior_id
+                            && let Some(mut prior_msg) = db.get_chat_message(&pid)?
+                        {
+                            let (changed, orch_res) = if !normalized.is_empty() {
+                                let apply_res =
+                                    super::orchestration::apply_normalized_events_in_tx(
+                                        db,
+                                        thread_id,
+                                        &mut prior_msg,
+                                        Some(acp_session_id),
+                                        normalized,
+                                        now_ms,
+                                        &mut next_id,
+                                    )?;
+                                (apply_res.msg_changed, Some(apply_res))
+                            } else {
+                                let is_first_attach =
+                                    prev_attached_id.as_deref() != Some(prior_msg.id.as_str());
+                                let update_kind = update_params
+                                    .update
+                                    .get("sessionUpdate")
+                                    .or_else(|| update_params.update.get("session_update"))
+                                    .or_else(|| update_params.update.get("type"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("");
+                                let is_text_update = matches!(
+                                    update_kind,
+                                    "agent_message_chunk" | "text_delta" | "text" | ""
+                                );
+                                let added_sep = if is_first_attach
+                                    && is_text_update
+                                    && let Some(ChatContentPart::Text { text }) =
+                                        prior_msg.parts.last_mut()
+                                    && !text.is_empty()
+                                    && !text.ends_with('\n')
+                                {
+                                    text.push_str("\n\n");
+                                    true
+                                } else {
+                                    false
+                                };
+                                let patch = apply_session_update_to_parts_with_options(
+                                    &prior_msg.id,
+                                    &mut prior_msg.parts,
+                                    &update_params.update,
+                                    now_ms,
+                                    false,
+                                );
+                                if patch.is_none()
+                                    && added_sep
+                                    && let Some(ChatContentPart::Text { text }) =
+                                        prior_msg.parts.last_mut()
+                                    && text.ends_with("\n\n")
+                                {
+                                    let new_len = text.len().saturating_sub(2);
+                                    text.truncate(new_len);
+                                }
+                                (patch.is_some(), None)
+                            };
+                            if !changed {
+                                return Ok(IdleUpdateDbResult::NoOp);
+                            }
+                            prior_msg.updated_at =
+                                prior_msg.updated_at.saturating_add(1).max(now_ms);
+                            db.update_chat_message(&prior_msg)?;
+                            return Ok(IdleUpdateDbResult::AttachedToPriorCompleted {
+                                msg: prior_msg,
+                                orch_res,
+                            });
+                        }
+                    }
+
                     let sender_kind = if bot_id.is_some() {
                         ChatSenderKind::Bot
                     } else {
@@ -6693,8 +6954,7 @@ impl AppServer {
                         created_at: now_ms,
                         updated_at: now_ms,
                     };
-                    let (mut msg, shifted_msgs) =
-                        self.append_idle_chat_message_in_tx(db, thread_id, &new_msg, now_ms)?;
+                    let (mut msg, _) = db.append_chat_message(&new_msg)?;
                     let orch_res = if !normalized.is_empty() {
                         let apply_res = super::orchestration::apply_normalized_events_in_tx(
                             db,
@@ -6720,11 +6980,7 @@ impl AppServer {
                         db.update_chat_message(&msg)?;
                         None
                     };
-                    Ok(IdleUpdateDbResult::CreatedNewAsync {
-                        msg,
-                        shifted_msgs,
-                        orch_res,
-                    })
+                    Ok(IdleUpdateDbResult::CreatedNewAsync { msg, orch_res })
                 })
                 .unwrap_or(IdleUpdateDbResult::NoOp)
         };
@@ -6755,11 +7011,31 @@ impl AppServer {
                     }
                 }
             }
-            IdleUpdateDbResult::CreatedNewAsync {
-                msg,
-                shifted_msgs,
-                orch_res,
-            } => {
+            IdleUpdateDbResult::AttachedToPriorCompleted { msg, orch_res } => {
+                if let Some(slot) = attached_completed_msg_id {
+                    *slot = Some(msg.id.clone());
+                }
+                self.emit_chat_delta(thread_id, &msg);
+                self.emit("chat", None);
+                if let Some(res) = orch_res {
+                    for extra_msg in &res.extra_updated_messages {
+                        self.emit_chat_delta(thread_id, extra_msg);
+                    }
+                    if res.touched_swarm_id.is_some() || res.touched_run_id.is_some() {
+                        let touched_swarm = res.touched_swarm_id.is_some();
+                        self.emit_orchestration_delta(
+                            thread_id,
+                            res.touched_swarm_id,
+                            res.touched_run_id,
+                            res.board_head_seq,
+                        );
+                        if touched_swarm {
+                            let _ = self.poll_swarm_observations(thread_id);
+                        }
+                    }
+                }
+            }
+            IdleUpdateDbResult::CreatedNewAsync { msg, orch_res } => {
                 if let Some((call_id, canon)) = agy_folded_entry {
                     self.acp_runtime
                         .folded_swarm_tool_calls
@@ -6789,9 +7065,6 @@ impl AppServer {
                     }
                 };
 
-                for shifted in &shifted_msgs {
-                    self.emit_chat_delta(thread_id, shifted);
-                }
                 self.emit_chat_delta(thread_id, &msg);
                 self.emit("chat", None);
                 if let Some(res) = orch_res {
@@ -6828,88 +7101,6 @@ impl AppServer {
         }
     }
 
-    /// Appends a new idle async wakeup `ChatMessage` for `thread_id`.
-    ///
-    /// If a newly queued/preparing user turn `(trigger_msg?, assistant_msg)` has already been
-    /// persisted on `thread_id` while `assistant_msg` is still an empty `Streaming` placeholder
-    /// awaiting warm-reuse `FlushAndPark` / `AttachTurn`, inserts `new_msg` atomically BEFORE
-    /// that queued turn — shifting the unstarted tail messages up by `+1` in descending sequence
-    /// order so `async_msg.sequence < new_user.sequence < new_assistant.sequence` strictly holds
-    /// with contiguous sequences and zero gaps (Bug #2).
-    fn append_idle_chat_message_in_tx(
-        &self,
-        db: Db<'_>,
-        thread_id: &str,
-        new_msg: &ChatMessage,
-        now_ms: u64,
-    ) -> Result<(ChatMessage, Vec<ChatMessage>)> {
-        // Strict lock order: `store` (caller) -> `active_turns`.
-        let queued_turn = {
-            let active = self.acp_runtime.active_turns.lock().unwrap();
-            active
-                .get(thread_id)
-                .filter(|ctx| !ctx.assistant_msg_id.is_empty())
-                .map(|ctx| (ctx.assistant_msg_id.clone(), ctx.trigger_message_id.clone()))
-        };
-        if let Some((queued_asst_id, queued_trigger_id)) = queued_turn
-            && let Some(queued_asst) = db.get_chat_message(&queued_asst_id)?
-            && queued_asst.thread_id == thread_id
-            && queued_asst.status == ChatMessageStatus::Streaming
-            && queued_asst.parts.is_empty()
-            && queued_asst.sequence > 0
-        {
-            let mut insert_seq = queued_asst.sequence;
-            if let Some(ref trig_id) = queued_trigger_id
-                && let Some(trig_msg) = db.get_chat_message(trig_id)?
-                && trig_msg.thread_id == thread_id
-                && trig_msg.sequence > 0
-                && trig_msg.sequence < insert_seq
-            {
-                insert_seq = trig_msg.sequence;
-            }
-            let after_seq = insert_seq.checked_sub(1).filter(|&s| s > 0);
-            let tail: Vec<ChatMessage> = db
-                .list_chat_messages_page(thread_id, None, after_seq, 1000)?
-                .into_iter()
-                .filter(|m| m.sequence >= insert_seq)
-                .collect();
-            if !tail.is_empty() {
-                let mut shifted = Vec::with_capacity(tail.len());
-                let mut max_seq = insert_seq;
-                // Shift in strictly descending sequence order to satisfy UNIQUE(thread_id, sequence).
-                for mut m in tail.into_iter().rev() {
-                    m.sequence = m.sequence.saturating_add(1);
-                    // Strictly bump `updated_at` so monotonic client merges (`ReadCache` / UI)
-                    // always adopt the shifted sequence even if a stale RPC receipt arrives late.
-                    m.updated_at = m.updated_at.saturating_add(1).max(now_ms);
-                    max_seq = max_seq.max(m.sequence);
-                    db.conn.execute(
-                        "UPDATE chat_messages SET sequence = ?2, updated_at = ?3 WHERE id = ?1",
-                        rusqlite::params![m.id, m.sequence as i64, m.updated_at as i64],
-                    )?;
-                    shifted.push(m);
-                }
-                let mut positioned = new_msg.clone();
-                positioned.sequence = insert_seq;
-                let (inserted, _) = db.append_chat_message(&positioned)?;
-                db.conn.execute(
-                    "UPDATE chat_threads SET last_sequence = MAX(last_sequence, ?2) WHERE id = ?1",
-                    rusqlite::params![thread_id, max_seq as i64],
-                )?;
-                db.conn.execute(
-                    "UPDATE chat_reads \
-                     SET last_read_sequence = last_read_sequence + 1, \
-                         updated_at = MAX(updated_at, ?3) \
-                     WHERE thread_id = ?1 AND last_read_sequence >= ?2",
-                    rusqlite::params![thread_id, insert_seq as i64, now_ms as i64],
-                )?;
-                return Ok((inserted, shifted));
-            }
-        }
-        let (inserted, _) = db.append_chat_message(new_msg)?;
-        Ok((inserted, Vec::new()))
-    }
-
     fn ensure_idle_async_message(
         &self,
         thread_id: &str,
@@ -6919,6 +7110,7 @@ impl AppServer {
         bot_id: Option<&str>,
         flush_async_msg: Option<&mut Option<String>>,
     ) -> Option<String> {
+        let is_flushing = flush_async_msg.is_some();
         let existing = if let Some(slot) = flush_async_msg.as_deref() {
             let live_map = self.acp_runtime.live_sessions.lock().unwrap();
             if !live_map.contains_key(thread_id) {
@@ -6947,6 +7139,11 @@ impl AppServer {
                 return Some(mid);
             }
         }
+        // Never allocate a new idle async message at `seq > U2.sequence` once a new turn has
+        // already been queued on `thread_id` (Bug #2 immutable sequence order).
+        if is_flushing || self.acp_runtime.has_active_turn(thread_id) {
+            return None;
+        }
 
         let now_ms = self.now_ms();
         let sender_kind = if bot_id.is_some() {
@@ -6969,7 +7166,7 @@ impl AppServer {
             created_at: now_ms,
             updated_at: now_ms,
         };
-        let (inserted, shifted_msgs) = self
+        let inserted = self
             .store
             .lock()
             .unwrap()
@@ -6977,9 +7174,8 @@ impl AppServer {
                 if db.get_chat_thread(thread_id)?.is_none() {
                     return Ok(None);
                 }
-                let (msg, shifted) =
-                    self.append_idle_chat_message_in_tx(db, thread_id, &new_msg, now_ms)?;
-                Ok(Some((msg, shifted)))
+                let (msg, _) = db.append_chat_message(&new_msg)?;
+                Ok(Some(msg))
             })
             .ok()
             .flatten()?;
@@ -7002,9 +7198,6 @@ impl AppServer {
                 false
             }
         };
-        for shifted in &shifted_msgs {
-            self.emit_chat_delta(thread_id, shifted);
-        }
         self.emit_chat_delta(thread_id, &inserted);
         if !still_live {
             self.finalize_async_acp_message(
