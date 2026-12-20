@@ -4492,6 +4492,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 "active agy session must NOT be tainted (invalidated == false) after agy->codex->agy toggle-back: {phase:?}"
             );
         }
+        let cancels_before_act_agy_steer = acp_remote.cancel_count();
+        let prompt_steers_before_act_agy_steer = acp_remote.prompt_steer_count();
         acp_remote.enqueue_turn(SimAcpScriptedTurn {
             updates: vec![json!({
                 "sessionUpdate": "agent_message_chunk",
@@ -4509,19 +4511,28 @@ pub fn run(seed: u64) -> Result<u64> {
                 "trigger_turn": true,
             }),
         )?;
+        ensure!(
+            act_agy_steer["native_steer"].as_bool() == Some(true)
+                && act_agy_steer["cancelled_previous"].as_bool() == Some(false),
+            "steer after active-turn agy->codex->agy toggle-back must use non-interrupting Agy native prompt-steer: {act_agy_steer}"
+        );
         let act_agy_steered_asst = act_agy_steer["assistant_message_id"]
             .as_str()
             .context("act_agy_steered_asst")?
             .to_owned();
-        let prev_act_agy_msg = wait_for_msg_terminal(world, &mo_tid, &act_agy_asst)?;
-        ensure!(prev_act_agy_msg.status == ChatMessageStatus::Interrupted);
+        ensure!(
+            act_agy_steered_asst == act_agy_asst,
+            "Agy native prompt-steer after toggle-back must keep same assistant_message_id: {act_agy_steered_asst} vs {act_agy_asst}"
+        );
         let steered_agy_reuse_msg = wait_for_msg_terminal(world, &mo_tid, &act_agy_steered_asst)?;
         ensure!(steered_agy_reuse_msg.status == ChatMessageStatus::Completed);
         ensure!(
-            acp_remote.process_spawn_count() == spawns_act_agy
+            acp_remote.cancel_count() == cancels_before_act_agy_steer
+                && acp_remote.prompt_steer_count() == prompt_steers_before_act_agy_steer + 1
+                && acp_remote.process_spawn_count() == spawns_act_agy
                 && acp_remote.state().lock().unwrap().launched_configs.len() == launches_act_agy
                 && provider_session_for_thread(world, &mo_tid)? == act_agy_sid,
-            "steer after active-turn agy->codex->agy toggle-back must reuse warm agy session with ZERO rebuild"
+            "steer after active-turn agy->codex->agy toggle-back must reuse warm agy session via native prompt-steer with ZERO cancel and ZERO rebuild"
         );
 
         // 14.7b During an active `agy` turn, toggle `agy -> codex` (left on `codex`):
