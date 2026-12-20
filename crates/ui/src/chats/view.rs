@@ -24,9 +24,10 @@ struct ComposerModelPicker {
     acp_agent: String,
     explicit_thread_model: Option<String>,
     explicit_thread_effort: Option<String>,
+    inherited_bot_effort: Option<String>,
     effective_model: Option<String>,
-    effective_effort: Option<String>,
-    effective_orchestrator: Option<OrchestratorConfig>,
+    explicit_thread_orchestrator: Option<OrchestratorConfig>,
+    inherited_bot_orchestrator: Option<OrchestratorConfig>,
     bot_default_model: Option<String>,
     bot_default_label: String,
     pill_label: String,
@@ -285,9 +286,10 @@ fn build_composer_model_picker(ui: Ui) -> Option<ComposerModelPicker> {
             acp_agent,
             explicit_thread_model,
             explicit_thread_effort,
+            inherited_bot_effort,
             effective_model,
-            effective_effort,
-            effective_orchestrator,
+            explicit_thread_orchestrator,
+            inherited_bot_orchestrator,
             pill_label,
         ) = if let Some(t) = thread {
             let agent = state::thread_effective_acp_agent(t, bot.as_ref(), &runtimes);
@@ -303,18 +305,24 @@ fn build_composer_model_picker(ui: Ui) -> Option<ComposerModelPicker> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let inherited_effort = state::thread_inherited_bot_effort(t, bot.as_ref(), &runtimes);
             let model = state::thread_effective_acp_model(t, bot.as_ref(), &runtimes);
-            let effort = state::thread_effective_reasoning_effort(t, bot.as_ref(), &runtimes);
-            let orchestrator = state::thread_effective_orchestrator(t, bot.as_ref(), &runtimes);
+            let explicit_orch = t
+                .orchestrator
+                .clone()
+                .and_then(OrchestratorConfig::into_non_empty);
+            let inherited_orch =
+                state::thread_inherited_bot_orchestrator(t, bot.as_ref(), &runtimes);
             let label = state::thread_acp_pill_label(t, bot.as_ref(), &runtimes);
             (
                 t.id.clone(),
                 agent,
                 explicit_model,
                 explicit_effort,
+                inherited_effort,
                 model,
-                effort,
-                orchestrator,
+                explicit_orch,
+                inherited_orch,
                 label,
             )
         } else if let Some(b) = &bot {
@@ -325,13 +333,13 @@ fn build_composer_model_picker(ui: Ui) -> Option<ComposerModelPicker> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let effort = b
+            let inherited_effort = b
                 .reasoning_effort
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let orchestrator = b
+            let inherited_orch = b
                 .orchestrator
                 .clone()
                 .and_then(OrchestratorConfig::into_non_empty);
@@ -341,9 +349,10 @@ fn build_composer_model_picker(ui: Ui) -> Option<ComposerModelPicker> {
                 agent,
                 None,
                 None,
+                inherited_effort,
                 model,
-                effort,
-                orchestrator,
+                None,
+                inherited_orch,
                 label,
             )
         } else {
@@ -352,6 +361,7 @@ fn build_composer_model_picker(ui: Ui) -> Option<ComposerModelPicker> {
             (
                 thread_id.clone(),
                 agent,
+                None,
                 None,
                 None,
                 None,
@@ -382,9 +392,10 @@ fn build_composer_model_picker(ui: Ui) -> Option<ComposerModelPicker> {
             acp_agent,
             explicit_thread_model,
             explicit_thread_effort,
+            inherited_bot_effort,
             effective_model,
-            effective_effort,
-            effective_orchestrator,
+            explicit_thread_orchestrator,
+            inherited_bot_orchestrator,
             bot_default_model,
             bot_default_label,
             pill_label,
@@ -544,8 +555,10 @@ fn acp_runtime_dropdown_pill(
                 .flex_shrink_0(),
         );
 
+    let sub_menu_open = signal(false);
     nsh_base::popover()
         .open(move || Some(open.get()))
+        .close_on_press_outside(move || !sub_menu_open.get())
         .placement(Placement::Top)
         .align(Align::Start)
         .offset(px(6.))
@@ -555,6 +568,9 @@ fn acp_runtime_dropdown_pill(
         .popup_ending_class(motion::POPUP_ENDING_CLASS)
         .on_open_change(move |e: &nsh_base::PopoverEvent| {
             if let nsh_base::PopoverEvent::OpenChange(next, _) = e {
+                if !*next {
+                    sub_menu_open.set(false);
+                }
                 open.set(*next);
                 if *next
                     && let Some(host_id) =
@@ -567,7 +583,7 @@ fn acp_runtime_dropdown_pill(
         .trigger(trigger)
         .child(when(
             move || open.get(),
-            move || acp_runtime_popover_body(ui, picker, open),
+            move || acp_runtime_popover_body(ui, picker, open, sub_menu_open),
         ))
 }
 
@@ -575,6 +591,7 @@ fn acp_runtime_popover_body(
     ui: Ui,
     picker: Memo<Option<ComposerModelPicker>>,
     open: Signal<bool>,
+    sub_menu_open: Signal<bool>,
 ) -> impl IntoElement {
     on_key_with(
         "escape",
@@ -631,6 +648,7 @@ fn acp_runtime_popover_body(
                 rt_state.runtimes.clone()
             };
             let mut seg_row = view()
+                .flex_shrink_0()
                 .px_2()
                 .pt_2()
                 .pb_1p5()
@@ -730,6 +748,7 @@ fn acp_runtime_popover_body(
             let is_loading = raw_rt.loading;
             let host_for_refresh = p.host_id.clone();
             view()
+                .flex_shrink_0()
                 .px_2p5()
                 .pt_1p5()
                 .pb_1()
@@ -781,7 +800,7 @@ fn acp_runtime_popover_body(
         .child(when(
             move || has_models.get(),
             move || {
-                view().px_2().pb_1().child(
+                view().flex_shrink_0().px_2().pb_1().child(
                     nsh_base::input()
                         .w_full()
                         .h(px(26.))
@@ -955,6 +974,7 @@ fn acp_runtime_popover_body(
                 if let Some(rt) = active_runtime {
                     let tid = p.thread_id.clone();
                     return view()
+                        .flex_shrink_0()
                         .px_2p5()
                         .py_2()
                         .border_t_1()
@@ -970,9 +990,17 @@ fn acp_runtime_popover_body(
                             rt,
                             move || {
                                 picker.with(|p| {
-                                    p.as_ref().and_then(|m| m.effective_orchestrator.clone())
+                                    p.as_ref()
+                                        .and_then(|m| m.explicit_thread_orchestrator.clone())
                                 })
                             },
+                            move || {
+                                picker.with(|p| {
+                                    p.as_ref()
+                                        .and_then(|m| m.inherited_bot_orchestrator.clone())
+                                })
+                            },
+                            Some(sub_menu_open),
                             move |next_orch| {
                                 state::update_conversation_orchestrator(ui, tid.clone(), next_orch);
                             },
@@ -983,30 +1011,39 @@ fn acp_runtime_popover_body(
                 let supported_efforts =
                     supported_efforts_for_acp_model(rt, p.effective_model.as_deref());
                 if !supported_efforts.is_empty() {
-                    let mut current_effort = p
-                        .effective_effort
+                    let mut explicit_effort = p
+                        .explicit_thread_effort
                         .as_deref()
                         .map(str::trim)
                         .map(str::to_ascii_lowercase)
                         .unwrap_or_default();
-                    if current_effort.is_empty()
+                    if explicit_effort.is_empty()
                         && let Some(c) = caps
-                        && let Some(raw_model) = p.effective_model.as_deref()
+                        && let Some(raw_model) = p.explicit_thread_model.as_deref()
                         && let Some((_, eff)) = extract_collapsed_model_effort(raw_model, &c.models)
                     {
-                        current_effort = eff.to_owned();
+                        explicit_effort = eff.to_owned();
                     }
-                    let current_effort_val = (!current_effort.is_empty()
-                        && is_effort_supported(&supported_efforts, Some(&current_effort)))
-                    .then_some(current_effort);
+                    let valid_explicit_effort = (!explicit_effort.is_empty()
+                        && is_effort_supported(&supported_efforts, Some(&explicit_effort)))
+                    .then_some(explicit_effort);
+                    let inherited_effort_lbl = p
+                        .inherited_bot_effort
+                        .as_deref()
+                        .filter(|e| is_effort_supported(&supported_efforts, Some(e)))
+                        .map(format_effort_label);
+                    let default_eff_label = match inherited_effort_lbl.as_deref() {
+                        Some(lbl) => format!("Default ({lbl})"),
+                        None => "Default".to_owned(),
+                    };
                     let has_explicit_effort = p.explicit_thread_effort.is_some();
                     let tid = p.thread_id.clone();
                     let mut row = view().flex_row().flex_wrap().items_center().gap_1();
                     {
-                        let sel_cur = current_effort_val.clone();
+                        let sel_cur = valid_explicit_effort.clone();
                         let tid_def = tid.clone();
                         row = row.child(compact_segment(
-                            "Default",
+                            default_eff_label,
                             None,
                             move || sel_cur.is_none(),
                             move |_| {
@@ -1020,34 +1057,31 @@ fn acp_runtime_popover_body(
                     for level in supported_efforts {
                         let lbl = format_effort_label(&level);
                         let level_cmp = level.trim().to_ascii_lowercase();
-                        let level_click = level_cmp.clone();
-                        let sel_cur = current_effort_val.clone();
-                        let sel_click = current_effort_val.clone();
+                        let level_wire = canonical_acp_effort_value(&level_cmp)
+                            .unwrap_or(level_cmp.as_str())
+                            .to_owned();
+                        let level_click_cmp = level_cmp.clone();
+                        let sel_cur = valid_explicit_effort.clone();
+                        let sel_click = valid_explicit_effort.clone();
                         let tid_lv = tid.clone();
                         row = row.child(compact_segment(
                             lbl,
                             None,
-                            move || {
-                                sel_cur
-                                    .as_deref()
-                                    .is_some_and(|s| s.eq_ignore_ascii_case(&level_cmp))
-                            },
+                            move || effort_matches_level(sel_cur.as_deref(), &level_cmp),
                             move |_| {
-                                if sel_click
-                                    .as_deref()
-                                    .is_some_and(|s| s.eq_ignore_ascii_case(&level_click))
-                                {
+                                if effort_matches_level(sel_click.as_deref(), &level_click_cmp) {
                                     return;
                                 }
                                 state::update_conversation_effort(
                                     ui,
                                     tid_lv.clone(),
-                                    Some(level_click.clone()),
+                                    Some(level_wire.clone()),
                                 );
                             },
                         ));
                     }
                     return view()
+                        .flex_shrink_0()
                         .px_2p5()
                         .py_2()
                         .border_t_1()
@@ -6601,10 +6635,10 @@ pub(super) fn acp_agent_selector_list(
 
 use state::{
     acp_model_display_name, acp_model_options_for_runtime, acp_orchestrator_role_models,
-    channel_platform_icon, default_effort_for_acp_model, default_orchestrator_role_model,
-    extract_collapsed_model_effort, format_effort_label, is_effort_supported,
-    normalize_selected_model_id, supported_efforts_for_acp_model,
-    supported_efforts_for_orchestrator_role,
+    canonical_acp_effort_value, channel_platform_icon, default_effort_for_acp_model,
+    default_orchestrator_role_model, effort_matches_level, extract_collapsed_model_effort,
+    format_effort_label, is_effort_supported, normalize_selected_model_id,
+    supported_efforts_for_acp_model, supported_efforts_for_orchestrator_role,
 };
 
 pub(super) fn acp_model_combobox(
@@ -6801,19 +6835,16 @@ pub(super) fn acp_effort_selector(
     for level in supported_efforts {
         let lbl = format_effort_label(&level);
         let level_cmp = level.trim().to_ascii_lowercase();
-        let level_click = level_cmp.clone();
+        let level_wire = canonical_acp_effort_value(&level_cmp)
+            .unwrap_or(level_cmp.as_str())
+            .to_owned();
         let sel_fn = selected_effort.clone();
         let on_sel = on_select_effort.clone();
         row = row.child(compact_segment(
             lbl,
             None,
-            move || {
-                sel_fn()
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&level_cmp))
-            },
-            move |_| on_sel(Some(level_click.clone())),
+            move || effort_matches_level(sel_fn().as_deref(), &level_cmp),
+            move |_| on_sel(Some(level_wire.clone())),
         ));
     }
     view()
@@ -6822,6 +6853,16 @@ pub(super) fn acp_effort_selector(
         .child(muted("Effort").text_size(px(11.5)))
         .child(row)
         .into_element()
+}
+
+struct SubMenuOpenGuard(Option<Signal<bool>>);
+
+impl Drop for SubMenuOpenGuard {
+    fn drop(&mut self) {
+        if let Some(sig) = self.0 {
+            let _ = sig.try_set(false);
+        }
+    }
 }
 
 /// Native Settings-style Orchestrator role row (Planner or Worker) with flat native
@@ -6834,7 +6875,10 @@ fn acp_orchestrator_role_row(
     row_label: &'static str,
     candidates: Vec<AcpChoiceOption>,
     explicit_model: Option<String>,
+    inherited_model: Option<String>,
     explicit_effort: Option<String>,
+    inherited_effort: Option<String>,
+    sub_menu_open: Option<Signal<bool>>,
     on_select_model: impl Fn(Option<String>) + Clone + 'static,
     on_select_effort: impl Fn(Option<String>) + Clone + 'static,
 ) -> AnyElement {
@@ -6845,13 +6889,25 @@ fn acp_orchestrator_role_row(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|raw| normalize_selected_model_id(raw, &candidates).to_owned());
-    let model_btn_label = match norm_explicit_model.as_deref() {
-        Some(mid) => format!("{} ▾", acp_model_display_name(Some(&rt), mid)),
-        None => format!("{default_model_label} (default) ▾"),
+    let norm_inherited_model = inherited_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|raw| normalize_selected_model_id(raw, &candidates).to_owned());
+    let model_btn_label = match (
+        norm_explicit_model.as_deref(),
+        norm_inherited_model.as_deref(),
+    ) {
+        (Some(mid), _) => format!("{} ▾", acp_model_display_name(Some(&rt), mid)),
+        (None, Some(inh)) => format!("{} (Bot) ▾", acp_model_display_name(Some(&rt), inh)),
+        (None, None) => format!("{default_model_label} (default) ▾"),
     };
 
     let cand_for_menu = candidates;
     let cur_exp_m = norm_explicit_model.clone();
+    let cur_inh_m_label = norm_inherited_model
+        .as_deref()
+        .map(|inh| acp_model_display_name(Some(&rt), inh));
     let def_model_label_menu = default_model_label;
     let on_m = on_select_model;
     let model_btn = compact_action(
@@ -6865,14 +6921,19 @@ fn acp_orchestrator_role_row(
             use nsh_core::element::desktop::{MenuItem, popup_menu};
             let opts = cand_for_menu.clone();
             let cur_m = cur_exp_m.clone();
+            let inh_lbl = cur_inh_m_label.clone();
             let def_lbl = def_model_label_menu.clone();
             let on_pick_m = on_m.clone();
             ui.spawn(async move {
                 let mut items = Vec::new();
+                let def_base = match inh_lbl.as_deref() {
+                    Some(inh) => format!("Default (Bot: {inh})"),
+                    None => format!("Default ({def_lbl})"),
+                };
                 let def_title = if cur_m.is_none() {
-                    format!("✓ Default ({def_lbl})")
+                    format!("✓ {def_base}")
                 } else {
-                    format!("Default ({def_lbl})")
+                    def_base
                 };
                 let on_clear = on_pick_m.clone();
                 items.push(MenuItem::new(def_title).on_select(move || {
@@ -6899,14 +6960,27 @@ fn acp_orchestrator_role_row(
                         on_opt(Some(chosen.clone()));
                     }));
                 }
+                if let Some(sig) = sub_menu_open {
+                    sig.set(true);
+                }
+                let _guard = SubMenuOpenGuard(sub_menu_open);
                 popup_menu(items).await;
             });
         },
     );
 
-    let active_model = norm_explicit_model.as_deref().unwrap_or(default_model_id);
-    let role_efforts =
-        supported_efforts_for_orchestrator_role(&rt, is_planner, norm_explicit_model.as_deref());
+    let active_model = norm_explicit_model
+        .as_deref()
+        .or(norm_inherited_model.as_deref())
+        .unwrap_or(default_model_id);
+    let model_changed_from_parent = match (
+        norm_explicit_model.as_deref(),
+        norm_inherited_model.as_deref(),
+    ) {
+        (Some(exp), Some(inh)) => !exp.eq_ignore_ascii_case(inh),
+        _ => false,
+    };
+    let role_efforts = supported_efforts_for_orchestrator_role(&rt, is_planner, Some(active_model));
     let effort_btn = if !role_efforts.is_empty() {
         let valid_exp_e = explicit_effort
             .as_deref()
@@ -6914,14 +6988,30 @@ fn acp_orchestrator_role_row(
             .filter(|s| !s.is_empty())
             .filter(|e| is_effort_supported(&role_efforts, Some(e)))
             .map(str::to_ascii_lowercase);
+        let valid_inh_e = if !model_changed_from_parent {
+            inherited_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|e| is_effort_supported(&role_efforts, Some(e)))
+                .map(str::to_ascii_lowercase)
+        } else {
+            None
+        };
         let default_eff = default_effort_for_acp_model(&rt, active_model);
-        let eff_btn_label = match (&valid_exp_e, default_eff.as_deref()) {
-            (Some(e), _) => format!("{} ▾", format_effort_label(e)),
-            (None, Some(de)) => format!("{} (default) ▾", format_effort_label(de)),
-            (None, None) => "Default ▾".to_owned(),
+        let eff_btn_label = match (
+            valid_exp_e.as_deref(),
+            valid_inh_e.as_deref(),
+            default_eff.as_deref(),
+        ) {
+            (Some(e), _, _) => format!("{} ▾", format_effort_label(e)),
+            (None, Some(inh), _) => format!("{} (Bot) ▾", format_effort_label(inh)),
+            (None, None, Some(de)) => format!("{} (default) ▾", format_effort_label(de)),
+            (None, None, None) => "Default ▾".to_owned(),
         };
         let eff_opts = role_efforts;
         let cur_exp_e = valid_exp_e.clone();
+        let cur_inh_e = valid_inh_e;
         let def_eff_menu = default_eff;
         let on_e = on_select_effort;
         compact_action(
@@ -6935,13 +7025,17 @@ fn acp_orchestrator_role_row(
                 use nsh_core::element::desktop::{MenuItem, popup_menu};
                 let opts = eff_opts.clone();
                 let cur_e = cur_exp_e.clone();
+                let inh_e = cur_inh_e.clone();
                 let def_e = def_eff_menu.clone();
                 let on_pick_e = on_e.clone();
                 ui.spawn(async move {
                     let mut items = Vec::new();
-                    let def_base = match def_e.as_deref() {
-                        Some(de) => format!("Default ({})", format_effort_label(de)),
-                        None => "Default".to_owned(),
+                    let def_base = if let Some(ie) = inh_e.as_deref() {
+                        format!("Default (Bot: {})", format_effort_label(ie))
+                    } else if let Some(de) = def_e.as_deref() {
+                        format!("Default ({})", format_effort_label(de))
+                    } else {
+                        "Default".to_owned()
                     };
                     let def_title = if cur_e.is_none() {
                         format!("✓ {def_base}")
@@ -6954,9 +7048,7 @@ fn acp_orchestrator_role_row(
                     }));
                     items.push(MenuItem::separator());
                     for level in opts {
-                        let checked = cur_e
-                            .as_deref()
-                            .is_some_and(|e| e.eq_ignore_ascii_case(&level));
+                        let checked = effort_matches_level(cur_e.as_deref(), &level);
                         let lbl = format_effort_label(&level);
                         let title = if checked { format!("✓ {lbl}") } else { lbl };
                         let chosen = level.clone();
@@ -6965,6 +7057,10 @@ fn acp_orchestrator_role_row(
                             on_opt(Some(chosen.clone()));
                         }));
                     }
+                    if let Some(sig) = sub_menu_open {
+                        sig.set(true);
+                    }
+                    let _guard = SubMenuOpenGuard(sub_menu_open);
                     popup_menu(items).await;
                 });
             },
@@ -6995,25 +7091,30 @@ fn acp_orchestrator_role_row(
 pub(super) fn acp_orchestrator_sections(
     ui: Ui,
     rt: AcpRuntimeEntry,
-    current: impl Fn() -> Option<OrchestratorConfig> + Clone + 'static,
+    explicit_current: impl Fn() -> Option<OrchestratorConfig> + Clone + 'static,
+    inherited_current: impl Fn() -> Option<OrchestratorConfig> + Clone + 'static,
+    sub_menu_open: Option<Signal<bool>>,
     on_change: impl Fn(Option<OrchestratorConfig>) + Clone + 'static,
 ) -> impl IntoElement {
     let planner_candidates = acp_orchestrator_role_models(&rt, true);
     let worker_candidates = acp_orchestrator_role_models(&rt, false);
 
     dynamic(move || {
-        let cfg = current().unwrap_or_default().normalized();
+        let exp = explicit_current().unwrap_or_default().normalized();
+        let inh = inherited_current().unwrap_or_default().normalized();
 
         let rt_p_m = rt.clone();
-        let cur_p_m = current.clone();
+        let cur_p_m = explicit_current.clone();
+        let inh_p_m = inh.planner_model.clone();
         let on_p_m = on_change.clone();
-        let cur_p_e = current.clone();
+        let cur_p_e = explicit_current.clone();
         let on_p_e = on_change.clone();
 
         let rt_w_m = rt.clone();
-        let cur_w_m = current.clone();
+        let cur_w_m = explicit_current.clone();
+        let inh_w_m = inh.worker_model.clone();
         let on_w_m = on_change.clone();
-        let cur_w_e = current.clone();
+        let cur_w_e = explicit_current.clone();
         let on_w_e = on_change.clone();
 
         let planner_row = acp_orchestrator_role_row(
@@ -7022,13 +7123,16 @@ pub(super) fn acp_orchestrator_sections(
             true,
             "Planner",
             planner_candidates.clone(),
-            cfg.planner_model,
-            cfg.planner_effort,
+            exp.planner_model,
+            inh.planner_model,
+            exp.planner_effort,
+            inh.planner_effort,
+            sub_menu_open,
             move |next_model| {
                 let mut next = cur_p_m().unwrap_or_default();
                 next.planner_model = next_model.clone();
-                let supported =
-                    supported_efforts_for_orchestrator_role(&rt_p_m, true, next_model.as_deref());
+                let eff_target = next_model.as_deref().or(inh_p_m.as_deref());
+                let supported = supported_efforts_for_orchestrator_role(&rt_p_m, true, eff_target);
                 if !is_effort_supported(&supported, next.planner_effort.as_deref()) {
                     next.planner_effort = None;
                 }
@@ -7047,13 +7151,16 @@ pub(super) fn acp_orchestrator_sections(
             false,
             "Worker",
             worker_candidates.clone(),
-            cfg.worker_model,
-            cfg.worker_effort,
+            exp.worker_model,
+            inh.worker_model,
+            exp.worker_effort,
+            inh.worker_effort,
+            sub_menu_open,
             move |next_model| {
                 let mut next = cur_w_m().unwrap_or_default();
                 next.worker_model = next_model.clone();
-                let supported =
-                    supported_efforts_for_orchestrator_role(&rt_w_m, false, next_model.as_deref());
+                let eff_target = next_model.as_deref().or(inh_w_m.as_deref());
+                let supported = supported_efforts_for_orchestrator_role(&rt_w_m, false, eff_target);
                 if !is_effort_supported(&supported, next.worker_effort.as_deref()) {
                     next.worker_effort = None;
                 }

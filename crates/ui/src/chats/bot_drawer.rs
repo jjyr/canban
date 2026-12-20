@@ -11,7 +11,6 @@ use crate::presenter::Ui;
 use canban_types::{
     BotSchedule, ChannelAccountStatus, ChannelAccountSummary, ChannelBinding, ChannelPlatform,
     DmPolicy, DmScope, GroupPolicy, GroupSenderPolicy, GroupTrigger, PairingRequest, PairingStatus,
-    is_orchestrator_model_id,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
@@ -751,7 +750,10 @@ fn bot_drawer_body(
                                 })
                                 .unwrap_or_default();
                             ui.chats.bot_settings.update(|s| {
-                                if !model.as_deref().is_some_and(is_orchestrator_model_id) {
+                                if !model
+                                    .as_deref()
+                                    .is_some_and(state::is_any_orchestrator_model_id)
+                                {
                                     s.orchestrator = None;
                                 }
                                 if !state::is_effort_supported(
@@ -835,6 +837,8 @@ fn bot_drawer_body(
                                         active_bot.get().and_then(|b| b.orchestrator)
                                     }
                                 },
+                                move || None,
+                                None,
                                 move |next_orch| {
                                     let is_create =
                                         ui.chats.bot_settings.with_untracked(|s| s.create_mode);

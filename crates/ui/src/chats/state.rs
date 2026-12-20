@@ -1806,7 +1806,7 @@ pub(crate) const AGY_PLANNER_PREFERRED_MODELS: &[&str] = &[
 pub(crate) const AGY_WORKER_PREFERRED_MODELS: &[&str] =
     &["gemini-4-hydrogen", "gemini-helium", "claude-sonnet-5-5"];
 
-const EFFORT_TIER_ORDER: &[&str] = &["minimal", "low", "medium", "high", "xhigh", "max"];
+const EFFORT_TIER_ORDER: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 pub(crate) fn is_any_orchestrator_model_id(model_id: &str) -> bool {
     let trimmed = model_id.trim();
@@ -1815,9 +1815,10 @@ pub(crate) fn is_any_orchestrator_model_id(model_id: &str) -> bool {
             || trimmed.to_ascii_lowercase().contains("orchestrator"))
 }
 
+/// Normalizes an ACP effort tier for display/collapsing while excluding backend-rejected
+/// values like `"minimal"` and preserving `"max"` for `-max`-only model labels.
 pub(crate) fn normalize_effort_tier(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "minimal" => Some("minimal"),
         "low" => Some("low"),
         "medium" | "med" => Some("medium"),
         "high" => Some("high"),
@@ -1827,18 +1828,34 @@ pub(crate) fn normalize_effort_tier(raw: &str) -> Option<&'static str> {
     }
 }
 
+/// Canonical ACP wire/storage reasoning effort matching `canban_acp::normalize_reasoning_effort`
+/// (`"low" | "medium" | "high" | "xhigh"`, mapping `"max"` -> `"xhigh"` and rejecting `"minimal"`).
+pub(crate) fn canonical_acp_effort_value(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "low" => Some("low"),
+        "medium" | "med" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "x-high" | "max" => Some("xhigh"),
+        _ => None,
+    }
+}
+
+/// Whether `selected` effort matches `level` under backend `"max"` ↔ `"xhigh"` equivalence.
+pub(crate) fn effort_matches_level(selected: Option<&str>, level: &str) -> bool {
+    let Some(sel) = selected.and_then(canonical_acp_effort_value) else {
+        return false;
+    };
+    canonical_acp_effort_value(level) == Some(sel)
+}
+
 fn sort_and_dedup_efforts(efforts: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(efforts.len());
     for raw in efforts {
-        let trimmed = raw.trim().to_ascii_lowercase();
-        if trimmed.is_empty() {
+        let Some(canon) = normalize_effort_tier(&raw) else {
             continue;
-        }
-        let canon = normalize_effort_tier(&trimmed)
-            .map(str::to_owned)
-            .unwrap_or(trimmed);
-        if !out.iter().any(|e| e.eq_ignore_ascii_case(&canon)) {
-            out.push(canon);
+        };
+        if !out.iter().any(|e| e.eq_ignore_ascii_case(canon)) {
+            out.push(canon.to_owned());
         }
     }
     out.sort_by_key(|eff| {
@@ -2313,12 +2330,12 @@ pub fn supported_efforts_for_acp_model(
     let Some(mid) = effective else {
         return Vec::new();
     };
-    if is_orchestrator_model_id(mid) {
+    if is_any_orchestrator_model_id(mid) {
         return Vec::new();
     }
     let collapsed = collapse_acp_model_options(&caps.models);
     let normalized = normalize_selected_model_id(mid, &collapsed);
-    if is_orchestrator_model_id(normalized) {
+    if is_any_orchestrator_model_id(normalized) {
         return Vec::new();
     }
     let matched = collapsed
@@ -2328,18 +2345,16 @@ pub fn supported_efforts_for_acp_model(
     let Some(opt) = matched else {
         return Vec::new();
     };
-    opt.supported_efforts
-        .iter()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect()
+    sort_and_dedup_efforts(opt.supported_efforts.clone())
 }
 
 pub(crate) fn is_effort_supported(supported: &[String], effort: Option<&str>) -> bool {
     let Some(eff) = effort.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
     };
-    supported.iter().any(|s| s.eq_ignore_ascii_case(eff))
+    supported
+        .iter()
+        .any(|level| effort_matches_level(Some(eff), level))
 }
 
 pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
@@ -2538,7 +2553,7 @@ pub fn thread_effective_orchestrator(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .is_some_and(|m| !is_orchestrator_model_id(m));
+        .is_some_and(|m| !is_any_orchestrator_model_id(m));
     match (thread_orch, bot_orch) {
         (Some(child), Some(base)) => {
             if switched_agent || non_orch_model_override {
@@ -2559,6 +2574,46 @@ pub fn thread_effective_orchestrator(
     }
 }
 
+/// Inherited Bot reasoning effort for `thread` (present only when `thread` has not overridden
+/// the Bot's engine or model).
+pub(crate) fn thread_inherited_bot_effort(
+    thread: &ChatThreadSummary,
+    bot: Option<&Bot>,
+    runtimes: &AcpRuntimesState,
+) -> Option<String> {
+    if thread_overrides_bot_agent(thread, bot, runtimes) || thread_overrides_bot_model(thread, bot)
+    {
+        return None;
+    }
+    bot.and_then(|b| b.reasoning_effort.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Inherited Bot orchestrator config for `thread` (present only when `thread` has not overridden
+/// the Bot's engine or picked a non-orchestrator model).
+pub(crate) fn thread_inherited_bot_orchestrator(
+    thread: &ChatThreadSummary,
+    bot: Option<&Bot>,
+    runtimes: &AcpRuntimesState,
+) -> Option<OrchestratorConfig> {
+    if thread_overrides_bot_agent(thread, bot, runtimes) {
+        return None;
+    }
+    let non_orch_model_override = thread
+        .acp_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|m| !is_any_orchestrator_model_id(m));
+    if non_orch_model_override {
+        return None;
+    }
+    bot.and_then(|b| b.orchestrator.as_ref())
+        .and_then(|o| o.clone().into_non_empty())
+}
+
 /// Label for the `Default` model option in the per-thread quick model switcher:
 /// returns `"Default (Bot: <model>)"` when the Bot defines an explicit default model on
 /// the same engine, otherwise `"Default"`.
@@ -2577,7 +2632,7 @@ pub fn thread_bot_default_model_label(
     let Some(raw_model) = b.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return "Default".to_owned();
     };
-    let short_name = if is_orchestrator_model_id(raw_model) {
+    let short_name = if is_any_orchestrator_model_id(raw_model) {
         "Orchestrator".to_owned()
     } else if let Some(caps) = runtimes
         .runtime(active_agent)
@@ -3355,7 +3410,7 @@ pub fn reconcile_bot_settings_for_runtimes(draft: &mut BotSettingsDraft, rt: &Ac
         let trimmed = model_id.trim();
         if trimmed.is_empty() {
             draft.model = None;
-        } else if is_orchestrator_model_id(trimmed) {
+        } else if is_any_orchestrator_model_id(trimmed) {
             if !entry.supports_orchestrator {
                 draft.model = None;
                 draft.orchestrator = None;
@@ -3811,7 +3866,10 @@ pub fn update_bot_acp_config(
         }
     }
     let clear_orchestrator = acp_agent.is_some()
-        || (model.is_some() && !next_model.as_deref().is_some_and(is_orchestrator_model_id));
+        || (model.is_some()
+            && !next_model
+                .as_deref()
+                .is_some_and(is_any_orchestrator_model_id));
 
     let mut params = json!({ "bot_id": bot_id });
     if !target_host.is_empty() {
@@ -4265,8 +4323,7 @@ pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: O
     }
     let normalized = reasoning_effort
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .and_then(canonical_acp_effort_value)
         .map(str::to_owned);
     let mut params = json!({
         "thread_id": thread_id,
@@ -4973,7 +5030,16 @@ pub fn update_conversation(
         } else {
             false
         };
-        let clear_orch = acp_agent.is_some() || (acp_model.is_some() && !next_is_orch);
+        // Match backend `chat_thread_update_rpc`: whenever `acp_model` is updated to anything
+        // other than an explicit orchestrator model (including `null` / reverting to Default),
+        // clear the thread's own `orchestrator` override so optimistic state matches the server.
+        let explicit_model_is_orch = acp_model
+            .as_ref()
+            .and_then(|m| m.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(is_any_orchestrator_model_id);
+        let clear_orch = acp_agent.is_some() || (acp_model.is_some() && !explicit_model_is_orch);
         (reset_eff, clear_orch)
     } else {
         (false, false)
@@ -8971,7 +9037,9 @@ fn create_bot_from_draft(ui: Ui, draft: BotSettingsDraft) {
     if let Some(ref m) = clean_model {
         params["model"] = json!(m);
     }
-    let is_orch = clean_model.as_deref().is_some_and(is_orchestrator_model_id);
+    let is_orch = clean_model
+        .as_deref()
+        .is_some_and(is_any_orchestrator_model_id);
     if is_orch {
         if let Some(orch) = draft
             .orchestrator
@@ -9044,7 +9112,10 @@ pub fn save_bot_settings(ui: Ui) {
         return;
     }
     let target_host = resolve_bot_target_host(ui, &draft.bot_id, &draft.target_host_id);
-    let is_orch = draft.model.as_deref().is_some_and(is_orchestrator_model_id);
+    let is_orch = draft
+        .model
+        .as_deref()
+        .is_some_and(is_any_orchestrator_model_id);
     let effort_opt = if is_orch {
         None
     } else {

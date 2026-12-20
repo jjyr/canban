@@ -32,8 +32,8 @@ use canban_types::{
     AcpSessionState, ActionCard, ActionCardOption, AppEvent, BotCommandInfo, ChatContentPart,
     ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
     ExternalChannelMeta, GLOBAL_PROJECT_ID, MAIN_BOT_ID, OrchestratorConfig, PendingAction,
-    PendingActionStatus, ResourceRef, RichEmbed, ThreadOwner, is_orchestrator_model_id,
-    legacy_agy_orchestrator_preset, next_chat_follow_state,
+    PendingActionStatus, ResourceRef, RichEmbed, ThreadOwner, legacy_agy_orchestrator_preset,
+    next_chat_follow_state,
 };
 use canban_ui_kit::{pull_refresh_scroll, tokens::*, *};
 use nsh_base::nav_page;
@@ -2566,7 +2566,10 @@ struct ChatThreadViewModel {
     bot_default_agent: Option<String>,
     bot_default_model: Option<String>,
     thread_reasoning_effort: Option<String>,
+    inherited_bot_effort: Option<String>,
     reasoning_effort: Option<String>,
+    thread_orchestrator: Option<OrchestratorConfig>,
+    inherited_bot_orchestrator: Option<OrchestratorConfig>,
     orchestrator: Option<OrchestratorConfig>,
     bot_enabled: bool,
     title: String,
@@ -2893,17 +2896,20 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let reasoning_effort = thread_reasoning_effort.clone().or_else(|| {
-            if agent_overridden || model_overridden {
-                None
-            } else {
-                bot_default_effort.clone()
-            }
-        });
-        let eff_is_orch = bot_model.as_deref().is_some_and(is_orchestrator_model_id)
+        let inherited_bot_effort = if agent_overridden || model_overridden {
+            None
+        } else {
+            bot_default_effort.clone()
+        };
+        let reasoning_effort = thread_reasoning_effort
+            .clone()
+            .or_else(|| inherited_bot_effort.clone());
+        let eff_is_orch = bot_model
+            .as_deref()
+            .is_some_and(chat_state::is_any_orchestrator_model_id)
             && (!runtimes.loaded
                 || super::bots::runtime_supports_orchestrator(&runtimes, &bot_acp_agent));
-        let orchestrator = if eff_is_orch {
+        let (thread_orchestrator, inherited_bot_orchestrator, orchestrator) = if eff_is_orch {
             let thread_orch = thread
                 .and_then(|t| t.orchestrator.as_ref())
                 .and_then(|o| o.clone().into_non_empty());
@@ -2913,19 +2919,20 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
                 bot.and_then(|b| b.orchestrator.as_ref())
                     .and_then(|o| o.clone().into_non_empty())
             };
-            let merged = match (thread_orch, bot_orch) {
-                (Some(t_orch), Some(b_orch)) => t_orch.merge_fallback(&b_orch).into_non_empty(),
-                (Some(t_orch), None) => Some(t_orch),
-                (None, Some(b_orch)) => Some(b_orch),
+            let merged = match (&thread_orch, &bot_orch) {
+                (Some(t_orch), Some(b_orch)) => t_orch.merge_fallback(b_orch).into_non_empty(),
+                (Some(t_orch), None) => Some(t_orch.clone()),
+                (None, Some(b_orch)) => Some(b_orch.clone()),
                 (None, None) => None,
             };
-            merged.or_else(|| {
+            let effective = merged.or_else(|| {
                 bot_model
                     .as_deref()
                     .and_then(legacy_agy_orchestrator_preset)
-            })
+            });
+            (thread_orch, bot_orch, effective)
         } else {
-            None
+            (None, None, None)
         };
         let acp_label = format_thread_acp_label(
             &bot_acp_agent,
@@ -3027,7 +3034,10 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             bot_default_agent,
             bot_default_model,
             thread_reasoning_effort,
+            inherited_bot_effort,
             reasoning_effort,
+            thread_orchestrator,
+            inherited_bot_orchestrator,
             orchestrator,
             bot_enabled,
             title,
@@ -3181,12 +3191,14 @@ fn quick_picker_effective_model(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quick_picker_effort_row(
     ui: Ui,
     host_memo: Memo<String>,
     agent_memo: Memo<String>,
     effective_model_memo: Memo<Option<String>>,
     selected_effort_memo: Memo<Option<String>>,
+    inherited_effort_memo: Memo<Option<String>>,
     label: &'static str,
     on_select: Rc<dyn Fn(Option<String>)>,
 ) -> View {
@@ -3212,7 +3224,22 @@ fn quick_picker_effort_row(
                 .get()
                 .as_deref()
                 .and_then(super::bots::normalize_effort_value)
+                .filter(|c| options.iter().any(|(opt, _)| opt == c))
                 .map(str::to_owned);
+            let inh_label = inherited_effort_memo
+                .get()
+                .as_deref()
+                .and_then(super::bots::normalize_effort_value)
+                .and_then(|c| {
+                    options
+                        .iter()
+                        .find(|(opt, _)| opt == c)
+                        .map(|(_, lbl)| lbl.clone())
+                });
+            let default_label = match inh_label.as_deref() {
+                Some(lbl) => format!("Default ({lbl})"),
+                None => "Default".to_owned(),
+            };
 
             let mut seg = view()
                 .w_full()
@@ -3244,7 +3271,7 @@ fn quick_picker_effort_row(
                     .active(|s| s.opacity(0.72).scale(0.97))
                     .accessibility_label(Some(SharedString::from("Effort Default")))
                     .child(
-                        text("Default")
+                        text(default_label)
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if default_active { TEXT } else { MUTED })
@@ -3310,11 +3337,13 @@ fn quick_picker_effort_row(
         }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn quick_picker_sub_model_dropdown(
     ui: Ui,
     host_memo: Memo<String>,
     agent_memo: Memo<String>,
     selected_model_memo: Memo<String>,
+    inherited_model_memo: Memo<Option<String>>,
     is_planner: bool,
     on_select: Rc<dyn Fn(String)>,
 ) -> View {
@@ -3331,9 +3360,19 @@ fn quick_picker_sub_model_dropdown(
         let cur_agent = agent_memo.get();
         let raw_rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
         let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
-        let def_id = chat_state::default_orchestrator_role_model(is_planner);
-        let disp = chat_state::acp_model_display_name(rt_state.runtime(&cur_agent), def_id);
-        format!("Default ({disp})")
+        if let Some(inh_id) = inherited_model_memo
+            .get()
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let disp = chat_state::acp_model_display_name(rt_state.runtime(&cur_agent), inh_id);
+            format!("Default (Bot: {disp})")
+        } else {
+            let def_id = chat_state::default_orchestrator_role_model(is_planner);
+            let disp = chat_state::acp_model_display_name(rt_state.runtime(&cur_agent), def_id);
+            format!("Default ({disp})")
+        }
     });
 
     view()
@@ -3418,7 +3457,7 @@ fn quick_picker_sub_model_dropdown(
                             press_target()
                                 .w_full()
                                 .min_w(px(0.))
-                                .min_h(px(42.))
+                                .min_h(px(44.))
                                 .px_3()
                                 .py_1p5()
                                 .flex_row()
@@ -3461,7 +3500,7 @@ fn quick_picker_sub_model_dropdown(
                                 press_target()
                                     .w_full()
                                     .min_w(px(0.))
-                                    .min_h(px(42.))
+                                    .min_h(px(44.))
                                     .px_3()
                                     .py_1p5()
                                     .flex_row()
@@ -3557,7 +3596,7 @@ fn quick_model_picker_sheet_body(
         super::bots::is_orchestrator_mode(&rt_state, &cur_agent, eff_model.as_deref())
     });
 
-    let displayed_effort_memo = computed(move || {
+    let explicit_effort_memo = computed(move || {
         if is_orch_memo.get() {
             return None;
         }
@@ -3566,8 +3605,8 @@ fn quick_model_picker_sheet_body(
             let raw_rt = chat_state::acp_runtimes_for_host(ui, &m.host_id);
             let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
             let (_, inferred_effort) = super::bots::normalize_legacy_model_and_effort(
-                eff_model.as_deref(),
-                m.reasoning_effort.as_deref(),
+                m.thread_acp_model.as_deref(),
+                m.thread_reasoning_effort.as_deref(),
                 &rt_state,
                 &m.bot_acp_agent,
             );
@@ -3579,71 +3618,176 @@ fn quick_model_picker_sheet_body(
             )
         })
     });
+    let inherited_effort_memo = computed(move || {
+        if is_orch_memo.get() {
+            return None;
+        }
+        let eff_model = effective_model_memo.get();
+        model.with(|m| {
+            let raw_rt = chat_state::acp_runtimes_for_host(ui, &m.host_id);
+            let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+            super::bots::validated_effort_for_model(
+                &rt_state,
+                &m.bot_acp_agent,
+                eff_model.as_deref(),
+                m.inherited_bot_effort.as_deref(),
+            )
+        })
+    });
 
     let orch_parts_memo = computed(move || {
         model.with(|m| {
             let raw_rt = chat_state::acp_runtimes_for_host(ui, &m.host_id);
             let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
             let (pm, pe_raw) = super::bots::normalize_legacy_model_and_effort(
-                m.orchestrator
+                m.thread_orchestrator
                     .as_ref()
                     .and_then(|o| o.planner_model.as_deref()),
-                m.orchestrator
+                m.thread_orchestrator
                     .as_ref()
                     .and_then(|o| o.planner_effort.as_deref()),
                 &rt_state,
                 &m.bot_acp_agent,
             );
+            let inh_pm = m
+                .inherited_bot_orchestrator
+                .as_ref()
+                .and_then(|o| o.planner_model.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let pe_target = (!pm.is_empty()).then_some(pm.as_str()).or(inh_pm);
             let pe = super::bots::validated_effort_for_orchestrator_role(
                 &rt_state,
                 &m.bot_acp_agent,
                 true,
-                (!pm.is_empty()).then_some(pm.as_str()),
+                pe_target,
                 pe_raw.as_deref(),
             );
             let (wm, we_raw) = super::bots::normalize_legacy_model_and_effort(
-                m.orchestrator
+                m.thread_orchestrator
                     .as_ref()
                     .and_then(|o| o.worker_model.as_deref()),
-                m.orchestrator
+                m.thread_orchestrator
                     .as_ref()
                     .and_then(|o| o.worker_effort.as_deref()),
                 &rt_state,
                 &m.bot_acp_agent,
             );
+            let inh_wm = m
+                .inherited_bot_orchestrator
+                .as_ref()
+                .and_then(|o| o.worker_model.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let we_target = (!wm.is_empty()).then_some(wm.as_str()).or(inh_wm);
             let we = super::bots::validated_effort_for_orchestrator_role(
                 &rt_state,
                 &m.bot_acp_agent,
                 false,
-                (!wm.is_empty()).then_some(wm.as_str()),
+                we_target,
                 we_raw.as_deref(),
             );
             (pm, pe, wm, we)
+        })
+    });
+    let inherited_orch_parts_memo = computed(move || {
+        model.with(|m| {
+            let raw_rt = chat_state::acp_runtimes_for_host(ui, &m.host_id);
+            let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+            let (inh_pm, inh_pe_raw) = super::bots::normalize_legacy_model_and_effort(
+                m.inherited_bot_orchestrator
+                    .as_ref()
+                    .and_then(|o| o.planner_model.as_deref()),
+                m.inherited_bot_orchestrator
+                    .as_ref()
+                    .and_then(|o| o.planner_effort.as_deref()),
+                &rt_state,
+                &m.bot_acp_agent,
+            );
+            let (inh_wm, inh_we_raw) = super::bots::normalize_legacy_model_and_effort(
+                m.inherited_bot_orchestrator
+                    .as_ref()
+                    .and_then(|o| o.worker_model.as_deref()),
+                m.inherited_bot_orchestrator
+                    .as_ref()
+                    .and_then(|o| o.worker_effort.as_deref()),
+                &rt_state,
+                &m.bot_acp_agent,
+            );
+            let pm_opt = (!inh_pm.is_empty()).then_some(inh_pm);
+            let wm_opt = (!inh_wm.is_empty()).then_some(inh_wm);
+            let pe = super::bots::validated_effort_for_orchestrator_role(
+                &rt_state,
+                &m.bot_acp_agent,
+                true,
+                pm_opt.as_deref(),
+                inh_pe_raw.as_deref(),
+            );
+            let we = super::bots::validated_effort_for_orchestrator_role(
+                &rt_state,
+                &m.bot_acp_agent,
+                false,
+                wm_opt.as_deref(),
+                inh_we_raw.as_deref(),
+            );
+            (pm_opt, pe, wm_opt, we)
         })
     });
     let planner_model_memo = computed(move || orch_parts_memo.with(|(pm, _, _, _)| pm.clone()));
     let planner_effort_memo = computed(move || orch_parts_memo.with(|(_, pe, _, _)| pe.clone()));
     let worker_model_memo = computed(move || orch_parts_memo.with(|(_, _, wm, _)| wm.clone()));
     let worker_effort_memo = computed(move || orch_parts_memo.with(|(_, _, _, we)| we.clone()));
+    let inh_planner_model_memo =
+        computed(move || inherited_orch_parts_memo.with(|(pm, _, _, _)| pm.clone()));
+    let inh_worker_model_memo =
+        computed(move || inherited_orch_parts_memo.with(|(_, _, wm, _)| wm.clone()));
+    let inh_planner_effort_memo = computed(move || {
+        let exp_m = planner_model_memo.get();
+        let inh_m = inh_planner_model_memo.get();
+        let changed = !exp_m.trim().is_empty()
+            && inh_m
+                .as_deref()
+                .is_some_and(|im| !im.eq_ignore_ascii_case(exp_m.trim()));
+        if changed {
+            None
+        } else {
+            inherited_orch_parts_memo.with(|(_, pe, _, _)| pe.clone())
+        }
+    });
+    let inh_worker_effort_memo = computed(move || {
+        let exp_m = worker_model_memo.get();
+        let inh_m = inh_worker_model_memo.get();
+        let changed = !exp_m.trim().is_empty()
+            && inh_m
+                .as_deref()
+                .is_some_and(|im| !im.eq_ignore_ascii_case(exp_m.trim()));
+        if changed {
+            None
+        } else {
+            inherited_orch_parts_memo.with(|(_, _, _, we)| we.clone())
+        }
+    });
     let planner_eff_model_memo = computed(move || {
-        planner_model_memo.with(|m| {
-            let t = m.trim();
-            Some(if t.is_empty() {
-                chat_state::default_orchestrator_role_model(true).to_owned()
-            } else {
-                t.to_owned()
-            })
-        })
+        let exp = planner_model_memo.get();
+        let t = exp.trim();
+        if !t.is_empty() {
+            return Some(t.to_owned());
+        }
+        if let Some(inh) = inh_planner_model_memo.get() {
+            return Some(inh);
+        }
+        Some(chat_state::default_orchestrator_role_model(true).to_owned())
     });
     let worker_eff_model_memo = computed(move || {
-        worker_model_memo.with(|m| {
-            let t = m.trim();
-            Some(if t.is_empty() {
-                chat_state::default_orchestrator_role_model(false).to_owned()
-            } else {
-                t.to_owned()
-            })
-        })
+        let exp = worker_model_memo.get();
+        let t = exp.trim();
+        if !t.is_empty() {
+            return Some(t.to_owned());
+        }
+        if let Some(inh) = inh_worker_model_memo.get() {
+            return Some(inh);
+        }
+        Some(chat_state::default_orchestrator_role_model(false).to_owned())
     });
 
     let select_engine: Rc<dyn Fn(String)> = Rc::new(move |rid: String| {
@@ -3707,7 +3851,12 @@ fn quick_model_picker_sheet_body(
             }
             None => false,
         };
-        let clear_orchestrator = !is_orch;
+        // Match backend `chat_thread_update_rpc`: clearing `acp_model` to Default or picking
+        // any non-orchestrator model clears the thread's own `orchestrator` override.
+        let explicit_is_orch = next_explicit
+            .as_deref()
+            .is_some_and(chat_state::is_any_orchestrator_model_id);
+        let clear_orchestrator = !explicit_is_orch;
         let has_efforts = !super::bots::supported_effort_options_for_model(
             &rt_state,
             &m.bot_acp_agent,
@@ -3793,14 +3942,47 @@ fn quick_model_picker_sheet_body(
         let m = model.get_untracked();
         let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &m.host_id);
         let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
-        let next_orch = super::bots::build_orchestrator_config(
+        let p_model = {
+            let t = pm.trim();
+            (!t.is_empty() && !chat_state::is_any_orchestrator_model_id(t)).then(|| t.to_owned())
+        };
+        let w_model = {
+            let t = wm.trim();
+            (!t.is_empty() && !chat_state::is_any_orchestrator_model_id(t)).then(|| t.to_owned())
+        };
+        let inh_pm = m
+            .inherited_bot_orchestrator
+            .as_ref()
+            .and_then(|o| o.planner_model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let inh_wm = m
+            .inherited_bot_orchestrator
+            .as_ref()
+            .and_then(|o| o.worker_model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let p_effort = super::bots::validated_effort_for_orchestrator_role(
             &rt_state,
             &m.bot_acp_agent,
-            &pm,
+            true,
+            p_model.as_deref().or(inh_pm),
             pe.as_deref(),
-            &wm,
+        );
+        let w_effort = super::bots::validated_effort_for_orchestrator_role(
+            &rt_state,
+            &m.bot_acp_agent,
+            false,
+            w_model.as_deref().or(inh_wm),
             we.as_deref(),
         );
+        let next_orch = OrchestratorConfig {
+            planner_model: p_model,
+            planner_effort: p_effort,
+            worker_model: w_model,
+            worker_effort: w_effort,
+        }
+        .into_non_empty();
         let kind = InFlightMutationKind::ThreadOrchestrator {
             orchestrator: next_orch.clone(),
         };
@@ -3822,16 +4004,24 @@ fn quick_model_picker_sheet_body(
     };
 
     let select_planner_model: Rc<dyn Fn(String)> = Rc::new(move |next_pm: String| {
-        let (host_now, agent_now) =
-            model.with_untracked(|m| (m.host_id.clone(), m.bot_acp_agent.clone()));
+        let (host_now, agent_now, inh_pm) = model.with_untracked(|m| {
+            let inh = m
+                .inherited_bot_orchestrator
+                .as_ref()
+                .and_then(|o| o.planner_model.clone());
+            (m.host_id.clone(), m.bot_acp_agent.clone(), inh)
+        });
         let (_, cur_pe, cur_wm, cur_we) = orch_parts_memo.get_untracked();
         let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &host_now);
         let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+        let eff_pm = (!next_pm.trim().is_empty())
+            .then_some(next_pm.trim())
+            .or(inh_pm.as_deref());
         let next_pe = super::bots::validated_effort_for_orchestrator_role(
             &rt_state,
             &agent_now,
             true,
-            (!next_pm.trim().is_empty()).then_some(next_pm.trim()),
+            eff_pm,
             cur_pe.as_deref(),
         );
         apply_orch_patch(next_pm, next_pe, cur_wm, cur_we);
@@ -3842,16 +4032,24 @@ fn quick_model_picker_sheet_body(
             apply_orch_patch(cur_pm, next_pe, cur_wm, cur_we);
         });
     let select_worker_model: Rc<dyn Fn(String)> = Rc::new(move |next_wm: String| {
-        let (host_now, agent_now) =
-            model.with_untracked(|m| (m.host_id.clone(), m.bot_acp_agent.clone()));
+        let (host_now, agent_now, inh_wm) = model.with_untracked(|m| {
+            let inh = m
+                .inherited_bot_orchestrator
+                .as_ref()
+                .and_then(|o| o.worker_model.clone());
+            (m.host_id.clone(), m.bot_acp_agent.clone(), inh)
+        });
         let (cur_pm, cur_pe, _, cur_we) = orch_parts_memo.get_untracked();
         let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &host_now);
         let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
+        let eff_wm = (!next_wm.trim().is_empty())
+            .then_some(next_wm.trim())
+            .or(inh_wm.as_deref());
         let next_we = super::bots::validated_effort_for_orchestrator_role(
             &rt_state,
             &agent_now,
             false,
-            (!next_wm.trim().is_empty()).then_some(next_wm.trim()),
+            eff_wm,
             cur_we.as_deref(),
         );
         apply_orch_patch(cur_pm, cur_pe, next_wm, next_we);
@@ -3978,6 +4176,7 @@ fn quick_model_picker_sheet_body(
                                 host_memo,
                                 agent_memo,
                                 planner_model_memo,
+                                inh_planner_model_memo,
                                 true,
                                 select_planner_model.clone(),
                             ))
@@ -3987,6 +4186,7 @@ fn quick_model_picker_sheet_body(
                                 agent_memo,
                                 planner_eff_model_memo,
                                 planner_effort_memo,
+                                inh_planner_effort_memo,
                                 "PLANNER EFFORT",
                                 select_planner_effort.clone(),
                             )),
@@ -4004,6 +4204,7 @@ fn quick_model_picker_sheet_body(
                                 host_memo,
                                 agent_memo,
                                 worker_model_memo,
+                                inh_worker_model_memo,
                                 false,
                                 select_worker_model.clone(),
                             ))
@@ -4013,6 +4214,7 @@ fn quick_model_picker_sheet_body(
                                 agent_memo,
                                 worker_eff_model_memo,
                                 worker_effort_memo,
+                                inh_worker_effort_memo,
                                 "WORKER EFFORT",
                                 select_worker_effort.clone(),
                             )),
@@ -4027,7 +4229,8 @@ fn quick_model_picker_sheet_body(
                     host_memo,
                     agent_memo,
                     effective_model_memo,
-                    displayed_effort_memo,
+                    explicit_effort_memo,
+                    inherited_effort_memo,
                     "EFFORT",
                     select_effort.clone(),
                 )

@@ -18,8 +18,7 @@ use canban_types::{
     AcpSessionState, ChannelAccountStatus, ChannelAccountSummary, ChannelBinding, ChannelPlatform,
     ChannelPolicyConfig, DmPolicy, DmScope, GroupPolicy, GroupSenderPolicy, GroupTrigger,
     HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID, OrchestratorConfig, PairingRequest, PairingStatus,
-    PermissionMode, PermissionPolicy, Snapshot, is_orchestrator_model_id,
-    legacy_agy_orchestrator_preset,
+    PermissionMode, PermissionPolicy, Snapshot, legacy_agy_orchestrator_preset,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::{Haptic, prelude::*};
@@ -1075,7 +1074,7 @@ pub(crate) fn effective_acp_runtimes(raw: &AcpRuntimesState) -> AcpRuntimesState
 }
 
 pub(crate) fn normalize_effort_value(raw: &str) -> Option<&'static str> {
-    chat_state::normalize_effort_tier(raw)
+    chat_state::canonical_acp_effort_value(raw)
 }
 
 pub(crate) fn runtime_supports_orchestrator(rt_state: &AcpRuntimesState, agent: &str) -> bool {
@@ -1110,7 +1109,8 @@ pub(crate) fn is_orchestrator_mode(
 }
 
 /// Returns `(canonical_value, display_label)` effort options supported by `(agent, model)`,
-/// reusing the canonical desktop/settings `supported_efforts_for_acp_model` logic.
+/// reusing the canonical desktop/settings `supported_efforts_for_acp_model` logic while
+/// preserving `"Max"` display labels for `-max`-only models over canonical `"xhigh"` values.
 pub(crate) fn supported_effort_options_for_model(
     rt_state: &AcpRuntimesState,
     agent: &str,
@@ -1119,14 +1119,18 @@ pub(crate) fn supported_effort_options_for_model(
     let Some(rt) = rt_state.runtime(agent) else {
         return Vec::new();
     };
-    chat_state::supported_efforts_for_acp_model(rt, model)
-        .into_iter()
-        .filter_map(|raw| {
-            let canon = normalize_effort_value(&raw)?;
-            let label = chat_state::format_effort_label(canon);
-            Some((canon.to_owned(), label))
-        })
-        .collect()
+    let mut out: Vec<(String, String)> = Vec::new();
+    for raw in chat_state::supported_efforts_for_acp_model(rt, model) {
+        let Some(canon) = normalize_effort_value(&raw) else {
+            continue;
+        };
+        if out.iter().any(|(c, _)| c == canon) {
+            continue;
+        }
+        let label = chat_state::format_effort_label(&raw);
+        out.push((canon.to_owned(), label));
+    }
+    out
 }
 
 pub(crate) fn supported_effort_options_for_orchestrator_role(
@@ -1138,14 +1142,18 @@ pub(crate) fn supported_effort_options_for_orchestrator_role(
     let Some(rt) = rt_state.runtime(agent) else {
         return Vec::new();
     };
-    chat_state::supported_efforts_for_orchestrator_role(rt, is_planner, model)
-        .into_iter()
-        .filter_map(|raw| {
-            let canon = normalize_effort_value(&raw)?;
-            let label = chat_state::format_effort_label(canon);
-            Some((canon.to_owned(), label))
-        })
-        .collect()
+    let mut out: Vec<(String, String)> = Vec::new();
+    for raw in chat_state::supported_efforts_for_orchestrator_role(rt, is_planner, model) {
+        let Some(canon) = normalize_effort_value(&raw) else {
+            continue;
+        };
+        if out.iter().any(|(c, _)| c == canon) {
+            continue;
+        }
+        let label = chat_state::format_effort_label(&raw);
+        out.push((canon.to_owned(), label));
+    }
+    out
 }
 
 pub(crate) fn validated_effort_for_model(
@@ -2096,7 +2104,7 @@ fn searchable_model_dropdown_inner(
                                 if !q_trimmed.is_empty()
                                     && !exact_match
                                     && !(exclude_orchestrator
-                                        && is_orchestrator_model_id(q_trimmed))
+                                        && chat_state::is_any_orchestrator_model_id(q_trimmed))
                                 {
                                     let custom_id = q_trimmed.to_owned();
                                     let custom_label = format!("Use \"{custom_id}\"");
@@ -2277,7 +2285,7 @@ fn reconcile_mobile_form_for_runtimes(
     }
     let cur_model = model.get_untracked().trim().to_owned();
     if !cur_model.is_empty() {
-        if is_orchestrator_model_id(&cur_model) {
+        if chat_state::is_any_orchestrator_model_id(&cur_model) {
             if !runtime_supports_orchestrator(rt, &cur_agent) {
                 model.set(String::new());
                 planner_model.set(String::new());
