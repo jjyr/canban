@@ -54,6 +54,10 @@ pub const ACP_STATE_MACHINE_REQUIRED_COVERAGE: &[&str] = &[
     "acp_sm.triple_rapid_steer_zero_respawn",
     "acp_sm.slow_cancel_12s_zero_respawn",
     "acp_sm.cancel_timeout_reap_and_respawn",
+    "acp_sm.steer_atomic_slot_no_gap",
+    "acp_sm.steer_invalidate_no_starting_clobber",
+    "acp_sm.steer_prev_turn_panic_no_starting_clobber",
+    "acp_sm.clean_turn_guard_disarmed_back_to_back_send",
     "acp_sm.workflow_hook_inherited_on_steer",
     "acp_sm.delegation_hook_inherited_on_steer",
     "acp_sm.merge_batch_hook_inherited_on_steer",
@@ -69,6 +73,7 @@ pub const ACP_STATE_MACHINE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.acp_live_db_parity_checked",
     "oracle.acp_mcp_token_ownership_checked",
     "oracle.acp_failed_error_preserved_checked",
+    "oracle.acp_no_starting_clobber_checked",
 ];
 
 const WORKFLOW_STEER_YAML: &str = r#"schema: 14
@@ -335,6 +340,15 @@ pub fn run(seed: u64) -> Result<u64> {
             FP_ACP_NATIVE_STEER_REJECT,
             FailpointAction::FailOnce("reject native turn/steer".into()),
         );
+        world
+            .server(HOST)
+            .unwrap()
+            .failpoints()
+            .context("server failpoints missing")?
+            .arm(
+                "acp.steer.concurrent_competitor_after_cancel",
+                FailpointAction::FailOnce("probe native steer fallback slot atomicity".into()),
+            );
         acp.enqueue_turn(slow_turn("Codex reject base ", "never", 800));
         acp.enqueue_turn(fast_turn("Codex fallback steered reply."));
         let send_codex_fb = remote_call(
@@ -778,6 +792,305 @@ pub fn run(seed: u64) -> Result<u64> {
             "new replacement process MCP token must be valid"
         );
         world.hit("acp_sm.cancel_timeout_reap_and_respawn");
+        oracle.check_step_invariants(world)?;
+
+        // =========================================================================
+        // PHASE 1C: Steer State-Machine / ActiveTurnGuard / Starting-Clobber Races
+        // =========================================================================
+        let agy_spawns_1c = acp.process_spawn_count();
+        let server_fp = world
+            .server(HOST)
+            .unwrap()
+            .failpoints()
+            .cloned()
+            .context("server failpoints missing")?;
+
+        // 1C-1: Atomic steer slot reservation (ZERO `active_turns == None` gap while
+        // `session/cancel` is in flight) -> competing `try_acquire_active_turn` is rejected
+        // as busy and `chat.steer` completes on the exact same warm process with zero respawn.
+        acp.enqueue_turn(slow_turn("Atomic steer base ", "never", 800));
+        acp.enqueue_turn(fast_turn("Atomic steer completed with zero gap."));
+        let send_atomic = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": agy_thread_id,
+                "text": "Run turn before atomic steer probe",
+                "client_request_key": format!("sm-agy-atomic-send-{seed}"),
+            }),
+        )?;
+        let atomic_asst =
+            unqualified_entity_id(send_atomic["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &agy_thread_id)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == atomic_asst && combined_text(m).contains("Atomic steer base")))
+        })?;
+        server_fp.arm(
+            "acp.steer.concurrent_competitor_after_cancel",
+            FailpointAction::FailOnce("probe steer active_turns gap".into()),
+        );
+        let steer_atomic = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": agy_thread_id,
+                "text": "Steer with competing turn probe",
+                "client_request_key": format!("sm-agy-atomic-steer-{seed}"),
+            }),
+        )?;
+        let steer_atomic_asst =
+            unqualified_entity_id(steer_atomic["assistant_message_id"].as_str().unwrap())
+                .to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &agy_thread_id)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == steer_atomic_asst && m.status == ChatMessageStatus::Completed))
+        })?;
+        ensure!(
+            acp.process_spawn_count() == agy_spawns_1c,
+            "atomic steer must preserve warm process: before={agy_spawns_1c}, got={}",
+            acp.process_spawn_count()
+        );
+        ensure!(
+            world.server(HOST).unwrap().verify_mcp_token(&new_agy_token),
+            "warm process MCP token must survive atomic steer"
+        );
+        world.hit("acp_sm.steer_atomic_slot_no_gap");
+        oracle.check_step_invariants(world)?;
+
+        // 1C-2: Armed `ActiveTurnGuard::drop` racing across steer handoff while Turn 2 reuses
+        // the exact same `acp_session_id` in `AcpSessionState::Starting`:
+        //   (a) Turn 1 settles cleanly to `Idle` and panics right before `turn_guard.disarm()`.
+        //       Armed drop must NOT clobber Turn 2's `Starting` session; warm process reused!
+        //   (b) Turn 1 panics BEFORE `PromptSettled` while still owning `live_sessions`
+        //       (`CancellingPrompt`), firing `TurnGuardDropped` while Turn 2 awaits `cancel_rx`
+        //       with `S = Starting`. Turn 2 must NOT get clobbered to `Failed` and must recover.
+        let mut panic_after_turn = slow_turn("Panic after settle base ", "never", 800);
+        panic_after_turn.cancel_settle_delay_ms = 80;
+        acp.enqueue_turn(panic_after_turn);
+        acp.enqueue_turn(fast_turn("Turn 2 survived armed drop after settle."));
+        let send_pa = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": agy_thread_id,
+                "text": "Run turn before panic-after-settle",
+                "client_request_key": format!("sm-agy-pa-send-{seed}"),
+            }),
+        )?;
+        let pa_asst =
+            unqualified_entity_id(send_pa["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &agy_thread_id)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == pa_asst && combined_text(m).contains("Panic after settle base")))
+        })?;
+        server_fp.arm(
+            "acp.turn.panic_after_cancel_settle",
+            FailpointAction::FailOnce("inject armed ActiveTurnGuard drop after settle".into()),
+        );
+        let steer_pa = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": agy_thread_id,
+                "text": "Steer into panic-after-settle",
+                "client_request_key": format!("sm-agy-pa-steer-{seed}"),
+            }),
+        )?;
+        let steer_pa_asst =
+            unqualified_entity_id(steer_pa["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &agy_thread_id)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == steer_pa_asst && m.status == ChatMessageStatus::Completed))
+        })?;
+        ensure!(
+            acp.process_spawn_count() == agy_spawns_1c,
+            "armed drop after clean settle must keep warm process alive: before={agy_spawns_1c}, got={}",
+            acp.process_spawn_count()
+        );
+
+        let mut panic_before_turn = slow_turn("Panic before settle base ", "never", 800);
+        panic_before_turn.cancel_settle_delay_ms = 80;
+        acp.enqueue_turn(panic_before_turn);
+        acp.enqueue_turn(fast_turn("Turn 2 survived TurnGuardDropped before settle."));
+        let send_pb = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": agy_thread_id,
+                "text": "Run turn before panic-before-settle",
+                "client_request_key": format!("sm-agy-pb-send-{seed}"),
+            }),
+        )?;
+        let pb_asst =
+            unqualified_entity_id(send_pb["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &agy_thread_id)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == pb_asst && combined_text(m).contains("Panic before settle base")))
+        })?;
+        server_fp.arm(
+            "acp.turn.panic_before_cancel_settle",
+            FailpointAction::FailOnce("inject TurnGuardDropped before cancel settle".into()),
+        );
+        let steer_pb = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": agy_thread_id,
+                "text": "Steer into panic-before-settle",
+                "client_request_key": format!("sm-agy-pb-steer-{seed}"),
+            }),
+        )?;
+        let steer_pb_asst =
+            unqualified_entity_id(steer_pb["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(10_000, |w| {
+            let msgs = list_messages(w, &agy_thread_id)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == steer_pb_asst && m.status == ChatMessageStatus::Completed))
+        })?;
+        ensure!(
+            acp.process_spawn_count() == agy_spawns_1c + 1,
+            "TurnGuardDropped before settle should evict old process and respawn exactly 1: expected={}, got={}",
+            agy_spawns_1c + 1,
+            acp.process_spawn_count()
+        );
+        world.hit("acp_sm.steer_prev_turn_panic_no_starting_clobber");
+        oracle.check_step_invariants(world)?;
+
+        // 1C-3: Clean `ActiveTurnGuard::disarm()` on normal completion -> immediate back-to-back
+        // `chat.send` succeeds on the warm process even while Turn 1's task has not yet dropped
+        // its disarmed guard (zero busy failure, zero respawn, zero `Starting` clobber).
+        let agy_spawns_disarm = acp.process_spawn_count();
+        server_fp.arm(
+            "acp.turn.delay_after_disarm",
+            FailpointAction::FailOnce("delay task exit after disarm".into()),
+        );
+        acp.enqueue_turn(fast_turn("Clean turn 1 before immediate send."));
+        acp.enqueue_turn(fast_turn("Back-to-back turn 2 succeeded."));
+        let send_d1 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": agy_thread_id,
+                "text": "Clean turn 1",
+                "client_request_key": format!("sm-agy-disarm1-{seed}"),
+            }),
+        )?;
+        let d1_asst =
+            unqualified_entity_id(send_d1["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &agy_thread_id)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == d1_asst && m.status == ChatMessageStatus::Completed))
+        })?;
+        // Turn 1's task is still sleeping 300ms in `acp.turn.delay_after_disarm`; immediately
+        // launch a non-steer `chat.send` reusing the exact same `acp_session_id` (`Starting`).
+        let send_d2 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": agy_thread_id,
+                "text": "Immediate back-to-back send while turn 1 guard still alive",
+                "client_request_key": format!("sm-agy-disarm2-{seed}"),
+            }),
+        )?;
+        let d2_asst =
+            unqualified_entity_id(send_d2["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &agy_thread_id)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == d2_asst && m.status == ChatMessageStatus::Completed))
+        })?;
+        ensure!(
+            acp.process_spawn_count() == agy_spawns_disarm,
+            "back-to-back send after clean disarm must reuse warm process: expected={agy_spawns_disarm}, got={}",
+            acp.process_spawn_count()
+        );
+        world.hit("acp_sm.clean_turn_guard_disarmed_back_to_back_send");
+        oracle.check_step_invariants(world)?;
+
+        // 1C-4: Single-threaded natural repro (ZERO failpoints) of `UpdateSessionState`
+        // `clear_provider_session_id: true` vs Turn 2 `Starting`:
+        // Turn 1 is `RunningPrompt` on `S` -> `chat.steer` reuses `S` (`Starting`) and awaits
+        // `cancel_rx` -> `bot.update` invalidates `live_sessions` -> Turn 1 settles with
+        // `invalidated: true` and emits `UpdateSessionState(S, Closed, clear_provider_session_id: true)`.
+        // `UpdateSessionState` MUST NOT clobber Turn 2's `Starting` row!
+        let mut inv_turn = slow_turn("Invalidate steer base ", "never", 800);
+        inv_turn.cancel_settle_delay_ms = 200;
+        acp.enqueue_turn(inv_turn);
+        acp.enqueue_turn(fast_turn(
+            "Turn 2 completed despite mid-steer bot invalidation.",
+        ));
+        let send_inv = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": agy_thread_id,
+                "text": "Run turn before mid-steer bot.update invalidation",
+                "client_request_key": format!("sm-agy-inv-send-{seed}"),
+            }),
+        )?;
+        let inv_asst =
+            unqualified_entity_id(send_inv["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &agy_thread_id)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == inv_asst && combined_text(m).contains("Invalidate steer base")))
+        })?;
+        let steer_inv = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": agy_thread_id,
+                "text": "Steer right before bot.update invalidation",
+                "client_request_key": format!("sm-agy-inv-steer-{seed}"),
+            }),
+        )?;
+        let steer_inv_asst =
+            unqualified_entity_id(steer_inv["assistant_message_id"].as_str().unwrap()).to_owned();
+        // Mutate the bot's role_instruction while Turn 1 is still in `CancellingPrompt` and
+        // Turn 2 is waiting on `cancel_rx` with `S = Starting`.
+        let _ = remote_call(
+            world,
+            "bot.update",
+            json!({
+                "bot_id": agy_bot_id,
+                "role_instruction": "Updated instruction mid-steer to trigger invalidation",
+            }),
+        )?;
+        world.wait_until(10_000, |w| {
+            let msgs = list_messages(w, &agy_thread_id)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == steer_inv_asst && m.status != ChatMessageStatus::Streaming))
+        })?;
+        let inv_msg = list_messages(world, &agy_thread_id)?
+            .into_iter()
+            .find(|m| m.id == steer_inv_asst)
+            .context("steer_inv message missing")?;
+        ensure!(
+            inv_msg.status == ChatMessageStatus::Completed
+                && combined_text(&inv_msg)
+                    .contains("Turn 2 completed despite mid-steer bot invalidation."),
+            "steer_inv turn failed or had unexpected text: status={:?}, text={:?}, session={:?}",
+            inv_msg.status,
+            combined_text(&inv_msg),
+            latest_session_for_thread(world, &agy_raw_tid)?
+        );
+        world.hit("acp_sm.steer_invalidate_no_starting_clobber");
         oracle.check_step_invariants(world)?;
 
         // =========================================================================

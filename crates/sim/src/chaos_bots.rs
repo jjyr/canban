@@ -3023,6 +3023,16 @@ pub fn execute_bot_chaos_op(
                                     "chaos cancel jsonrpc err".into(),
                                 ),
                             );
+                            if let Some(srv_fp) =
+                                world.server(&host).and_then(|s| s.failpoints().cloned())
+                            {
+                                srv_fp.arm(
+                                    "acp.steer.concurrent_competitor_after_cancel",
+                                    canban_types::FailpointAction::FailOnce(
+                                        "chaos steer slot atomicity".into(),
+                                    ),
+                                );
+                            }
                             let steer_ok = matches!(
                                 world.client_call(
                                     "chat.steer",
@@ -3040,6 +3050,11 @@ pub fn execute_bot_chaos_op(
                                 executed = true;
                             } else {
                                 fp.disarm(FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR);
+                                if let Some(srv_fp) =
+                                    world.server(&host).and_then(|s| s.failpoints().cloned())
+                                {
+                                    srv_fp.disarm("acp.steer.concurrent_competitor_after_cancel");
+                                }
                             }
                         }
                     }

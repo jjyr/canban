@@ -888,8 +888,43 @@ impl AppServer {
             }
         }
 
+        struct InheritedHooksGuard<'a> {
+            server: &'a AppServer,
+            hooks: Option<crate::acp_runtime::InheritedTurnHooks>,
+        }
+        impl Drop for InheritedHooksGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(hooks) = self.hooks.take()
+                    && !hooks.is_empty()
+                {
+                    self.server.fire_inherited_hooks_interrupted(hooks);
+                }
+            }
+        }
+
+        struct TurnSlotGuard<'a> {
+            server: &'a AppServer,
+            thread_id: String,
+            armed: bool,
+        }
+        impl Drop for TurnSlotGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.server
+                        .acp_runtime
+                        .release_active_turn(&self.thread_id, "");
+                }
+            }
+        }
+
         let mut cancelled_previous = false;
-        let mut inherited_hooks = crate::acp_runtime::InheritedTurnHooks::default();
+        let mut hooks_guard = InheritedHooksGuard {
+            server: self,
+            hooks: None,
+        };
+        let mut slot_guard: Option<TurnSlotGuard<'_>> = None;
+        let mut cancel_token = None;
+
         if steer {
             if let Some(th) = self
                 .store
@@ -904,47 +939,51 @@ impl AppServer {
                     th.id
                 );
             }
-            let cancel_mode = if trigger_turn && spawn_ctx.is_some() {
-                crate::acp_runtime::CancelMode::Steer
-            } else {
-                crate::acp_runtime::CancelMode::Cancel
-            };
-            let (was_cancelled, hooks) =
-                self.cancel_acp_turn_inner_mode(&thread_id, cancel_mode)?;
-            cancelled_previous = was_cancelled;
-            inherited_hooks = hooks;
-        }
-
-        struct InheritedHooksGuard<'a> {
-            server: &'a AppServer,
-            hooks: Option<crate::acp_runtime::InheritedTurnHooks>,
-        }
-        impl Drop for InheritedHooksGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(hooks) = self.hooks.take()
-                    && !hooks.is_empty()
-                {
-                    self.server.fire_inherited_hooks_interrupted(hooks);
-                }
-            }
-        }
-        let mut hooks_guard = InheritedHooksGuard {
-            server: self,
-            hooks: (!inherited_hooks.is_empty()).then_some(inherited_hooks),
-        };
-
-        struct TurnSlotGuard<'a> {
-            server: &'a AppServer,
-            thread_id: String,
-            armed: bool,
-        }
-        impl Drop for TurnSlotGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.server
+            if trigger_turn && spawn_ctx.is_some() {
+                // Ensure any card worktree exists BEFORE cancelling Turn 1 so the steer handoff
+                // never stalls or opens a window before Turn 2 prepares.
+                self.ensure_card_worktree_for_thread(&thread_id, cwd_override.as_deref());
+                let (was_cancelled, hooks, token) = self.cancel_acp_turn_and_reserve_steer(
+                    &thread_id,
+                    bot_override
+                        .as_deref()
+                        .map(|b| crate::bots::canonical_bot_id(b).to_owned()),
+                )?;
+                cancelled_previous = was_cancelled;
+                hooks_guard.hooks = (!hooks.is_empty()).then_some(hooks);
+                slot_guard = Some(TurnSlotGuard {
+                    server: self,
+                    thread_id: thread_id.clone(),
+                    armed: true,
+                });
+                cancel_token = Some(token);
+                // Injectable DST concurrency seam: simulates a competing turn attempting to
+                // acquire `active_turns[thread_id]` immediately after steer cancel. With atomic
+                // steer slot reservation, the competitor is cleanly rejected as busy.
+                if self
+                    .check_failpoint("acp.steer.concurrent_competitor_after_cancel")
+                    .is_err()
+                    && self
                         .acp_runtime
-                        .release_active_turn(&self.thread_id, "");
+                        .try_acquire_active_turn(&thread_id, None, Vec::new(), None, None, None)
+                        .is_ok()
+                {
+                    let _competitor_cleanup = TurnSlotGuard {
+                        server: self,
+                        thread_id: thread_id.clone(),
+                        armed: true,
+                    };
+                    anyhow::bail!(
+                        "Thread '{thread_id}' is busy (concurrent turn stole steer slot)"
+                    );
                 }
+            } else {
+                let (was_cancelled, hooks) = self.cancel_acp_turn_inner_mode(
+                    &thread_id,
+                    crate::acp_runtime::CancelMode::Cancel,
+                )?;
+                cancelled_previous = was_cancelled;
+                hooks_guard.hooks = (!hooks.is_empty()).then_some(hooks);
             }
         }
 
@@ -979,8 +1018,7 @@ impl AppServer {
             .map(|h| h.delegation_chain.clone())
             .unwrap_or_default();
 
-        let mut slot_guard: Option<TurnSlotGuard<'_>> = None;
-        let cancel_token = if spawn_ctx.is_some() {
+        if cancel_token.is_none() && spawn_ctx.is_some() {
             self.ensure_card_worktree_for_thread(&thread_id, cwd_override.as_deref());
             let token = self.acp_runtime.try_acquire_active_turn(
                 &thread_id,
@@ -997,10 +1035,8 @@ impl AppServer {
                 thread_id: thread_id.clone(),
                 armed: true,
             });
-            Some(token)
-        } else {
-            None
-        };
+            cancel_token = Some(token);
+        }
 
         let now_ms = self.now_ms();
         let config = self.config();

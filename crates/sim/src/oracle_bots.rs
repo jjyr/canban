@@ -175,6 +175,15 @@ pub(crate) fn check_bots_invariants_cached(
             world.hit("oracle.acp_mcp_token_ownership_checked");
         }
         for sess in &snap.acp_sessions {
+            ensure!(
+                !sess.last_error.as_deref().is_some_and(|e| {
+                    e.contains("ACP session state changed unexpectedly before turn started")
+                }),
+                "[{host_name}] ACP STARTING-CLOBBER INVARIANT VIOLATION: session '{}' failed with unexpected state change error: {:?}",
+                sess.id,
+                sess.last_error
+            );
+            world.hit("oracle.acp_no_starting_clobber_checked");
             if sess.state == canban_bots::AcpSessionState::Failed {
                 ensure!(
                     sess.last_error
@@ -330,6 +339,18 @@ pub(crate) fn check_bots_invariants_cached(
                 thread.id == canban_bots::MAIN_THREAD_ID || thread.id.starts_with("thread:bot:");
             let mut saw_completed_non_user = false;
             for msg in &messages {
+                for part in &msg.parts {
+                    if let ChatContentPart::Text { text } = part {
+                        ensure!(
+                            !text.contains(
+                                "ACP session state changed unexpectedly before turn started"
+                            ),
+                            "[{host_name}] ACP STARTING-CLOBBER MESSAGE VIOLATION: message '{}' in thread '{}' contains Starting-clobber error text",
+                            msg.id,
+                            thread.id
+                        );
+                    }
+                }
                 if msg.sender_kind != ChatSenderKind::User
                     && msg.status == ChatMessageStatus::Completed
                 {

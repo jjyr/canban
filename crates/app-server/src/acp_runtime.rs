@@ -660,27 +660,41 @@ struct ActiveTurnContext {
 
 /// Drop guard that releases an active per-thread turn reservation and ensures any unconsumed
 /// [`DelegationWriteback`], [`WorkflowTurnHook`], [`MergeBatchTurnHook`], or still-streaming
-/// `ChatMessage` / active `AcpSessionRecord` is finalized if the spawned task panics or is aborted.
+/// `ChatMessage` / active `AcpSessionRecord` is finalized if the spawned task panics, is aborted,
+/// exits on graceful server stop, or fails abnormally.
 struct ActiveTurnGuard {
     server: Arc<AppServer>,
     thread_id: String,
     assistant_msg_id: String,
     acp_session_id: String,
+    disarmed: bool,
+}
+
+impl ActiveTurnGuard {
+    /// Marks the turn as cleanly settled and releases its active-turn reservation immediately
+    /// so back-to-back turns can proceed without racing abnormal drop cleanup.
+    fn disarm(&mut self) {
+        self.disarmed = true;
+        self.server
+            .acp_runtime
+            .release_active_turn(&self.thread_id, &self.assistant_msg_id);
+        if let Ok(mut folded) = self.server.acp_runtime.folded_swarm_tool_calls.lock() {
+            folded.remove(&self.assistant_msg_id);
+        }
+    }
 }
 
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
-        self.server
-            .acp_runtime
-            .release_active_turn(&self.thread_id, &self.assistant_msg_id);
-        let superseded_by_newer_turn = self
-            .server
-            .acp_runtime
-            .active_turns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&self.thread_id)
-            .is_some_and(|c| c.assistant_msg_id != self.assistant_msg_id);
+        if self.disarmed {
+            self.server
+                .acp_runtime
+                .release_active_turn(&self.thread_id, &self.assistant_msg_id);
+            if let Ok(mut folded) = self.server.acp_runtime.folded_swarm_tool_calls.lock() {
+                folded.remove(&self.assistant_msg_id);
+            }
+            return;
+        }
         let abrupt_crash = self
             .server
             .sim_abrupt_crash
@@ -690,9 +704,9 @@ impl Drop for ActiveTurnGuard {
         let can_lock_store = !unwinding || self.server.store.try_lock().is_ok();
         if !abrupt_crash {
             // If this turn still owns `live_sessions[thread_id]` on drop, `drive_acp_turn`
-            // exited abnormally (panic, abort, or unhandled error) without settling cleanly.
-            // Route through the state machine (`TurnGuardDropped`) to evict, signal waiting
-            // steer/send, revoke the process-scoped MCP token, and converge DB/hooks.
+            // exited abnormally (panic, abort, unhandled error, or graceful stop) without
+            // settling cleanly. Route through the state machine (`TurnGuardDropped`) to evict,
+            // signal waiting steer/send, revoke the process-scoped MCP token, and converge DB/hooks.
             let evicted_live = if let Ok(mut live_map) =
                 self.server.acp_runtime.live_sessions.lock()
                 && live_map.get(&self.thread_id).is_some_and(|e| {
@@ -729,42 +743,28 @@ impl Drop for ActiveTurnGuard {
             if let Ok(mut folded) = self.server.acp_runtime.folded_swarm_tool_calls.lock() {
                 folded.remove(&self.assistant_msg_id);
             }
-            if !superseded_by_newer_turn
-                && let Ok(mut perms) = self.server.acp_runtime.pending_permissions.lock()
-            {
-                perms.retain(|_, v| v.acp_session_id != self.acp_session_id);
-            }
-            let needs_db_cleanup = if can_lock_store {
-                let guard = if unwinding {
-                    self.server.store.try_lock().ok()
+            // Cancel and remove only pending permissions bound strictly to this turn's
+            // `assistant_msg_id` so a newer turn reusing `acp_session_id` is never disturbed.
+            let cancelled_responders: Vec<Arc<PermissionResponder>> =
+                if let Ok(mut perms) = self.server.acp_runtime.pending_permissions.lock() {
+                    let mut out = Vec::new();
+                    perms.retain(|_, v| {
+                        if v.message_id == self.assistant_msg_id {
+                            out.push(Arc::clone(&v.responder));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    out
                 } else {
-                    self.server.store.lock().ok()
+                    Vec::new()
                 };
-                guard.is_some_and(|store| {
-                    let db = store.db();
-                    let msg_streaming = db
-                        .get_chat_message(&self.assistant_msg_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|m| m.status == ChatMessageStatus::Streaming);
-                    let sess_active = !superseded_by_newer_turn
-                        && db
-                            .get_acp_session(&self.acp_session_id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|s| s.state.is_active());
-                    msg_streaming || sess_active
-                })
-            } else {
-                false
-            };
-            if needs_db_cleanup {
-                // On graceful shutdown, keep `channel_pending_reply:{msg_id}` intact so
-                // `notify_interrupted_channel_replies()` delivers the restart notice on boot.
-                if !graceful_stop {
-                    self.server
-                        .clear_pending_channel_reply_target(&self.assistant_msg_id);
-                }
+            if !cancelled_responders.is_empty() {
+                self.server
+                    .cancel_permission_responders(cancelled_responders);
+            }
+            if can_lock_store {
                 let now_ms = self.server.now_ms();
                 let (final_msg_status, final_sess_state, err_reason) = if graceful_stop {
                     (
@@ -779,12 +779,27 @@ impl Drop for ActiveTurnGuard {
                         "ACP turn terminated unexpectedly",
                     )
                 };
-                let store_guard = if unwinding {
+                let mut store_guard = if unwinding {
                     self.server.store.try_lock().ok()
                 } else {
                     self.server.store.lock().ok()
                 };
-                let cleanup_res = store_guard.and_then(|mut store| {
+                let cleanup_res = store_guard.as_mut().and_then(|store| {
+                    let msg_streaming = store
+                        .db()
+                        .get_chat_message(&self.assistant_msg_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|m| m.status == ChatMessageStatus::Streaming);
+                    if !msg_streaming {
+                        return None;
+                    }
+                    // Re-check turn ownership INSIDE `store.lock()` (strict lock order:
+                    // `store -> active_turns -> live_sessions`) so a concurrently prepared
+                    // newer turn reusing `acp_session_id` (`Starting`) can never be clobbered.
+                    let superseded_now = self
+                        .server
+                        .is_turn_superseded(&self.thread_id, &self.assistant_msg_id);
                     store
                         .write_topic("chat", |db| {
                             let mut finalized_msg = None;
@@ -803,7 +818,8 @@ impl Drop for ActiveTurnGuard {
                                 db.update_chat_message(&msg)?;
                                 finalized_msg = Some(msg);
                             }
-                            if !superseded_by_newer_turn
+                            if !superseded_now
+                                && finalized_msg.is_some()
                                 && let Some(mut sess) = db.get_acp_session(&self.acp_session_id)?
                                 && sess.state.is_active()
                             {
@@ -814,16 +830,17 @@ impl Drop for ActiveTurnGuard {
                                 sess.updated_at = now_ms;
                                 db.save_acp_session(&sess)?;
                             }
-                            let (orch_count, orch_msgs) = if !superseded_by_newer_turn {
-                                db.reconcile_orchestration_for_thread(
-                                    &self.thread_id,
-                                    Some(&self.acp_session_id),
-                                    now_ms,
-                                    err_reason,
-                                )?
-                            } else {
-                                (0, Vec::new())
-                            };
+                            let (orch_count, orch_msgs) =
+                                if !superseded_now && finalized_msg.is_some() {
+                                    db.reconcile_orchestration_for_thread(
+                                        &self.thread_id,
+                                        Some(&self.acp_session_id),
+                                        now_ms,
+                                        err_reason,
+                                    )?
+                                } else {
+                                    (0, Vec::new())
+                                };
                             let _ = db.supersede_orphaned_permission_actions(now_ms)?;
                             if let Some(ref mut msg) = finalized_msg
                                 && let Some(refreshed) = db.get_chat_message(&msg.id)?
@@ -834,7 +851,14 @@ impl Drop for ActiveTurnGuard {
                         })
                         .ok()
                 });
+                drop(store_guard);
                 if let Some((finalized_msg, orch_count, orch_msgs)) = cleanup_res {
+                    // On graceful shutdown, keep `channel_pending_reply:{msg_id}` intact so
+                    // `notify_interrupted_channel_replies()` delivers the restart notice on boot.
+                    if !graceful_stop {
+                        self.server
+                            .clear_pending_channel_reply_target(&self.assistant_msg_id);
+                    }
                     if let Some(ref msg) = finalized_msg {
                         self.server.emit_chat_delta(&self.thread_id, msg);
                     }
@@ -914,6 +938,10 @@ impl Drop for ActiveTurnGuard {
                 true,
             );
         }
+        // Release `active_turns[thread_id]` last so no newer turn can race in mid-cleanup.
+        self.server
+            .acp_runtime
+            .release_active_turn(&self.thread_id, &self.assistant_msg_id);
     }
 }
 
@@ -3284,10 +3312,11 @@ impl AppServer {
             thread_id: canonical_tid,
             assistant_msg_id: assistant_msg_id.clone(),
             acp_session_id: acp_session_id.clone(),
+            disarmed: false,
         };
         handle.spawn(async move {
-            let _turn_guard = guard;
-            if let Err(err) = server
+            let mut turn_guard = guard;
+            let res = server
                 .drive_acp_turn(
                     req,
                     msg_id_for_task.clone(),
@@ -3301,9 +3330,40 @@ impl AppServer {
                     compacted_ctx,
                     cancel,
                 )
-                .await
-            {
-                server.mark_acp_turn_failed(&msg_id_for_task, &acp_session_id, &err.to_string());
+                .await;
+            match res {
+                Ok(()) => {
+                    // Injectable DST fault seam: simulate an unexpected task panic right
+                    // after `drive_acp_turn` settles cleanly, before `ActiveTurnGuard` is
+                    // disarmed, verifying that an armed drop never clobbers a newer turn.
+                    if server
+                        .check_failpoint("acp.turn.panic_after_cancel_settle")
+                        .is_err()
+                    {
+                        panic!("DST injected panic after ACP turn settle before guard disarm");
+                    }
+                    // Preserve canonical graceful-shutdown (`self.stopped()`) and simulated
+                    // abrupt-crash drop semantics; disarm on clean non-shutdown completion.
+                    if !server.stopped() && !server.sim_abrupt_crash.load(Ordering::SeqCst) {
+                        turn_guard.disarm();
+                        // Injectable DST scheduling seam: keep the task alive briefly after
+                        // disarming so a back-to-back `chat.send` can start on the reused
+                        // session before `turn_guard` drops.
+                        if server
+                            .check_failpoint("acp.turn.delay_after_disarm")
+                            .is_err()
+                        {
+                            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        }
+                    }
+                }
+                Err(err) => {
+                    server.mark_acp_turn_failed(
+                        &msg_id_for_task,
+                        &acp_session_id,
+                        &err.to_string(),
+                    );
+                }
             }
         });
         assistant_msg_id
@@ -3321,6 +3381,8 @@ impl AppServer {
             return Ok(None);
         };
         let canonical_tid = bots::canonical_thread_id(&req.thread_id).to_owned();
+        let thread_lock = self.acp_runtime.thread_lock(&canonical_tid);
+        let _thread_guard = thread_lock.lock().unwrap();
         let cancel = self.acp_runtime.try_acquire_active_turn(
             &canonical_tid,
             req.bot_id
@@ -3331,13 +3393,27 @@ impl AppServer {
             req.workflow_step_key.clone(),
             req.card_id.clone(),
         )?;
-        let prepared = match self.prepare_acp_turn(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                self.acp_runtime.release_active_turn(&canonical_tid, "");
-                return Err(err);
+        struct SlotReleaseGuard<'a> {
+            server: &'a AppServer,
+            thread_id: String,
+            armed: bool,
+        }
+        impl Drop for SlotReleaseGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.server
+                        .acp_runtime
+                        .release_active_turn(&self.thread_id, "");
+                }
             }
+        }
+        let mut slot_guard = SlotReleaseGuard {
+            server: self,
+            thread_id: canonical_tid.clone(),
+            armed: true,
         };
+        let prepared = self.prepare_acp_turn(&req)?;
+        slot_guard.armed = false;
         let assistant_msg_id = self.spawn_prepared_acp_turn(
             handle,
             req,
@@ -3353,25 +3429,8 @@ impl AppServer {
     /// and deterministic in-process verification).
     pub async fn run_acp_turn(self: &Arc<Self>, req: AcpTurnRequest) -> Result<ChatMessage> {
         let canonical_tid = bots::canonical_thread_id(&req.thread_id).to_owned();
-        let cancel = self.acp_runtime.try_acquire_active_turn(
-            &canonical_tid,
-            req.bot_id
-                .as_deref()
-                .map(|b| bots::canonical_bot_id(b).to_owned()),
-            Vec::new(),
-            req.workflow_run_id.clone(),
-            req.workflow_step_key.clone(),
-            req.card_id.clone(),
-        )?;
-        let prepared = match self.prepare_acp_turn(&req) {
-            Ok(val) => val,
-            Err(err) => {
-                self.acp_runtime.release_active_turn(&canonical_tid, "");
-                return Err(err);
-            }
-        };
-        let PreparedAcpTurn {
-            assistant_msg,
+        let (
+            assistant_msg_id,
             acp_session_id,
             backend_kind,
             profile_id,
@@ -3380,43 +3439,104 @@ impl AppServer {
             thread,
             prev_session,
             compacted_ctx,
-        } = prepared;
-        let assistant_msg_id = assistant_msg.id.clone();
-        self.emit_chat_delta(&thread.id, &assistant_msg);
-        self.acp_runtime.bind_active_turn_message(
-            &canonical_tid,
-            &assistant_msg_id,
-            bot_opt.as_ref().map(|b| b.id.clone()),
-        );
-        if let (Some(wf_run_id), Some(wf_step_key)) =
-            (req.workflow_run_id.clone(), req.workflow_step_key.clone())
-        {
-            self.acp_runtime.register_workflow_hook(
-                assistant_msg_id.clone(),
-                WorkflowTurnHook {
-                    workflow_run_id: wf_run_id,
-                    workflow_step_key: wf_step_key,
-                    visit: req.workflow_visit,
-                    card_id: req.card_id.clone(),
-                    bot_id: bot_opt
-                        .as_ref()
-                        .map(|b| b.id.clone())
-                        .or_else(|| req.bot_id.clone()),
-                    thread_id: thread.id.clone(),
-                },
+            cancel,
+            mut turn_guard,
+        ) = {
+            let thread_lock = self.acp_runtime.thread_lock(&canonical_tid);
+            let _thread_guard = thread_lock.lock().unwrap();
+            let cancel = self.acp_runtime.try_acquire_active_turn(
+                &canonical_tid,
+                req.bot_id
+                    .as_deref()
+                    .map(|b| bots::canonical_bot_id(b).to_owned()),
+                Vec::new(),
+                req.workflow_run_id.clone(),
+                req.workflow_step_key.clone(),
+                req.card_id.clone(),
+            )?;
+            struct SlotReleaseGuard<'a> {
+                server: &'a AppServer,
+                thread_id: String,
+                armed: bool,
+            }
+            impl Drop for SlotReleaseGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        self.server
+                            .acp_runtime
+                            .release_active_turn(&self.thread_id, "");
+                    }
+                }
+            }
+            let mut slot_guard = SlotReleaseGuard {
+                server: self,
+                thread_id: canonical_tid.clone(),
+                armed: true,
+            };
+            let prepared = self.prepare_acp_turn(&req)?;
+            slot_guard.armed = false;
+            let PreparedAcpTurn {
+                assistant_msg,
+                acp_session_id,
+                backend_kind,
+                profile_id,
+                cwd,
+                bot_opt,
+                thread,
+                prev_session,
+                compacted_ctx,
+            } = prepared;
+            let assistant_msg_id = assistant_msg.id.clone();
+            self.emit_chat_delta(&thread.id, &assistant_msg);
+            self.acp_runtime.bind_active_turn_message(
+                &canonical_tid,
+                &assistant_msg_id,
+                bot_opt.as_ref().map(|b| b.id.clone()),
             );
-        }
-        if let Some(batch_id) = req.merge_batch_id.clone() {
-            self.acp_runtime.register_merge_batch_hook(
-                assistant_msg_id.clone(),
-                MergeBatchTurnHook { batch_id },
-            );
-        }
-        let _turn_guard = ActiveTurnGuard {
-            server: Arc::clone(self),
-            thread_id: canonical_tid,
-            assistant_msg_id: assistant_msg_id.clone(),
-            acp_session_id: acp_session_id.clone(),
+            if let (Some(wf_run_id), Some(wf_step_key)) =
+                (req.workflow_run_id.clone(), req.workflow_step_key.clone())
+            {
+                self.acp_runtime.register_workflow_hook(
+                    assistant_msg_id.clone(),
+                    WorkflowTurnHook {
+                        workflow_run_id: wf_run_id,
+                        workflow_step_key: wf_step_key,
+                        visit: req.workflow_visit,
+                        card_id: req.card_id.clone(),
+                        bot_id: bot_opt
+                            .as_ref()
+                            .map(|b| b.id.clone())
+                            .or_else(|| req.bot_id.clone()),
+                        thread_id: thread.id.clone(),
+                    },
+                );
+            }
+            if let Some(batch_id) = req.merge_batch_id.clone() {
+                self.acp_runtime.register_merge_batch_hook(
+                    assistant_msg_id.clone(),
+                    MergeBatchTurnHook { batch_id },
+                );
+            }
+            let turn_guard = ActiveTurnGuard {
+                server: Arc::clone(self),
+                thread_id: canonical_tid,
+                assistant_msg_id: assistant_msg_id.clone(),
+                acp_session_id: acp_session_id.clone(),
+                disarmed: false,
+            };
+            (
+                assistant_msg_id,
+                acp_session_id,
+                backend_kind,
+                profile_id,
+                cwd,
+                bot_opt,
+                thread,
+                prev_session,
+                compacted_ctx,
+                cancel,
+                turn_guard,
+            )
         };
         if let Err(err) = self
             .drive_acp_turn(
@@ -3436,6 +3556,9 @@ impl AppServer {
         {
             self.mark_acp_turn_failed(&assistant_msg_id, &acp_session_id, &err.to_string());
             return Err(err);
+        }
+        if !self.stopped() && !self.sim_abrupt_crash.load(Ordering::SeqCst) {
+            turn_guard.disarm();
         }
         let store = self.store.lock().unwrap();
         store
@@ -5009,6 +5132,16 @@ impl AppServer {
         };
 
         if let Some(was_cancelled) = settled_cancelled {
+            // Injectable DST fault seam: simulate an unexpected task panic while still owning
+            // `live_sessions[thread_id]` in `CancellingPrompt`, exercising armed
+            // `ActiveTurnGuard::drop` -> `TurnGuardDropped` while a steered Turn 2 is `Starting`.
+            if was_cancelled
+                && self
+                    .check_failpoint("acp.turn.panic_before_cancel_settle")
+                    .is_err()
+            {
+                panic!("DST injected panic before ACP cancel settle");
+            }
             // Flush all trailing buffered frames from the wire reader onto `assistant_msg_id`
             // and hold Idle transitions until `finalize_acp_turn` + state transition finish.
             let (flushed_tx, flushed_rx) = tokio::sync::oneshot::channel();
@@ -5674,6 +5807,13 @@ impl AppServer {
         mut live_opt: Option<&mut LiveAcpSession>,
         effects: Vec<AgentEffect>,
     ) {
+        // Identify the specific message owned by this transition (if any) so stale/evicted
+        // turn teardown never cancels pending permissions belonging to a newer active turn.
+        let scoped_msg_id = effects.iter().find_map(|eff| match eff {
+            AgentEffect::FinalizeActiveTurn { msg_id, .. }
+            | AgentEffect::FinalizeAsyncMessage { msg_id, .. } => Some(msg_id.clone()),
+            _ => None,
+        });
         for effect in effects {
             match effect {
                 AgentEffect::SendCancel => {
@@ -5732,7 +5872,17 @@ impl AppServer {
                 AgentEffect::CancelPendingPermissions {
                     session_id: acp_session_id,
                 } => {
+                    // Strict lock order: `active_turns -> pending_permissions`.
                     let cancelled_responders: Vec<Arc<PermissionResponder>> = {
+                        let active = self
+                            .acp_runtime
+                            .active_turns
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let active_owner_msg_id = active
+                            .get(thread_id)
+                            .map(|c| c.assistant_msg_id.as_str())
+                            .filter(|mid| !mid.is_empty());
                         let mut perms = self
                             .acp_runtime
                             .pending_permissions
@@ -5740,7 +5890,18 @@ impl AppServer {
                             .unwrap_or_else(|e| e.into_inner());
                         let mut out = Vec::new();
                         perms.retain(|_, v| {
-                            if v.acp_session_id == acp_session_id || v.thread_id == thread_id {
+                            let owned_by_this =
+                                scoped_msg_id.as_deref() == Some(v.message_id.as_str());
+                            let owned_by_newer = active_owner_msg_id
+                                .is_some_and(|mid| v.message_id == mid)
+                                && !owned_by_this;
+                            if owned_by_newer {
+                                return true;
+                            }
+                            let matches_target = owned_by_this
+                                || v.acp_session_id == acp_session_id
+                                || (live_opt.is_none() && v.thread_id == thread_id);
+                            if matches_target {
                                 out.push(Arc::clone(&v.responder));
                                 false
                             } else {
@@ -5799,11 +5960,14 @@ impl AppServer {
                         if let Some(mut sess) = db.get_acp_session(&acp_session_id)? {
                             let should_update = match state {
                                 AcpSessionState::Closed => {
-                                    clear_provider_session_id
-                                        || (sess.state != AcpSessionState::Starting
-                                            && sess.state != AcpSessionState::Closed)
+                                    sess.state != AcpSessionState::Starting
+                                        && (clear_provider_session_id
+                                            || sess.state != AcpSessionState::Closed)
                                 }
-                                AcpSessionState::Interrupted => sess.state.is_active(),
+                                AcpSessionState::Interrupted => {
+                                    sess.state != AcpSessionState::Starting
+                                        && sess.state.is_active()
+                                }
                                 AcpSessionState::Failed => {
                                     sess.state != AcpSessionState::Starting
                                         && sess.state != AcpSessionState::Closed
@@ -6350,6 +6514,13 @@ impl AppServer {
             .unwrap()
             .remove(msg_id);
         let cancelled_responders: Vec<Arc<PermissionResponder>> = {
+            // Strict lock order: `active_turns -> pending_permissions`.
+            let active_turn_present = self
+                .acp_runtime
+                .active_turns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(thread_id);
             let mut perms = self
                 .acp_runtime
                 .pending_permissions
@@ -6358,10 +6529,12 @@ impl AppServer {
             let mut out = Vec::new();
             perms.retain(|_, v| {
                 if v.message_id == msg_id
-                    || (matches!(
-                        target_sess_state,
-                        Some(AcpSessionState::Closed | AcpSessionState::Failed)
-                    ) && v.acp_session_id == acp_session_id)
+                    || (!active_turn_present
+                        && matches!(
+                            target_sess_state,
+                            Some(AcpSessionState::Closed | AcpSessionState::Failed)
+                        )
+                        && v.acp_session_id == acp_session_id)
                 {
                     out.push(Arc::clone(&v.responder));
                     false
@@ -6424,7 +6597,9 @@ impl AppServer {
                                 sess.state != AcpSessionState::Starting
                                     && sess.state != AcpSessionState::Closed
                             }
-                            AcpSessionState::Interrupted => sess.state.is_active(),
+                            AcpSessionState::Interrupted => {
+                                sess.state != AcpSessionState::Starting && sess.state.is_active()
+                            }
                             _ => false,
                         };
                         if should_update {
@@ -7398,11 +7573,19 @@ impl AppServer {
             match session.session_steer(steer_params).await {
                 Ok(_) => {
                     let mut live_map = server.acp_runtime.live_sessions.lock().unwrap();
-                    if let Some(live) = live_map.get_mut(&thread_id) {
+                    if let Some(live) = live_map.get_mut(&thread_id)
+                        && live.phase.active_msg_id() == Some(claimed_msg_id.as_str())
+                    {
                         let _ = live.phase.transition(AgentEvent::NativeSteerSucceeded);
                     }
                 }
                 Err(_) => {
+                    // Fallback to cancel-then-prompt (or immediate warm prompt if turn just ended),
+                    // inheriting any active workflow/delegation/merge-batch hooks.
+                    // Acquire `thread_lock` BEFORE transitioning `NativeSteerFailed` so no
+                    // concurrent `chat.steer` can claim a second native steer before we cancel.
+                    let thread_lock = server.acp_runtime.thread_lock(&thread_id);
+                    let _thread_guard = thread_lock.lock().unwrap();
                     {
                         let mut live_map = server.acp_runtime.live_sessions.lock().unwrap();
                         if let Some(live) = live_map.get_mut(&thread_id)
@@ -7411,83 +7594,146 @@ impl AppServer {
                             let _ = live.phase.transition(AgentEvent::NativeSteerFailed);
                         }
                     }
-                    // Fallback to cancel-then-prompt (or immediate warm prompt if turn just ended),
-                    // inheriting any active workflow/delegation/merge-batch hooks.
                     // Guard against stale-claim race: if a newer turn has already superseded
                     // `claimed_msg_id` on this thread, abort the stale fallback without clobbering it.
-                    let thread_lock = server.acp_runtime.thread_lock(&thread_id);
-                    let _thread_guard = thread_lock.lock().unwrap();
-                    let superseded_by_newer = {
-                        let active_diff = server
-                            .acp_runtime
-                            .active_turns
-                            .lock()
-                            .unwrap()
-                            .get(&thread_id)
-                            .is_some_and(|c| c.assistant_msg_id != claimed_msg_id);
-                        let live_diff = server
-                            .acp_runtime
-                            .live_sessions
-                            .lock()
-                            .unwrap()
-                            .get(&thread_id)
-                            .and_then(|l| l.phase.active_msg_id().map(str::to_owned))
-                            .is_some_and(|mid| mid != claimed_msg_id);
-                        active_diff || live_diff
-                    };
-                    if superseded_by_newer {
+                    if server.is_turn_superseded(&thread_id, &claimed_msg_id) {
                         return;
                     }
-                    let inherited =
-                        match server.cancel_acp_turn_inner_mode(&thread_id, CancelMode::Steer) {
-                            Ok((_, hooks)) => hooks,
-                            Err(_) => InheritedTurnHooks::default(),
-                        };
+                    // Guard against archived threads (mirroring `chat_send_or_steer`).
+                    let is_archived = server
+                        .store
+                        .lock()
+                        .unwrap()
+                        .db()
+                        .get_chat_thread(&thread_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|th| th.archived);
+                    if is_archived {
+                        return;
+                    }
+                    server.ensure_card_worktree_for_thread(
+                        &thread_id,
+                        fallback_turn_req.cwd.as_deref(),
+                    );
+                    let Ok((_, inherited, cancel)) = server.cancel_acp_turn_and_reserve_steer(
+                        &thread_id,
+                        fallback_turn_req
+                            .bot_id
+                            .as_deref()
+                            .map(|b| bots::canonical_bot_id(b).to_owned()),
+                    ) else {
+                        return;
+                    };
+                    struct FallbackHooksGuard<'a> {
+                        server: &'a AppServer,
+                        hooks: Option<InheritedTurnHooks>,
+                    }
+                    impl Drop for FallbackHooksGuard<'_> {
+                        fn drop(&mut self) {
+                            if let Some(hooks) = self.hooks.take()
+                                && !hooks.is_empty()
+                            {
+                                self.server.fire_inherited_hooks_interrupted(hooks);
+                            }
+                        }
+                    }
+                    struct FallbackSlotGuard<'a> {
+                        server: &'a AppServer,
+                        thread_id: String,
+                        armed: bool,
+                    }
+                    impl Drop for FallbackSlotGuard<'_> {
+                        fn drop(&mut self) {
+                            if self.armed {
+                                self.server
+                                    .acp_runtime
+                                    .release_active_turn(&self.thread_id, "");
+                            }
+                        }
+                    }
+                    let mut hooks_guard = FallbackHooksGuard {
+                        server: &server,
+                        hooks: (!inherited.is_empty()).then_some(inherited),
+                    };
+                    let mut slot_guard = FallbackSlotGuard {
+                        server: &server,
+                        thread_id: thread_id.clone(),
+                        armed: true,
+                    };
+                    // Injectable DST concurrency seam: simulate a competing turn attempting to
+                    // acquire `active_turns[thread_id]` immediately after steer cancel. With
+                    // atomic slot reservation, the competitor is cleanly rejected as busy.
+                    let _sim_competitor = if server
+                        .check_failpoint("acp.steer.concurrent_competitor_after_cancel")
+                        .is_err()
+                    {
+                        server
+                            .acp_runtime
+                            .try_acquire_active_turn(&thread_id, None, Vec::new(), None, None, None)
+                            .ok()
+                            .map(|_| FallbackSlotGuard {
+                                server: &server,
+                                thread_id: thread_id.clone(),
+                                armed: true,
+                            })
+                    } else {
+                        None
+                    };
+                    if _sim_competitor.is_some() {
+                        return;
+                    }
                     let mut req = fallback_turn_req;
-                    if let Some(ref wf) = inherited.workflow {
+                    if let Some(wf) = hooks_guard.hooks.as_ref().and_then(|h| h.workflow.as_ref()) {
                         req.workflow_run_id = Some(wf.workflow_run_id.clone());
                         req.workflow_step_key = Some(wf.workflow_step_key.clone());
                         req.workflow_visit = wf.visit;
                         req.card_id = wf.card_id.clone();
                     }
-                    if let Some(ref mb) = inherited.merge_batch {
+                    if let Some(mb) = hooks_guard
+                        .hooks
+                        .as_ref()
+                        .and_then(|h| h.merge_batch.as_ref())
+                    {
                         req.merge_batch_id = Some(mb.batch_id.clone());
                     }
-                    let cancel = match server.acp_runtime.try_acquire_active_turn(
-                        &thread_id,
-                        req.bot_id
-                            .as_deref()
-                            .map(|b| bots::canonical_bot_id(b).to_owned()),
-                        inherited.delegation_chain.clone(),
-                        req.workflow_run_id.clone(),
-                        req.workflow_step_key.clone(),
-                        req.card_id.clone(),
-                    ) {
-                        Ok(c) => c,
-                        Err(_) => {
-                            server.fire_inherited_hooks_interrupted(inherited);
-                            return;
-                        }
-                    };
-                    match server.prepare_acp_turn(&req) {
-                        Ok(prepared) => {
-                            server.spawn_prepared_acp_turn_with_hooks(
-                                handle_for_fallback,
-                                req,
-                                prepared,
-                                cancel,
-                                inherited,
-                                None,
-                            );
-                        }
-                        Err(_) => {
-                            server.acp_runtime.release_active_turn(&thread_id, "");
-                            server.fire_inherited_hooks_interrupted(inherited);
-                        }
+                    if let Ok(prepared) = server.prepare_acp_turn(&req) {
+                        slot_guard.armed = false;
+                        let inherited = hooks_guard.hooks.take().unwrap_or_default();
+                        server.spawn_prepared_acp_turn_with_hooks(
+                            handle_for_fallback,
+                            req,
+                            prepared,
+                            cancel,
+                            inherited,
+                            None,
+                        );
                     }
                 }
             }
         });
+    }
+
+    /// Returns `true` if a newer turn has already reserved or started on `thread_id`
+    /// (`active_turns` or `live_sessions`), strictly honoring lock order
+    /// `active_turns -> live_sessions` (safe to call while holding `store.lock()`).
+    pub(crate) fn is_turn_superseded(&self, thread_id: &str, assistant_msg_id: &str) -> bool {
+        let superseded_in_active = self
+            .acp_runtime
+            .active_turns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(thread_id)
+            .is_some_and(|c| c.assistant_msg_id != assistant_msg_id);
+        let superseded_in_live = self
+            .acp_runtime
+            .live_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(thread_id)
+            .and_then(|l| l.phase.active_msg_id())
+            .is_some_and(|mid| mid != assistant_msg_id);
+        superseded_in_active || superseded_in_live
     }
 
     /// Fires extracted [`InheritedTurnHooks`] as `Interrupted` if a steering replacement turn
@@ -7519,33 +7765,117 @@ impl AppServer {
         }
     }
 
+    /// Atomically cancels any active turn on `thread_id` in `CancelMode::Steer` AND reserves the
+    /// replacement turn's `active_turns[thread_id]` slot in the same mutex critical section so
+    /// `active_turns[thread_id]` NEVER has a `None` gap while `session/cancel` is in flight.
+    pub(crate) fn cancel_acp_turn_and_reserve_steer(
+        &self,
+        thread_id: &str,
+        bot_id: Option<String>,
+    ) -> Result<(bool, InheritedTurnHooks, TurnCancelToken)> {
+        let (cancelled, hooks, token_opt) = self.cancel_acp_turn_inner_mode_with_reserve(
+            thread_id,
+            CancelMode::Steer,
+            Some(bot_id),
+        )?;
+        Ok((
+            cancelled,
+            hooks,
+            token_opt.expect("steer slot reservation must return a TurnCancelToken"),
+        ))
+    }
+
     pub(crate) fn cancel_acp_turn_inner_mode(
         &self,
         thread_id: &str,
         mode: CancelMode,
     ) -> Result<(bool, InheritedTurnHooks)> {
+        let (cancelled, hooks, _) =
+            self.cancel_acp_turn_inner_mode_with_reserve(thread_id, mode, None)?;
+        Ok((cancelled, hooks))
+    }
+
+    fn cancel_acp_turn_inner_mode_with_reserve(
+        &self,
+        thread_id: &str,
+        mode: CancelMode,
+        reserve_bot_id: Option<Option<String>>,
+    ) -> Result<(bool, InheritedTurnHooks, Option<TurnCancelToken>)> {
         let thread_id = bots::canonical_thread_id(thread_id);
         let for_steer = mode == CancelMode::Steer;
         let now_ms = self.now_ms();
-        let removed_active = self
-            .acp_runtime
-            .active_turns
-            .lock()
-            .unwrap()
-            .remove(thread_id);
+        struct ReserveSlotGuard<'a> {
+            server: &'a AppServer,
+            thread_id: String,
+            armed: bool,
+        }
+        impl Drop for ReserveSlotGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.server
+                        .acp_runtime
+                        .release_active_turn(&self.thread_id, "");
+                }
+            }
+        }
+        let mut replacement_token = None;
+        let mut reserve_guard = ReserveSlotGuard {
+            server: self,
+            thread_id: thread_id.to_owned(),
+            armed: false,
+        };
+        let removed_active = {
+            let mut active = self.acp_runtime.active_turns.lock().unwrap();
+            let prev = active.remove(thread_id);
+            if let Some(bot_id) = reserve_bot_id {
+                let token = TurnCancelToken::new();
+                active.insert(
+                    thread_id.to_owned(),
+                    ActiveTurnContext {
+                        assistant_msg_id: String::new(),
+                        bot_id,
+                        delegation_chain: prev
+                            .as_ref()
+                            .map(|c| c.delegation_chain.clone())
+                            .unwrap_or_default(),
+                        workflow_run_id: prev.as_ref().and_then(|c| c.workflow_run_id.clone()),
+                        workflow_step_key: prev.as_ref().and_then(|c| c.workflow_step_key.clone()),
+                        card_id: prev.as_ref().and_then(|c| c.card_id.clone()),
+                        cancel: token.clone(),
+                    },
+                );
+                replacement_token = Some(token);
+                reserve_guard.armed = true;
+            }
+            prev
+        };
+        let mut explicit_msg_ids: Vec<String> = Vec::new();
         let mut inherited = InheritedTurnHooks::default();
         if let Some(ref ctx) = removed_active {
+            if !ctx.assistant_msg_id.is_empty() {
+                explicit_msg_ids.push(ctx.assistant_msg_id.clone());
+            }
             ctx.cancel.cancel();
             if for_steer {
                 inherited.delegation_chain = ctx.delegation_chain.clone();
             }
         }
-        let (had_active_live, cancel_effects, cancel_backend, cancel_session_info) = {
+        let (
+            had_active_live,
+            cancel_effects,
+            cancel_backend,
+            cancel_session_info,
+            live_active_msg_id,
+        ) = {
             let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
             if let Some(entry) = live_map.get_mut(thread_id)
                 && (entry.phase.has_active_turn() || entry.phase.async_msg_id().is_some())
             {
-                if let Some(mid) = entry.phase.active_msg_id() {
+                let active_mid = entry.phase.active_msg_id().map(str::to_owned);
+                if let Some(ref mid) = active_mid {
+                    if !explicit_msg_ids.iter().any(|m| m == mid) {
+                        explicit_msg_ids.push(mid.clone());
+                    }
                     self.acp_runtime
                         .folded_swarm_tool_calls
                         .lock()
@@ -7553,6 +7883,9 @@ impl AppServer {
                         .remove(mid);
                 }
                 if let Some(async_mid) = entry.phase.async_msg_id() {
+                    if !explicit_msg_ids.iter().any(|m| m == async_mid) {
+                        explicit_msg_ids.push(async_mid.to_owned());
+                    }
                     self.acp_runtime
                         .folded_swarm_tool_calls
                         .lock()
@@ -7571,9 +7904,9 @@ impl AppServer {
                     Arc::clone(&entry.session),
                     entry.provider_session_id.clone(),
                 );
-                (true, effs, Some(entry.backend_kind), Some(info))
+                (true, effs, Some(entry.backend_kind), Some(info), active_mid)
             } else {
-                (false, Vec::new(), None, None)
+                (false, Vec::new(), None, None, None)
             }
         };
 
@@ -7656,6 +7989,22 @@ impl AppServer {
                         changed = true;
                     }
                 }
+                // Also explicitly interrupt any active/async message IDs tracked in memory even if
+                // more than 50 messages were appended since that turn began.
+                for mid in &explicit_msg_ids {
+                    if interrupted.iter().any(|m| m.id == *mid) {
+                        continue;
+                    }
+                    if let Some(mut msg) = db.get_chat_message(mid)?
+                        && msg.status == ChatMessageStatus::Streaming
+                    {
+                        msg.status = ChatMessageStatus::Interrupted;
+                        msg.updated_at = now_ms;
+                        db.update_chat_message(&msg)?;
+                        interrupted.push(msg);
+                        changed = true;
+                    }
+                }
                 if db.mark_active_acp_sessions_interrupted_for_thread(thread_id, now_ms)? > 0 {
                     changed = true;
                 }
@@ -7723,25 +8072,45 @@ impl AppServer {
                 }
             }
         }
-        // Also check `removed_active.assistant_msg_id` in case the previous turn's message was
-        // already finalized or not in `interrupted_msgs` yet while hooks were still registered.
-        if for_steer
-            && let Some(ref ctx) = removed_active
-            && !ctx.assistant_msg_id.is_empty()
-        {
-            if inherited.delegation.is_none() {
-                inherited.delegation = self
-                    .acp_runtime
-                    .take_delegation_writeback(&ctx.assistant_msg_id);
+        // Also check `removed_active.assistant_msg_id` and `live_active_msg_id` in case the
+        // previous turn's message was already finalized or not in `interrupted_msgs` while hooks
+        // were still registered.
+        if for_steer {
+            for candidate_mid in removed_active
+                .as_ref()
+                .map(|c| c.assistant_msg_id.as_str())
+                .filter(|s| !s.is_empty())
+                .into_iter()
+                .chain(live_active_msg_id.as_deref())
+            {
+                if inherited.delegation.is_none() {
+                    inherited.delegation =
+                        self.acp_runtime.take_delegation_writeback(candidate_mid);
+                }
+                if inherited.workflow.is_none() {
+                    inherited.workflow = self.acp_runtime.take_workflow_hook(candidate_mid);
+                }
+                if inherited.merge_batch.is_none() {
+                    inherited.merge_batch = self.acp_runtime.take_merge_batch_hook(candidate_mid);
+                }
             }
-            if inherited.workflow.is_none() {
-                inherited.workflow = self.acp_runtime.take_workflow_hook(&ctx.assistant_msg_id);
+        }
+        if reserve_guard.armed {
+            let mut active = self.acp_runtime.active_turns.lock().unwrap();
+            if let Some(ctx) = active.get_mut(thread_id)
+                && ctx.assistant_msg_id.is_empty()
+            {
+                if !inherited.delegation_chain.is_empty() {
+                    ctx.delegation_chain = inherited.delegation_chain.clone();
+                }
+                if let Some(ref wf) = inherited.workflow {
+                    ctx.workflow_run_id = Some(wf.workflow_run_id.clone());
+                    ctx.workflow_step_key = Some(wf.workflow_step_key.clone());
+                    ctx.card_id = wf.card_id.clone();
+                }
             }
-            if inherited.merge_batch.is_none() {
-                inherited.merge_batch = self
-                    .acp_runtime
-                    .take_merge_batch_hook(&ctx.assistant_msg_id);
-            }
+            // Ownership of the reserved slot now transfers to the caller.
+            reserve_guard.armed = false;
         }
         for msg in &orch_updated_msgs {
             if !interrupted_msgs.iter().any(|m| m.id == msg.id) {
@@ -7754,7 +8123,7 @@ impl AppServer {
         if cancelled {
             self.wake_runtime();
         }
-        Ok((cancelled, inherited))
+        Ok((cancelled, inherited, replacement_token))
     }
 
     /// Cancels any active ACP turn associated with `workflow_run_id`.
@@ -7932,23 +8301,35 @@ impl AppServer {
             .lock()
             .unwrap()
             .remove(msg_id);
-        let superseded_by_newer_turn = self
-            .acp_runtime
-            .active_turns
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(thread_id)
-            .is_some_and(|c| c.assistant_msg_id != msg_id);
-        if !superseded_by_newer_turn {
-            self.acp_runtime
+        // Cancel and remove only pending permissions strictly bound to this turn's `msg_id`
+        // so a newer turn reusing `acp_session_id` is never disturbed.
+        let cancelled_responders: Vec<Arc<PermissionResponder>> = {
+            let mut perms = self
+                .acp_runtime
                 .pending_permissions
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|_, v| v.acp_session_id != acp_session_id);
+                .unwrap_or_else(|e| e.into_inner());
+            let mut out = Vec::new();
+            perms.retain(|_, v| {
+                if v.message_id == msg_id {
+                    out.push(Arc::clone(&v.responder));
+                    false
+                } else {
+                    true
+                }
+            });
+            out
+        };
+        if !cancelled_responders.is_empty() {
+            self.cancel_permission_responders(cancelled_responders);
         }
         let last_error_for_hook = last_error.clone();
         let (final_msg, orch_reconciled, orch_updated_msgs) = {
             let mut store = self.store.lock().unwrap();
+            // Re-check turn ownership INSIDE `store.lock()` (strict lock order:
+            // `store -> active_turns -> live_sessions`) so a superseded turn can never
+            // clobber a newer turn's `AcpSessionRecord` (`Starting`) or orchestration rows.
+            let superseded_now = self.is_turn_superseded(thread_id, msg_id);
             store
                 .write_topic("chat", |db| {
                     if let Some(mut msg) = db.get_chat_message(msg_id)?
@@ -7970,13 +8351,17 @@ impl AppServer {
                         msg.status = msg_status;
                         msg.updated_at = now_ms;
                         db.update_chat_message(&msg)?;
-                        if let Some(mut sess) = db.get_acp_session(acp_session_id)? {
+                        if !superseded_now
+                            && let Some(mut sess) = db.get_acp_session(acp_session_id)?
+                        {
                             sess.state = sess_state;
                             sess.last_error = last_error;
                             sess.updated_at = now_ms;
                             db.save_acp_session(&sess)?;
                         }
-                        let (orch_count, orch_msgs) = if sess_state != AcpSessionState::Idle {
+                        let (orch_count, orch_msgs) = if superseded_now {
+                            (0, Vec::new())
+                        } else if sess_state != AcpSessionState::Idle {
                             let reason = match sess_state {
                                 AcpSessionState::Failed => "ACP turn failed",
                                 _ => "ACP turn interrupted",
