@@ -227,6 +227,14 @@ fn clamp_desired_effort(
     if available_models.is_empty() {
         return Some(eff);
     }
+    // When no explicit model is pinned on Agy, `supported_efforts_for_model(Agy, None, ...)`
+    // returns empty regardless of whether the backend's default model supports effort; only
+    // clamp against `available_models` when an explicit model is configured (or on Codex/Pi).
+    if backend_kind == AcpBackendKind::Agy
+        && raw_desired_model.map(str::trim).is_none_or(str::is_empty)
+    {
+        return Some(eff);
+    }
     let supported =
         canban_acp::supported_efforts_for_model(backend_kind, raw_desired_model, available_models);
     if supported.iter().any(|s| s == &eff) {
