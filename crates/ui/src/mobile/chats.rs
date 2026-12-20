@@ -85,18 +85,15 @@ const MAX_MOBILE_ATTACHED_IMAGES: usize = 8;
 #[cfg(not(target_arch = "wasm32"))]
 fn pick_mobile_images(ui: Ui, attached_images: Signal<Vec<MobileImageAttachment>>) {
     use base64::{Engine as _, engine::general_purpose::STANDARD};
-    use nsh_core::file_dialog::OpenDialog;
     const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
     ui.spawn(async move {
-        let result = pick_paths(
-            OpenDialog::files()
-                .multiple(true)
-                .title("Attach images")
-                .button_label("Attach"),
-        )
-        .await;
+        let result = file_dialog()
+            .title("Attach images")
+            .button_label("Attach")
+            .open_files()
+            .await;
         match result {
-            Ok(Some(paths)) => {
+            Ok(paths) if !paths.is_empty() => {
                 let mut added = Vec::new();
                 for path in paths {
                     let name = path
@@ -147,7 +144,7 @@ fn pick_mobile_images(ui: Ui, attached_images: Signal<Vec<MobileImageAttachment>
                     let _ = attached_images.try_set(list);
                 }
             }
-            Ok(None) => {}
+            Ok(_) => {}
             Err(err) => {
                 let _ = ui.operation_error.try_set(err);
             }

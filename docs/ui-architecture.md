@@ -119,7 +119,7 @@ Archive opens from the current Project's Board header (**Archive**) and displays
 
 ## NSH Integration Notes (Version-Scoped Workarounds)
 
-Pinned NSH dependency in root [Cargo.toml](../Cargo.toml): `nsh-core`, `nsh-base`, `nsh-platform-macos`, `nsh-platform-linux`, `nsh-platform-ios`, `nsh-platform-web` at rev `79cdf201c902501d60cb01e786373207c05e33af`. Audit and retire workarounds below when upgrading NSH:
+Pinned NSH dependency in root [Cargo.toml](../Cargo.toml): `nsh-core`, `nsh-base`, `nsh-platform-macos`, `nsh-platform-linux`, `nsh-platform-ios`, `nsh-platform-web` at rev `cf062a0c0d944174a28f8f4e31bf5ab6487f3f3d`. Audit and retire workarounds below when upgrading NSH:
 
 1. **Reactive tracking during theme installation:** Calling `install_theme()` or `sync_nsh_tokens()` inside a reactive `dynamic()` subtree can cause non-default themes to remount-loop. Keep `install_theme()` at the top-level shell and wrap `sync_nsh_tokens()` in `untracked(...)` (`crates/ui-kit/src/tokens.rs`).
 2. **macOS CoreText monospace CJK-Latin spacing:** `.AppleSystemUIFontMonospaced` adds synthetic CJK-Latin inter-script spacing, drifting per-grapheme caret X in `Editor`. Keep `MONO_FONT` as an explicit named fallback cascade (`"SF Mono, Menlo, PingFang SC"` on macOS/iOS; `"JetBrains Mono, DejaVu Sans Mono, Liberation Mono, Noto Sans Mono, Noto Sans CJK SC, monospace"` on Linux) with caret-drift coverage in `crates/ui/src/editor.rs`.

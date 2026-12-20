@@ -42,12 +42,12 @@ futures-util = "0.3"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 tar = "0.4"
 zstd = "0.13"
-nsh-core = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af" }
-nsh-base = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false }
-nsh-platform-macos = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false }
-nsh-platform-linux = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false, features = ["shader", "editor", "highlight", "term"] }
-nsh-platform-ios = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false, features = ["editor", "highlight", "term", "svg"] }
-nsh-platform-web = { git = "https://github.com/longbridge/nsh", rev = "79cdf201c902501d60cb01e786373207c05e33af", default-features = false }
+nsh-core = { git = "https://github.com/longbridge/nsh", rev = "cf062a0c0d944174a28f8f4e31bf5ab6487f3f3d" }
+nsh-base = { git = "https://github.com/longbridge/nsh", rev = "cf062a0c0d944174a28f8f4e31bf5ab6487f3f3d", default-features = false }
+nsh-platform-macos = { git = "https://github.com/longbridge/nsh", rev = "cf062a0c0d944174a28f8f4e31bf5ab6487f3f3d", default-features = false }
+nsh-platform-linux = { git = "https://github.com/longbridge/nsh", rev = "cf062a0c0d944174a28f8f4e31bf5ab6487f3f3d", default-features = false, features = ["shader", "editor", "highlight", "term"] }
+nsh-platform-ios = { git = "https://github.com/longbridge/nsh", rev = "cf062a0c0d944174a28f8f4e31bf5ab6487f3f3d", default-features = false, features = ["editor", "highlight", "term", "svg"] }
+nsh-platform-web = { git = "https://github.com/longbridge/nsh", rev = "cf062a0c0d944174a28f8f4e31bf5ab6487f3f3d", default-features = false }
 canban-profiler = { path = "crates/profiler" }
 canban-chat = { path = "crates/chat" }
 canban-bots = { path = "crates/bots" }

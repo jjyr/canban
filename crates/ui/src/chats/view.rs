@@ -10,7 +10,7 @@ use canban_types::{
     PendingActionStatus, RichEmbed,
 };
 use canban_ui_kit::{markdown::MarkdownInput, tokens::*, *};
-use nsh_core::{file_dialog::OpenDialog, prelude::*};
+use nsh_core::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
@@ -6084,20 +6084,20 @@ fn composer(ui: Ui) -> impl IntoElement {
         ui.spawn(async move {
             ui.native_modal.set(true);
             next_frame().await;
-            let result = pick_paths(
-                OpenDialog::files()
-                    .multiple(true)
-                    .title("Attach images")
-                    .button_label("Attach"),
-            )
-            .await;
+            let result = file_dialog()
+                .title("Attach images")
+                .button_label("Attach")
+                .open_files()
+                .await;
             ui.native_modal.set(false);
             if !editor.held.try_set(false) {
                 return;
             }
             match result {
-                Ok(Some(paths)) => state::attach_pasted_and_paths(ui, Vec::new(), paths),
-                Ok(None) => {}
+                Ok(paths) if !paths.is_empty() => {
+                    state::attach_pasted_and_paths(ui, Vec::new(), paths);
+                }
+                Ok(_) => {}
                 Err(err) => {
                     let _ = ui.operation_error.try_set(err);
                 }

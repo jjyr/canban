@@ -15,7 +15,7 @@ use nsh_base::editor::{
     Editor, EditorApi, EditorCommand, EditorPosition, EditorSearch, EditorSearchResult,
     EditorSelection,
 };
-use nsh_core::{file_dialog::SaveDialog, keymap::When, prelude::*};
+use nsh_core::{keymap::When, prelude::*};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1742,14 +1742,14 @@ fn save_as(ui: Ui, key: Key, doc: Document, close_after: Option<Vec<Key>>) {
         }
         ui.spawn(async move {
             next_frame().await;
-            let mut dialog = SaveDialog::new()
+            let mut dialog = file_dialog()
                 .title("Save As")
                 .button_label("Save")
                 .file_name(file_name);
             if let Some(dir) = parent_dir {
                 dialog = dialog.directory(dir);
             }
-            let result = pick_save_path(dialog).await;
+            let result = dialog.save_file().await;
             let _ = ui.native_modal.try_set(false);
             match result {
                 Ok(Some(path)) => {

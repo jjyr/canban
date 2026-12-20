@@ -5,8 +5,6 @@ use canban_types::id;
 #[cfg(not(target_arch = "wasm32"))]
 use canban_ui_kit::markdown::MarkdownInput;
 use nsh_core::PastedFile;
-#[cfg(not(target_arch = "wasm32"))]
-use nsh_core::file_dialog::OpenDialog;
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -171,20 +169,18 @@ pub fn controls(
             // Let the native host apply the cleared editor keymap before
             // entering the system sheet's nested event loop.
             next_frame().await;
-            let result = pick_paths(
-                OpenDialog::files()
-                    .multiple(true)
-                    .title("Attach files")
-                    .button_label("Attach"),
-            )
-            .await;
+            let result = file_dialog()
+                .title("Attach files")
+                .button_label("Attach")
+                .open_files()
+                .await;
             ui.native_modal.set(false);
             if !editor.held.try_set(false) {
                 return;
             }
             match result {
-                Ok(Some(files)) => add(ui, draft, card, Vec::new(), files, comment),
-                Ok(None) => {}
+                Ok(files) if !files.is_empty() => add(ui, draft, card, Vec::new(), files, comment),
+                Ok(_) => {}
                 Err(error) => ui.operation_error.set(error),
             }
             editor.focus();

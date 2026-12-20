@@ -5,7 +5,7 @@ Canban is a native Rust desktop workbench (macOS AppKit/Metal and Linux GTK4 via
 Current protocol & schema baselines:
 - **Workflow YAML schema:** `schema: 14` (`crates/workflow-engine/src/migrations.rs`)
 - **Desktop API:** `DESKTOP_API = 119` (`crates/updater/src/lib.rs`)
-- **NSH pin:** `79cdf201c902501d60cb01e786373207c05e33af` (`Cargo.toml`)
+- **NSH pin:** `cf062a0c0d944174a28f8f4e31bf5ab6487f3f3d` (`Cargo.toml`)
 
 ## Shipped Core Capabilities
 

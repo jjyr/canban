@@ -245,7 +245,14 @@ mod tests {
                         }
                     }
                     MountItem::ViewProps { id, props } => {
+                        tree.labels.retain(|_, v| *v != *id);
                         if let Some(label) = &props.accessibility.label {
+                            tree.labels.insert(label.to_string(), *id);
+                        }
+                    }
+                    MountItem::AccessibilityLabel { id, label } => {
+                        tree.labels.retain(|_, v| *v != *id);
+                        if let Some(label) = label {
                             tree.labels.insert(label.to_string(), *id);
                         }
                     }
