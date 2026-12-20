@@ -7,7 +7,16 @@ use canban_types::SwarmBoardMessageRecord;
 use canban_ui_kit::tokens::*;
 use canban_ui_kit::*;
 use nsh_core::prelude::*;
-use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BoardFeedView {
+    loading_initial: bool,
+    error: String,
+    has_more: bool,
+    loading_older: bool,
+    oldest_seq: u64,
+    messages: Vec<SwarmBoardMessageRecord>,
+}
 
 pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
     let orch = ui.chats.orchestration;
@@ -32,6 +41,26 @@ pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
         } else {
             0
         }
+    });
+
+    let board_feed: Memo<BoardFeedView> = computed(move || {
+        let worker_filter = orch.board_worker_filter.get();
+        orch.board_data.with(|data| {
+            let messages = data
+                .messages
+                .iter()
+                .filter(|m| board_message_matches_worker_filter(m, worker_filter.as_deref()))
+                .cloned()
+                .collect();
+            BoardFeedView {
+                loading_initial: data.loading && data.messages.is_empty(),
+                error: data.error.clone(),
+                has_more: data.has_more,
+                loading_older: data.loading_older,
+                oldest_seq: data.messages.first().map(|m| m.seq).unwrap_or(1),
+                messages,
+            }
+        })
     });
 
     let tid_feed = thread_id.clone();
@@ -79,35 +108,17 @@ pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
                     }
                 })
                 .child(dynamic(move || {
-                    let data = orch.board_data.get();
-                    let worker_filter = orch.board_worker_filter.get();
-                    let roster_map: BTreeMap<String, String> =
-                        orch.swarm_data.with_untracked(|d| {
-                            let mut map = BTreeMap::new();
-                            for w in &d.roster {
-                                if let Some(ref rn) = w.roster_name {
-                                    let k = normalize_handle(rn);
-                                    if !k.is_empty() {
-                                        map.insert(k, w.id.clone());
-                                    }
-                                }
-                                let rk = normalize_handle(&w.role);
-                                if !rk.is_empty() {
-                                    map.entry(rk).or_insert_with(|| w.id.clone());
-                                }
-                            }
-                            map
-                        });
+                    let feed = board_feed.get();
                     let mut col = view().w_full().min_w(px(0.)).bg(BACKGROUND);
 
-                    if data.loading && data.messages.is_empty() {
+                    if feed.loading_initial {
                         return col
                             .px_3()
                             .py_2p5()
                             .child(muted("Loading…").text_size(px(12.)))
                             .into_element();
                     }
-                    if !data.error.is_empty() {
+                    if !feed.error.is_empty() {
                         col = col.child(
                             view()
                                 .w_full()
@@ -115,16 +126,12 @@ pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
                                 .py_2()
                                 .border_b_1()
                                 .border_color(BORDER)
-                                .child(
-                                    label(data.error.clone())
-                                        .text_size(px(12.))
-                                        .text_color(DANGER),
-                                ),
+                                .child(label(feed.error).text_size(px(12.)).text_color(DANGER)),
                         );
                     }
-                    if data.has_more {
-                        let oldest = data.messages.first().map(|m| m.seq).unwrap_or(1);
-                        let load_label = if data.loading_older {
+                    if feed.has_more {
+                        let oldest = feed.oldest_seq;
+                        let load_label = if feed.loading_older {
                             "Loading…".to_owned()
                         } else if oldest > 1 {
                             format!("↑ Load older (#1–#{})", oldest - 1)
@@ -142,20 +149,12 @@ pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
                                     compact_action(load_label, Variant::Quiet, move |_| {
                                         load_older_board_messages(ui);
                                     })
-                                    .disabled(data.loading_older),
+                                    .disabled(feed.loading_older),
                                 ),
                         );
                     }
 
-                    let filtered: Vec<&SwarmBoardMessageRecord> = data
-                        .messages
-                        .iter()
-                        .filter(|m| {
-                            board_message_matches_worker_filter(m, worker_filter.as_deref())
-                        })
-                        .collect();
-
-                    if filtered.is_empty() {
+                    if feed.messages.is_empty() {
                         return col
                             .px_3()
                             .py_4()
@@ -163,11 +162,10 @@ pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
                             .into_element();
                     }
 
-                    for msg in filtered {
+                    for msg in &feed.messages {
                         let rail_color = board_message_rail_color(msg);
                         let sender_clean = msg.sender.trim().trim_start_matches('@');
                         let sender_handle = normalize_handle(&msg.sender);
-                        let sender_run_id = roster_map.get(&sender_handle).cloned();
                         let sender_is_coord = sender_handle == "coordinator";
                         let is_done = board_message_is_done(msg);
                         let is_attn = board_message_is_attention(msg);
@@ -185,8 +183,23 @@ pub(super) fn render_inspector_board_tab(ui: Ui, thread_id: String) -> View {
                             .focus(|s| s.border_1().border_color(ACCENT))
                             .min_w(px(0.))
                             .on_press(move || {
-                                if let Some(ref rid) = sender_run_id {
-                                    select_transcript_worker(ui, rid.clone());
+                                let sender_run_id = orch.swarm_data.with_untracked(|d| {
+                                    d.roster
+                                        .iter()
+                                        .find(|w| {
+                                            w.roster_name.as_deref().is_some_and(|rn| {
+                                                normalize_handle(rn) == sender_handle
+                                            })
+                                        })
+                                        .or_else(|| {
+                                            d.roster.iter().find(|w| {
+                                                normalize_handle(&w.role) == sender_handle
+                                            })
+                                        })
+                                        .map(|w| w.id.clone())
+                                });
+                                if let Some(rid) = sender_run_id {
+                                    select_transcript_worker(ui, rid);
                                 } else {
                                     orch.board_worker_filter.update(|cur| {
                                         if cur.as_deref() == Some(sender_handle.as_str()) {

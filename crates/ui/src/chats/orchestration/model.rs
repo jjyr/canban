@@ -4,13 +4,15 @@ use canban_runtimes::{
     InteractiveControlCaps, RuntimeOrchestrationCaps, SubagentSupport, SwarmSupport,
 };
 use canban_types::{
-    AgentRunRecord, AgentRunStatus, ChatContentPart, ChildTranscriptItem, PendingAction,
-    SubagentVisibilityTier, SwarmBoardMessageRecord, SwarmBoardPreview, SwarmGroupRecord,
-    SwarmPlanProgress, SwarmPlanStep, SwarmStatus, SwarmWorkerSummary, ThreadOrchestrationBadge,
+    AgentRunRecord, AgentRunStatus, ChatContentPart, ChatMessage, ChatMessageStatus,
+    ChatSenderKind, ChildTranscriptItem, PendingAction, PlanStep, SubagentVisibilityTier,
+    SwarmBoardMessageRecord, SwarmBoardPreview, SwarmGroupRecord, SwarmPlanProgress, SwarmPlanStep,
+    SwarmStatus, SwarmWorkerSummary, ThreadOrchestrationBadge,
 };
 use canban_ui_kit::tokens::*;
 use nsh_core::prelude::*;
 use serde::Deserialize;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Maximum inline roster rows shown inside `SwarmAnchor` before `+N more`.
@@ -154,6 +156,7 @@ pub struct OrchestrationInspectorState {
     pub inline_steer_draft: Signal<String>,
     pub delta_epoch: Signal<u64>,
     pub(super) swarm_list_gen: Stored<u64>,
+    pub(super) swarm_list_in_flight: Stored<Option<String>>,
     pub(super) swarm_gen: Stored<u64>,
     pub(super) board_gen: Stored<u64>,
     pub(super) nested_gen: Stored<u64>,
@@ -188,6 +191,7 @@ impl OrchestrationInspectorState {
             inline_steer_draft: signal(String::new()),
             delta_epoch: signal(0),
             swarm_list_gen: stored(0),
+            swarm_list_in_flight: stored(None),
             swarm_gen: stored(0),
             board_gen: stored(0),
             nested_gen: stored(0),
@@ -205,6 +209,15 @@ impl OrchestrationInspectorState {
 
     pub fn is_open_untracked(self) -> bool {
         self.target.with_untracked(Option::is_some)
+    }
+
+    pub fn is_swarm_list_loading_for(self, tid: &str) -> bool {
+        self.swarm_list_in_flight.with(|slot| {
+            slot.as_deref()
+                .is_some_and(|in_flight| same_session_thread(in_flight, tid))
+        }) || self
+            .swarm_list
+            .with_untracked(|l| same_session_thread(&l.thread_id, tid) && l.loading)
     }
 
     pub fn close(self) {
@@ -1567,4 +1580,858 @@ pub fn should_clear_target_for_session(
         return false;
     };
     active_thread_id.is_none_or(|tid| !same_session_thread(target.thread_id(), tid))
+}
+
+// ---------------------------------------------------------------------------
+// Visible Equality Helpers (Ignore Volatile `updated_at` For Zero-Flicker)
+// ---------------------------------------------------------------------------
+
+pub fn swarm_group_visible_eq(a: &SwarmGroupRecord, b: &SwarmGroupRecord) -> bool {
+    a.id == b.id
+        && a.thread_id == b.thread_id
+        && a.message_id == b.message_id
+        && a.provider_swarm_ref == b.provider_swarm_ref
+        && a.title == b.title
+        && a.status == b.status
+        && a.plan_steps == b.plan_steps
+        && a.board_head_seq == b.board_head_seq
+        && a.started_at == b.started_at
+        && a.finished_at == b.finished_at
+}
+
+pub fn agent_run_visible_eq(a: &AgentRunRecord, b: &AgentRunRecord) -> bool {
+    a.id == b.id
+        && a.thread_id == b.thread_id
+        && a.message_id == b.message_id
+        && a.acp_session_id == b.acp_session_id
+        && a.parent_run_id == b.parent_run_id
+        && a.swarm_id == b.swarm_id
+        && a.provider_run_key == b.provider_run_key
+        && a.provider_session_id == b.provider_session_id
+        && a.origin == b.origin
+        && a.role == b.role
+        && a.roster_name == b.roster_name
+        && a.model == b.model
+        && a.status == b.status
+        && a.task == b.task
+        && a.latest_activity == b.latest_activity
+        && a.summary == b.summary
+        && a.error == b.error
+        && a.target_thread_id == b.target_thread_id
+        && a.workspace_path == b.workspace_path
+        && a.workspace_mode == b.workspace_mode
+        && a.depth == b.depth
+        && a.generation == b.generation
+        && a.provisional == b.provisional
+        && a.step_count == b.step_count
+        && a.has_transcript == b.has_transcript
+        && a.pending_action_id == b.pending_action_id
+        && a.visibility_tier == b.visibility_tier
+        && a.started_at == b.started_at
+        && a.finished_at == b.finished_at
+}
+
+pub fn opt_swarm_visible_eq(a: Option<&SwarmGroupRecord>, b: Option<&SwarmGroupRecord>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => swarm_group_visible_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+pub fn opt_run_visible_eq(a: Option<&AgentRunRecord>, b: Option<&AgentRunRecord>) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => agent_run_visible_eq(x, y),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+pub fn swarms_visible_eq(a: &[SwarmGroupRecord], b: &[SwarmGroupRecord]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| swarm_group_visible_eq(x, y))
+}
+
+pub fn runs_visible_eq(a: &[AgentRunRecord], b: &[AgentRunRecord]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| agent_run_visible_eq(x, y))
+}
+
+// ---------------------------------------------------------------------------
+// Chat-Parity Worker Transcript Projection (AGY + Codex + Local DB)
+// ---------------------------------------------------------------------------
+
+fn strip_xml_blocks(input: &str, open_tag: &str, close_tag: &str) -> String {
+    let mut out = input.to_owned();
+    let open_lower = open_tag.to_ascii_lowercase();
+    let close_lower = close_tag.to_ascii_lowercase();
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find(&open_lower) else {
+            break;
+        };
+        let search_from = start + open_tag.len();
+        let end = lower[search_from..]
+            .find(&close_lower)
+            .map(|rel| search_from + rel + close_tag.len())
+            .unwrap_or(out.len());
+        out.replace_range(start..end, "");
+    }
+    out
+}
+
+fn strip_xml_tag_case_insensitive(input: &str, tag: &str) -> String {
+    let mut out = input.to_owned();
+    let tag_lower = tag.to_ascii_lowercase();
+    loop {
+        let lower = out.to_ascii_lowercase();
+        let Some(start) = lower.find(&tag_lower) else {
+            break;
+        };
+        out.replace_range(start..start + tag.len(), "");
+    }
+    out
+}
+
+pub fn strip_agy_user_input_wrappers(raw: &str) -> String {
+    let s = strip_xml_blocks(raw, "<ADDITIONAL_METADATA>", "</ADDITIONAL_METADATA>");
+    let s = strip_xml_blocks(&s, "<USER_SETTINGS_CHANGE>", "</USER_SETTINGS_CHANGE>");
+    let s = strip_xml_tag_case_insensitive(&s, "<USER_REQUEST>");
+    let s = strip_xml_tag_case_insensitive(&s, "</USER_REQUEST>");
+    s.trim().to_owned()
+}
+
+fn strip_system_message_wrappers(raw: &str) -> String {
+    let s = strip_xml_tag_case_insensitive(raw, "<SYSTEM_MESSAGE>");
+    let s = strip_xml_tag_case_insensitive(&s, "</SYSTEM_MESSAGE>");
+    s.trim().to_owned()
+}
+
+fn normalize_transcript_tool_status(raw: Option<&str>, allow_running: bool) -> String {
+    match raw.unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "failed" | "error" => "failed".to_owned(),
+        "cancelled" | "canceled" => "cancelled".to_owned(),
+        "interrupted" | "stopped" => "interrupted".to_owned(),
+        "running" | "in_progress" | "pending" | "started" if allow_running => "running".to_owned(),
+        "running" | "in_progress" | "pending" | "started" => "completed".to_owned(),
+        "" if allow_running => "running".to_owned(),
+        _ => "completed".to_owned(),
+    }
+}
+
+fn is_pairable_generic_step(item: &ChildTranscriptItem) -> bool {
+    if !item.kind.trim().eq_ignore_ascii_case("generic") {
+        return false;
+    }
+    item.role.as_deref().map(str::trim).is_none_or(|r| {
+        r.is_empty() || r.eq_ignore_ascii_case("model") || r.eq_ignore_ascii_case("tool")
+    })
+}
+
+fn extract_planner_tool_calls(item: &ChildTranscriptItem) -> Vec<(String, Value)> {
+    let mut out = Vec::new();
+    if let Some(arr) = item
+        .payload
+        .get("tool_call_details")
+        .and_then(Value::as_array)
+    {
+        for entry in arr {
+            let Some(name) = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let args = entry
+                .get("args")
+                .or_else(|| entry.get("arguments"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            out.push((name.to_owned(), args));
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    if let Some(arr) = item.payload.get("tool_calls").and_then(Value::as_array) {
+        for entry in arr {
+            if let Some(name) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                out.push((name.to_owned(), Value::Null));
+            } else if let Some(name) = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let args = entry
+                    .get("args")
+                    .or_else(|| entry.get("arguments"))
+                    .cloned()
+                    .unwrap_or(Value::Null);
+                out.push((name.to_owned(), args));
+            }
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
+    if let Some(name) = item
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push((name.to_owned(), Value::Null));
+    }
+    out
+}
+
+fn extract_generic_outcome(item: &ChildTranscriptItem) -> (String, Option<Value>, Option<String>) {
+    let exit_code = item
+        .payload
+        .get("exit_code")
+        .or_else(|| item.payload.get("exitCode"))
+        .and_then(Value::as_i64);
+    let raw_out = item
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            item.detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let status_failed = item
+        .status
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| s.eq_ignore_ascii_case("failed") || s.eq_ignore_ascii_case("error"));
+    let failed = status_failed || exit_code.is_some_and(|c| c != 0);
+    if failed {
+        if let Some(code) = exit_code.filter(|&c| c != 0) {
+            (
+                "failed".to_owned(),
+                raw_out.map(|s| Value::String(s.to_owned())),
+                Some(format!("Exit code {code}")),
+            )
+        } else {
+            (
+                "failed".to_owned(),
+                None,
+                Some(
+                    raw_out
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| "Tool call failed".to_owned()),
+                ),
+            )
+        }
+    } else {
+        (
+            normalize_transcript_tool_status(item.status.as_deref(), false),
+            raw_out.map(|s| Value::String(s.to_owned())),
+            None,
+        )
+    }
+}
+
+fn extract_plan_steps_from_payload(payload: &Value) -> Vec<PlanStep> {
+    let Some(arr) = payload
+        .get("steps")
+        .or_else(|| payload.get("plan"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut steps = Vec::new();
+    for entry in arr {
+        let Some(label) = entry
+            .get("label")
+            .or_else(|| entry.get("step"))
+            .or_else(|| entry.get("text"))
+            .or_else(|| entry.get("title"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let status = entry
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("pending")
+            .to_owned();
+        steps.push(PlanStep {
+            label: label.to_owned(),
+            status,
+        });
+    }
+    steps
+}
+
+fn push_assistant_part(
+    messages: &mut Vec<ChatMessage>,
+    run_id: &str,
+    thread_id: &str,
+    seq: u64,
+    created_at: u64,
+    part: ChatContentPart,
+) {
+    if let Some(last) = messages.last_mut()
+        && last.sender_kind == ChatSenderKind::Bot
+    {
+        last.parts.push(part);
+        last.updated_at = last.updated_at.max(created_at);
+        return;
+    }
+    messages.push(ChatMessage {
+        id: format!("worker:{run_id}:msg:{seq}"),
+        thread_id: thread_id.to_owned(),
+        sequence: seq,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: format!("worker:{run_id}"),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![part],
+        status: ChatMessageStatus::Completed,
+        created_at,
+        updated_at: created_at,
+    });
+}
+
+/// Pure, deterministic projection from heterogeneous provider `ChildTranscriptItem` rows
+/// (AGY JSONL, Codex app-server, local DB) into chat-parity `ChatMessage` rows so Worker
+/// Transcript renders with the exact same visual quality as normal chats.
+pub fn project_transcript_to_messages(
+    run_id: &str,
+    thread_id: &str,
+    items: &[ChildTranscriptItem],
+    run_is_active: bool,
+) -> Vec<ChatMessage> {
+    let mut messages: Vec<ChatMessage> = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < items.len() {
+        let item = &items[idx];
+        let kind = item.kind.trim().to_ascii_lowercase();
+        let role = item
+            .role
+            .as_deref()
+            .map(|r| r.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_tail_item = idx + 1 == items.len();
+
+        // 1. User turns (AGY `user_input` / Codex `user_message` / role user)
+        if kind == "user_input"
+            || kind == "user_message"
+            || (matches!(role.as_str(), "user" | "user_explicit")
+                && !matches!(
+                    kind.as_str(),
+                    "planner_response"
+                        | "generic"
+                        | "tool_call"
+                        | "step"
+                        | "command_execution"
+                        | "file_change"
+                        | "mcp_tool_call"
+                        | "collab_agent_tool_call"
+                        | "subagent_activity"
+                ))
+        {
+            let raw = item
+                .text
+                .as_deref()
+                .or(item.detail.as_deref())
+                .unwrap_or("");
+            let cleaned = strip_agy_user_input_wrappers(raw);
+            if !cleaned.is_empty() {
+                messages.push(ChatMessage {
+                    id: format!("worker:{run_id}:msg:{}", item.sequence),
+                    thread_id: thread_id.to_owned(),
+                    sequence: item.sequence,
+                    client_request_key: None,
+                    sender_kind: ChatSenderKind::User,
+                    sender_id: "user".to_owned(),
+                    profile_id: None,
+                    external_sender: None,
+                    parts: vec![ChatContentPart::Text { text: cleaned }],
+                    status: ChatMessageStatus::Completed,
+                    created_at: item.created_at,
+                    updated_at: item.created_at,
+                });
+            }
+            idx += 1;
+            continue;
+        }
+
+        // 2. System messages (AGY `system_message` / role system)
+        if kind == "system_message" || role == "system" {
+            let raw = item
+                .text
+                .as_deref()
+                .or(item.detail.as_deref())
+                .unwrap_or("");
+            let cleaned = strip_system_message_wrappers(raw);
+            if !cleaned.is_empty() {
+                let is_long = cleaned.contains('\n') || cleaned.chars().count() > 120;
+                messages.push(ChatMessage {
+                    id: format!("worker:{run_id}:msg:{}", item.sequence),
+                    thread_id: thread_id.to_owned(),
+                    sequence: item.sequence,
+                    client_request_key: is_long.then(|| "wf:worker:brief".to_owned()),
+                    sender_kind: ChatSenderKind::System,
+                    sender_id: "system".to_owned(),
+                    profile_id: None,
+                    external_sender: None,
+                    parts: vec![ChatContentPart::Text { text: cleaned }],
+                    status: ChatMessageStatus::Completed,
+                    created_at: item.created_at,
+                    updated_at: item.created_at,
+                });
+            }
+            idx += 1;
+            continue;
+        }
+
+        // 3. AGY `planner_response` + 1-to-1 paired following `generic` outputs
+        if kind == "planner_response" {
+            if let Some(thinking) = item
+                .payload
+                .get("thinking")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                push_assistant_part(
+                    &mut messages,
+                    run_id,
+                    thread_id,
+                    item.sequence,
+                    item.created_at,
+                    ChatContentPart::Thinking {
+                        text: thinking.to_owned(),
+                    },
+                );
+            }
+
+            let calls = extract_planner_tool_calls(item);
+            let mut paired_count = 0usize;
+            while paired_count < calls.len()
+                && idx + 1 + paired_count < items.len()
+                && is_pairable_generic_step(&items[idx + 1 + paired_count])
+            {
+                paired_count += 1;
+            }
+            let has_subsequent_items = idx + 1 + paired_count < items.len();
+
+            for (tc_idx, (tc_name, tc_args)) in calls.into_iter().enumerate() {
+                let tc_id = format!("{run_id}:{}:tc:{tc_idx}", item.sequence);
+                let (status, output, error) = if tc_idx < paired_count {
+                    extract_generic_outcome(&items[idx + 1 + tc_idx])
+                } else if run_is_active && !has_subsequent_items {
+                    ("running".to_owned(), None, None)
+                } else {
+                    (
+                        normalize_transcript_tool_status(item.status.as_deref(), false),
+                        None,
+                        None,
+                    )
+                };
+                let part_ts = if tc_idx < paired_count {
+                    items[idx + 1 + tc_idx].created_at.max(item.created_at)
+                } else {
+                    item.created_at
+                };
+                push_assistant_part(
+                    &mut messages,
+                    run_id,
+                    thread_id,
+                    item.sequence,
+                    part_ts,
+                    ChatContentPart::ToolCall {
+                        id: tc_id,
+                        name: tc_name,
+                        arguments: tc_args,
+                        status,
+                        output,
+                        error,
+                    },
+                );
+            }
+
+            if let Some(prose) = item
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                push_assistant_part(
+                    &mut messages,
+                    run_id,
+                    thread_id,
+                    item.sequence,
+                    item.created_at,
+                    ChatContentPart::Text {
+                        text: prose.to_owned(),
+                    },
+                );
+            }
+
+            idx += 1 + paired_count;
+            continue;
+        }
+
+        // 4. Orphan/unpaired AGY `generic` step: never dump raw stdout as prose
+        if kind == "generic" {
+            let (status, output, error) = extract_generic_outcome(item);
+            let tool_name = item
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("output")
+                .to_owned();
+            push_assistant_part(
+                &mut messages,
+                run_id,
+                thread_id,
+                item.sequence,
+                item.created_at,
+                ChatContentPart::ToolCall {
+                    id: format!("{run_id}:{}:generic", item.sequence),
+                    name: tool_name,
+                    arguments: Value::Null,
+                    status,
+                    output,
+                    error,
+                },
+            );
+            idx += 1;
+            continue;
+        }
+
+        // 5. Codex reasoning
+        if kind == "reasoning" {
+            if let Some(thought) = item
+                .text
+                .as_deref()
+                .or(item.detail.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                push_assistant_part(
+                    &mut messages,
+                    run_id,
+                    thread_id,
+                    item.sequence,
+                    item.created_at,
+                    ChatContentPart::Thinking {
+                        text: thought.to_owned(),
+                    },
+                );
+            }
+            idx += 1;
+            continue;
+        }
+
+        // 6. Codex plan
+        if kind == "plan" {
+            let steps = extract_plan_steps_from_payload(&item.payload);
+            if !steps.is_empty() {
+                push_assistant_part(
+                    &mut messages,
+                    run_id,
+                    thread_id,
+                    item.sequence,
+                    item.created_at,
+                    ChatContentPart::Plan { steps },
+                );
+            } else if let Some(body) = item
+                .text
+                .as_deref()
+                .or(item.detail.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                push_assistant_part(
+                    &mut messages,
+                    run_id,
+                    thread_id,
+                    item.sequence,
+                    item.created_at,
+                    ChatContentPart::Text {
+                        text: body.to_owned(),
+                    },
+                );
+            }
+            idx += 1;
+            continue;
+        }
+
+        // 7. Codex command_execution
+        if kind == "command_execution" {
+            let cmd = item
+                .payload
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    item.detail
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    item.name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let mut args_map = serde_json::Map::new();
+            if let Some(c) = cmd {
+                args_map.insert("command".to_owned(), json!(c));
+            }
+            if let Some(cwd) = item
+                .payload
+                .get("cwd")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                args_map.insert("cwd".to_owned(), json!(cwd));
+            }
+            let arguments = if args_map.is_empty() {
+                Value::Null
+            } else {
+                Value::Object(args_map)
+            };
+            let output_str = item
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    item.payload
+                        .get("aggregatedOutput")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            let exit_code = item
+                .payload
+                .get("exitCode")
+                .or_else(|| item.payload.get("exit_code"))
+                .and_then(Value::as_i64);
+            let status = if exit_code.is_some_and(|c| c != 0) {
+                "failed".to_owned()
+            } else {
+                normalize_transcript_tool_status(
+                    item.status.as_deref(),
+                    run_is_active && is_tail_item,
+                )
+            };
+            let error = exit_code
+                .filter(|&c| c != 0)
+                .map(|c| format!("Exit code {c}"));
+            push_assistant_part(
+                &mut messages,
+                run_id,
+                thread_id,
+                item.sequence,
+                item.created_at,
+                ChatContentPart::ToolCall {
+                    id: format!("{run_id}:{}:tc:0", item.sequence),
+                    name: "command_execution".to_owned(),
+                    arguments,
+                    status,
+                    output: output_str.map(|s| Value::String(s.to_owned())),
+                    error,
+                },
+            );
+            idx += 1;
+            continue;
+        }
+
+        // 8. Codex file_change / mcp_tool_call / collab_agent_tool_call / subagent_activity
+        if matches!(
+            kind.as_str(),
+            "file_change" | "mcp_tool_call" | "collab_agent_tool_call" | "subagent_activity"
+        ) {
+            let tool_name = if kind == "file_change" {
+                "file_change".to_owned()
+            } else {
+                item.name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(kind.as_str())
+                    .to_owned()
+            };
+            let arguments = if let Some(explicit) = item
+                .payload
+                .get("arguments")
+                .or_else(|| item.payload.get("args"))
+                .or_else(|| item.payload.get("input"))
+                .filter(|v| !v.is_null() && **v != json!({}))
+            {
+                explicit.clone()
+            } else if let Some(d) = item
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let key = match kind.as_str() {
+                    "file_change" | "subagent_activity" => "path",
+                    "collab_agent_tool_call" => "prompt",
+                    _ => "detail",
+                };
+                json!({ key: d })
+            } else {
+                Value::Null
+            };
+            let output = item
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.to_owned()));
+            let status = normalize_transcript_tool_status(
+                item.status.as_deref(),
+                run_is_active && is_tail_item,
+            );
+            push_assistant_part(
+                &mut messages,
+                run_id,
+                thread_id,
+                item.sequence,
+                item.created_at,
+                ChatContentPart::ToolCall {
+                    id: format!("{run_id}:{}:tc:0", item.sequence),
+                    name: tool_name,
+                    arguments,
+                    status,
+                    output,
+                    error: None,
+                },
+            );
+            idx += 1;
+            continue;
+        }
+
+        // 9. Codex agent_message
+        if kind == "agent_message" {
+            if let Some(body) = item
+                .text
+                .as_deref()
+                .or(item.detail.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                push_assistant_part(
+                    &mut messages,
+                    run_id,
+                    thread_id,
+                    item.sequence,
+                    item.created_at,
+                    ChatContentPart::Text {
+                        text: body.to_owned(),
+                    },
+                );
+            }
+            idx += 1;
+            continue;
+        }
+
+        // 10. Local DB tool_call / step / named tool item
+        if kind == "tool_call" || kind == "step" || item.name.is_some() {
+            let tool_name = item
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(item.kind.as_str())
+                .to_owned();
+            let detail_trimmed = item
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let arguments = if !item.payload.is_null() && item.payload != json!({}) {
+                item.payload.clone()
+            } else if let Some(d) = detail_trimmed {
+                json!({ "detail": d })
+            } else {
+                Value::Null
+            };
+            let output = item
+                .text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|t| detail_trimmed != Some(*t))
+                .map(|s| Value::String(s.to_owned()));
+            let status = normalize_transcript_tool_status(
+                item.status.as_deref(),
+                run_is_active && is_tail_item,
+            );
+            push_assistant_part(
+                &mut messages,
+                run_id,
+                thread_id,
+                item.sequence,
+                item.created_at,
+                ChatContentPart::ToolCall {
+                    id: format!("{run_id}:{}:tc:0", item.sequence),
+                    name: tool_name,
+                    arguments,
+                    status,
+                    output,
+                    error: None,
+                },
+            );
+            idx += 1;
+            continue;
+        }
+
+        // 11. Generic assistant text fallback (`text`, `message`, etc.)
+        if let Some(body) = item
+            .text
+            .as_deref()
+            .or(item.detail.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            push_assistant_part(
+                &mut messages,
+                run_id,
+                thread_id,
+                item.sequence,
+                item.created_at,
+                ChatContentPart::Text {
+                    text: body.to_owned(),
+                },
+            );
+        }
+        idx += 1;
+    }
+
+    if run_is_active
+        && let Some(last) = messages.last_mut()
+        && last.sender_kind == ChatSenderKind::Bot
+    {
+        last.status = ChatMessageStatus::Streaming;
+    }
+
+    messages
 }

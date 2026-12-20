@@ -781,6 +781,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     if let Err(error) = verify_sidebar_new_project_flow(now_ms, &mut trace) {
         setup_errors.push(format!("Sidebar New Project flow: {error:#}"));
     }
+    if let Err(error) = verify_swarm_inspector_hover_stability(now_ms, &mut trace) {
+        setup_errors.push(format!("Swarm Inspector hover stability: {error:#}"));
+    }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
         "UI hover stability: {} violations, {} setup errors\n{}",
@@ -8839,6 +8842,702 @@ fn verify_desktop_chat_ux_and_theme_invariants(
             "four_tier_cases": ["case1_omit", "case2_partial_stopped", "case3a_continue_preserves_draft", "case3b_external_supersede", "case4_failed_unpin"],
             "action_card_terminal_states": ["Approved", "Denied", "Superseded", "Expired"],
             "collapsible_briefs": ["schedule:", "merge_batch:"],
+        })
+        .to_string(),
+    );
+    Ok(())
+}
+
+fn verify_swarm_inspector_hover_stability(now_ms: u64, trace: &mut EventTrace) -> Result<()> {
+    use canban_runtimes::{InteractiveControlCaps, RuntimeOrchestrationCaps};
+    use canban_types::{
+        AgentRunOrigin, AgentRunRecord, AgentRunStatus, ChildTranscriptItem,
+        SubagentVisibilityTier, SwarmBoardMessageRecord, SwarmGroupRecord, SwarmPlanStep,
+        SwarmStatus,
+    };
+    use canban_ui::chats::{
+        orchestration::{
+            InspectorTab, apply_orchestration_delta, open_swarm_inspector, select_inspector_tab,
+            select_transcript_worker,
+        },
+        state::{AcpRuntimeEntry, AcpRuntimesState},
+    };
+
+    const SWARM_HOVER_ACT: &str = "__swarm_hover_act";
+    const SWARM_ID: &str = "swarm-hover-1";
+
+    #[derive(Clone)]
+    struct MockSwarmServer {
+        updated_at: u64,
+        arch_activity: String,
+        dst_activity: String,
+        arch_step_count: u32,
+        swarm_get_calls: usize,
+        board_list_calls: usize,
+        transcript_calls: usize,
+    }
+
+    type SwarmAct = Box<dyn FnOnce(Ui) + Send>;
+
+    #[derive(Default)]
+    struct SwarmHoverDriverState {
+        next: Option<SwarmAct>,
+    }
+    type SwarmHoverDriver = SimPropHandle<SwarmHoverDriverState>;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct SwarmHoverProbeProps {
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        driver: Prop<SwarmHoverDriver>,
+        #[prop(default)]
+        server: Prop<SimPropHandle<Option<MockSwarmServer>>>,
+    }
+
+    fn build_mock_roster(st: &MockSwarmServer, now_ms: u64) -> Vec<AgentRunRecord> {
+        vec![
+            AgentRunRecord {
+                id: "run-arch".to_owned(),
+                thread_id: MAIN_THREAD_ID.to_owned(),
+                message_id: "msg-swarm-1".to_owned(),
+                swarm_id: Some(SWARM_ID.to_owned()),
+                provider_run_key: "arch-designer".to_owned(),
+                provider_session_id: Some("conv-arch".to_owned()),
+                origin: AgentRunOrigin::SwarmWorker,
+                role: "Architect".to_owned(),
+                roster_name: Some("arch-designer".to_owned()),
+                model: Some("claude-opus-4".to_owned()),
+                status: AgentRunStatus::Running,
+                task: "Draft RPC contract".to_owned(),
+                latest_activity: Some(st.arch_activity.clone()),
+                depth: 1,
+                step_count: st.arch_step_count,
+                has_transcript: true,
+                workspace_mode: Some("share".to_owned()),
+                workspace_path: Some("/sim/desktop-review".to_owned()),
+                visibility_tier: SubagentVisibilityTier::FullTranscript,
+                started_at: now_ms - 90_000,
+                updated_at: st.updated_at,
+                ..Default::default()
+            },
+            AgentRunRecord {
+                id: "run-dst".to_owned(),
+                thread_id: MAIN_THREAD_ID.to_owned(),
+                message_id: "msg-swarm-1".to_owned(),
+                swarm_id: Some(SWARM_ID.to_owned()),
+                provider_run_key: "dst-auditor".to_owned(),
+                provider_session_id: Some("conv-dst".to_owned()),
+                origin: AgentRunOrigin::SwarmWorker,
+                role: "Auditor".to_owned(),
+                roster_name: Some("dst-auditor".to_owned()),
+                model: Some("gpt-5.4".to_owned()),
+                status: AgentRunStatus::Running,
+                task: "Verify hover stability".to_owned(),
+                latest_activity: Some(st.dst_activity.clone()),
+                depth: 1,
+                step_count: 3,
+                has_transcript: true,
+                visibility_tier: SubagentVisibilityTier::FullTranscript,
+                started_at: now_ms - 60_000,
+                updated_at: st.updated_at,
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[component]
+    fn SwarmHoverProbe(props: SwarmHoverProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let server_handle = props.server.get_untracked();
+        let ui = Ui::with_clock(move || now_ms);
+        ui.page.set("chats".into());
+        ui.project.set(PROJECT.into());
+        ui.onboarded.set(true);
+        ui.snapshot_ready.set(true);
+        ui.snapshot.set(snapshot(now_ms));
+        ui.utility_clock.set(now_ms / 1_000 - 55);
+        ui.hosts.set(vec![
+            host("local", "Desktop", now_ms),
+            host("remote", "Build host", now_ms),
+        ]);
+        ui.chats.selected_thread.set(MAIN_THREAD_ID.into());
+
+        // Enable interactive control caps on the active runtime so [Interrupt] and [Stop] render.
+        let mut caps = RuntimeOrchestrationCaps::for_catalog_id("codex");
+        caps.interactive_control = InteractiveControlCaps {
+            steer: true,
+            interrupt: true,
+            kill: true,
+            resume: true,
+        };
+        ui.chats.acp_runtimes.set(AcpRuntimesState {
+            default_acp_agent: "codex".to_owned(),
+            runtimes: vec![AcpRuntimeEntry {
+                id: "codex".to_owned(),
+                name: "Codex".to_owned(),
+                binary: "codex".to_owned(),
+                installed: true,
+                path: Some("/usr/local/bin/codex".to_owned()),
+                is_default: true,
+                supports_orchestrator: true,
+                orchestration_caps: Some(caps),
+                capabilities: None,
+                probe_error: None,
+            }],
+            loading: false,
+            loaded: true,
+            error: String::new(),
+        });
+
+        let rpc_server = server_handle.clone();
+        ui.set_rpc_dispatcher(
+            Arc::new(canban_types::DeterministicIdGen::new(0x5A01)),
+            move |method, _params, _project| {
+                let mut guard = rpc_server.lock();
+                let st = guard.as_mut().expect("mock swarm server");
+                let resp = match method {
+                    "swarm.get" => {
+                        st.swarm_get_calls += 1;
+                        let plan_steps = vec![
+                            SwarmPlanStep {
+                                id: Some("p1".to_owned()),
+                                label: "Eliminate hover flicker".to_owned(),
+                                status: "running".to_owned(),
+                                owner: Some("arch-designer".to_owned()),
+                            },
+                            SwarmPlanStep {
+                                id: Some("p2".to_owned()),
+                                label: "Upgrade worker transcript".to_owned(),
+                                status: "pending".to_owned(),
+                                owner: Some("dst-auditor".to_owned()),
+                            },
+                        ];
+                        let swarm = SwarmGroupRecord {
+                            id: SWARM_ID.to_owned(),
+                            thread_id: MAIN_THREAD_ID.to_owned(),
+                            message_id: "msg-swarm-1".to_owned(),
+                            provider_swarm_ref: "agy-swarm-hover".to_owned(),
+                            title: "Hover Stability Swarm".to_owned(),
+                            status: SwarmStatus::Active,
+                            plan_steps: plan_steps.clone(),
+                            board_head_seq: 3,
+                            started_at: now_ms - 100_000,
+                            finished_at: None,
+                            updated_at: st.updated_at,
+                        };
+                        let roster = build_mock_roster(st, now_ms);
+                        Ok(json!({
+                            "swarm": swarm,
+                            "roster": roster,
+                            "plan_steps": plan_steps,
+                            "board_head_seq": 3,
+                        }))
+                    }
+                    "swarm.list" => Ok(json!({ "swarms": [] })),
+                    "agent.runs.list" => {
+                        let roster = build_mock_roster(st, now_ms);
+                        Ok(json!({ "runs": roster }))
+                    }
+                    "swarm.board.list" => {
+                        st.board_list_calls += 1;
+                        let msgs = vec![
+                            SwarmBoardMessageRecord {
+                                swarm_id: SWARM_ID.to_owned(),
+                                seq: 1,
+                                sender: "coordinator".to_owned(),
+                                kind: "post".to_owned(),
+                                mentions: vec!["all".to_owned()],
+                                text: "Swarm started".to_owned(),
+                                created_at: now_ms - 80_000,
+                            },
+                            SwarmBoardMessageRecord {
+                                swarm_id: SWARM_ID.to_owned(),
+                                seq: 2,
+                                sender: "arch-designer".to_owned(),
+                                kind: "post".to_owned(),
+                                mentions: vec!["coordinator".to_owned()],
+                                text: "Narrowing Roster memos".to_owned(),
+                                created_at: now_ms - 40_000,
+                            },
+                            SwarmBoardMessageRecord {
+                                swarm_id: SWARM_ID.to_owned(),
+                                seq: 3,
+                                sender: "dst-auditor".to_owned(),
+                                kind: "post".to_owned(),
+                                mentions: vec!["arch-designer".to_owned()],
+                                text: "Ready for DST check".to_owned(),
+                                created_at: now_ms - 10_000,
+                            },
+                        ];
+                        Ok(json!({
+                            "messages": msgs,
+                            "head_seq": 3,
+                            "has_more": false,
+                        }))
+                    }
+                    "agent.run.transcript" => {
+                        st.transcript_calls += 1;
+                        let roster = build_mock_roster(st, now_ms);
+                        let run = roster[0].clone();
+                        let items = vec![
+                            ChildTranscriptItem {
+                                sequence: 1,
+                                kind: "user_input".to_owned(),
+                                role: Some("user_explicit".to_owned()),
+                                text: Some("Fix hover flicker".to_owned()),
+                                created_at: now_ms - 50_000,
+                                ..Default::default()
+                            },
+                            ChildTranscriptItem {
+                                sequence: 2,
+                                kind: "planner_response".to_owned(),
+                                role: Some("model".to_owned()),
+                                text: Some("Split Roster into narrow memos.".to_owned()),
+                                created_at: now_ms - 20_000,
+                                ..Default::default()
+                            },
+                        ];
+                        Ok(json!({
+                            "run": run,
+                            "items": items,
+                            "has_more": false,
+                            "source": "agy_jsonl",
+                        }))
+                    }
+                    other => Err(anyhow::anyhow!("unexpected mock RPC: {other}")),
+                };
+                Box::pin(async move { resp })
+            },
+        );
+
+        open_swarm_inspector(
+            ui,
+            MAIN_THREAD_ID.to_owned(),
+            SWARM_ID.to_owned(),
+            "Hover Stability Swarm".to_owned(),
+            InspectorTab::Roster,
+            None,
+        );
+
+        view()
+            .w(px(460.))
+            .h(px(900.))
+            .relative()
+            .child(
+                view()
+                    .absolute()
+                    .label(SWARM_HOVER_ACT)
+                    .on_press(move |_: &()| {
+                        let act = driver.lock().next.take();
+                        if let Some(f) = act {
+                            f(ui);
+                        }
+                    }),
+            )
+            .child(chats::orchestration::render_inspector_pane(ui))
+    }
+
+    let server = SimPropHandle::new(Some(MockSwarmServer {
+        updated_at: now_ms - 5_000,
+        arch_activity: "Drafting RPC contract".to_owned(),
+        dst_activity: "Auditing roster memos".to_owned(),
+        arch_step_count: 6,
+        swarm_get_calls: 0,
+        board_list_calls: 0,
+        transcript_calls: 0,
+    }));
+    let driver = SwarmHoverDriver::default();
+
+    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
+    let _clock = clock.enter();
+    let mut core = Core::new(ApproxTextEngine, size(px(460.), px(900.)));
+    core.set_components(nsh_base::registry());
+    core.set_tree_order_tracking(true);
+    let probe_driver = driver.clone();
+    let probe_server = server.clone();
+    core.mount_root(&Root::new::<SwarmHoverProbe>(move || {
+        SwarmHoverProbeProps {
+            now_ms: now_ms.into(),
+            driver: probe_driver.clone().into(),
+            server: probe_server.clone().into(),
+        }
+    }));
+    let mut mounted = Mounted::default();
+    mounted
+        .pump_changes(&mut core, &clock)
+        .context("initial mount of SwarmHoverProbe")?;
+
+    let driver_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, n)| (n.label.as_deref() == Some(SWARM_HOVER_ACT)).then_some(id))
+        .context("missing SwarmHoverProbe driver")?;
+
+    let find_hover_target_for_text = |m: &Mounted, exact_text: &str| -> Result<NodeId> {
+        let text_id = m
+            .nodes
+            .iter()
+            .find_map(|(&id, n)| (n.text == exact_text).then_some(id))
+            .with_context(|| format!("missing text node {exact_text:?}"))?;
+        let mut cur = Some(text_id);
+        while let Some(id) = cur {
+            if m.nodes
+                .get(&id)
+                .is_some_and(crate::ui_probe::SimNode::hoverable)
+            {
+                return Ok(id);
+            }
+            cur = m.nodes.get(&id).and_then(|n| n.parent);
+        }
+        anyhow::bail!("text node {exact_text:?} has no hoverable ancestor");
+    };
+
+    let assert_hover_preserved = |core: &mut Core<ApproxTextEngine>,
+                                  mounted: &mut Mounted,
+                                  clock: &Clock,
+                                  targets: &[(&str, NodeId)],
+                                  act_name: &str,
+                                  act: SwarmAct|
+     -> Result<()> {
+        for &(_, id) in targets {
+            core.set_states(id, state::HOVERED);
+        }
+        let arming = mounted
+            .pump_changes(core, clock)
+            .with_context(|| format!("arming hover before {act_name}"))?;
+        for &(name, id) in targets {
+            ensure!(
+                !arming.deleted.contains(&id)
+                    && !arming.detached.contains(&id)
+                    && !arming.hover_tracking_lost.contains(&id),
+                "arming hover invalidated {name} before {act_name}"
+            );
+        }
+        driver.lock().next = Some(act);
+        ensure!(
+            core.component_event(driver_id, EventKind::Press, &EventPayload::None),
+            "SwarmHoverProbe driver did not receive {act_name}"
+        );
+        let changes = mounted
+            .pump_changes(core, clock)
+            .with_context(|| format!("pumping {act_name}"))?;
+        for &(name, id) in targets {
+            ensure!(
+                mounted.nodes.contains_key(&id)
+                    && !changes.deleted.contains(&id)
+                    && !changes.detached.contains(&id)
+                    && !changes.created.contains(&id)
+                    && !changes.hover_tracking_lost.contains(&id),
+                "Swarm hover stability violated on {name} (node {id:?}) during {act_name}: \
+                 exists={} deleted={} detached={} recreated={} hover_lost={}",
+                mounted.nodes.contains_key(&id),
+                changes.deleted.contains(&id),
+                changes.detached.contains(&id),
+                changes.created.contains(&id),
+                changes.hover_tracking_lost.contains(&id),
+            );
+        }
+        Ok(())
+    };
+
+    // 1. Roster tab: Workers rows + Board Entry stay mounted & hovered across background ticks,
+    //    no-op OrchestrationDelta (volatile updated_at bump), AND single-worker latest_activity update!
+    ensure!(
+        mounted.has_text("@arch-designer")
+            && mounted.has_text("@dst-auditor")
+            && mounted.has_text("BOARD · 3")
+            && mounted.has_text("Drafting RPC contract"),
+        "Swarm Roster fixture did not render expected rows"
+    );
+    let roster_targets = vec![
+        (
+            "Roster @arch-designer row",
+            find_hover_target_for_text(&mounted, "@arch-designer")?,
+        ),
+        (
+            "Roster @dst-auditor row",
+            find_hover_target_for_text(&mounted, "@dst-auditor")?,
+        ),
+        (
+            "Roster BOARD · 3 entry",
+            find_hover_target_for_text(&mounted, "BOARD · 3")?,
+        ),
+    ];
+
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &roster_targets,
+        "Roster runtime_clock",
+        Box::new(|ui| Perturbation::RuntimeClock.apply(ui)),
+    )?;
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &roster_targets,
+        "Roster utility_clock",
+        Box::new(|ui| Perturbation::UtilityClock.apply(ui)),
+    )?;
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &roster_targets,
+        "Roster SnapshotHeartbeat",
+        Box::new(|ui| Perturbation::SnapshotHeartbeat.apply(ui)),
+    )?;
+    let swarm_gets_before = server.lock().as_ref().unwrap().swarm_get_calls;
+    server.lock().as_mut().unwrap().updated_at += 5_000;
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &roster_targets,
+        "Roster no-op OrchestrationDelta (updated_at bump)",
+        Box::new(|ui| {
+            apply_orchestration_delta(
+                ui,
+                "local",
+                10,
+                MAIN_THREAD_ID,
+                Some(SWARM_ID),
+                Some("run-arch"),
+                Some(3),
+            );
+        }),
+    )?;
+    ensure!(
+        server.lock().as_ref().unwrap().swarm_get_calls > swarm_gets_before,
+        "no-op OrchestrationDelta must exercise swarm.get RPC path"
+    );
+
+    // Single-worker latest_activity update must update text in place WITHOUT remounting the hovered row!
+    {
+        let mut g = server.lock();
+        let st = g.as_mut().unwrap();
+        st.updated_at += 5_000;
+        st.arch_activity = "Updating inspector_roster.rs".to_owned();
+    }
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &roster_targets,
+        "Roster single-worker latest_activity update",
+        Box::new(|ui| {
+            apply_orchestration_delta(
+                ui,
+                "local",
+                11,
+                MAIN_THREAD_ID,
+                Some(SWARM_ID),
+                Some("run-arch"),
+                Some(3),
+            );
+        }),
+    )?;
+    ensure!(
+        mounted.has_text("Updating inspector_roster.rs"),
+        "single-worker latest_activity update must render updated activity text in place"
+    );
+
+    // 2. Board tab: @sender chip, @mention chip, and Filter button keep hover across ticks & no-op delta!
+    driver.lock().next = Some(Box::new(|ui| select_inspector_tab(ui, InspectorTab::Board)));
+    ensure!(
+        core.component_event(driver_id, EventKind::Press, &EventPayload::None),
+        "failed to switch to Board tab"
+    );
+    mounted.pump_changes(&mut core, &clock)?;
+    ensure!(
+        mounted.has_text("Narrowing Roster memos") && mounted.has_text("Filter: All"),
+        "Board tab fixture did not render messages and filter"
+    );
+    let board_targets = vec![
+        (
+            "Board @arch-designer sender chip",
+            find_hover_target_for_text(&mounted, "@arch-designer")?,
+        ),
+        (
+            "Board @coordinator mention chip",
+            find_hover_target_for_text(&mounted, "@coordinator")?,
+        ),
+        (
+            "Board Filter: All button",
+            find_hover_target_for_text(&mounted, "Filter: All")?,
+        ),
+    ];
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &board_targets,
+        "Board runtime_clock",
+        Box::new(|ui| Perturbation::RuntimeClock.apply(ui)),
+    )?;
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &board_targets,
+        "Board utility_clock",
+        Box::new(|ui| Perturbation::UtilityClock.apply(ui)),
+    )?;
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &board_targets,
+        "Board SnapshotHeartbeat",
+        Box::new(|ui| Perturbation::SnapshotHeartbeat.apply(ui)),
+    )?;
+    let board_calls_before = server.lock().as_ref().unwrap().board_list_calls;
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &board_targets,
+        "Board no-op OrchestrationDelta",
+        Box::new(|ui| {
+            apply_orchestration_delta(
+                ui,
+                "local",
+                12,
+                MAIN_THREAD_ID,
+                Some(SWARM_ID),
+                None,
+                Some(3),
+            );
+        }),
+    )?;
+    ensure!(
+        server.lock().as_ref().unwrap().board_list_calls > board_calls_before,
+        "Board no-op OrchestrationDelta must exercise swarm.board.list RPC path"
+    );
+
+    // 3. Transcript tab: worker switcher, [Diff][Files][>_], [Interrupt][Stop], and ‹ keep hover
+    //    across ticks, no-op OrchestrationDelta, updated_at bump, and step_count/activity updates!
+    driver.lock().next = Some(Box::new(|ui| {
+        select_transcript_worker(ui, "run-arch".to_owned());
+    }));
+    ensure!(
+        core.component_event(driver_id, EventKind::Press, &EventPayload::None),
+        "failed to switch to Transcript tab"
+    );
+    mounted.pump_changes(&mut core, &clock)?;
+    ensure!(
+        mounted.has_text("@arch-designer")
+            && mounted.has_text("Diff")
+            && mounted.has_text("Files")
+            && mounted.has_text(">_")
+            && mounted.has_text("Interrupt")
+            && mounted.has_text("Stop")
+            && mounted.has_text("6 tools"),
+        "Transcript header fixture missing expected controls"
+    );
+    let transcript_targets = vec![
+        (
+            "Transcript back button ‹",
+            find_hover_target_for_text(&mounted, "‹")?,
+        ),
+        (
+            "Transcript worker switcher",
+            find_hover_target_for_text(&mounted, "@arch-designer")?,
+        ),
+        (
+            "Transcript Diff button",
+            find_hover_target_for_text(&mounted, "Diff")?,
+        ),
+        (
+            "Transcript Files button",
+            find_hover_target_for_text(&mounted, "Files")?,
+        ),
+        (
+            "Transcript Shell button >_",
+            find_hover_target_for_text(&mounted, ">_")?,
+        ),
+        (
+            "Transcript Interrupt button",
+            find_hover_target_for_text(&mounted, "Interrupt")?,
+        ),
+        (
+            "Transcript Stop button",
+            find_hover_target_for_text(&mounted, "Stop")?,
+        ),
+    ];
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &transcript_targets,
+        "Transcript runtime_clock",
+        Box::new(|ui| Perturbation::RuntimeClock.apply(ui)),
+    )?;
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &transcript_targets,
+        "Transcript utility_clock",
+        Box::new(|ui| Perturbation::UtilityClock.apply(ui)),
+    )?;
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &transcript_targets,
+        "Transcript SnapshotHeartbeat",
+        Box::new(|ui| Perturbation::SnapshotHeartbeat.apply(ui)),
+    )?;
+    let tx_calls_before = server.lock().as_ref().unwrap().transcript_calls;
+    {
+        let mut g = server.lock();
+        let st = g.as_mut().unwrap();
+        st.updated_at += 5_000;
+        st.arch_activity = "Running cargo clippy".to_owned();
+        st.dst_activity = "Checking board chips".to_owned();
+        st.arch_step_count = 7;
+    }
+    assert_hover_preserved(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &transcript_targets,
+        "Transcript OrchestrationDelta (updated_at + activity + step_count)",
+        Box::new(|ui| {
+            apply_orchestration_delta(
+                ui,
+                "local",
+                13,
+                MAIN_THREAD_ID,
+                Some(SWARM_ID),
+                Some("run-arch"),
+                Some(3),
+            );
+        }),
+    )?;
+    ensure!(
+        server.lock().as_ref().unwrap().transcript_calls > tx_calls_before,
+        "Transcript OrchestrationDelta must exercise agent.run.transcript RPC path"
+    );
+    ensure!(
+        mounted.has_text("7 tools"),
+        "Transcript header must update step count reactively in place to '7 tools'"
+    );
+
+    trace.record_actor(
+        109,
+        now_ms,
+        "DesktopUI",
+        "swarm_inspector_hover_stability_verified",
+        json!({
+            "roster_targets": roster_targets.len(),
+            "board_targets": board_targets.len(),
+            "transcript_targets": transcript_targets.len(),
         })
         .to_string(),
     );
