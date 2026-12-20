@@ -5859,35 +5859,58 @@ fn thread_view_inner(
     });
 
     // Keep Mobile's local `messages` signal synchronized whenever shared `ui.chats.threads`
-    // changes outside Mobile's own fetch/send paths (e.g. `chats::state::send_payload`,
-    // `load_thread_messages`, or queue auto-drain). On WASM, pure in-place streaming delta
-    // appends stay gated by the 32ms coalesced `delta_seq` observer above.
+    // changes via non-`ChatDelta` paths (`load_thread_messages`, `send_payload`,
+    // `hydrate_thread_from_cache`, `stop_turn`, action-card status updates). `ChatDelta` writes
+    // never bump `thread_messages_sync`, keeping streaming exclusively on the coalesced
+    // `delta_seq` / `delta_log` path without duplicate appends or WASM coalescing bypasses.
     {
         let tid_sync = thread_id.clone();
-        let last_sync_delta_seq = stored(ui.chats.delta_seq.get_untracked());
+        let delta_flush_timer = std::rc::Rc::clone(&delta_flush_timer);
+        let pending_delta_patches = std::rc::Rc::clone(&pending_delta_patches);
+        let pending_delta_rolled_over = std::rc::Rc::clone(&pending_delta_rolled_over);
+        let last_seen_sync = stored(
+            ui.chats
+                .thread_messages_sync
+                .with_untracked(|(seq, _)| *seq),
+        );
         effect(move || {
-            let Some((entry_initialized, cached_msgs)) = ui.chats.threads.with(|map| {
+            let (sync_seq, changed_tid) = ui.chats.thread_messages_sync.get();
+            if sync_seq == last_seen_sync.replace(sync_seq) {
+                return;
+            }
+            if changed_tid != tid_sync
+                && strip_host_prefix(&changed_tid) != strip_host_prefix(&tid_sync)
+            {
+                return;
+            }
+            // Cancel any buffered delta timer & clear pending patches before syncing from
+            // `ui.chats.threads` (which already reflects all applied deltas up to `delta_seq`)
+            // so buffered chunks can never double-apply on top of the synced snapshot.
+            if let Some(handle) = delta_flush_timer.borrow_mut().take() {
+                handle.cancel();
+            }
+            pending_delta_patches.borrow_mut().clear();
+            pending_delta_rolled_over.set(false);
+            let Some((entry_initialized, cached_msgs)) = ui.chats.threads.with_untracked(|map| {
                 map.get(&tid_sync)
                     .map(|st| (st.initialized, st.messages.clone()))
             }) else {
                 return;
             };
-            let cur_delta_seq = ui.chats.delta_seq.get_untracked();
-            let delta_changed = last_sync_delta_seq.replace(cur_delta_seq) != cur_delta_seq;
-            let same_structure = messages.with_untracked(|cur| {
-                cur.len() == cached_msgs.len()
-                    && cur.iter().zip(cached_msgs.iter()).all(|(a, b)| {
-                        a.id == b.id && a.sequence == b.sequence && a.status == b.status
-                    })
-            });
-            if cfg!(target_arch = "wasm32") && delta_changed && same_structure {
-                return;
-            }
-            if (!cached_msgs.is_empty() || entry_initialized)
-                && messages.with_untracked(|cur| cur != &cached_msgs)
+            if entry_initialized {
+                if messages.with_untracked(|cur| cur != &cached_msgs) {
+                    let _ = messages.try_set(cached_msgs);
+                    let _ = hydrated.try_set(true);
+                }
+            } else if !cached_msgs.is_empty()
+                && let Some(mut list) = messages.try_get()
             {
-                let _ = messages.try_set(cached_msgs);
-                let _ = hydrated.try_set(true);
+                let before = list.clone();
+                chat_state::merge_chat_messages_monotonic(&mut list, cached_msgs, false);
+                if list != before {
+                    let _ = messages.try_set(list);
+                    let _ = hydrated.try_set(true);
+                }
             }
         });
     }
@@ -12469,7 +12492,7 @@ fn render_mobile_tool_group(
                     .text_color(TEXT),
             );
         }
-        if let Some(err) = error.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(err) = error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             detail = detail.child(
                 text(err.to_owned())
                     .font_family(MONO_FONT)
@@ -12615,7 +12638,7 @@ fn render_mobile_tool_group(
                                 .text_color(TEXT),
                         );
                     }
-                    if let Some(err) = error.as_deref().filter(|s| !s.is_empty()) {
+                    if let Some(err) = error.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         has_detail = true;
                         item_detail = item_detail.child(
                             text(err.to_owned())

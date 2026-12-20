@@ -542,6 +542,10 @@ pub struct State {
     pub epoch: Signal<u64>,
     pub delta_seq: Signal<u64>,
     pub delta_log: Stored<VecDeque<(u64, String, ChatDeltaPatch)>>,
+    /// Monotonic `(seq, thread_id)` notification bumped exclusively by non-`ChatDelta`
+    /// mutations to `threads[thread_id].messages` so Mobile's local `messages` signal stays
+    /// synchronized without reacting to `ChatDelta` writes (which stay on `delta_seq`).
+    pub thread_messages_sync: Signal<(u64, String)>,
     pub composer_focus: Signal<u64>,
     pub bot_search: Signal<String>,
     pub channel: super::channel_state::ChannelState,
@@ -601,6 +605,7 @@ impl State {
             epoch: signal(0),
             delta_seq: signal(0),
             delta_log: stored(VecDeque::new()),
+            thread_messages_sync: signal((0, String::new())),
             composer_focus: signal(0),
             bot_search: signal(String::new()),
             channel: super::channel_state::ChannelState::new(),
@@ -6036,6 +6041,30 @@ pub(crate) fn is_placeholder_message(msg: &ChatMessage) -> bool {
     msg.id.starts_with("optimistic:") || msg.id.starts_with("offline:") || msg.sequence == u64::MAX
 }
 
+fn placeholder_request_key(msg: &ChatMessage) -> Option<&str> {
+    is_placeholder_message(msg)
+        .then_some(msg.client_request_key.as_deref())
+        .flatten()
+        .filter(|k| !k.is_empty())
+}
+
+/// Notifies observers (such as Mobile's `thread_view_inner`) that `threads[thread_id].messages`
+/// changed outside `apply_chat_delta_event` (e.g. `load_thread_messages`, `send_payload`,
+/// `hydrate_thread_from_cache`, `stop_turn`, or action-card updates).
+pub(crate) fn notify_thread_messages_synced(ui: Ui, thread_id: &str) {
+    if ui.chats.epoch.try_get().is_none() {
+        return;
+    }
+    let next = ui
+        .chats
+        .thread_messages_sync
+        .with_untracked(|(seq, _)| seq.wrapping_add(1));
+    let _ = ui
+        .chats
+        .thread_messages_sync
+        .try_set((next, thread_id.to_owned()));
+}
+
 /// Computes the incremental `chat.messages.list` cursor (`after_sequence = cursor.saturating_sub(1)`).
 /// Always rewinds to the lowest still-`Streaming` non-placeholder message sequence so newer messages
 /// (`RichEmbed`, `ActionCard`, system/workflow notices, `chat.steer`, external channel messages) at
@@ -6655,12 +6684,23 @@ pub fn hydrate_thread_from_cache(ui: Ui, thread_id: &str) -> bool {
         entry.messages = cached_messages;
         sort_chat_messages_preserving_order(&mut entry.messages);
         for opt in pending_optimistic {
-            let matched = opt.client_request_key.as_deref().is_some_and(|key| {
+            let matched_real = opt.client_request_key.as_deref().is_some_and(|key| {
                 entry.messages.iter().any(|m| {
                     !is_placeholder_message(m) && m.client_request_key.as_deref() == Some(key)
                 })
             });
-            if !matched && !entry.messages.iter().any(|m| m.id == opt.id) {
+            if matched_real {
+                continue;
+            }
+            let opt_key = placeholder_request_key(&opt);
+            if let Some(existing) = entry.messages.iter_mut().find(|m| {
+                m.id == opt.id
+                    || (opt_key.is_some()
+                        && is_placeholder_message(m)
+                        && m.client_request_key.as_deref() == opt_key)
+            }) {
+                *existing = canban_sync::merge_chat_message_monotonic(existing, &opt);
+            } else {
                 entry.messages.push(opt);
             }
         }
@@ -6677,6 +6717,7 @@ pub fn hydrate_thread_from_cache(ui: Ui, thread_id: &str) -> bool {
         entry.error.clear();
         trim_thread_messages(entry);
     });
+    notify_thread_messages_synced(ui, thread_id);
     touch_thread_lru(ui, thread_id);
     evict_chat_thread_cache_lru(ui);
     true
@@ -6759,14 +6800,21 @@ pub(crate) fn apply_incremental_delta_to_messages(
     (false, None)
 }
 
-/// Stable sort for thread messages that keeps sequenced messages ordered strictly by
-/// `sequence` and unsequenced pending placeholders (`sequence == u64::MAX`) trailing in
-/// chronological `created_at` order (preserving insertion order for same-millisecond sends
-/// such as steer+send or unpadded `-9` vs `-10` counters).
+/// Stable sort for thread messages that keeps sequenced messages (`sequence != u64::MAX`)
+/// ordered strictly by `sequence` and unsequenced pending placeholders (`sequence == u64::MAX`)
+/// trailing in chronological `created_at` order (mapping zero timestamps to `u64::MAX` so
+/// untimestamped synthetics never sort ahead of timestamped placeholders, and relying on Rust's
+/// stable sort to preserve insertion order for same-millisecond sends such as steer+send or
+/// unpadded `-9` vs `-10` counters).
 pub(crate) fn sort_chat_messages_preserving_order(messages: &mut [ChatMessage]) {
     messages.sort_by_key(|m| {
         if m.sequence == u64::MAX {
-            (u64::MAX, m.created_at)
+            let ts = if m.created_at == 0 {
+                u64::MAX
+            } else {
+                m.created_at
+            };
+            (u64::MAX, ts)
         } else {
             (m.sequence, 0)
         }
@@ -6775,8 +6823,8 @@ pub(crate) fn sort_chat_messages_preserving_order(messages: &mut [ChatMessage]) 
 
 /// Monotonically merge incoming `chat.messages.list` messages into `messages` (used by both
 /// Desktop and Mobile/WebUI). Preserves terminal statuses, longer in-flight `ChatDelta` chunks,
-/// newer real messages (`sequence > max_incoming_seq`), and unmatched optimistic placeholders in
-/// their original chronological insertion order.
+/// newer real messages (`sequence > max_incoming_seq`), and unmatched optimistic/offline
+/// placeholders deduplicated by `id` or `client_request_key` in original insertion order.
 pub(crate) fn merge_chat_messages_monotonic(
     messages: &mut Vec<ChatMessage>,
     incoming: Vec<ChatMessage>,
@@ -6790,19 +6838,33 @@ pub(crate) fn merge_chat_messages_monotonic(
             .map(|m| m.sequence)
             .max()
             .unwrap_or(0);
-        // Preserve `prev` insertion order in `prev_slots` with an ID -> slot index lookup
+        // Preserve `prev` insertion order in `prev_slots` with ID and placeholder-key lookups
         // instead of iterating a `BTreeMap` by `id` (which would sort pending placeholders
         // alphabetically, scrambling e.g. `chat-steer` vs `chat-send`, `-9` vs `-10`, or
         // `offline:` vs `optimistic:`).
         let mut prev_slots: Vec<Option<ChatMessage>> = Vec::with_capacity(prev.len());
         let mut prev_idx_by_id: BTreeMap<String, usize> = BTreeMap::new();
+        let mut prev_placeholder_idx_by_key: BTreeMap<String, usize> = BTreeMap::new();
         for msg in prev {
-            if let Some(&idx) = prev_idx_by_id.get(&msg.id) {
+            let matched_idx = prev_idx_by_id.get(&msg.id).copied().or_else(|| {
+                placeholder_request_key(&msg)
+                    .and_then(|k| prev_placeholder_idx_by_key.get(k).copied())
+            });
+            if let Some(idx) = matched_idx {
                 if let Some(existing) = prev_slots[idx].as_mut() {
-                    *existing = canban_sync::merge_chat_message_monotonic(existing, &msg);
+                    let merged_msg = canban_sync::merge_chat_message_monotonic(existing, &msg);
+                    prev_idx_by_id.insert(merged_msg.id.clone(), idx);
+                    if let Some(k) = placeholder_request_key(&merged_msg) {
+                        prev_placeholder_idx_by_key.insert(k.to_owned(), idx);
+                    }
+                    *existing = merged_msg;
                 }
             } else {
-                prev_idx_by_id.insert(msg.id.clone(), prev_slots.len());
+                let idx = prev_slots.len();
+                prev_idx_by_id.insert(msg.id.clone(), idx);
+                if let Some(k) = placeholder_request_key(&msg) {
+                    prev_placeholder_idx_by_key.insert(k.to_owned(), idx);
+                }
                 prev_slots.push(Some(msg));
             }
         }
@@ -6841,12 +6903,24 @@ pub(crate) fn merge_chat_messages_monotonic(
                 {
                     continue;
                 }
-                if let Some(&idx) = prev_idx_by_id.get(&inc.id) {
+                let inc_key = placeholder_request_key(&inc).map(str::to_owned);
+                let matched_idx = prev_idx_by_id.get(&inc.id).copied().or_else(|| {
+                    inc_key
+                        .as_deref()
+                        .and_then(|k| prev_placeholder_idx_by_key.get(k).copied())
+                });
+                if let Some(idx) = matched_idx {
                     if prev_slots[idx].as_ref().is_some_and(is_placeholder_message) {
-                        // Merge in place so matching `prev` placeholders keep their exact
-                        // relative position among other pending placeholders in `prev_slots`.
+                        // Merge in place (matching by `id` or `client_request_key`) so `prev`
+                        // placeholders never duplicate or jump ahead of earlier placeholders.
                         if let Some(existing) = prev_slots[idx].as_mut() {
-                            *existing = canban_sync::merge_chat_message_monotonic(existing, &inc);
+                            let merged_msg =
+                                canban_sync::merge_chat_message_monotonic(existing, &inc);
+                            prev_idx_by_id.insert(merged_msg.id.clone(), idx);
+                            if let Some(k) = placeholder_request_key(&merged_msg) {
+                                prev_placeholder_idx_by_key.insert(k.to_owned(), idx);
+                            }
+                            *existing = merged_msg;
                         }
                     } else {
                         prev_idx_by_id.remove(&inc.id);
@@ -6861,8 +6935,11 @@ pub(crate) fn merge_chat_messages_monotonic(
                             merged.push(chosen);
                         }
                     }
-                } else if let Some(slot) = incoming_placeholders.iter_mut().find(|m| m.id == inc.id)
-                {
+                } else if let Some(slot) = incoming_placeholders.iter_mut().find(|m| {
+                    m.id == inc.id
+                        || (inc_key.is_some()
+                            && m.client_request_key.as_deref() == inc_key.as_deref())
+                }) {
                     *slot = canban_sync::merge_chat_message_monotonic(slot, &inc);
                 } else {
                     incoming_placeholders.push(inc);
@@ -6870,21 +6947,34 @@ pub(crate) fn merge_chat_messages_monotonic(
             }
         }
         // Preserve strictly newer `ChatDelta` messages (arrived while slow full-page RPC was in flight)
-        // and any unmatched optimistic/streaming placeholders in original insertion order.
+        // and any unmatched optimistic/offline/streaming placeholders in original insertion order.
+        let push_placeholder = |merged: &mut Vec<ChatMessage>, ph: ChatMessage| {
+            let matched_real_by_id = merged
+                .iter()
+                .any(|m| !is_placeholder_message(m) && m.id == ph.id);
+            let matched_real_by_key = ph.client_request_key.as_deref().is_some_and(|key| {
+                merged.iter().any(|m| {
+                    !is_placeholder_message(m) && m.client_request_key.as_deref() == Some(key)
+                })
+            });
+            if matched_real_by_id || matched_real_by_key {
+                return;
+            }
+            let ph_key = placeholder_request_key(&ph);
+            if let Some(existing) = merged.iter_mut().find(|m| {
+                m.id == ph.id
+                    || (ph_key.is_some()
+                        && is_placeholder_message(m)
+                        && m.client_request_key.as_deref() == ph_key)
+            }) {
+                *existing = canban_sync::merge_chat_message_monotonic(existing, &ph);
+            } else {
+                merged.push(ph);
+            }
+        };
         for leftover in prev_slots.into_iter().flatten() {
             if is_placeholder_message(&leftover) {
-                let matched_by_id = merged
-                    .iter()
-                    .any(|m| !is_placeholder_message(m) && m.id == leftover.id);
-                let matched_by_key = leftover.client_request_key.as_deref().is_some_and(|key| {
-                    merged.iter().any(|m| {
-                        !is_placeholder_message(m) && m.client_request_key.as_deref() == Some(key)
-                    })
-                });
-                if !matched_by_id && !matched_by_key && !merged.iter().any(|m| m.id == leftover.id)
-                {
-                    merged.push(leftover);
-                }
+                push_placeholder(&mut merged, leftover);
             } else if leftover.sequence > max_incoming_seq
                 && !merged.iter().any(|m| m.id == leftover.id)
             {
@@ -6892,17 +6982,7 @@ pub(crate) fn merge_chat_messages_monotonic(
             }
         }
         for ph in incoming_placeholders {
-            let matched_by_id = merged
-                .iter()
-                .any(|m| !is_placeholder_message(m) && m.id == ph.id);
-            let matched_by_key = ph.client_request_key.as_deref().is_some_and(|key| {
-                merged.iter().any(|m| {
-                    !is_placeholder_message(m) && m.client_request_key.as_deref() == Some(key)
-                })
-            });
-            if !matched_by_id && !matched_by_key && !merged.iter().any(|m| m.id == ph.id) {
-                merged.push(ph);
-            }
+            push_placeholder(&mut merged, ph);
         }
         sort_chat_messages_preserving_order(&mut merged);
         *messages = merged;
@@ -6922,7 +7002,13 @@ pub(crate) fn merge_chat_messages_monotonic(
             {
                 continue;
             }
-            if let Some(existing) = merged.iter_mut().find(|m| m.id == inc.id) {
+            let inc_key = placeholder_request_key(&inc);
+            if let Some(existing) = merged.iter_mut().find(|m| {
+                m.id == inc.id
+                    || (inc_key.is_some()
+                        && is_placeholder_message(m)
+                        && m.client_request_key.as_deref() == inc_key)
+            }) {
                 *existing = canban_sync::merge_chat_message_monotonic(existing, &inc);
             } else {
                 merged.push(inc);
@@ -7353,6 +7439,7 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                             }
                         });
                     }
+                    notify_thread_messages_synced(ui, &tid_cb);
                     touch_thread_lru(ui, &tid_cb);
                     evict_chat_thread_cache_lru(ui);
                     true
@@ -8070,6 +8157,7 @@ fn send_payload_with_queue_restore_and_error(
             entry.initialized = true;
             trim_thread_messages(entry);
         });
+        notify_thread_messages_synced(ui, &thread_id);
         touch_thread_lru(ui, &thread_id);
         evict_chat_thread_cache_lru(ui);
         if clear_composer {
@@ -8177,6 +8265,7 @@ fn send_payload_with_queue_restore_and_error(
         entry.initialized = true;
         trim_thread_messages(entry);
     });
+    notify_thread_messages_synced(ui, &thread_id);
     touch_thread_lru(ui, &thread_id);
     evict_chat_thread_cache_lru(ui);
     let saved_text = text.clone();
@@ -8221,12 +8310,19 @@ fn send_payload_with_queue_restore_and_error(
                             {
                                 *existing =
                                     canban_sync::merge_chat_message_monotonic(existing, &msg);
-                                entry
-                                    .messages
-                                    .retain(|m| m.id != opt_id_cb || m.id == msg.id);
-                            } else if let Some(slot) =
-                                entry.messages.iter_mut().find(|m| m.id == opt_id_cb)
-                            {
+                                entry.messages.retain(|m| {
+                                    m.id == msg.id
+                                        || !(m.id == opt_id_cb
+                                            || (is_placeholder_message(m)
+                                                && m.client_request_key.as_deref()
+                                                    == Some(req_key_cb.as_str())))
+                                });
+                            } else if let Some(slot) = entry.messages.iter_mut().find(|m| {
+                                m.id == opt_id_cb
+                                    || (is_placeholder_message(m)
+                                        && m.client_request_key.as_deref()
+                                            == Some(req_key_cb.as_str()))
+                            }) {
                                 // Replace optimistic placeholder in place to preserve chronological order.
                                 *slot = msg;
                             } else {
@@ -8236,6 +8332,7 @@ fn send_payload_with_queue_restore_and_error(
                             entry.initialized = true;
                             trim_thread_messages(entry);
                         });
+                        notify_thread_messages_synced(ui, &tid_cb);
                         ui.chats.offline_queued_messages.update(|m| {
                             let set = m.entry(tid_cb.clone()).or_default();
                             set.insert(msg_id);
@@ -8373,6 +8470,7 @@ fn send_payload_with_queue_restore_and_error(
                         }
                     });
                 }
+                notify_thread_messages_synced(ui, &tid_cb);
                 touch_thread_lru(ui, &tid_cb);
                 evict_chat_thread_cache_lru(ui);
                 if let Some(mut key_map) = ui.chats.pending_send_keys_by_thread.try_get()
@@ -8402,6 +8500,7 @@ fn send_payload_with_queue_restore_and_error(
                         entry.messages.retain(|m| m.id != opt_id_cb);
                     }
                 });
+                notify_thread_messages_synced(ui, &tid_cb);
             }
             if !restore_queue.is_empty()
                 && let Some(mut q) = ui.chats.queued_messages.try_get()
@@ -8636,6 +8735,7 @@ pub fn cancel_streaming(ui: Ui, thread_id: String) {
             });
         }
     });
+    notify_thread_messages_synced(ui, &thread_id);
     let mut params = json!({ "thread_id": thread_id });
     if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
         params["host_id"] = json!(host_id);
@@ -8684,8 +8784,9 @@ pub fn set_action_card_status(ui: Ui, action_id: &str, status: &str) {
     let Some(mut threads) = ui.chats.threads.try_get() else {
         return;
     };
-    let mut changed = false;
-    for state in threads.values_mut() {
+    let mut changed_threads: Vec<String> = Vec::new();
+    for (tid, state) in threads.iter_mut() {
+        let mut thread_changed = false;
         for msg in &mut state.messages {
             for part in &mut msg.parts {
                 if let ChatContentPart::ActionCard(card) = part
@@ -8693,13 +8794,19 @@ pub fn set_action_card_status(ui: Ui, action_id: &str, status: &str) {
                     && card.status != status
                 {
                     card.status = status.to_owned();
-                    changed = true;
+                    thread_changed = true;
                 }
             }
         }
+        if thread_changed {
+            changed_threads.push(tid.clone());
+        }
     }
-    if changed {
+    if !changed_threads.is_empty() {
         let _ = ui.chats.threads.try_set(threads);
+        for tid in changed_threads {
+            notify_thread_messages_synced(ui, &tid);
+        }
     }
 }
 
