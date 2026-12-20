@@ -300,32 +300,15 @@ fn build_agy_orchestrator_pre_args(
             effort_labels: m.effort_labels,
         })
         .collect();
-    let merge_into = |target: &mut Vec<canban_runtimes::ModelOption>,
-                      incoming: Vec<canban_runtimes::ModelOption>| {
-        for item in incoming {
-            if let Some(existing) = target.iter_mut().find(|m| m.id == item.id) {
-                for (eff, label) in item.effort_labels {
-                    existing.effort_labels.entry(eff).or_insert(label);
-                }
-            } else {
-                target.push(item);
-            }
-        }
-    };
     if !probed_agy_models.is_empty() {
-        merge_into(
-            &mut catalog_models,
-            canban_runtimes::collapse_agy_models(probed_agy_models.to_vec()),
-        );
+        catalog_models = canban_runtimes::merge_agy_models(&catalog_models, probed_agy_models);
     }
     if let Some(agy_entry) = canban_runtimes::builtin_catalog()
         .into_iter()
         .find(|e| e.id == "agy")
     {
-        merge_into(
-            &mut catalog_models,
-            canban_runtimes::collapse_agy_models(agy_entry.default_models),
-        );
+        catalog_models =
+            canban_runtimes::merge_agy_models(&catalog_models, &agy_entry.default_models);
     }
     let mut orch_obj = serde_json::Map::new();
     let planner_label = if let Some(ref planner_model) = cfg.planner_model {

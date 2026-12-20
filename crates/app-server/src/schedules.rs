@@ -2876,7 +2876,8 @@ impl AppServer {
             }))?,
         )?;
 
-        let mut argv = canban_runtimes::command(
+        let probed_agy = self.probed_agy_models();
+        let mut argv = canban_runtimes::command_with_agy_models(
             &prof,
             session_id.as_deref(),
             true,
@@ -2887,6 +2888,7 @@ impl AppServer {
                 ("cli", &self.cli.to_string_lossy()),
                 ("prompt", &prompt),
             ],
+            &probed_agy,
         )?;
         let is_herdr_template = prof
             .preset

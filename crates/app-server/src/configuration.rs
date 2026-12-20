@@ -281,7 +281,8 @@ impl AppServer {
                     .as_ref()
                     .map(|p| p.directory.as_str())
                     .unwrap_or(home_str.as_str());
-                let mut argv = canban_runtimes::command(
+                let probed_agy = self.probed_agy_models();
+                let mut argv = canban_runtimes::command_with_agy_models(
                     &profile,
                     session.provider_session_id.as_deref(),
                     fresh,
@@ -292,6 +293,7 @@ impl AppServer {
                         ("cli", &self.cli.to_string_lossy()),
                         ("prompt", &prompt),
                     ],
+                    &probed_agy,
                 )?;
                 let is_herdr_template = profile
                     .preset

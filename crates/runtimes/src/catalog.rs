@@ -51,12 +51,21 @@ pub fn known_agy_models(fallback: &[ModelOption]) -> Vec<ModelOption> {
 
 /// Merge dynamically probed `agy` models ahead of built-in fallback models so live labels
 /// (including newly released models such as `gemini-helium`) always take precedence while
-/// preserving fallback entries for unprobed models and missing `effort_labels`.
+/// preserving fallback entries for unprobed models and backfilling missing `supported_efforts`
+/// and `effort_labels`.
 pub fn merge_agy_models(probed: &[ModelOption], fallback: &[ModelOption]) -> Vec<ModelOption> {
     let mut merged = collapse_agy_models(probed.to_vec());
     let collapsed_fallback = collapse_agy_models(fallback.to_vec());
     for fb in collapsed_fallback {
         if let Some(existing) = merged.iter_mut().find(|m| m.id == fb.id) {
+            if existing
+                .supported_efforts
+                .as_ref()
+                .is_none_or(Vec::is_empty)
+                && let Some(levels) = fb.supported_efforts.filter(|l| !l.is_empty())
+            {
+                existing.supported_efforts = Some(levels);
+            }
             for (eff, label) in fb.effort_labels {
                 existing.effort_labels.entry(eff).or_insert(label);
             }

@@ -1161,21 +1161,10 @@ pub fn interactive_command(
     session: Option<&str>,
     vars: &[(&str, &str)],
 ) -> Result<Vec<String>> {
-    interactive_command_with_agy_models(profile, session, vars, &[])
-}
-
-/// Expand an interactive CLI Agent command with dynamically probed `agy` models taking
-/// precedence over built-in catalog defaults.
-pub fn interactive_command_with_agy_models(
-    profile: &RuntimeConfig,
-    session: Option<&str>,
-    vars: &[(&str, &str)],
-    probed_agy_models: &[ModelOption],
-) -> Result<Vec<String>> {
     let mut clean = profile.clone();
     clean.argv = Some(strip_prompt_args(profile.command()));
     clean.resume_argv = None;
-    command_with_agy_models(&clean, session, true, vars, probed_agy_models)
+    command(&clean, session, true, vars)
 }
 
 #[cfg(test)]

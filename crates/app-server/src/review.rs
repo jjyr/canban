@@ -1492,7 +1492,8 @@ impl AppServer {
         let result = (|| -> Result<()> {
             let core = self.fresh_core_id()?;
             runtime.core_id = Some(core.clone());
-            let mut argv = canban_runtimes::command(
+            let probed_agy = self.probed_agy_models();
+            let mut argv = canban_runtimes::command_with_agy_models(
                 &profile,
                 session_id.as_deref(),
                 true,
@@ -1503,6 +1504,7 @@ impl AppServer {
                     ("cli", &self.cli.to_string_lossy()),
                     ("prompt", &prompt),
                 ],
+                &probed_agy,
             )?;
             let is_herdr_template = profile
                 .preset
