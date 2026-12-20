@@ -340,7 +340,7 @@ pub struct SimAcpEmittedReply {
     pub text: String,
     pub tool_call_id: Option<String>,
     pub expected_tool_status: Option<String>,
-    pub expected_tool_output_marker: Option<String>,
+    pub expected_tool_output_markers: Vec<String>,
     pub pre_steer_inflight: bool,
     pub steer_trigger_message_id: Option<String>,
     pub steer_client_request_key: Option<String>,
@@ -358,7 +358,10 @@ pub struct SimAcpPostCancelTrailing {
     pub thread_id: Option<String>,
     pub prompt_seq: u64,
     pub emitted_at_ms: u64,
+    pub kind: SimAcpEmittedPartKind,
     pub text: String,
+    pub tool_call_id: Option<String>,
+    pub was_started_before_cancel: bool,
 }
 
 /// Inspectable shared state for [`SimAcpTransport`].
@@ -994,10 +997,12 @@ async fn run_sim_acp_agent(
                                 (kind == SimAcpEmittedPartKind::ToolCall)
                                     .then(|| extract_tool_status(&update))
                                     .flatten();
-                            let expected_tool_output_marker =
-                                (kind == SimAcpEmittedPartKind::ToolCall)
-                                    .then(|| extract_tool_output_marker(&update))
-                                    .flatten();
+                            let expected_tool_output_markers =
+                                if kind == SimAcpEmittedPartKind::ToolCall {
+                                    extract_tool_output_markers(&update)
+                                } else {
+                                    Vec::new()
+                                };
                             let mut st = state.lock().unwrap();
                             let tainted = st.tainted_connections.contains(&connection_id);
                             let prompt_seq = st.session_prompt_seq.get(&sid).copied().unwrap_or(0);
@@ -1013,7 +1018,7 @@ async fn run_sim_acp_agent(
                                 text,
                                 tool_call_id,
                                 expected_tool_status,
-                                expected_tool_output_marker,
+                                expected_tool_output_markers,
                                 pre_steer_inflight: false,
                                 steer_trigger_message_id: None,
                                 steer_client_request_key: None,
@@ -1701,7 +1706,7 @@ async fn run_sim_acp_agent(
                                                 text: inflight_text,
                                                 tool_call_id: None,
                                                 expected_tool_status: None,
-                                                expected_tool_output_marker: None,
+                                                expected_tool_output_markers: Vec::new(),
                                                 emitted_at_ms: emitted_at,
                                                 pre_steer_inflight: true,
                                                 steer_trigger_message_id: steer_trig_id,
@@ -1879,7 +1884,7 @@ async fn run_sim_acp_agent(
                                             text: inflight_text,
                                             tool_call_id: None,
                                             expected_tool_status: None,
-                                            expected_tool_output_marker: None,
+                                            expected_tool_output_markers: Vec::new(),
                                             emitted_at_ms: emitted_at,
                                             pre_steer_inflight: true,
                                             steer_trigger_message_id: steer_trig_id,
@@ -2113,7 +2118,7 @@ async fn run_sim_acp_agent(
                                                         text: inflight_text,
                                                         tool_call_id: None,
                                                         expected_tool_status: None,
-                                                        expected_tool_output_marker: None,
+                                                        expected_tool_output_markers: Vec::new(),
                                                         emitted_at_ms: emitted_at,
                                                         pre_steer_inflight: true,
                                                         steer_trigger_message_id: steer_trig_id,
@@ -2248,7 +2253,7 @@ async fn run_sim_acp_agent(
                                     text: part.text,
                                     tool_call_id: part.tool_call_id,
                                     expected_tool_status: part.expected_tool_status,
-                                    expected_tool_output_marker: part.expected_tool_output_marker,
+                                    expected_tool_output_markers: part.expected_tool_output_markers,
                                     pre_steer_inflight: part.pre_steer_inflight,
                                     steer_trigger_message_id: part.steer_trigger_message_id,
                                     steer_client_request_key: part.steer_client_request_key,
@@ -2322,6 +2327,12 @@ async fn run_sim_acp_agent(
                     if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
                         abort_connection = true;
                     } else {
+                        let started_tool_ids: std::collections::BTreeSet<String> =
+                            turn_parent_parts
+                                .iter()
+                                .filter(|p| p.kind == SimAcpEmittedPartKind::ToolCall)
+                                .filter_map(|p| p.tool_call_id.clone())
+                                .collect();
                         if !turn_parent_parts.is_empty() {
                             let mut st = state.lock().unwrap();
                             let conn_tainted = st.tainted_connections.contains(&connection_id);
@@ -2341,7 +2352,7 @@ async fn run_sim_acp_agent(
                                     text: part.text,
                                     tool_call_id: part.tool_call_id,
                                     expected_tool_status: part.expected_tool_status,
-                                    expected_tool_output_marker: part.expected_tool_output_marker,
+                                    expected_tool_output_markers: part.expected_tool_output_markers,
                                     pre_steer_inflight: part.pre_steer_inflight,
                                     steer_trigger_message_id: part.steer_trigger_message_id,
                                     steer_client_request_key: part.steer_client_request_key,
@@ -2375,18 +2386,26 @@ async fn run_sim_acp_agent(
                                     abort_connection = true;
                                     break;
                                 }
-                                if let Some((_, text, _)) = extract_parent_emitted_part(
-                                    backend_kind,
-                                    &session_id,
-                                    &trail_update,
-                                ) {
+                                if let Some((kind, text, tool_call_id)) =
+                                    extract_post_cancel_trailing_part(
+                                        backend_kind,
+                                        &session_id,
+                                        &trail_update,
+                                    )
+                                {
+                                    let was_started_before_cancel = tool_call_id
+                                        .as_deref()
+                                        .is_some_and(|cid| started_tool_ids.contains(cid));
                                     state.lock().unwrap().post_cancel_trailing_emissions.push(
                                         SimAcpPostCancelTrailing {
                                             session_id: session_id.clone(),
                                             thread_id: meta_thread_id.clone(),
                                             prompt_seq,
                                             emitted_at_ms: clock.now_ms(),
+                                            kind,
                                             text,
+                                            tool_call_id,
+                                            was_started_before_cancel,
                                         },
                                     );
                                 }
@@ -2508,7 +2527,7 @@ struct TurnEmittedPart {
     text: String,
     tool_call_id: Option<String>,
     expected_tool_status: Option<String>,
-    expected_tool_output_marker: Option<String>,
+    expected_tool_output_markers: Vec<String>,
     emitted_at_ms: u64,
     pre_steer_inflight: bool,
     steer_trigger_message_id: Option<String>,
@@ -2541,20 +2560,23 @@ fn extract_tool_status(update: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn extract_tool_output_marker(update: &Value) -> Option<String> {
+fn push_unique_marker(out: &mut Vec<String>, value: &str) {
+    let trimmed = value.trim();
+    if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+        out.push(trimmed.to_owned());
+    }
+}
+
+fn extract_tool_output_markers(update: &Value) -> Vec<String> {
+    let mut markers = Vec::new();
     if let Some(raw) = update.get("rawOutput").or_else(|| update.get("output")) {
-        if let Some(s) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            return Some(s.to_owned());
+        if let Some(s) = raw.as_str() {
+            push_unique_marker(&mut markers, s);
         }
         if let Some(obj) = raw.as_object() {
             for key in ["text", "summary", "output", "message"] {
-                if let Some(s) = obj
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    return Some(s.to_owned());
+                if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                    push_unique_marker(&mut markers, s);
                 }
             }
         }
@@ -2567,22 +2589,55 @@ fn extract_tool_output_marker(update: &Value) -> Option<String> {
                     .get("content")
                     .and_then(|c| c.get("text"))
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
             {
-                return Some(text.to_owned());
+                push_unique_marker(&mut markers, text);
             }
-            if kind == "diff"
-                && let Some(text) = item
-                    .get("newText")
-                    .or_else(|| item.get("path"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                return Some(text.to_owned());
+            if kind == "diff" {
+                if let Some(new_text) = item.get("newText").and_then(Value::as_str) {
+                    push_unique_marker(&mut markers, new_text);
+                }
+                if let Some(path) = item.get("path").and_then(Value::as_str) {
+                    push_unique_marker(&mut markers, path);
+                }
             }
         }
+    }
+    markers
+}
+
+fn extract_post_cancel_trailing_part(
+    backend_kind: AcpBackendKind,
+    session_id: &str,
+    update: &Value,
+) -> Option<(SimAcpEmittedPartKind, String, Option<String>)> {
+    if let Some(part) = extract_parent_emitted_part(backend_kind, session_id, update) {
+        return Some(part);
+    }
+    let kind = update
+        .get("sessionUpdate")
+        .or_else(|| update.get("session_update"))
+        .or_else(|| update.get("type"))
+        .and_then(Value::as_str)?;
+    if kind == "tool_call_update" {
+        let call_id = update
+            .get("toolCallId")
+            .or_else(|| update.get("tool_call_id"))
+            .or_else(|| update.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let title = update
+            .get("title")
+            .or_else(|| update.get("name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(call_id);
+        return Some((
+            SimAcpEmittedPartKind::ToolCall,
+            title.to_owned(),
+            Some(call_id.to_owned()),
+        ));
     }
     None
 }
@@ -2616,8 +2671,8 @@ fn record_turn_update_part(
             if let Some(status) = extract_tool_status(update) {
                 existing.expected_tool_status = Some(status);
             }
-            if let Some(marker) = extract_tool_output_marker(update) {
-                existing.expected_tool_output_marker = Some(marker);
+            for marker in extract_tool_output_markers(update) {
+                push_unique_marker(&mut existing.expected_tool_output_markers, &marker);
             }
         }
         return;
@@ -2628,15 +2683,17 @@ fn record_turn_update_part(
         let expected_tool_status = (kind == SimAcpEmittedPartKind::ToolCall)
             .then(|| extract_tool_status(update))
             .flatten();
-        let expected_tool_output_marker = (kind == SimAcpEmittedPartKind::ToolCall)
-            .then(|| extract_tool_output_marker(update))
-            .flatten();
+        let expected_tool_output_markers = if kind == SimAcpEmittedPartKind::ToolCall {
+            extract_tool_output_markers(update)
+        } else {
+            Vec::new()
+        };
         parts.push(TurnEmittedPart {
             kind,
             text,
             tool_call_id,
             expected_tool_status,
-            expected_tool_output_marker,
+            expected_tool_output_markers,
             emitted_at_ms,
             pre_steer_inflight: false,
             steer_trigger_message_id: None,
@@ -3801,9 +3858,12 @@ async fn run_sim_codex_app_server_agent(
                         let expected_tool_status = (kind == SimAcpEmittedPartKind::ToolCall)
                             .then(|| extract_tool_status(first_update))
                             .flatten();
-                        let expected_tool_output_marker = (kind == SimAcpEmittedPartKind::ToolCall)
-                            .then(|| extract_tool_output_marker(first_update))
-                            .flatten();
+                        let expected_tool_output_markers =
+                            if kind == SimAcpEmittedPartKind::ToolCall {
+                                extract_tool_output_markers(first_update)
+                            } else {
+                                Vec::new()
+                            };
                         codex_turn_replies.push(SimAcpEmittedReply {
                             session_id: thread_id.clone(),
                             thread_id: meta_thread_id.clone(),
@@ -3816,7 +3876,7 @@ async fn run_sim_codex_app_server_agent(
                             text,
                             tool_call_id,
                             expected_tool_status,
-                            expected_tool_output_marker,
+                            expected_tool_output_markers,
                             pre_steer_inflight: false,
                             steer_trigger_message_id: None,
                             steer_client_request_key: None,
@@ -4003,7 +4063,7 @@ async fn run_sim_codex_app_server_agent(
                                                         text: inflight_text,
                                                         tool_call_id: None,
                                                         expected_tool_status: None,
-                                                        expected_tool_output_marker: None,
+                                                        expected_tool_output_markers: Vec::new(),
                                                         pre_steer_inflight: true,
                                                         steer_trigger_message_id: steer_meta_trig.clone(),
                                                         steer_client_request_key: meta_req_key.clone(),
@@ -4067,7 +4127,7 @@ async fn run_sim_codex_app_server_agent(
                                                         text: steered_chunk,
                                                         tool_call_id: None,
                                                         expected_tool_status: None,
-                                                        expected_tool_output_marker: None,
+                                                        expected_tool_output_markers: Vec::new(),
                                                         pre_steer_inflight: false,
                                                         steer_trigger_message_id: None,
                                                         steer_client_request_key: None,
@@ -4139,8 +4199,11 @@ async fn run_sim_codex_app_server_agent(
                                 if let Some(status) = extract_tool_status(update) {
                                     existing.expected_tool_status = Some(status);
                                 }
-                                if let Some(marker) = extract_tool_output_marker(update) {
-                                    existing.expected_tool_output_marker = Some(marker);
+                                for marker in extract_tool_output_markers(update) {
+                                    push_unique_marker(
+                                        &mut existing.expected_tool_output_markers,
+                                        &marker,
+                                    );
                                 }
                             }
                         } else if let Some((kind, text, tool_call_id)) =
@@ -4149,10 +4212,12 @@ async fn run_sim_codex_app_server_agent(
                             let expected_tool_status = (kind == SimAcpEmittedPartKind::ToolCall)
                                 .then(|| extract_tool_status(update))
                                 .flatten();
-                            let expected_tool_output_marker = (kind
-                                == SimAcpEmittedPartKind::ToolCall)
-                                .then(|| extract_tool_output_marker(update))
-                                .flatten();
+                            let expected_tool_output_markers =
+                                if kind == SimAcpEmittedPartKind::ToolCall {
+                                    extract_tool_output_markers(update)
+                                } else {
+                                    Vec::new()
+                                };
                             codex_turn_replies.push(SimAcpEmittedReply {
                                 session_id: thread_id.clone(),
                                 thread_id: meta_thread_id.clone(),
@@ -4165,7 +4230,7 @@ async fn run_sim_codex_app_server_agent(
                                 text,
                                 tool_call_id,
                                 expected_tool_status,
-                                expected_tool_output_marker,
+                                expected_tool_output_markers,
                                 pre_steer_inflight: false,
                                 steer_trigger_message_id: None,
                                 steer_client_request_key: None,
@@ -5344,6 +5409,13 @@ pub fn pi_rich_acp_v1_turn(tag: &str) -> SimAcpScriptedTurn {
                 "sessionUpdate": "plan",
                 "entries": [
                     { "content": format!("Verify Pi ACP v1 turn {tag}"), "status": "completed" }
+                ]
+            }),
+            json!({
+                "sessionUpdate": "available_commands_update",
+                "availableCommands": [
+                    { "name": "plan", "description": "Create a step-by-step plan", "kind": "command" },
+                    { "name": "compact", "description": "Compact context", "kind": "command" }
                 ]
             }),
             json!({

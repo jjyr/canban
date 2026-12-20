@@ -2277,7 +2277,11 @@ fn assert_tool_call_part_fidelity(
         return Ok(());
     };
     let Some(ChatContentPart::ToolCall {
-        id, status, output, ..
+        id,
+        name,
+        status,
+        output,
+        ..
     }) = msg
         .parts
         .iter()
@@ -2285,6 +2289,22 @@ fn assert_tool_call_part_fidelity(
     else {
         return Ok(());
     };
+    ensure!(
+        !name.trim().is_empty(),
+        "[{host_name}] ACP TOOL CALL NAME VIOLATION (thread='{tid}', msg='{}', tool_call_id='{}'): persisted ChatContentPart::ToolCall has empty name",
+        msg.id,
+        id
+    );
+    if !reply.text.trim().is_empty() && reply.text != *id {
+        ensure!(
+            name == &reply.text,
+            "[{host_name}] ACP TOOL CALL NAME MISMATCH VIOLATION (thread='{tid}', msg='{}', tool_call_id='{}'): wire tool title {:?} != persisted ToolCall.name {:?}",
+            msg.id,
+            id,
+            reply.text,
+            name
+        );
+    }
     if let Some(ref expected) = reply.expected_tool_status
         && matches!(
             expected.to_ascii_lowercase().as_str(),
@@ -2301,7 +2321,7 @@ fn assert_tool_call_part_fidelity(
             id
         );
     }
-    if let Some(ref marker) = reply.expected_tool_output_marker {
+    if !reply.expected_tool_output_markers.is_empty() {
         let persisted_out = output
             .as_ref()
             .map(|v| match v {
@@ -2309,14 +2329,16 @@ fn assert_tool_call_part_fidelity(
                 other => other.to_string(),
             })
             .unwrap_or_default();
-        ensure!(
-            persisted_out.contains(marker.as_str()),
-            "[{host_name}] ACP TOOL CALL OUTPUT/CONTENT LOSS VIOLATION (BUG-P2, thread='{tid}', msg='{}', tool_call_id='{}'): wire tool call emitted output/content marker {:?} but persisted ChatContentPart::ToolCall output was {:?}",
-            msg.id,
-            id,
-            marker,
-            output
-        );
+        for marker in &reply.expected_tool_output_markers {
+            ensure!(
+                persisted_out.contains(marker.as_str()),
+                "[{host_name}] ACP TOOL CALL OUTPUT/CONTENT LOSS VIOLATION (BUG-P2, thread='{tid}', msg='{}', tool_call_id='{}'): wire tool call emitted output/content marker {:?} but persisted ChatContentPart::ToolCall output was {:?}",
+                msg.id,
+                id,
+                marker,
+                output
+            );
+        }
     }
     world.hit("oracle.acp_tool_call_fidelity_checked");
     Ok(())
@@ -2684,7 +2706,48 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                                 persisted_msg,
                                 reply,
                             )?;
-                            if upper_bound_is_steer {
+                            // Blind Spot A (duplication/leak across steer boundary even when the
+                            // chunk also appeared pre-steer): verify no non-inflight pre-steer
+                            // P1 part was duplicated/leaked into a post-steer message (`seq > steer_ub`).
+                            if let Some(steer_ub) = upper_bound_seq.filter(|_| upper_bound_is_steer)
+                            {
+                                let check_leak = match reply.kind {
+                                    SimAcpEmittedPartKind::Text
+                                    | SimAcpEmittedPartKind::Thought => reply.text.len() >= 12,
+                                    SimAcpEmittedPartKind::ToolCall => reply.tool_call_id.is_some(),
+                                };
+                                if !reply.is_steer_reply && check_leak {
+                                    let echoed_post_steer = untainted_replies.iter().any(|r| {
+                                        r.session_id == reply.session_id
+                                            && r.kind == reply.kind
+                                            && (r.is_steer_reply || r.prompt_seq > reply.prompt_seq)
+                                            && match r.kind {
+                                                SimAcpEmittedPartKind::ToolCall => {
+                                                    r.tool_call_id == reply.tool_call_id
+                                                }
+                                                _ => r.text.contains(reply.text.as_str()),
+                                            }
+                                    });
+                                    if !echoed_post_steer
+                                        && let Some(leaked_msg) = msgs.iter().find(|m| {
+                                            m.sender_kind != ChatSenderKind::User
+                                                && m.sequence > steer_ub
+                                                && message_matches_wire_part(m, reply)
+                                        })
+                                    {
+                                        bail!(
+                                            "[{host_name}] ACP PRE-STEER BOUNDARY LEAK/DUPLICATION VIOLATION (Bug #1, {owner_kind} thread='{tid}', provider_session_id='{}', kind={:?}, prompt_seq={}, trigger_seq={}, steer_seq={steer_ub}): pre-steer P1 wire part {:?} also leaked into post-steer message '{}' at seq={} (status={:?}, > steer seq={steer_ub})!",
+                                            reply.session_id,
+                                            reply.kind,
+                                            reply.prompt_seq,
+                                            trig_msg.sequence,
+                                            reply.text,
+                                            leaked_msg.id,
+                                            leaked_msg.sequence,
+                                            leaked_msg.status
+                                        );
+                                    }
+                                }
                                 world.hit("oracle.acp_pre_steer_boundary_checked");
                             }
                             if reply.kind == SimAcpEmittedPartKind::Text {
@@ -3023,7 +3086,9 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                     world.hit("oracle.acp_pre_steer_boundary_checked");
                 }
 
-                // Post-cancel trailing update ghost-message check (BUG-P3):
+                // Post-cancel trailing update ghost-message check (BUG-P3): checks ALL non-user
+                // message statuses (`Completed`, `Streaming`, `Interrupted`, `Failed`) and all
+                // part kinds (`Text`, `Thought`, `ToolCall`).
                 for trail in &post_cancel_trailing {
                     let tid_opt = trail
                         .thread_id
@@ -3038,23 +3103,56 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                         continue;
                     };
                     let legitimately_emitted = untainted_replies.iter().any(|r| {
-                        r.session_id == trail.session_id && r.text.contains(trail.text.as_str())
+                        r.session_id == trail.session_id
+                            && r.kind == trail.kind
+                            && match trail.kind {
+                                SimAcpEmittedPartKind::ToolCall => {
+                                    trail.tool_call_id.is_some()
+                                        && r.tool_call_id == trail.tool_call_id
+                                }
+                                _ => r.text.contains(trail.text.as_str()),
+                            }
                     });
                     if !legitimately_emitted
                         && let Some(ghost) = msgs.iter().find(|m| {
-                            m.sender_kind != ChatSenderKind::User
-                                && m.status == ChatMessageStatus::Completed
-                                && (combined_message_text(m).contains(trail.text.as_str())
-                                    || combined_message_thinking(m).contains(trail.text.as_str()))
+                            if m.sender_kind == ChatSenderKind::User {
+                                return false;
+                            }
+                            match trail.kind {
+                                SimAcpEmittedPartKind::Text => {
+                                    combined_message_text(m).contains(trail.text.as_str())
+                                }
+                                SimAcpEmittedPartKind::Thought => {
+                                    combined_message_thinking(m).contains(trail.text.as_str())
+                                }
+                                SimAcpEmittedPartKind::ToolCall => {
+                                    let Some(cid) = trail.tool_call_id.as_deref() else {
+                                        return false;
+                                    };
+                                    if trail.was_started_before_cancel
+                                        && m.status == ChatMessageStatus::Interrupted
+                                    {
+                                        return false;
+                                    }
+                                    m.parts.iter().any(|p| match p {
+                                        ChatContentPart::ToolCall { id, .. }
+                                        | ChatContentPart::Subagent { id, .. } => id == cid,
+                                        _ => false,
+                                    })
+                                }
+                            }
                         })
                     {
                         bail!(
-                            "[{host_name}] ACP POST-CANCEL GHOST MESSAGE VIOLATION (BUG-P3, thread='{tid}', provider_session_id='{}', prompt_seq={}): trailing post-cancel update {:?} spawned Completed ghost message '{}' (seq={})!",
+                            "[{host_name}] ACP POST-CANCEL GHOST MESSAGE VIOLATION (BUG-P3, thread='{tid}', provider_session_id='{}', prompt_seq={}, kind={:?}): trailing post-cancel update {:?} (tool_call_id={:?}) spawned ghost message '{}' (seq={}, status={:?})!",
                             trail.session_id,
                             trail.prompt_seq,
+                            trail.kind,
                             trail.text,
+                            trail.tool_call_id,
                             ghost.id,
-                            ghost.sequence
+                            ghost.sequence,
+                            ghost.status
                         );
                     }
                     world.hit("oracle.acp_post_cancel_no_ghost_checked");

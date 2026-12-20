@@ -1029,7 +1029,6 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.acp_pre_steer_boundary_checked",
     "oracle.acp_unsolicited_idle_order_checked",
     "oracle.acp_tool_call_fidelity_checked",
-    "oracle.acp_post_cancel_no_ghost_checked",
     "oracle.channel_protocol_invariants_checked",
     "desktop_live_chat.chat_topic_preserved",
     "desktop_live_chat.chat_delta_streamed",
@@ -1689,7 +1688,9 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.bots.agy_native_prompt_steer",
     "chaos.bots.agy_eof_continue_steer",
     "chaos.bots.codex_native_steer",
+    "chaos.bots.codex_native_steer_reject_fallback",
     "chaos.bots.pi_steer",
+    "chaos.bots.pi_cancel_trailing_update",
     "chaos.bots.agy_swarm_native_steer",
     "chaos.bots.remote_client_chat_op",
     "chaos.bots.mcp_tool_call",
@@ -3202,8 +3203,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            399,
-            "full suite coverage gate must require 399 properties"
+            398,
+            "full suite coverage gate must require 398 properties"
         );
         assert_eq!(
             unique.len(),
@@ -3261,8 +3262,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            114,
-            "chaos random coverage gate must require 114 properties"
+            116,
+            "chaos random coverage gate must require 116 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -3278,8 +3279,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            120,
-            "chaos 24-seed coverage gate must require 120 properties"
+            122,
+            "chaos 24-seed coverage gate must require 122 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),
