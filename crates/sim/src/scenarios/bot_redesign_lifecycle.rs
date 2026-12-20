@@ -209,11 +209,23 @@ fn issue_bot_tok(world: &SimWorld, bot_id: &str, sess: &str) -> Result<String> {
 fn provider_session_for_thread(world: &SimWorld, thread_id: &str) -> Result<String> {
     // [B-ORACLE] read active provider_session_id from remote-a snapshot
     let raw_tid = unqualified_entity_id(thread_id);
-    let snap = world.server(REMOTE_HOST).unwrap().snapshot()?;
+    let srv = world.server(REMOTE_HOST).unwrap();
+    let live_acp_sid = srv
+        .live_acp_session_snapshots()
+        .into_iter()
+        .find(|(t, _, _, _)| t == raw_tid)
+        .map(|(_, _, sid, _)| sid);
+    let snap = srv.snapshot()?;
+    if let Some(ref sid) = live_acp_sid
+        && let Some(rec) = snap.acp_sessions.iter().find(|s| s.id == *sid)
+        && let Some(psid) = rec.provider_session_id.clone()
+    {
+        return Ok(psid);
+    }
     snap.acp_sessions
         .iter()
         .filter(|s| s.thread_id == raw_tid)
-        .max_by_key(|s| (s.updated_at, s.generation))
+        .max_by_key(|s| (s.updated_at, s.created_at, s.generation))
         .and_then(|s| s.provider_session_id.clone())
         .with_context(|| format!("missing provider_session_id for thread {raw_tid}"))
 }
@@ -2987,6 +2999,14 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.messages.list must synthesize missing thread:bot:<id>: {synthetic_bot_msgs}"
         );
         // `chat.send` lazily materializes `thread:bot:<id>` without failing.
+        let launch_before_lazy_bot = world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .state()
+            .lock()
+            .unwrap()
+            .launched_configs
+            .len();
         world
             .acp(REMOTE_HOST)
             .unwrap()
@@ -3013,10 +3033,37 @@ pub fn run(seed: u64) -> Result<u64> {
             .to_owned();
         let lazy_msg = wait_for_msg_terminal(world, &empty_bot_tid, &lazy_asst)?;
         ensure!(lazy_msg.status == ChatMessageStatus::Completed);
+        {
+            let acp_h = world.acp(REMOTE_HOST).unwrap();
+            let st = acp_h.state().lock().unwrap();
+            let init_launch = st.launched_configs[launch_before_lazy_bot..]
+                .iter()
+                .find(|c| c.backend == canban_acp::AcpBackendKind::Agy)
+                .context("expected initial Agy launch for empty-agent bot")?;
+            ensure!(
+                init_launch.model.as_deref() == Some("sim-default")
+                    && init_launch.reasoning_effort.as_deref() == Some("high"),
+                "initial empty-agent bot turn must inherit bot.model/reasoning_effort: model={:?} effort={:?}",
+                init_launch.model,
+                init_launch.reasoning_effort
+            );
+        }
 
-        // Explicitly setting `thread.acp_agent = "agy"` on a bot with empty `bot.acp_agent` &
-        // `bot.profile_id` (inheriting server default `"agy"`) must STILL inherit `bot.model`
-        // ("sim-default") & `bot.reasoning_effort` ("high")!
+        // Under lazy warm-session reuse, toggling `agy -> codex -> agy` via two consecutive
+        // `chat.thread.update` calls with NO turn in between MUST reuse the existing warm `agy`
+        // session with ZERO rebuild (exact same launch count, spawn count, and
+        // `provider_session_id`) AND continue inheriting `bot.model` ("sim-default") &
+        // `bot.reasoning_effort` ("high") even when `bot.acp_agent` & `bot.profile_id` are empty!
+        let sid_before_empty_toggle = provider_session_for_thread(world, &empty_bot_tid)?;
+        let spawns_before_empty_toggle = world.acp(REMOTE_HOST).unwrap().process_spawn_count();
+        let launch_before_empty_bot = world
+            .acp(REMOTE_HOST)
+            .unwrap()
+            .state()
+            .lock()
+            .unwrap()
+            .launched_configs
+            .len();
         remote_call(
             world,
             "chat.thread.update",
@@ -3033,14 +3080,6 @@ pub fn run(seed: u64) -> Result<u64> {
                 "acp_agent": "agy",
             }),
         )?;
-        let launch_before_empty_bot = world
-            .acp(REMOTE_HOST)
-            .unwrap()
-            .state()
-            .lock()
-            .unwrap()
-            .launched_configs
-            .len();
         world
             .acp(REMOTE_HOST)
             .unwrap()
@@ -3057,7 +3096,7 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({
                 "thread_id": &empty_bot_tid,
                 "client_request_key": format!("empty-agent-bot-reinherit-{seed}"),
-                "text": "Verify empty bot.acp_agent inherits bot.model on explicit agy",
+                "text": "Verify empty bot.acp_agent reuses warm agy session and inherits bot.model",
                 "trigger_turn": true,
             }),
         )?;
@@ -3069,17 +3108,32 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(empty_bot_msg.status == ChatMessageStatus::Completed);
         {
             let acp_h = world.acp(REMOTE_HOST).unwrap();
-            let st = acp_h.state().lock().unwrap();
-            let launch = st.launched_configs[launch_before_empty_bot..]
-                .iter()
-                .find(|c| c.backend == canban_acp::AcpBackendKind::Agy)
-                .context("expected Agy launch for empty-agent bot")?;
             ensure!(
-                launch.model.as_deref() == Some("sim-default")
-                    && launch.reasoning_effort.as_deref() == Some("high"),
-                "bot with empty acp_agent/profile_id must inherit bot.model/reasoning_effort when thread.acp_agent matches default_acp_agent: model={:?} effort={:?}",
-                launch.model,
-                launch.reasoning_effort
+                acp_h.process_spawn_count() == spawns_before_empty_toggle,
+                "agy -> codex -> agy with no turn in between must reuse warm agy session with ZERO process spawn (before={}, after={})",
+                spawns_before_empty_toggle,
+                acp_h.process_spawn_count()
+            );
+            let st = acp_h.state().lock().unwrap();
+            ensure!(
+                st.launched_configs.len() == launch_before_empty_bot,
+                "agy -> codex -> agy with no turn in between must produce ZERO new ACP launches (before={}, after={})",
+                launch_before_empty_bot,
+                st.launched_configs.len()
+            );
+            let sid_after_empty_toggle = provider_session_for_thread(world, &empty_bot_tid)?;
+            ensure!(
+                sid_after_empty_toggle == sid_before_empty_toggle,
+                "agy -> codex -> agy with no turn in between must keep exact same provider_session_id (before={sid_before_empty_toggle}, after={sid_after_empty_toggle})"
+            );
+            let rec = st
+                .sessions
+                .get(&sid_before_empty_toggle)
+                .context("warm empty-agent bot session record missing")?;
+            ensure!(
+                rec.current_model.as_deref() == Some("sim-default"),
+                "bot with empty acp_agent/profile_id must keep inheriting bot.model ('sim-default') when thread.acp_agent toggles back to agy: {:?}",
+                rec.current_model
             );
         }
 
@@ -3506,6 +3560,1154 @@ pub fn run(seed: u64) -> Result<u64> {
         acp_remote.set_codex_model_list_page_size(None);
         acp_remote.set_available_models(None);
         world.hit("bot_redesign.acp_runtimes_force_refresh_and_event");
+
+        // -------------------------------------------------------------------------
+        // Part 14: Model / Effort / ACP Agent / AGY Orchestrator switching &
+        //          lazy warm-session reuse invariants
+        // -------------------------------------------------------------------------
+        // 14.1 Discovery: `acp.runtimes.list` (`force_refresh: true`) advertises
+        //      `gemini-helium-{low,medium,high,xhigh}` + unknown future model
+        //      `gemini-5-krypton-{low,high}` alongside standard AGY models and
+        //      orchestrator slugs. Verify both planner and worker selectors include
+        //      `gemini-helium` AND `gemini-5-krypton` while excluding orchestrators.
+        acp_remote.set_available_models(Some(vec![
+            json!({ "modelId": "gemini-4-neon-low", "name": "Gemini Neon (Low)" }),
+            json!({ "modelId": "gemini-4-neon-medium", "name": "Gemini Neon (Medium)" }),
+            json!({ "modelId": "gemini-4-neon-high", "name": "Gemini Neon (High)" }),
+            json!({ "modelId": "gemini-4-neon-xhigh", "name": "Gemini Neon (XHigh)" }),
+            json!({ "modelId": "gemini-helium-low", "name": "Gemini Helium (Low)" }),
+            json!({ "modelId": "gemini-helium-medium", "name": "Gemini Helium (Medium)" }),
+            json!({ "modelId": "gemini-helium-high", "name": "Gemini Helium (High)" }),
+            json!({ "modelId": "gemini-helium-xhigh", "name": "Gemini Helium (XHigh)" }),
+            json!({ "modelId": "gemini-4-hydrogen-low", "name": "Gemini Hydrogen (Low)" }),
+            json!({ "modelId": "gemini-4-hydrogen-medium", "name": "Gemini Hydrogen (Medium)" }),
+            json!({ "modelId": "gemini-4-hydrogen-high", "name": "Gemini Hydrogen (High)" }),
+            json!({ "modelId": "gemini-4-hydrogen-xhigh", "name": "Gemini Hydrogen (XHigh)" }),
+            json!({ "modelId": "gemini-5-krypton-low", "name": "Gemini 5 Krypton (Low)" }),
+            json!({ "modelId": "gemini-5-krypton-high", "name": "Gemini 5 Krypton (High)" }),
+            json!({ "modelId": "gemini-pro-orchestrator-neon", "name": "Orchestrator (Neon)" }),
+            json!({ "modelId": "gemini-pro-orchestrator", "name": "Orchestrator (Carbon)" }),
+        ]));
+        let orch_discovery_resp =
+            remote_call(world, "acp.runtimes.list", json!({ "force_refresh": true }))?;
+        let agy_caps_models_val = orch_discovery_resp["runtimes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r["id"].as_str() == Some("agy"))
+            .and_then(|r| r["capabilities"]["models"].clone().into())
+            .context("agy capabilities.models missing after force_refresh")?;
+        let probed_acp_models: Vec<canban_acp::AcpModelOption> =
+            serde_json::from_value(agy_caps_models_val)
+                .context("deserialize agy capabilities.models")?;
+        let probed_runtime_models: Vec<canban_runtimes::ModelOption> = probed_acp_models
+            .iter()
+            .map(|m| canban_runtimes::ModelOption {
+                id: m.id.clone(),
+                label: m.name.clone(),
+                supported_efforts: (!m.supported_efforts.is_empty())
+                    .then(|| m.supported_efforts.clone()),
+                effort_labels: m.effort_labels.clone(),
+            })
+            .collect();
+        let planner_models =
+            canban_runtimes::agy_orchestrator_planner_models(&probed_runtime_models);
+        let worker_models = canban_runtimes::agy_orchestrator_worker_models(&probed_runtime_models);
+        let planner_ids: Vec<&str> = planner_models.iter().map(|m| m.id.as_str()).collect();
+        let worker_ids: Vec<&str> = worker_models.iter().map(|m| m.id.as_str()).collect();
+        ensure!(
+            planner_ids.contains(&"gemini-helium")
+                && planner_ids.contains(&"gemini-5-krypton")
+                && worker_ids.contains(&"gemini-helium")
+                && worker_ids.contains(&"gemini-5-krypton"),
+            "planner & worker selectors must both include gemini-helium and unknown future gemini-5-krypton: planners={planner_ids:?} workers={worker_ids:?}"
+        );
+        ensure!(
+            !planner_ids
+                .iter()
+                .chain(worker_ids.iter())
+                .any(|id| canban_bots::is_orchestrator_model_id(id)
+                    || id.to_ascii_lowercase().contains("orchestrator")),
+            "planner & worker selectors must exclude orchestrator slugs: planners={planner_ids:?} workers={worker_ids:?}"
+        );
+        world.hit("bot_redesign.agy_orchestrator_discovery_and_future_models");
+
+        // Create a dedicated bot + thread for deterministic model/agent/orchestrator switching
+        // so bot defaults (`agy`, `gemini-4-neon`, `high`) are cleanly controlled.
+        let mo_bot_resp = remote_call(
+            world,
+            "bot.create",
+            json!({
+                "name": "ModelOrchSwitchBot",
+                "acp_agent": "agy",
+                "model": "gemini-4-neon",
+                "reasoning_effort": "high",
+            }),
+        )?;
+        let mo_bot_id =
+            unqualified_entity_id(mo_bot_resp["bot"]["id"].as_str().context("mo_bot_id")?)
+                .to_owned();
+        let mo_tid = canban_bots::bot_thread_id(&mo_bot_id);
+
+        // 14.2 Model / Effort switch (ZERO rebuild):
+        //      Establish warm `agy` session on `gemini-4-neon` (high), then switch
+        //      `gemini-4-neon` -> `gemini-helium` (medium) -> `gemini-4-neon` (xhigh) -> `high`.
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Warm agy neon-high reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let mo_t1 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t1-warm-{seed}"),
+                "text": "Establish warm agy session",
+                "trigger_turn": true,
+            }),
+        )?;
+        let mo_t1_msg = wait_for_msg_terminal(
+            world,
+            &mo_tid,
+            mo_t1["assistant_message_id"]
+                .as_str()
+                .context("mo_t1 aid")?,
+        )?;
+        ensure!(mo_t1_msg.status == ChatMessageStatus::Completed);
+        let mo_warm_sid = provider_session_for_thread(world, &mo_tid)?;
+        let mo_spawns_base = acp_remote.process_spawn_count();
+        let mo_launches_base = acp_remote.state().lock().unwrap().launched_configs.len();
+
+        // Switch to `gemini-helium` + `medium` -> ZERO rebuild, `session/set_model("gemini-helium-medium")`.
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "acp_model": "gemini-helium",
+                "reasoning_effort": "medium",
+            }),
+        )?;
+        let reqs_before_helium = acp_remote.state().lock().unwrap().received_requests.len();
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Warm agy helium-medium reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let mo_t2 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t2-helium-{seed}"),
+                "text": "Run turn on gemini-helium medium",
+                "trigger_turn": true,
+            }),
+        )?;
+        let mo_t2_msg = wait_for_msg_terminal(
+            world,
+            &mo_tid,
+            mo_t2["assistant_message_id"]
+                .as_str()
+                .context("mo_t2 aid")?,
+        )?;
+        ensure!(mo_t2_msg.status == ChatMessageStatus::Completed);
+        ensure!(
+            acp_remote.process_spawn_count() == mo_spawns_base
+                && acp_remote.state().lock().unwrap().launched_configs.len() == mo_launches_base
+                && provider_session_for_thread(world, &mo_tid)? == mo_warm_sid,
+            "model/effort switch to gemini-helium/medium must cause ZERO ACP rebuild"
+        );
+        {
+            let st = acp_remote.state().lock().unwrap();
+            let called_helium = st.received_requests[reqs_before_helium..]
+                .iter()
+                .any(|(m, p)| {
+                    m == "session/set_model"
+                        && p.get("modelId").and_then(Value::as_str) == Some("gemini-helium-medium")
+                });
+            ensure!(
+                called_helium,
+                "expected session/set_model('gemini-helium-medium') on warm session, got: {:?}",
+                &st.received_requests[reqs_before_helium..]
+            );
+        }
+
+        // Switch back to `gemini-4-neon` + `xhigh` -> ZERO rebuild, `session/set_model("gemini-4-neon-xhigh")`.
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "acp_model": "gemini-4-neon",
+                "reasoning_effort": "xhigh",
+            }),
+        )?;
+        let reqs_before_neon_xhigh = acp_remote.state().lock().unwrap().received_requests.len();
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Warm agy neon-xhigh reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let mo_t3 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t3-neon-xhigh-{seed}"),
+                "text": "Run turn on gemini-4-neon xhigh",
+                "trigger_turn": true,
+            }),
+        )?;
+        let mo_t3_msg = wait_for_msg_terminal(
+            world,
+            &mo_tid,
+            mo_t3["assistant_message_id"]
+                .as_str()
+                .context("mo_t3 aid")?,
+        )?;
+        ensure!(mo_t3_msg.status == ChatMessageStatus::Completed);
+        ensure!(
+            acp_remote.process_spawn_count() == mo_spawns_base
+                && acp_remote.state().lock().unwrap().launched_configs.len() == mo_launches_base
+                && provider_session_for_thread(world, &mo_tid)? == mo_warm_sid,
+            "model/effort switch back to gemini-4-neon/xhigh must cause ZERO ACP rebuild"
+        );
+        {
+            let st = acp_remote.state().lock().unwrap();
+            let called_neon_xhigh =
+                st.received_requests[reqs_before_neon_xhigh..]
+                    .iter()
+                    .any(|(m, p)| {
+                        m == "session/set_model"
+                            && p.get("modelId").and_then(Value::as_str)
+                                == Some("gemini-4-neon-xhigh")
+                    });
+            ensure!(
+                called_neon_xhigh,
+                "expected session/set_model('gemini-4-neon-xhigh') on warm session"
+            );
+        }
+
+        // Effort-only switch back to `high` -> ZERO rebuild, `session/set_model("gemini-4-neon-high")`.
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "reasoning_effort": "high",
+            }),
+        )?;
+        let reqs_before_neon_high = acp_remote.state().lock().unwrap().received_requests.len();
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Warm agy neon-high effort reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let mo_t4 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t4-effort-only-{seed}"),
+                "text": "Effort-only switch to high",
+                "trigger_turn": true,
+            }),
+        )?;
+        let mo_t4_msg = wait_for_msg_terminal(
+            world,
+            &mo_tid,
+            mo_t4["assistant_message_id"]
+                .as_str()
+                .context("mo_t4 aid")?,
+        )?;
+        ensure!(mo_t4_msg.status == ChatMessageStatus::Completed);
+        ensure!(
+            acp_remote.process_spawn_count() == mo_spawns_base
+                && acp_remote.state().lock().unwrap().launched_configs.len() == mo_launches_base
+                && provider_session_for_thread(world, &mo_tid)? == mo_warm_sid,
+            "effort-only switch must cause ZERO ACP rebuild"
+        );
+        {
+            let st = acp_remote.state().lock().unwrap();
+            let called_neon_high =
+                st.received_requests[reqs_before_neon_high..]
+                    .iter()
+                    .any(|(m, p)| {
+                        m == "session/set_model"
+                            && p.get("modelId").and_then(Value::as_str)
+                                == Some("gemini-4-neon-high")
+                    });
+            ensure!(
+                called_neon_high,
+                "expected session/set_model('gemini-4-neon-high') on effort-only switch"
+            );
+        }
+        world.hit("bot_redesign.model_effort_switch_zero_rebuild");
+
+        // 14.3 Model toggle-away & toggle-back (A -> B -> A before next turn -> ZERO rebuild).
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "acp_model": "gemini-helium",
+                "reasoning_effort": "low",
+            }),
+        )?;
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "acp_model": "gemini-4-neon",
+                "reasoning_effort": "high",
+            }),
+        )?;
+        let reqs_before_model_toggle = acp_remote.state().lock().unwrap().received_requests.len();
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Model toggle-back reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let mo_t5 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t5-model-toggle-back-{seed}"),
+                "text": "Turn after model A->B->A toggle-back",
+                "trigger_turn": true,
+            }),
+        )?;
+        let mo_t5_msg = wait_for_msg_terminal(
+            world,
+            &mo_tid,
+            mo_t5["assistant_message_id"]
+                .as_str()
+                .context("mo_t5 aid")?,
+        )?;
+        ensure!(mo_t5_msg.status == ChatMessageStatus::Completed);
+        ensure!(
+            acp_remote.process_spawn_count() == mo_spawns_base
+                && acp_remote.state().lock().unwrap().launched_configs.len() == mo_launches_base
+                && provider_session_for_thread(world, &mo_tid)? == mo_warm_sid,
+            "model toggle-away & toggle-back must cause ZERO ACP rebuild"
+        );
+        {
+            let st = acp_remote.state().lock().unwrap();
+            let spurious_set_model = st.received_requests[reqs_before_model_toggle..]
+                .iter()
+                .any(|(m, _)| m == "session/set_model");
+            ensure!(
+                !spurious_set_model,
+                "model A->B->A toggle-back to unchanged effective model should not emit spurious session/set_model"
+            );
+        }
+
+        // 14.4 ACP Agent toggle-away & toggle-back (`agy -> codex -> agy` BEFORE next turn -> ZERO rebuild).
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "acp_agent": "codex",
+            }),
+        )?;
+        ensure!(
+            world
+                .server(REMOTE_HOST)
+                .unwrap()
+                .has_live_acp_session(&mo_tid),
+            "switching acp_agent to codex must NOT eagerly evict warm agy session before turn"
+        );
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "acp_agent": "agy",
+            }),
+        )?;
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Agent toggle-back reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let mo_t6 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t6-agent-toggle-back-{seed}"),
+                "text": "Turn after acp_agent agy->codex->agy toggle-back",
+                "trigger_turn": true,
+            }),
+        )?;
+        let mo_t6_msg = wait_for_msg_terminal(
+            world,
+            &mo_tid,
+            mo_t6["assistant_message_id"]
+                .as_str()
+                .context("mo_t6 aid")?,
+        )?;
+        ensure!(mo_t6_msg.status == ChatMessageStatus::Completed);
+        ensure!(
+            acp_remote.process_spawn_count() == mo_spawns_base
+                && acp_remote.state().lock().unwrap().launched_configs.len() == mo_launches_base
+                && provider_session_for_thread(world, &mo_tid)? == mo_warm_sid,
+            "acp_agent agy->codex->agy toggle-back before turn must reuse warm agy session with ZERO rebuild"
+        );
+        world.hit("bot_redesign.toggle_back_zero_rebuild");
+
+        // 14.5 ACP Agent switch + turn (LAZY rebuild):
+        //      Switch `agy -> codex` and send next turn -> assert lazy eviction of `agy` and
+        //      cold spawn of `codex` (fresh session, NEVER `session/load` / `thread/resume`
+        //      with old `agy` session id).
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "acp_agent": "codex",
+            }),
+        )?;
+        ensure!(
+            world
+                .server(REMOTE_HOST)
+                .unwrap()
+                .has_live_acp_session(&mo_tid)
+                && acp_remote.process_spawn_count() == mo_spawns_base,
+            "acp_agent switch to codex must keep warm agy live until next turn (lazy eviction)"
+        );
+        let spawns_before_codex = acp_remote.process_spawn_count();
+        let launches_before_codex = acp_remote.state().lock().unwrap().launched_configs.len();
+        let reqs_before_codex = acp_remote.state().lock().unwrap().received_requests.len();
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Lazy cold-spawned codex reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let mo_t7 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t7-lazy-codex-{seed}"),
+                "text": "Trigger lazy eviction of agy and cold spawn of codex",
+                "trigger_turn": true,
+            }),
+        )?;
+        let mo_t7_msg = wait_for_msg_terminal(
+            world,
+            &mo_tid,
+            mo_t7["assistant_message_id"]
+                .as_str()
+                .context("mo_t7 aid")?,
+        )?;
+        ensure!(mo_t7_msg.status == ChatMessageStatus::Completed);
+        let mo_codex_sid = provider_session_for_thread(world, &mo_tid)?;
+        ensure!(
+            acp_remote.process_spawn_count() == spawns_before_codex + 1
+                && mo_codex_sid != mo_warm_sid,
+            "acp_agent switch + turn must lazily spawn fresh codex session: spawns_before={spawns_before_codex} spawns_after={} old_sid={mo_warm_sid} new_sid={mo_codex_sid}",
+            acp_remote.process_spawn_count()
+        );
+        {
+            let st = acp_remote.state().lock().unwrap();
+            ensure!(
+                st.launched_configs.len() == launches_before_codex + 1
+                    && st.launched_configs[launches_before_codex].backend
+                        == canban_acp::AcpBackendKind::Codex,
+                "expected single Codex cold launch on lazy switch, got: {:?}",
+                &st.launched_configs[launches_before_codex..]
+            );
+            let leaked_old_session_load =
+                st.received_requests[reqs_before_codex..]
+                    .iter()
+                    .any(|(m, p)| {
+                        (m == "session/load" || m == "thread/resume")
+                            && p.to_string().contains(&mo_warm_sid)
+                    });
+            let started_fresh_codex = st.received_requests[reqs_before_codex..]
+                .iter()
+                .any(|(m, _)| m == "thread/start" || m == "session/new");
+            ensure!(
+                !leaked_old_session_load && started_fresh_codex,
+                "lazy switch agy->codex must start fresh session (NOT session/load with old agy id), reqs={:?}",
+                &st.received_requests[reqs_before_codex..]
+            );
+        }
+        world.hit("bot_redesign.acp_agent_lazy_rebuild");
+
+        // 14.6 AGY Orchestrator special logic:
+        //      Switch back to `agy` (`gemini-4-neon` / `high`) to establish warm baseline.
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "acp_agent": "agy",
+            }),
+        )?;
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Warm agy pre-orchestrator baseline." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let mo_t8 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t8-orch-base-{seed}"),
+                "text": "Establish warm agy before orchestrator tests",
+                "trigger_turn": true,
+            }),
+        )?;
+        let mo_t8_msg = wait_for_msg_terminal(
+            world,
+            &mo_tid,
+            mo_t8["assistant_message_id"]
+                .as_str()
+                .context("mo_t8 aid")?,
+        )?;
+        ensure!(mo_t8_msg.status == ChatMessageStatus::Completed);
+        let orch_base_sid = provider_session_for_thread(world, &mo_tid)?;
+        let spawns_orch_base = acp_remote.process_spawn_count();
+        let launches_orch_base = acp_remote.state().lock().unwrap().launched_configs.len();
+
+        // 14.6a Normal model -> `orchestrator` with NO explicit planner/worker (`effective_orchestrator == None`):
+        //       Assert ZERO rebuild and `session/set_model("gemini-pro-orchestrator-neon")` on warm session!
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "acp_model": "orchestrator",
+                "orchestrator": Value::Null,
+            }),
+        )?;
+        let reqs_before_default_orch = acp_remote.state().lock().unwrap().received_requests.len();
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Warm default orchestrator reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let mo_t9 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t9-orch-default-{seed}"),
+                "text": "Switch to default orchestrator without planner/worker overrides",
+                "trigger_turn": true,
+            }),
+        )?;
+        let mo_t9_msg = wait_for_msg_terminal(
+            world,
+            &mo_tid,
+            mo_t9["assistant_message_id"]
+                .as_str()
+                .context("mo_t9 aid")?,
+        )?;
+        ensure!(mo_t9_msg.status == ChatMessageStatus::Completed);
+        let spawns_after_t9 = acp_remote.process_spawn_count();
+        let launches_after_t9 = acp_remote.state().lock().unwrap().launched_configs.len();
+        let sid_after_t9 = provider_session_for_thread(world, &mo_tid)?;
+        ensure!(
+            spawns_after_t9 == spawns_orch_base
+                && launches_after_t9 == launches_orch_base
+                && sid_after_t9 == orch_base_sid,
+            "normal -> orchestrator with effective_orchestrator == None must NOT rebuild ACP process (spawns {}->{}, launches {}->{}, sid {}->{}, new_launches={:?})",
+            spawns_orch_base,
+            spawns_after_t9,
+            launches_orch_base,
+            launches_after_t9,
+            orch_base_sid,
+            sid_after_t9,
+            &acp_remote.state().lock().unwrap().launched_configs[launches_orch_base..]
+        );
+        {
+            let st = acp_remote.state().lock().unwrap();
+            let set_orch_model =
+                st.received_requests[reqs_before_default_orch..]
+                    .iter()
+                    .any(|(m, p)| {
+                        m == "session/set_model"
+                            && p.get("modelId").and_then(Value::as_str)
+                                == Some("gemini-pro-orchestrator-neon")
+                    });
+            ensure!(
+                set_orch_model,
+                "expected session/set_model('gemini-pro-orchestrator-neon') on warm session, got: {:?}",
+                &st.received_requests[reqs_before_default_orch..]
+            );
+        }
+
+        // 14.6b `orchestrator` with explicit Planner/Worker (`None -> Some(A)`):
+        //       Assert LAZY rebuild on next turn with `pre_args` containing `--settings` + valid
+        //       JSON `{"orchestrator":{"planner":"Gemini Neon (High)","executor":"Gemini Helium (High)"}}`
+        //       emitted BEFORE `acp --stdio` in `to_command_spec().args`!
+        let orch_cfg_a = json!({
+            "planner_model": "gemini-4-neon",
+            "planner_effort": "high",
+            "worker_model": "gemini-helium",
+            "worker_effort": "high",
+        });
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "acp_model": "orchestrator",
+                "orchestrator": orch_cfg_a,
+            }),
+        )?;
+        ensure!(
+            world
+                .server(REMOTE_HOST)
+                .unwrap()
+                .has_live_acp_session(&mo_tid)
+                && acp_remote.process_spawn_count() == spawns_orch_base,
+            "updating orchestrator config must be lazy (no eager eviction before turn)"
+        );
+        let spawns_before_orch_a = acp_remote.process_spawn_count();
+        let launches_before_orch_a = acp_remote.state().lock().unwrap().launched_configs.len();
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Orchestrator Some(A) reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let mo_t10 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t10-orch-a-{seed}"),
+                "text": "Trigger lazy rebuild for Orchestrator Some(A)",
+                "trigger_turn": true,
+            }),
+        )?;
+        let mo_t10_msg = wait_for_msg_terminal(
+            world,
+            &mo_tid,
+            mo_t10["assistant_message_id"]
+                .as_str()
+                .context("mo_t10 aid")?,
+        )?;
+        ensure!(mo_t10_msg.status == ChatMessageStatus::Completed);
+        ensure!(
+            acp_remote.process_spawn_count() == spawns_before_orch_a + 1,
+            "Orchestrator None -> Some(A) + turn must lazily rebuild ACP process"
+        );
+        {
+            let st = acp_remote.state().lock().unwrap();
+            ensure!(st.launched_configs.len() == launches_before_orch_a + 1);
+            let cfg_a = &st.launched_configs[launches_before_orch_a];
+            ensure!(
+                cfg_a.backend == canban_acp::AcpBackendKind::Agy
+                    && cfg_a.pre_args.len() == 2
+                    && cfg_a.pre_args[0] == "--settings",
+                "expected Agy pre_args [\"--settings\", json], got: {cfg_a:?}"
+            );
+            let parsed_a: Value = serde_json::from_str(&cfg_a.pre_args[1])
+                .context("Orchestrator Some(A) pre_args JSON invalid")?;
+            ensure!(
+                parsed_a
+                    == json!({
+                        "orchestrator": {
+                            "planner": "Gemini Neon (High)",
+                            "executor": "Gemini Helium (High)"
+                        }
+                    }),
+                "unexpected Orchestrator Some(A) --settings JSON: {parsed_a}"
+            );
+            let spec_a = cfg_a.to_command_spec();
+            ensure!(
+                spec_a.args.len() >= 4
+                    && spec_a.args[0] == "--settings"
+                    && spec_a.args[1] == cfg_a.pre_args[1]
+                    && spec_a.args[2] == "acp"
+                    && spec_a.args[3] == "--stdio",
+                "--settings JSON must precede `acp --stdio` in to_command_spec().args, got: {:?}",
+                spec_a.args
+            );
+        }
+        let spawns_orch_a = acp_remote.process_spawn_count();
+        let launches_orch_a = acp_remote.state().lock().unwrap().launched_configs.len();
+        let orch_a_sid = provider_session_for_thread(world, &mo_tid)?;
+
+        // 14.6c Orchestrator `Some(A)` -> `Some(B)` -> back to `Some(A)` BEFORE next turn -> ZERO rebuild!
+        let orch_cfg_b = json!({
+            "planner_model": "gemini-5-krypton",
+            "planner_effort": "high",
+            "worker_model": "gemini-4-hydrogen",
+            "worker_effort": "medium",
+        });
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "orchestrator": orch_cfg_b,
+            }),
+        )?;
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "orchestrator": orch_cfg_a,
+            }),
+        )?;
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Orchestrator Some(A) toggle-back reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let mo_t11 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t11-orch-toggle-back-{seed}"),
+                "text": "Turn after Orchestrator Some(A)->Some(B)->Some(A) toggle-back",
+                "trigger_turn": true,
+            }),
+        )?;
+        let mo_t11_msg = wait_for_msg_terminal(
+            world,
+            &mo_tid,
+            mo_t11["assistant_message_id"]
+                .as_str()
+                .context("mo_t11 aid")?,
+        )?;
+        ensure!(mo_t11_msg.status == ChatMessageStatus::Completed);
+        ensure!(
+            acp_remote.process_spawn_count() == spawns_orch_a
+                && acp_remote.state().lock().unwrap().launched_configs.len() == launches_orch_a
+                && provider_session_for_thread(world, &mo_tid)? == orch_a_sid,
+            "Orchestrator Some(A) -> Some(B) -> Some(A) before next turn must cause ZERO rebuild"
+        );
+
+        // 14.6d Orchestrator `Some(A)` -> `Some(B)` + send turn -> LAZY rebuild with updated `pre_args` JSON!
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "orchestrator": orch_cfg_b,
+            }),
+        )?;
+        let spawns_before_orch_b = acp_remote.process_spawn_count();
+        let launches_before_orch_b = acp_remote.state().lock().unwrap().launched_configs.len();
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Orchestrator Some(B) reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let mo_t12 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t12-orch-b-{seed}"),
+                "text": "Trigger lazy rebuild for Orchestrator Some(B)",
+                "trigger_turn": true,
+            }),
+        )?;
+        let mo_t12_msg = wait_for_msg_terminal(
+            world,
+            &mo_tid,
+            mo_t12["assistant_message_id"]
+                .as_str()
+                .context("mo_t12 aid")?,
+        )?;
+        ensure!(mo_t12_msg.status == ChatMessageStatus::Completed);
+        ensure!(
+            acp_remote.process_spawn_count() == spawns_before_orch_b + 1,
+            "Orchestrator Some(A) -> Some(B) + turn must lazily rebuild ACP process"
+        );
+        {
+            let st = acp_remote.state().lock().unwrap();
+            ensure!(st.launched_configs.len() == launches_before_orch_b + 1);
+            let cfg_b = &st.launched_configs[launches_before_orch_b];
+            ensure!(
+                cfg_b.backend == canban_acp::AcpBackendKind::Agy
+                    && cfg_b.pre_args.len() == 2
+                    && cfg_b.pre_args[0] == "--settings",
+                "expected Agy pre_args for Some(B), got: {cfg_b:?}"
+            );
+            let parsed_b: Value = serde_json::from_str(&cfg_b.pre_args[1])
+                .context("Orchestrator Some(B) pre_args JSON invalid")?;
+            ensure!(
+                parsed_b
+                    == json!({
+                        "orchestrator": {
+                            "planner": "Gemini 5 Krypton (High)",
+                            "executor": "Gemini Hydrogen (Medium)"
+                        }
+                    }),
+                "unexpected Orchestrator Some(B) --settings JSON: {parsed_b}"
+            );
+            let spec_b = cfg_b.to_command_spec();
+            ensure!(
+                spec_b.args.len() >= 4
+                    && spec_b.args[0] == "--settings"
+                    && spec_b.args[1] == cfg_b.pre_args[1]
+                    && spec_b.args[2] == "acp"
+                    && spec_b.args[3] == "--stdio",
+                "Some(B) --settings JSON must precede `acp --stdio`, got: {:?}",
+                spec_b.args
+            );
+        }
+        world.hit("bot_redesign.agy_orchestrator_lazy_rebuild_and_pre_args");
+
+        // 14.7 Active-turn toggle-away & toggle-back:
+        //      Reset `mo_tid` back to normal `agy` (`gemini-4-neon` / `high`, no orchestrator)
+        //      and establish warm baseline.
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({
+                "thread_id": &mo_tid,
+                "acp_agent": "agy",
+                "acp_model": "gemini-4-neon",
+                "reasoning_effort": "high",
+                "orchestrator": Value::Null,
+            }),
+        )?;
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Warm agy active-turn baseline." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let mo_t13 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t13-active-base-{seed}"),
+                "text": "Establish warm agy before active-turn toggle test",
+                "trigger_turn": true,
+            }),
+        )?;
+        let mo_t13_msg = wait_for_msg_terminal(
+            world,
+            &mo_tid,
+            mo_t13["assistant_message_id"]
+                .as_str()
+                .context("mo_t13 aid")?,
+        )?;
+        ensure!(mo_t13_msg.status == ChatMessageStatus::Completed);
+        let act_agy_sid = provider_session_for_thread(world, &mo_tid)?;
+        let spawns_act_agy = acp_remote.process_spawn_count();
+        let launches_act_agy = acp_remote.state().lock().unwrap().launched_configs.len();
+
+        // 14.7a During an active `agy` turn, toggle `agy -> codex -> agy`:
+        //       Verify live session was NOT tainted (`is_invalidated() == false`) and
+        //       `chat.steer` reuses the warm `agy` session with ZERO rebuild!
+        let reqs_before_act_agy = acp_remote.state().lock().unwrap().received_requests.len();
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Active agy chunk 1..." }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Active agy chunk 2." }
+                }),
+            ],
+            inter_chunk_delay_ms: 4_000,
+            ..SimAcpScriptedTurn::default()
+        });
+        let act_agy_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t14-act-agy-toggle-back-{seed}"),
+                "text": "Start active agy turn for toggle-back",
+                "trigger_turn": true,
+            }),
+        )?;
+        let act_agy_asst = act_agy_send["assistant_message_id"]
+            .as_str()
+            .context("act_agy_asst")?
+            .to_owned();
+        world.wait_until(10_000, |w| {
+            let acp_h = w.acp(REMOTE_HOST).unwrap();
+            let st = acp_h.state().lock().unwrap();
+            Ok(st.received_requests[reqs_before_act_agy..]
+                .iter()
+                .any(|(m, _)| m == "session/prompt"))
+        })?;
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({ "thread_id": &mo_tid, "acp_agent": "codex" }),
+        )?;
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({ "thread_id": &mo_tid, "acp_agent": "agy" }),
+        )?;
+        {
+            let phase = world
+                .server(REMOTE_HOST)
+                .unwrap()
+                .live_acp_session_phase(&mo_tid)
+                .context("expected live agy session during active turn toggle-back")?;
+            ensure!(
+                !phase.is_invalidated(),
+                "active agy session must NOT be tainted (invalidated == false) after agy->codex->agy toggle-back: {phase:?}"
+            );
+        }
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Steered agy warm reuse reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let act_agy_steer = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t14-steer-agy-reuse-{seed}"),
+                "text": "Steer onto untainted warm agy session",
+                "trigger_turn": true,
+            }),
+        )?;
+        let act_agy_steered_asst = act_agy_steer["assistant_message_id"]
+            .as_str()
+            .context("act_agy_steered_asst")?
+            .to_owned();
+        let prev_act_agy_msg = wait_for_msg_terminal(world, &mo_tid, &act_agy_asst)?;
+        ensure!(prev_act_agy_msg.status == ChatMessageStatus::Interrupted);
+        let steered_agy_reuse_msg = wait_for_msg_terminal(world, &mo_tid, &act_agy_steered_asst)?;
+        ensure!(steered_agy_reuse_msg.status == ChatMessageStatus::Completed);
+        ensure!(
+            acp_remote.process_spawn_count() == spawns_act_agy
+                && acp_remote.state().lock().unwrap().launched_configs.len() == launches_act_agy
+                && provider_session_for_thread(world, &mo_tid)? == act_agy_sid,
+            "steer after active-turn agy->codex->agy toggle-back must reuse warm agy session with ZERO rebuild"
+        );
+
+        // 14.7b During an active `agy` turn, toggle `agy -> codex` (left on `codex`):
+        //       Verify session is not eagerly tainted, native steer is declined, and
+        //       next steered turn lazily rebuilds on `codex`!
+        let reqs_before_act_switch = acp_remote.state().lock().unwrap().received_requests.len();
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Active agy pre-codex chunk 1..." }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Active agy pre-codex chunk 2." }
+                }),
+            ],
+            inter_chunk_delay_ms: 4_000,
+            ..SimAcpScriptedTurn::default()
+        });
+        let act_switch_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t15-act-agy-to-codex-{seed}"),
+                "text": "Start active agy turn then switch to codex",
+                "trigger_turn": true,
+            }),
+        )?;
+        let act_switch_asst = act_switch_send["assistant_message_id"]
+            .as_str()
+            .context("act_switch_asst")?
+            .to_owned();
+        world.wait_until(10_000, |w| {
+            let acp_h = w.acp(REMOTE_HOST).unwrap();
+            let st = acp_h.state().lock().unwrap();
+            Ok(st.received_requests[reqs_before_act_switch..]
+                .iter()
+                .any(|(m, _)| m == "session/prompt"))
+        })?;
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({ "thread_id": &mo_tid, "acp_agent": "codex" }),
+        )?;
+        {
+            let phase = world
+                .server(REMOTE_HOST)
+                .unwrap()
+                .live_acp_session_phase(&mo_tid)
+                .context("expected live agy session before lazy steer rebuild")?;
+            ensure!(
+                !phase.is_invalidated(),
+                "acp_agent update must not eagerly taint live session: {phase:?}"
+            );
+        }
+        let spawns_before_act_codex = acp_remote.process_spawn_count();
+        let launches_before_act_codex = acp_remote.state().lock().unwrap().launched_configs.len();
+        let native_steers_before_act_codex = acp_remote.native_steer_count();
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Steered lazy codex rebuild reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let act_codex_steer = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t15-steer-lazy-codex-{seed}"),
+                "text": "Steer onto newly selected codex",
+                "trigger_turn": true,
+            }),
+        )?;
+        ensure!(
+            act_codex_steer["native_steer"].as_bool() != Some(true)
+                && act_codex_steer["cancelled_previous"].as_bool() == Some(true),
+            "steer when acp_agent left on codex must decline native steer and cancel/rebuild: {act_codex_steer}"
+        );
+        let act_codex_steered_asst = act_codex_steer["assistant_message_id"]
+            .as_str()
+            .context("act_codex_steered_asst")?
+            .to_owned();
+        let prev_act_switch_msg = wait_for_msg_terminal(world, &mo_tid, &act_switch_asst)?;
+        ensure!(prev_act_switch_msg.status == ChatMessageStatus::Interrupted);
+        let steered_codex_msg = wait_for_msg_terminal(world, &mo_tid, &act_codex_steered_asst)?;
+        ensure!(steered_codex_msg.status == ChatMessageStatus::Completed);
+        ensure!(
+            acp_remote.native_steer_count() == native_steers_before_act_codex
+                && acp_remote.process_spawn_count() == spawns_before_act_codex + 1
+                && acp_remote.state().lock().unwrap().launched_configs[launches_before_act_codex]
+                    .backend
+                    == canban_acp::AcpBackendKind::Codex,
+            "steer when left on codex must lazily rebuild on Codex backend"
+        );
+
+        // 14.7c Active-turn toggle-back on native-steer backend (`codex -> agy -> codex`):
+        //       Verify `is_invalidated() == false` and native `turn/steer` SUCCEEDS with ZERO rebuild!
+        let spawns_codex_warm = acp_remote.process_spawn_count();
+        let launches_codex_warm = acp_remote.state().lock().unwrap().launched_configs.len();
+        let native_steers_before_codex_back = acp_remote.native_steer_count();
+        let reqs_before_codex_back = acp_remote.state().lock().unwrap().received_requests.len();
+        acp_remote.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Active codex toggle-back chunk 1..." }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Active codex toggle-back chunk 2." }
+                }),
+            ],
+            inter_chunk_delay_ms: 4_000,
+            ..SimAcpScriptedTurn::default()
+        });
+        let codex_back_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t16-codex-toggle-back-{seed}"),
+                "text": "Start active codex turn for toggle-back native steer",
+                "trigger_turn": true,
+            }),
+        )?;
+        let codex_back_asst = codex_back_send["assistant_message_id"]
+            .as_str()
+            .context("codex_back_asst")?
+            .to_owned();
+        world.wait_until(10_000, |w| {
+            let acp_h = w.acp(REMOTE_HOST).unwrap();
+            let st = acp_h.state().lock().unwrap();
+            Ok(st.received_requests[reqs_before_codex_back..]
+                .iter()
+                .any(|(m, _)| m == "turn/start"))
+        })?;
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({ "thread_id": &mo_tid, "acp_agent": "agy" }),
+        )?;
+        remote_call(
+            world,
+            "chat.thread.update",
+            json!({ "thread_id": &mo_tid, "acp_agent": "codex" }),
+        )?;
+        {
+            let phase = world
+                .server(REMOTE_HOST)
+                .unwrap()
+                .live_acp_session_phase(&mo_tid)
+                .context("expected live codex session during toggle-back")?;
+            ensure!(
+                !phase.is_invalidated(),
+                "active codex session must NOT be tainted after codex->agy->codex toggle-back: {phase:?}"
+            );
+        }
+        let codex_native_steer = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": &mo_tid,
+                "client_request_key": format!("mo-t16-codex-native-steer-{seed}"),
+                "text": "Native steer into untainted active codex turn",
+                "trigger_turn": true,
+            }),
+        )?;
+        ensure!(
+            codex_native_steer["native_steer"].as_bool() == Some(true),
+            "codex->agy->codex active toggle-back must preserve native steer: {codex_native_steer}"
+        );
+        let codex_back_msg = wait_for_msg_terminal(world, &mo_tid, &codex_back_asst)?;
+        ensure!(codex_back_msg.status == ChatMessageStatus::Completed);
+        ensure!(
+            acp_remote.native_steer_count() == native_steers_before_codex_back + 1
+                && acp_remote.process_spawn_count() == spawns_codex_warm
+                && acp_remote.state().lock().unwrap().launched_configs.len() == launches_codex_warm,
+            "codex->agy->codex active toggle-back native steer must reuse warm Codex session with ZERO rebuild"
+        );
+        world.hit("bot_redesign.active_turn_toggle_back_and_lazy_steer");
+
+        acp_remote.set_available_models(None);
 
         // Final quiescence & universal invariants.
         world.heal_and_quiesce(10_000)?;

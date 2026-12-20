@@ -130,17 +130,27 @@ pub enum BotChaosOp {
         followup_flush: bool,
         tag: u32,
     },
+    ModelOrchSwitchLifecycle {
+        mode_pick: u8,
+        tag: u32,
+    },
 }
 
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
 pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
     match rng.random_range(0..24) {
-        0 | 15 => BotChaosOp::ConversationLifecycleOp {
+        0 => BotChaosOp::ConversationLifecycleOp {
             op_pick: rng.random_range(0..3),
             thread_pick: rng.random_range(0..16),
             project_scoped: rng.random_bool(0.50),
             tag,
         },
+        15 => {
+            let mode_pick = rng.random_range(0..3);
+            let _preserve_rng_thread = rng.random_range(0..16);
+            let _preserve_rng_scoped = rng.random_bool(0.50);
+            BotChaosOp::ModelOrchSwitchLifecycle { mode_pick, tag }
+        }
         1 => BotChaosOp::DispatchCardMcp {
             project_scoped: rng.random_bool(0.50),
             tag,
@@ -975,7 +985,8 @@ pub fn execute_bot_chaos_op(
         | BotChaosOp::ChannelChaosOp { tag, .. }
         | BotChaosOp::SubagentProtocolChaos { tag, .. }
         | BotChaosOp::AcpFaultChaos { tag, .. }
-        | BotChaosOp::AgySwarmSessionLifecycle { tag, .. } => *tag as usize,
+        | BotChaosOp::AgySwarmSessionLifecycle { tag, .. }
+        | BotChaosOp::ModelOrchSwitchLifecycle { tag, .. } => *tag as usize,
         BotChaosOp::UpdateBotConfig { bot_pick, .. } | BotChaosOp::ListBotCommands { bot_pick } => {
             *bot_pick
         }
@@ -3497,6 +3508,503 @@ pub fn execute_bot_chaos_op(
                 "task" => world.hit("chaos.bots.agy_swarm_task"),
                 _ => world.hit("chaos.bots.agy_swarm_bot"),
             }
+        }
+        BotChaosOp::ModelOrchSwitchLifecycle { mode_pick, tag } => {
+            let Some(acp) = world.acp(&host) else {
+                return Ok(());
+            };
+            if world.server(&host).is_none() {
+                return Ok(());
+            }
+            let live_proc_for_thread = |w: &SimWorld, h: &str, tid: &str| -> Option<String> {
+                w.server(h).and_then(|s| {
+                    s.live_acp_session_snapshots()
+                        .into_iter()
+                        .find(|(t, _, _, _)| t == tid)
+                        .map(|(_, proc_id, _, _)| proc_id)
+                })
+            };
+            let provider_sid_for_thread = |w: &SimWorld, h: &str, tid: &str| -> Option<String> {
+                w.server(h).and_then(|s| {
+                    let live_acp_sid = s
+                        .live_acp_session_snapshots()
+                        .into_iter()
+                        .find(|(t, _, _, _)| t == tid)
+                        .map(|(_, _, sid, _)| sid);
+                    s.snapshot().ok().and_then(|sn| {
+                        if let Some(ref sid) = live_acp_sid
+                            && let Some(rec) = sn.acp_sessions.iter().find(|r| r.id == *sid)
+                            && let Some(psid) = rec.provider_session_id.clone()
+                        {
+                            return Some(psid);
+                        }
+                        sn.acp_sessions
+                            .iter()
+                            .filter(|rec| rec.thread_id == tid)
+                            .max_by_key(|rec| (rec.updated_at, rec.created_at, rec.generation))
+                            .and_then(|rec| rec.provider_session_id.clone())
+                    })
+                })
+            };
+
+            // Create a dedicated conversation thread so concurrent bot config updates on
+            // `MAIN_BOT_ID` do not interfere with thread-level overrides.
+            let created = match client_rpc_for_host(
+                world,
+                &host,
+                "chat.thread.create",
+                json!({
+                    "scope_id": GLOBAL_PROJECT_ID,
+                    "title": format!("Chaos ModelOrch {tag}"),
+                    "acp_agent": "agy",
+                }),
+            ) {
+                Ok(v) if v["offline_queued"] != true => v,
+                Ok(_) => return Ok(()),
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let Some(tid_str) = created["thread"]["id"].as_str() else {
+                return Ok(());
+            };
+            let raw_tid = canban_types::unqualified_entity_id(tid_str).to_owned();
+
+            let orch_a = json!({
+                "planner_model": "gemini-4-neon",
+                "planner_effort": "high",
+                "worker_model": "gemini-helium",
+                "worker_effort": "high",
+            });
+            let orch_b = json!({
+                "planner_model": "gemini-4-carbon",
+                "planner_effort": "medium",
+                "worker_model": "gemini-4-hydrogen",
+                "worker_effort": "low",
+            });
+
+            // Initialize thread overrides cleanly before warm Turn 1.
+            match client_rpc_for_host(
+                world,
+                &host,
+                "chat.thread.update",
+                json!({
+                    "thread_id": &raw_tid,
+                    "acp_agent": "agy",
+                    "acp_model": "gemini-4-neon",
+                    "reasoning_effort": "high",
+                    "orchestrator": Value::Null,
+                }),
+            ) {
+                Ok(v) if v["offline_queued"] != true => {}
+                Ok(_) => return Ok(()),
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+
+            // Warm Turn 1 establishes the baseline live ACP process for `raw_tid`.
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": format!("Chaos model/orch warm {tag}.") }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+            let t1_res = match client_rpc_for_host(
+                world,
+                &host,
+                "chat.send",
+                json!({
+                    "thread_id": &raw_tid,
+                    "client_request_key": format!("chaos-mo-t1-{tag}"),
+                    "text": format!("Warm model/orch baseline {tag}"),
+                    "trigger_turn": true,
+                }),
+            ) {
+                Ok(v) if v["offline_queued"] != true => v,
+                Ok(_) => return Ok(()),
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let Some(t1_aid) = t1_res["assistant_message_id"].as_str() else {
+                return Ok(());
+            };
+            if wait_chaos_msg_completed(world, &host, &raw_tid, t1_aid).is_none() {
+                return Ok(());
+            }
+            let Some(proc_before) = live_proc_for_thread(world, &host, &raw_tid) else {
+                return Ok(());
+            };
+            let Some(sid_before) = provider_sid_for_thread(world, &host, &raw_tid) else {
+                return Ok(());
+            };
+
+            // Phase A: Per-thread model & effort switch -> ZERO ACP rebuild.
+            match client_rpc_for_host(
+                world,
+                &host,
+                "chat.thread.update",
+                json!({
+                    "thread_id": &raw_tid,
+                    "acp_model": "gemini-helium",
+                    "reasoning_effort": "medium",
+                }),
+            ) {
+                Ok(v) if v["offline_queued"] != true => {}
+                Ok(_) => return Ok(()),
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": format!("Chaos helium switch {tag}.") }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+            let t2_res = match client_rpc_for_host(
+                world,
+                &host,
+                "chat.send",
+                json!({
+                    "thread_id": &raw_tid,
+                    "client_request_key": format!("chaos-mo-t2-model-{tag}"),
+                    "text": format!("Switch model/effort without rebuild {tag}"),
+                    "trigger_turn": true,
+                }),
+            ) {
+                Ok(v) if v["offline_queued"] != true => v,
+                Ok(_) => return Ok(()),
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let Some(t2_aid) = t2_res["assistant_message_id"].as_str() else {
+                return Ok(());
+            };
+            if wait_chaos_msg_completed(world, &host, &raw_tid, t2_aid).is_none() {
+                return Ok(());
+            }
+            let proc_after_model = live_proc_for_thread(world, &host, &raw_tid);
+            let sid_after_model = provider_sid_for_thread(world, &host, &raw_tid);
+            ensure!(
+                proc_after_model.as_deref() == Some(proc_before.as_str())
+                    && sid_after_model.as_deref() == Some(sid_before.as_str()),
+                "[{host}] CHAOS MODEL/EFFORT REBUILD VIOLATION: thread '{raw_tid}' rebuilt ACP process on model/effort switch (proc {proc_before} -> {proc_after_model:?}, sid {sid_before} -> {sid_after_model:?})"
+            );
+            world.hit("chaos.bots.model_effort_switch_zero_rebuild");
+
+            // Phase B: Toggle-away & toggle-back before turn -> ZERO rebuild.
+            //   - mode_pick 0 or 1: `acp_agent` `agy -> codex -> agy` toggle-back on warm session.
+            //   - mode_pick 2: promote to `orchestrator` Some(A), then `Some(A) -> Some(B) -> Some(A)` toggle-back.
+            let mut active_proc = proc_before;
+            let mut active_sid = sid_before;
+            if *mode_pick % 3 == 2 {
+                // Lazy transition into Orchestrator Some(A) first, verifying valid `--settings` pre-args.
+                match client_rpc_for_host(
+                    world,
+                    &host,
+                    "chat.thread.update",
+                    json!({
+                        "thread_id": &raw_tid,
+                        "acp_model": "orchestrator",
+                        "orchestrator": &orch_a,
+                    }),
+                ) {
+                    Ok(v) if v["offline_queued"] != true => {}
+                    Ok(_) => return Ok(()),
+                    Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                    Err(err) => return Err(err),
+                }
+                ensure!(
+                    live_proc_for_thread(world, &host, &raw_tid).as_deref()
+                        == Some(active_proc.as_str()),
+                    "[{host}] CHAOS EAGER EVICTION VIOLATION: thread '{raw_tid}' eagerly evicted warm session on orchestrator update"
+                );
+                let launches_before_orch = acp.state().lock().unwrap().launched_configs.len();
+                acp.enqueue_turn(SimAcpScriptedTurn {
+                    updates: vec![json!({
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": { "type": "text", "text": format!("Chaos orch A {tag}.") }
+                    })],
+                    ..SimAcpScriptedTurn::default()
+                });
+                let ta_res = match client_rpc_for_host(
+                    world,
+                    &host,
+                    "chat.send",
+                    json!({
+                        "thread_id": &raw_tid,
+                        "client_request_key": format!("chaos-mo-orch-a-{tag}"),
+                        "text": format!("Lazy rebuild onto orchestrator A {tag}"),
+                        "trigger_turn": true,
+                    }),
+                ) {
+                    Ok(v) if v["offline_queued"] != true => v,
+                    Ok(_) => return Ok(()),
+                    Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                    Err(err) => return Err(err),
+                };
+                let Some(ta_aid) = ta_res["assistant_message_id"].as_str() else {
+                    return Ok(());
+                };
+                if wait_chaos_msg_completed(world, &host, &raw_tid, ta_aid).is_none() {
+                    return Ok(());
+                }
+                let Some(proc_a) = live_proc_for_thread(world, &host, &raw_tid) else {
+                    return Ok(());
+                };
+                let Some(sid_a) = provider_sid_for_thread(world, &host, &raw_tid) else {
+                    return Ok(());
+                };
+                ensure!(
+                    proc_a != active_proc,
+                    "[{host}] CHAOS ORCHESTRATOR LAZY REBUILD MISSING: thread '{raw_tid}' did not rebuild for Orchestrator Some(A)"
+                );
+                {
+                    let st = acp.state().lock().unwrap();
+                    let orch_launch = st.launched_configs[launches_before_orch..]
+                        .iter()
+                        .find(|c| {
+                            c.backend == canban_acp::AcpBackendKind::Agy
+                                && c.pre_args.len() == 2
+                                && c.pre_args[0] == "--settings"
+                        })
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "[{host}] CHAOS ORCHESTRATOR PRE_ARGS MISSING for Some(A)"
+                            )
+                        })?;
+                    let parsed: Value = serde_json::from_str(&orch_launch.pre_args[1])?;
+                    ensure!(
+                        parsed
+                            == json!({
+                                "orchestrator": {
+                                    "planner": "Gemini Neon (High)",
+                                    "executor": "Gemini Helium (High)"
+                                }
+                            }),
+                        "[{host}] CHAOS ORCHESTRATOR Some(A) JSON MISMATCH: {parsed}"
+                    );
+                    let spec = orch_launch.to_command_spec();
+                    ensure!(
+                        spec.args.len() >= 4
+                            && spec.args[0] == "--settings"
+                            && spec.args[2] == "acp"
+                            && spec.args[3] == "--stdio",
+                        "[{host}] CHAOS ORCHESTRATOR CLI ORDERING VIOLATION: {:?}",
+                        spec.args
+                    );
+                }
+                active_proc = proc_a;
+                active_sid = sid_a;
+
+                // Toggle Orchestrator `Some(A) -> Some(B) -> Some(A)` before next turn -> ZERO rebuild.
+                for upd in [
+                    json!({ "thread_id": &raw_tid, "orchestrator": &orch_b }),
+                    json!({ "thread_id": &raw_tid, "orchestrator": &orch_a }),
+                ] {
+                    match client_rpc_for_host(world, &host, "chat.thread.update", upd) {
+                        Ok(v) if v["offline_queued"] != true => {}
+                        Ok(_) => return Ok(()),
+                        Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                        Err(err) => return Err(err),
+                    }
+                    ensure!(
+                        live_proc_for_thread(world, &host, &raw_tid).as_deref()
+                            == Some(active_proc.as_str()),
+                        "[{host}] CHAOS EAGER EVICTION VIOLATION during orchestrator toggle-back"
+                    );
+                }
+            } else {
+                // Toggle `acp_agent` `agy -> codex -> agy` before next turn -> ZERO rebuild.
+                match client_rpc_for_host(
+                    world,
+                    &host,
+                    "chat.thread.update",
+                    json!({ "thread_id": &raw_tid, "acp_agent": "codex" }),
+                ) {
+                    Ok(v) if v["offline_queued"] != true => {}
+                    Ok(_) => return Ok(()),
+                    Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                    Err(err) => return Err(err),
+                }
+                ensure!(
+                    live_proc_for_thread(world, &host, &raw_tid).as_deref()
+                        == Some(active_proc.as_str()),
+                    "[{host}] CHAOS EAGER EVICTION VIOLATION: thread '{raw_tid}' evicted warm session eagerly on acp_agent toggle-away"
+                );
+                match client_rpc_for_host(
+                    world,
+                    &host,
+                    "chat.thread.update",
+                    json!({
+                        "thread_id": &raw_tid,
+                        "acp_agent": "agy",
+                        "acp_model": "gemini-helium",
+                        "reasoning_effort": "medium",
+                    }),
+                ) {
+                    Ok(v) if v["offline_queued"] != true => {}
+                    Ok(_) => return Ok(()),
+                    Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                    Err(err) => return Err(err),
+                }
+            }
+
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": format!("Chaos toggle-back {tag}.") }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+            let t3_res = match client_rpc_for_host(
+                world,
+                &host,
+                "chat.send",
+                json!({
+                    "thread_id": &raw_tid,
+                    "client_request_key": format!("chaos-mo-t3-toggle-back-{tag}"),
+                    "text": format!("Turn after toggle-back {tag}"),
+                    "trigger_turn": true,
+                }),
+            ) {
+                Ok(v) if v["offline_queued"] != true => v,
+                Ok(_) => return Ok(()),
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let Some(t3_aid) = t3_res["assistant_message_id"].as_str() else {
+                return Ok(());
+            };
+            if wait_chaos_msg_completed(world, &host, &raw_tid, t3_aid).is_none() {
+                return Ok(());
+            }
+            let proc_after_toggle = live_proc_for_thread(world, &host, &raw_tid);
+            let sid_after_toggle = provider_sid_for_thread(world, &host, &raw_tid);
+            ensure!(
+                proc_after_toggle.as_deref() == Some(active_proc.as_str())
+                    && sid_after_toggle.as_deref() == Some(active_sid.as_str()),
+                "[{host}] CHAOS TOGGLE-BACK REBUILD VIOLATION: thread '{raw_tid}' rebuilt ACP process after toggle-away & toggle-back (proc {active_proc} -> {proc_after_toggle:?}, sid {active_sid} -> {sid_after_toggle:?})"
+            );
+            world.hit("chaos.bots.toggle_back_zero_rebuild");
+
+            // Phase C: Lazy rebuild on `agy -> codex` (mode 0), `normal -> orchestrator Some(A)`
+            // (mode 1), or `orchestrator Some(A) -> Some(B)` (mode 2).
+            let mode = *mode_pick % 3;
+            let switch_update = match mode {
+                0 => json!({ "thread_id": &raw_tid, "acp_agent": "codex" }),
+                1 => json!({
+                    "thread_id": &raw_tid,
+                    "acp_model": "orchestrator",
+                    "orchestrator": &orch_a,
+                }),
+                _ => json!({
+                    "thread_id": &raw_tid,
+                    "orchestrator": &orch_b,
+                }),
+            };
+            match client_rpc_for_host(world, &host, "chat.thread.update", switch_update) {
+                Ok(v) if v["offline_queued"] != true => {}
+                Ok(_) => return Ok(()),
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+            ensure!(
+                live_proc_for_thread(world, &host, &raw_tid).as_deref()
+                    == Some(active_proc.as_str()),
+                "[{host}] CHAOS LAZY REBUILD VIOLATION: thread '{raw_tid}' eagerly evicted warm session before turn start"
+            );
+            let launches_before_lazy = acp.state().lock().unwrap().launched_configs.len();
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": format!("Chaos lazy rebuild {tag}.") }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+            let t4_res = match client_rpc_for_host(
+                world,
+                &host,
+                "chat.send",
+                json!({
+                    "thread_id": &raw_tid,
+                    "client_request_key": format!("chaos-mo-t4-lazy-{tag}"),
+                    "text": format!("Trigger lazy rebuild {tag}"),
+                    "trigger_turn": true,
+                }),
+            ) {
+                Ok(v) if v["offline_queued"] != true => v,
+                Ok(_) => return Ok(()),
+                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            };
+            let Some(t4_aid) = t4_res["assistant_message_id"].as_str() else {
+                return Ok(());
+            };
+            if wait_chaos_msg_completed(world, &host, &raw_tid, t4_aid).is_none() {
+                return Ok(());
+            }
+            let proc_after_lazy = live_proc_for_thread(world, &host, &raw_tid);
+            ensure!(
+                proc_after_lazy.is_some()
+                    && proc_after_lazy.as_deref() != Some(active_proc.as_str()),
+                "[{host}] CHAOS LAZY REBUILD MISSING: thread '{raw_tid}' did not spawn a fresh ACP process on turn start (proc stayed {proc_after_lazy:?})"
+            );
+            let st = acp.state().lock().unwrap();
+            let new_launches = &st.launched_configs[launches_before_lazy..];
+            if mode == 0 {
+                let sid_after_codex = provider_sid_for_thread(world, &host, &raw_tid);
+                ensure!(
+                    sid_after_codex.as_deref() != Some(active_sid.as_str())
+                        && new_launches
+                            .iter()
+                            .any(|c| c.backend == canban_acp::AcpBackendKind::Codex),
+                    "[{host}] CHAOS CODEX LAZY REBUILD VIOLATION: expected fresh Codex launch & session id (old={active_sid}, new={sid_after_codex:?})"
+                );
+            } else {
+                let expected_json = if mode == 1 {
+                    json!({
+                        "orchestrator": {
+                            "planner": "Gemini Neon (High)",
+                            "executor": "Gemini Helium (High)"
+                        }
+                    })
+                } else {
+                    json!({
+                        "orchestrator": {
+                            "planner": "Gemini Carbon (Medium)",
+                            "executor": "Gemini Hydrogen (Low)"
+                        }
+                    })
+                };
+                let orch_launch = new_launches
+                    .iter()
+                    .find(|c| {
+                        c.backend == canban_acp::AcpBackendKind::Agy
+                            && c.pre_args.len() == 2
+                            && c.pre_args[0] == "--settings"
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "[{host}] CHAOS ORCHESTRATOR PRE_ARGS MISSING: expected Agy launch with --settings pre_args, got {new_launches:?}"
+                        )
+                    })?;
+                let parsed: Value = serde_json::from_str(&orch_launch.pre_args[1])?;
+                ensure!(
+                    parsed == expected_json,
+                    "[{host}] CHAOS ORCHESTRATOR JSON MISMATCH: got {parsed}, expected {expected_json}"
+                );
+                let spec = orch_launch.to_command_spec();
+                ensure!(
+                    spec.args.len() >= 4
+                        && spec.args[0] == "--settings"
+                        && spec.args[2] == "acp"
+                        && spec.args[3] == "--stdio",
+                    "[{host}] CHAOS ORCHESTRATOR CLI ORDERING VIOLATION: {:?}",
+                    spec.args
+                );
+            }
+            world.hit("chaos.bots.agent_and_orchestrator_lazy_rebuild");
         }
     }
 

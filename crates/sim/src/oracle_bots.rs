@@ -195,6 +195,88 @@ pub(crate) fn check_bots_invariants_cached(
             );
         }
 
+        // 2c. AGY Orchestrator `--settings` pre-args & CLI ordering invariant across every ACP launch.
+        {
+            let acp_state = handle.acp.state().lock().unwrap();
+            for cfg in &acp_state.launched_configs {
+                ensure!(
+                    !cfg.extra_args
+                        .iter()
+                        .chain(cfg.pre_args.iter())
+                        .any(|a| a.starts_with("--settings.orchestrator.")),
+                    "[{host_name}] LEGACY AGY ORCHESTRATOR FLAG VIOLATION: launch config for {:?} emitted legacy --settings.orchestrator.* arg: pre_args={:?} extra_args={:?}",
+                    cfg.backend,
+                    cfg.pre_args,
+                    cfg.extra_args
+                );
+                if cfg.backend == canban_acp::AcpBackendKind::Agy && !cfg.pre_args.is_empty() {
+                    let settings_idx = cfg
+                        .pre_args
+                        .iter()
+                        .position(|a| a == "--settings")
+                        .with_context(|| {
+                            format!(
+                                "[{host_name}] AGY pre_args missing --settings flag: {:?}",
+                                cfg.pre_args
+                            )
+                        })?;
+                    let json_arg = cfg.pre_args.get(settings_idx + 1).with_context(|| {
+                        format!(
+                            "[{host_name}] AGY --settings pre_arg missing JSON value: {:?}",
+                            cfg.pre_args
+                        )
+                    })?;
+                    let parsed: Value = serde_json::from_str(json_arg).with_context(|| {
+                        format!(
+                            "[{host_name}] AGY --settings pre_arg is not valid JSON: {json_arg:?}"
+                        )
+                    })?;
+                    let orch = parsed
+                        .get("orchestrator")
+                        .and_then(Value::as_object)
+                        .with_context(|| {
+                            format!(
+                                "[{host_name}] AGY --settings JSON missing orchestrator object: {parsed}"
+                            )
+                        })?;
+                    let has_role = orch
+                        .get("planner")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || orch
+                            .get("executor")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty());
+                    ensure!(
+                        has_role,
+                        "[{host_name}] AGY --settings orchestrator object must contain non-empty planner and/or executor: {parsed}"
+                    );
+                    let spec = cfg.to_command_spec();
+                    let spec_settings_idx = spec
+                        .args
+                        .iter()
+                        .position(|a| a == "--settings")
+                        .context("to_command_spec missing --settings")?;
+                    let spec_acp_idx = spec
+                        .args
+                        .iter()
+                        .position(|a| a == "acp")
+                        .context("to_command_spec missing acp subcommand")?;
+                    let spec_stdio_idx = spec
+                        .args
+                        .iter()
+                        .position(|a| a == "--stdio")
+                        .context("to_command_spec missing --stdio flag")?;
+                    ensure!(
+                        spec_settings_idx + 1 < spec_acp_idx && spec_acp_idx < spec_stdio_idx,
+                        "[{host_name}] AGY CLI ORDERING VIOLATION: --settings <json> must precede `acp --stdio`, got args={:?}",
+                        spec.args
+                    );
+                    world.hit("oracle.agy_orchestrator_pre_args_checked");
+                }
+            }
+        }
+
         // Fetch all persisted actions up front so we can cross-check `ChatContentPart::ActionCard`
         // status against `PendingAction.status` while scanning thread messages.
         let all_actions_val = server.call("action.list", json!({ "limit": 1000 }))?;
