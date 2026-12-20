@@ -853,58 +853,205 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn find_next_kv_secret(s: &str) -> Option<(usize, usize)> {
-    const SUFFIXES: &[&str] = &[
-        "CANBAN_MCP_TOKEN=",
-        "API_KEY=",
-        "SECRET_KEY=",
-        "ACCESS_TOKEN=",
-        "AUTH_TOKEN=",
-        "PRIVATE_KEY=",
-        "CLIENT_SECRET=",
-        "PASSWORD=",
-        "TOKEN=",
-        "SECRET=",
-    ];
-    let upper = s.to_ascii_uppercase();
-    let bytes = upper.as_bytes();
-    let mut best: Option<(usize, usize)> = None;
-    for &suffix in SUFFIXES {
-        let mut search_from = 0usize;
-        while let Some(rel) = upper[search_from..].find(suffix) {
-            let match_pos = search_from + rel;
-            let eq_end = match_pos + suffix.len();
-            // Ensure suffix is preceded by start-of-string, non-ident, or `_` (for `*_API_KEY=`).
-            let valid_boundary = match_pos == 0
-                || !is_ident_byte(bytes[match_pos - 1])
-                || bytes[match_pos - 1] == b'_';
-            if valid_boundary {
-                let val_len = s[eq_end..]
-                    .bytes()
-                    .take_while(|b| is_secret_value_byte(*b))
-                    .count();
-                if val_len >= 8 {
-                    let cand = (eq_end, eq_end + val_len);
-                    if best.is_none_or(|(b_start, _)| cand.0 < b_start) {
-                        best = Some(cand);
-                    }
-                    break;
-                }
-            }
-            search_from = eq_end;
+fn find_next_token_prefix(src: &str, prefix: &str, start_from: usize) -> Option<(usize, usize)> {
+    let mut from = start_from;
+    while from < src.len()
+        && let Some(rel) = src[from..].find(prefix)
+    {
+        let pos = from + rel;
+        let after = pos + prefix.len();
+        let token_len = src[after..]
+            .bytes()
+            .take_while(|b| is_secret_value_byte(*b))
+            .count();
+        if token_len >= 8 {
+            return Some((pos, after + token_len));
         }
+        from = after;
     }
-    best
+    None
 }
 
-/// Redacts common bearer/basic/API/PEM/env secret patterns in worker transcript text so secrets
-/// never leak through on-demand transcript RPC responses.
-pub fn redact_transcript_text(raw: &str) -> String {
-    let pem_redacted = redact_pem_blocks(raw);
-    let mut out = String::with_capacity(pem_redacted.len());
-    let mut rest = pem_redacted.as_str();
+fn find_next_auth_scheme(
+    src: &str,
+    lower: &str,
+    scheme: &str,
+    start_from: usize,
+) -> Option<(usize, usize)> {
+    let mut from = start_from;
+    while from < lower.len()
+        && let Some(rel) = lower[from..].find(scheme)
+    {
+        let pos = from + rel;
+        let after = pos + scheme.len();
+        let token_len = src[after..]
+            .bytes()
+            .take_while(|b| is_secret_value_byte(*b))
+            .count();
+        if token_len >= 8 {
+            return Some((after, after + token_len));
+        }
+        from = after;
+    }
+    None
+}
 
-    // Exact-case token prefixes (preserving prefix only for auth headers handled below).
+fn find_next_kv_secret_for_suffix(
+    src: &str,
+    upper: &str,
+    suffix: &str,
+    start_from: usize,
+) -> Option<(usize, usize)> {
+    let bytes = upper.as_bytes();
+    let mut from = start_from;
+    while from < upper.len()
+        && let Some(rel) = upper[from..].find(suffix)
+    {
+        let match_pos = from + rel;
+        let eq_end = match_pos + suffix.len();
+        // Ensure suffix is preceded by start-of-string, non-ident, or `_` (for `*_API_KEY=`).
+        let valid_boundary =
+            match_pos == 0 || !is_ident_byte(bytes[match_pos - 1]) || bytes[match_pos - 1] == b'_';
+        if valid_boundary {
+            let val_len = src[eq_end..]
+                .bytes()
+                .take_while(|b| is_secret_value_byte(*b))
+                .count();
+            if val_len >= 8 {
+                return Some((eq_end, eq_end + val_len));
+            }
+        }
+        from = eq_end;
+    }
+    None
+}
+
+/// Linearly scans `src` starting at `start_from` for JSON-style `"sensitive_key": "value"`,
+/// `"sensitive_key": 12345`, or escaped `\"sensitive_key\": \"value\"` pairs.
+fn find_next_json_secret(src: &str, start_from: usize) -> Option<(usize, usize)> {
+    let bytes = src.as_bytes();
+    let mut from = start_from;
+    while from < bytes.len()
+        && let Some(rel) = src[from..].find('"')
+    {
+        let q1 = from + rel;
+        let escaped = q1 > 0 && bytes[q1 - 1] == b'\\';
+        let key_start = q1 + 1;
+        let search_limit = bytes.len().min(key_start.saturating_add(96));
+        let Some(q2_rel) = src[key_start..search_limit].find('"') else {
+            from = key_start;
+            continue;
+        };
+        let q2 = key_start + q2_rel;
+        if src[key_start..q2].contains('\n') {
+            from = q2;
+            continue;
+        }
+        let key_end = if escaped && q2 > key_start && bytes[q2 - 1] == b'\\' {
+            q2 - 1
+        } else {
+            q2
+        };
+        let key_slice = &src[key_start..key_end];
+        let mut p = q2 + 1;
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        if p >= bytes.len() || bytes[p] != b':' {
+            from = q2;
+            continue;
+        }
+        p += 1;
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t') {
+            p += 1;
+        }
+        if !is_sensitive_arg_key(key_slice) || p >= bytes.len() {
+            from = p;
+            continue;
+        }
+
+        // Case 1: escaped JSON string value `\"...\"`
+        if escaped && p + 1 < bytes.len() && bytes[p] == b'\\' && bytes[p + 1] == b'"' {
+            let val_start = p + 2;
+            let mut cur = val_start;
+            let mut val_end = None;
+            while cur < bytes.len() {
+                if bytes[cur] == b'\\' && cur + 1 < bytes.len() && bytes[cur + 1] == b'"' {
+                    val_end = Some(cur);
+                    break;
+                }
+                if bytes[cur] == b'\n' {
+                    break;
+                }
+                cur += 1;
+            }
+            if let Some(end) = val_end {
+                let content = &src[val_start..end];
+                if !content.trim().is_empty() && content != "[REDACTED]" {
+                    return Some((val_start, end));
+                }
+                from = end + 2;
+                continue;
+            }
+            from = val_start;
+            continue;
+        }
+
+        // Case 2: normal JSON string value `"..."`
+        if bytes[p] == b'"' {
+            let val_start = p + 1;
+            let mut cur = val_start;
+            let mut val_end = None;
+            while cur < bytes.len() {
+                if bytes[cur] == b'\\' {
+                    cur = cur.saturating_add(2);
+                    continue;
+                }
+                if bytes[cur] == b'"' {
+                    val_end = Some(cur);
+                    break;
+                }
+                if bytes[cur] == b'\n' {
+                    break;
+                }
+                cur += 1;
+            }
+            if let Some(end) = val_end {
+                let content = &src[val_start..end];
+                if !content.trim().is_empty() && content != "[REDACTED]" {
+                    return Some((val_start, end));
+                }
+                from = end + 1;
+                continue;
+            }
+            from = val_start;
+            continue;
+        }
+
+        // Case 3: JSON numeric value (e.g. `"password": 12345678`)
+        if bytes[p].is_ascii_digit()
+            || (bytes[p] == b'-' && bytes.get(p + 1).is_some_and(u8::is_ascii_digit))
+        {
+            let val_start = p;
+            let mut end = p + 1;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_digit()
+                    || matches!(bytes[end], b'.' | b'e' | b'E' | b'+' | b'-'))
+            {
+                end += 1;
+            }
+            return Some((val_start, end));
+        }
+
+        from = p;
+    }
+    None
+}
+
+/// Redacts common bearer/basic/API/PEM/env/JSON secret patterns in worker transcript text in
+/// strictly linear $O(N)$ time (single pre-computed case-folded pass with cached per-pattern
+/// cursors and zero per-match allocations) so secrets never leak through transcript RPCs.
+pub fn redact_transcript_text(raw: &str) -> String {
     const TOKEN_PREFIXES: &[&str] = &[
         "AIza",
         "ghp_",
@@ -919,67 +1066,142 @@ pub fn redact_transcript_text(raw: &str) -> String {
         "AKIA",
     ];
     const AUTH_SCHEMES: &[&str] = &["bearer ", "basic "];
+    const KV_SUFFIXES: &[&str] = &[
+        "CANBAN_MCP_TOKEN=",
+        "API_KEY=",
+        "SECRET_KEY=",
+        "ACCESS_TOKEN=",
+        "AUTH_TOKEN=",
+        "PRIVATE_KEY=",
+        "CLIENT_SECRET=",
+        "PASSWORD=",
+        "TOKEN=",
+        "SECRET=",
+    ];
 
-    while !rest.is_empty() {
-        // Candidate: (start_of_redacted_span, end_of_redacted_span)
+    let pem_redacted = redact_pem_blocks(raw);
+    let src = pem_redacted.as_str();
+    let lower = src.to_ascii_lowercase();
+    let upper = src.to_ascii_uppercase();
+    let mut out = String::with_capacity(src.len());
+
+    let mut token_hits: [Option<Option<(usize, usize)>>; 11] = [None; 11];
+    let mut auth_hits: [Option<Option<(usize, usize)>>; 2] = [None; 2];
+    let mut kv_hits: [Option<Option<(usize, usize)>>; 10] = [None; 10];
+    let mut json_hit: Option<Option<(usize, usize)>> = None;
+
+    let mut cursor = 0usize;
+    while cursor < src.len() {
         let mut earliest: Option<(usize, usize)> = None;
-
-        for &prefix in TOKEN_PREFIXES {
-            let mut from = 0usize;
-            while let Some(rel) = rest[from..].find(prefix) {
-                let pos = from + rel;
-                let after = pos + prefix.len();
-                let token_len = rest[after..]
-                    .bytes()
-                    .take_while(|b| is_secret_value_byte(*b))
-                    .count();
-                if token_len >= 8 {
-                    let cand = (pos, after + token_len);
-                    if earliest.is_none_or(|(best_start, _)| cand.0 < best_start) {
-                        earliest = Some(cand);
-                    }
-                    break;
-                }
-                from = after;
+        let mut consider = |cand: Option<(usize, usize)>| {
+            if let Some(c) = cand
+                && earliest.is_none_or(|best| c.0 < best.0 || (c.0 == best.0 && c.1 > best.1))
+            {
+                earliest = Some(c);
             }
-        }
+        };
 
-        let lower = rest.to_ascii_lowercase();
-        for &scheme in AUTH_SCHEMES {
-            let mut from = 0usize;
-            while let Some(rel) = lower[from..].find(scheme) {
-                let pos = from + rel;
-                let after = pos + scheme.len();
-                let token_len = rest[after..]
-                    .bytes()
-                    .take_while(|b| is_secret_value_byte(*b))
-                    .count();
-                if token_len >= 8 {
-                    let cand = (after, after + token_len);
-                    if earliest.is_none_or(|(best_start, _)| cand.0 < best_start) {
-                        earliest = Some(cand);
-                    }
-                    break;
-                }
-                from = after;
+        for (i, &prefix) in TOKEN_PREFIXES.iter().enumerate() {
+            let needs_search = match token_hits[i] {
+                None => true,
+                Some(Some((start, _))) => start < cursor,
+                Some(None) => false,
+            };
+            if needs_search {
+                token_hits[i] = Some(find_next_token_prefix(src, prefix, cursor));
             }
+            consider(token_hits[i].flatten());
         }
 
-        if let Some(kv) = find_next_kv_secret(rest)
-            && earliest.is_none_or(|(best_start, _)| kv.0 < best_start)
-        {
-            earliest = Some(kv);
+        for (i, &scheme) in AUTH_SCHEMES.iter().enumerate() {
+            let needs_search = match auth_hits[i] {
+                None => true,
+                Some(Some((start, _))) => start < cursor,
+                Some(None) => false,
+            };
+            if needs_search {
+                auth_hits[i] = Some(find_next_auth_scheme(src, &lower, scheme, cursor));
+            }
+            consider(auth_hits[i].flatten());
         }
+
+        for (i, &suffix) in KV_SUFFIXES.iter().enumerate() {
+            let needs_search = match kv_hits[i] {
+                None => true,
+                Some(Some((start, _))) => start < cursor,
+                Some(None) => false,
+            };
+            if needs_search {
+                kv_hits[i] = Some(find_next_kv_secret_for_suffix(src, &upper, suffix, cursor));
+            }
+            consider(kv_hits[i].flatten());
+        }
+
+        let needs_json_search = match json_hit {
+            None => true,
+            Some(Some((start, _))) => start < cursor,
+            Some(None) => false,
+        };
+        if needs_json_search {
+            json_hit = Some(find_next_json_secret(src, cursor));
+        }
+        consider(json_hit.flatten());
 
         let Some((redact_start, redact_end)) = earliest else {
-            out.push_str(rest);
+            out.push_str(&src[cursor..]);
             break;
         };
-        out.push_str(&rest[..redact_start]);
+        out.push_str(&src[cursor..redact_start]);
         out.push_str("[REDACTED]");
-        rest = &rest[redact_end..];
+        cursor = redact_end;
     }
     out
+}
+
+/// Bounds raw text to a generous UTF-8-safe prefix before running secret redaction so giant
+/// multi-MB JSONL fields cannot cause excessive allocation/scanning before final truncation.
+fn slice_pre_redaction_prefix(raw: &str, max_chars: usize) -> &str {
+    let budget_chars = max_chars
+        .saturating_mul(4)
+        .max(max_chars.saturating_add(4096));
+    if raw.len() <= budget_chars {
+        return raw;
+    }
+    let Some((mut cut_byte, _)) = raw.char_indices().nth(budget_chars) else {
+        return raw;
+    };
+    let prefix_so_far = &raw[..cut_byte];
+    if let Some(begin_pos) = prefix_so_far.rfind("-----BEGIN ")
+        && !prefix_so_far[begin_pos..].contains("-----END ")
+    {
+        let tail = &raw[cut_byte..];
+        if let Some(end_pos) = tail.find("-----END ")
+            && end_pos <= 16_384
+            && let Some(end_tail) = tail[end_pos + 9..].find("-----")
+        {
+            let candidate = cut_byte + end_pos + 9 + end_tail + 5;
+            if raw.is_char_boundary(candidate) {
+                return &raw[..candidate];
+            }
+        }
+    }
+    let max_ext = raw.len().min(cut_byte.saturating_add(256));
+    while cut_byte < max_ext {
+        let Some(ch) = raw[cut_byte..].chars().next() else {
+            break;
+        };
+        if ch.is_whitespace() || matches!(ch, '"' | '\'' | ',' | '}' | ']' | ';') {
+            break;
+        }
+        cut_byte += ch.len_utf8();
+    }
+    &raw[..cut_byte]
+}
+
+fn redact_and_bound_text(raw: &str, max_chars: usize) -> String {
+    let bounded_input = slice_pre_redaction_prefix(raw, max_chars);
+    let redacted = redact_transcript_text(bounded_input);
+    truncate_bounded_chars(&redacted, max_chars)
 }
 
 fn map_transcript_status(raw: Option<&str>) -> Option<String> {
@@ -1005,35 +1227,150 @@ fn normalize_stringified_json_str(raw: &str) -> String {
     }
 }
 
-fn is_sensitive_arg_key(key: &str) -> bool {
-    const SENSITIVE_SUFFIXES: &[&str] = &[
-        "API_KEY",
-        "SECRET_KEY",
-        "ACCESS_TOKEN",
-        "AUTH_TOKEN",
-        "PRIVATE_KEY",
-        "CLIENT_SECRET",
-        "PASSWORD",
-        "TOKEN",
-        "SECRET",
-        "AUTHORIZATION",
-    ];
-    let upper = key.trim().to_ascii_uppercase();
-    SENSITIVE_SUFFIXES.iter().any(|suffix| {
-        upper == *suffix
-            || (upper.len() > suffix.len()
-                && upper.ends_with(suffix)
-                && upper.as_bytes()[upper.len() - suffix.len() - 1] == b'_')
-    })
+/// Splits an identifier into lowercase ASCII words across `_`, `-`, `.`, other non-alphanumeric
+/// separators, and camelCase / PascalCase / acronym boundaries (`apiKey`, `x-api-key`, `HTTPAuthToken`).
+fn split_identifier_words(key: &str) -> Vec<String> {
+    let chars: Vec<char> = key.trim().chars().collect();
+    let mut words: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if !ch.is_ascii_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let split_before = if cur.is_empty() {
+            false
+        } else {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|c| c.is_ascii_lowercase());
+            (ch.is_ascii_uppercase() && (prev.is_ascii_lowercase() || prev.is_ascii_digit()))
+                || (ch.is_ascii_uppercase() && prev.is_ascii_uppercase() && next_is_lower)
+        };
+        if split_before && !cur.is_empty() {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch.to_ascii_lowercase());
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
 }
+
+fn is_sensitive_arg_key(key: &str) -> bool {
+    let words = split_identifier_words(key);
+    let Some(last) = words.last().map(String::as_str) else {
+        return false;
+    };
+    let prev = words.len().checked_sub(2).map(|idx| words[idx].as_str());
+
+    if matches!(
+        last,
+        "password"
+            | "passwd"
+            | "secret"
+            | "secrets"
+            | "token"
+            | "authorization"
+            | "cookie"
+            | "cookies"
+            | "credential"
+            | "credentials"
+            | "apikey"
+            | "authtoken"
+            | "accesstoken"
+            | "clientsecret"
+            | "privatekey"
+            | "secretkey"
+            | "setcookie"
+    ) {
+        return true;
+    }
+
+    if last == "tokens" {
+        return !matches!(
+            prev,
+            Some(
+                "max"
+                    | "min"
+                    | "input"
+                    | "output"
+                    | "prompt"
+                    | "completion"
+                    | "total"
+                    | "cached"
+                    | "cache"
+                    | "used"
+                    | "remaining"
+                    | "context"
+                    | "budget"
+                    | "limit"
+            )
+        );
+    }
+
+    if matches!(last, "key" | "keys")
+        && matches!(
+            prev,
+            Some(
+                "api"
+                    | "secret"
+                    | "private"
+                    | "signing"
+                    | "encryption"
+                    | "master"
+                    | "access"
+                    | "auth"
+                    | "client"
+                    | "session"
+                    | "ssh"
+                    | "pem"
+                    | "rsa"
+            )
+        )
+    {
+        return true;
+    }
+
+    false
+}
+
+fn is_non_empty_json_value(val: &Value) -> bool {
+    match val {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+        Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+/// Maximum byte length of a stringified nested JSON argument that we parse into structured JSON.
+const MAX_NESTED_JSON_ARG_BYTES: usize = 64 * 1024;
 
 fn sanitize_tool_arg_value(val: &Value, depth: usize) -> Value {
     match val {
         Value::Null | Value::Bool(_) | Value::Number(_) => val.clone(),
         Value::String(s) => {
             let normalized = normalize_stringified_json_str(s);
-            let redacted = redact_transcript_text(&normalized);
-            Value::String(truncate_bounded_chars(&redacted, MAX_TOOL_ARG_STRING_CHARS))
+            let trimmed = normalized.trim();
+            if depth < MAX_TOOL_ARG_DEPTH
+                && trimmed.len() <= MAX_NESTED_JSON_ARG_BYTES
+                && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                    || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+                && matches!(parsed, Value::Object(_) | Value::Array(_))
+            {
+                let next_depth = if depth == 0 { 0 } else { depth + 1 };
+                return sanitize_tool_arg_value(&parsed, next_depth);
+            }
+            Value::String(redact_and_bound_text(
+                &normalized,
+                MAX_TOOL_ARG_STRING_CHARS,
+            ))
         }
         Value::Array(arr) => {
             if depth >= MAX_TOOL_ARG_DEPTH {
@@ -1052,10 +1389,8 @@ fn sanitize_tool_arg_value(val: &Value, depth: usize) -> Value {
             }
             let mut out = serde_json::Map::new();
             for (k, v) in map.iter().take(MAX_TOOL_ARG_CONTAINER_LEN) {
-                let clean_key = truncate_bounded_chars(&redact_transcript_text(k), 128);
-                let clean_val = if is_sensitive_arg_key(k)
-                    && v.as_str().is_some_and(|s| !s.trim().is_empty())
-                {
+                let clean_key = redact_and_bound_text(k, 128);
+                let clean_val = if is_sensitive_arg_key(k) && is_non_empty_json_value(v) {
                     Value::String("[REDACTED]".to_owned())
                 } else {
                     sanitize_tool_arg_value(v, depth + 1)
@@ -1068,15 +1403,6 @@ fn sanitize_tool_arg_value(val: &Value, depth: usize) -> Value {
 }
 
 fn sanitize_tool_args_root(val: &Value) -> Value {
-    if let Value::String(s) = val {
-        let trimmed = s.trim();
-        if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
-            || (trimmed.starts_with('[') && trimmed.ends_with(']')))
-            && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
-        {
-            return sanitize_tool_arg_value(&parsed, 0);
-        }
-    }
     sanitize_tool_arg_value(val, 0)
 }
 
@@ -1169,15 +1495,10 @@ pub fn parse_agy_transcript_jsonl(
         };
         // Extract visible prose ONLY (never mix `"thinking"` into `text`).
         let raw_text = opt_trimmed_str(&val, &["response", "content", "text"]);
-        let text = raw_text.map(|t| {
-            let redacted = redact_transcript_text(t);
-            truncate_bounded_chars(&redacted, text_limit)
-        });
+        let text = raw_text.map(|t| redact_and_bound_text(t, text_limit));
 
-        let thinking = opt_trimmed_str(&val, &["thinking"]).map(|t| {
-            let redacted = redact_transcript_text(t);
-            truncate_bounded_chars(&redacted, MAX_TRANSCRIPT_THINKING_CHARS)
-        });
+        let thinking = opt_trimmed_str(&val, &["thinking"])
+            .map(|t| redact_and_bound_text(t, MAX_TRANSCRIPT_THINKING_CHARS));
 
         let mut detail_parts: Vec<String> = Vec::new();
         if let Some(model) = opt_trimmed_str(&val, &["model"]) {
