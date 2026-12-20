@@ -2062,10 +2062,15 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                     .iter()
                     .rev()
                     .find(|msg| msg.status == ChatMessageStatus::Streaming);
-                let active_tool = streaming_msg.is_some_and(state::is_trailing_tool_group_active);
-                let phase = ui
-                    .snapshot
-                    .with(|snap| state::streaming_phase_and_start(snap, &thread_id, msgs));
+                let (waiting_permission, phase) = ui.snapshot.with(|snap| {
+                    (
+                        state::thread_active_acp_state(snap, &thread_id)
+                            == Some(canban_types::AcpSessionState::WaitingPermission),
+                        state::streaming_phase_and_start(snap, &thread_id, msgs),
+                    )
+                });
+                let active_tool = !waiting_permission
+                    && streaming_msg.is_some_and(state::is_trailing_tool_group_active);
                 (
                     streaming_msg.is_some(),
                     active_tool,
@@ -2873,19 +2878,16 @@ fn render_message(
                 .iter()
                 .any(|p| matches!(p, ChatContentPart::ToolCall { .. }))
             {
-                let trailing_in_streaming_msg =
-                    msg.status == ChatMessageStatus::Streaming && idx == msg.parts.len();
-                let active_started_at = if msg.status == ChatMessageStatus::Streaming {
-                    msg.created_at
-                } else {
-                    0
-                };
+                let msg_is_streaming = msg.status == ChatMessageStatus::Streaming;
+                let trailing_in_streaming_msg = msg_is_streaming && idx == msg.parts.len();
+                let active_started_at = if msg_is_streaming { msg.created_at } else { 0 };
                 body_parts = body_parts.child(render_tool_call_group(
                     ui,
                     &msg.id,
                     start,
                     slice,
                     active_started_at,
+                    msg_is_streaming,
                     trailing_in_streaming_msg,
                 ));
                 has_body_children = true;
@@ -3817,6 +3819,7 @@ fn render_tool_call_group(
     start_idx: usize,
     parts: &[ChatContentPart],
     active_started_at: u64,
+    msg_is_streaming: bool,
     trailing_in_streaming_msg: bool,
 ) -> AnyElement {
     let first_tool_id = parts.iter().find_map(|p| match p {
@@ -3830,7 +3833,8 @@ fn render_tool_call_group(
     let toggle_key = group_key.clone();
     let expanded = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&group_key)));
 
-    let summary = state::summarize_tool_call_group(parts, trailing_in_streaming_msg);
+    let summary =
+        state::summarize_tool_call_group(parts, msg_is_streaming, trailing_in_streaming_msg);
     let is_running = summary.is_active;
     let any_failed = summary.failed_count > 0;
     let summary_label = summary.label;
@@ -3944,7 +3948,7 @@ fn render_tool_call_group(
                         } else {
                             BORDER
                         })
-                        .child(render_single_tool_details(part))
+                        .child(render_single_tool_details(part, msg_is_streaming))
                         .into_element()
                 } else {
                     let mut list = view()
@@ -3966,7 +3970,12 @@ fn render_tool_call_group(
                         let key = format!("{msg_id_owned}:{part_idx}");
                         match part {
                             ChatContentPart::ToolCall { .. } => {
-                                list = list.child(render_single_tool_row(ui, &key, part));
+                                list = list.child(render_single_tool_row(
+                                    ui,
+                                    &key,
+                                    part,
+                                    msg_is_streaming,
+                                ));
                             }
                             ChatContentPart::Thinking { text: thought } => {
                                 let non_empty_lines: Vec<&str> = thought
@@ -4063,6 +4072,7 @@ fn format_tool_status(raw: &str) -> (&'static str, Tone) {
         "completed" | "ok" | "done" | "succeeded" => ("Completed", Tone::Success),
         "failed" | "error" => ("Failed", Tone::Danger),
         "cancelled" | "canceled" => ("Cancelled", Tone::Neutral),
+        "interrupted" | "stopped" => ("Interrupted", Tone::Neutral),
         _ => ("Running", Tone::Info),
     }
 }
@@ -4139,7 +4149,7 @@ fn render_tool_mono_well(content: String, color: ThemeColor) -> View {
         )
 }
 
-fn render_single_tool_details(part: &ChatContentPart) -> View {
+fn render_single_tool_details(part: &ChatContentPart, msg_is_streaming: bool) -> View {
     let ChatContentPart::ToolCall {
         name,
         arguments,
@@ -4151,59 +4161,73 @@ fn render_single_tool_details(part: &ChatContentPart) -> View {
     else {
         return view();
     };
+    let effective_status = state::effective_tool_call_status(status, msg_is_streaming);
     let tool_name = normalize_inline_text(name);
+    let display_name = if tool_name.is_empty() {
+        "tool".to_owned()
+    } else {
+        tool_name
+    };
     let inline_summary =
-        extract_tool_inline_summary(arguments).filter(|s| !tool_name.contains(s.as_str()));
+        extract_tool_inline_summary(arguments).filter(|s| !display_name.contains(s.as_str()));
     let args_text = state::format_json_compact(arguments);
     let out_text = output
         .as_ref()
         .map(state::format_json_compact)
         .unwrap_or_default();
     let err_text = error.clone().unwrap_or_default();
-    let (status_text, tone) = format_tool_status(status);
-    let mut header = view()
+    let (status_text, tone) = format_tool_status(effective_status);
+    let mut name_group = view()
+        .flex_1()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap_1p5();
+    if let Some(summary) = inline_summary {
+        name_group = name_group
+            .child(
+                label(display_name)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .max_w(Percentage(0.55))
+                    .min_w(px(0.))
+                    .truncate(),
+            )
+            .child(
+                muted(summary)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate(),
+            );
+    } else {
+        name_group = name_group.child(
+            label(display_name)
+                .font_family(MONO_FONT)
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .flex_1()
+                .min_w(px(0.))
+                .truncate(),
+        );
+    }
+    let header = view()
         .w_full()
         .min_w(px(0.))
         .overflow_hidden()
         .flex_row()
         .items_center()
         .gap_1p5()
-        .child(render_tool_status_glyph(status));
-    if !tool_name.is_empty() {
-        if let Some(summary) = inline_summary {
-            header = header
-                .child(
-                    label(tool_name)
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .flex_shrink_0(),
-                )
-                .child(
-                    muted(summary)
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.5))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate(),
-                );
-        } else {
-            header = header.child(
-                label(tool_name)
-                    .font_family(MONO_FONT)
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .flex_1()
-                    .min_w(px(0.))
-                    .truncate(),
-            );
-        }
-    }
-    header = header.child(
-        view()
-            .flex_shrink_0()
-            .child(canban_ui_kit::status(status_text, tone)),
-    );
+        .child(render_tool_status_glyph(effective_status))
+        .child(name_group)
+        .child(
+            view()
+                .flex_shrink_0()
+                .child(canban_ui_kit::status(status_text, tone)),
+        );
     let mut details = view()
         .w_full()
         .min_w(px(0.))
@@ -4228,7 +4252,12 @@ fn render_single_tool_details(part: &ChatContentPart) -> View {
     details
 }
 
-fn render_single_tool_row(ui: Ui, part_key: &str, part: &ChatContentPart) -> AnyElement {
+fn render_single_tool_row(
+    ui: Ui,
+    part_key: &str,
+    part: &ChatContentPart,
+    msg_is_streaming: bool,
+) -> AnyElement {
     let ChatContentPart::ToolCall {
         id,
         name,
@@ -4247,13 +4276,14 @@ fn render_single_tool_row(ui: Ui, part_key: &str, part: &ChatContentPart) -> Any
     };
     let toggle_key = key.clone();
     let expanded = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&key)));
+    let effective_status = state::effective_tool_call_status(status, msg_is_streaming);
     let args_text = state::format_json_compact(arguments);
     let out_text = output
         .as_ref()
         .map(state::format_json_compact)
         .unwrap_or_default();
     let err_text = error.clone().unwrap_or_default();
-    let (status_label, _) = format_tool_status(status);
+    let (status_label, _) = format_tool_status(effective_status);
     let tool_name = normalize_inline_text(name);
     let inline_summary =
         extract_tool_inline_summary(arguments).filter(|s| !tool_name.contains(s.as_str()));
@@ -4274,7 +4304,7 @@ fn render_single_tool_row(ui: Ui, part_key: &str, part: &ChatContentPart) -> Any
         .hover(|s| s.bg(INSET))
         .tooltip(hint_tooltip(tooltip_text).placement(Placement::Top))
         .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()))
-        .child(render_tool_status_glyph(status));
+        .child(render_tool_status_glyph(effective_status));
     if let Some(summary) = inline_summary {
         header_btn = header_btn
             .child(
@@ -4726,7 +4756,7 @@ fn render_part(
                 );
                 render_outcome_report(ui, thread_id, data, timestamp).into_element()
             } else {
-                render_single_tool_row(ui, part_key, part)
+                render_single_tool_row(ui, part_key, part, false)
             }
         }
         ChatContentPart::Subagent { .. } => super::orchestration::render_single_subagent_row(

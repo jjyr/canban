@@ -2549,12 +2549,60 @@ pub fn is_subagent_terminal(status: &str) -> bool {
     )
 }
 
+/// Active ACP session state for `thread_id`, preferring live `acp_sessions` over thread summary
+/// and prioritizing `WaitingPermission` when any active session awaits approval.
+pub fn thread_active_acp_state(snapshot: &Snapshot, thread_id: &str) -> Option<AcpSessionState> {
+    let mut from_sessions: Option<AcpSessionState> = None;
+    for session in &snapshot.acp_sessions {
+        if session.thread_id == thread_id && session.state.is_active() {
+            if session.state == AcpSessionState::WaitingPermission {
+                return Some(AcpSessionState::WaitingPermission);
+            }
+            if from_sessions.is_none() {
+                from_sessions = Some(session.state);
+            }
+        }
+    }
+    let from_thread = snapshot
+        .chat_threads
+        .iter()
+        .find(|t| t.id == thread_id)
+        .and_then(|t| t.active_acp_state)
+        .filter(|s| s.is_active());
+    if from_thread == Some(AcpSessionState::WaitingPermission) {
+        return Some(AcpSessionState::WaitingPermission);
+    }
+    from_sessions.or(from_thread)
+}
+
 /// Whether a `ChatContentPart::ToolCall` status represents a finished tool invocation.
 pub fn is_tool_call_done(status: &str) -> bool {
     matches!(
         status.trim().to_ascii_lowercase().as_str(),
-        "completed" | "done" | "ok" | "succeeded" | "failed" | "error" | "canceled" | "cancelled"
+        "completed"
+            | "done"
+            | "ok"
+            | "succeeded"
+            | "failed"
+            | "error"
+            | "canceled"
+            | "cancelled"
+            | "interrupted"
+            | "stopped"
     )
+}
+
+/// Resolve the effective status of a tool call given whether its parent message is still streaming.
+///
+/// Terminal messages (`Completed` / `Failed` / `Interrupted`) may retain an orphaned in-progress
+/// tool status when a stream ends early; normalize those to `"interrupted"` so UI never renders
+/// forever-pulsing active indicators.
+pub fn effective_tool_call_status(status: &str, msg_is_streaming: bool) -> &str {
+    if !msg_is_streaming && !is_tool_call_done(status) {
+        "interrupted"
+    } else {
+        status
+    }
 }
 
 /// Whether a `ChatContentPart::ToolCall` status represents a failed or cancelled tool invocation.
@@ -2596,9 +2644,11 @@ pub struct ToolGroupSummary {
 ///
 /// Always uses stable count-based copy (`Running 1 tool`, `Running N tools`, `Ran 1 tool`,
 /// `Ran N tools`, `Ran 1 tool (1 failed)`, `Ran N tools (K failed)`) and never flashes
-/// individual tool/command names in the collapsed summary.
+/// individual tool/command names in the collapsed summary. When `msg_is_streaming` is `false`,
+/// orphaned in-progress tools never keep the group stuck in an active `Running` state.
 pub fn summarize_tool_call_group(
     parts: &[ChatContentPart],
+    msg_is_streaming: bool,
     trailing_in_streaming_msg: bool,
 ) -> ToolGroupSummary {
     let mut tool_count = 0usize;
@@ -2609,15 +2659,17 @@ pub fn summarize_tool_call_group(
             && !is_outcome_report_tool(name)
         {
             tool_count += 1;
-            if !is_tool_call_done(status) {
+            let effective = effective_tool_call_status(status, msg_is_streaming);
+            if !is_tool_call_done(effective) {
                 has_in_progress_tool = true;
             }
-            if is_tool_call_failed(status) {
+            if is_tool_call_failed(effective) {
                 failed_count += 1;
             }
         }
     }
-    let is_active = tool_count > 0 && (has_in_progress_tool || trailing_in_streaming_msg);
+    let is_active =
+        msg_is_streaming && tool_count > 0 && (has_in_progress_tool || trailing_in_streaming_msg);
     let noun = if tool_count == 1 { "tool" } else { "tools" };
     let label = if is_active {
         format!("Running {tool_count} {noun}")
@@ -2654,6 +2706,7 @@ pub fn is_trailing_tool_group_active(msg: &ChatMessage) -> bool {
 
 /// Derive the live streaming phase label for an in-flight assistant message.
 pub fn streaming_phase_for_message(msg: &ChatMessage) -> String {
+    let msg_is_streaming = msg.status == ChatMessageStatus::Streaming;
     let active_subagent = msg.parts.iter().rev().find_map(|part| match part {
         ChatContentPart::Subagent { role, status, .. } if !is_subagent_terminal(status) => {
             let name = role.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2674,6 +2727,14 @@ pub fn streaming_phase_for_message(msg: &ChatMessage) -> String {
         return "Running tools…".to_owned();
     }
     match msg.parts.last() {
+        Some(ChatContentPart::ActionCard(card))
+            if matches!(
+                card.status.trim().to_ascii_lowercase().as_str(),
+                "" | "open" | "pending"
+            ) =>
+        {
+            "Awaiting approval".to_owned()
+        }
         Some(ChatContentPart::Subagent { role, status, .. }) if !is_subagent_terminal(status) => {
             let name = role.split_whitespace().collect::<Vec<_>>().join(" ");
             if name.is_empty() {
@@ -2682,7 +2743,9 @@ pub fn streaming_phase_for_message(msg: &ChatMessage) -> String {
                 format!("Running {name}…")
             }
         }
-        Some(ChatContentPart::ToolCall { status, .. }) if !is_tool_call_done(status) => {
+        Some(ChatContentPart::ToolCall { status, .. })
+            if !is_tool_call_done(effective_tool_call_status(status, msg_is_streaming)) =>
+        {
             "Running tools…".to_owned()
         }
         Some(ChatContentPart::Thinking { .. }) => {
@@ -2693,7 +2756,7 @@ pub fn streaming_phase_for_message(msg: &ChatMessage) -> String {
     }
 }
 
-/// Derive the live streaming phase (`Thinking…`, `Running tools…`, `Running <role>…`, `Waiting for swarm…`, `Writing…`) and start timestamp.
+/// Derive the live streaming phase (`Thinking…`, `Awaiting approval`, `Running tools…`, `Running <role>…`, `Waiting for swarm…`, `Writing…`) and start timestamp.
 pub fn streaming_phase_and_start(
     snapshot: &Snapshot,
     thread_id: &str,
@@ -2702,13 +2765,18 @@ pub fn streaming_phase_and_start(
     if !thread_is_streaming(snapshot, thread_id, messages) {
         return None;
     }
+    let active_acp_state = thread_active_acp_state(snapshot, thread_id);
     let streaming_msg = messages
         .iter()
         .rev()
         .find(|m| m.status == ChatMessageStatus::Streaming);
-    let phase = streaming_msg
-        .map(streaming_phase_for_message)
-        .unwrap_or_else(|| "Thinking…".to_owned());
+    let phase = match active_acp_state {
+        Some(AcpSessionState::WaitingPermission) => "Awaiting approval".to_owned(),
+        Some(AcpSessionState::Starting) if streaming_msg.is_none() => "Starting…".to_owned(),
+        _ => streaming_msg
+            .map(streaming_phase_for_message)
+            .unwrap_or_else(|| "Thinking…".to_owned()),
+    };
     let started_at = streaming_msg
         .map(|m| m.created_at)
         .filter(|&ts| ts > 0)

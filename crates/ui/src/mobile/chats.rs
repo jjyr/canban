@@ -9872,6 +9872,7 @@ fn render_mobile_message(
                     &msg.id,
                     start,
                     slice,
+                    msg_streaming,
                     trailing_in_streaming_msg,
                     expanded_tools,
                 ));
@@ -11169,9 +11170,7 @@ pub(crate) fn render_mobile_action_card(
 }
 
 fn is_mobile_outcome_report_tool(name: &str) -> bool {
-    let trimmed = name.trim();
-    trimmed.eq_ignore_ascii_case("canban_report_outcome")
-        || trimmed.to_ascii_lowercase().ends_with("report_outcome")
+    crate::chats::state::is_outcome_report_tool(name)
 }
 
 fn is_mobile_workflow_task_start_message(msg: &ChatMessage) -> bool {
@@ -11845,6 +11844,7 @@ fn render_mobile_tool_group(
     msg_id: &str,
     start_idx: usize,
     parts: &[ChatContentPart],
+    msg_is_streaming: bool,
     trailing_in_streaming_msg: bool,
     expanded_tools: Signal<std::collections::BTreeSet<String>>,
 ) -> AnyElement {
@@ -11859,7 +11859,11 @@ fn render_mobile_tool_group(
     let k_check = group_key.clone();
     let is_open = computed(move || expanded_tools.with(|set| set.contains(&k_check)));
 
-    let summary = crate::chats::state::summarize_tool_call_group(parts, trailing_in_streaming_msg);
+    let summary = crate::chats::state::summarize_tool_call_group(
+        parts,
+        msg_is_streaming,
+        trailing_in_streaming_msg,
+    );
     let is_running = summary.is_active;
     let any_failed = summary.failed_count > 0;
     let summary_label = summary.label;
@@ -11952,6 +11956,34 @@ fn render_mobile_tool_group(
         }
     };
 
+    let render_tool_status_indicator = |status: &str| -> AnyElement {
+        let effective = crate::chats::state::effective_tool_call_status(status, msg_is_streaming);
+        if !crate::chats::state::is_tool_call_done(effective) {
+            mobile_live_dot(ACCENT).into_element()
+        } else if crate::chats::state::is_tool_call_failed(effective) {
+            icon_tinted(Icon::Close, DANGER)
+                .w(px(12.))
+                .h(px(12.))
+                .flex_shrink_0()
+                .into_element()
+        } else if matches!(
+            effective.trim().to_ascii_lowercase().as_str(),
+            "interrupted" | "stopped"
+        ) {
+            text("—")
+                .text_size(px(12.))
+                .text_color(MUTED)
+                .flex_shrink_0()
+                .into_element()
+        } else {
+            icon_tinted(Icon::Check, SUCCESS)
+                .w(px(12.))
+                .h(px(12.))
+                .flex_shrink_0()
+                .into_element()
+        }
+    };
+
     let body: View = if owned_parts.len() == 1
         && let ChatContentPart::ToolCall {
             name,
@@ -11962,22 +11994,13 @@ fn render_mobile_tool_group(
             ..
         } = &owned_parts[0].1
     {
-        let status_indicator: AnyElement = if !crate::chats::state::is_tool_call_done(status) {
-            mobile_live_dot(ACCENT).into_element()
-        } else if crate::chats::state::is_tool_call_failed(status) {
-            icon_tinted(Icon::Close, DANGER)
-                .w(px(12.))
-                .h(px(12.))
-                .flex_shrink_0()
-                .into_element()
-        } else {
-            icon_tinted(Icon::Check, SUCCESS)
-                .w(px(12.))
-                .h(px(12.))
-                .flex_shrink_0()
-                .into_element()
-        };
+        let status_indicator = render_tool_status_indicator(status);
         let item_name = normalize_inline_text(name);
+        let display_name = if item_name.is_empty() {
+            "tool".to_owned()
+        } else {
+            item_name
+        };
         let mut detail = view()
             .w_full()
             .min_w(px(0.))
@@ -11992,9 +12015,8 @@ fn render_mobile_tool_group(
             } else {
                 BORDER
             })
-            .gap_1p5();
-        if !item_name.is_empty() {
-            detail = detail.child(
+            .gap_1p5()
+            .child(
                 view()
                     .w_full()
                     .min_w(px(0.))
@@ -12004,7 +12026,7 @@ fn render_mobile_tool_group(
                     .gap_1p5()
                     .child(status_indicator)
                     .child(
-                        text(item_name)
+                        text(display_name)
                             .font_family(MONO_FONT)
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
@@ -12014,7 +12036,6 @@ fn render_mobile_tool_group(
                             .flex_1(),
                     ),
             );
-        }
         if let Some(args_str) = format_json_mono(arguments) {
             detail = detail.child(
                 text(args_str)
@@ -12148,22 +12169,7 @@ fn render_mobile_tool_group(
                     let item_open =
                         computed(move || expanded_tools.with(|set| set.contains(&i_check)));
                     let toggle_item = item_key.clone();
-                    let status_indicator: AnyElement =
-                        if !crate::chats::state::is_tool_call_done(status) {
-                            mobile_live_dot(ACCENT).into_element()
-                        } else if crate::chats::state::is_tool_call_failed(status) {
-                            icon_tinted(Icon::Close, DANGER)
-                                .w(px(12.))
-                                .h(px(12.))
-                                .flex_shrink_0()
-                                .into_element()
-                        } else {
-                            icon_tinted(Icon::Check, SUCCESS)
-                                .w(px(12.))
-                                .h(px(12.))
-                                .flex_shrink_0()
-                                .into_element()
-                        };
+                    let status_indicator = render_tool_status_indicator(status);
                     let item_name = normalize_inline_text(name);
                     let mut item_detail = view()
                         .w_full()
