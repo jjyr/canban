@@ -12,9 +12,10 @@ use std::{
 
 use anyhow::Result;
 use canban_acp::{
-    ACP_PROTOCOL_VERSION, AcpJsonRpcId, AcpLaunchConfig, AcpMcpServerConfig, AcpMcpServerEnv,
-    AcpPermissionOption, AcpPermissionOutcome, AcpPermissionResponse, AcpStdioClient,
-    AgentTransport, BoxFuture, CodexAppServerSession, JSONRPC_VERSION, StructuredSession,
+    ACP_PROTOCOL_VERSION, AcpBackendKind, AcpJsonRpcId, AcpLaunchConfig, AcpMcpServerConfig,
+    AcpMcpServerEnv, AcpPermissionOption, AcpPermissionOutcome, AcpPermissionResponse,
+    AcpStdioClient, AgentTransport, BoxFuture, CodexAppServerSession, JSONRPC_VERSION,
+    StructuredSession,
 };
 use canban_types::{Clock, Failpoints, IdGen};
 use serde_json::{Value, json};
@@ -136,6 +137,9 @@ pub struct SimAcpScriptedTurn {
     pub inject_mid_stream_eof: bool,
     pub partial_chunk_bytes: Option<usize>,
     pub cancel_race_yields: usize,
+    /// Optional deterministic virtual-clock delay before emitting the very first update chunk
+    /// (used to verify `Agy` prompt-steer startup ordering barriers).
+    pub pre_first_chunk_delay_ms: u64,
     /// Optional deterministic virtual-clock delay between emitted update chunks.
     pub inter_chunk_delay_ms: u64,
     /// Optional deterministic virtual-clock delay after receiving `session/cancel` before
@@ -156,6 +160,7 @@ impl Default for SimAcpScriptedTurn {
             inject_mid_stream_eof: false,
             partial_chunk_bytes: None,
             cancel_race_yields: 0,
+            pre_first_chunk_delay_ms: 0,
             inter_chunk_delay_ms: 0,
             cancel_settle_delay_ms: 0,
         }
@@ -327,6 +332,7 @@ pub struct SimAcpState {
     pub active_processes: usize,
     pub max_concurrent_processes: usize,
     pub native_steer_count: usize,
+    pub prompt_steer_count: usize,
     pub available_models: Option<Vec<Value>>,
     pub codex_model_list_page_size: Option<usize>,
     pub emitted_parent_replies: Vec<SimAcpEmittedReply>,
@@ -543,9 +549,31 @@ impl SimAcpTransport {
         self.state.lock().unwrap().max_concurrent_processes
     }
 
-    /// Total number of successful native root-thread `turn/steer` RPCs handled.
+    /// Total number of successful native root-thread steers handled (Codex `turn/steer` +
+    /// `Agy` concurrent `session/prompt` baton-handoff).
     pub fn native_steer_count(&self) -> usize {
         self.state.lock().unwrap().native_steer_count
+    }
+
+    /// Total number of successful `Agy` concurrent `session/prompt` baton-handoff steers handled.
+    pub fn prompt_steer_count(&self) -> usize {
+        self.state.lock().unwrap().prompt_steer_count
+    }
+
+    /// Total number of `session/cancel` notifications received across all sessions on this transport.
+    pub fn cancel_count(&self) -> usize {
+        self.state.lock().unwrap().received_cancels.len()
+    }
+
+    /// Number of `session/cancel` notifications received for a specific `provider_session_id`.
+    pub fn cancel_count_for_session(&self, session_id: &str) -> usize {
+        self.state
+            .lock()
+            .unwrap()
+            .received_cancels
+            .iter()
+            .filter(|s| s.as_str() == session_id)
+            .count()
     }
 
     /// Configures a virtual-clock delay during ACP `initialize` and `session/new` handshakes
@@ -593,18 +621,24 @@ impl SimAcpTransport {
         let failpoints = Arc::clone(&self.failpoints);
         let state = Arc::clone(&self.state);
         let backend_name = self.backend_name.clone();
+        let backend_kind = config.backend;
 
         tokio::spawn(run_sim_acp_agent(
             agent_rx,
             agent_tx,
             backend_name,
+            backend_kind,
             clock,
             id_gen,
             failpoints,
             state,
         ));
 
-        Arc::new(AcpStdioClient::new(client_rx, client_tx))
+        Arc::new(AcpStdioClient::new_for_backend(
+            client_rx,
+            client_tx,
+            config.backend,
+        ))
     }
 
     /// Connects a fresh [`CodexAppServerSession<DuplexStream, DuplexStream>`] speaking native
@@ -729,10 +763,12 @@ impl Drop for ActiveProcessGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_sim_acp_agent(
     agent_rx: DuplexStream,
     mut agent_tx: DuplexStream,
     backend_name: String,
+    backend_kind: AcpBackendKind,
     clock: Arc<dyn Clock>,
     id_gen: Arc<dyn IdGen>,
     failpoints: Arc<Failpoints>,
@@ -1240,403 +1276,651 @@ async fn run_sim_acp_agent(
                 }
             }
             "session/prompt" => {
-                let Some(req_id) = id else {
+                let Some(initial_req_id) = id else {
                     continue;
                 };
-                let session_id = params
+                let initial_session_id = params
                     .get("sessionId")
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                let (meta_thread_id, meta_trigger_msg_id, meta_client_req_key) =
-                    extract_canban_meta(&params);
-                let concurrency_key = meta_thread_id.clone().unwrap_or_else(|| session_id.clone());
+                let (initial_thread_id, _, _) = extract_canban_meta(&params);
+                let concurrency_key =
+                    initial_thread_id.unwrap_or_else(|| initial_session_id.clone());
                 let _active_prompt_guard =
                     ActivePromptGuard::enter(Arc::clone(&state), concurrency_key);
-                let prompt_received_at_ms = clock.now_ms();
-                let prompt_blocks = extract_prompt_blocks(&params);
-                let prompt_text = prompt_blocks.join("\n");
-                let prompt_images = extract_prompt_images(&params);
-                let (telemetry_idx, turn) = {
-                    let mut st = state.lock().unwrap();
-                    if !prompt_images.is_empty() {
-                        st.received_image_blocks
-                            .extend(prompt_images.iter().cloned());
-                    }
-                    let (turn_index, system_prompt_text) =
-                        if let Some(rec) = st.sessions.get(&session_id) {
-                            (
-                                rec.prompt_history.len(),
-                                extract_system_prompt_text(rec.meta.as_ref()),
-                            )
-                        } else {
-                            (
-                                st.prompt_telemetry
-                                    .iter()
-                                    .filter(|t| t.session_id == session_id)
-                                    .count(),
-                                None,
-                            )
-                        };
-                    let prompt_bytes: usize = prompt_blocks.iter().map(String::len).sum();
-                    let system_prompt_bytes = system_prompt_text.as_deref().map_or(0, str::len);
-                    let telemetry_idx = st.prompt_telemetry.len();
-                    st.prompt_telemetry.push(SimAcpPromptTelemetry {
-                        session_id: session_id.clone(),
-                        acp_session_id: session_id.clone(),
-                        thread_id: meta_thread_id,
-                        trigger_message_id: meta_trigger_msg_id,
-                        client_request_key: meta_client_req_key,
-                        prompt_received_at_ms,
-                        completed_at_ms: None,
-                        chunk_emitted_at_ms: Vec::new(),
-                        turn_index,
-                        system_prompt_text,
-                        prompt_blocks,
-                        prompt_bytes,
-                        system_prompt_bytes,
-                    });
-                    if let Some(rec) = st.sessions.get_mut(&session_id) {
-                        if !prompt_text.is_empty() {
-                            rec.replay_history.push(json!({
-                                "sessionUpdate": "user_message_chunk",
-                                "content": { "type": "text", "text": prompt_text },
-                            }));
-                        }
-                        rec.prompt_history.push(prompt_text);
-                        rec.image_blocks.extend(prompt_images);
-                        rec.cancelled = false;
-                        rec.last_active_ms = clock.now_ms();
-                    }
-                    let is_merge_queue = st
-                        .sessions
-                        .get(&session_id)
-                        .is_some_and(|r| r.cwd.ends_with("_merge_queue"));
-                    let turn = if st.hold_merge_queue_turns && is_merge_queue {
-                        SimAcpScriptedTurn {
-                            permission_request: Some(SimAcpPermissionSpec::default()),
-                            ..SimAcpScriptedTurn::default()
-                        }
-                    } else {
-                        st.scripted_turns.pop_front().unwrap_or_default()
-                    };
-                    (telemetry_idx, turn)
-                };
 
-                let mut updates = turn.updates;
+                let mut current_req_id = initial_req_id;
+                let mut current_params = params;
+                let mut is_steered_prompt = false;
+                let mut abort_connection = false;
 
-                // Scoped subagent failpoints (checked only on turns containing matching frames so
-                // armed-vs-fired coverage remains honest with zero vacuous fires).
-                if let Some((parent_idx, child_idx)) = find_first_parent_child_pair(&updates)
-                    && failpoints
-                        .check(FP_ACP_SUBAGENT_ORPHAN_CHILD_FIRST)
-                        .is_err()
-                {
-                    let child_frame = updates.remove(child_idx);
-                    updates.insert(parent_idx, child_frame);
-                }
-
-                if has_subagent_tool_frames(&updates)
-                    && failpoints
-                        .check(FP_ACP_SUBAGENT_DUPLICATE_AND_OUT_OF_ORDER)
-                        .is_err()
-                {
-                    inject_duplicate_and_out_of_order_frames(&mut updates);
-                }
-
-                let chunk = active_chunk_bytes(&failpoints, turn.partial_chunk_bytes);
-                let inject_malformed =
-                    turn.inject_malformed_line || failpoints.check(FP_ACP_MALFORMED_JSON).is_err();
-                let inject_eof =
-                    turn.inject_mid_stream_eof || failpoints.check(FP_ACP_MID_STREAM_EOF).is_err();
-                let inject_cancel_race =
-                    turn.cancel_race_yields > 0 || failpoints.check(FP_ACP_CANCEL_RACE).is_err();
-                let mut perm_spec = turn.permission_request;
-                if perm_spec.is_none()
-                    && let Some(parent_id) = first_subagent_tool_call_id(&updates)
-                    && failpoints
-                        .check(FP_ACP_SUBAGENT_PERMISSION_MID_CHILD)
-                        .is_err()
-                {
-                    perm_spec = Some(claude_mid_child_permission_spec(&parent_id));
-                }
-                if perm_spec.is_none() && failpoints.check(FP_ACP_INTERLEAVE_PERMISSION).is_err() {
-                    perm_spec = Some(SimAcpPermissionSpec::default());
-                }
-
-                let mut cancelled = false;
-                let mut turn_parent_texts: Vec<String> = Vec::new();
-
-                // Determine how many initial updates to emit before a permission prompt or EOF:
-                // if `perm_spec` correlates to a specific parent subagent `toolCallId`, emit up
-                // through that parent spawn (at least 1 update) so correlation sees the live run.
-                let pre_perm_count = if updates.is_empty() {
-                    0
-                } else if let Some(ref perm) = perm_spec
-                    && let Some(corr) = extract_frame_parent_correlation(&perm.tool_call)
-                    && let Some(pos) = updates
-                        .iter()
-                        .position(|u| frame_tool_call_id(u).as_deref() == Some(corr.as_str()))
-                {
-                    pos + 1
-                } else {
-                    1
-                };
-
-                for pre_update in updates.iter().take(pre_perm_count) {
-                    {
+                loop {
+                    let req_id = current_req_id;
+                    let params = current_params;
+                    let session_id = params
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let (meta_thread_id, meta_trigger_msg_id, meta_client_req_key) =
+                        extract_canban_meta(&params);
+                    let prompt_received_at_ms = clock.now_ms();
+                    let prompt_blocks = extract_prompt_blocks(&params);
+                    let prompt_text = prompt_blocks.join("\n");
+                    let prompt_images = extract_prompt_images(&params);
+                    let (telemetry_idx, turn) = {
                         let mut st = state.lock().unwrap();
-                        if let Some(rec) = st.sessions.get_mut(&session_id) {
-                            rec.replay_history.push(pre_update.clone());
+                        if !prompt_images.is_empty() {
+                            st.received_image_blocks
+                                .extend(prompt_images.iter().cloned());
                         }
-                        if let Some(tel) = st.prompt_telemetry.get_mut(telemetry_idx) {
-                            tel.chunk_emitted_at_ms.push(clock.now_ms());
+                        let (turn_index, system_prompt_text) =
+                            if let Some(rec) = st.sessions.get(&session_id) {
+                                (
+                                    rec.prompt_history.len(),
+                                    extract_system_prompt_text(rec.meta.as_ref()),
+                                )
+                            } else {
+                                (
+                                    st.prompt_telemetry
+                                        .iter()
+                                        .filter(|t| t.session_id == session_id)
+                                        .count(),
+                                    None,
+                                )
+                            };
+                        let prompt_bytes: usize = prompt_blocks.iter().map(String::len).sum();
+                        let system_prompt_bytes = system_prompt_text.as_deref().map_or(0, str::len);
+                        let telemetry_idx = st.prompt_telemetry.len();
+                        st.prompt_telemetry.push(SimAcpPromptTelemetry {
+                            session_id: session_id.clone(),
+                            acp_session_id: session_id.clone(),
+                            thread_id: meta_thread_id,
+                            trigger_message_id: meta_trigger_msg_id,
+                            client_request_key: meta_client_req_key,
+                            prompt_received_at_ms,
+                            completed_at_ms: None,
+                            chunk_emitted_at_ms: Vec::new(),
+                            turn_index,
+                            system_prompt_text,
+                            prompt_blocks,
+                            prompt_bytes,
+                            system_prompt_bytes,
+                        });
+                        if let Some(rec) = st.sessions.get_mut(&session_id) {
+                            if !prompt_text.is_empty() {
+                                rec.replay_history.push(json!({
+                                    "sessionUpdate": "user_message_chunk",
+                                    "content": { "type": "text", "text": prompt_text },
+                                }));
+                            }
+                            rec.prompt_history.push(prompt_text.clone());
+                            rec.image_blocks.extend(prompt_images);
+                            rec.cancelled = false;
+                            rec.last_active_ms = clock.now_ms();
+                        }
+                        let is_merge_queue = st
+                            .sessions
+                            .get(&session_id)
+                            .is_some_and(|r| r.cwd.ends_with("_merge_queue"));
+                        let turn = if st.hold_merge_queue_turns && is_merge_queue {
+                            SimAcpScriptedTurn {
+                                permission_request: Some(SimAcpPermissionSpec::default()),
+                                ..SimAcpScriptedTurn::default()
+                            }
+                        } else if let Some(scripted) = st.scripted_turns.pop_front() {
+                            scripted
+                        } else if is_steered_prompt {
+                            SimAcpScriptedTurn {
+                                updates: vec![json!({
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": {
+                                        "type": "text",
+                                        "text": format!(" [steered: {prompt_text}]")
+                                    }
+                                })],
+                                ..SimAcpScriptedTurn::default()
+                            }
+                        } else {
+                            SimAcpScriptedTurn::default()
+                        };
+                        (telemetry_idx, turn)
+                    };
+
+                    let mut updates = turn.updates;
+
+                    // Scoped subagent failpoints (checked only on turns containing matching frames so
+                    // armed-vs-fired coverage remains honest with zero vacuous fires).
+                    if let Some((parent_idx, child_idx)) = find_first_parent_child_pair(&updates)
+                        && failpoints
+                            .check(FP_ACP_SUBAGENT_ORPHAN_CHILD_FIRST)
+                            .is_err()
+                    {
+                        let child_frame = updates.remove(child_idx);
+                        updates.insert(parent_idx, child_frame);
+                    }
+
+                    if has_subagent_tool_frames(&updates)
+                        && failpoints
+                            .check(FP_ACP_SUBAGENT_DUPLICATE_AND_OUT_OF_ORDER)
+                            .is_err()
+                    {
+                        inject_duplicate_and_out_of_order_frames(&mut updates);
+                    }
+
+                    let chunk = active_chunk_bytes(&failpoints, turn.partial_chunk_bytes);
+                    let inject_malformed = turn.inject_malformed_line
+                        || failpoints.check(FP_ACP_MALFORMED_JSON).is_err();
+                    let inject_eof = turn.inject_mid_stream_eof
+                        || failpoints.check(FP_ACP_MID_STREAM_EOF).is_err();
+                    let inject_cancel_race = turn.cancel_race_yields > 0
+                        || failpoints.check(FP_ACP_CANCEL_RACE).is_err();
+                    let mut perm_spec = turn.permission_request;
+                    if perm_spec.is_none()
+                        && let Some(parent_id) = first_subagent_tool_call_id(&updates)
+                        && failpoints
+                            .check(FP_ACP_SUBAGENT_PERMISSION_MID_CHILD)
+                            .is_err()
+                    {
+                        perm_spec = Some(claude_mid_child_permission_spec(&parent_id));
+                    }
+                    if perm_spec.is_none()
+                        && failpoints.check(FP_ACP_INTERLEAVE_PERMISSION).is_err()
+                    {
+                        perm_spec = Some(SimAcpPermissionSpec::default());
+                    }
+
+                    let mut cancelled = false;
+                    let mut steered_next: Option<(Value, Value)> = None;
+                    let mut turn_parent_texts: Vec<String> = Vec::new();
+
+                    if turn.pre_first_chunk_delay_ms > 0 {
+                        let sleep = tokio::time::sleep(std::time::Duration::from_millis(
+                            turn.pre_first_chunk_delay_ms,
+                        ));
+                        tokio::pin!(sleep);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                maybe_msg = inbound_rx.recv() => {
+                                    let Some(next_msg) = maybe_msg else {
+                                        reader_task.abort();
+                                        return;
+                                    };
+                                    if is_cancel_for(&next_msg, &session_id) {
+                                        cancelled = true;
+                                        record_cancel(&state, &session_id, clock.now_ms());
+                                        break;
+                                    }
+                                    if backend_kind == AcpBackendKind::Agy
+                                        && let Some((steer_req_id, steer_params)) =
+                                            extract_concurrent_prompt_for(&next_msg, &session_id)
+                                    {
+                                        // Record the concurrent prompt arrival even before chunk 0
+                                        // (so startup-barrier tests can assert `prompt_received_at_ms
+                                        // >= chunk_emitted_at_ms[0]`).
+                                        state
+                                            .lock()
+                                            .unwrap()
+                                            .received_requests
+                                            .push(("session/prompt".to_owned(), steer_params.clone()));
+                                        if failpoints.check(FP_ACP_NATIVE_STEER_REJECT).is_err() {
+                                            let err = json!({
+                                                "jsonrpc": JSONRPC_VERSION,
+                                                "id": steer_req_id,
+                                                "error": {
+                                                    "code": -32603,
+                                                    "message": "Simulated Agy prompt steer rejected",
+                                                }
+                                            });
+                                            if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                                                abort_connection = true;
+                                                break;
+                                            }
+                                        } else {
+                                            steered_next = Some((steer_req_id, steer_params));
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    record_inbound_permission_response(&next_msg, &state);
+                                }
+                                () = &mut sleep => {
+                                    break;
+                                }
+                            }
+                        }
+                        if abort_connection {
+                            break;
                         }
                     }
-                    let note = build_session_update_note(&session_id, pre_update);
-                    if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+
+                    // Determine how many initial updates to emit before a permission prompt or EOF:
+                    // if `perm_spec` correlates to a specific parent subagent `toolCallId`, emit up
+                    // through that parent spawn (at least 1 update) so correlation sees the live run.
+                    let pre_perm_count = if updates.is_empty() {
+                        0
+                    } else if let Some(ref perm) = perm_spec
+                        && let Some(corr) = extract_frame_parent_correlation(&perm.tool_call)
+                        && let Some(pos) = updates
+                            .iter()
+                            .position(|u| frame_tool_call_id(u).as_deref() == Some(corr.as_str()))
+                    {
+                        pos + 1
+                    } else {
+                        1
+                    };
+
+                    if !cancelled && steered_next.is_none() {
+                        for pre_update in updates.iter().take(pre_perm_count) {
+                            {
+                                let mut st = state.lock().unwrap();
+                                if let Some(rec) = st.sessions.get_mut(&session_id) {
+                                    rec.replay_history.push(pre_update.clone());
+                                }
+                                if let Some(tel) = st.prompt_telemetry.get_mut(telemetry_idx) {
+                                    tel.chunk_emitted_at_ms.push(clock.now_ms());
+                                }
+                            }
+                            let note = build_session_update_note(&session_id, pre_update);
+                            if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                                state
+                                    .lock()
+                                    .unwrap()
+                                    .tainted_sessions
+                                    .insert(session_id.clone());
+                                reader_task.abort();
+                                return;
+                            }
+                            if let Some(text) =
+                                extract_parent_agent_message_chunk_text(&session_id, pre_update)
+                            {
+                                turn_parent_texts.push(text);
+                            }
+                        }
+                    }
+
+                    if inject_eof {
+                        // Abruptly drop duplex writer mid-stream to simulate process crash / EOF.
                         state
                             .lock()
                             .unwrap()
                             .tainted_sessions
                             .insert(session_id.clone());
-                        reader_task.abort();
-                        return;
-                    }
-                    if let Some(text) =
-                        extract_parent_agent_message_chunk_text(&session_id, pre_update)
-                    {
-                        turn_parent_texts.push(text);
-                    }
-                }
-
-                if inject_eof {
-                    // Abruptly drop duplex writer mid-stream to simulate process crash / EOF.
-                    state
-                        .lock()
-                        .unwrap()
-                        .tainted_sessions
-                        .insert(session_id.clone());
-                    break;
-                }
-
-                if inject_malformed
-                    && write_wire_bytes(&mut agent_tx, b"{malformed-acp-json-line\n", chunk)
-                        .await
-                        .is_err()
-                {
-                    break;
-                }
-
-                if inject_cancel_race {
-                    let yields = turn.cancel_race_yields.max(4);
-                    for _ in 0..yields {
-                        tokio::task::yield_now().await;
-                        while let Ok(next_msg) = inbound_rx.try_recv() {
-                            if is_cancel_for(&next_msg, &session_id) {
-                                cancelled = true;
-                                record_cancel(&state, &session_id, clock.now_ms());
-                            } else {
-                                record_inbound_permission_response(&next_msg, &state);
-                            }
-                        }
-                        if cancelled {
-                            break;
-                        }
-                    }
-                }
-
-                if !cancelled && let Some(perm) = perm_spec {
-                    let perm_id = AcpJsonRpcId::String(format!("sim-perm-{}", id_gen.next_id()));
-                    let mut perm_params = json!({
-                        "sessionId": session_id,
-                        "toolCall": perm.tool_call,
-                        "options": perm.options,
-                    });
-                    if let Some(meta) = perm.tool_call.get("_meta").cloned() {
-                        perm_params["_meta"] = meta;
-                    }
-                    let perm_req = json!({
-                        "jsonrpc": JSONRPC_VERSION,
-                        "id": perm_id,
-                        "method": "session/request_permission",
-                        "params": perm_params,
-                    });
-                    if write_json_line(&mut agent_tx, &perm_req, chunk)
-                        .await
-                        .is_err()
-                    {
+                        abort_connection = true;
                         break;
                     }
 
-                    // Interleave a status update while awaiting the client's permission response.
-                    let interleaved = json!({
-                        "jsonrpc": JSONRPC_VERSION,
-                        "method": "session/update",
-                        "params": {
-                            "sessionId": session_id,
-                            "update": {
-                                "sessionUpdate": "tool_call_update",
-                                "status": "waiting_permission",
-                            }
-                        }
-                    });
-                    if write_json_line(&mut agent_tx, &interleaved, chunk)
-                        .await
-                        .is_err()
+                    if inject_malformed
+                        && write_wire_bytes(&mut agent_tx, b"{malformed-acp-json-line\n", chunk)
+                            .await
+                            .is_err()
                     {
+                        abort_connection = true;
                         break;
                     }
 
-                    if failpoints.check(FP_ACP_EOF_WAITING_PERMISSION).is_err() {
-                        // Let the client receive the permission request before simulating EOF crash.
-                        tokio::task::yield_now().await;
-                        tokio::task::yield_now().await;
-                        break;
-                    }
-
-                    // Await either the matching permission response or a racing `session/cancel`.
-                    loop {
-                        let Some(next_msg) = inbound_rx.recv().await else {
-                            reader_task.abort();
-                            return;
-                        };
-                        if is_cancel_for(&next_msg, &session_id) {
-                            cancelled = true;
-                            record_cancel(&state, &session_id, clock.now_ms());
-                            break;
-                        }
-                        if let Some((resp_id, outcome)) =
-                            record_inbound_permission_response(&next_msg, &state)
-                            && resp_id == perm_id
-                        {
-                            if matches!(outcome.outcome, AcpPermissionOutcome::Cancelled) {
-                                cancelled = true;
-                            }
-                            break;
-                        }
-                    }
-                }
-
-                if !cancelled {
-                    for update in updates.iter().skip(pre_perm_count) {
-                        if turn.inter_chunk_delay_ms > 0 {
-                            let sleep = tokio::time::sleep(std::time::Duration::from_millis(
-                                turn.inter_chunk_delay_ms,
-                            ));
-                            tokio::pin!(sleep);
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    maybe_msg = inbound_rx.recv() => {
-                                        let Some(next_msg) = maybe_msg else {
-                                            reader_task.abort();
-                                            return;
-                                        };
-                                        if is_cancel_for(&next_msg, &session_id) {
-                                            cancelled = true;
-                                            record_cancel(&state, &session_id, clock.now_ms());
+                    if !cancelled && steered_next.is_none() && inject_cancel_race {
+                        let yields = turn.cancel_race_yields.max(4);
+                        for _ in 0..yields {
+                            tokio::task::yield_now().await;
+                            while let Ok(next_msg) = inbound_rx.try_recv() {
+                                if is_cancel_for(&next_msg, &session_id) {
+                                    cancelled = true;
+                                    record_cancel(&state, &session_id, clock.now_ms());
+                                } else if backend_kind == AcpBackendKind::Agy
+                                    && steered_next.is_none()
+                                    && let Some((steer_req_id, steer_params)) =
+                                        extract_concurrent_prompt_for(&next_msg, &session_id)
+                                {
+                                    state
+                                        .lock()
+                                        .unwrap()
+                                        .received_requests
+                                        .push(("session/prompt".to_owned(), steer_params.clone()));
+                                    if failpoints.check(FP_ACP_NATIVE_STEER_REJECT).is_err() {
+                                        let err = json!({
+                                            "jsonrpc": JSONRPC_VERSION,
+                                            "id": steer_req_id,
+                                            "error": {
+                                                "code": -32603,
+                                                "message": "Simulated Agy prompt steer rejected",
+                                            }
+                                        });
+                                        if write_json_line(&mut agent_tx, &err, chunk)
+                                            .await
+                                            .is_err()
+                                        {
+                                            abort_connection = true;
                                             break;
                                         }
-                                        record_inbound_permission_response(&next_msg, &state);
+                                    } else {
+                                        steered_next = Some((steer_req_id, steer_params));
                                     }
-                                    () = &mut sleep => {
-                                        break;
-                                    }
+                                } else {
+                                    record_inbound_permission_response(&next_msg, &state);
                                 }
                             }
-                            if cancelled {
+                            if cancelled || steered_next.is_some() || abort_connection {
                                 break;
                             }
                         }
+                        if abort_connection {
+                            break;
+                        }
+                    }
+
+                    if !cancelled
+                        && steered_next.is_none()
+                        && let Some(perm) = perm_spec
+                    {
+                        let perm_id =
+                            AcpJsonRpcId::String(format!("sim-perm-{}", id_gen.next_id()));
+                        let mut perm_params = json!({
+                            "sessionId": session_id,
+                            "toolCall": perm.tool_call,
+                            "options": perm.options,
+                        });
+                        if let Some(meta) = perm.tool_call.get("_meta").cloned() {
+                            perm_params["_meta"] = meta;
+                        }
+                        let perm_req = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": perm_id,
+                            "method": "session/request_permission",
+                            "params": perm_params,
+                        });
+                        if write_json_line(&mut agent_tx, &perm_req, chunk)
+                            .await
+                            .is_err()
+                        {
+                            abort_connection = true;
+                            break;
+                        }
+
+                        // Interleave a status update while awaiting the client's permission response.
+                        let interleaved = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "method": "session/update",
+                            "params": {
+                                "sessionId": session_id,
+                                "update": {
+                                    "sessionUpdate": "tool_call_update",
+                                    "status": "waiting_permission",
+                                }
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &interleaved, chunk)
+                            .await
+                            .is_err()
+                        {
+                            abort_connection = true;
+                            break;
+                        }
+
+                        if failpoints.check(FP_ACP_EOF_WAITING_PERMISSION).is_err() {
+                            // Let the client receive the permission request before simulating EOF crash.
+                            tokio::task::yield_now().await;
+                            tokio::task::yield_now().await;
+                            abort_connection = true;
+                            break;
+                        }
+
+                        // Await either the matching permission response or a racing `session/cancel`.
+                        // On `Agy`, reject any illegal concurrent `session/prompt` arriving during
+                        // an unanswered permission request with JSON-RPC `-32603` (mirroring real
+                        // `agy acp`).
+                        loop {
+                            let Some(next_msg) = inbound_rx.recv().await else {
+                                reader_task.abort();
+                                return;
+                            };
+                            if is_cancel_for(&next_msg, &session_id) {
+                                cancelled = true;
+                                record_cancel(&state, &session_id, clock.now_ms());
+                                break;
+                            }
+                            if backend_kind == AcpBackendKind::Agy
+                                && let Some((steer_req_id, steer_params)) =
+                                    extract_concurrent_prompt_for(&next_msg, &session_id)
+                            {
+                                state
+                                    .lock()
+                                    .unwrap()
+                                    .received_requests
+                                    .push(("session/prompt".to_owned(), steer_params));
+                                let err = json!({
+                                    "jsonrpc": JSONRPC_VERSION,
+                                    "id": steer_req_id,
+                                    "error": {
+                                        "code": -32603,
+                                        "message": "Cannot steer while permission request is pending",
+                                    }
+                                });
+                                if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                                    abort_connection = true;
+                                    break;
+                                }
+                                continue;
+                            }
+                            if let Some((resp_id, outcome)) =
+                                record_inbound_permission_response(&next_msg, &state)
+                                && resp_id == perm_id
+                            {
+                                if matches!(outcome.outcome, AcpPermissionOutcome::Cancelled) {
+                                    cancelled = true;
+                                }
+                                break;
+                            }
+                        }
+                        if abort_connection {
+                            break;
+                        }
+                    }
+
+                    if !cancelled && steered_next.is_none() {
+                        for update in updates.iter().skip(pre_perm_count) {
+                            if turn.inter_chunk_delay_ms > 0 {
+                                let sleep = tokio::time::sleep(std::time::Duration::from_millis(
+                                    turn.inter_chunk_delay_ms,
+                                ));
+                                tokio::pin!(sleep);
+                                loop {
+                                    tokio::select! {
+                                        biased;
+                                        maybe_msg = inbound_rx.recv() => {
+                                            let Some(next_msg) = maybe_msg else {
+                                                reader_task.abort();
+                                                return;
+                                            };
+                                            if is_cancel_for(&next_msg, &session_id) {
+                                                cancelled = true;
+                                                record_cancel(&state, &session_id, clock.now_ms());
+                                                break;
+                                            }
+                                            if backend_kind == AcpBackendKind::Agy
+                                                && let Some((steer_req_id, steer_params)) =
+                                                    extract_concurrent_prompt_for(&next_msg, &session_id)
+                                            {
+                                                state.lock().unwrap().received_requests.push((
+                                                    "session/prompt".to_owned(),
+                                                    steer_params.clone(),
+                                                ));
+                                                if failpoints.check(FP_ACP_NATIVE_STEER_REJECT).is_err() {
+                                                    let err = json!({
+                                                        "jsonrpc": JSONRPC_VERSION,
+                                                        "id": steer_req_id,
+                                                        "error": {
+                                                            "code": -32603,
+                                                            "message": "Simulated Agy prompt steer rejected",
+                                                        }
+                                                    });
+                                                    if write_json_line(&mut agent_tx, &err, chunk).await.is_err() {
+                                                        abort_connection = true;
+                                                        break;
+                                                    }
+                                                    continue;
+                                                }
+                                                steered_next = Some((steer_req_id, steer_params));
+                                                break;
+                                            }
+                                            record_inbound_permission_response(&next_msg, &state);
+                                        }
+                                        () = &mut sleep => {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if cancelled || steered_next.is_some() || abort_connection {
+                                    break;
+                                }
+                            }
+                            {
+                                let mut st = state.lock().unwrap();
+                                if let Some(rec) = st.sessions.get_mut(&session_id) {
+                                    rec.replay_history.push(update.clone());
+                                }
+                                if let Some(tel) = st.prompt_telemetry.get_mut(telemetry_idx) {
+                                    tel.chunk_emitted_at_ms.push(clock.now_ms());
+                                }
+                            }
+                            let note = build_session_update_note(&session_id, update);
+                            if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
+                                state
+                                    .lock()
+                                    .unwrap()
+                                    .tainted_sessions
+                                    .insert(session_id.clone());
+                                reader_task.abort();
+                                return;
+                            }
+                            if let Some(text) =
+                                extract_parent_agent_message_chunk_text(&session_id, update)
+                            {
+                                turn_parent_texts.push(text);
+                            }
+                        }
+                        if abort_connection {
+                            break;
+                        }
+                    }
+
+                    if let Some((next_req_id, next_params)) = steered_next {
+                        // Real `agy acp` concurrent `session/prompt` baton-handoff:
+                        // resolve P1 cleanly with `end_turn` (ZERO cancel, ZERO swarm kill) and
+                        // continue streaming under P2 in the next iteration!
+                        let steer_text = extract_prompt_blocks(&next_params).join("\n");
+                        let (_, _, meta_req_key) = extract_canban_meta(&next_params);
                         {
                             let mut st = state.lock().unwrap();
-                            if let Some(rec) = st.sessions.get_mut(&session_id) {
-                                rec.replay_history.push(update.clone());
+                            st.native_steer_count += 1;
+                            st.prompt_steer_count += 1;
+                            st.steer_telemetry.push(SimAcpSteerTelemetry {
+                                child_session_id: session_id.clone(),
+                                expected_turn_id: format!("prompt-baton-{telemetry_idx}"),
+                                client_request_key: meta_req_key,
+                                text: steer_text,
+                                received_at_ms: clock.now_ms(),
+                            });
+                            for text in turn_parent_texts {
+                                st.emitted_parent_replies.push(SimAcpEmittedReply {
+                                    session_id: session_id.clone(),
+                                    text,
+                                    unsolicited: false,
+                                });
                             }
                             if let Some(tel) = st.prompt_telemetry.get_mut(telemetry_idx) {
-                                tel.chunk_emitted_at_ms.push(clock.now_ms());
+                                tel.completed_at_ms = Some(clock.now_ms());
                             }
                         }
-                        let note = build_session_update_note(&session_id, update);
-                        if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
-                            state
-                                .lock()
-                                .unwrap()
-                                .tainted_sessions
-                                .insert(session_id.clone());
-                            reader_task.abort();
-                            return;
-                        }
-                        if let Some(text) =
-                            extract_parent_agent_message_chunk_text(&session_id, update)
+                        let handoff_resp = json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "result": {
+                                "stopReason": "end_turn",
+                                "usage": { "inputTokens": 42, "outputTokens": 18 },
+                            }
+                        });
+                        if write_json_line(&mut agent_tx, &handoff_resp, chunk)
+                            .await
+                            .is_err()
                         {
-                            turn_parent_texts.push(text);
+                            abort_connection = true;
+                            break;
+                        }
+                        current_req_id = next_req_id;
+                        current_params = next_params;
+                        is_steered_prompt = true;
+                        continue;
+                    }
+
+                    if cancelled && turn.cancel_settle_delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            turn.cancel_settle_delay_ms,
+                        ))
+                        .await;
+                    }
+
+                    if cancelled || turn.stop_reason.eq_ignore_ascii_case("cancelled") {
+                        state
+                            .lock()
+                            .unwrap()
+                            .tainted_sessions
+                            .insert(session_id.clone());
+                    } else if !turn_parent_texts.is_empty() {
+                        let mut st = state.lock().unwrap();
+                        for text in turn_parent_texts {
+                            st.emitted_parent_replies.push(SimAcpEmittedReply {
+                                session_id: session_id.clone(),
+                                text,
+                                unsolicited: false,
+                            });
                         }
                     }
-                }
 
-                if cancelled && turn.cancel_settle_delay_ms > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(
-                        turn.cancel_settle_delay_ms,
-                    ))
-                    .await;
-                }
-
-                if cancelled || turn.stop_reason.eq_ignore_ascii_case("cancelled") {
-                    state
+                    if let Some(tel) = state
                         .lock()
                         .unwrap()
-                        .tainted_sessions
-                        .insert(session_id.clone());
-                } else if !turn_parent_texts.is_empty() {
-                    let mut st = state.lock().unwrap();
-                    for text in turn_parent_texts {
-                        st.emitted_parent_replies.push(SimAcpEmittedReply {
-                            session_id: session_id.clone(),
-                            text,
-                            unsolicited: false,
-                        });
+                        .prompt_telemetry
+                        .get_mut(telemetry_idx)
+                    {
+                        tel.completed_at_ms = Some(clock.now_ms());
                     }
-                }
-
-                if let Some(tel) = state
-                    .lock()
-                    .unwrap()
-                    .prompt_telemetry
-                    .get_mut(telemetry_idx)
-                {
-                    tel.completed_at_ms = Some(clock.now_ms());
-                }
-                let resp = if cancelled
-                    && failpoints
-                        .check(FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR)
-                        .is_err()
-                {
-                    json!({
-                        "jsonrpc": JSONRPC_VERSION,
-                        "id": req_id,
-                        "error": {
-                            "code": -32800,
-                            "message": "Request cancelled",
-                        }
-                    })
-                } else {
-                    let stop_reason = if cancelled {
-                        "cancelled".to_owned()
+                    let resp = if cancelled
+                        && failpoints
+                            .check(FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR)
+                            .is_err()
+                    {
+                        json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "error": {
+                                "code": -32800,
+                                "message": "Request cancelled",
+                            }
+                        })
                     } else {
-                        turn.stop_reason
+                        let stop_reason = if cancelled {
+                            "cancelled".to_owned()
+                        } else {
+                            turn.stop_reason
+                        };
+                        json!({
+                            "jsonrpc": JSONRPC_VERSION,
+                            "id": req_id,
+                            "result": {
+                                "stopReason": stop_reason,
+                                "usage": { "inputTokens": 42, "outputTokens": 18 },
+                            }
+                        })
                     };
-                    json!({
-                        "jsonrpc": JSONRPC_VERSION,
-                        "id": req_id,
-                        "result": {
-                            "stopReason": stop_reason,
-                            "usage": { "inputTokens": 42, "outputTokens": 18 },
-                        }
-                    })
-                };
-                if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                    if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
+                        abort_connection = true;
+                    }
+                    break;
+                }
+                if abort_connection {
                     break;
                 }
             }
@@ -1717,6 +2001,18 @@ fn is_cancel_for(msg: &Value, session_id: &str) -> bool {
             .and_then(|p| p.get("sessionId"))
             .and_then(Value::as_str)
             == Some(session_id)
+}
+
+fn extract_concurrent_prompt_for(msg: &Value, session_id: &str) -> Option<(Value, Value)> {
+    if msg.get("method").and_then(Value::as_str) != Some("session/prompt") {
+        return None;
+    }
+    let req_id = msg.get("id")?.clone();
+    let params = msg.get("params").cloned().unwrap_or_else(|| json!({}));
+    if params.get("sessionId").and_then(Value::as_str) != Some(session_id) {
+        return None;
+    }
+    Some((req_id, params))
 }
 
 fn record_cancel(state: &Arc<Mutex<SimAcpState>>, session_id: &str, now_ms: u64) {

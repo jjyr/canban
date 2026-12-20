@@ -725,19 +725,19 @@ impl AppServer {
             None
         };
 
-        // Native in-turn steer fast path (e.g. Codex `turn/steer`): if a live `RunningPrompt`
-        // session supports native steer and matches overrides, persist the user steering message
+        // Native in-turn steer fast path (Codex `turn/steer` and `Agy` concurrent `session/prompt`
+        // baton-handoff): if a live `RunningPrompt`/`SteeringNative` session supports native steer
+        // with no open pending permissions and matches overrides, persist the user steering message
         // and inject it directly into the running turn without cancelling or respawning!
         if steer
             && trigger_turn
             && let Some((ref server_arc, ref handle)) = spawn_ctx
-            && let Some((live_session, provider_session_id, active_msg_id)) = self
-                .try_claim_native_steer(
-                    &thread_id,
-                    bot_override.as_deref(),
-                    profile_override.as_deref(),
-                    cwd_override.as_deref(),
-                )
+            && let Some(steer_claim) = self.try_claim_native_steer(
+                &thread_id,
+                bot_override.as_deref(),
+                profile_override.as_deref(),
+                cwd_override.as_deref(),
+            )
         {
             let now_ms = self.now_ms();
             let config = self.config();
@@ -823,8 +823,9 @@ impl AppServer {
                         if let Some(ref req_key) = saved_msg.client_request_key {
                             canban_meta.insert("client_request_key".to_owned(), json!(req_key));
                         }
+                        let active_msg_id = steer_claim.active_msg_id.clone();
                         let steer_params = canban_acp::AcpSessionSteerParams {
-                            session_id: provider_session_id,
+                            session_id: steer_claim.provider_session_id.clone(),
                             prompt: steer_blocks,
                             meta: Some(json!({ "canban": Value::Object(canban_meta) })),
                         };
@@ -854,8 +855,7 @@ impl AppServer {
                         server_arc.spawn_native_steer_or_fallback(
                             handle.clone(),
                             thread_id.clone(),
-                            active_msg_id.clone(),
-                            live_session,
+                            steer_claim,
                             steer_params,
                             fallback_turn_req,
                         );
@@ -869,6 +869,7 @@ impl AppServer {
                             "assistant_message_id": active_msg_id,
                         }));
                     } else {
+                        drop(steer_claim);
                         self.release_native_steer_claim(&thread_id);
                         return Ok(json!({
                             "message": saved_msg,
@@ -882,6 +883,7 @@ impl AppServer {
                     }
                 }
                 Err(err) => {
+                    drop(steer_claim);
                     self.release_native_steer_claim(&thread_id);
                     return Err(err);
                 }

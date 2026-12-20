@@ -507,6 +507,19 @@ struct LiveAcpSession {
     /// its in-flight `session_prompt` loop immediately so `kill_on_drop` reaps the hung child.
     abort_turn: Arc<tokio::sync::Notify>,
     aborted: Arc<std::sync::atomic::AtomicBool>,
+    /// FIFO tail receiver chaining rapid pipelined native steers (`P2 -> P3 -> ...`) in strict
+    /// arrival order without falling back to `session/cancel`.
+    native_steer_tail: Option<tokio::sync::oneshot::Receiver<()>>,
+}
+
+/// Claim ticket returned by [`AppServer::try_claim_native_steer`] carrying the target live
+/// session and FIFO ordering channel for rapid consecutive steers.
+pub(crate) struct NativeSteerClaim {
+    pub(crate) session: Arc<dyn StructuredSession>,
+    pub(crate) provider_session_id: String,
+    pub(crate) active_msg_id: String,
+    pub(crate) prev_steer_done: Option<tokio::sync::oneshot::Receiver<()>>,
+    pub(crate) done_tx: tokio::sync::oneshot::Sender<()>,
 }
 
 impl LiveAcpSession {
@@ -4856,6 +4869,7 @@ impl AppServer {
                         cancelling: None,
                         abort_turn: Arc::clone(&abort_turn),
                         aborted: Arc::clone(&aborted),
+                        native_steer_tail: None,
                     },
                 )
             };
@@ -5047,7 +5061,12 @@ impl AppServer {
             return Ok(());
         }
 
-        // Transition state machine into `RunningPrompt` before dispatching `session/prompt`.
+        // Construct the `session_prompt` future BEFORE transitioning `PromptStarted` so
+        // `AcpStdioClient::start_session_prompt` synchronously registers its `ActivePromptSlot`
+        // with zero pre-registration race window against immediate `chat.steer` calls.
+        let mut prompt_fut = session.session_prompt(prompt_params);
+
+        // Transition state machine into `RunningPrompt` before polling `session/prompt`.
         {
             let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
             if let Some(live) = live_map.get_mut(&thread.id)
@@ -5079,7 +5098,6 @@ impl AppServer {
         // Drive `session_prompt` while the persistent per-session pump consumes `session.next_event()`
         // and routes updates/permissions to `assistant_msg_id`. Listen for forced eviction/cancel-timeout
         // abort or mid-turn stream close signaled by the pump.
-        let mut prompt_fut = session.session_prompt(prompt_params);
         let final_res: Result<canban_acp::AcpSessionPromptResult> = tokio::select! {
             biased;
             res = &mut prompt_fut => res,
@@ -7484,19 +7502,20 @@ impl AppServer {
         Some((backend_kind, profile.id, effective_orchestrator))
     }
 
-    /// Attempts to claim a live `RunningPrompt` session for native in-turn steering (e.g. Codex
-    /// `turn/steer`) without cancelling or respawning the process.
+    /// Attempts to claim a live `RunningPrompt` (or pipelined `SteeringNative`) session for native
+    /// in-turn steering (Codex `turn/steer` or `Agy` concurrent `session/prompt` baton-handoff)
+    /// without cancelling or respawning the process.
     ///
-    /// Returns `Some((session, provider_session_id, active_msg_id))` when the live session is in
-    /// `RunningPrompt { supports_native_steer: true, invalidated: false }` and matches the
-    /// thread's current configured engine/profile/orchestrator and any caller overrides.
+    /// Returns `Some(NativeSteerClaim)` when the live session supports native steer, is not
+    /// invalidated, has no open `pending_permissions` for this thread/session/turn, and matches
+    /// the thread's current configured engine/profile/orchestrator and any caller overrides.
     pub(crate) fn try_claim_native_steer(
         &self,
         thread_id: &str,
         bot_override: Option<&str>,
         profile_override: Option<&str>,
         cwd_override: Option<&str>,
-    ) -> Option<(Arc<dyn StructuredSession>, String, String)> {
+    ) -> Option<NativeSteerClaim> {
         let thread_id = bots::canonical_thread_id(thread_id);
         {
             let live_map = self.acp_runtime.live_sessions.lock().unwrap();
@@ -7537,12 +7556,30 @@ impl AppServer {
             return None;
         }
         let active_msg_id = entry.phase.active_msg_id()?.to_owned();
+        // Do NOT send native steer (especially concurrent `session/prompt` on `Agy`) into an
+        // unanswered `session/request_permission`.
+        // Strict lock order: `thread_lock` (caller) -> `live_sessions` -> `pending_permissions`.
+        {
+            let perms = self.acp_runtime.pending_permissions.lock().unwrap();
+            let has_open_permission = perms.values().any(|p| {
+                p.thread_id == thread_id
+                    || p.acp_session_id == entry.acp_session_id
+                    || p.message_id == active_msg_id
+            });
+            if has_open_permission {
+                return None;
+            }
+        }
         let _ = entry.phase.transition(AgentEvent::RequestNativeSteer);
-        Some((
-            Arc::clone(&entry.session),
-            entry.provider_session_id.clone(),
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let prev_steer_done = entry.native_steer_tail.replace(done_rx);
+        Some(NativeSteerClaim {
+            session: Arc::clone(&entry.session),
+            provider_session_id: entry.provider_session_id.clone(),
             active_msg_id,
-        ))
+            prev_steer_done,
+            done_tx,
+        })
     }
 
     /// Releases a claimed native steer transition back to `RunningPrompt` when DB persistence
@@ -7556,20 +7593,41 @@ impl AppServer {
     }
 
     /// Executes an already-claimed native steer RPC asynchronously, falling back seamlessly to
-    /// cancel-then-prompt (preserving all inherited hooks) if the backend rejects `turn/steer`.
+    /// cancel-then-prompt (preserving all inherited hooks) if the backend rejects native steer.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_native_steer_or_fallback(
         self: &Arc<Self>,
         handle: tokio::runtime::Handle,
         thread_id: String,
-        claimed_msg_id: String,
-        session: Arc<dyn StructuredSession>,
+        claim: NativeSteerClaim,
         steer_params: AcpSessionSteerParams,
         fallback_turn_req: AcpTurnRequest,
     ) {
         let server = Arc::clone(self);
         let handle_for_fallback = handle.clone();
         handle.spawn(async move {
+            let NativeSteerClaim {
+                session,
+                active_msg_id: claimed_msg_id,
+                prev_steer_done,
+                done_tx,
+                ..
+            } = claim;
+            let _done_tx = done_tx;
+            if let Some(prev) = prev_steer_done {
+                let _ = prev.await;
+            }
+            // If an explicit `chat.cancel` cancelled this turn while we waited in FIFO order,
+            // abort cleanly without sending a stale steer or resurrecting the cancelled turn.
+            {
+                let live_map = server.acp_runtime.live_sessions.lock().unwrap();
+                if let Some(live) = live_map.get(&thread_id)
+                    && live.phase.active_msg_id() == Some(claimed_msg_id.as_str())
+                    && live.phase.is_cancelling()
+                {
+                    return;
+                }
+            }
             match session.session_steer(steer_params).await {
                 Ok(_) => {
                     let mut live_map = server.acp_runtime.live_sessions.lock().unwrap();
@@ -7586,13 +7644,23 @@ impl AppServer {
                     // concurrent `chat.steer` can claim a second native steer before we cancel.
                     let thread_lock = server.acp_runtime.thread_lock(&thread_id);
                     let _thread_guard = thread_lock.lock().unwrap();
-                    {
+                    let explicitly_cancelled = {
                         let mut live_map = server.acp_runtime.live_sessions.lock().unwrap();
                         if let Some(live) = live_map.get_mut(&thread_id)
                             && live.phase.active_msg_id() == Some(claimed_msg_id.as_str())
                         {
-                            let _ = live.phase.transition(AgentEvent::NativeSteerFailed);
+                            if live.phase.is_cancelling() {
+                                true
+                            } else {
+                                let _ = live.phase.transition(AgentEvent::NativeSteerFailed);
+                                false
+                            }
+                        } else {
+                            false
                         }
+                    };
+                    if explicitly_cancelled {
+                        return;
                     }
                     // Guard against stale-claim race: if a newer turn has already superseded
                     // `claimed_msg_id` on this thread, abort the stale fallback without clobbering it.

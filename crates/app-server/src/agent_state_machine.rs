@@ -52,12 +52,13 @@ pub enum AgentSessionPhase {
         supports_native_steer: bool,
         invalidated: bool,
     },
-    /// Native steer (`turn/steer`) RPC is in-flight against a `RunningPrompt` turn.
-    /// The same `active_msg_id` and all turn hooks stay attached.
+    /// Native steer (`turn/steer` or `Agy` prompt-steer) RPC(s) are in-flight against a
+    /// `RunningPrompt` turn. The same `active_msg_id` and all turn hooks stay attached.
     SteeringNative {
         live_process_id: String,
         session_id: String,
         active_msg_id: String,
+        in_flight_steers: usize,
         invalidated: bool,
     },
     /// Cancellation has been requested on an active turn (`PreparingTurn`, `RunningPrompt`, or
@@ -305,6 +306,9 @@ impl AgentSessionPhase {
                 supports_native_steer: true,
                 invalidated: false,
                 ..
+            } | Self::SteeringNative {
+                invalidated: false,
+                ..
             }
         )
     }
@@ -394,6 +398,23 @@ impl AgentSessionPhase {
                         live_process_id,
                         session_id,
                         active_msg_id,
+                        in_flight_steers: 1,
+                        invalidated: false,
+                    },
+                    Vec::new(),
+                ),
+                Self::SteeringNative {
+                    live_process_id,
+                    session_id,
+                    active_msg_id,
+                    in_flight_steers,
+                    invalidated: false,
+                } => (
+                    Self::SteeringNative {
+                        live_process_id,
+                        session_id,
+                        active_msg_id,
+                        in_flight_steers: in_flight_steers.saturating_add(1),
                         invalidated: false,
                     },
                     Vec::new(),
@@ -406,7 +427,24 @@ impl AgentSessionPhase {
                     live_process_id,
                     session_id,
                     active_msg_id,
+                    in_flight_steers,
                     invalidated,
+                } if in_flight_steers > 1 => (
+                    Self::SteeringNative {
+                        live_process_id,
+                        session_id,
+                        active_msg_id,
+                        in_flight_steers: in_flight_steers - 1,
+                        invalidated,
+                    },
+                    Vec::new(),
+                ),
+                Self::SteeringNative {
+                    live_process_id,
+                    session_id,
+                    active_msg_id,
+                    invalidated,
+                    ..
                 } => (
                     Self::RunningPrompt {
                         live_process_id,
@@ -462,6 +500,7 @@ impl AgentSessionPhase {
                     session_id,
                     active_msg_id,
                     invalidated,
+                    ..
                 } => (
                     Self::CancellingPrompt {
                         live_process_id,
@@ -677,6 +716,7 @@ impl AgentSessionPhase {
                             session_id,
                             active_msg_id,
                             invalidated,
+                            ..
                         } => (
                             live_process_id,
                             session_id,
@@ -1066,12 +1106,14 @@ impl AgentSessionPhase {
                     live_process_id,
                     session_id,
                     active_msg_id,
+                    in_flight_steers,
                     ..
                 } => (
                     Self::SteeringNative {
                         live_process_id,
                         session_id,
                         active_msg_id,
+                        in_flight_steers,
                         invalidated: true,
                     },
                     Vec::new(),

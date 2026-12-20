@@ -595,16 +595,18 @@ pub fn run(seed: u64) -> Result<u64> {
             .to_owned();
         let raw_aid_pre = unqualified_entity_id(&aid_pre).to_owned();
 
-        // Wait until the first partial chunk is persisted while still Streaming.
+        // Wait until the first partial chunk AND the open permission request are persisted while
+        // still Streaming (so `Agy`'s pending-permission guard deterministically routes this steer
+        // through cancel-then-prompt rather than concurrent `session/prompt`).
         world.wait_until(10_000, |w| {
-            // [B-ORACLE] poll remote-a DB for streaming partial chunk
+            // [B-ORACLE] poll remote-a DB for streaming partial chunk and open permission action
             let srv = w.server(REMOTE_HOST).unwrap();
             let list = srv.call(
                 "chat.messages.list",
                 json!({ "thread_id": CHIEF_THREAD_ID, "limit": 50 }),
             )?;
             let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
-            Ok(msgs.iter().any(|m| {
+            let has_chunk = msgs.iter().any(|m| {
                 m.id == raw_aid_pre
                     && m.status == ChatMessageStatus::Streaming
                     && m.parts.iter().any(|p| match p {
@@ -613,7 +615,12 @@ pub fn run(seed: u64) -> Result<u64> {
                         }
                         _ => false,
                     })
-            }))
+            });
+            let snap = srv.snapshot()?;
+            let has_open_perm = snap.pending_actions.iter().any(|a| {
+                a.status.is_open() && a.kind == "permission" && a.thread_id == CHIEF_THREAD_ID
+            });
+            Ok(has_chunk && has_open_perm)
         })?;
 
         let steer_key = format!("acp-steer-{seed}");
@@ -2198,6 +2205,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 json!({
                     "scope_id": canban_types::GLOBAL_PROJECT_ID,
                     "title": format!("Warm cancel & steer {seed}"),
+                    "acp_agent": "pi",
                 }),
             )?["thread"]["id"]
                 .as_str()

@@ -604,7 +604,11 @@ impl AcpProcessTransport {
         let client = if config.uses_codex_app_server() {
             SpawnedClient::CodexAppServer(CodexAppServerSession::new(stdout, stdin))
         } else {
-            SpawnedClient::Acp(AcpStdioClient::new(stdout, stdin))
+            SpawnedClient::Acp(AcpStdioClient::new_for_backend(
+                stdout,
+                stdin,
+                config.backend,
+            ))
         };
         Ok(SpawnedAcpSession {
             client,

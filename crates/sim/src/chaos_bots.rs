@@ -870,6 +870,13 @@ pub fn execute_bot_chaos_op(
                             "chat.steer replay with same client_request_key must be idempotent without cancelling: first={first}, second={second}"
                         );
                     }
+                    if first["native_steer"].as_bool() == Some(true) {
+                        ensure!(
+                            first["cancelled_previous"].as_bool() == Some(false),
+                            "CHAOS NATIVE STEER VIOLATION: cancelled_previous must be false when native_steer is true: {first}"
+                        );
+                        world.hit("chaos.bots.native_steer_verified");
+                    }
                     world.hit("chaos.bots.chat_steer");
                     if is_remote {
                         world.hit("chaos.bots.remote_client_chat_op");
@@ -2966,9 +2973,10 @@ pub fn execute_bot_chaos_op(
             let host_for_wait = host.clone();
             let fp = world.failpoints(&host);
             let mut executed = false;
-            match fault_pick % 6 {
+            match fault_pick % 7 {
                 0 => {
-                    // Cancel returns JSON-RPC -32800 error under active chaos network delay.
+                    // Cancel returns JSON-RPC -32800 error under active chaos network delay
+                    // (uses non-native-steer ACP v1 `"pi"` so `session/cancel` fires honestly).
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![
                             json!({
@@ -2988,6 +2996,7 @@ pub fn execute_bot_chaos_op(
                         json!({
                             "host_id": host,
                             "thread_id": thread_id,
+                            "profile_id": "pi",
                             "client_request_key": format!("chaos-acpf-send-{host}-{tag}"),
                             "text": format!("Chaos acp fault send {tag}"),
                         }),
@@ -3039,6 +3048,7 @@ pub fn execute_bot_chaos_op(
                                     json!({
                                         "host_id": host,
                                         "thread_id": thread_id,
+                                        "profile_id": "pi",
                                         "client_request_key": format!("chaos-acpf-steer-{host}-{tag}"),
                                         "text": format!("Chaos acp fault steer {tag}"),
                                     }),
@@ -3060,7 +3070,8 @@ pub fn execute_bot_chaos_op(
                     }
                 }
                 1 => {
-                    // Slow upstream cancellation latency (8s < 30s settle budget) under chaos.
+                    // Slow upstream cancellation latency (8s < 30s settle budget) under chaos
+                    // (uses non-native-steer ACP v1 `"pi"` so cancel settle delay is exercised).
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![
                             json!({
@@ -3081,6 +3092,7 @@ pub fn execute_bot_chaos_op(
                         json!({
                             "host_id": host,
                             "thread_id": thread_id,
+                            "profile_id": "pi",
                             "client_request_key": format!("chaos-acpf-slow-send-{host}-{tag}"),
                             "text": format!("Chaos slow cancel send {tag}"),
                         }),
@@ -3113,6 +3125,7 @@ pub fn execute_bot_chaos_op(
                                 json!({
                                     "host_id": host,
                                     "thread_id": thread_id,
+                                    "profile_id": "pi",
                                     "client_request_key": format!("chaos-acpf-slow-steer-{host}-{tag}"),
                                     "text": format!("Chaos slow cancel steer {tag}"),
                                 }),
@@ -3120,6 +3133,95 @@ pub fn execute_bot_chaos_op(
                             ) && r["offline_queued"] != true
                                 && r["steered"] == true
                             {
+                                executed = true;
+                            }
+                        }
+                    }
+                }
+                6 => {
+                    // `Agy` native non-interrupting prompt-steer under chaos: verify ZERO
+                    // `session/cancel` for this session and `native_steer == true`.
+                    acp.enqueue_turn(SimAcpScriptedTurn {
+                        updates: vec![
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("Chaos agy steer pre {tag}") }
+                            }),
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": " tail" }
+                            }),
+                        ],
+                        inter_chunk_delay_ms: 4_000,
+                        ..SimAcpScriptedTurn::default()
+                    });
+                    if let Ok(send_res) = world.client_call(
+                        "chat.send",
+                        json!({
+                            "host_id": host,
+                            "thread_id": thread_id,
+                            "profile_id": "agy",
+                            "client_request_key": format!("chaos-agy-steer-send-{host}-{tag}"),
+                            "text": format!("Chaos agy prompt-steer send {tag}"),
+                        }),
+                        None,
+                    ) && send_res["offline_queued"] != true
+                        && send_res["assistant_message_id"].is_string()
+                    {
+                        let in_prompt = world
+                            .wait_until(1_500, |w| {
+                                Ok(w.server(&host_for_wait)
+                                    .and_then(|s| s.live_acp_session_phase(&raw_tid))
+                                    .is_some_and(|p| p.can_native_steer()))
+                            })
+                            .is_ok();
+                        if in_prompt {
+                            let provider_sid = world
+                                .server(&host)
+                                .and_then(|s| s.snapshot().ok())
+                                .and_then(|s| {
+                                    s.acp_sessions
+                                        .into_iter()
+                                        .filter(|rec| rec.thread_id == raw_tid)
+                                        .max_by_key(|rec| {
+                                            (rec.updated_at, rec.created_at, rec.generation)
+                                        })
+                                        .and_then(|rec| rec.provider_session_id)
+                                });
+                            let cancels_before = provider_sid
+                                .as_deref()
+                                .map_or(0, |sid| acp.cancel_count_for_session(sid));
+                            acp.enqueue_turn(SimAcpScriptedTurn {
+                                updates: vec![json!({
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": format!("Chaos agy native steered {tag}") }
+                                })],
+                                ..SimAcpScriptedTurn::default()
+                            });
+                            if let Ok(r) = world.client_call(
+                                "chat.steer",
+                                json!({
+                                    "host_id": host,
+                                    "thread_id": thread_id,
+                                    "profile_id": "agy",
+                                    "client_request_key": format!("chaos-agy-steer-next-{host}-{tag}"),
+                                    "text": format!("Chaos agy prompt-steer next {tag}"),
+                                }),
+                                None,
+                            ) && r["offline_queued"] != true
+                                && r["native_steer"] == true
+                            {
+                                ensure!(
+                                    r["cancelled_previous"] == false,
+                                    "CHAOS AGY NATIVE STEER VIOLATION: cancelled_previous must be false: {r}"
+                                );
+                                if let Some(ref sid) = provider_sid {
+                                    ensure!(
+                                        acp.cancel_count_for_session(sid) == cancels_before,
+                                        "CHAOS AGY NATIVE STEER VIOLATION: session/cancel sent during Agy prompt-steer!"
+                                    );
+                                }
+                                world.hit("chaos.bots.agy_native_prompt_steer");
                                 executed = true;
                             }
                         }
@@ -3152,7 +3254,7 @@ pub fn execute_bot_chaos_op(
                 }
                 3 | 4 => {
                     // Handshake EOF (`connect` or `initialize`) after context reset.
-                    let fp_name = if fault_pick % 6 == 3 {
+                    let fp_name = if fault_pick % 7 == 3 {
                         FP_ACP_EOF_ON_CONNECT
                     } else {
                         FP_ACP_EOF_ON_INITIALIZE

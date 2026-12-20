@@ -23,8 +23,8 @@
 
 use anyhow::{Context, Result, ensure};
 use canban_bots::{
-    AcpSessionRecord, AcpSessionState, ChatContentPart, ChatMessage, ChatMessageStatus,
-    PendingAction,
+    AcpSessionRecord, AcpSessionState, AgentRunRecord, AgentRunStatus, ChatContentPart,
+    ChatMessage, ChatMessageStatus, PendingAction, SwarmGroupRecord, SwarmStatus,
 };
 use canban_types::{FailpointAction, unqualified_entity_id};
 use serde_json::{Value, json};
@@ -58,6 +58,12 @@ pub const ACP_STATE_MACHINE_REQUIRED_COVERAGE: &[&str] = &[
     "acp_sm.steer_invalidate_no_starting_clobber",
     "acp_sm.steer_prev_turn_panic_no_starting_clobber",
     "acp_sm.clean_turn_guard_disarmed_back_to_back_send",
+    "acp_sm.agy_native_prompt_steer_zero_cancel",
+    "acp_sm.agy_rapid_triple_prompt_steer_zero_cancel",
+    "acp_sm.agy_startup_barrier_prompt_steer_ordered",
+    "acp_sm.agy_open_permission_guard_no_concurrent_prompt",
+    "acp_sm.agy_prompt_steer_reject_fallback_zero_respawn",
+    "acp_sm.agy_active_swarm_steer_zero_cancel",
     "acp_sm.workflow_hook_inherited_on_steer",
     "acp_sm.delegation_hook_inherited_on_steer",
     "acp_sm.merge_batch_hook_inherited_on_steer",
@@ -409,13 +415,15 @@ pub fn run(seed: u64) -> Result<u64> {
         // =========================================================================
         // PHASE 1B: ACP v1 Cancel-Reuse Zero-Respawn Matrix (Ok, JSON-RPC Err,
         //           Pre-Prompt PreparingTurn, Triple Rapid Steer, Cancel Timeout)
+        //           Uses a non-native-steer ACP v1 backend (`pi`) to preserve
+        //           100% of cancel-reuse and race-regression coverage.
         // =========================================================================
         let agy_bot = remote_call(
             world,
             "bot.create",
             json!({
-                "name": "Agy Warm Steer Bot",
-                "profile_id": "agy",
+                "name": "ACP v1 Warm Cancel-Steer Bot",
+                "profile_id": "pi",
             }),
         )?;
         let agy_bot_id = agy_bot["bot"]["id"]
@@ -1094,6 +1102,727 @@ pub fn run(seed: u64) -> Result<u64> {
         oracle.check_step_invariants(world)?;
 
         // =========================================================================
+        // PHASE 1D: `AcpBackendKind::Agy` Non-Interrupting Native Prompt-Steer Matrix
+        //           (Concurrent `session/prompt` baton-handoff: ZERO `session/cancel`,
+        //           ZERO respawn, active `/swarm` preservation, startup ordering barrier,
+        //           pending-permission guard, and `-32603` reject fallback)
+        // =========================================================================
+        let native_agy_bot = remote_call(
+            world,
+            "bot.create",
+            json!({
+                "name": "Agy Native Prompt-Steer Bot",
+                "profile_id": "agy",
+            }),
+        )?;
+        let native_agy_bot_id = native_agy_bot["bot"]["id"]
+            .as_str()
+            .context("native agy bot id missing")?
+            .to_owned();
+        let native_agy_tid = format!("thread:bot:{}", unqualified_entity_id(&native_agy_bot_id));
+        let native_agy_raw_tid = unqualified_entity_id(&native_agy_tid).to_owned();
+
+        // Warm up the Agy process with one baseline turn.
+        acp.enqueue_turn(fast_turn("Agy native steer warm ready."));
+        let agy_warm_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Warm up Agy native steer",
+                "client_request_key": format!("sm-agy-native-warm-{seed}"),
+            }),
+        )?;
+        let agy_warm_asst =
+            unqualified_entity_id(agy_warm_send["assistant_message_id"].as_str().unwrap())
+                .to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &native_agy_tid)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == agy_warm_asst && m.status == ChatMessageStatus::Completed))
+        })?;
+        let native_agy_spawns_base = acp.process_spawn_count();
+        let native_agy_mcp_token = acp
+            .state()
+            .lock()
+            .unwrap()
+            .launched_configs
+            .last()
+            .and_then(|c| c.mcp_bridge.as_ref())
+            .map(|b| b.mcp_token.clone())
+            .context("native agy mcp token missing")?;
+        let native_agy_provider_sid = latest_session_for_thread(world, &native_agy_raw_tid)?
+            .and_then(|s| s.provider_session_id)
+            .context("native agy provider_session_id missing")?;
+
+        // 1D-1: `Agy` native prompt-steer (`P1 -> P2` baton-handoff):
+        //       ZERO `session/cancel`, ZERO respawn, same `assistant_message_id`, MCP token preserved!
+        let cancels_before_1d1 = acp.cancel_count();
+        let prompt_steers_before_1d1 = acp.prompt_steer_count();
+        acp.enqueue_turn(slow_turn("Agy P1 initial ", "never reached p1 tail", 800));
+        acp.enqueue_turn(fast_turn("Agy P2 steered completion."));
+        let send_1d1 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Start Agy P1 work",
+                "client_request_key": format!("sm-agy-1d1-send-{seed}"),
+            }),
+        )?;
+        let asst_1d1 =
+            unqualified_entity_id(send_1d1["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &native_agy_tid)?;
+            let got_chunk = msgs
+                .iter()
+                .any(|m| m.id == asst_1d1 && combined_text(m).contains("Agy P1 initial"));
+            Ok(got_chunk)
+        })?;
+
+        let steer_1d1 = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Focus on baton handoff without cancelling",
+                "client_request_key": format!("sm-agy-1d1-steer-{seed}"),
+            }),
+        )?;
+        ensure!(
+            steer_1d1["steered"].as_bool() == Some(true)
+                && steer_1d1["native_steer"].as_bool() == Some(true)
+                && steer_1d1["cancelled_previous"].as_bool() == Some(false),
+            "expected Agy native prompt-steer response, got {steer_1d1}"
+        );
+        ensure!(
+            unqualified_entity_id(
+                steer_1d1["assistant_message_id"]
+                    .as_str()
+                    .unwrap_or_default()
+            ) == asst_1d1,
+            "Agy native prompt-steer must preserve assistant_message_id: expected={asst_1d1}, got={steer_1d1}"
+        );
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &native_agy_tid)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == asst_1d1 && m.status == ChatMessageStatus::Completed))
+        })?;
+        ensure!(
+            acp.cancel_count() == cancels_before_1d1,
+            "Agy native prompt-steer MUST send ZERO session/cancel: before={cancels_before_1d1}, after={}",
+            acp.cancel_count()
+        );
+        ensure!(
+            acp.process_spawn_count() == native_agy_spawns_base,
+            "Agy native prompt-steer MUST NOT respawn: base={native_agy_spawns_base}, after={}",
+            acp.process_spawn_count()
+        );
+        ensure!(
+            acp.prompt_steer_count() == prompt_steers_before_1d1 + 1,
+            "expected prompt_steer_count == {}, got {}",
+            prompt_steers_before_1d1 + 1,
+            acp.prompt_steer_count()
+        );
+        let msg_1d1 = list_messages(world, &native_agy_tid)?
+            .into_iter()
+            .find(|m| m.id == asst_1d1)
+            .context("1D-1 final message missing")?;
+        ensure!(
+            combined_text(&msg_1d1).contains("Agy P1 initial")
+                && combined_text(&msg_1d1).contains("Agy P2 steered completion."),
+            "1D-1 message missing P1/P2 content: {:?}",
+            combined_text(&msg_1d1)
+        );
+        ensure!(
+            world
+                .server(HOST)
+                .unwrap()
+                .verify_mcp_token(&native_agy_mcp_token),
+            "Agy warm process MCP token must remain valid after native prompt-steer"
+        );
+        world.hit("acp_sm.agy_native_prompt_steer_zero_cancel");
+        oracle.check_step_invariants(world)?;
+
+        // 1D-2: Rapid double/triple `Agy` native prompt-steer (`P1 -> P2 -> P3` back-to-back):
+        //       ZERO `session/cancel`, ZERO respawn, strict FIFO delivery without hanging!
+        let cancels_before_1d2 = acp.cancel_count();
+        let prompt_steers_before_1d2 = acp.prompt_steer_count();
+        acp.enqueue_turn(slow_turn("Agy triple P1 ", "never1", 800));
+        acp.enqueue_turn(slow_turn("Agy triple P2 ", "never2", 800));
+        acp.enqueue_turn(fast_turn("Agy triple P3 final."));
+        let send_1d2 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Start Agy triple P1",
+                "client_request_key": format!("sm-agy-1d2-p1-{seed}"),
+            }),
+        )?;
+        let asst_1d2 =
+            unqualified_entity_id(send_1d2["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &native_agy_tid)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == asst_1d2 && combined_text(m).contains("Agy triple P1")))
+        })?;
+        // Fire P2 and P3 immediately back-to-back with ZERO wait in between!
+        let steer_1d2_p2 = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Rapid Agy steer P2",
+                "client_request_key": format!("sm-agy-1d2-p2-{seed}"),
+            }),
+        )?;
+        let steer_1d2_p3 = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Rapid Agy steer P3",
+                "client_request_key": format!("sm-agy-1d2-p3-{seed}"),
+            }),
+        )?;
+        for (label, res) in [("P2", &steer_1d2_p2), ("P3", &steer_1d2_p3)] {
+            ensure!(
+                res["steered"].as_bool() == Some(true)
+                    && res["native_steer"].as_bool() == Some(true)
+                    && res["cancelled_previous"].as_bool() == Some(false)
+                    && unqualified_entity_id(
+                        res["assistant_message_id"].as_str().unwrap_or_default()
+                    ) == asst_1d2,
+                "rapid Agy steer {label} must stay on native prompt-steer with same assistant_message_id: {res}"
+            );
+        }
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &native_agy_tid)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == asst_1d2 && m.status == ChatMessageStatus::Completed))
+        })?;
+        ensure!(
+            acp.cancel_count() == cancels_before_1d2,
+            "rapid Agy P1->P2->P3 steer MUST send ZERO session/cancel: before={cancels_before_1d2}, after={}",
+            acp.cancel_count()
+        );
+        ensure!(
+            acp.process_spawn_count() == native_agy_spawns_base,
+            "rapid Agy P1->P2->P3 steer MUST NOT respawn: base={native_agy_spawns_base}, after={}",
+            acp.process_spawn_count()
+        );
+        ensure!(
+            acp.prompt_steer_count() == prompt_steers_before_1d2 + 2,
+            "expected prompt_steer_count == {}, got {}",
+            prompt_steers_before_1d2 + 2,
+            acp.prompt_steer_count()
+        );
+        let msg_1d2 = list_messages(world, &native_agy_tid)?
+            .into_iter()
+            .find(|m| m.id == asst_1d2)
+            .context("1D-2 final message missing")?;
+        ensure!(
+            combined_text(&msg_1d2).contains("Agy triple P1")
+                && combined_text(&msg_1d2).contains("Agy triple P2")
+                && combined_text(&msg_1d2).contains("Agy triple P3 final."),
+            "1D-2 rapid triple steer missing expected chunks: {:?}",
+            combined_text(&msg_1d2)
+        );
+        world.hit("acp_sm.agy_rapid_triple_prompt_steer_zero_cancel");
+        oracle.check_step_invariants(world)?;
+
+        // 1D-3: `Agy` prompt-steer startup ordering barrier:
+        //       Steer immediately after `PromptStarted` BEFORE `P1` emits its first
+        //       `session/update` (200ms pre-first-chunk delay) -> `P2` is held until `P1`'s
+        //       first update arrives, then completes cleanly with ZERO cancel and ZERO deadlock!
+        let cancels_before_1d3 = acp.cancel_count();
+        let telemetry_start_1d3 = acp.prompt_telemetry().len();
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Agy barrier P1 first " }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "never barrier tail" }
+                }),
+            ],
+            pre_first_chunk_delay_ms: 200,
+            inter_chunk_delay_ms: 800,
+            ..SimAcpScriptedTurn::default()
+        });
+        acp.enqueue_turn(fast_turn("Agy barrier P2 ordered."));
+        let send_1d3 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Start Agy startup barrier P1",
+                "client_request_key": format!("sm-agy-1d3-p1-{seed}"),
+            }),
+        )?;
+        let asst_1d3 =
+            unqualified_entity_id(send_1d3["assistant_message_id"].as_str().unwrap()).to_owned();
+        // Wait only until `RunningPrompt` (BEFORE the 200ms pre-first-chunk delay elapses!).
+        world.wait_until(5_000, |w| {
+            Ok(w.server(HOST)
+                .unwrap()
+                .live_acp_session_phase(&native_agy_raw_tid)
+                .is_some_and(|p| p.can_native_steer()))
+        })?;
+        let pre_steer_msg_1d3 = list_messages(world, &native_agy_tid)?
+            .into_iter()
+            .find(|m| m.id == asst_1d3)
+            .context("1D-3 message missing before steer")?;
+        ensure!(
+            !combined_text(&pre_steer_msg_1d3).contains("Agy barrier P1 first"),
+            "1D-3 expected P1 to still be pre-first-chunk when immediate steer fires"
+        );
+        let steer_1d3 = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Immediate steer before first update",
+                "client_request_key": format!("sm-agy-1d3-p2-{seed}"),
+            }),
+        )?;
+        ensure!(
+            steer_1d3["steered"].as_bool() == Some(true)
+                && steer_1d3["native_steer"].as_bool() == Some(true)
+                && steer_1d3["cancelled_previous"].as_bool() == Some(false)
+                && unqualified_entity_id(
+                    steer_1d3["assistant_message_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                ) == asst_1d3,
+            "1D-3 immediate steer must use native prompt-steer: {steer_1d3}"
+        );
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &native_agy_tid)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == asst_1d3 && m.status == ChatMessageStatus::Completed))
+        })?;
+        let tel_1d3 = acp.prompt_telemetry();
+        let pair_1d3 = &tel_1d3[telemetry_start_1d3..];
+        ensure!(
+            pair_1d3.len() >= 2
+                && !pair_1d3[0].chunk_emitted_at_ms.is_empty()
+                && pair_1d3[1].prompt_received_at_ms >= pair_1d3[0].chunk_emitted_at_ms[0],
+            "startup ordering barrier MUST hold P2 until P1 emits first session/update: pair={pair_1d3:?}"
+        );
+        ensure!(
+            acp.cancel_count() == cancels_before_1d3,
+            "1D-3 startup barrier steer MUST send ZERO session/cancel"
+        );
+        ensure!(
+            acp.process_spawn_count() == native_agy_spawns_base,
+            "1D-3 startup barrier steer MUST NOT respawn"
+        );
+        let msg_1d3 = list_messages(world, &native_agy_tid)?
+            .into_iter()
+            .find(|m| m.id == asst_1d3)
+            .context("1D-3 final message missing")?;
+        ensure!(
+            combined_text(&msg_1d3).contains("Agy barrier P1 first")
+                && combined_text(&msg_1d3).contains("Agy barrier P2 ordered."),
+            "1D-3 message missing ordered P1/P2 content: {:?}",
+            combined_text(&msg_1d3)
+        );
+        world.hit("acp_sm.agy_startup_barrier_prompt_steer_ordered");
+        oracle.check_step_invariants(world)?;
+
+        // 1D-4: `Agy` open `pending_permission` steer guard:
+        //       When `session/request_permission` is unanswered, `try_claim_native_steer` MUST
+        //       refuse concurrent `session/prompt` (preventing `-32603` / wedge) and fall back
+        //       cleanly with warm process reuse.
+        let prompt_steers_before_1d4 = acp.prompt_steer_count();
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Agy perm P1 waiting..." }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": " never perm tail" }
+                }),
+            ],
+            permission_request: Some(SimAcpPermissionSpec::default()),
+            ..SimAcpScriptedTurn::default()
+        });
+        acp.enqueue_turn(fast_turn("Agy post-permission guarded steer completed."));
+        let _send_1d4 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Trigger permission request on Agy",
+                "client_request_key": format!("sm-agy-1d4-p1-{seed}"),
+            }),
+        )?;
+        world.wait_until(5_000, |w| {
+            let snap = w.server(HOST).unwrap().snapshot()?;
+            Ok(snap.pending_actions.iter().any(|a| {
+                a.status.is_open() && a.kind == "permission" && a.thread_id == native_agy_raw_tid
+            }))
+        })?;
+        let steer_1d4 = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Steer while permission is open",
+                "client_request_key": format!("sm-agy-1d4-steer-{seed}"),
+            }),
+        )?;
+        ensure!(
+            steer_1d4["steered"].as_bool() == Some(true)
+                && steer_1d4["native_steer"].as_bool() != Some(true)
+                && steer_1d4["cancelled_previous"].as_bool() == Some(true),
+            "Agy steer during open permission MUST NOT use concurrent prompt-steer: {steer_1d4}"
+        );
+        let asst_1d4 =
+            unqualified_entity_id(steer_1d4["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &native_agy_tid)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == asst_1d4 && m.status == ChatMessageStatus::Completed))
+        })?;
+        ensure!(
+            acp.prompt_steer_count() == prompt_steers_before_1d4,
+            "open permission guard MUST prevent concurrent session/prompt on wire"
+        );
+        ensure!(
+            acp.process_spawn_count() == native_agy_spawns_base,
+            "open permission fallback must keep warm process alive: base={native_agy_spawns_base}, got={}",
+            acp.process_spawn_count()
+        );
+        ensure!(
+            world
+                .server(HOST)
+                .unwrap()
+                .verify_mcp_token(&native_agy_mcp_token),
+            "MCP token must remain valid after open-permission guarded steer"
+        );
+        world.hit("acp_sm.agy_open_permission_guard_no_concurrent_prompt");
+        oracle.check_step_invariants(world)?;
+
+        // 1D-5: `Agy` prompt-steer wire rejection (`FP_ACP_NATIVE_STEER_REJECT` -> `-32603`):
+        //       `session_steer` detects immediate rejection, returns Err without hanging
+        //       `session_prompt`, and `spawn_native_steer_or_fallback` recovers via warm
+        //       cancel-reuse with ZERO respawn!
+        acp.failpoints().arm(
+            FP_ACP_NATIVE_STEER_REJECT,
+            FailpointAction::FailOnce("reject Agy prompt steer with -32603".into()),
+        );
+        acp.enqueue_turn(slow_turn("Agy reject P1 ", "never reject tail", 800));
+        acp.enqueue_turn(fast_turn("Agy reject fallback warm completion."));
+        let send_1d5 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Start Agy turn before -32603 steer reject",
+                "client_request_key": format!("sm-agy-1d5-p1-{seed}"),
+            }),
+        )?;
+        let asst_1d5 =
+            unqualified_entity_id(send_1d5["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let phase_ok = w
+                .server(HOST)
+                .unwrap()
+                .live_acp_session_phase(&native_agy_raw_tid)
+                .is_some_and(|p| p.can_native_steer());
+            let msgs = list_messages(w, &native_agy_tid)?;
+            let got_chunk = msgs
+                .iter()
+                .any(|m| m.id == asst_1d5 && combined_text(m).contains("Agy reject P1"));
+            Ok(phase_ok && got_chunk)
+        })?;
+        let _steer_1d5 = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Steer rejected with -32603 must fall back cleanly",
+                "client_request_key": format!("sm-agy-1d5-p2-{seed}"),
+            }),
+        )?;
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &native_agy_tid)?;
+            Ok(msgs.iter().any(|m| {
+                m.status == ChatMessageStatus::Completed
+                    && combined_text(m).contains("Agy reject fallback warm completion.")
+            }))
+        })?;
+        ensure!(
+            acp.process_spawn_count() == native_agy_spawns_base,
+            "Agy -32603 reject fallback MUST reuse warm process (zero respawn): base={native_agy_spawns_base}, got={}",
+            acp.process_spawn_count()
+        );
+        ensure!(
+            world
+                .server(HOST)
+                .unwrap()
+                .verify_mcp_token(&native_agy_mcp_token),
+            "Agy MCP token must remain valid after -32603 fallback"
+        );
+        world.hit("acp_sm.agy_prompt_steer_reject_fallback_zero_respawn");
+        oracle.check_step_invariants(world)?;
+
+        // 1D-6: `Agy` active `/swarm` steer:
+        //       Coordinator `session/prompt` is open waiting on live `/swarm` workers ->
+        //       `chat.steer` MUST take native prompt-steer with ZERO `session/cancel`, ZERO
+        //       respawn, and ZERO swarm worker cancellations/interruptions!
+        let swarm_source = world
+            .swarm_source(HOST)
+            .context("SimSwarmSource missing for 1D-6")?;
+        swarm_source.set_agy_raw_files(
+            &native_agy_provider_sid,
+            Some(
+                json!({
+                    "version": 1,
+                    "backend": "local",
+                    "swarm_id": "sw-agy-steer-live",
+                    "created_at": "2026-12-20T08:00:00Z"
+                })
+                .to_string(),
+            ),
+            Some(
+                json!({
+                    "title": "Agy Live Steer Swarm",
+                    "members": {
+                        "coordinator": {
+                            "conversation_id": native_agy_provider_sid,
+                            "role": "coordinator",
+                            "desired_state": "RUNNING",
+                            "phase": "RUNNING",
+                            "wake_mode": "working",
+                            "killed": false
+                        },
+                        "worker-alpha": {
+                            "conversation_id": "worker-conv-steer-alpha",
+                            "role": "worker",
+                            "desired_state": "RUNNING",
+                            "phase": "RUNNING",
+                            "wake_mode": "working",
+                            "killed": false
+                        },
+                        "worker-beta": {
+                            "conversation_id": "worker-conv-steer-beta",
+                            "role": "worker",
+                            "desired_state": "RUNNING",
+                            "phase": "STOPPED",
+                            "wake_mode": "mentions",
+                            "killed": false
+                        }
+                    }
+                })
+                .to_string(),
+            ),
+            Some(format!(
+                "{}\n",
+                json!({"seq":1,"agent":"coordinator","text":"@worker-alpha Start background analysis","time":"2026-12-20 08:00:01","kind":"brief"})
+            )),
+            None,
+        );
+        let cancels_before_1d6 = acp.cancel_count();
+        let prompt_steers_before_1d6 = acp.prompt_steer_count();
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-sw-steer-title",
+                    "title": "swarm",
+                    "status": "completed",
+                    "rawInput": { "action": "title", "title": "Agy Live Steer Swarm" }
+                }),
+                json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "tc-sw-steer-wait",
+                    "title": "swarm_wait",
+                    "status": "running",
+                    "rawInput": { "since": 1 }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Coordinator waiting on swarm workers..." }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": " never unsteered swarm tail" }
+                }),
+            ],
+            inter_chunk_delay_ms: 1_200,
+            ..SimAcpScriptedTurn::default()
+        });
+        acp.enqueue_turn(fast_turn(
+            "Coordinator steered cleanly while swarm workers stayed alive.",
+        ));
+        let send_1d6 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Run /swarm and coordinate workers",
+                "client_request_key": format!("sm-agy-1d6-swarm-{seed}"),
+            }),
+        )?;
+        let asst_1d6 =
+            unqualified_entity_id(send_1d6["assistant_message_id"].as_str().unwrap()).to_owned();
+        // Wait until coordinator prompt is open AND swarm observation shows active workers.
+        world.wait_until(5_000, |w| {
+            let _ = w.server(HOST).unwrap().call(
+                "swarm.list",
+                json!({ "thread_id": native_agy_raw_tid, "include_completed": false }),
+            );
+            let runs_val = w.server(HOST).unwrap().call(
+                "agent.runs.list",
+                json!({ "thread_id": native_agy_raw_tid, "include_nested": true }),
+            )?;
+            let runs: Vec<AgentRunRecord> = serde_json::from_value(runs_val["runs"].clone())?;
+            let worker_live = runs.iter().any(|r| {
+                r.roster_name.as_deref() == Some("worker-alpha")
+                    && r.status == AgentRunStatus::Running
+            });
+            let phase_ok = w
+                .server(HOST)
+                .unwrap()
+                .live_acp_session_phase(&native_agy_raw_tid)
+                .is_some_and(|p| p.can_native_steer());
+            Ok(worker_live && phase_ok)
+        })?;
+        let steer_1d6 = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Reprioritize worker-alpha without interrupting the swarm",
+                "client_request_key": format!("sm-agy-1d6-steer-{seed}"),
+            }),
+        )?;
+        ensure!(
+            steer_1d6["steered"].as_bool() == Some(true)
+                && steer_1d6["native_steer"].as_bool() == Some(true)
+                && steer_1d6["cancelled_previous"].as_bool() == Some(false)
+                && unqualified_entity_id(
+                    steer_1d6["assistant_message_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                ) == asst_1d6,
+            "active /swarm steer on Agy MUST use native prompt-steer: {steer_1d6}"
+        );
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &native_agy_tid)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == asst_1d6 && m.status == ChatMessageStatus::Completed))
+        })?;
+        ensure!(
+            acp.cancel_count() == cancels_before_1d6,
+            "active /swarm steer on Agy MUST send ZERO session/cancel: before={cancels_before_1d6}, after={}",
+            acp.cancel_count()
+        );
+        ensure!(
+            acp.process_spawn_count() == native_agy_spawns_base,
+            "active /swarm steer on Agy MUST NOT respawn: base={native_agy_spawns_base}, after={}",
+            acp.process_spawn_count()
+        );
+        ensure!(
+            acp.prompt_steer_count() == prompt_steers_before_1d6 + 1,
+            "expected prompt_steer_count increment on active /swarm steer"
+        );
+        let swarms_after_1d6: Vec<SwarmGroupRecord> = serde_json::from_value(
+            world.server(HOST).unwrap().call(
+                "swarm.list",
+                json!({ "thread_id": native_agy_raw_tid, "include_completed": true }),
+            )?["swarms"]
+                .clone(),
+        )?;
+        ensure!(
+            swarms_after_1d6
+                .iter()
+                .any(|s| s.status == SwarmStatus::Active),
+            "active /swarm must remain Active (not Cancelled/Interrupted) after Agy steer: {swarms_after_1d6:?}"
+        );
+        let runs_after_1d6: Vec<AgentRunRecord> = serde_json::from_value(
+            world.server(HOST).unwrap().call(
+                "agent.runs.list",
+                json!({ "thread_id": native_agy_raw_tid, "include_nested": true }),
+            )?["runs"]
+                .clone(),
+        )?;
+        ensure!(
+            runs_after_1d6.iter().any(|r| {
+                r.roster_name.as_deref() == Some("worker-alpha")
+                    && r.status == AgentRunStatus::Running
+            }) && !runs_after_1d6.iter().any(|r| {
+                matches!(r.status, AgentRunStatus::Cancelled | AgentRunStatus::Failed)
+            }),
+            "active /swarm workers must NOT be cancelled/interrupted by Agy steer: {runs_after_1d6:?}"
+        );
+        let msg_1d6 = list_messages(world, &native_agy_tid)?
+            .into_iter()
+            .find(|m| m.id == asst_1d6)
+            .context("1D-6 final message missing")?;
+        ensure!(
+            combined_text(&msg_1d6)
+                .contains("Coordinator steered cleanly while swarm workers stayed alive."),
+            "1D-6 steered coordinator reply missing expected text: {:?}",
+            combined_text(&msg_1d6)
+        );
+        // Cleanly mark the simulated swarm completed so post-test quiescence stays tidy.
+        swarm_source.set_agy_raw_members(
+            &native_agy_provider_sid,
+            json!({
+                "title": "Agy Live Steer Swarm",
+                "members": {
+                    "coordinator": {
+                        "conversation_id": native_agy_provider_sid,
+                        "role": "coordinator",
+                        "desired_state": "STOPPED",
+                        "phase": "STOPPED",
+                        "wake_mode": "working",
+                        "killed": false
+                    },
+                    "worker-alpha": {
+                        "conversation_id": "worker-conv-steer-alpha",
+                        "role": "worker",
+                        "desired_state": "KILLED",
+                        "phase": "COMPLETED",
+                        "wake_mode": "working",
+                        "killed": false
+                    },
+                    "worker-beta": {
+                        "conversation_id": "worker-conv-steer-beta",
+                        "role": "worker",
+                        "desired_state": "STOPPED",
+                        "phase": "COMPLETED",
+                        "wake_mode": "mentions",
+                        "killed": false
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let _ = world.server(HOST).unwrap().call(
+            "swarm.list",
+            json!({ "thread_id": native_agy_raw_tid, "include_completed": true }),
+        );
+        world.hit("acp_sm.agy_active_swarm_steer_zero_cancel");
+        oracle.check_step_invariants(world)?;
+
+        // =========================================================================
         // PHASE 2: Hook Inheritance on `chat.steer` (WorkflowTurnHook & DelegationWriteback)
         // =========================================================================
         world
@@ -1213,7 +1942,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let target_bot = remote_call(
             world,
             "bot.create",
-            json!({ "name": "Delegation Target", "profile_id": "agy" }),
+            json!({ "name": "Delegation Target", "profile_id": "pi" }),
         )?;
         let caller_bot_id =
             unqualified_entity_id(caller_bot["bot"]["id"].as_str().unwrap()).to_owned();
