@@ -54,8 +54,15 @@ const MAX_CHILD_TRANSCRIPT_PAGE_ROUNDS: usize = 40;
 const MAX_KNOWN_CHILD_THREADS: usize = 512;
 const MAX_PENDING_SPAWNS: usize = 256;
 
-type PendingMap =
-    BTreeMap<AcpJsonRpcId, oneshot::Sender<std::result::Result<Value, AcpJsonRpcError>>>;
+struct PendingRequest {
+    tx: oneshot::Sender<std::result::Result<Value, AcpJsonRpcError>>,
+    /// When true (`turn/steer` on the active parent turn), `run_reader` emits
+    /// `AcpEvent::SteerBoundary` strictly in stdout FIFO order upon receiving an `Ok`
+    /// response (never on error, and strictly after any in-flight pre-steer deltas).
+    emit_steer_boundary_on_ok: bool,
+}
+
+type PendingMap = BTreeMap<AcpJsonRpcId, PendingRequest>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CodexSkillEntry {
@@ -175,12 +182,27 @@ where
 
     /// Sends a JSON-RPC 2.0 request and awaits the correlated response.
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_inner(method, params, false).await
+    }
+
+    async fn request_inner(
+        &self,
+        method: &str,
+        params: Value,
+        emit_steer_boundary_on_ok: bool,
+    ) -> Result<Value> {
         let id = AcpJsonRpcId::Number(self.next_id.fetch_add(1, Ordering::Relaxed));
         let frame = encode_jsonrpc_request(&id, method, params)?;
         let (tx, rx) = oneshot::channel();
         {
             let mut map = self.pending.lock().await;
-            map.insert(id.clone(), tx);
+            map.insert(
+                id.clone(),
+                PendingRequest {
+                    tx,
+                    emit_steer_boundary_on_ok,
+                },
+            );
         }
         if self.outbound_tx.send(frame).await.is_err() {
             let mut map = self.pending.lock().await;
@@ -673,24 +695,12 @@ where
         if let Some(meta_val) = params.meta {
             req.insert("_meta".to_owned(), meta_val);
         }
-        // Mirror `stdio.rs`: reserve `event_tx` capacity BEFORE re-locking `active_turn` so
-        // `SteerBoundary` is never leaked into a reused warm turn if Turn 1 settled concurrently.
-        let event_permit =
-            self.event_tx.reserve().await.map_err(|_| {
-                anyhow::anyhow!("codex event channel closed before sending turn/steer")
-            })?;
-        {
-            let active = self.active_turn.lock().await;
-            let still_same_turn = active.as_ref().is_some_and(|current| {
-                current.thread_id == thread_id
-                    && current.turn_id.as_deref() == Some(expected_turn_id.as_str())
-            });
-            if !still_same_turn {
-                bail!("codex active turn settled or changed before sending turn/steer");
-            }
-            event_permit.send(AcpEvent::SteerBoundary);
-        }
-        let resp = self.request("turn/steer", Value::Object(req)).await?;
+        // Emit `AcpEvent::SteerBoundary` strictly from `run_reader` when the `Ok` JSON-RPC
+        // response to `turn/steer` is read on stdout so any in-flight pre-steer deltas stay
+        // before the boundary and rejected `-32002` steers never emit a boundary.
+        let resp = self
+            .request_inner("turn/steer", Value::Object(req), true)
+            .await?;
         let turn_id = resp
             .get("turnId")
             .and_then(Value::as_str)
@@ -1764,11 +1774,11 @@ async fn handle_raw_line(
         }
         // Response to an earlier client request.
         (None, Some(id)) => {
-            let sender = {
+            let pending_req = {
                 let mut map = pending.lock().await;
                 map.remove(&id)
             };
-            let Some(sender) = sender else {
+            let Some(pending_req) = pending_req else {
                 let _ = event_tx
                     .send(AcpEvent::ProtocolError {
                         message: format!("unmatched codex app-server response id {id:?}"),
@@ -1784,10 +1794,16 @@ async fn handle_raw_line(
                         message: err_val.to_string(),
                         data: None,
                     });
-                let _ = sender.send(Err(rpc_err));
+                let _ = pending_req.tx.send(Err(rpc_err));
             } else {
                 let result = obj.get("result").cloned().unwrap_or(Value::Null);
-                let _ = sender.send(Ok(result));
+                if pending_req.emit_steer_boundary_on_ok {
+                    let parent_active = active_turn.lock().await.is_some();
+                    if parent_active {
+                        let _ = event_tx.send(AcpEvent::SteerBoundary).await;
+                    }
+                }
+                let _ = pending_req.tx.send(Ok(result));
             }
         }
         (None, None) => {
@@ -2889,8 +2905,8 @@ async fn fail_all_pending(
         let mut map = pending.lock().await;
         std::mem::take(&mut *map).into_values().collect()
     };
-    for tx in drained {
-        let _ = tx.send(Err(AcpJsonRpcError {
+    for pending_req in drained {
+        let _ = pending_req.tx.send(Err(AcpJsonRpcError {
             code: ERR_STREAM_CLOSED,
             message: message.clone(),
             data: None,

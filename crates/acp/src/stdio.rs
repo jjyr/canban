@@ -55,6 +55,15 @@ struct ActivePromptSlot {
     current_seq: u64,
     /// Sequence number of an in-flight candidate steer awaiting server acceptance, if any.
     pending_steer_seq: Option<u64>,
+    /// JSON-RPC request ID of the in-flight candidate steer awaiting stdout boundary emission.
+    /// Cleared atomically by `run_reader` when either `SteerBoundary` is emitted at wire
+    /// acceptance or the steer candidate is rejected with a JSON-RPC error.
+    pending_steer_id: Option<AcpJsonRpcId>,
+    /// Maps in-flight `session/prompt` JSON-RPC request IDs to their baton sequence numbers
+    /// so `run_reader` can emit `AcpEvent::SteerBoundary` strictly in stdout FIFO order.
+    prompt_ids: BTreeMap<AcpJsonRpcId, u64>,
+    /// Highest prompt `seq` whose terminal JSON-RPC response was already read by `run_reader`.
+    reader_retired_seq: u64,
     /// Highest prompt `seq` retired while superseded or awaiting baton handoff.
     retired_seq: u64,
     /// True once P1 was queued to `outbound_tx` so fast `duplex` updates count as P1 activity.
@@ -180,6 +189,7 @@ impl Drop for PendingSteerGuard {
             && slot.pending_steer_seq == Some(self.steer_seq)
         {
             slot.pending_steer_seq = None;
+            slot.pending_steer_id = None;
             let _ = slot.baton_tx.send(None);
             bump_state(&slot.state_tx);
         }
@@ -200,7 +210,6 @@ where
     next_turn_token: AtomicU64,
     supports_prompt_steer: bool,
     outbound_tx: mpsc::Sender<Vec<u8>>,
-    event_tx: mpsc::Sender<AcpEvent>,
     pending: Arc<Mutex<PendingMap>>,
     active_prompt: Arc<StdMutex<Option<ActivePromptSlot>>>,
     stream_closed: Arc<AtomicBool>,
@@ -274,14 +283,13 @@ where
 
         let reader_pending = Arc::clone(&pending);
         let reader_outbound = outbound_tx.clone();
-        let reader_event_tx = event_tx.clone();
         let reader_active_prompt = Arc::clone(&active_prompt);
         let reader_stream_closed = Arc::clone(&stream_closed);
         let reader_task = tokio::spawn(run_reader(
             reader,
             reader_pending,
             reader_outbound,
-            reader_event_tx,
+            event_tx,
             reader_active_prompt,
             reader_stream_closed,
         ));
@@ -291,7 +299,6 @@ where
             next_turn_token: AtomicU64::new(1),
             supports_prompt_steer,
             outbound_tx,
-            event_tx,
             pending,
             active_prompt,
             stream_closed,
@@ -399,6 +406,9 @@ where
                 session_id: params.session_id.clone(),
                 current_seq: 1,
                 pending_steer_seq: None,
+                pending_steer_id: None,
+                prompt_ids: BTreeMap::new(),
+                reader_retired_seq: 0,
                 retired_seq: 0,
                 p1_sent: false,
                 p1_frame_sig: None,
@@ -436,6 +446,7 @@ where
                 {
                     slot.p1_sent = true;
                     slot.p1_frame_sig = Some(frame1_sig);
+                    slot.prompt_ids.insert(id1.clone(), 1);
                 }
             }
             if self.outbound_tx.send(frame1).await.is_err() {
@@ -679,7 +690,7 @@ where
                         params.session_id
                     );
                 }
-                if slot.closed {
+                if slot.closed || slot.reader_retired_seq >= slot.current_seq {
                     bail!("active ACP prompt already settled before native prompt steer");
                 }
                 if slot.cancelled {
@@ -705,16 +716,12 @@ where
             encode_jsonrpc_request(&id2, "session/prompt", serde_json::to_value(prompt_params)?)?;
         let (tx2, mut rx2) = oneshot::channel();
 
-        // Reserve outbound and event-channel capacity BEFORE taking `active_prompt` lock so
-        // emitting `SteerBoundary` + `frame2` cannot fail or block after `pending_steer_seq`
-        // is published, and `SteerBoundary` is strictly ordered ahead of every post-steer frame.
+        // Reserve outbound capacity BEFORE taking `active_prompt` lock so sending `frame2`
+        // cannot fail or block after `pending_steer_seq` is published. `AcpEvent::SteerBoundary`
+        // is emitted strictly from `run_reader` at the stdout wire acceptance boundary.
         let permit = self.outbound_tx.reserve().await.map_err(|_| {
             anyhow::anyhow!("ACP outbound writer closed before sending steer prompt")
         })?;
-        let event_permit =
-            self.event_tx.reserve().await.map_err(|_| {
-                anyhow::anyhow!("ACP event channel closed before sending steer prompt")
-            })?;
 
         {
             let mut map = self.pending.lock().await;
@@ -729,14 +736,16 @@ where
                         && slot.session_id == params.session_id
                         && !slot.closed
                         && !slot.cancelled
+                        && slot.reader_retired_seq < slot.current_seq
                 });
             if valid {
                 let slot = guard.as_mut().expect("verified active prompt slot");
                 let prev_seq = slot.current_seq;
                 let new_seq = prev_seq + 1;
                 slot.pending_steer_seq = Some(new_seq);
+                slot.pending_steer_id = Some(id2.clone());
+                slot.prompt_ids.insert(id2.clone(), new_seq);
                 let state_rx = slot.state_tx.subscribe();
-                event_permit.send(AcpEvent::SteerBoundary);
                 permit.send(frame2);
                 Some((prev_seq, new_seq, state_rx))
             } else {
@@ -775,6 +784,7 @@ where
                             {
                                 slot.current_seq = new_seq;
                                 slot.pending_steer_seq = None;
+                                slot.pending_steer_id = None;
                                 let _ = slot.baton_tx.send(Some((new_seq, ready_rx)));
                                 bump_state(&slot.state_tx);
                             }
@@ -798,10 +808,12 @@ where
                                     let _ = ready_tx.send(Err(rpc_err.clone()));
                                     slot.current_seq = new_seq;
                                     slot.pending_steer_seq = None;
+                                    slot.pending_steer_id = None;
                                     let _ = slot.baton_tx.send(Some((new_seq, ready_rx)));
                                 } else {
                                     if slot.pending_steer_seq == Some(new_seq) {
                                         slot.pending_steer_seq = None;
+                                        slot.pending_steer_id = None;
                                     }
                                     let _ = slot.baton_tx.send(None);
                                 }
@@ -820,6 +832,7 @@ where
                             {
                                 if slot.pending_steer_seq == Some(new_seq) {
                                     slot.pending_steer_seq = None;
+                                    slot.pending_steer_id = None;
                                 }
                                 let _ = slot.baton_tx.send(None);
                                 bump_state(&slot.state_tx);
@@ -845,6 +858,7 @@ where
                         // and return Err so native steer is not reported as succeeded.
                         slot.current_seq = new_seq;
                         slot.pending_steer_seq = None;
+                        slot.pending_steer_id = None;
                         let _ = slot.baton_tx.send(Some((new_seq, rx2)));
                         bump_state(&slot.state_tx);
                         pending_guard.disarm();
@@ -853,6 +867,7 @@ where
                     if slot.retired_seq >= prev_seq {
                         slot.current_seq = new_seq;
                         slot.pending_steer_seq = None;
+                        slot.pending_steer_id = None;
                         let _ = slot.baton_tx.send(Some((new_seq, rx2)));
                         bump_state(&slot.state_tx);
                         pending_guard.disarm();
@@ -861,6 +876,7 @@ where
                     if slot.closed || stream_dead || changed.is_err() {
                         if slot.pending_steer_seq == Some(new_seq) {
                             slot.pending_steer_seq = None;
+                            slot.pending_steer_id = None;
                         }
                         let _ = slot.baton_tx.send(None);
                         pending_guard.disarm();
@@ -1283,7 +1299,46 @@ async fn handle_raw_line(
                     .await;
                 return;
             };
-            if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
+            let err_val = obj.get("error").filter(|v| !v.is_null());
+            let is_err = err_val.is_some();
+            // Emit `AcpEvent::SteerBoundary` strictly from `run_reader` in stdout FIFO order
+            // when an in-flight steer candidate is accepted (either the retired pre-steer prompt
+            // settles ahead of P2's updates, or P2 itself completes `Ok` first). Never emit on
+            // candidate steer rejection (e.g. `-32603`), and drop `active_prompt` lock before
+            // awaiting `event_tx.send(...)`.
+            let should_emit_boundary = {
+                let mut guard = active_prompt.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(slot) = guard.as_mut()
+                    && let Some(resp_seq) = slot.prompt_ids.remove(&id)
+                {
+                    let matches_pending_steer_id = slot.pending_steer_id.as_ref() == Some(&id);
+                    if matches_pending_steer_id && is_err {
+                        slot.pending_steer_id = None;
+                        false
+                    } else {
+                        if resp_seq <= slot.current_seq || !is_err {
+                            slot.reader_retired_seq = slot.reader_retired_seq.max(resp_seq);
+                        }
+                        if let Some(steer_seq) = slot.pending_steer_seq
+                            && slot.pending_steer_id.is_some()
+                            && !slot.cancelled
+                            && !slot.closed
+                            && (resp_seq < steer_seq || (!is_err && matches_pending_steer_id))
+                        {
+                            slot.pending_steer_id = None;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+            };
+            if should_emit_boundary {
+                let _ = event_tx.send(AcpEvent::SteerBoundary).await;
+            }
+            if let Some(err_val) = err_val {
                 let rpc_err = serde_json::from_value::<AcpJsonRpcError>(err_val.clone())
                     .unwrap_or_else(|_| AcpJsonRpcError {
                         code: -32603,

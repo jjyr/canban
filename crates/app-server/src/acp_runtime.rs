@@ -396,6 +396,17 @@ struct ActiveTurnPumpState {
     pending_steer_rotate: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleResumeMode {
+    /// Return to `PumpMode::Idle` and allow unsolicited idle output (normal `Completed` turn).
+    NormalIdle,
+    /// Return to `PumpMode::Idle` so unexpected EOF is still observed, but suppress unsolicited
+    /// idle message creation until the next turn attaches (after explicit `chat.cancel`, BUG-P3).
+    SuppressedAfterCancel,
+    /// Stay in `PumpMode::Parked` across a cancel-then-steer handoff (zero Idle gap).
+    StayParked,
+}
+
 enum AcpPumpCmd {
     /// Drain all currently buffered ACP events under the current pump mode, transition into
     /// `PumpMode::Parked` so no further Idle events are read until `AttachTurn` (or eviction),
@@ -412,11 +423,10 @@ enum AcpPumpCmd {
     },
     /// Drain all trailing buffered events belonging to the active turn, notify `flushed_tx`
     /// (`true` if session is still alive, `false` if `Closed` was observed), and pause reading
-    /// new events until `resume_rx` resolves with `true` (enter `PumpMode::Idle`) or `false`
-    /// (stay in `PumpMode::Parked` for a pending steer handoff with zero `Idle` window).
+    /// new events until `resume_rx` resolves with the target [`IdleResumeMode`].
     EndTurnAndPark {
         flushed_tx: tokio::sync::oneshot::Sender<bool>,
-        resume_rx: tokio::sync::oneshot::Receiver<bool>,
+        resume_rx: tokio::sync::oneshot::Receiver<IdleResumeMode>,
     },
     /// Return a `Parked` (or pre-prompt cancelled) persistent pump back to `PumpMode::Idle` so
     /// unsolicited idle updates and unexpected idle EOFs continue to be observed.
@@ -441,6 +451,147 @@ fn is_tool_call_in_progress(status: &str) -> bool {
         status.trim().to_ascii_lowercase().as_str(),
         "running" | "in_progress" | "pending" | "waiting_permission"
     )
+}
+
+fn is_terminal_tool_call_status(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed" | "failed" | "error" | "cancelled" | "canceled" | "interrupted"
+    )
+}
+
+/// Extracts readable tool output from standard ACP v1 `tool_call` / `tool_call_update`
+/// `content` entries (`type: "content"` text/resource blocks and `type: "diff"`
+/// `path`/`oldText`/`newText` blocks) when `rawOutput`/`output` is omitted.
+fn extract_acp_tool_call_content_output(update: &Value) -> Option<Value> {
+    fn format_entry(entry: &Value, sections: &mut Vec<String>) {
+        if let Some(s) = entry.as_str() {
+            if !s.is_empty() {
+                sections.push(s.to_owned());
+            }
+            return;
+        }
+        let Some(obj) = entry.as_object() else {
+            return;
+        };
+        let entry_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        match entry_type {
+            "diff" => {
+                let path = obj
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let old_text = obj
+                    .get("oldText")
+                    .or_else(|| obj.get("old_text"))
+                    .and_then(Value::as_str);
+                let new_text = obj
+                    .get("newText")
+                    .or_else(|| obj.get("new_text"))
+                    .and_then(Value::as_str);
+                let mut diff_lines = Vec::new();
+                if let Some(p) = path {
+                    diff_lines.push(format!("--- {p}"));
+                }
+                if let Some(old) = old_text
+                    && !old.is_empty()
+                {
+                    for line in old.lines() {
+                        diff_lines.push(format!("- {line}"));
+                    }
+                }
+                if let Some(new) = new_text
+                    && !new.is_empty()
+                {
+                    for line in new.lines() {
+                        diff_lines.push(format!("+ {line}"));
+                    }
+                }
+                if !diff_lines.is_empty() {
+                    sections.push(diff_lines.join("\n"));
+                }
+            }
+            "content" => {
+                if let Some(inner) = obj.get("content") {
+                    format_entry(inner, sections);
+                } else if let Some(t) = obj.get("text").and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    sections.push(t.to_owned());
+                }
+            }
+            "resource" => {
+                if let Some(res) = obj.get("resource") {
+                    if let Some(t) = res.get("text").and_then(Value::as_str)
+                        && !t.is_empty()
+                    {
+                        sections.push(t.to_owned());
+                    } else if let Some(uri) = res.get("uri").and_then(Value::as_str)
+                        && !uri.is_empty()
+                    {
+                        sections.push(uri.to_owned());
+                    }
+                }
+            }
+            _ => {
+                if let Some(t) = obj.get("text").and_then(Value::as_str)
+                    && !t.is_empty()
+                {
+                    sections.push(t.to_owned());
+                } else if let Some(inner) = obj.get("content") {
+                    format_entry(inner, sections);
+                }
+            }
+        }
+    }
+
+    let content = update.get("content")?;
+    if content.is_null() {
+        return None;
+    }
+    let mut sections = Vec::new();
+    match content {
+        Value::Array(items) => {
+            for item in items {
+                format_entry(item, &mut sections);
+            }
+        }
+        other => format_entry(other, &mut sections),
+    }
+    if sections.is_empty() {
+        None
+    } else {
+        Some(Value::String(sections.join("\n")))
+    }
+}
+
+fn merge_tool_call_output(
+    existing: &mut Option<Value>,
+    incoming: Option<Value>,
+    from_content_array: bool,
+) {
+    let Some(next_val) = incoming else {
+        return;
+    };
+    if from_content_array
+        && let Some(Value::String(prev)) = existing.as_mut()
+        && let Value::String(next) = &next_val
+    {
+        if next.is_empty() || prev.contains(next.as_str()) {
+            return;
+        }
+        if next.contains(prev.as_str()) {
+            *prev = next.clone();
+            return;
+        }
+        if !prev.is_empty() {
+            prev.push('\n');
+        }
+        prev.push_str(next);
+        return;
+    }
+    *existing = Some(next_val);
 }
 
 fn message_has_running_tool_call(msg: &ChatMessage) -> bool {
@@ -683,6 +834,7 @@ pub(crate) struct PreparedAcpTurn {
 #[derive(Clone, Debug)]
 struct ActiveTurnContext {
     assistant_msg_id: String,
+    trigger_message_id: Option<String>,
     bot_id: Option<String>,
     delegation_chain: Vec<String>,
     workflow_run_id: Option<String>,
@@ -1128,6 +1280,7 @@ impl AcpRuntime {
             thread_id.to_owned(),
             ActiveTurnContext {
                 assistant_msg_id: String::new(),
+                trigger_message_id: None,
                 bot_id,
                 delegation_chain,
                 workflow_run_id,
@@ -1143,10 +1296,14 @@ impl AcpRuntime {
         &self,
         thread_id: &str,
         assistant_msg_id: &str,
+        trigger_message_id: Option<String>,
         bot_id: Option<String>,
     ) {
         if let Some(ctx) = self.active_turns.lock().unwrap().get_mut(thread_id) {
             ctx.assistant_msg_id = assistant_msg_id.to_owned();
+            if trigger_message_id.is_some() {
+                ctx.trigger_message_id = trigger_message_id;
+            }
             if bot_id.is_some() {
                 ctx.bot_id = bot_id;
             }
@@ -1609,7 +1766,7 @@ fn upsert_subagent_part(
     subagent_id: String,
     role: Option<String>,
     model: Option<String>,
-    status: String,
+    status: Option<String>,
     task: Option<String>,
     latest_activity: Option<String>,
     summary: Option<String>,
@@ -1617,7 +1774,6 @@ fn upsert_subagent_part(
     target_thread_id: Option<String>,
     now_ms: u64,
 ) -> usize {
-    let terminal = is_terminal_subagent_status(&status);
     if let Some((
         idx,
         ChatContentPart::Subagent {
@@ -1644,7 +1800,13 @@ fn upsert_subagent_part(
         if model.is_some() {
             *existing_model = model;
         }
-        *existing_status = status;
+        if let Some(next_status) = status
+            && !(is_terminal_subagent_status(existing_status)
+                && !is_terminal_subagent_status(&next_status))
+        {
+            *existing_status = next_status;
+        }
+        let terminal = is_terminal_subagent_status(existing_status);
         if let Some(t) = task.filter(|s| !s.is_empty()) {
             *existing_task = t;
         }
@@ -1670,6 +1832,8 @@ fn upsert_subagent_part(
         }
         idx
     } else {
+        let initial_status = status.unwrap_or_else(|| "running".to_owned());
+        let terminal = is_terminal_subagent_status(&initial_status);
         let idx = parts.len();
         parts.push(ChatContentPart::Subagent {
             id: subagent_id,
@@ -1677,7 +1841,7 @@ fn upsert_subagent_part(
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "subagent".to_owned()),
             model,
-            status,
+            status: initial_status,
             task: task.unwrap_or_default(),
             latest_activity: latest_activity.as_deref().map(|s| {
                 canban_bots::truncate_bounded_chars(s, canban_bots::MAX_SWARM_ACTIVITY_CHARS)
@@ -1899,6 +2063,9 @@ fn apply_session_update_to_parts_with_options(
                 .rev()
                 .find(|(_, p)| matches!(p, ChatContentPart::Plan { .. }))
             {
+                if *existing == steps {
+                    return None;
+                }
                 *existing = steps;
                 idx
             } else {
@@ -1957,12 +2124,16 @@ fn apply_session_update_to_parts_with_options(
                 extract_str_field(update, &["targetThreadId", "target_thread_id"])
                     .map(str::to_owned);
 
+            let prev_part = parts
+                .iter()
+                .find(|p| matches!(p, ChatContentPart::Subagent { id, .. } if id == &subagent_id))
+                .cloned();
             let part_index = upsert_subagent_part(
                 parts,
                 subagent_id,
                 role,
                 model,
-                status,
+                Some(status),
                 task,
                 latest_activity,
                 summary,
@@ -1970,6 +2141,9 @@ fn apply_session_update_to_parts_with_options(
                 target_thread_id,
                 now_ms,
             );
+            if prev_part.as_ref() == Some(&parts[part_index]) {
+                return None;
+            }
             Some(ChatDeltaPatch::UpsertPart {
                 message_id: msg_id.to_owned(),
                 part_index,
@@ -1991,20 +2165,24 @@ fn apply_session_update_to_parts_with_options(
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
             let name = raw_name.unwrap_or("tool").to_owned();
-            let status = update
+            let raw_status = update
                 .get("status")
                 .and_then(Value::as_str)
-                .unwrap_or("running")
-                .to_owned();
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let status = raw_status.unwrap_or("running").to_owned();
             let arguments = update
                 .get("rawInput")
                 .or_else(|| update.get("arguments"))
                 .cloned()
                 .unwrap_or(Value::Null);
-            let output = update
+            let explicit_output = update
                 .get("rawOutput")
                 .or_else(|| update.get("output"))
+                .filter(|v| !v.is_null())
                 .cloned();
+            let output_from_content = explicit_output.is_none();
+            let output = explicit_output.or_else(|| extract_acp_tool_call_content_output(update));
             let error = update.get("error").and_then(extract_summary_from_value);
 
             // 1. If this tool call belongs to an existing Subagent via `parentToolCallId`,
@@ -2026,10 +2204,17 @@ fn apply_session_update_to_parts_with_options(
             {
                 let detail = extract_step_detail(&arguments, output.as_ref(), error.as_deref());
                 if let Some(existing_step) = steps.iter_mut().find(|s| s.id == call_id) {
+                    let prev_step = existing_step.clone();
+                    let prev_activity = latest_activity.clone();
                     if raw_name.is_some() {
                         existing_step.name = name.clone();
                     }
-                    existing_step.status = status;
+                    if let Some(next_status) = raw_status
+                        && !(is_terminal_tool_call_status(&existing_step.status)
+                            && is_tool_call_in_progress(next_status))
+                    {
+                        existing_step.status = next_status.to_owned();
+                    }
                     if detail.is_some() {
                         existing_step.detail = detail.clone();
                     }
@@ -2044,6 +2229,9 @@ fn apply_session_update_to_parts_with_options(
                         &active_label,
                         canban_bots::MAX_SWARM_ACTIVITY_CHARS,
                     ));
+                    if *existing_step == prev_step && *latest_activity == prev_activity {
+                        return None;
+                    }
                 } else {
                     let active_label = match detail.as_deref() {
                         Some(d) if !d.is_empty() && name != "tool" => format!("{name}: {d}"),
@@ -2125,12 +2313,16 @@ fn apply_session_update_to_parts_with_options(
                         })
                         .map(str::to_owned);
 
+                let prev_part = parts
+                    .iter()
+                    .find(|p| matches!(p, ChatContentPart::Subagent { id, .. } if id == &call_id))
+                    .cloned();
                 let part_index = upsert_subagent_part(
                     parts,
                     call_id,
                     role,
                     model,
-                    status,
+                    raw_status.map(str::to_owned),
                     task,
                     latest_activity,
                     summary,
@@ -2138,6 +2330,9 @@ fn apply_session_update_to_parts_with_options(
                     target_thread_id,
                     now_ms,
                 );
+                if prev_part.as_ref() == Some(&parts[part_index]) {
+                    return None;
+                }
                 return Some(ChatDeltaPatch::UpsertPart {
                     message_id: msg_id.to_owned(),
                     part_index,
@@ -2146,31 +2341,38 @@ fn apply_session_update_to_parts_with_options(
             }
 
             let part_index =
-                if let Some((
-                    idx,
-                    ChatContentPart::ToolCall {
+                if let Some((idx, existing_part)) = parts.iter_mut().enumerate().find(
+                    |(_, p)| matches!(p, ChatContentPart::ToolCall { id, .. } if id == &call_id),
+                ) {
+                    let prev_part = existing_part.clone();
+                    if let ChatContentPart::ToolCall {
                         name: existing_name,
                         arguments: existing_args,
                         status: existing_status,
                         output: existing_out,
                         error: existing_err,
                         ..
-                    },
-                )) = parts.iter_mut().enumerate().find(
-                    |(_, p)| matches!(p, ChatContentPart::ToolCall { id, .. } if id == &call_id),
-                ) {
-                    if name != "tool" {
-                        *existing_name = name;
+                    } = existing_part
+                    {
+                        if name != "tool" {
+                            *existing_name = name;
+                        }
+                        if !arguments.is_null() {
+                            *existing_args = arguments;
+                        }
+                        if let Some(next_status) = raw_status
+                            && !(is_terminal_tool_call_status(existing_status)
+                                && is_tool_call_in_progress(next_status))
+                        {
+                            *existing_status = next_status.to_owned();
+                        }
+                        merge_tool_call_output(existing_out, output, output_from_content);
+                        if error.is_some() {
+                            *existing_err = error;
+                        }
                     }
-                    if !arguments.is_null() {
-                        *existing_args = arguments;
-                    }
-                    *existing_status = status;
-                    if output.is_some() {
-                        *existing_out = output;
-                    }
-                    if error.is_some() {
-                        *existing_err = error;
+                    if *existing_part == prev_part {
+                        return None;
                     }
                     idx
                 } else {
@@ -2225,8 +2427,11 @@ fn apply_session_update_to_parts_with_options(
                 part: parts[part_index].clone(),
             })
         }
-        _ => {
-            // Best-effort fallback for plain text updates without an explicit `sessionUpdate` tag.
+        "" => {
+            // Best-effort fallback ONLY for plain text updates without an explicit
+            // `sessionUpdate` / `type` tag. Non-text ACP v1 frames (`usage_update`,
+            // `user_message_chunk`, `session_info_update`, etc.) must NEVER leak top-level
+            // `"text"` into assistant `ChatContentPart::Text`.
             if let Some(text_chunk) = update.get("text").and_then(Value::as_str)
                 && !text_chunk.is_empty()
             {
@@ -2248,6 +2453,7 @@ fn apply_session_update_to_parts_with_options(
             }
             None
         }
+        _ => None,
     }
 }
 
@@ -3387,6 +3593,7 @@ impl AppServer {
         self.acp_runtime.bind_active_turn_message(
             &canonical_tid,
             &assistant_msg_id,
+            req.trigger_message_id.clone(),
             bot_opt.as_ref().map(|b| b.id.clone()),
         );
         if let Some(hook) = inherited_hooks.delegation {
@@ -3617,6 +3824,7 @@ impl AppServer {
             self.acp_runtime.bind_active_turn_message(
                 &canonical_tid,
                 &assistant_msg_id,
+                req.trigger_message_id.clone(),
                 bot_opt.as_ref().map(|b| b.id.clone()),
             );
             if let (Some(wf_run_id), Some(wf_step_key)) =
@@ -5362,9 +5570,17 @@ impl AppServer {
                 );
             }
 
-            // Resume pump in `PumpMode::Idle` (`true`) OR keep in `PumpMode::Parked` (`false`)
-            // when a steer is pending so zero `Idle` window / ghost `async_msg_id` can occur!
-            let _ = resume_tx.send(!keep_parked);
+            // Resume pump in `PumpMode::Idle` (suppressing post-cancel trailing frames when
+            // `was_cancelled == true` so late abort chunks never spawn ghost async messages,
+            // BUG-P3) OR keep in `PumpMode::Parked` when a steer is pending!
+            let resume_mode = if keep_parked {
+                IdleResumeMode::StayParked
+            } else if was_cancelled {
+                IdleResumeMode::SuppressedAfterCancel
+            } else {
+                IdleResumeMode::NormalIdle
+            };
+            let _ = resume_tx.send(resume_mode);
             if let Some(tx) = cancel_settle_tx {
                 let _ = tx.send(true);
             }
@@ -5474,6 +5690,7 @@ impl AppServer {
         let mut stop_rx = self.stop_receiver();
         tokio::spawn(async move {
             let mut mode = initial_mode;
+            let mut suppress_unsolicited_idle = false;
             let mut idle_thread = thread;
             let mut idle_acp_session_id = acp_session_id;
             let mut idle_bot_id = bot_id;
@@ -5515,6 +5732,7 @@ impl AppServer {
                                 while let Some(ev) = session.try_next_event() {
                                     if let Some(reason) = server.process_pump_event(
                                         &mut mode,
+                                        suppress_unsolicited_idle,
                                         &idle_thread,
                                         &idle_acp_session_id,
                                         backend_kind,
@@ -5548,6 +5766,7 @@ impl AppServer {
                                 idle_acp_session_id = state.acp_session_id.clone();
                                 idle_bot_id = state.bot_id.clone();
                                 idle_source_trust = state.source_trust;
+                                suppress_unsolicited_idle = false;
                                 mode = PumpMode::ActiveTurn(state);
                                 let _ = ack_tx.send(());
                             }
@@ -5567,6 +5786,7 @@ impl AppServer {
                                         other => {
                                             let _ = server.process_pump_event(
                                                 &mut mode,
+                                                false,
                                                 &idle_thread,
                                                 &idle_acp_session_id,
                                                 backend_kind,
@@ -5592,7 +5812,7 @@ impl AppServer {
                                 }
                                 mode = PumpMode::Parked;
                                 let _ = flushed_tx.send(closed_err.is_none());
-                                let resume_to_idle = tokio::select! {
+                                let resume_mode = tokio::select! {
                                     biased;
                                     _ = session_cancel.cancelled() => {
                                         break;
@@ -5607,9 +5827,9 @@ impl AppServer {
                                             }
                                             break;
                                         }
-                                        false
+                                        IdleResumeMode::StayParked
                                     }
-                                    r = resume_rx => matches!(r, Ok(true)),
+                                    r = resume_rx => r.unwrap_or(IdleResumeMode::StayParked),
                                 };
                                 if let Some(reason) = closed_err {
                                     server.handle_pump_closed(
@@ -5620,8 +5840,16 @@ impl AppServer {
                                     );
                                     break;
                                 }
-                                if resume_to_idle {
-                                    mode = PumpMode::Idle;
+                                match resume_mode {
+                                    IdleResumeMode::NormalIdle => {
+                                        suppress_unsolicited_idle = false;
+                                        mode = PumpMode::Idle;
+                                    }
+                                    IdleResumeMode::SuppressedAfterCancel => {
+                                        suppress_unsolicited_idle = true;
+                                        mode = PumpMode::Idle;
+                                    }
+                                    IdleResumeMode::StayParked => {}
                                 }
                             }
                             AcpPumpCmd::ResumeIdle => {
@@ -5639,6 +5867,7 @@ impl AppServer {
                             Some(event) => {
                                 if let Some(reason) = server.process_pump_event(
                                     &mut mode,
+                                    suppress_unsolicited_idle,
                                     &idle_thread,
                                     &idle_acp_session_id,
                                     backend_kind,
@@ -5679,6 +5908,7 @@ impl AppServer {
     fn process_pump_event(
         &self,
         mode: &mut PumpMode,
+        suppress_unsolicited_idle: bool,
         idle_thread: &ChatThread,
         idle_acp_session_id: &str,
         backend_kind: AcpBackendKind,
@@ -5784,21 +6014,36 @@ impl AppServer {
             PumpMode::Idle => match ev {
                 AcpEvent::SessionUpdate(update) => {
                     if !session_cancel.is_cancelled() {
-                        self.handle_idle_acp_session_update(
-                            &idle_thread.id,
-                            idle_acp_session_id,
-                            backend_kind,
-                            profile_id,
-                            idle_bot_id,
-                            cwd,
-                            flush_async_msg,
-                            &update,
-                        );
+                        if suppress_unsolicited_idle {
+                            // Still record slash-command capability updates, but suppress late
+                            // post-cancel trailing frames from creating ghost async messages.
+                            let _ = self.maybe_record_available_commands(
+                                idle_bot_id,
+                                backend_kind,
+                                Some(cwd),
+                                &update.update,
+                            );
+                        } else {
+                            self.handle_idle_acp_session_update(
+                                &idle_thread.id,
+                                idle_acp_session_id,
+                                backend_kind,
+                                profile_id,
+                                idle_bot_id,
+                                cwd,
+                                flush_async_msg,
+                                &update,
+                            );
+                        }
                     }
                     None
                 }
                 AcpEvent::PermissionRequest(perm_req) => {
                     if session_cancel.is_cancelled() {
+                        return None;
+                    }
+                    if suppress_unsolicited_idle {
+                        self.cancel_permission_responders(vec![Arc::new(perm_req.responder)]);
                         return None;
                     }
                     // If a new user turn is already Starting on this thread/session (including
@@ -5852,6 +6097,7 @@ impl AppServer {
                 }
                 AcpEvent::ProtocolError { message, .. } => {
                     if !session_cancel.is_cancelled()
+                        && !suppress_unsolicited_idle
                         && !message.trim().is_empty()
                         && let Some(async_msg_id) = self.ensure_idle_async_message(
                             &idle_thread.id,
@@ -6323,6 +6569,7 @@ impl AppServer {
             },
             CreatedNewAsync {
                 msg: ChatMessage,
+                shifted_msgs: Vec<ChatMessage>,
                 orch_res: Option<super::orchestration::OrchestrationApplyResult>,
             },
         }
@@ -6446,7 +6693,8 @@ impl AppServer {
                         created_at: now_ms,
                         updated_at: now_ms,
                     };
-                    let (mut msg, _) = db.append_chat_message(&new_msg)?;
+                    let (mut msg, shifted_msgs) =
+                        self.append_idle_chat_message_in_tx(db, thread_id, &new_msg, now_ms)?;
                     let orch_res = if !normalized.is_empty() {
                         let apply_res = super::orchestration::apply_normalized_events_in_tx(
                             db,
@@ -6472,7 +6720,11 @@ impl AppServer {
                         db.update_chat_message(&msg)?;
                         None
                     };
-                    Ok(IdleUpdateDbResult::CreatedNewAsync { msg, orch_res })
+                    Ok(IdleUpdateDbResult::CreatedNewAsync {
+                        msg,
+                        shifted_msgs,
+                        orch_res,
+                    })
                 })
                 .unwrap_or(IdleUpdateDbResult::NoOp)
         };
@@ -6503,7 +6755,11 @@ impl AppServer {
                     }
                 }
             }
-            IdleUpdateDbResult::CreatedNewAsync { msg, orch_res } => {
+            IdleUpdateDbResult::CreatedNewAsync {
+                msg,
+                shifted_msgs,
+                orch_res,
+            } => {
                 if let Some((call_id, canon)) = agy_folded_entry {
                     self.acp_runtime
                         .folded_swarm_tool_calls
@@ -6533,6 +6789,9 @@ impl AppServer {
                     }
                 };
 
+                for shifted in &shifted_msgs {
+                    self.emit_chat_delta(thread_id, shifted);
+                }
                 self.emit_chat_delta(thread_id, &msg);
                 self.emit("chat", None);
                 if let Some(res) = orch_res {
@@ -6567,6 +6826,88 @@ impl AppServer {
                 }
             }
         }
+    }
+
+    /// Appends a new idle async wakeup `ChatMessage` for `thread_id`.
+    ///
+    /// If a newly queued/preparing user turn `(trigger_msg?, assistant_msg)` has already been
+    /// persisted on `thread_id` while `assistant_msg` is still an empty `Streaming` placeholder
+    /// awaiting warm-reuse `FlushAndPark` / `AttachTurn`, inserts `new_msg` atomically BEFORE
+    /// that queued turn — shifting the unstarted tail messages up by `+1` in descending sequence
+    /// order so `async_msg.sequence < new_user.sequence < new_assistant.sequence` strictly holds
+    /// with contiguous sequences and zero gaps (Bug #2).
+    fn append_idle_chat_message_in_tx(
+        &self,
+        db: Db<'_>,
+        thread_id: &str,
+        new_msg: &ChatMessage,
+        now_ms: u64,
+    ) -> Result<(ChatMessage, Vec<ChatMessage>)> {
+        // Strict lock order: `store` (caller) -> `active_turns`.
+        let queued_turn = {
+            let active = self.acp_runtime.active_turns.lock().unwrap();
+            active
+                .get(thread_id)
+                .filter(|ctx| !ctx.assistant_msg_id.is_empty())
+                .map(|ctx| (ctx.assistant_msg_id.clone(), ctx.trigger_message_id.clone()))
+        };
+        if let Some((queued_asst_id, queued_trigger_id)) = queued_turn
+            && let Some(queued_asst) = db.get_chat_message(&queued_asst_id)?
+            && queued_asst.thread_id == thread_id
+            && queued_asst.status == ChatMessageStatus::Streaming
+            && queued_asst.parts.is_empty()
+            && queued_asst.sequence > 0
+        {
+            let mut insert_seq = queued_asst.sequence;
+            if let Some(ref trig_id) = queued_trigger_id
+                && let Some(trig_msg) = db.get_chat_message(trig_id)?
+                && trig_msg.thread_id == thread_id
+                && trig_msg.sequence > 0
+                && trig_msg.sequence < insert_seq
+            {
+                insert_seq = trig_msg.sequence;
+            }
+            let after_seq = insert_seq.checked_sub(1).filter(|&s| s > 0);
+            let tail: Vec<ChatMessage> = db
+                .list_chat_messages_page(thread_id, None, after_seq, 1000)?
+                .into_iter()
+                .filter(|m| m.sequence >= insert_seq)
+                .collect();
+            if !tail.is_empty() {
+                let mut shifted = Vec::with_capacity(tail.len());
+                let mut max_seq = insert_seq;
+                // Shift in strictly descending sequence order to satisfy UNIQUE(thread_id, sequence).
+                for mut m in tail.into_iter().rev() {
+                    m.sequence = m.sequence.saturating_add(1);
+                    // Strictly bump `updated_at` so monotonic client merges (`ReadCache` / UI)
+                    // always adopt the shifted sequence even if a stale RPC receipt arrives late.
+                    m.updated_at = m.updated_at.saturating_add(1).max(now_ms);
+                    max_seq = max_seq.max(m.sequence);
+                    db.conn.execute(
+                        "UPDATE chat_messages SET sequence = ?2, updated_at = ?3 WHERE id = ?1",
+                        rusqlite::params![m.id, m.sequence as i64, m.updated_at as i64],
+                    )?;
+                    shifted.push(m);
+                }
+                let mut positioned = new_msg.clone();
+                positioned.sequence = insert_seq;
+                let (inserted, _) = db.append_chat_message(&positioned)?;
+                db.conn.execute(
+                    "UPDATE chat_threads SET last_sequence = MAX(last_sequence, ?2) WHERE id = ?1",
+                    rusqlite::params![thread_id, max_seq as i64],
+                )?;
+                db.conn.execute(
+                    "UPDATE chat_reads \
+                     SET last_read_sequence = last_read_sequence + 1, \
+                         updated_at = MAX(updated_at, ?3) \
+                     WHERE thread_id = ?1 AND last_read_sequence >= ?2",
+                    rusqlite::params![thread_id, insert_seq as i64, now_ms as i64],
+                )?;
+                return Ok((inserted, shifted));
+            }
+        }
+        let (inserted, _) = db.append_chat_message(new_msg)?;
+        Ok((inserted, Vec::new()))
     }
 
     fn ensure_idle_async_message(
@@ -6628,7 +6969,7 @@ impl AppServer {
             created_at: now_ms,
             updated_at: now_ms,
         };
-        let inserted = self
+        let (inserted, shifted_msgs) = self
             .store
             .lock()
             .unwrap()
@@ -6636,8 +6977,9 @@ impl AppServer {
                 if db.get_chat_thread(thread_id)?.is_none() {
                     return Ok(None);
                 }
-                let (msg, _) = db.append_chat_message(&new_msg)?;
-                Ok(Some(msg))
+                let (msg, shifted) =
+                    self.append_idle_chat_message_in_tx(db, thread_id, &new_msg, now_ms)?;
+                Ok(Some((msg, shifted)))
             })
             .ok()
             .flatten()?;
@@ -6660,6 +7002,9 @@ impl AppServer {
                 false
             }
         };
+        for shifted in &shifted_msgs {
+            self.emit_chat_delta(thread_id, shifted);
+        }
         self.emit_chat_delta(thread_id, &inserted);
         if !still_live {
             self.finalize_async_acp_message(
@@ -8403,6 +8748,7 @@ impl AppServer {
                     thread_id.to_owned(),
                     ActiveTurnContext {
                         assistant_msg_id: String::new(),
+                        trigger_message_id: None,
                         bot_id,
                         delegation_chain: prev
                             .as_ref()
