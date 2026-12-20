@@ -230,10 +230,10 @@ pub fn open_subagent_inspector(
     if !tid.is_empty() && !rid.is_empty() {
         fetch_run_transcript_page(ui, tid.clone(), rid, None, None);
         fetch_nested_runs(ui, tid.clone(), mid, None);
-        let needs_list = orch.swarm_list.with_untracked(|l| {
-            !same_session_thread(&l.thread_id, &tid) || (!l.loaded_once && !l.loading)
-        });
-        if needs_list {
+        let already_loading = orch
+            .swarm_list
+            .with_untracked(|l| same_session_thread(&l.thread_id, &tid) && l.loading);
+        if !already_loading {
             fetch_swarm_list(ui, Some(tid), true);
         }
     }
@@ -431,6 +431,12 @@ pub fn apply_orchestration_delta(
             ..
         } => {
             if swarm_id.is_some_and(|sid| sid != target_sid) {
+                let already_loading = orch.swarm_list.with_untracked(|l| {
+                    same_session_thread(&l.thread_id, &target_tid) && l.loading
+                });
+                if !already_loading {
+                    fetch_swarm_list(ui, Some(target_tid), true);
+                }
                 return;
             }
             if let Some(head) = board_head_seq {
@@ -486,6 +492,13 @@ pub fn apply_orchestration_delta(
                     .with_untracked(|t| t.items.last().map(|i| i.sequence));
                 fetch_run_transcript_page(ui, target_tid.clone(), selected_run, None, after_seq);
                 fetch_nested_runs(ui, target_tid, message_id, None);
+            } else {
+                let already_loading = orch.swarm_list.with_untracked(|l| {
+                    same_session_thread(&l.thread_id, &target_tid) && l.loading
+                });
+                if !already_loading {
+                    fetch_swarm_list(ui, Some(target_tid), true);
+                }
             }
         }
     }
@@ -639,7 +652,6 @@ pub fn fetch_swarm_list(ui: Ui, thread_id: Option<String>, include_completed: bo
         ui,
         orch.swarm_list_gen,
         async move {
-            let mut merged_swarms: BTreeMap<(String, String), SwarmGroupRecord> = BTreeMap::new();
             let thread_res = ui
                 .call_pane_rpc(
                     "swarm.list",
@@ -650,53 +662,64 @@ pub fn fetch_swarm_list(ui: Ui, thread_id: Option<String>, include_completed: bo
                     }),
                 )
                 .await;
-            if let Ok(Ok(resp)) = thread_res.map(serde_json::from_value::<SwarmListRpcResponse>) {
-                for mut sw in resp.swarms {
-                    sw.thread_id = normalize_session_thread_id(&sw.thread_id, &fetch_tid);
-                    if same_session_thread(&sw.thread_id, &fetch_tid) {
-                        upsert_swarm_group(&mut merged_swarms, sw);
+            let swarms = match thread_res.map(serde_json::from_value::<SwarmListRpcResponse>) {
+                Ok(Ok(resp)) => {
+                    let mut merged_swarms: BTreeMap<(String, String), SwarmGroupRecord> =
+                        BTreeMap::new();
+                    for mut sw in resp.swarms {
+                        sw.thread_id = normalize_session_thread_id(&sw.thread_id, &fetch_tid);
+                        if same_session_thread(&sw.thread_id, &fetch_tid) {
+                            upsert_swarm_group(&mut merged_swarms, sw);
+                        }
                     }
+                    let mut list: Vec<SwarmGroupRecord> = merged_swarms.into_values().collect();
+                    list.sort_by(|a, b| {
+                        (!a.status.is_active())
+                            .cmp(&!b.status.is_active())
+                            .then_with(|| b.updated_at.cmp(&a.updated_at))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    Some(list)
                 }
-            }
-            let mut swarms: Vec<SwarmGroupRecord> = merged_swarms.into_values().collect();
-            swarms.sort_by(|a, b| {
-                (!a.status.is_active())
-                    .cmp(&!b.status.is_active())
-                    .then_with(|| b.updated_at.cmp(&a.updated_at))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
+                _ => None,
+            };
 
-            let mut merged_runs: BTreeMap<String, AgentRunRecord> = BTreeMap::new();
             let runs_res = ui
                 .call_pane_rpc(
                     "agent.runs.list",
                     agent_runs_list_params(&fetch_tid, None, None, true),
                 )
                 .await;
-            if let Ok(Ok(resp)) = runs_res.map(serde_json::from_value::<AgentRunsListResponse>) {
-                for mut run in resp.runs {
-                    if run
-                        .swarm_id
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty())
-                    {
-                        continue;
+            let subagent_runs = match runs_res.map(serde_json::from_value::<AgentRunsListResponse>)
+            {
+                Ok(Ok(resp)) => {
+                    let mut merged_runs: BTreeMap<String, AgentRunRecord> = BTreeMap::new();
+                    for mut run in resp.runs {
+                        if run
+                            .swarm_id
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty())
+                        {
+                            continue;
+                        }
+                        run.thread_id = normalize_session_thread_id(&run.thread_id, &fetch_tid);
+                        if same_session_thread(&run.thread_id, &fetch_tid) {
+                            upsert_agent_run(&mut merged_runs, run);
+                        }
                     }
-                    run.thread_id = normalize_session_thread_id(&run.thread_id, &fetch_tid);
-                    if same_session_thread(&run.thread_id, &fetch_tid) {
-                        upsert_agent_run(&mut merged_runs, run);
-                    }
+                    let mut list: Vec<AgentRunRecord> = merged_runs.into_values().collect();
+                    list.sort_by(|a, b| {
+                        b.status
+                            .is_active()
+                            .cmp(&a.status.is_active())
+                            .then_with(|| b.updated_at.cmp(&a.updated_at))
+                            .then_with(|| b.started_at.cmp(&a.started_at))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+                    Some(list)
                 }
-            }
-            let mut subagent_runs: Vec<AgentRunRecord> = merged_runs.into_values().collect();
-            subagent_runs.sort_by(|a, b| {
-                b.status
-                    .is_active()
-                    .cmp(&a.status.is_active())
-                    .then_with(|| b.updated_at.cmp(&a.updated_at))
-                    .then_with(|| b.started_at.cmp(&a.started_at))
-                    .then_with(|| a.id.cmp(&b.id))
-            });
+                _ => None,
+            };
 
             (swarms, subagent_runs)
         },
@@ -704,13 +727,20 @@ pub fn fetch_swarm_list(ui: Ui, thread_id: Option<String>, include_completed: bo
             orch.swarm_list
                 .with_untracked(|d| same_session_thread(&d.thread_id, &guard_tid))
         },
-        move |(swarms, subagent_runs)| {
+        move |(swarms_opt, subagent_runs_opt)| {
+            let both_ok = swarms_opt.is_some() && subagent_runs_opt.is_some();
             orch.swarm_list.update(|d| {
                 d.thread_id = apply_tid;
                 d.loading = false;
-                d.loaded_once = true;
-                d.swarms = swarms;
-                d.subagent_runs = subagent_runs;
+                if let Some(swarms) = swarms_opt {
+                    d.swarms = swarms;
+                }
+                if let Some(subagent_runs) = subagent_runs_opt {
+                    d.subagent_runs = subagent_runs;
+                }
+                if both_ok {
+                    d.loaded_once = true;
+                }
             });
         },
     );

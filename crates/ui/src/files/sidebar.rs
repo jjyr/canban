@@ -128,11 +128,6 @@ pub fn open_tab(ui: Ui, tab: WorkbenchTab) {
             ui.files.workbench_diff_file.set(None);
         }
         if tab == WorkbenchTab::Swarm
-            && ui
-                .chats
-                .orchestration
-                .target
-                .with_untracked(Option::is_none)
             && untracked(|| ui.focused_pane())
                 .chats
                 .orchestration
@@ -662,15 +657,38 @@ pub fn workbench_panel(ui: Ui) -> impl IntoElement {
     let swarm_badge = computed(move || super::workbench_swarm::swarm_tab_badge(ui));
     let active_swarm_session =
         computed(move || super::workbench_swarm::active_session_thread_id(ui));
+    let active_swarm_orch = computed(move || {
+        let tid = active_swarm_session.get()?;
+        ui.snapshot.with(|s| {
+            s.chat_threads
+                .iter()
+                .find(|t| crate::chats::orchestration::same_session_thread(&t.id, &tid))
+                .and_then(|t| t.active_orchestration.clone())
+        })
+    });
+    let synced_swarm_once = stored(false);
     let last_swarm_session = stored(active_swarm_session.get_untracked());
     let last_swarm_sidebar_open = stored(ui.files.sidebar_open.get_untracked());
+    let last_swarm_orch = stored(active_swarm_orch.get_untracked());
     effect(move || {
         let next_session = active_swarm_session.get();
         let is_open = ui.files.sidebar_open.get();
+        let next_orch = active_swarm_orch.get();
+        let first_sync = !synced_swarm_once.replace(true);
         let prev_session = last_swarm_session.replace(next_session.clone());
         let prev_open = last_swarm_sidebar_open.replace(is_open);
-        if prev_session != next_session || (!prev_open && is_open) {
-            super::workbench_swarm::sync_swarm_session_untracked(ui, next_session.as_deref());
+        let prev_orch = last_swarm_orch.replace(next_orch.clone());
+        let orch_changed = prev_orch != next_orch;
+        if first_sync
+            || prev_session != next_session
+            || (!prev_open && is_open)
+            || (is_open && orch_changed)
+        {
+            super::workbench_swarm::sync_swarm_session_untracked(
+                ui,
+                next_session.as_deref(),
+                orch_changed,
+            );
         }
     });
     effect(move || {

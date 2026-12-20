@@ -1102,14 +1102,44 @@ pub(crate) fn lookup_inline_pending_action(
 // Strictly Session-Scoped Workbench Orchestration Projection (AGY + Codex + ...)
 // ---------------------------------------------------------------------------
 
-/// Host-aware exact session thread equality. Never matches across hosts or empty IDs.
-pub fn same_session_thread(a: &str, b: &str) -> bool {
-    let a = a.trim();
-    let b = b.trim();
-    if a.is_empty() || b.is_empty() {
-        return false;
+fn canonicalize_session_thread_parts(raw: &str) -> Option<(&str, &str)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    pending_action_matches_thread(a, b)
+    let (host, bare) = match canban_types::split_qualified_host_id(trimmed) {
+        Some((h, b)) => {
+            let h = h.trim();
+            let norm_host = if h.is_empty() || h == "local" {
+                "local"
+            } else {
+                h
+            };
+            (norm_host, b.trim())
+        }
+        None => ("local", trimmed),
+    };
+    if bare.is_empty() {
+        return None;
+    }
+    let canonical_bare = match bare {
+        "thread:main" | "thread:bot:chief" => "thread:bot:main",
+        other => other,
+    };
+    Some((host, canonical_bare))
+}
+
+/// Host-aware exact session thread equality. Normalizes `host::local::` ↔ bare local IDs
+/// and main-thread aliases (`thread:main` / `thread:bot:chief` ↔ `thread:bot:main`),
+/// while never matching across distinct remote hosts or empty IDs.
+pub fn same_session_thread(a: &str, b: &str) -> bool {
+    match (
+        canonicalize_session_thread_parts(a),
+        canonicalize_session_thread_parts(b),
+    ) {
+        (Some((ha, ba)), Some((hb, bb))) => ha == hb && ba == bb,
+        _ => false,
+    }
 }
 
 /// Resolve the single active session thread ID across Task / Conversation / Bot:

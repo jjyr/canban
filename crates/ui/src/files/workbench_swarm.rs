@@ -113,9 +113,10 @@ fn auto_select_session_target_untracked(ui: Ui, pane: Ui, active_tid: &str) -> b
 }
 
 /// Synchronize orchestration target & thread-scoped list whenever `active_session_thread_id`
-/// changes or the right Workbench opens. Immediately clears any target belonging to a different
-/// session so no stale cross-thread swarm or subagent lingers.
-pub(super) fn sync_swarm_session_untracked(ui: Ui, active_tid: Option<&str>) {
+/// changes, the right Workbench mounts/opens, or `active_orchestration` updates mid-session.
+/// Immediately clears any target belonging to a different session so no stale cross-thread
+/// swarm or subagent lingers.
+pub(super) fn sync_swarm_session_untracked(ui: Ui, active_tid: Option<&str>, force_refresh: bool) {
     let pane = untracked(|| ui.focused_pane());
     let orch = pane.chats.orchestration;
     if orch
@@ -141,7 +142,7 @@ pub(super) fn sync_swarm_session_untracked(ui: Ui, active_tid: Option<&str>) {
         && let Some(tid) = active_tid
         && orch
             .swarm_list
-            .with_untracked(|l| !l.loaded_once && !l.loading)
+            .with_untracked(|l| !l.loading && (force_refresh || !l.loaded_once))
     {
         fetch_swarm_list(pane, Some(tid.to_owned()), true);
     }
@@ -169,10 +170,10 @@ pub(super) fn ensure_active_swarm_target_untracked(ui: Ui) {
     {
         orch.close();
     }
-    let needs_fetch = orch.swarm_list.with_untracked(|l| {
-        !same_session_thread(&l.thread_id, &active_tid) || (!l.loaded_once && !l.loading)
-    });
-    if needs_fetch {
+    let already_loading = orch
+        .swarm_list
+        .with_untracked(|l| same_session_thread(&l.thread_id, &active_tid) && l.loading);
+    if !already_loading {
         fetch_swarm_list(pane, Some(active_tid.clone()), true);
     }
     if orch.target.with_untracked(Option::is_none) {
@@ -253,21 +254,33 @@ pub(super) fn workbench_swarm(ui: Ui) -> impl IntoElement {
         same_session_thread(target.thread_id(), &tid).then_some(target)
     });
 
-    // Refresh current-session swarms & standalone subagent runs whenever the Swarm tab is open.
+    // Refresh current-session swarms & standalone subagent runs whenever the Swarm tab opens
+    // or the active session changes while the Swarm tab is open (unless already loading).
+    let last_open_swarm_tid = stored(Option::<String>::None);
     effect(move || {
         let is_swarm_tab = ui.files.workbench_tab.get() == WorkbenchTab::Swarm;
         let is_open = ui.files.sidebar_open.get();
         let cur_tid = active_tid.get();
         if is_swarm_tab && is_open {
             let pane = ui.focused_pane();
+            let prev_tid = last_open_swarm_tid.replace(cur_tid.clone());
             if let Some(tid) = cur_tid {
-                let already_loaded = pane.chats.orchestration.swarm_list.with_untracked(|l| {
-                    same_session_thread(&l.thread_id, &tid) && (l.loaded_once || l.loading)
+                let opened_or_changed = prev_tid
+                    .as_deref()
+                    .is_none_or(|p| !same_session_thread(p, &tid));
+                let should_fetch = pane.chats.orchestration.swarm_list.with_untracked(|l| {
+                    if same_session_thread(&l.thread_id, &tid) {
+                        !l.loading && (opened_or_changed || !l.loaded_once)
+                    } else {
+                        true
+                    }
                 });
-                if !already_loaded {
+                if should_fetch {
                     fetch_swarm_list(pane, Some(tid), true);
                 }
             }
+        } else {
+            last_open_swarm_tid.replace(None);
         }
     });
 
@@ -327,6 +340,16 @@ pub(super) fn workbench_swarm(ui: Ui) -> impl IntoElement {
                 .with(|l| collect_session_orchestration_entries(s, cur_tid.as_deref(), l))
         })
     });
+    let session_loading = computed(move || {
+        let pane = ui.focused_pane();
+        let Some(cur_tid) = active_tid.get() else {
+            return false;
+        };
+        pane.chats
+            .orchestration
+            .swarm_list
+            .with(|l| l.loading && same_session_thread(&l.thread_id, &cur_tid))
+    });
 
     view()
         .flex_1()
@@ -344,13 +367,18 @@ pub(super) fn workbench_swarm(ui: Ui) -> impl IntoElement {
             let list = session_entries.get();
             let pane = ui.focused_pane();
             let content = if list.is_empty() {
+                let empty_label = if session_loading.get() {
+                    "Loading…"
+                } else {
+                    "No swarm in this session"
+                };
                 view()
                     .flex_1()
                     .w_full()
                     .items_center()
                     .justify_center()
                     .p_5()
-                    .child(muted("No swarm in this session").text_size(px(12.5)))
+                    .child(muted(empty_label).text_size(px(12.5)))
                     .into_element()
             } else {
                 let mut col = view().flex_1().w_full().min_w(px(0.)).flex_col();

@@ -196,22 +196,13 @@ pub(crate) fn render_swarm_overflow_menu_button(ui: Ui, has_target: bool) -> imp
         .accessibility_label("Swarm actions")
         .tooltip(hint_tooltip("Swarm actions"))
         .on_press(move || {
-            let pinned = ui.files.swarm_pinned.get_untracked();
-            let mut items = vec![
-                MenuItem::new(if pinned { "Unpin Tab" } else { "Pin Tab" }).on_select(move || {
-                    ui.files.swarm_pinned.update(|p| *p = !*p);
-                }),
-            ];
-            if !pinned {
-                items.push(MenuItem::separator());
-                items.push(MenuItem::new("Close").on_select(move || {
-                    if has_target {
-                        close_inspector(ui);
-                    } else {
-                        crate::files::sidebar::close(ui);
-                    }
-                }));
-            }
+            let items = vec![MenuItem::new("Close").on_select(move || {
+                if has_target {
+                    close_inspector(ui);
+                } else {
+                    crate::files::sidebar::close(ui);
+                }
+            })];
             ui.spawn(async move {
                 if let Some(bounds) = btn_ref.measure().await {
                     popup_menu_at(
@@ -227,39 +218,6 @@ pub(crate) fn render_swarm_overflow_menu_button(ui: Ui, has_target: bool) -> imp
                 .text_size(px(12.))
                 .font_weight(FontWeight::BOLD)
                 .text_color(MUTED),
-        )
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn render_pin_toggle(ui: Ui) -> impl IntoElement {
-    let pinned = ui.files.swarm_pinned;
-    press_target()
-        .h(px(20.))
-        .px_1p5()
-        .rounded(px(4.))
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .flex_shrink_0()
-        .bg(move || if pinned.get() { SELECTED } else { CLEAR })
-        .hover(|s| s.bg(INSET))
-        .focus(|s| s.border_1().border_color(ACCENT))
-        .accessibility_label("Pin Swarm tab")
-        .tooltip(hint_tooltip(move || {
-            if pinned.get() {
-                "Unpin Swarm tab"
-            } else {
-                "Pin Swarm tab"
-            }
-        }))
-        .on_press(move || {
-            pinned.update(|p| *p = !*p);
-        })
-        .child(
-            text(move || if pinned.get() { "Pinned" } else { "Pin" })
-                .text_size(px(10.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || if pinned.get() { ACCENT } else { MUTED }),
         )
 }
 
@@ -932,25 +890,18 @@ fn render_subagent_inspector(ui: Ui, thread_id: String, run_id: String, role: St
             }
         }))
         .child(
-            view()
-                .flex_row()
+            press_target()
+                .w(px(20.))
+                .h(px(20.))
+                .rounded(px(4.))
                 .items_center()
-                .gap_1()
+                .justify_center()
                 .flex_shrink_0()
-                .child(render_pin_toggle(ui))
-                .child(
-                    press_target()
-                        .w(px(20.))
-                        .h(px(20.))
-                        .rounded(px(4.))
-                        .items_center()
-                        .justify_center()
-                        .hover(|s| s.bg(INSET))
-                        .focus(|s| s.border_1().border_color(ACCENT))
-                        .accessibility_label("Close Inspector")
-                        .on_press(move || close_inspector(ui))
-                        .child(icon_tinted(Icon::Close, MUTED).w(px(12.)).h(px(12.))),
-                ),
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .accessibility_label("Close Inspector")
+                .on_press(move || close_inspector(ui))
+                .child(icon_tinted(Icon::Close, MUTED).w(px(12.)).h(px(12.))),
         );
 
     view()
