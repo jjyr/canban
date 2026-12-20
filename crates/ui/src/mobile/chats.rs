@@ -513,48 +513,7 @@ fn streaming_phase_label(
         .rev()
         .find(|m| m.status == ChatMessageStatus::Streaming)
     {
-        let active_subagent = msg.parts.iter().rev().find_map(|part| match part {
-            ChatContentPart::Subagent { role, status, .. }
-                if !crate::chats::state::is_subagent_terminal(status) =>
-            {
-                let name = normalize_inline_text(role);
-                Some(if name.is_empty() {
-                    "Running subagent…".to_owned()
-                } else {
-                    format!("Running {name}…")
-                })
-            }
-            _ => None,
-        });
-        match msg.parts.last() {
-            Some(ChatContentPart::Subagent { role, status, .. })
-                if !crate::chats::state::is_subagent_terminal(status) =>
-            {
-                let name = normalize_inline_text(role);
-                return if name.is_empty() {
-                    "Running subagent…".to_owned()
-                } else {
-                    format!("Running {name}…")
-                };
-            }
-            Some(ChatContentPart::ToolCall { name, .. }) => {
-                let normalized = normalize_inline_text(name);
-                if !normalized.is_empty() {
-                    return format!("Running {normalized}…");
-                }
-            }
-            Some(ChatContentPart::Thinking { .. }) => {
-                return active_subagent.unwrap_or_else(|| "Thinking…".to_owned());
-            }
-            Some(ChatContentPart::Text { text }) if !text.trim().is_empty() => {
-                return "Writing…".to_owned();
-            }
-            _ => {
-                if let Some(phase) = active_subagent {
-                    return phase;
-                }
-            }
-        }
+        return crate::chats::state::streaming_phase_for_message(msg);
     }
     "Thinking…".to_owned()
 }
@@ -9896,9 +9855,11 @@ fn render_mobile_message(
     let mut idx = 0usize;
     while idx < msg.parts.len() {
         let part = &msg.parts[idx];
-        if is_mobile_activity_part(part) {
+        if crate::chats::state::is_tool_activity_part(part) {
             let start = idx;
-            while idx < msg.parts.len() && is_mobile_activity_part(&msg.parts[idx]) {
+            while idx < msg.parts.len()
+                && crate::chats::state::is_tool_activity_part(&msg.parts[idx])
+            {
                 idx += 1;
             }
             let slice = &msg.parts[start..idx];
@@ -9906,10 +9867,12 @@ fn render_mobile_message(
                 .iter()
                 .any(|p| matches!(p, ChatContentPart::ToolCall { .. }))
             {
+                let trailing_in_streaming_msg = msg_streaming && idx == msg.parts.len();
                 row = row.child(render_mobile_tool_group(
                     &msg.id,
                     start,
                     slice,
+                    trailing_in_streaming_msg,
                     expanded_tools,
                 ));
                 continue;
@@ -10428,7 +10391,12 @@ fn render_mobile_message(
         idx += 1;
     }
 
-    if !is_user && msg.status == ChatMessageStatus::Streaming {
+    let suppress_streaming_footer = crate::chats::state::is_trailing_tool_group_active(msg)
+        && !matches!(
+            env.active_acp_state,
+            Some(AcpSessionState::WaitingPermission)
+        );
+    if !is_user && msg.status == ChatMessageStatus::Streaming && !suppress_streaming_footer {
         let phase = streaming_phase_label(env.active_acp_state, std::slice::from_ref(msg));
         let elapsed_str = format_mobile_elapsed_short(msg.created_at, now_ms);
         row = row.child(
@@ -11873,33 +11841,11 @@ fn render_mobile_outcome_report(
     block
 }
 
-fn is_mobile_activity_part(part: &ChatContentPart) -> bool {
-    match part {
-        ChatContentPart::ToolCall { name, .. } => !is_mobile_outcome_report_tool(name),
-        ChatContentPart::Thinking { .. } => true,
-        ChatContentPart::Text { text } => text.trim().is_empty(),
-        _ => false,
-    }
-}
-
-fn is_mobile_tool_done(status: &str) -> bool {
-    matches!(
-        status.trim().to_ascii_lowercase().as_str(),
-        "completed" | "done" | "ok" | "succeeded" | "failed" | "error" | "canceled" | "cancelled"
-    )
-}
-
-fn is_mobile_tool_failed(status: &str) -> bool {
-    matches!(
-        status.trim().to_ascii_lowercase().as_str(),
-        "failed" | "error" | "canceled" | "cancelled"
-    )
-}
-
 fn render_mobile_tool_group(
     msg_id: &str,
     start_idx: usize,
     parts: &[ChatContentPart],
+    trailing_in_streaming_msg: bool,
     expanded_tools: Signal<std::collections::BTreeSet<String>>,
 ) -> AnyElement {
     let first_tool_id = parts.iter().find_map(|p| match p {
@@ -11913,49 +11859,10 @@ fn render_mobile_tool_group(
     let k_check = group_key.clone();
     let is_open = computed(move || expanded_tools.with(|set| set.contains(&k_check)));
 
-    let mut tool_count = 0usize;
-    let mut failed_count = 0usize;
-    let mut running_tool: Option<String> = None;
-    let mut single_name = String::new();
-    for part in parts {
-        if let ChatContentPart::ToolCall { name, status, .. } = part {
-            tool_count += 1;
-            let normalized = normalize_inline_text(name);
-            if tool_count == 1 {
-                single_name = normalized.clone();
-            }
-            if !is_mobile_tool_done(status) {
-                running_tool = Some(if normalized.is_empty() {
-                    "tool".to_owned()
-                } else {
-                    normalized
-                });
-            }
-            if is_mobile_tool_failed(status) {
-                failed_count += 1;
-            }
-        }
-    }
-    let is_running = running_tool.is_some();
-    let any_failed = failed_count > 0;
-    let (summary_main, summary_count) = if let Some(active) = &running_tool {
-        let count_suffix = (tool_count > 1).then(|| format!("· {tool_count} tools"));
-        (format!("Running {active}"), count_suffix)
-    } else if tool_count == 1 {
-        let main = if single_name.is_empty() {
-            "Ran 1 tool".to_owned()
-        } else {
-            single_name
-        };
-        (main, None)
-    } else if failed_count > 0 {
-        (
-            format!("Ran {tool_count} tools ({failed_count} failed)"),
-            None,
-        )
-    } else {
-        (format!("Ran {tool_count} tools"), None)
-    };
+    let summary = crate::chats::state::summarize_tool_call_group(parts, trailing_in_streaming_msg);
+    let is_running = summary.is_active;
+    let any_failed = summary.failed_count > 0;
+    let summary_label = summary.label;
 
     let owned_parts: Vec<(usize, ChatContentPart)> = parts
         .iter()
@@ -12006,7 +11913,7 @@ fn render_mobile_tool_group(
         )
     };
     header = header.child(
-        text(summary_main)
+        text(summary_label)
             .text_size(px(12.5))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if is_running { TEXT } else { MUTED })
@@ -12014,15 +11921,6 @@ fn render_mobile_tool_group(
             .min_w(px(0.))
             .truncate(),
     );
-    if let Some(count_text) = summary_count {
-        header = header.child(
-            text(count_text)
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(MUTED)
-                .flex_shrink_0(),
-        );
-    }
     header = header.child(dynamic(move || {
         icon_tinted(
             if is_open.get() {
@@ -12056,12 +11954,30 @@ fn render_mobile_tool_group(
 
     let body: View = if owned_parts.len() == 1
         && let ChatContentPart::ToolCall {
+            name,
             arguments,
+            status,
             output,
             error,
             ..
         } = &owned_parts[0].1
     {
+        let status_indicator: AnyElement = if !crate::chats::state::is_tool_call_done(status) {
+            mobile_live_dot(ACCENT).into_element()
+        } else if crate::chats::state::is_tool_call_failed(status) {
+            icon_tinted(Icon::Close, DANGER)
+                .w(px(12.))
+                .h(px(12.))
+                .flex_shrink_0()
+                .into_element()
+        } else {
+            icon_tinted(Icon::Check, SUCCESS)
+                .w(px(12.))
+                .h(px(12.))
+                .flex_shrink_0()
+                .into_element()
+        };
+        let item_name = normalize_inline_text(name);
         let mut detail = view()
             .w_full()
             .min_w(px(0.))
@@ -12069,8 +11985,36 @@ fn render_mobile_tool_group(
             .pt_1()
             .pl_2p5()
             .border_l(px(1.))
-            .border_color(BORDER)
+            .border_color(if is_running {
+                ACCENT
+            } else if any_failed {
+                DANGER
+            } else {
+                BORDER
+            })
             .gap_1p5();
+        if !item_name.is_empty() {
+            detail = detail.child(
+                view()
+                    .w_full()
+                    .min_w(px(0.))
+                    .overflow_hidden()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(status_indicator)
+                    .child(
+                        text(item_name)
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(TEXT)
+                            .truncate()
+                            .min_w(px(0.))
+                            .flex_1(),
+                    ),
+            );
+        }
         if let Some(args_str) = format_json_mono(arguments) {
             detail = detail.child(
                 text(args_str)
@@ -12204,21 +12148,22 @@ fn render_mobile_tool_group(
                     let item_open =
                         computed(move || expanded_tools.with(|set| set.contains(&i_check)));
                     let toggle_item = item_key.clone();
-                    let status_indicator: AnyElement = if !is_mobile_tool_done(status) {
-                        mobile_live_dot(ACCENT).into_element()
-                    } else if is_mobile_tool_failed(status) {
-                        icon_tinted(Icon::Close, DANGER)
-                            .w(px(12.))
-                            .h(px(12.))
-                            .flex_shrink_0()
-                            .into_element()
-                    } else {
-                        icon_tinted(Icon::Check, SUCCESS)
-                            .w(px(12.))
-                            .h(px(12.))
-                            .flex_shrink_0()
-                            .into_element()
-                    };
+                    let status_indicator: AnyElement =
+                        if !crate::chats::state::is_tool_call_done(status) {
+                            mobile_live_dot(ACCENT).into_element()
+                        } else if crate::chats::state::is_tool_call_failed(status) {
+                            icon_tinted(Icon::Close, DANGER)
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0()
+                                .into_element()
+                        } else {
+                            icon_tinted(Icon::Check, SUCCESS)
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0()
+                                .into_element()
+                        };
                     let item_name = normalize_inline_text(name);
                     let mut item_detail = view()
                         .w_full()

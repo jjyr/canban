@@ -2062,12 +2062,7 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                     .iter()
                     .rev()
                     .find(|msg| msg.status == ChatMessageStatus::Streaming);
-                let active_tool = streaming_msg.is_some_and(|msg| {
-                    matches!(
-                        msg.parts.last(),
-                        Some(ChatContentPart::ToolCall { status, .. }) if !is_tool_done(status)
-                    )
-                });
+                let active_tool = streaming_msg.is_some_and(state::is_trailing_tool_group_active);
                 let phase = ui
                     .snapshot
                     .with(|snap| state::streaming_phase_and_start(snap, &thread_id, msgs));
@@ -2868,9 +2863,9 @@ fn render_message(
     let mut has_body_children = false;
     let mut idx = 0usize;
     while idx < msg.parts.len() {
-        if is_activity_part(&msg.parts[idx]) {
+        if state::is_tool_activity_part(&msg.parts[idx]) {
             let start = idx;
-            while idx < msg.parts.len() && is_activity_part(&msg.parts[idx]) {
+            while idx < msg.parts.len() && state::is_tool_activity_part(&msg.parts[idx]) {
                 idx += 1;
             }
             let slice = &msg.parts[start..idx];
@@ -2878,6 +2873,8 @@ fn render_message(
                 .iter()
                 .any(|p| matches!(p, ChatContentPart::ToolCall { .. }))
             {
+                let trailing_in_streaming_msg =
+                    msg.status == ChatMessageStatus::Streaming && idx == msg.parts.len();
                 let active_started_at = if msg.status == ChatMessageStatus::Streaming {
                     msg.created_at
                 } else {
@@ -2889,6 +2886,7 @@ fn render_message(
                     start,
                     slice,
                     active_started_at,
+                    trailing_in_streaming_msg,
                 ));
                 has_body_children = true;
             } else {
@@ -3159,24 +3157,8 @@ fn render_message(
     }
 }
 
-fn is_tool_done(status: &str) -> bool {
-    matches!(
-        status.trim().to_ascii_lowercase().as_str(),
-        "completed" | "done" | "ok" | "succeeded" | "failed" | "error" | "canceled" | "cancelled"
-    )
-}
-
-fn is_tool_failed(status: &str) -> bool {
-    matches!(
-        status.trim().to_ascii_lowercase().as_str(),
-        "failed" | "error" | "canceled" | "cancelled"
-    )
-}
-
 fn is_outcome_report_tool(name: &str) -> bool {
-    let trimmed = name.trim();
-    trimmed.eq_ignore_ascii_case("canban_report_outcome")
-        || trimmed.to_ascii_lowercase().ends_with("report_outcome")
+    state::is_outcome_report_tool(name)
 }
 
 fn is_collapsible_system_brief(msg: &ChatMessage) -> bool {
@@ -3829,21 +3811,13 @@ fn render_outcome_report(
     block
 }
 
-fn is_activity_part(part: &ChatContentPart) -> bool {
-    match part {
-        ChatContentPart::ToolCall { name, .. } => !is_outcome_report_tool(name),
-        ChatContentPart::Thinking { .. } => true,
-        ChatContentPart::Text { text } => text.trim().is_empty(),
-        _ => false,
-    }
-}
-
 fn render_tool_call_group(
     ui: Ui,
     msg_id: &str,
     start_idx: usize,
     parts: &[ChatContentPart],
     active_started_at: u64,
+    trailing_in_streaming_msg: bool,
 ) -> AnyElement {
     let first_tool_id = parts.iter().find_map(|p| match p {
         ChatContentPart::ToolCall { id, .. } if !id.trim().is_empty() => Some(id.trim()),
@@ -3856,56 +3830,11 @@ fn render_tool_call_group(
     let toggle_key = group_key.clone();
     let expanded = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&group_key)));
 
-    let mut tool_count = 0usize;
-    let mut failed_count = 0usize;
-    let mut running_tool: Option<String> = None;
-    let mut single_name = String::new();
-    for part in parts {
-        if let ChatContentPart::ToolCall { name, status, .. } = part {
-            tool_count += 1;
-            let normalized = normalize_inline_text(name);
-            if tool_count == 1 {
-                single_name = normalized.clone();
-            }
-            if !is_tool_done(status) {
-                running_tool = Some(if normalized.is_empty() {
-                    "tool".to_owned()
-                } else {
-                    normalized
-                });
-            }
-            if is_tool_failed(status) {
-                failed_count += 1;
-            }
-        }
-    }
-    let any_failed = failed_count > 0;
+    let summary = state::summarize_tool_call_group(parts, trailing_in_streaming_msg);
+    let is_running = summary.is_active;
+    let any_failed = summary.failed_count > 0;
+    let summary_label = summary.label;
 
-    let (summary_main, summary_count) = if let Some(active) = &running_tool {
-        let count_suffix = (tool_count > 1).then(|| format!("· {tool_count} tools"));
-        (format!("Running {active}"), count_suffix)
-    } else if tool_count == 1 {
-        let label_text = if single_name.is_empty() {
-            "Ran 1 tool".to_owned()
-        } else {
-            single_name
-        };
-        (label_text, None)
-    } else if failed_count > 0 {
-        (
-            format!("Ran {tool_count} tools ({failed_count} failed)"),
-            None,
-        )
-    } else {
-        (format!("Ran {tool_count} tools"), None)
-    };
-    let full_summary = if let Some(count_text) = &summary_count {
-        format!("{summary_main} {count_text}")
-    } else {
-        summary_main.clone()
-    };
-
-    let is_running = running_tool.is_some();
     let owned_parts: Vec<(usize, ChatContentPart)> = parts
         .iter()
         .enumerate()
@@ -3930,7 +3859,7 @@ fn render_tool_call_group(
         .px_1p5()
         .rounded(px(5.))
         .hover(|s| s.bg(INSET))
-        .tooltip(hint_tooltip(full_summary).placement(Placement::Top))
+        .tooltip(hint_tooltip(summary_label.clone()).placement(Placement::Top))
         .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()));
 
     summary_btn = if is_running {
@@ -3954,7 +3883,7 @@ fn render_tool_call_group(
     };
 
     summary_btn = summary_btn.child(
-        label(summary_main)
+        label(summary_label)
             .text_size(px(12.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if is_running { TEXT } else { MUTED })
@@ -3962,14 +3891,6 @@ fn render_tool_call_group(
             .min_w(px(0.))
             .truncate(),
     );
-    if let Some(count_text) = summary_count {
-        summary_btn = summary_btn.child(
-            muted(count_text)
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .flex_shrink_0(),
-        );
-    }
     if is_running && active_started_at > 0 {
         let elapsed_text = signal(state::format_elapsed_streaming(
             active_started_at,
@@ -4016,7 +3937,13 @@ fn render_tool_call_group(
                         .overflow_hidden()
                         .pl_2p5()
                         .border_l(px(1.))
-                        .border_color(BORDER)
+                        .border_color(if is_running {
+                            ACCENT
+                        } else if any_failed {
+                            DANGER
+                        } else {
+                            BORDER
+                        })
                         .child(render_single_tool_details(part))
                         .into_element()
                 } else {
@@ -4214,6 +4141,7 @@ fn render_tool_mono_well(content: String, color: ThemeColor) -> View {
 
 fn render_single_tool_details(part: &ChatContentPart) -> View {
     let ChatContentPart::ToolCall {
+        name,
         arguments,
         status,
         output,
@@ -4223,6 +4151,9 @@ fn render_single_tool_details(part: &ChatContentPart) -> View {
     else {
         return view();
     };
+    let tool_name = normalize_inline_text(name);
+    let inline_summary =
+        extract_tool_inline_summary(arguments).filter(|s| !tool_name.contains(s.as_str()));
     let args_text = state::format_json_compact(arguments);
     let out_text = output
         .as_ref()
@@ -4230,6 +4161,49 @@ fn render_single_tool_details(part: &ChatContentPart) -> View {
         .unwrap_or_default();
     let err_text = error.clone().unwrap_or_default();
     let (status_text, tone) = format_tool_status(status);
+    let mut header = view()
+        .w_full()
+        .min_w(px(0.))
+        .overflow_hidden()
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .child(render_tool_status_glyph(status));
+    if !tool_name.is_empty() {
+        if let Some(summary) = inline_summary {
+            header = header
+                .child(
+                    label(tool_name)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .flex_shrink_0(),
+                )
+                .child(
+                    muted(summary)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate(),
+                );
+        } else {
+            header = header.child(
+                label(tool_name)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate(),
+            );
+        }
+    }
+    header = header.child(
+        view()
+            .flex_shrink_0()
+            .child(canban_ui_kit::status(status_text, tone)),
+    );
     let mut details = view()
         .w_full()
         .min_w(px(0.))
@@ -4237,11 +4211,7 @@ fn render_single_tool_details(part: &ChatContentPart) -> View {
         .gap_1p5()
         .pt_1()
         .pl_2()
-        .child(
-            view()
-                .self_start()
-                .child(canban_ui_kit::status(status_text, tone)),
-        );
+        .child(header);
     if !args_text.is_empty() {
         details = details
             .child(muted("Arguments").text_size(px(11.)))

@@ -2549,7 +2549,151 @@ pub fn is_subagent_terminal(status: &str) -> bool {
     )
 }
 
-/// Derive the live streaming phase (`Thinking…`, `Running <tool>…`, `Running <role>…`, `Waiting for swarm…`, `Writing…`) and start timestamp.
+/// Whether a `ChatContentPart::ToolCall` status represents a finished tool invocation.
+pub fn is_tool_call_done(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "completed" | "done" | "ok" | "succeeded" | "failed" | "error" | "canceled" | "cancelled"
+    )
+}
+
+/// Whether a `ChatContentPart::ToolCall` status represents a failed or cancelled tool invocation.
+pub fn is_tool_call_failed(status: &str) -> bool {
+    matches!(
+        status.trim().to_ascii_lowercase().as_str(),
+        "failed" | "error" | "canceled" | "cancelled"
+    )
+}
+
+/// Whether a tool name is an outcome-report card tool rendered outside activity groups.
+pub fn is_outcome_report_tool(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.eq_ignore_ascii_case("canban_report_outcome")
+        || trimmed.to_ascii_lowercase().ends_with("report_outcome")
+}
+
+/// Whether a content part belongs to a collapsible tool/thinking activity slice.
+pub fn is_tool_activity_part(part: &ChatContentPart) -> bool {
+    match part {
+        ChatContentPart::ToolCall { name, .. } => !is_outcome_report_tool(name),
+        ChatContentPart::Thinking { .. } => true,
+        ChatContentPart::Text { text } => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Pure collapsed summary projection for a contiguous tool-call activity group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolGroupSummary {
+    pub tool_count: usize,
+    pub failed_count: usize,
+    pub has_in_progress_tool: bool,
+    pub is_active: bool,
+    pub label: String,
+}
+
+/// Summarize a contiguous tool-call activity slice for Desktop & Mobile collapsed headers.
+///
+/// Always uses stable count-based copy (`Running 1 tool`, `Running N tools`, `Ran 1 tool`,
+/// `Ran N tools`, `Ran 1 tool (1 failed)`, `Ran N tools (K failed)`) and never flashes
+/// individual tool/command names in the collapsed summary.
+pub fn summarize_tool_call_group(
+    parts: &[ChatContentPart],
+    trailing_in_streaming_msg: bool,
+) -> ToolGroupSummary {
+    let mut tool_count = 0usize;
+    let mut failed_count = 0usize;
+    let mut has_in_progress_tool = false;
+    for part in parts {
+        if let ChatContentPart::ToolCall { name, status, .. } = part
+            && !is_outcome_report_tool(name)
+        {
+            tool_count += 1;
+            if !is_tool_call_done(status) {
+                has_in_progress_tool = true;
+            }
+            if is_tool_call_failed(status) {
+                failed_count += 1;
+            }
+        }
+    }
+    let is_active = tool_count > 0 && (has_in_progress_tool || trailing_in_streaming_msg);
+    let noun = if tool_count == 1 { "tool" } else { "tools" };
+    let label = if is_active {
+        format!("Running {tool_count} {noun}")
+    } else if failed_count > 0 {
+        format!("Ran {tool_count} {noun} ({failed_count} failed)")
+    } else {
+        format!("Ran {tool_count} {noun}")
+    };
+    ToolGroupSummary {
+        tool_count,
+        failed_count,
+        has_in_progress_tool,
+        is_active,
+        label,
+    }
+}
+
+/// Whether `msg` is still streaming and its trailing activity slice is a tool-call group.
+///
+/// While true, the trailing tool group holds its active `Running N tools` state across brief
+/// inter-tool gaps and suppresses redundant bottom streaming indicators (`Thinking…`).
+pub fn is_trailing_tool_group_active(msg: &ChatMessage) -> bool {
+    if msg.status != ChatMessageStatus::Streaming || msg.parts.is_empty() {
+        return false;
+    }
+    let mut start = msg.parts.len();
+    while start > 0 && is_tool_activity_part(&msg.parts[start - 1]) {
+        start -= 1;
+    }
+    msg.parts[start..].iter().any(
+        |p| matches!(p, ChatContentPart::ToolCall { name, .. } if !is_outcome_report_tool(name)),
+    )
+}
+
+/// Derive the live streaming phase label for an in-flight assistant message.
+pub fn streaming_phase_for_message(msg: &ChatMessage) -> String {
+    let active_subagent = msg.parts.iter().rev().find_map(|part| match part {
+        ChatContentPart::Subagent { role, status, .. } if !is_subagent_terminal(status) => {
+            let name = role.split_whitespace().collect::<Vec<_>>().join(" ");
+            Some(if name.is_empty() {
+                "Running subagent…".to_owned()
+            } else {
+                format!("Running {name}…")
+            })
+        }
+        ChatContentPart::SwarmAnchor { status, .. }
+            if canban_types::SwarmStatus::from_str_lossy(status).is_active() =>
+        {
+            Some("Waiting for swarm…".to_owned())
+        }
+        _ => None,
+    });
+    if is_trailing_tool_group_active(msg) {
+        return "Running tools…".to_owned();
+    }
+    match msg.parts.last() {
+        Some(ChatContentPart::Subagent { role, status, .. }) if !is_subagent_terminal(status) => {
+            let name = role.split_whitespace().collect::<Vec<_>>().join(" ");
+            if name.is_empty() {
+                "Running subagent…".to_owned()
+            } else {
+                format!("Running {name}…")
+            }
+        }
+        Some(ChatContentPart::ToolCall { status, .. }) if !is_tool_call_done(status) => {
+            "Running tools…".to_owned()
+        }
+        Some(ChatContentPart::Thinking { .. }) => {
+            active_subagent.unwrap_or_else(|| "Thinking…".to_owned())
+        }
+        Some(ChatContentPart::Text { text }) if !text.trim().is_empty() => "Writing…".to_owned(),
+        _ => active_subagent.unwrap_or_else(|| "Thinking…".to_owned()),
+    }
+}
+
+/// Derive the live streaming phase (`Thinking…`, `Running tools…`, `Running <role>…`, `Waiting for swarm…`, `Writing…`) and start timestamp.
 pub fn streaming_phase_and_start(
     snapshot: &Snapshot,
     thread_id: &str,
@@ -2562,56 +2706,9 @@ pub fn streaming_phase_and_start(
         .iter()
         .rev()
         .find(|m| m.status == ChatMessageStatus::Streaming);
-    let phase = if let Some(msg) = streaming_msg {
-        let active_subagent = msg.parts.iter().rev().find_map(|part| match part {
-            ChatContentPart::Subagent { role, status, .. } if !is_subagent_terminal(status) => {
-                let name = role.trim();
-                Some(if name.is_empty() {
-                    "Running subagent…".to_owned()
-                } else {
-                    format!("Running {name}…")
-                })
-            }
-            ChatContentPart::SwarmAnchor { status, .. }
-                if canban_types::SwarmStatus::from_str_lossy(status).is_active() =>
-            {
-                Some("Waiting for swarm…".to_owned())
-            }
-            _ => None,
-        });
-        match msg.parts.last() {
-            Some(ChatContentPart::Subagent { role, status, .. })
-                if !is_subagent_terminal(status) =>
-            {
-                let name = role.trim();
-                if name.is_empty() {
-                    "Running subagent…".to_owned()
-                } else {
-                    format!("Running {name}…")
-                }
-            }
-            Some(ChatContentPart::ToolCall { name, status, .. })
-                if !matches!(
-                    status.as_str(),
-                    "completed" | "ok" | "done" | "failed" | "error"
-                ) =>
-            {
-                let tool = name.trim();
-                if tool.is_empty() {
-                    "Running tool…".to_owned()
-                } else {
-                    format!("Running {tool}…")
-                }
-            }
-            Some(ChatContentPart::Thinking { .. }) => {
-                active_subagent.unwrap_or_else(|| "Thinking…".to_owned())
-            }
-            Some(ChatContentPart::Text { text }) if !text.is_empty() => "Writing…".to_owned(),
-            _ => active_subagent.unwrap_or_else(|| "Thinking…".to_owned()),
-        }
-    } else {
-        "Thinking…".to_owned()
-    };
+    let phase = streaming_msg
+        .map(streaming_phase_for_message)
+        .unwrap_or_else(|| "Thinking…".to_owned());
     let started_at = streaming_msg
         .map(|m| m.created_at)
         .filter(|&ts| ts > 0)
