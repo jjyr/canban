@@ -71,7 +71,6 @@ pub mod quick_open;
 pub mod reminders;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod schedules;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod sessions;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod settings;
