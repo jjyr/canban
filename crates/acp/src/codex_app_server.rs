@@ -664,7 +664,7 @@ where
             bail!("steer input must not be empty");
         }
         let mut req = Map::new();
-        req.insert("threadId".to_owned(), Value::String(thread_id));
+        req.insert("threadId".to_owned(), Value::String(thread_id.clone()));
         req.insert(
             "expectedTurnId".to_owned(),
             Value::String(expected_turn_id.clone()),
@@ -672,6 +672,23 @@ where
         req.insert("input".to_owned(), Value::Array(inputs));
         if let Some(meta_val) = params.meta {
             req.insert("_meta".to_owned(), meta_val);
+        }
+        // Mirror `stdio.rs`: reserve `event_tx` capacity BEFORE re-locking `active_turn` so
+        // `SteerBoundary` is never leaked into a reused warm turn if Turn 1 settled concurrently.
+        let event_permit =
+            self.event_tx.reserve().await.map_err(|_| {
+                anyhow::anyhow!("codex event channel closed before sending turn/steer")
+            })?;
+        {
+            let active = self.active_turn.lock().await;
+            let still_same_turn = active.as_ref().is_some_and(|current| {
+                current.thread_id == thread_id
+                    && current.turn_id.as_deref() == Some(expected_turn_id.as_str())
+            });
+            if !still_same_turn {
+                bail!("codex active turn settled or changed before sending turn/steer");
+            }
+            event_permit.send(AcpEvent::SteerBoundary);
         }
         let resp = self.request("turn/steer", Value::Object(req)).await?;
         let turn_id = resp

@@ -299,13 +299,21 @@ pub enum SimAcpUnsolicitedAction {
 }
 
 /// A parent/coordinator `agent_message_chunk` text fragment emitted over the ACP wire by
-/// [`SimAcpTransport`], used by the universal session completeness oracle to verify zero
-/// silently swallowed replies across Conversation, Task, and Bot threads.
+/// [`SimAcpTransport`], used by the universal session completeness and causal-ordering oracle
+/// to verify zero silently swallowed replies and strict causal message sequence order across
+/// Conversation, Task, and Bot threads.
 #[derive(Clone, Debug)]
 pub struct SimAcpEmittedReply {
     pub session_id: String,
+    pub thread_id: Option<String>,
+    pub trigger_message_id: Option<String>,
+    pub client_request_key: Option<String>,
+    pub prompt_seq: u64,
+    pub is_steer_reply: bool,
+    pub emitted_at_ms: u64,
     pub text: String,
     pub unsolicited: bool,
+    pub tainted: bool,
 }
 
 /// Inspectable shared state for [`SimAcpTransport`].
@@ -337,7 +345,47 @@ pub struct SimAcpState {
     pub codex_model_list_page_size: Option<usize>,
     pub codex_thread_start_defaults: Option<(Option<String>, Option<String>)>,
     pub emitted_parent_replies: Vec<SimAcpEmittedReply>,
-    pub tainted_sessions: std::collections::BTreeSet<String>,
+    pub next_connection_id: u64,
+    pub active_connections: std::collections::BTreeSet<u64>,
+    pub active_session_by_conn: BTreeMap<u64, String>,
+    pub tainted_connections: std::collections::BTreeSet<u64>,
+    pub session_prompt_seq: BTreeMap<String, u64>,
+    pub tainted_turns: std::collections::BTreeSet<(String, u64)>,
+}
+
+impl SimAcpState {
+    fn next_prompt_seq(&mut self, session_id: &str) -> u64 {
+        let seq = self
+            .session_prompt_seq
+            .entry(session_id.to_owned())
+            .or_insert(0);
+        *seq += 1;
+        *seq
+    }
+
+    fn taint_turn(&mut self, session_id: &str, prompt_seq: u64) {
+        self.tainted_turns
+            .insert((session_id.to_owned(), prompt_seq));
+        for reply in &mut self.emitted_parent_replies {
+            if reply.session_id == session_id && reply.prompt_seq == prompt_seq {
+                reply.tainted = true;
+            }
+        }
+    }
+
+    fn taint_turns(&mut self, session_id: &str, prompt_seqs: &[u64]) {
+        for &seq in prompt_seqs {
+            self.taint_turn(session_id, seq);
+        }
+    }
+
+    fn taint_unsolicited_for_session(&mut self, session_id: &str) {
+        for reply in &mut self.emitted_parent_replies {
+            if reply.session_id == session_id && reply.unsolicited {
+                reply.tainted = true;
+            }
+        }
+    }
 }
 
 /// Wire-level deterministic [`AgentTransport`] driving real [`AcpStdioClient`] over
@@ -423,26 +471,45 @@ impl SimAcpTransport {
         self.state.lock().unwrap().last_live_session_id.clone()
     }
 
-    /// Marks all currently live/known sessions as tainted (called on simulated server crash or
-    /// graceful stop so aborted/interrupted wire chunks do not trip strict completeness checks).
+    /// Marks all currently live connections and their already-emitted replies as tainted
+    /// (called on simulated server crash, graceful stop, or host reboot so aborted/interrupted
+    /// pre-crash wire chunks do not trip completeness checks, while future post-recovery turns
+    /// on the same `provider_session_id` via `session/load` remain untainted and strictly checked).
     pub fn mark_live_sessions_tainted(&self) {
         let mut st = self.state.lock().unwrap();
-        let keys: Vec<String> = st.unsolicited_senders.keys().cloned().collect();
-        for sid in keys {
-            st.tainted_sessions.insert(sid);
+        let active_conns: Vec<u64> = st.active_connections.iter().copied().collect();
+        for cid in active_conns {
+            st.tainted_connections.insert(cid);
+        }
+        let mut live_sids: std::collections::BTreeSet<String> =
+            st.unsolicited_senders.keys().cloned().collect();
+        for sid in st.active_session_by_conn.values() {
+            live_sids.insert(sid.clone());
         }
         if let Some(last) = st.last_live_session_id.clone() {
-            st.tainted_sessions.insert(last);
+            live_sids.insert(last);
+        }
+        for reply in &mut st.emitted_parent_replies {
+            if live_sids.contains(&reply.session_id) {
+                reply.tainted = true;
+            }
         }
     }
 
-    /// Returns all parent-session `agent_message_chunk` replies emitted on untainted sessions
-    /// (zero cancel, zero EOF/CloseStream, zero crash/stop).
+    /// Returns all parent-session `agent_message_chunk` replies emitted on untainted turns
+    /// (excluding replies from cancelled, EOF-aborted, or server-crashed turns/generations,
+    /// while preserving untainted post-recovery turns on the same `provider_session_id`).
     pub fn untainted_emitted_parent_replies(&self) -> Vec<SimAcpEmittedReply> {
         let st = self.state.lock().unwrap();
         st.emitted_parent_replies
             .iter()
-            .filter(|r| !st.tainted_sessions.contains(&r.session_id))
+            .filter(|r| {
+                !r.tainted
+                    && (r.unsolicited
+                        || !st
+                            .tainted_turns
+                            .contains(&(r.session_id.clone(), r.prompt_seq)))
+            })
             .cloned()
             .collect()
     }
@@ -756,18 +823,26 @@ fn active_chunk_bytes(failpoints: &Failpoints, scripted: Option<usize>) -> Optio
 
 struct ActiveProcessGuard {
     state: Arc<Mutex<SimAcpState>>,
+    connection_id: u64,
 }
 
 impl ActiveProcessGuard {
     fn enter(state: Arc<Mutex<SimAcpState>>) -> Self {
-        {
+        let connection_id = {
             let mut st = state.lock().unwrap();
+            st.next_connection_id += 1;
+            let cid = st.next_connection_id;
+            st.active_connections.insert(cid);
             st.active_processes += 1;
             if st.active_processes > st.max_concurrent_processes {
                 st.max_concurrent_processes = st.active_processes;
             }
+            cid
+        };
+        Self {
+            state,
+            connection_id,
         }
-        Self { state }
     }
 }
 
@@ -775,6 +850,8 @@ impl Drop for ActiveProcessGuard {
     fn drop(&mut self) {
         let mut st = self.state.lock().unwrap();
         st.active_processes = st.active_processes.saturating_sub(1);
+        st.active_connections.remove(&self.connection_id);
+        st.active_session_by_conn.remove(&self.connection_id);
     }
 }
 
@@ -789,7 +866,8 @@ async fn run_sim_acp_agent(
     failpoints: Arc<Failpoints>,
     state: Arc<Mutex<SimAcpState>>,
 ) {
-    let _proc_guard = ActiveProcessGuard::enter(Arc::clone(&state));
+    let proc_guard = ActiveProcessGuard::enter(Arc::clone(&state));
+    let connection_id = proc_guard.connection_id;
     let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<Value>();
     let reader_task = tokio::spawn(async move {
         let mut reader = BufReader::new(agent_rx);
@@ -835,19 +913,28 @@ async fn run_sim_acp_agent(
                     SimAcpUnsolicitedAction::SessionUpdate(update) => {
                         let note = build_session_update_note(&sid, &update);
                         if write_json_line(&mut agent_tx, &note, chunk).await.is_err() {
-                            state.lock().unwrap().tainted_sessions.insert(sid);
+                            let mut st = state.lock().unwrap();
+                            st.tainted_connections.insert(connection_id);
+                            st.taint_unsolicited_for_session(&sid);
                             break;
                         }
                         if let Some(text) =
                             extract_parent_agent_message_chunk_text(&sid, &update)
                         {
-                            state.lock().unwrap().emitted_parent_replies.push(
-                                SimAcpEmittedReply {
-                                    session_id: sid,
-                                    text,
-                                    unsolicited: true,
-                                },
-                            );
+                            let mut st = state.lock().unwrap();
+                            let tainted = st.tainted_connections.contains(&connection_id);
+                            st.emitted_parent_replies.push(SimAcpEmittedReply {
+                                session_id: sid,
+                                thread_id: None,
+                                trigger_message_id: None,
+                                client_request_key: None,
+                                prompt_seq: 0,
+                                is_steer_reply: false,
+                                emitted_at_ms: clock.now_ms(),
+                                text,
+                                unsolicited: true,
+                                tainted,
+                            });
                         }
                     }
                     SimAcpUnsolicitedAction::PermissionRequest {
@@ -887,7 +974,9 @@ async fn run_sim_acp_agent(
                         }
                     }
                     SimAcpUnsolicitedAction::CloseStream => {
-                        state.lock().unwrap().tainted_sessions.insert(sid);
+                        let mut st = state.lock().unwrap();
+                        st.tainted_connections.insert(connection_id);
+                        st.taint_unsolicited_for_session(&sid);
                         break;
                     }
                 }
@@ -998,6 +1087,8 @@ async fn run_sim_acp_agent(
                         );
                         st.unsolicited_senders
                             .insert(session_id.clone(), unsolicited_tx.clone());
+                        st.active_session_by_conn
+                            .insert(connection_id, session_id.clone());
                         st.last_live_session_id = Some(session_id.clone());
                     }
                     current_session_id = Some(session_id.clone());
@@ -1134,6 +1225,8 @@ async fn run_sim_acp_agent(
                             let mut st = state.lock().unwrap();
                             st.unsolicited_senders
                                 .insert(session_id.clone(), unsolicited_tx.clone());
+                            st.active_session_by_conn
+                                .insert(connection_id, session_id.clone());
                             st.last_live_session_id = Some(session_id.clone());
                         }
                         current_session_id = Some(session_id.clone());
@@ -1309,6 +1402,8 @@ async fn run_sim_acp_agent(
                 let mut current_params = params;
                 let mut is_steered_prompt = false;
                 let mut abort_connection = false;
+                let mut baton_session_id;
+                let mut baton_prompt_seqs: Vec<u64> = Vec::new();
 
                 loop {
                     let req_id = current_req_id;
@@ -1318,14 +1413,16 @@ async fn run_sim_acp_agent(
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
+                    baton_session_id = session_id.clone();
                     let (meta_thread_id, meta_trigger_msg_id, meta_client_req_key) =
                         extract_canban_meta(&params);
                     let prompt_received_at_ms = clock.now_ms();
                     let prompt_blocks = extract_prompt_blocks(&params);
                     let prompt_text = prompt_blocks.join("\n");
                     let prompt_images = extract_prompt_images(&params);
-                    let (telemetry_idx, turn) = {
+                    let (prompt_seq, telemetry_idx, turn) = {
                         let mut st = state.lock().unwrap();
+                        let prompt_seq = st.next_prompt_seq(&session_id);
                         if !prompt_images.is_empty() {
                             st.received_image_blocks
                                 .extend(prompt_images.iter().cloned());
@@ -1351,9 +1448,9 @@ async fn run_sim_acp_agent(
                         st.prompt_telemetry.push(SimAcpPromptTelemetry {
                             session_id: session_id.clone(),
                             acp_session_id: session_id.clone(),
-                            thread_id: meta_thread_id,
-                            trigger_message_id: meta_trigger_msg_id,
-                            client_request_key: meta_client_req_key,
+                            thread_id: meta_thread_id.clone(),
+                            trigger_message_id: meta_trigger_msg_id.clone(),
+                            client_request_key: meta_client_req_key.clone(),
                             prompt_received_at_ms,
                             completed_at_ms: None,
                             chunk_emitted_at_ms: Vec::new(),
@@ -1400,8 +1497,9 @@ async fn run_sim_acp_agent(
                         } else {
                             SimAcpScriptedTurn::default()
                         };
-                        (telemetry_idx, turn)
+                        (prompt_seq, telemetry_idx, turn)
                     };
+                    baton_prompt_seqs.push(prompt_seq);
 
                     let mut updates = turn.updates;
 
@@ -1448,7 +1546,7 @@ async fn run_sim_acp_agent(
 
                     let mut cancelled = false;
                     let mut steered_next: Option<(Value, Value)> = None;
-                    let mut turn_parent_texts: Vec<String> = Vec::new();
+                    let mut turn_parent_texts: Vec<(String, u64)> = Vec::new();
 
                     if turn.pre_first_chunk_delay_ms > 0 {
                         let sleep = tokio::time::sleep(std::time::Duration::from_millis(
@@ -1460,6 +1558,10 @@ async fn run_sim_acp_agent(
                                 biased;
                                 maybe_msg = inbound_rx.recv() => {
                                     let Some(next_msg) = maybe_msg else {
+                                        state
+                                            .lock()
+                                            .unwrap()
+                                            .taint_turns(&session_id, &baton_prompt_seqs);
                                         reader_task.abort();
                                         return;
                                     };
@@ -1543,15 +1645,14 @@ async fn run_sim_acp_agent(
                                 state
                                     .lock()
                                     .unwrap()
-                                    .tainted_sessions
-                                    .insert(session_id.clone());
+                                    .taint_turns(&session_id, &baton_prompt_seqs);
                                 reader_task.abort();
                                 return;
                             }
                             if let Some(text) =
                                 extract_parent_agent_message_chunk_text(&session_id, pre_update)
                             {
-                                turn_parent_texts.push(text);
+                                turn_parent_texts.push((text, clock.now_ms()));
                             }
                         }
                     }
@@ -1561,8 +1662,7 @@ async fn run_sim_acp_agent(
                         state
                             .lock()
                             .unwrap()
-                            .tainted_sessions
-                            .insert(session_id.clone());
+                            .taint_turns(&session_id, &baton_prompt_seqs);
                         abort_connection = true;
                         break;
                     }
@@ -1688,6 +1788,10 @@ async fn run_sim_acp_agent(
                         // `agy acp`).
                         loop {
                             let Some(next_msg) = inbound_rx.recv().await else {
+                                state
+                                    .lock()
+                                    .unwrap()
+                                    .taint_turns(&session_id, &baton_prompt_seqs);
                                 reader_task.abort();
                                 return;
                             };
@@ -1746,6 +1850,10 @@ async fn run_sim_acp_agent(
                                         biased;
                                         maybe_msg = inbound_rx.recv() => {
                                             let Some(next_msg) = maybe_msg else {
+                                                state
+                                                    .lock()
+                                                    .unwrap()
+                                                    .taint_turns(&session_id, &baton_prompt_seqs);
                                                 reader_task.abort();
                                                 return;
                                             };
@@ -1805,18 +1913,21 @@ async fn run_sim_acp_agent(
                                 state
                                     .lock()
                                     .unwrap()
-                                    .tainted_sessions
-                                    .insert(session_id.clone());
+                                    .taint_turns(&session_id, &baton_prompt_seqs);
                                 reader_task.abort();
                                 return;
                             }
                             if let Some(text) =
                                 extract_parent_agent_message_chunk_text(&session_id, update)
                             {
-                                turn_parent_texts.push(text);
+                                turn_parent_texts.push((text, clock.now_ms()));
                             }
                         }
                         if abort_connection {
+                            state
+                                .lock()
+                                .unwrap()
+                                .taint_turns(&session_id, &baton_prompt_seqs);
                             break;
                         }
                     }
@@ -1827,28 +1938,6 @@ async fn run_sim_acp_agent(
                         // continue streaming under P2 in the next iteration!
                         let steer_text = extract_prompt_blocks(&next_params).join("\n");
                         let (_, _, meta_req_key) = extract_canban_meta(&next_params);
-                        {
-                            let mut st = state.lock().unwrap();
-                            st.native_steer_count += 1;
-                            st.prompt_steer_count += 1;
-                            st.steer_telemetry.push(SimAcpSteerTelemetry {
-                                child_session_id: session_id.clone(),
-                                expected_turn_id: format!("prompt-baton-{telemetry_idx}"),
-                                client_request_key: meta_req_key,
-                                text: steer_text,
-                                received_at_ms: clock.now_ms(),
-                            });
-                            for text in turn_parent_texts {
-                                st.emitted_parent_replies.push(SimAcpEmittedReply {
-                                    session_id: session_id.clone(),
-                                    text,
-                                    unsolicited: false,
-                                });
-                            }
-                            if let Some(tel) = st.prompt_telemetry.get_mut(telemetry_idx) {
-                                tel.completed_at_ms = Some(clock.now_ms());
-                            }
-                        }
                         let handoff_resp = json!({
                             "jsonrpc": JSONRPC_VERSION,
                             "id": req_id,
@@ -1864,6 +1953,36 @@ async fn run_sim_acp_agent(
                             abort_connection = true;
                             break;
                         }
+                        {
+                            let mut st = state.lock().unwrap();
+                            st.native_steer_count += 1;
+                            st.prompt_steer_count += 1;
+                            st.steer_telemetry.push(SimAcpSteerTelemetry {
+                                child_session_id: session_id.clone(),
+                                expected_turn_id: format!("prompt-baton-{telemetry_idx}"),
+                                client_request_key: meta_req_key,
+                                text: steer_text,
+                                received_at_ms: clock.now_ms(),
+                            });
+                            let tainted = st.tainted_connections.contains(&connection_id);
+                            for (text, emitted_at_ms) in turn_parent_texts {
+                                st.emitted_parent_replies.push(SimAcpEmittedReply {
+                                    session_id: session_id.clone(),
+                                    thread_id: meta_thread_id.clone(),
+                                    trigger_message_id: meta_trigger_msg_id.clone(),
+                                    client_request_key: meta_client_req_key.clone(),
+                                    prompt_seq,
+                                    is_steer_reply: is_steered_prompt,
+                                    emitted_at_ms,
+                                    text,
+                                    unsolicited: false,
+                                    tainted,
+                                });
+                            }
+                            if let Some(tel) = st.prompt_telemetry.get_mut(telemetry_idx) {
+                                tel.completed_at_ms = Some(clock.now_ms());
+                            }
+                        }
                         current_req_id = next_req_id;
                         current_params = next_params;
                         is_steered_prompt = true;
@@ -1877,21 +1996,13 @@ async fn run_sim_acp_agent(
                         .await;
                     }
 
-                    if cancelled || turn.stop_reason.eq_ignore_ascii_case("cancelled") {
+                    let is_cancelled_turn =
+                        cancelled || turn.stop_reason.eq_ignore_ascii_case("cancelled");
+                    if is_cancelled_turn {
                         state
                             .lock()
                             .unwrap()
-                            .tainted_sessions
-                            .insert(session_id.clone());
-                    } else if !turn_parent_texts.is_empty() {
-                        let mut st = state.lock().unwrap();
-                        for text in turn_parent_texts {
-                            st.emitted_parent_replies.push(SimAcpEmittedReply {
-                                session_id: session_id.clone(),
-                                text,
-                                unsolicited: false,
-                            });
-                        }
+                            .taint_turns(&session_id, &baton_prompt_seqs);
                     }
 
                     if let Some(tel) = state
@@ -1932,10 +2043,31 @@ async fn run_sim_acp_agent(
                     };
                     if write_json_line(&mut agent_tx, &resp, chunk).await.is_err() {
                         abort_connection = true;
+                    } else if !is_cancelled_turn && !turn_parent_texts.is_empty() {
+                        let mut st = state.lock().unwrap();
+                        let tainted = st.tainted_connections.contains(&connection_id);
+                        for (text, emitted_at_ms) in turn_parent_texts {
+                            st.emitted_parent_replies.push(SimAcpEmittedReply {
+                                session_id: session_id.clone(),
+                                thread_id: meta_thread_id.clone(),
+                                trigger_message_id: meta_trigger_msg_id.clone(),
+                                client_request_key: meta_client_req_key.clone(),
+                                prompt_seq,
+                                is_steer_reply: is_steered_prompt,
+                                emitted_at_ms,
+                                text,
+                                unsolicited: false,
+                                tainted,
+                            });
+                        }
                     }
                     break;
                 }
                 if abort_connection {
+                    state
+                        .lock()
+                        .unwrap()
+                        .taint_turns(&baton_session_id, &baton_prompt_seqs);
                     break;
                 }
             }
@@ -2033,7 +2165,6 @@ fn extract_concurrent_prompt_for(msg: &Value, session_id: &str) -> Option<(Value
 fn record_cancel(state: &Arc<Mutex<SimAcpState>>, session_id: &str, now_ms: u64) {
     let mut st = state.lock().unwrap();
     st.received_cancels.push(session_id.to_owned());
-    st.tainted_sessions.insert(session_id.to_owned());
     if let Some(rec) = st.sessions.get_mut(session_id) {
         rec.cancelled = true;
         rec.last_active_ms = now_ms;
@@ -2091,7 +2222,8 @@ async fn run_sim_codex_app_server_agent(
     failpoints: Arc<Failpoints>,
     state: Arc<Mutex<SimAcpState>>,
 ) {
-    let _proc_guard = ActiveProcessGuard::enter(Arc::clone(&state));
+    let proc_guard = ActiveProcessGuard::enter(Arc::clone(&state));
+    let connection_id = proc_guard.connection_id;
     let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<Value>();
     let reader_task = tokio::spawn(async move {
         let mut reader = BufReader::new(agent_rx);
@@ -2162,25 +2294,30 @@ async fn run_sim_codex_app_server_agent(
                         .to_owned();
                     let mcp_servers = extract_codex_mcp_servers(&params);
                     let now_ms = clock.now_ms();
-                    state.lock().unwrap().sessions.insert(
-                        thread_id.clone(),
-                        SimAcpSessionRecord {
-                            session_id: thread_id.clone(),
-                            cwd,
-                            mcp_servers,
-                            meta: None,
-                            prompt_history: Vec::new(),
-                            image_blocks: Vec::new(),
-                            replay_history: Vec::new(),
-                            load_count: 0,
-                            cancelled: false,
-                            current_model: None,
-                            current_mode: None,
-                            created_at_ms: now_ms,
-                            last_active_ms: now_ms,
-                        },
-                    );
-                    let start_defaults = state.lock().unwrap().codex_thread_start_defaults.clone();
+                    let start_defaults = {
+                        let mut st = state.lock().unwrap();
+                        st.sessions.insert(
+                            thread_id.clone(),
+                            SimAcpSessionRecord {
+                                session_id: thread_id.clone(),
+                                cwd,
+                                mcp_servers,
+                                meta: None,
+                                prompt_history: Vec::new(),
+                                image_blocks: Vec::new(),
+                                replay_history: Vec::new(),
+                                load_count: 0,
+                                cancelled: false,
+                                current_model: None,
+                                current_mode: None,
+                                created_at_ms: now_ms,
+                                last_active_ms: now_ms,
+                            },
+                        );
+                        st.active_session_by_conn
+                            .insert(connection_id, thread_id.clone());
+                        st.codex_thread_start_defaults.clone()
+                    };
                     let chunk = active_chunk_bytes(&failpoints, None);
                     let mut result_obj = json!({
                         "thread": { "id": thread_id }
@@ -2232,6 +2369,8 @@ async fn run_sim_codex_app_server_agent(
                             rec.load_count += 1;
                             rec.cancelled = false;
                             rec.last_active_ms = now_ms;
+                            st.active_session_by_conn
+                                .insert(connection_id, thread_id.clone());
                             true
                         } else if let Some(child) = st.codex_child_threads.get_mut(&thread_id) {
                             child.resumed_count += 1;
@@ -2977,8 +3116,9 @@ async fn run_sim_codex_app_server_agent(
                 let _active_prompt_guard =
                     ActivePromptGuard::enter(Arc::clone(&state), concurrency_key);
                 let prompt_received_at_ms = clock.now_ms();
-                let (telemetry_idx, turn) = {
+                let (base_prompt_seq, telemetry_idx, turn) = {
                     let mut st = state.lock().unwrap();
+                    let base_prompt_seq = st.next_prompt_seq(&thread_id);
                     if !prompt_images.is_empty() {
                         st.received_image_blocks
                             .extend(prompt_images.iter().cloned());
@@ -3004,9 +3144,9 @@ async fn run_sim_codex_app_server_agent(
                     st.prompt_telemetry.push(SimAcpPromptTelemetry {
                         session_id: thread_id.clone(),
                         acp_session_id: thread_id.clone(),
-                        thread_id: meta_thread_id,
-                        trigger_message_id: meta_trigger_msg_id,
-                        client_request_key: meta_client_req_key,
+                        thread_id: meta_thread_id.clone(),
+                        trigger_message_id: meta_trigger_msg_id.clone(),
+                        client_request_key: meta_client_req_key.clone(),
                         prompt_received_at_ms,
                         completed_at_ms: None,
                         chunk_emitted_at_ms: Vec::new(),
@@ -3037,7 +3177,7 @@ async fn run_sim_codex_app_server_agent(
                     } else {
                         st.scripted_turns.pop_front().unwrap_or_default()
                     };
-                    (telemetry_idx, turn)
+                    (base_prompt_seq, telemetry_idx, turn)
                 };
 
                 let chunk = active_chunk_bytes(&failpoints, turn.partial_chunk_bytes);
@@ -3072,6 +3212,11 @@ async fn run_sim_codex_app_server_agent(
 
                 let mut cancelled = false;
                 let item_id = format!("item-sim-{}", id_gen.next_id());
+                let mut active_trigger_msg_id = meta_trigger_msg_id.clone();
+                let mut active_client_req_key = meta_client_req_key.clone();
+                let mut active_prompt_seq = base_prompt_seq;
+                let mut active_is_steer = false;
+                let mut codex_turn_replies: Vec<SimAcpEmittedReply> = Vec::new();
 
                 if let Some(first_update) = turn.updates.first() {
                     if let Some(tel) = state
@@ -3096,6 +3241,22 @@ async fn run_sim_codex_app_server_agent(
                     }
                     if write_failed {
                         break;
+                    }
+                    if let Some(text) =
+                        extract_parent_agent_message_chunk_text(&thread_id, first_update)
+                    {
+                        codex_turn_replies.push(SimAcpEmittedReply {
+                            session_id: thread_id.clone(),
+                            thread_id: meta_thread_id.clone(),
+                            trigger_message_id: active_trigger_msg_id.clone(),
+                            client_request_key: active_client_req_key.clone(),
+                            prompt_seq: active_prompt_seq,
+                            is_steer_reply: active_is_steer,
+                            emitted_at_ms: clock.now_ms(),
+                            text,
+                            unsolicited: false,
+                            tainted: false,
+                        });
                     }
                 }
 
@@ -3233,20 +3394,26 @@ async fn run_sim_codex_app_server_agent(
                                                 .unwrap_or_default()
                                                 .to_owned();
                                             let steer_text = extract_codex_prompt_blocks(&steer_params).join("\n");
-                                            let (_, _, meta_req_key) = extract_canban_meta(&steer_params);
+                                            let (steer_meta_tid, steer_meta_trig, meta_req_key) =
+                                                extract_canban_meta(&steer_params);
                                             let reject_steer = failpoints.check(FP_ACP_NATIVE_STEER_REJECT).is_err();
                                             if !reject_steer && steer_tid == thread_id && expected_tid == turn_id {
-                                                {
+                                                let steer_prompt_seq = {
                                                     let mut st = state.lock().unwrap();
                                                     st.native_steer_count += 1;
                                                     st.steer_telemetry.push(SimAcpSteerTelemetry {
                                                         child_session_id: steer_tid.clone(),
                                                         expected_turn_id: expected_tid.clone(),
-                                                        client_request_key: meta_req_key,
+                                                        client_request_key: meta_req_key.clone(),
                                                         text: steer_text.clone(),
                                                         received_at_ms: clock.now_ms(),
                                                     });
-                                                }
+                                                    st.next_prompt_seq(&thread_id)
+                                                };
+                                                active_trigger_msg_id = steer_meta_trig;
+                                                active_client_req_key = meta_req_key;
+                                                active_prompt_seq = steer_prompt_seq;
+                                                active_is_steer = true;
                                                 if let Some(steer_id) = next_msg.get("id") {
                                                     let _ = write_json_line(
                                                         &mut agent_tx,
@@ -3259,6 +3426,7 @@ async fn run_sim_codex_app_server_agent(
                                                     )
                                                     .await;
                                                 }
+                                                let steered_chunk = format!(" [steered: {steer_text}]");
                                                 let steer_delta = json!({
                                                     "jsonrpc": JSONRPC_VERSION,
                                                     "method": "item/agentMessage/delta",
@@ -3266,10 +3434,23 @@ async fn run_sim_codex_app_server_agent(
                                                         "threadId": thread_id,
                                                         "turnId": turn_id,
                                                         "itemId": item_id,
-                                                        "delta": format!(" [steered: {steer_text}]"),
+                                                        "delta": steered_chunk,
                                                     }
                                                 });
-                                                let _ = write_json_line(&mut agent_tx, &steer_delta, chunk).await;
+                                                if write_json_line(&mut agent_tx, &steer_delta, chunk).await.is_ok() {
+                                                    codex_turn_replies.push(SimAcpEmittedReply {
+                                                        session_id: thread_id.clone(),
+                                                        thread_id: steer_meta_tid.or_else(|| meta_thread_id.clone()),
+                                                        trigger_message_id: active_trigger_msg_id.clone(),
+                                                        client_request_key: active_client_req_key.clone(),
+                                                        prompt_seq: active_prompt_seq,
+                                                        is_steer_reply: true,
+                                                        emitted_at_ms: clock.now_ms(),
+                                                        text: steered_chunk,
+                                                        unsolicited: false,
+                                                        tainted: false,
+                                                    });
+                                                }
                                             } else if let Some(steer_id) = next_msg.get("id") {
                                                 let _ = write_json_line(
                                                     &mut agent_tx,
@@ -3314,6 +3495,22 @@ async fn run_sim_codex_app_server_agent(
                                 return;
                             }
                         }
+                        if let Some(text) =
+                            extract_parent_agent_message_chunk_text(&thread_id, update)
+                        {
+                            codex_turn_replies.push(SimAcpEmittedReply {
+                                session_id: thread_id.clone(),
+                                thread_id: meta_thread_id.clone(),
+                                trigger_message_id: active_trigger_msg_id.clone(),
+                                client_request_key: active_client_req_key.clone(),
+                                prompt_seq: active_prompt_seq,
+                                is_steer_reply: active_is_steer,
+                                emitted_at_ms: clock.now_ms(),
+                                text,
+                                unsolicited: false,
+                                tainted: false,
+                            });
+                        }
                     }
                 }
 
@@ -3332,7 +3529,9 @@ async fn run_sim_codex_app_server_agent(
                 {
                     tel.completed_at_ms = Some(clock.now_ms());
                 }
-                let status = if cancelled || turn.stop_reason == "cancelled" {
+                let is_cancelled_codex_turn =
+                    cancelled || turn.stop_reason.eq_ignore_ascii_case("cancelled");
+                let status = if is_cancelled_codex_turn {
                     "interrupted"
                 } else {
                     "completed"
@@ -3354,6 +3553,14 @@ async fn run_sim_codex_app_server_agent(
                     .is_err()
                 {
                     break;
+                }
+                if !is_cancelled_codex_turn && !codex_turn_replies.is_empty() {
+                    let mut st = state.lock().unwrap();
+                    let tainted = st.tainted_connections.contains(&connection_id);
+                    for mut reply in codex_turn_replies {
+                        reply.tainted = tainted;
+                        st.emitted_parent_replies.push(reply);
+                    }
                 }
             }
             other => {

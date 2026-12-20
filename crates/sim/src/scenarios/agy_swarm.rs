@@ -2188,6 +2188,216 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("agy_swarm.swarm_list_and_workspace_verified");
 
+        // ------------------------------------------------------------------
+        // Phase 6: Swarm crash/restart -> `continue` -> live `chat.steer` ->
+        //          coordinator reply -> reload & verify strict causal ordering
+        //          (zero 4<->5 message order inversion after reload).
+        // ------------------------------------------------------------------
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Swarm coordinator running before unexpected exit..." }
+            })],
+            inject_mid_stream_eof: true,
+            ..SimAcpScriptedTurn::default()
+        });
+        let crash_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": thread_2_id,
+                "client_request_key": format!("agy-swarm-p6-crash-{seed}"),
+                "text": "Run swarm release verification",
+            }),
+        )?;
+        let crash_asst = unqualified_entity_id(
+            crash_send["assistant_message_id"]
+                .as_str()
+                .context("Phase 6 crash assistant_message_id missing")?,
+        )
+        .to_owned();
+        world.wait_until(10_000, |w| {
+            let srv = w.server(REMOTE_HOST).unwrap();
+            let msgs: Vec<ChatMessage> = serde_json::from_value(
+                srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_thread_2_id, "limit": 50 }),
+                )?["messages"]
+                    .clone(),
+            )?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == crash_asst && m.status == ChatMessageStatus::Failed))
+        })?;
+
+        // User sends `continue` (reloading `provider_sid_2` via `session/load`), then steers
+        // mid-execution while the coordinator is streaming.
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Swarm coordinator continuing after restart... " }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "never unsteered swarm tail" }
+                }),
+            ],
+            inter_chunk_delay_ms: 800,
+            ..SimAcpScriptedTurn::default()
+        });
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Swarm coordinator steered reply after restart." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let continue_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": thread_2_id,
+                "client_request_key": format!("agy-swarm-p6-continue-{seed}"),
+                "text": "continue",
+            }),
+        )?;
+        let continue_user_id = unqualified_entity_id(
+            continue_send["message"]["id"]
+                .as_str()
+                .context("Phase 6 continue message.id missing")?,
+        )
+        .to_owned();
+        world.wait_until(10_000, |w| {
+            let srv = w.server(REMOTE_HOST).unwrap();
+            let phase_ok = srv
+                .live_acp_session_phase(&raw_thread_2_id)
+                .is_some_and(|p| p.can_native_steer());
+            let msgs: Vec<ChatMessage> = serde_json::from_value(
+                srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_thread_2_id, "limit": 50 }),
+                )?["messages"]
+                    .clone(),
+            )?;
+            let saw_chunk = msgs.iter().any(|m| {
+                m.parts.iter().any(|p| {
+                    matches!(p, ChatContentPart::Text { text } if text.contains("Swarm coordinator continuing after restart..."))
+                })
+            });
+            Ok(phase_ok && saw_chunk)
+        })?;
+
+        let steer_res = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": thread_2_id,
+                "client_request_key": format!("agy-swarm-p6-steer-{seed}"),
+                "text": "Focus on post-restart coordinator summary",
+            }),
+        )?;
+        ensure!(
+            steer_res["steered"].as_bool() == Some(true)
+                && steer_res["native_steer"].as_bool() == Some(true)
+                && steer_res["cancelled_previous"].as_bool() == Some(false),
+            "Phase 6 expected Agy native prompt-steer on swarm thread after restart: {steer_res}"
+        );
+        let steer_user_id = unqualified_entity_id(
+            steer_res["message"]["id"]
+                .as_str()
+                .context("Phase 6 steer message.id missing")?,
+        )
+        .to_owned();
+
+        world.wait_until(10_000, |w| {
+            let srv = w.server(REMOTE_HOST).unwrap();
+            let msgs: Vec<ChatMessage> = serde_json::from_value(
+                srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_thread_2_id, "limit": 50 }),
+                )?["messages"]
+                    .clone(),
+            )?;
+            let any_streaming = msgs
+                .iter()
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let has_reply = msgs.iter().any(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && m.parts.iter().any(|p| {
+                        matches!(p, ChatContentPart::Text { text } if text.contains("Swarm coordinator steered reply after restart."))
+                    })
+            });
+            Ok(!any_streaming && has_reply)
+        })?;
+
+        // Reload via remote RPC (simulating thread switch & return) and assert strict causal order.
+        let reloaded_p6: Vec<ChatMessage> = serde_json::from_value(
+            remote_call(
+                world,
+                "chat.messages.list",
+                json!({ "thread_id": thread_2_id, "limit": 50 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let msg_text = |m: &ChatMessage| -> String {
+            m.parts
+                .iter()
+                .filter_map(|p| match p {
+                    ChatContentPart::Text { text } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        };
+        let continue_seq = reloaded_p6
+            .iter()
+            .find(|m| unqualified_entity_id(&m.id) == continue_user_id)
+            .context("Phase 6 continue user message missing after reload")?
+            .sequence;
+        let steer_seq = reloaded_p6
+            .iter()
+            .find(|m| unqualified_entity_id(&m.id) == steer_user_id)
+            .context("Phase 6 steer user message missing after reload")?
+            .sequence;
+        let steered_reply = reloaded_p6
+            .iter()
+            .find(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && msg_text(m).contains("Swarm coordinator steered reply after restart.")
+            })
+            .context("Phase 6 steered coordinator reply missing after reload")?;
+        ensure!(
+            continue_seq < steer_seq && steer_seq < steered_reply.sequence,
+            "Phase 6 AGY SWARM CAUSAL ORDER INVERSION after reload: continue.seq={continue_seq}, steer.seq={steer_seq}, steered_reply.seq={} (reply_id={:?}, steer_id={:?}, tail={:?})",
+            steered_reply.sequence,
+            steered_reply.id,
+            steer_user_id,
+            reloaded_p6
+                .iter()
+                .rev()
+                .take(6)
+                .rev()
+                .map(|m| format!(
+                    "seq={} id={} kind={:?} status={:?} text={:?}",
+                    m.sequence,
+                    m.id,
+                    m.sender_kind,
+                    m.status,
+                    msg_text(m)
+                ))
+                .collect::<Vec<_>>()
+        );
+        ensure!(
+            reloaded_p6
+                .last()
+                .is_some_and(|m| unqualified_entity_id(&m.id) != steer_user_id),
+            "Phase 6 left dangling unanswered steer message at tail of swarm thread after reload"
+        );
+        world.hit("agy_swarm.crash_continue_steer_causal_order_verified");
+
         oracle.check_step_invariants(world)?;
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;

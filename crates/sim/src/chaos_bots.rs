@@ -3139,8 +3139,60 @@ pub fn execute_bot_chaos_op(
                     }
                 }
                 6 => {
-                    // `Agy` native non-interrupting prompt-steer under chaos: verify ZERO
-                    // `session/cancel` for this session and `native_steer == true`.
+                    // `Agy` native non-interrupting prompt-steer under chaos (combining prior
+                    // unexpected Agy EOF -> continue -> steer on odd tags): verify ZERO
+                    // `session/cancel` for this session, `native_steer == true`, and strict causal
+                    // message ordering (`send.seq < steer.seq < steered_reply.seq`).
+                    let mut did_prior_eof = false;
+                    if tag % 2 == 1 {
+                        acp.enqueue_turn(SimAcpScriptedTurn {
+                            updates: vec![json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("Chaos agy pre-crash {tag}") }
+                            })],
+                            inject_mid_stream_eof: true,
+                            ..SimAcpScriptedTurn::default()
+                        });
+                        if let Ok(crash_res) = world.client_call(
+                            "chat.send",
+                            json!({
+                                "host_id": host,
+                                "thread_id": thread_id,
+                                "profile_id": "agy",
+                                "client_request_key": format!("chaos-agy-pre-eof-{host}-{tag}"),
+                                "text": format!("Chaos agy task before crash {tag}"),
+                            }),
+                            None,
+                        ) && crash_res["offline_queued"] != true
+                            && let Some(crash_aid) = crash_res["assistant_message_id"].as_str()
+                        {
+                            let raw_crash_aid =
+                                canban_types::unqualified_entity_id(crash_aid).to_owned();
+                            let _ = world.wait_until(2_500, |w| {
+                                let Some(srv) = w.server(&host_for_wait) else {
+                                    return Ok(true);
+                                };
+                                let list = srv.call(
+                                    "chat.messages.list",
+                                    json!({ "thread_id": raw_tid, "limit": 100 }),
+                                )?;
+                                let msgs: Vec<canban_bots::ChatMessage> =
+                                    serde_json::from_value(list["messages"].clone())?;
+                                Ok(msgs.iter().any(|m| {
+                                    m.id == raw_crash_aid
+                                        && m.status != canban_bots::ChatMessageStatus::Streaming
+                                }))
+                            });
+                            did_prior_eof = true;
+                        }
+                    }
+
+                    let send_text = if did_prior_eof {
+                        "continue".to_owned()
+                    } else {
+                        format!("Chaos agy prompt-steer send {tag}")
+                    };
+                    let steer_marker = format!("Chaos agy native steered {tag}");
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![
                             json!({
@@ -3162,12 +3214,15 @@ pub fn execute_bot_chaos_op(
                             "thread_id": thread_id,
                             "profile_id": "agy",
                             "client_request_key": format!("chaos-agy-steer-send-{host}-{tag}"),
-                            "text": format!("Chaos agy prompt-steer send {tag}"),
+                            "text": send_text,
                         }),
                         None,
                     ) && send_res["offline_queued"] != true
                         && send_res["assistant_message_id"].is_string()
                     {
+                        let send_user_id = send_res["message"]["id"]
+                            .as_str()
+                            .map(|id| canban_types::unqualified_entity_id(id).to_owned());
                         let in_prompt = world
                             .wait_until(1_500, |w| {
                                 Ok(w.server(&host_for_wait)
@@ -3194,7 +3249,7 @@ pub fn execute_bot_chaos_op(
                             acp.enqueue_turn(SimAcpScriptedTurn {
                                 updates: vec![json!({
                                     "sessionUpdate": "agent_message_chunk",
-                                    "content": { "type": "text", "text": format!("Chaos agy native steered {tag}") }
+                                    "content": { "type": "text", "text": steer_marker }
                                 })],
                                 ..SimAcpScriptedTurn::default()
                             });
@@ -3221,7 +3276,80 @@ pub fn execute_bot_chaos_op(
                                         "CHAOS AGY NATIVE STEER VIOLATION: session/cancel sent during Agy prompt-steer!"
                                     );
                                 }
+                                let steer_user_id = r["message"]["id"]
+                                    .as_str()
+                                    .map(|id| canban_types::unqualified_entity_id(id).to_owned());
+                                let settled = world
+                                    .wait_until(6_000, |w| {
+                                        let Some(srv) = w.server(&host_for_wait) else {
+                                            return Ok(true);
+                                        };
+                                        let list = srv.call(
+                                            "chat.messages.list",
+                                            json!({ "thread_id": raw_tid, "limit": 200 }),
+                                        )?;
+                                        let msgs: Vec<canban_bots::ChatMessage> =
+                                            serde_json::from_value(list["messages"].clone())?;
+                                        let any_streaming = msgs.iter().any(|m| {
+                                            m.status == canban_bots::ChatMessageStatus::Streaming
+                                        });
+                                        Ok(!any_streaming)
+                                    })
+                                    .is_ok();
+                                if settled
+                                    && let (Some(send_uid), Some(steer_uid), Some(srv)) = (
+                                        send_user_id.as_ref(),
+                                        steer_user_id.as_ref(),
+                                        world.server(&host),
+                                    )
+                                    && let Ok(list) = srv.call(
+                                        "chat.messages.list",
+                                        json!({ "thread_id": raw_tid, "limit": 200 }),
+                                    )
+                                    && let Ok(msgs) = serde_json::from_value::<
+                                        Vec<canban_bots::ChatMessage>,
+                                    >(
+                                        list["messages"].clone()
+                                    )
+                                {
+                                    let text_of = |m: &canban_bots::ChatMessage| -> String {
+                                        m.parts
+                                            .iter()
+                                            .filter_map(|p| match p {
+                                                canban_bots::ChatContentPart::Text { text } => {
+                                                    Some(text.as_str())
+                                                }
+                                                _ => None,
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("")
+                                    };
+                                    if let (Some(send_m), Some(steer_m), Some(reply_m)) = (
+                                        msgs.iter().find(|m| m.id == *send_uid),
+                                        msgs.iter().find(|m| m.id == *steer_uid),
+                                        msgs.iter().find(|m| {
+                                            m.sender_kind != canban_bots::ChatSenderKind::User
+                                                && m.status
+                                                    == canban_bots::ChatMessageStatus::Completed
+                                                && text_of(m).contains(&steer_marker)
+                                        }),
+                                    ) {
+                                        ensure!(
+                                            send_m.sequence < steer_m.sequence
+                                                && steer_m.sequence < reply_m.sequence,
+                                            "CHAOS AGY NATIVE STEER CAUSAL ORDER VIOLATION (host={host}, thread={raw_tid}, prior_eof={did_prior_eof}): send.seq={} steer.seq={} reply.seq={} (reply_id={}, steer_id={})",
+                                            send_m.sequence,
+                                            steer_m.sequence,
+                                            reply_m.sequence,
+                                            reply_m.id,
+                                            steer_m.id
+                                        );
+                                    }
+                                }
                                 world.hit("chaos.bots.agy_native_prompt_steer");
+                                if did_prior_eof {
+                                    world.hit("chaos.bots.agy_eof_continue_steer");
+                                }
                                 executed = true;
                             }
                         }
@@ -3592,27 +3720,158 @@ pub fn execute_bot_chaos_op(
 
             if *followup_flush {
                 // Exercise warm-reuse `FlushAndPark` right behind the idle final reply.
+                // On odd tags, also exercise mid-stream Agy native `chat.steer` and assert strict
+                // causal message sequence ordering on the swarm coordinator thread.
                 let _ = world.advance(std::time::Duration::from_millis(60));
-                let followup_marker = format!("Chaos {kind_label} followup ({tag}).");
-                acp.enqueue_turn(SimAcpScriptedTurn {
-                    updates: vec![json!({
-                        "sessionUpdate": "agent_message_chunk",
-                        "content": { "type": "text", "text": followup_marker }
-                    })],
-                    ..SimAcpScriptedTurn::default()
-                });
-                let mut fparams = json!({
-                    "thread_id": raw_tid,
-                    "client_request_key": format!("chaos-agy-swarm-followup-{tag}"),
-                    "text": format!("Confirm swarm {tag} summary"),
-                });
-                if let Some(pid) = profile_override {
-                    fparams["profile_id"] = json!(pid);
-                }
-                if let Ok(fres) = client_rpc_for_host(world, &host, "chat.send", fparams)
-                    && let Some(faid) = fres["assistant_message_id"].as_str()
-                {
-                    let _ = wait_chaos_msg_completed(world, &host, &raw_tid, faid);
+                if tag % 2 == 1 {
+                    let steer_marker = format!("Chaos {kind_label} swarm steered reply ({tag}).");
+                    acp.enqueue_turn(SimAcpScriptedTurn {
+                        updates: vec![
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": format!("Chaos {kind_label} swarm followup pre ({tag}) ") }
+                            }),
+                            json!({
+                                "sessionUpdate": "agent_message_chunk",
+                                "content": { "type": "text", "text": "tail" }
+                            }),
+                        ],
+                        inter_chunk_delay_ms: 2_500,
+                        ..SimAcpScriptedTurn::default()
+                    });
+                    let mut fparams = json!({
+                        "thread_id": raw_tid,
+                        "client_request_key": format!("chaos-agy-swarm-followup-{tag}"),
+                        "text": format!("Confirm swarm {tag} summary"),
+                    });
+                    if let Some(pid) = profile_override {
+                        fparams["profile_id"] = json!(pid);
+                    }
+                    if let Ok(fres) = client_rpc_for_host(world, &host, "chat.send", fparams)
+                        && fres["offline_queued"] != true
+                        && let Some(fuid_raw) = fres["message"]["id"].as_str()
+                    {
+                        let send_uid = canban_types::unqualified_entity_id(fuid_raw).to_owned();
+                        let host_for_wait = host.clone();
+                        let in_prompt = world
+                            .wait_until(2_000, |w| {
+                                Ok(w.server(&host_for_wait)
+                                    .and_then(|s| s.live_acp_session_phase(&raw_tid))
+                                    .is_some_and(|p| p.can_native_steer()))
+                            })
+                            .is_ok();
+                        if in_prompt {
+                            acp.enqueue_turn(SimAcpScriptedTurn {
+                                updates: vec![json!({
+                                    "sessionUpdate": "agent_message_chunk",
+                                    "content": { "type": "text", "text": steer_marker }
+                                })],
+                                ..SimAcpScriptedTurn::default()
+                            });
+                            let mut sparams = json!({
+                                "thread_id": raw_tid,
+                                "client_request_key": format!("chaos-agy-swarm-steer-{tag}"),
+                                "text": format!("Steer swarm {tag} summary"),
+                            });
+                            if let Some(pid) = profile_override {
+                                sparams["profile_id"] = json!(pid);
+                            }
+                            if let Ok(sres) =
+                                client_rpc_for_host(world, &host, "chat.steer", sparams)
+                                && sres["offline_queued"] != true
+                                && sres["native_steer"] == true
+                                && let Some(suid_raw) = sres["message"]["id"].as_str()
+                            {
+                                let steer_uid =
+                                    canban_types::unqualified_entity_id(suid_raw).to_owned();
+                                let settled = world
+                                    .wait_until(6_000, |w| {
+                                        let Some(srv) = w.server(&host_for_wait) else {
+                                            return Ok(true);
+                                        };
+                                        let list = srv.call(
+                                            "chat.messages.list",
+                                            json!({ "thread_id": raw_tid, "limit": 200 }),
+                                        )?;
+                                        let msgs: Vec<canban_bots::ChatMessage> =
+                                            serde_json::from_value(list["messages"].clone())?;
+                                        Ok(!msgs.iter().any(|m| {
+                                            m.status == canban_bots::ChatMessageStatus::Streaming
+                                        }))
+                                    })
+                                    .is_ok();
+                                if settled
+                                    && let Some(srv) = world.server(&host)
+                                    && let Ok(list) = srv.call(
+                                        "chat.messages.list",
+                                        json!({ "thread_id": raw_tid, "limit": 200 }),
+                                    )
+                                    && let Ok(msgs) =
+                                        serde_json::from_value::<Vec<canban_bots::ChatMessage>>(
+                                            list["messages"].clone(),
+                                        )
+                                {
+                                    let text_of = |m: &canban_bots::ChatMessage| -> String {
+                                        m.parts
+                                            .iter()
+                                            .filter_map(|p| match p {
+                                                canban_bots::ChatContentPart::Text { text } => {
+                                                    Some(text.as_str())
+                                                }
+                                                _ => None,
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join("")
+                                    };
+                                    if let (Some(send_m), Some(steer_m), Some(reply_m)) = (
+                                        msgs.iter().find(|m| m.id == send_uid),
+                                        msgs.iter().find(|m| m.id == steer_uid),
+                                        msgs.iter().find(|m| {
+                                            m.sender_kind != canban_bots::ChatSenderKind::User
+                                                && m.status
+                                                    == canban_bots::ChatMessageStatus::Completed
+                                                && text_of(m).contains(&steer_marker)
+                                        }),
+                                    ) {
+                                        ensure!(
+                                            send_m.sequence < steer_m.sequence
+                                                && steer_m.sequence < reply_m.sequence,
+                                            "CHAOS AGY SWARM STEER CAUSAL ORDER VIOLATION (host={host}, thread={raw_tid}): send.seq={} steer.seq={} reply.seq={} (reply_id={}, steer_id={})",
+                                            send_m.sequence,
+                                            steer_m.sequence,
+                                            reply_m.sequence,
+                                            reply_m.id,
+                                            steer_m.id
+                                        );
+                                    }
+                                }
+                            }
+                        } else if let Some(faid) = fres["assistant_message_id"].as_str() {
+                            let _ = wait_chaos_msg_completed(world, &host, &raw_tid, faid);
+                        }
+                    }
+                } else {
+                    let followup_marker = format!("Chaos {kind_label} followup ({tag}).");
+                    acp.enqueue_turn(SimAcpScriptedTurn {
+                        updates: vec![json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": followup_marker }
+                        })],
+                        ..SimAcpScriptedTurn::default()
+                    });
+                    let mut fparams = json!({
+                        "thread_id": raw_tid,
+                        "client_request_key": format!("chaos-agy-swarm-followup-{tag}"),
+                        "text": format!("Confirm swarm {tag} summary"),
+                    });
+                    if let Some(pid) = profile_override {
+                        fparams["profile_id"] = json!(pid);
+                    }
+                    if let Ok(fres) = client_rpc_for_host(world, &host, "chat.send", fparams)
+                        && let Some(faid) = fres["assistant_message_id"].as_str()
+                    {
+                        let _ = wait_chaos_msg_completed(world, &host, &raw_tid, faid);
+                    }
                 }
             } else {
                 // Settle the idle async final reply cleanly via SimClock advance + tick.

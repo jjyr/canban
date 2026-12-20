@@ -104,6 +104,9 @@ pub enum AgentEvent {
     NativeSteerSucceeded,
     /// Native `turn/steer` RPC failed; returns to `RunningPrompt` so caller can fall back.
     NativeSteerFailed,
+    /// Active native-steered turn rotated its streaming assistant message to `new_msg_id`
+    /// (strictly after the user's steer message sequence) upon post-steer output.
+    RotateActiveMessage { new_msg_id: String },
     /// `chat.cancel` (`for_steer = false`) or cancel-reuse `chat.steer` (`for_steer = true`).
     RequestCancel { for_steer: bool },
     /// Pre-prompt `PreparingTurn` noticed cancellation and exited cleanly without killing process.
@@ -451,6 +454,60 @@ impl AgentSessionPhase {
                         session_id,
                         active_msg_id,
                         supports_native_steer: true,
+                        invalidated,
+                    },
+                    Vec::new(),
+                ),
+                other => (other, Vec::new()),
+            },
+
+            AgentEvent::RotateActiveMessage { new_msg_id } => match state {
+                Self::RunningPrompt {
+                    live_process_id,
+                    session_id,
+                    supports_native_steer,
+                    invalidated,
+                    ..
+                } => (
+                    Self::RunningPrompt {
+                        live_process_id,
+                        session_id,
+                        active_msg_id: new_msg_id,
+                        supports_native_steer,
+                        invalidated,
+                    },
+                    Vec::new(),
+                ),
+                Self::SteeringNative {
+                    live_process_id,
+                    session_id,
+                    in_flight_steers,
+                    invalidated,
+                    ..
+                } => (
+                    Self::SteeringNative {
+                        live_process_id,
+                        session_id,
+                        active_msg_id: new_msg_id,
+                        in_flight_steers,
+                        invalidated,
+                    },
+                    Vec::new(),
+                ),
+                Self::CancellingPrompt {
+                    live_process_id,
+                    session_id,
+                    prompt_in_flight,
+                    steer_pending,
+                    invalidated,
+                    ..
+                } => (
+                    Self::CancellingPrompt {
+                        live_process_id,
+                        session_id,
+                        active_msg_id: new_msg_id,
+                        prompt_in_flight,
+                        steer_pending,
                         invalidated,
                     },
                     Vec::new(),

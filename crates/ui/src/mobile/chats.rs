@@ -5894,7 +5894,7 @@ fn thread_view_inner(
     let last_actions_by_thread: Stored<BTreeMap<String, Vec<(String, PendingActionStatus)>>> =
         stored(BTreeMap::new());
     effect(move || {
-        let (tid, seq, _open_actions_len, _active_acp_state, _chat_epoch) = fetch_inputs.get();
+        let (tid, seq, _open_actions_len, active_acp_state, _chat_epoch) = fetch_inputs.get();
         let _r_tick = retry_tick.get();
         let r_epoch = ui.reconnect_epoch.get();
         let reconnect_bumped = last_reconnect_epoch.replace(r_epoch) != r_epoch;
@@ -5951,15 +5951,17 @@ fn thread_view_inner(
                 .max()
                 .unwrap_or(0)
         });
+        let acp_active_in_model = active_acp_state.is_some_and(AcpSessionState::is_active);
         let caught_up_during_turn = !must_reload
             && !local_has_streaming
             && hydrated.get_untracked()
             && ui.chats.pending_turns.with_untracked(|map| {
                 map.get(&tid).is_some_and(|pending| {
-                    local_highwater
-                        .max(pending.baseline_sequence)
-                        .saturating_add(1)
-                        >= seq
+                    (!pending.is_native_steer || acp_active_in_model)
+                        && local_highwater
+                            .max(pending.baseline_sequence)
+                            .saturating_add(1)
+                            >= seq
                 })
             });
         let skip_fetch = !local_has_streaming
@@ -6619,6 +6621,7 @@ fn thread_view_inner(
                         request_key: client_request_key.clone(),
                         assistant_message_id: None,
                         baseline_sequence,
+                        is_native_steer: false,
                     },
                 );
             });
@@ -6735,7 +6738,12 @@ fn thread_view_inner(
                         }
                         return;
                     }
+                    let mut hydrated_user_seq: Option<u64> = None;
+                    let mut already_has_post_steer_assistant = false;
                     if let Ok(msg) = serde_json::from_value::<ChatMessage>(val["message"].clone()) {
+                        if msg.sequence != u64::MAX {
+                            hydrated_user_seq = Some(msg.sequence);
+                        }
                         if let Some(mut list) = messages.try_get() {
                             list.retain(|m| {
                                 m.id != opt_id_cb
@@ -6748,6 +6756,14 @@ fn thread_view_inner(
                                 list.push(msg.clone());
                             }
                             list.sort_by_key(|m| m.sequence);
+                            if let Some(seq) = hydrated_user_seq {
+                                already_has_post_steer_assistant = list.iter().any(|m| {
+                                    m.sender_kind != ChatSenderKind::User
+                                        && !m.id.starts_with("optimistic:")
+                                        && m.sequence != u64::MAX
+                                        && m.sequence > seq
+                                });
+                            }
                             let _ = messages.try_set(list);
                         }
                         ui.chats.threads.update(|map| {
@@ -6777,6 +6793,17 @@ fn thread_view_inner(
                                     .map(|m| m.sequence)
                                     .max()
                                     .unwrap_or(entry.highwater_sequence);
+                                if let Some(seq) = hydrated_user_seq
+                                    && !already_has_post_steer_assistant
+                                {
+                                    already_has_post_steer_assistant =
+                                        entry.messages.iter().any(|m| {
+                                            m.sender_kind != ChatSenderKind::User
+                                                && !m.id.starts_with("optimistic:")
+                                                && m.sequence != u64::MAX
+                                                && m.sequence > seq
+                                        });
+                                }
                             }
                         });
                     }
@@ -6792,12 +6819,25 @@ fn thread_view_inner(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
+                    let is_native_steer = val["native_steer"].as_bool() == Some(true);
                     if let Some(aid) = assistant_id {
                         ui.chats.pending_turns.update(|m| {
                             if let Some(pending) = m.get_mut(&tid_cb)
                                 && pending.request_key == req_key_cb
                             {
                                 pending.assistant_message_id = Some(aid);
+                            }
+                        });
+                    } else if is_native_steer && !already_has_post_steer_assistant {
+                        ui.chats.pending_turns.update(|m| {
+                            if let Some(pending) = m.get_mut(&tid_cb)
+                                && pending.request_key == req_key_cb
+                            {
+                                if let Some(seq) = hydrated_user_seq {
+                                    pending.baseline_sequence = pending.baseline_sequence.max(seq);
+                                }
+                                pending.assistant_message_id = None;
+                                pending.is_native_steer = true;
                             }
                         });
                     } else {

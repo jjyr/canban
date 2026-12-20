@@ -200,6 +200,7 @@ where
     next_turn_token: AtomicU64,
     supports_prompt_steer: bool,
     outbound_tx: mpsc::Sender<Vec<u8>>,
+    event_tx: mpsc::Sender<AcpEvent>,
     pending: Arc<Mutex<PendingMap>>,
     active_prompt: Arc<StdMutex<Option<ActivePromptSlot>>>,
     stream_closed: Arc<AtomicBool>,
@@ -273,13 +274,14 @@ where
 
         let reader_pending = Arc::clone(&pending);
         let reader_outbound = outbound_tx.clone();
+        let reader_event_tx = event_tx.clone();
         let reader_active_prompt = Arc::clone(&active_prompt);
         let reader_stream_closed = Arc::clone(&stream_closed);
         let reader_task = tokio::spawn(run_reader(
             reader,
             reader_pending,
             reader_outbound,
-            event_tx,
+            reader_event_tx,
             reader_active_prompt,
             reader_stream_closed,
         ));
@@ -289,6 +291,7 @@ where
             next_turn_token: AtomicU64::new(1),
             supports_prompt_steer,
             outbound_tx,
+            event_tx,
             pending,
             active_prompt,
             stream_closed,
@@ -702,11 +705,16 @@ where
             encode_jsonrpc_request(&id2, "session/prompt", serde_json::to_value(prompt_params)?)?;
         let (tx2, mut rx2) = oneshot::channel();
 
-        // Reserve outbound capacity BEFORE taking `active_prompt` lock so sending `frame2`
-        // cannot fail or block after `pending_steer_seq` is published.
+        // Reserve outbound and event-channel capacity BEFORE taking `active_prompt` lock so
+        // emitting `SteerBoundary` + `frame2` cannot fail or block after `pending_steer_seq`
+        // is published, and `SteerBoundary` is strictly ordered ahead of every post-steer frame.
         let permit = self.outbound_tx.reserve().await.map_err(|_| {
             anyhow::anyhow!("ACP outbound writer closed before sending steer prompt")
         })?;
+        let event_permit =
+            self.event_tx.reserve().await.map_err(|_| {
+                anyhow::anyhow!("ACP event channel closed before sending steer prompt")
+            })?;
 
         {
             let mut map = self.pending.lock().await;
@@ -728,6 +736,7 @@ where
                 let new_seq = prev_seq + 1;
                 slot.pending_steer_seq = Some(new_seq);
                 let state_rx = slot.state_tx.subscribe();
+                event_permit.send(AcpEvent::SteerBoundary);
                 permit.send(frame2);
                 Some((prev_seq, new_seq, state_rx))
             } else {
@@ -1223,10 +1232,16 @@ async fn handle_raw_line(
                             update.meta =
                                 update.update.get("_meta").filter(|v| !v.is_null()).cloned();
                         }
-                        if is_turn_activity_session_update(&update.update) {
+                        let is_activity = is_turn_activity_session_update(&update.update);
+                        let upd_session_id = update.session_id.clone();
+                        // Push the pre-steer activity frame onto `event_tx` BEFORE waking any
+                        // `session_steer` awaiting the startup ordering barrier so `SteerBoundary`
+                        // is strictly ordered AFTER P1's initial activity frame.
+                        let _ = event_tx.send(AcpEvent::SessionUpdate(update)).await;
+                        if is_activity {
                             let mut guard = active_prompt.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(slot) = guard.as_mut()
-                                && slot.session_id == update.session_id
+                                && slot.session_id == upd_session_id
                                 && slot.p1_sent
                                 && !slot.p1_activity
                             {
@@ -1234,7 +1249,6 @@ async fn handle_raw_line(
                                 bump_state(&slot.state_tx);
                             }
                         }
-                        let _ = event_tx.send(AcpEvent::SessionUpdate(update)).await;
                     }
                     Err(err) => {
                         let _ = event_tx

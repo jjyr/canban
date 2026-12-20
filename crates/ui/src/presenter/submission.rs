@@ -769,7 +769,8 @@ impl CommittedWrites {
                     let started_turn = reply["assistant_message_id"]
                         .as_str()
                         .map(str::trim)
-                        .is_some_and(|s| !s.is_empty());
+                        .is_some_and(|s| !s.is_empty())
+                        || reply["native_steer"].as_bool() == Some(true);
                     let key = (msg.thread_id.clone(), host.to_owned());
                     self.chat_cancelled_turns.remove(&key);
                     let receipt = ChatActivityReceipt {

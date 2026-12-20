@@ -1716,6 +1716,41 @@ impl AppServer {
         }
     }
 
+    /// Migrates any pending external channel reply target from `old_msg` to `new_msg_id`
+    /// when a native-steered turn rotates its streaming assistant message. If `old_msg`
+    /// finalized as `Completed`, delivers its pre-steer reply so every completed Bot message
+    /// on a channel thread is durably delivered and acked; otherwise clears `old_msg`'s target.
+    pub(crate) fn migrate_channel_reply_target_on_rotate(
+        &self,
+        thread_id: &str,
+        old_msg: &ChatMessage,
+        new_msg_id: &str,
+    ) {
+        let target = {
+            let rt = self.channel_runtime.lock().unwrap();
+            rt.pending_reply_targets.get(&old_msg.id).cloned()
+        }
+        .or_else(|| self.load_persisted_pending_channel_reply_target(&old_msg.id));
+
+        if let Some(target) = target {
+            self.persist_pending_channel_reply_target(new_msg_id, &target);
+            self.channel_runtime
+                .lock()
+                .unwrap()
+                .pending_reply_targets
+                .insert(new_msg_id.to_owned(), target);
+            if old_msg.status == ChatMessageStatus::Completed {
+                self.deliver_channel_outbound_reply(thread_id, old_msg);
+            } else {
+                self.clear_pending_channel_reply_target(&old_msg.id);
+            }
+        } else if old_msg.status == ChatMessageStatus::Completed
+            && parse_channel_thread_id(thread_id).is_some()
+        {
+            self.deliver_channel_outbound_reply(thread_id, old_msg);
+        }
+    }
+
     fn load_persisted_pending_channel_reply_target(
         &self,
         msg_id: &str,

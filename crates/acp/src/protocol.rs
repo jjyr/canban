@@ -1550,6 +1550,12 @@ pub enum AcpEvent {
         message: String,
         raw_line: Option<String>,
     },
+    /// Synthetic in-band boundary emitted strictly after any pre-steer `SessionUpdate`
+    /// frames and strictly before dispatching a native steer (`session/prompt` baton-handoff
+    /// or Codex `turn/steer`) on the wire. Instructs the runtime pump to rotate to a fresh
+    /// streaming assistant message (`sequence > steer_user.sequence`) upon the next post-steer
+    /// output so causal message ordering is preserved.
+    SteerBoundary,
     Closed {
         reason: Option<String>,
     },

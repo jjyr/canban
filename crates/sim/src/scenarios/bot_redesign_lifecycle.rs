@@ -4618,16 +4618,60 @@ pub fn run(seed: u64) -> Result<u64> {
                 && act_agy_steer["cancelled_previous"].as_bool() == Some(false),
             "steer after active-turn agy->codex->agy toggle-back must use non-interrupting Agy native prompt-steer: {act_agy_steer}"
         );
-        let act_agy_steered_asst = act_agy_steer["assistant_message_id"]
-            .as_str()
-            .context("act_agy_steered_asst")?
-            .to_owned();
-        ensure!(
-            act_agy_steered_asst == act_agy_asst,
-            "Agy native prompt-steer after toggle-back must keep same assistant_message_id: {act_agy_steered_asst} vs {act_agy_asst}"
-        );
-        let steered_agy_reuse_msg = wait_for_msg_terminal(world, &mo_tid, &act_agy_steered_asst)?;
-        ensure!(steered_agy_reuse_msg.status == ChatMessageStatus::Completed);
+        let act_agy_steer_user_id = unqualified_entity_id(
+            act_agy_steer["message"]["id"]
+                .as_str()
+                .context("act_agy_steer message.id")?,
+        )
+        .to_owned();
+        let _ = &act_agy_asst;
+        world.wait_until(10_000, |w| {
+            let page = w.server(REMOTE_HOST).unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": &mo_tid, "limit": 100 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(page["messages"].clone())?;
+            let any_streaming = msgs
+                .iter()
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let has_reply = msgs.iter().any(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && m.parts.iter().any(|p| {
+                        matches!(p, ChatContentPart::Text { text } if text.contains("Steered agy warm reuse reply."))
+                    })
+            });
+            Ok(!any_streaming && has_reply)
+        })?;
+        {
+            let page = world.server(REMOTE_HOST).unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": &mo_tid, "limit": 100 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(page["messages"].clone())?;
+            let steer_msg = msgs
+                .iter()
+                .find(|m| m.id == act_agy_steer_user_id)
+                .context("14.7a steer user message missing")?;
+            let reply_msg = msgs
+                .iter()
+                .find(|m| {
+                    m.sender_kind != canban_bots::ChatSenderKind::User
+                        && m.status == ChatMessageStatus::Completed
+                        && m.parts.iter().any(|p| {
+                            matches!(p, ChatContentPart::Text { text } if text.contains("Steered agy warm reuse reply."))
+                        })
+                })
+                .context("14.7a steered reply missing")?;
+            ensure!(
+                steer_msg.sequence < reply_msg.sequence,
+                "14.7a AGY NATIVE STEER CAUSAL ORDER VIOLATION: steer.seq={} >= steered_reply.seq={} (reply_id={:?}, steer_id={:?})",
+                steer_msg.sequence,
+                reply_msg.sequence,
+                reply_msg.id,
+                steer_msg.id
+            );
+        }
         ensure!(
             acp_remote.cancel_count() == cancels_before_act_agy_steer
                 && acp_remote.prompt_steer_count() == prompt_steers_before_act_agy_steer + 1
@@ -4810,8 +4854,60 @@ pub fn run(seed: u64) -> Result<u64> {
             codex_native_steer["native_steer"].as_bool() == Some(true),
             "codex->agy->codex active toggle-back must preserve native steer: {codex_native_steer}"
         );
-        let codex_back_msg = wait_for_msg_terminal(world, &mo_tid, &codex_back_asst)?;
-        ensure!(codex_back_msg.status == ChatMessageStatus::Completed);
+        let codex_steer_user_id = unqualified_entity_id(
+            codex_native_steer["message"]["id"]
+                .as_str()
+                .context("codex_native_steer message.id")?,
+        )
+        .to_owned();
+        let _ = &codex_back_asst;
+        world.wait_until(10_000, |w| {
+            let page = w.server(REMOTE_HOST).unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": &mo_tid, "limit": 100 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(page["messages"].clone())?;
+            let any_streaming = msgs
+                .iter()
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let has_reply = msgs.iter().any(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && m.parts.iter().any(|p| {
+                        matches!(p, ChatContentPart::Text { text } if text.contains("[steered: Native steer into untainted active codex turn]"))
+                    })
+            });
+            Ok(!any_streaming && has_reply)
+        })?;
+        {
+            let page = world.server(REMOTE_HOST).unwrap().call(
+                "chat.messages.list",
+                json!({ "thread_id": &mo_tid, "limit": 100 }),
+            )?;
+            let msgs: Vec<ChatMessage> = serde_json::from_value(page["messages"].clone())?;
+            let steer_msg = msgs
+                .iter()
+                .find(|m| m.id == codex_steer_user_id)
+                .context("14.7c codex steer user message missing")?;
+            let reply_msg = msgs
+                .iter()
+                .find(|m| {
+                    m.sender_kind != canban_bots::ChatSenderKind::User
+                        && m.status == ChatMessageStatus::Completed
+                        && m.parts.iter().any(|p| {
+                            matches!(p, ChatContentPart::Text { text } if text.contains("[steered: Native steer into untainted active codex turn]"))
+                        })
+                })
+                .context("14.7c codex steered reply missing")?;
+            ensure!(
+                steer_msg.sequence < reply_msg.sequence,
+                "14.7c CODEX NATIVE STEER CAUSAL ORDER VIOLATION: steer.seq={} >= steered_reply.seq={} (reply_id={:?}, steer_id={:?})",
+                steer_msg.sequence,
+                reply_msg.sequence,
+                reply_msg.id,
+                steer_msg.id
+            );
+        }
         ensure!(
             acp_remote.native_steer_count() == native_steers_before_codex_back + 1
                 && acp_remote.process_spawn_count() == spawns_codex_warm

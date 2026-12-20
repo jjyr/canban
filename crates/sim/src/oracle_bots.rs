@@ -2326,7 +2326,8 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
             messages_by_thread.insert(thread.id.clone(), (thread, messages));
         }
 
-        // 4. ACP Wire-to-Chat Session Reply Completeness across Conversation, Task, and Bot.
+        // 4. ACP Wire-to-Chat Session Reply Completeness & Causal Message Ordering across
+        //    Conversation, Task, and Bot threads.
         let fp_stats = handle.failpoints.stats();
         let had_storage_fault = fp_stats.iter().any(|(name, st)| {
             st.fired > 0
@@ -2336,21 +2337,148 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
         });
         if !had_storage_fault {
             let mut thread_by_provider_sid: BTreeMap<String, String> = BTreeMap::new();
-            let mut unhealthy_provider_sids: BTreeSet<String> = BTreeSet::new();
+            let mut latest_session_by_provider_sid: BTreeMap<
+                String,
+                &canban_bots::AcpSessionRecord,
+            > = BTreeMap::new();
             for sess in &snap.acp_sessions {
                 if let Some(ref psid) = sess.provider_session_id {
                     thread_by_provider_sid.insert(psid.clone(), sess.thread_id.clone());
-                    if matches!(
-                        sess.state,
-                        canban_bots::AcpSessionState::Interrupted
-                            | canban_bots::AcpSessionState::Failed
-                    ) {
-                        unhealthy_provider_sids.insert(psid.clone());
+                    let replace = latest_session_by_provider_sid.get(psid).is_none_or(|prev| {
+                        (sess.updated_at, sess.created_at, sess.generation)
+                            >= (prev.updated_at, prev.created_at, prev.generation)
+                    });
+                    if replace {
+                        latest_session_by_provider_sid.insert(psid.clone(), sess);
                     }
                 }
             }
             let untainted_replies = handle.acp.untainted_emitted_parent_replies();
             if !untainted_replies.is_empty() {
+                let prompt_telemetry = handle.acp.prompt_telemetry();
+                let steer_telemetry = handle.acp.steer_telemetry();
+                let steer_req_keys: BTreeSet<String> = steer_telemetry
+                    .iter()
+                    .filter_map(|s| s.client_request_key.clone())
+                    .collect();
+
+                fn resolve_trigger_msg<'a>(
+                    msgs: &'a [ChatMessage],
+                    trigger_id: Option<&str>,
+                    req_key: Option<&str>,
+                ) -> Option<&'a ChatMessage> {
+                    if let Some(id) = trigger_id {
+                        let raw_id = canban_types::unqualified_entity_id(id);
+                        if let Some(found) = msgs
+                            .iter()
+                            .find(|m| canban_types::unqualified_entity_id(&m.id) == raw_id)
+                        {
+                            return Some(found);
+                        }
+                    }
+                    if let Some(key) = req_key {
+                        return msgs.iter().find(|m| {
+                            !matches!(m.sender_kind, ChatSenderKind::Bot | ChatSenderKind::Agent)
+                                && m.client_request_key.as_deref() == Some(key)
+                        });
+                    }
+                    None
+                }
+
+                // Per-thread trigger sequences for native steers vs separate turns, used to
+                // bound each reply's causal window to `(trig_msg.sequence, upper_bound_seq)` so
+                // neither identical text in a later turn nor a later turn's failure can mask an
+                // inversion or swallowed reply in an earlier turn.
+                let mut steer_trigger_seqs_by_thread: BTreeMap<String, BTreeSet<u64>> =
+                    BTreeMap::new();
+                for reply in &untainted_replies {
+                    if !reply.is_steer_reply {
+                        continue;
+                    }
+                    let tid_opt = reply
+                        .thread_id
+                        .as_deref()
+                        .map(|t| canban_types::unqualified_entity_id(t).to_owned())
+                        .filter(|t| messages_by_thread.contains_key(t))
+                        .or_else(|| thread_by_provider_sid.get(&reply.session_id).cloned());
+                    if let Some(tid) = tid_opt
+                        && let Some((_, msgs)) = messages_by_thread.get(&tid)
+                        && let Some(trig) = resolve_trigger_msg(
+                            msgs,
+                            reply.trigger_message_id.as_deref(),
+                            reply.client_request_key.as_deref(),
+                        )
+                    {
+                        steer_trigger_seqs_by_thread
+                            .entry(tid)
+                            .or_default()
+                            .insert(trig.sequence);
+                    }
+                }
+                for (tid, (_, msgs)) in &messages_by_thread {
+                    for m in msgs {
+                        if !matches!(m.sender_kind, ChatSenderKind::Bot | ChatSenderKind::Agent)
+                            && m.client_request_key
+                                .as_deref()
+                                .is_some_and(|k| steer_req_keys.contains(k))
+                        {
+                            steer_trigger_seqs_by_thread
+                                .entry(tid.clone())
+                                .or_default()
+                                .insert(m.sequence);
+                        }
+                    }
+                }
+
+                let mut non_steer_turn_seqs_by_thread: BTreeMap<String, BTreeSet<u64>> =
+                    BTreeMap::new();
+                for tel in &prompt_telemetry {
+                    let tid_opt = tel
+                        .thread_id
+                        .as_deref()
+                        .map(|t| canban_types::unqualified_entity_id(t).to_owned())
+                        .filter(|t| messages_by_thread.contains_key(t))
+                        .or_else(|| thread_by_provider_sid.get(&tel.session_id).cloned());
+                    if let Some(tid) = tid_opt
+                        && let Some((_, msgs)) = messages_by_thread.get(&tid)
+                        && let Some(trig) = resolve_trigger_msg(
+                            msgs,
+                            tel.trigger_message_id.as_deref(),
+                            tel.client_request_key.as_deref(),
+                        )
+                    {
+                        let is_native_steer = steer_trigger_seqs_by_thread
+                            .get(&tid)
+                            .is_some_and(|s| s.contains(&trig.sequence));
+                        if !is_native_steer {
+                            non_steer_turn_seqs_by_thread
+                                .entry(tid)
+                                .or_default()
+                                .insert(trig.sequence);
+                        }
+                    }
+                }
+                // Also include non-steer user messages whose immediately following message is a
+                // Failed/Interrupted non-user message (e.g. connect/initialize EOF before prompt).
+                for (tid, (_, msgs)) in &messages_by_thread {
+                    let steer_seqs = steer_trigger_seqs_by_thread.get(tid);
+                    for pair in msgs.windows(2) {
+                        if pair[0].sender_kind == ChatSenderKind::User
+                            && !steer_seqs.is_some_and(|s| s.contains(&pair[0].sequence))
+                            && pair[1].sender_kind != ChatSenderKind::User
+                            && matches!(
+                                pair[1].status,
+                                ChatMessageStatus::Failed | ChatMessageStatus::Interrupted
+                            )
+                        {
+                            non_steer_turn_seqs_by_thread
+                                .entry(tid.clone())
+                                .or_default()
+                                .insert(pair[0].sequence);
+                        }
+                    }
+                }
+
                 let mut combined_text_by_thread: BTreeMap<String, String> = BTreeMap::new();
                 for (tid, (_, msgs)) in &messages_by_thread {
                     let mut all_text = String::new();
@@ -2364,34 +2492,140 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                     combined_text_by_thread.insert(tid.clone(), all_text);
                 }
                 let mut verified_any_wire_reply = false;
+                let mut verified_any_causal_order = false;
                 for reply in &untainted_replies {
-                    if unhealthy_provider_sids.contains(&reply.session_id) {
-                        continue;
-                    }
-                    let Some(tid) = thread_by_provider_sid.get(&reply.session_id) else {
+                    let tid_opt = reply
+                        .thread_id
+                        .as_deref()
+                        .map(|t| canban_types::unqualified_entity_id(t).to_owned())
+                        .filter(|t| messages_by_thread.contains_key(t))
+                        .or_else(|| thread_by_provider_sid.get(&reply.session_id).cloned());
+                    let Some(tid) = tid_opt else {
                         continue;
                     };
-                    let Some((thread, _)) = messages_by_thread.get(tid) else {
+                    let Some((thread, msgs)) = messages_by_thread.get(&tid) else {
                         continue;
                     };
                     let owner_kind = classify_session_owner_kind(&thread.owner, &thread.id);
-                    let persisted = combined_text_by_thread
-                        .get(tid)
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    ensure!(
-                        persisted.contains(reply.text.as_str()),
-                        "[{host_name}] ACP SESSION REPLY COMPLETENESS VIOLATION ({owner_kind} thread='{}', provider_session_id='{}', unsolicited={}): wire-emitted parent agent_message_chunk {:?} missing from persisted completed ChatMessages (persisted={:?})",
-                        tid,
-                        reply.session_id,
-                        reply.unsolicited,
-                        reply.text,
-                        persisted
+
+                    // Locate the triggering message (preferring exact `trigger_message_id`, then
+                    // non-Bot/non-Agent `client_request_key`).
+                    let trigger_msg = resolve_trigger_msg(
+                        msgs,
+                        reply.trigger_message_id.as_deref(),
+                        reply.client_request_key.as_deref(),
                     );
-                    verified_any_wire_reply = true;
+
+                    if let Some(trig_msg) = trigger_msg {
+                        // Do NOT exempt replies with known causal triggers via
+                        // `latest_sess.created_at`: warm session reuse preserves the original
+                        // `created_at`, so a later failed turn on the same warm session would
+                        // otherwise mask earlier turns! Rely strictly on per-turn tainting +
+                        // the bounded causal window `(trig_msg.sequence, upper_bound_seq)`.
+                        let upper_bound_seq: Option<u64> = non_steer_turn_seqs_by_thread
+                            .get(&tid)
+                            .and_then(|seqs| seqs.range((trig_msg.sequence + 1)..).next().copied());
+                        let in_window = |seq: u64| -> bool {
+                            seq > trig_msg.sequence && upper_bound_seq.is_none_or(|ub| seq < ub)
+                        };
+                        let has_causal_reply = msgs.iter().any(|m| {
+                            m.sender_kind != ChatSenderKind::User
+                                && m.status == ChatMessageStatus::Completed
+                                && in_window(m.sequence)
+                                && combined_message_text(m).contains(reply.text.as_str())
+                        });
+                        if !has_causal_reply {
+                            let dangling_in_window = !msgs.iter().any(|m| {
+                                m.sender_kind != ChatSenderKind::User && in_window(m.sequence)
+                            });
+                            if let Some(inverted_msg) = msgs.iter().find(|m| {
+                                m.sender_kind != ChatSenderKind::User
+                                    && m.status == ChatMessageStatus::Completed
+                                    && m.sequence <= trig_msg.sequence
+                                    && combined_message_text(m).contains(reply.text.as_str())
+                            }) {
+                                bail!(
+                                    "[{host_name}] ACP CAUSAL MESSAGE-ORDERING VIOLATION ({owner_kind} thread='{tid}', provider_session_id='{}', is_steer_reply={}, prompt_seq={}, dangling_in_window={dangling_in_window}, window=({}, {:?})): wire-emitted reply {:?} triggered by {:?} message '{}' (seq={}, key={:?}) was persisted in earlier message '{}' at seq={} (<= trigger seq={}) — message order inverted!",
+                                    reply.session_id,
+                                    reply.is_steer_reply,
+                                    reply.prompt_seq,
+                                    trig_msg.sequence,
+                                    upper_bound_seq,
+                                    reply.text,
+                                    trig_msg.sender_kind,
+                                    trig_msg.id,
+                                    trig_msg.sequence,
+                                    trig_msg.client_request_key,
+                                    inverted_msg.id,
+                                    inverted_msg.sequence,
+                                    trig_msg.sequence
+                                );
+                            }
+                            let aborted_in_window = msgs.iter().any(|m| {
+                                in_window(m.sequence)
+                                    && m.sender_kind != ChatSenderKind::User
+                                    && matches!(
+                                        m.status,
+                                        ChatMessageStatus::Interrupted | ChatMessageStatus::Failed
+                                    )
+                            });
+                            if !aborted_in_window {
+                                let persisted = combined_text_by_thread
+                                    .get(&tid)
+                                    .map(String::as_str)
+                                    .unwrap_or("");
+                                bail!(
+                                    "[{host_name}] ACP SESSION REPLY COMPLETENESS VIOLATION ({owner_kind} thread='{tid}', provider_session_id='{}', is_steer_reply={}, prompt_seq={}, dangling_in_window={dangling_in_window}, window=({}, {:?})): wire-emitted parent reply {:?} triggered by message '{}' (seq={}) missing from persisted completed ChatMessages in causal window (persisted={:?})",
+                                    reply.session_id,
+                                    reply.is_steer_reply,
+                                    reply.prompt_seq,
+                                    trig_msg.sequence,
+                                    upper_bound_seq,
+                                    reply.text,
+                                    trig_msg.id,
+                                    trig_msg.sequence,
+                                    persisted
+                                );
+                            }
+                        } else {
+                            verified_any_causal_order = true;
+                            verified_any_wire_reply = true;
+                        }
+                    } else {
+                        // Only apply the `latest_sess` unhealthy-generation guard to unsolicited
+                        // or metadata-less replies that lack a per-turn `trigger_msg`.
+                        if let Some(latest_sess) =
+                            latest_session_by_provider_sid.get(&reply.session_id)
+                            && matches!(
+                                latest_sess.state,
+                                canban_bots::AcpSessionState::Interrupted
+                                    | canban_bots::AcpSessionState::Failed
+                            )
+                            && reply.emitted_at_ms >= latest_sess.created_at
+                        {
+                            continue;
+                        }
+                        let persisted = combined_text_by_thread
+                            .get(&tid)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        ensure!(
+                            persisted.contains(reply.text.as_str()),
+                            "[{host_name}] ACP SESSION REPLY COMPLETENESS VIOLATION ({owner_kind} thread='{}', provider_session_id='{}', unsolicited={}): wire-emitted parent agent_message_chunk {:?} missing from persisted completed ChatMessages (persisted={:?})",
+                            tid,
+                            reply.session_id,
+                            reply.unsolicited,
+                            reply.text,
+                            persisted
+                        );
+                        verified_any_wire_reply = true;
+                    }
                 }
                 if verified_any_wire_reply {
                     world.hit("oracle.acp_wire_reply_completeness_checked");
+                }
+                if verified_any_causal_order {
+                    world.hit("oracle.acp_wire_reply_causal_order_checked");
                 }
             }
         }

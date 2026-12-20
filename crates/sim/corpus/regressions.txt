@@ -24,3 +24,4 @@ chaos 3991732681359397417 60 # Ranked moves must exclude host-qualified aliases 
 chaos 9629898903262644374 60 # Conflict resolution must become visible to other clients before strict convergence
 ui_hover_stability 2026 # Desktop Inbox, utility chips, and schedule controls survive unrelated updates
 chaos 1906657862272805328 # Spurious local_cache_gen bump and sync_one_host_once stale_inflight discard under WAN latency
+chaos 7599761012363072768 40 # Native in-turn steer causal message-ordering inversion after Agy EOF restart

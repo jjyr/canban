@@ -324,13 +324,15 @@ impl QueuedChatMessage {
 pub const INPUT_HISTORY_CAP: usize = 100;
 
 /// Optimistic local state for a turn whose `chat.send`/`chat.steer` is in flight
-/// or whose server receipt returned `assistant_message_id` before `chat.delta` arrived.
+/// or whose server receipt returned `assistant_message_id` (or `native_steer: true`)
+/// before `chat.delta` arrived.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingTurnState {
     pub started_at_ms: u64,
     pub request_key: String,
     pub assistant_message_id: Option<String>,
     pub baseline_sequence: u64,
+    pub is_native_steer: bool,
 }
 
 /// Terminal settlement marker recorded immediately on receiving a non-user terminal
@@ -5594,6 +5596,75 @@ pub fn init(ui: Ui) {
         }
     });
 
+    // Reconcile confirmed native-steer `pending_turns` (`is_native_steer && assistant_message_id.is_none()`)
+    // once the snapshot reports the thread's ACP session settled non-active (`Idle` / `Failed` / `Closed`)
+    // and no `Streaming` message remains. Prevents a zero-output native steer on an active or background
+    // thread from stranding a stuck spinner or blocking FIFO queue auto-drain, while never pruning
+    // an in-flight RPC (`is_native_steer == false`) or a mid-fallback `Interrupted` gap.
+    effect(move || {
+        let has_native_steer_pending = ui.chats.pending_turns.with(|m| {
+            m.values()
+                .any(|p| p.is_native_steer && p.assistant_message_id.is_none())
+        });
+        if !has_native_steer_pending {
+            return;
+        }
+        let to_clear: Vec<String> = ui.chats.pending_turns.with_untracked(|pending_map| {
+            ui.snapshot.with(|snap| {
+                ui.chats.threads.with(|threads| {
+                    pending_map
+                        .iter()
+                        .filter_map(|(tid, pending)| {
+                            if !pending.is_native_steer || pending.assistant_message_id.is_some() {
+                                return None;
+                            }
+                            if thread_active_acp_state(snap, tid).is_some() {
+                                return None;
+                            }
+                            let summary_state = snap
+                                .chat_threads
+                                .iter()
+                                .find(|t| t.id == *tid)
+                                .and_then(|t| t.active_acp_state);
+                            // Keep armed across the brief `Interrupted` window during native-steer
+                            // rejection fallback (`cancel_acp_turn_and_reserve_steer -> prepare_acp_turn`)
+                            // unless the user explicitly cancelled this thread.
+                            if summary_state == Some(AcpSessionState::Interrupted)
+                                && !ui
+                                    .chats
+                                    .cancelled_threads
+                                    .with_untracked(|s| s.contains(tid))
+                            {
+                                return None;
+                            }
+                            let entry = threads.get(tid)?;
+                            let has_streaming = entry
+                                .messages
+                                .iter()
+                                .any(|m| m.status == ChatMessageStatus::Streaming);
+                            if has_streaming {
+                                return None;
+                            }
+                            let confirmed_user_msg = entry.messages.iter().any(|m| {
+                                !is_placeholder_message(m)
+                                    && m.client_request_key.as_deref()
+                                        == Some(pending.request_key.as_str())
+                            });
+                            confirmed_user_msg.then(|| tid.clone())
+                        })
+                        .collect()
+                })
+            })
+        });
+        if !to_clear.is_empty() {
+            ui.chats.pending_turns.update(|m| {
+                for tid in &to_clear {
+                    m.remove(tid);
+                }
+            });
+        }
+    });
+
     // Auto-drain FIFO queue across ALL threads with queued messages when a streaming turn finishes naturally.
     let was_streaming: Stored<BTreeMap<String, bool>> = stored(BTreeMap::new());
     let watched_stream_states = computed(move || {
@@ -6439,10 +6510,39 @@ pub fn apply_chat_delta_event(
         }
     });
     if clear_pending_turn {
+        let acp_active_now = ui
+            .snapshot
+            .with_untracked(|snap| thread_active_acp_state(snap, &qualified_tid).is_some());
+        let terminal_completed_or_failed = matches!(
+            &delta_patch,
+            ChatDeltaPatch::FullMessage { message }
+                if message.sender_kind != ChatSenderKind::User
+                    && matches!(
+                        message.status,
+                        ChatMessageStatus::Completed | ChatMessageStatus::Failed
+                    )
+        );
         ui.chats.pending_turns.update(|m| {
-            if m.get(&qualified_tid)
-                .is_some_and(|p| delta_matches_pending_turn(p, &delta_patch, target_sequence))
-            {
+            let should_remove = m.get(&qualified_tid).is_some_and(|p| {
+                if delta_matches_pending_turn(p, &delta_patch, target_sequence) {
+                    return true;
+                }
+                // If a native steer kept `pending_turns` armed (`assistant_message_id == None`)
+                // and the turn settled Completed/Failed with zero rotated post-steer message,
+                // clear once ACP is no longer active and no streaming message remains.
+                p.assistant_message_id.is_none()
+                    && terminal_completed_or_failed
+                    && !has_streaming_after_apply
+                    && !acp_active_now
+                    && ui.chats.threads.with_untracked(|map| {
+                        map.get(&qualified_tid).is_some_and(|st| {
+                            st.messages.iter().any(|msg| {
+                                msg.client_request_key.as_deref() == Some(p.request_key.as_str())
+                            })
+                        })
+                    })
+            });
+            if should_remove {
                 m.remove(&qualified_tid);
             }
         });
@@ -7049,6 +7149,7 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                     ui.chats.syncing_threads.update(|s| {
                         s.remove(&tid_cb);
                     });
+                    let mut idle_after_turn_start = false;
                     ui.chats.threads.update(|map| {
                         let entry = map.entry(tid_cb.clone()).or_default();
                         let prev_highwater = entry.highwater_sequence;
@@ -7101,6 +7202,18 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                             .messages
                             .iter()
                             .any(|m| m.status == ChatMessageStatus::Streaming);
+                        if !has_streaming_after && let Some(ref pending) = pending_turn {
+                            let saw_turn_user_msg = entry.messages.iter().any(|m| {
+                                m.client_request_key.as_deref()
+                                    == Some(pending.request_key.as_str())
+                            });
+                            let acp_active = ui.snapshot.with_untracked(|snap| {
+                                thread_active_acp_state(snap, &tid_cb).is_some()
+                            });
+                            if !acp_active && saw_turn_user_msg {
+                                idle_after_turn_start = true;
+                            }
+                        }
                         if !prev_streaming_ids.is_empty()
                             && !has_streaming_after
                             && let Some(settled_msg) = entry
@@ -7116,7 +7229,7 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                             newly_settled = Some((settled_msg, entry.messages.clone()));
                         }
                     });
-                    if saw_real_assistant {
+                    if saw_real_assistant || idle_after_turn_start {
                         ui.chats.pending_turns.update(|m| {
                             m.remove(&tid_cb);
                         });
@@ -7982,6 +8095,7 @@ fn send_payload_with_queue_restore_and_error(
                     request_key: req_key.clone(),
                     assistant_message_id: None,
                     baseline_sequence: cached_highwater.max(snap_seq),
+                    is_native_steer: false,
                 },
             );
         });
@@ -8069,7 +8183,10 @@ fn send_payload_with_queue_restore_and_error(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let is_native_steer = val["native_steer"].as_bool() == Some(true);
             let mut hydrated = false;
+            let mut hydrated_user_seq: Option<u64> = None;
+            let mut already_has_post_steer_assistant = false;
             if ui.chats.epoch.try_get().is_some() {
                 let should_push_assistant_placeholder = assistant_message_id.is_some()
                     && ui.chats.pending_turns.with_untracked(|m| {
@@ -8082,6 +8199,9 @@ fn send_payload_with_queue_restore_and_error(
                 ui.chats.threads.update(|map| {
                     let entry = map.entry(tid_cb.clone()).or_default();
                     if let Ok(msg) = serde_json::from_value::<ChatMessage>(val["message"].clone()) {
+                        if msg.sequence != u64::MAX {
+                            hydrated_user_seq = Some(msg.sequence);
+                        }
                         entry.messages.retain(|m| {
                             m.id != opt_id_cb
                                 && m.client_request_key.as_deref() != Some(req_key_cb.as_str())
@@ -8101,6 +8221,13 @@ fn send_payload_with_queue_restore_and_error(
                             .unwrap_or(entry.highwater_sequence);
                         entry.initialized = true;
                         hydrated = true;
+                    }
+                    if let Some(seq) = hydrated_user_seq {
+                        already_has_post_steer_assistant = entry.messages.iter().any(|m| {
+                            m.sender_kind != ChatSenderKind::User
+                                && !is_placeholder_message(m)
+                                && m.sequence > seq
+                        });
                     }
                     if should_push_assistant_placeholder
                         && let Some(ref aid) = assistant_message_id
@@ -8140,6 +8267,21 @@ fn send_payload_with_queue_restore_and_error(
                             && pending.request_key == req_key_cb
                         {
                             pending.assistant_message_id = Some(aid);
+                        }
+                    });
+                } else if is_native_steer && !already_has_post_steer_assistant {
+                    // Keep `pending_turns` armed across lazy post-steer rotation (and across
+                    // native-steer rejection fallback `msg_A: Interrupted -> msg_B: Streaming`)
+                    // so Stop never flashes to Send and queued messages never auto-drain early.
+                    ui.chats.pending_turns.update(|m| {
+                        if let Some(pending) = m.get_mut(&tid_cb)
+                            && pending.request_key == req_key_cb
+                        {
+                            if let Some(seq) = hydrated_user_seq {
+                                pending.baseline_sequence = pending.baseline_sequence.max(seq);
+                            }
+                            pending.assistant_message_id = None;
+                            pending.is_native_steer = true;
                         }
                     });
                 } else {

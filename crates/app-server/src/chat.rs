@@ -823,7 +823,6 @@ impl AppServer {
                         if let Some(ref req_key) = saved_msg.client_request_key {
                             canban_meta.insert("client_request_key".to_owned(), json!(req_key));
                         }
-                        let active_msg_id = steer_claim.active_msg_id.clone();
                         let steer_params = canban_acp::AcpSessionSteerParams {
                             session_id: steer_claim.provider_session_id.clone(),
                             prompt: steer_blocks,
@@ -866,7 +865,10 @@ impl AppServer {
                             "steered": true,
                             "native_steer": true,
                             "cancelled_previous": false,
-                            "assistant_message_id": active_msg_id,
+                            // Post-steer output rotates lazily onto a fresh assistant message
+                            // (`sequence > saved_msg.sequence`) once the in-band `SteerBoundary`
+                            // is crossed so cancel/reject/empty-steer paths create zero ghost rows.
+                            "assistant_message_id": Value::Null,
                         }));
                     } else {
                         drop(steer_claim);

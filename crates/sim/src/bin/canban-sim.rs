@@ -1026,6 +1026,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.session_completeness_task_checked",
     "oracle.session_completeness_bot_checked",
     "oracle.acp_wire_reply_completeness_checked",
+    "oracle.acp_wire_reply_causal_order_checked",
     "oracle.channel_protocol_invariants_checked",
     "desktop_live_chat.chat_topic_preserved",
     "desktop_live_chat.chat_delta_streamed",
@@ -1157,6 +1158,9 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_ui.item6_wan_jitter_and_monotonic_sync",
     "multihost_ui.item7_idle_zero_rpc_and_streaming_efficiency",
     "multihost_ui.item8_strict_virtual_clock_bounds",
+    "multihost_ui.steer_switch_thread_causal_order_verified",
+    "multihost_ui.steer_background_unread_count_verified",
+    "multihost_ui.mobile_steer_switch_thread_causal_order_verified",
     "workflow_bot_acp.completed_verified",
     "workflow_bot_acp.retry_verified",
     "workflow_bot_acp.cancel_verified",
@@ -1194,6 +1198,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.session_completeness_task_checked",
     "oracle.session_completeness_bot_checked",
     "oracle.acp_wire_reply_completeness_checked",
+    "oracle.acp_wire_reply_causal_order_checked",
     "oracle.channel_reply_completeness_checked",
 ];
 
@@ -1289,6 +1294,9 @@ const MULTIHOST_UI_INTERACTION_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_ui.item6_wan_jitter_and_monotonic_sync",
     "multihost_ui.item7_idle_zero_rpc_and_streaming_efficiency",
     "multihost_ui.item8_strict_virtual_clock_bounds",
+    "multihost_ui.steer_switch_thread_causal_order_verified",
+    "multihost_ui.steer_background_unread_count_verified",
+    "multihost_ui.mobile_steer_switch_thread_causal_order_verified",
 ];
 
 fn full_suite_required_coverage() -> Vec<&'static str> {
@@ -1357,6 +1365,7 @@ const ACP_SUBAGENT_PROTOCOLS_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.session_completeness_task_checked",
     "oracle.session_completeness_bot_checked",
     "oracle.acp_wire_reply_completeness_checked",
+    "oracle.acp_wire_reply_causal_order_checked",
     "oracle.channel_reply_completeness_checked",
 ];
 
@@ -1557,9 +1566,11 @@ const AGY_SWARM_REQUIRED_COVERAGE: &[&str] = &[
     "agy_swarm.crash_mid_swarm_and_board_catchup_verified",
     "agy_swarm.acp_v2_forward_compat_verified",
     "agy_swarm.swarm_list_and_workspace_verified",
+    "agy_swarm.crash_continue_steer_causal_order_verified",
     "oracle.orchestration_inline_checked",
     "oracle.orchestration_db_checked",
     "oracle.zero_coordinator_hijack_checked",
+    "oracle.acp_wire_reply_causal_order_checked",
     "oracle.post_bounce_recovery_checked",
 ];
 
@@ -1652,6 +1663,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.session_completeness_task_checked",
     "oracle.session_completeness_bot_checked",
     "oracle.acp_wire_reply_completeness_checked",
+    "oracle.acp_wire_reply_causal_order_checked",
     "oracle.channel_protocol_invariants_checked",
     "oracle.interactive_latency_budget_checked",
     "oracle.interactive_latency_budget_verified",

@@ -60,11 +60,14 @@ pub const ACP_STATE_MACHINE_REQUIRED_COVERAGE: &[&str] = &[
     "acp_sm.clean_turn_guard_disarmed_back_to_back_send",
     "acp_sm.agy_native_prompt_steer_zero_cancel",
     "acp_sm.agy_rapid_triple_prompt_steer_zero_cancel",
+    "acp_sm.agy_rapid_triple_steer_empty_p2_zero_ghost",
     "acp_sm.agy_startup_barrier_prompt_steer_ordered",
     "acp_sm.agy_open_permission_guard_no_concurrent_prompt",
     "acp_sm.agy_prompt_steer_reject_fallback_zero_respawn",
     "acp_sm.agy_active_swarm_steer_zero_cancel",
     "acp_sm.agy_cancel_during_steer_no_resurrection",
+    "acp_sm.agy_eof_continue_steer_causal_order",
+    "acp_sm.agy_eof_continue_empty_pre_steer_causal_order",
     "acp_sm.workflow_hook_inherited_on_steer",
     "acp_sm.delegation_hook_inherited_on_steer",
     "acp_sm.merge_batch_hook_inherited_on_steer",
@@ -81,6 +84,7 @@ pub const ACP_STATE_MACHINE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.acp_mcp_token_ownership_checked",
     "oracle.acp_failed_error_preserved_checked",
     "oracle.acp_no_starting_clobber_checked",
+    "oracle.acp_wire_reply_causal_order_checked",
 ];
 
 const WORKFLOW_STEER_YAML: &str = r#"schema: 14
@@ -180,6 +184,70 @@ fn combined_text(msg: &ChatMessage) -> String {
         .join("")
 }
 
+fn format_thread_tail_summary(msgs: &[ChatMessage]) -> Vec<String> {
+    let start = msgs.len().saturating_sub(8);
+    msgs[start..]
+        .iter()
+        .map(|m| {
+            format!(
+                "seq={} id={} kind={:?} status={:?} text={:?}",
+                m.sequence,
+                m.id,
+                m.sender_kind,
+                m.status,
+                combined_text(m)
+            )
+        })
+        .collect()
+}
+
+fn assert_causal_reply_after(
+    msgs: &[ChatMessage],
+    trigger_user_msg_id: &str,
+    expected_reply_substr: &str,
+    ctx: &str,
+) -> Result<u64> {
+    let raw_trig = unqualified_entity_id(trigger_user_msg_id);
+    let trig = msgs
+        .iter()
+        .find(|m| unqualified_entity_id(&m.id) == raw_trig)
+        .with_context(|| {
+            format!(
+                "{ctx}: trigger user message '{raw_trig}' missing from thread; tail={:?}",
+                format_thread_tail_summary(msgs)
+            )
+        })?;
+    if let Some(reply) = msgs.iter().find(|m| {
+        m.sender_kind != canban_bots::ChatSenderKind::User
+            && m.status == ChatMessageStatus::Completed
+            && m.sequence > trig.sequence
+            && combined_text(m).contains(expected_reply_substr)
+    }) {
+        return Ok(reply.sequence);
+    }
+    if let Some(inverted) = msgs.iter().find(|m| {
+        m.sender_kind != canban_bots::ChatSenderKind::User
+            && m.status == ChatMessageStatus::Completed
+            && m.sequence <= trig.sequence
+            && combined_text(m).contains(expected_reply_substr)
+    }) {
+        anyhow::bail!(
+            "{ctx}: CAUSAL MESSAGE ORDER INVERSION: reply containing {expected_reply_substr:?} was persisted in '{}' at seq={} <= trigger user message '{}' at seq={} (tail={:?})",
+            inverted.id,
+            inverted.sequence,
+            trig.id,
+            trig.sequence,
+            format_thread_tail_summary(msgs)
+        );
+    }
+    anyhow::bail!(
+        "{ctx}: expected Completed non-user reply containing {expected_reply_substr:?} after trigger '{}' (seq={}), tail={:?}",
+        trig.id,
+        trig.sequence,
+        format_thread_tail_summary(msgs)
+    );
+}
+
 fn slow_turn(first: &str, second: &str, delay_ms: u64) -> SimAcpScriptedTurn {
     SimAcpScriptedTurn {
         updates: vec![
@@ -244,6 +312,12 @@ pub fn run(seed: u64) -> Result<u64> {
                 "client_request_key": format!("sm-codex-start-{seed}"),
             }),
         )?;
+        let codex_prompt_msg_id = unqualified_entity_id(
+            send_codex["message"]["id"]
+                .as_str()
+                .context("codex prompt message id missing")?,
+        )
+        .to_owned();
         let codex_asst_id = unqualified_entity_id(
             send_codex["assistant_message_id"]
                 .as_str()
@@ -291,20 +365,24 @@ pub fn run(seed: u64) -> Result<u64> {
                 && native_steer_res["cancelled_previous"].as_bool() == Some(false),
             "expected native steer response on Codex, got {native_steer_res}"
         );
-        ensure!(
-            unqualified_entity_id(
-                native_steer_res["assistant_message_id"]
-                    .as_str()
-                    .unwrap_or_default()
-            ) == codex_asst_id,
-            "native steer must keep the same assistant_message_id"
-        );
+        let codex_steer_msg_id = unqualified_entity_id(
+            native_steer_res["message"]["id"]
+                .as_str()
+                .context("codex steer message id missing")?,
+        )
+        .to_owned();
 
         world.wait_until(5_000, |w| {
             let msgs = list_messages(w, &codex_thread_id)?;
-            Ok(msgs
+            let any_streaming = msgs
                 .iter()
-                .any(|m| m.id == codex_asst_id && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let has_steered = msgs.iter().any(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && combined_text(m).contains("[steered: Focus on determinism]")
+            });
+            Ok(!any_streaming && has_steered)
         })?;
 
         ensure!(
@@ -322,14 +400,33 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected max_concurrent_processes == 1, got {}",
             acp.max_concurrent_processes()
         );
-        let codex_final_msg = list_messages(world, &codex_thread_id)?
-            .into_iter()
-            .find(|m| m.id == codex_asst_id)
-            .context("codex final message missing")?;
+        let codex_msgs = list_messages(world, &codex_thread_id)?;
+        let codex_prompt_seq = codex_msgs
+            .iter()
+            .find(|m| m.id == codex_prompt_msg_id)
+            .context("codex prompt user message missing")?
+            .sequence;
+        let codex_steer_seq = codex_msgs
+            .iter()
+            .find(|m| m.id == codex_steer_msg_id)
+            .context("codex steer user message missing")?
+            .sequence;
+        let codex_steered_reply_seq = assert_causal_reply_after(
+            &codex_msgs,
+            &codex_steer_msg_id,
+            "[steered: Focus on determinism]",
+            "Phase 1A Codex native steer",
+        )?;
         ensure!(
-            combined_text(&codex_final_msg).contains("[steered: Focus on determinism]"),
-            "codex native steered message missing steered content: {:?}",
-            combined_text(&codex_final_msg)
+            codex_prompt_seq < codex_steer_seq && codex_steer_seq < codex_steered_reply_seq,
+            "Phase 1A Codex causal sequence violated: prompt={codex_prompt_seq}, steer={codex_steer_seq}, steered_reply={codex_steered_reply_seq}"
+        );
+        ensure!(
+            codex_msgs
+                .last()
+                .is_some_and(|m| m.id != codex_steer_msg_id),
+            "Phase 1A Codex native steer left dangling user steer message at thread tail: {:?}",
+            format_thread_tail_summary(&codex_msgs)
         );
         ensure!(
             world
@@ -1158,7 +1255,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("native agy provider_session_id missing")?;
 
         // 1D-1: `Agy` native prompt-steer (`P1 -> P2` baton-handoff):
-        //       ZERO `session/cancel`, ZERO respawn, same `assistant_message_id`, MCP token preserved!
+        //       ZERO `session/cancel`, ZERO respawn, strict causal sequence order, MCP token preserved!
         let cancels_before_1d1 = acp.cancel_count();
         let prompt_steers_before_1d1 = acp.prompt_steer_count();
         acp.enqueue_turn(slow_turn("Agy P1 initial ", "never reached p1 tail", 800));
@@ -1172,6 +1269,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 "client_request_key": format!("sm-agy-1d1-send-{seed}"),
             }),
         )?;
+        let user_1d1_p1 =
+            unqualified_entity_id(send_1d1["message"]["id"].as_str().unwrap()).to_owned();
         let asst_1d1 =
             unqualified_entity_id(send_1d1["assistant_message_id"].as_str().unwrap()).to_owned();
         world.wait_until(5_000, |w| {
@@ -1197,19 +1296,19 @@ pub fn run(seed: u64) -> Result<u64> {
                 && steer_1d1["cancelled_previous"].as_bool() == Some(false),
             "expected Agy native prompt-steer response, got {steer_1d1}"
         );
-        ensure!(
-            unqualified_entity_id(
-                steer_1d1["assistant_message_id"]
-                    .as_str()
-                    .unwrap_or_default()
-            ) == asst_1d1,
-            "Agy native prompt-steer must preserve assistant_message_id: expected={asst_1d1}, got={steer_1d1}"
-        );
+        let user_1d1_steer =
+            unqualified_entity_id(steer_1d1["message"]["id"].as_str().unwrap()).to_owned();
         world.wait_until(5_000, |w| {
             let msgs = list_messages(w, &native_agy_tid)?;
-            Ok(msgs
+            let any_streaming = msgs
                 .iter()
-                .any(|m| m.id == asst_1d1 && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let has_p2 = msgs.iter().any(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && combined_text(m).contains("Agy P2 steered completion.")
+            });
+            Ok(!any_streaming && has_p2)
         })?;
         ensure!(
             acp.cancel_count() == cancels_before_1d1,
@@ -1227,15 +1326,37 @@ pub fn run(seed: u64) -> Result<u64> {
             prompt_steers_before_1d1 + 1,
             acp.prompt_steer_count()
         );
-        let msg_1d1 = list_messages(world, &native_agy_tid)?
-            .into_iter()
-            .find(|m| m.id == asst_1d1)
-            .context("1D-1 final message missing")?;
+        let msgs_1d1 = list_messages(world, &native_agy_tid)?;
+        let p1_user_seq_1d1 = msgs_1d1
+            .iter()
+            .find(|m| m.id == user_1d1_p1)
+            .context("1D-1 P1 user message missing")?
+            .sequence;
+        let steer_user_seq_1d1 = msgs_1d1
+            .iter()
+            .find(|m| m.id == user_1d1_steer)
+            .context("1D-1 steer user message missing")?
+            .sequence;
+        let _ = assert_causal_reply_after(
+            &msgs_1d1,
+            &user_1d1_p1,
+            "Agy P1 initial",
+            "1D-1 P1 pre-steer reply",
+        )?;
+        let p2_reply_seq_1d1 = assert_causal_reply_after(
+            &msgs_1d1,
+            &user_1d1_steer,
+            "Agy P2 steered completion.",
+            "1D-1 Agy native prompt-steer",
+        )?;
         ensure!(
-            combined_text(&msg_1d1).contains("Agy P1 initial")
-                && combined_text(&msg_1d1).contains("Agy P2 steered completion."),
-            "1D-1 message missing P1/P2 content: {:?}",
-            combined_text(&msg_1d1)
+            p1_user_seq_1d1 < steer_user_seq_1d1 && steer_user_seq_1d1 < p2_reply_seq_1d1,
+            "1D-1 causal sequence violated: p1_user={p1_user_seq_1d1}, steer_user={steer_user_seq_1d1}, p2_reply={p2_reply_seq_1d1}"
+        );
+        ensure!(
+            msgs_1d1.last().is_some_and(|m| m.id != user_1d1_steer),
+            "1D-1 left dangling user steer at thread tail: {:?}",
+            format_thread_tail_summary(&msgs_1d1)
         );
         ensure!(
             world
@@ -1248,7 +1369,7 @@ pub fn run(seed: u64) -> Result<u64> {
         oracle.check_step_invariants(world)?;
 
         // 1D-2: Rapid double/triple `Agy` native prompt-steer (`P1 -> P2 -> P3` back-to-back):
-        //       ZERO `session/cancel`, ZERO respawn, strict FIFO delivery without hanging!
+        //       ZERO `session/cancel`, ZERO respawn, strict FIFO causal delivery without hanging!
         let cancels_before_1d2 = acp.cancel_count();
         let prompt_steers_before_1d2 = acp.prompt_steer_count();
         acp.enqueue_turn(slow_turn("Agy triple P1 ", "never1", 800));
@@ -1263,6 +1384,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 "client_request_key": format!("sm-agy-1d2-p1-{seed}"),
             }),
         )?;
+        let user_1d2_p1 =
+            unqualified_entity_id(send_1d2["message"]["id"].as_str().unwrap()).to_owned();
         let asst_1d2 =
             unqualified_entity_id(send_1d2["assistant_message_id"].as_str().unwrap()).to_owned();
         world.wait_until(5_000, |w| {
@@ -1294,18 +1417,25 @@ pub fn run(seed: u64) -> Result<u64> {
             ensure!(
                 res["steered"].as_bool() == Some(true)
                     && res["native_steer"].as_bool() == Some(true)
-                    && res["cancelled_previous"].as_bool() == Some(false)
-                    && unqualified_entity_id(
-                        res["assistant_message_id"].as_str().unwrap_or_default()
-                    ) == asst_1d2,
-                "rapid Agy steer {label} must stay on native prompt-steer with same assistant_message_id: {res}"
+                    && res["cancelled_previous"].as_bool() == Some(false),
+                "rapid Agy steer {label} must stay on native prompt-steer: {res}"
             );
         }
+        let user_1d2_p2 =
+            unqualified_entity_id(steer_1d2_p2["message"]["id"].as_str().unwrap()).to_owned();
+        let user_1d2_p3 =
+            unqualified_entity_id(steer_1d2_p3["message"]["id"].as_str().unwrap()).to_owned();
         world.wait_until(5_000, |w| {
             let msgs = list_messages(w, &native_agy_tid)?;
-            Ok(msgs
+            let any_streaming = msgs
                 .iter()
-                .any(|m| m.id == asst_1d2 && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let has_p3 = msgs.iter().any(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && combined_text(m).contains("Agy triple P3 final.")
+            });
+            Ok(!any_streaming && has_p3)
         })?;
         ensure!(
             acp.cancel_count() == cancels_before_1d2,
@@ -1323,18 +1453,168 @@ pub fn run(seed: u64) -> Result<u64> {
             prompt_steers_before_1d2 + 2,
             acp.prompt_steer_count()
         );
-        let msg_1d2 = list_messages(world, &native_agy_tid)?
-            .into_iter()
-            .find(|m| m.id == asst_1d2)
-            .context("1D-2 final message missing")?;
+        let msgs_1d2 = list_messages(world, &native_agy_tid)?;
+        let _ = assert_causal_reply_after(
+            &msgs_1d2,
+            &user_1d2_p1,
+            "Agy triple P1",
+            "1D-2 rapid triple P1 reply",
+        )?;
+        let p2_reply_seq_1d2 = assert_causal_reply_after(
+            &msgs_1d2,
+            &user_1d2_p2,
+            "Agy triple P2",
+            "1D-2 rapid triple P2 reply",
+        )?;
+        let p3_reply_seq_1d2 = assert_causal_reply_after(
+            &msgs_1d2,
+            &user_1d2_p3,
+            "Agy triple P3 final.",
+            "1D-2 rapid triple P3 reply",
+        )?;
         ensure!(
-            combined_text(&msg_1d2).contains("Agy triple P1")
-                && combined_text(&msg_1d2).contains("Agy triple P2")
-                && combined_text(&msg_1d2).contains("Agy triple P3 final."),
-            "1D-2 rapid triple steer missing expected chunks: {:?}",
-            combined_text(&msg_1d2)
+            p2_reply_seq_1d2 <= p3_reply_seq_1d2
+                && msgs_1d2.last().is_some_and(|m| m.id != user_1d2_p3),
+            "1D-2 rapid triple steer causal tail violated (p2_reply={p2_reply_seq_1d2}, p3_reply={p3_reply_seq_1d2}, tail={:?})",
+            format_thread_tail_summary(&msgs_1d2)
         );
         world.hit("acp_sm.agy_rapid_triple_prompt_steer_zero_cancel");
+        oracle.check_step_invariants(world)?;
+
+        // 1D-2b: Rapid triple steer (`P1 -> P2 -> P3`) where intermediate `P2` emits ZERO
+        //        text/parts before `P3` takes the baton:
+        //        ZERO `session/cancel`, ZERO respawn, strict causal order, and ZERO empty
+        //        `Completed` ghost message!
+        let cancels_before_1d2b = acp.cancel_count();
+        acp.enqueue_turn(slow_turn("Agy empty-mid P1 ", "never1", 800));
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "usage_update",
+                    "usage": { "inputTokens": 8, "outputTokens": 0 }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "never-empty-mid-p2-tail" }
+                }),
+            ],
+            inter_chunk_delay_ms: 800,
+            ..SimAcpScriptedTurn::default()
+        });
+        acp.enqueue_turn(fast_turn("Agy empty-mid P3 final."));
+        let send_1d2b = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Start Agy empty-mid triple P1",
+                "client_request_key": format!("sm-agy-1d2b-p1-{seed}"),
+            }),
+        )?;
+        let user_1d2b_p1 =
+            unqualified_entity_id(send_1d2b["message"]["id"].as_str().unwrap()).to_owned();
+        let asst_1d2b =
+            unqualified_entity_id(send_1d2b["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &native_agy_tid)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == asst_1d2b && combined_text(m).contains("Agy empty-mid P1")))
+        })?;
+        let steer_1d2b_p2 = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Rapid Agy empty-mid steer P2",
+                "client_request_key": format!("sm-agy-1d2b-p2-{seed}"),
+            }),
+        )?;
+        let steer_1d2b_p3 = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Rapid Agy empty-mid steer P3",
+                "client_request_key": format!("sm-agy-1d2b-p3-{seed}"),
+            }),
+        )?;
+        for (label, res) in [("P2", &steer_1d2b_p2), ("P3", &steer_1d2b_p3)] {
+            ensure!(
+                res["steered"].as_bool() == Some(true)
+                    && res["native_steer"].as_bool() == Some(true)
+                    && res["cancelled_previous"].as_bool() == Some(false),
+                "1D-2b rapid Agy steer {label} must stay on native prompt-steer: {res}"
+            );
+        }
+        let user_1d2b_p2 =
+            unqualified_entity_id(steer_1d2b_p2["message"]["id"].as_str().unwrap()).to_owned();
+        let user_1d2b_p3 =
+            unqualified_entity_id(steer_1d2b_p3["message"]["id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &native_agy_tid)?;
+            let any_streaming = msgs
+                .iter()
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let has_p3 = msgs.iter().any(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && combined_text(m).contains("Agy empty-mid P3 final.")
+            });
+            Ok(!any_streaming && has_p3)
+        })?;
+        ensure!(
+            acp.cancel_count() == cancels_before_1d2b,
+            "1D-2b rapid triple steer with empty P2 MUST send ZERO session/cancel"
+        );
+        ensure!(
+            acp.process_spawn_count() == native_agy_spawns_base,
+            "1D-2b rapid triple steer with empty P2 MUST NOT respawn"
+        );
+        let msgs_1d2b = list_messages(world, &native_agy_tid)?;
+        let p1_seq_1d2b = msgs_1d2b
+            .iter()
+            .find(|m| m.id == user_1d2b_p1)
+            .context("1D-2b P1 user missing")?
+            .sequence;
+        let p2_seq_1d2b = msgs_1d2b
+            .iter()
+            .find(|m| m.id == user_1d2b_p2)
+            .context("1D-2b P2 user missing")?
+            .sequence;
+        let p3_seq_1d2b = msgs_1d2b
+            .iter()
+            .find(|m| m.id == user_1d2b_p3)
+            .context("1D-2b P3 user missing")?
+            .sequence;
+        let _ = assert_causal_reply_after(
+            &msgs_1d2b,
+            &user_1d2b_p1,
+            "Agy empty-mid P1",
+            "1D-2b P1 reply",
+        )?;
+        let p3_reply_seq_1d2b = assert_causal_reply_after(
+            &msgs_1d2b,
+            &user_1d2b_p3,
+            "Agy empty-mid P3 final.",
+            "1D-2b P3 reply after empty P2",
+        )?;
+        ensure!(
+            p1_seq_1d2b < p2_seq_1d2b
+                && p2_seq_1d2b < p3_seq_1d2b
+                && p3_seq_1d2b < p3_reply_seq_1d2b,
+            "1D-2b causal order violated: p1={p1_seq_1d2b}, p2={p2_seq_1d2b}, p3={p3_seq_1d2b}, p3_reply={p3_reply_seq_1d2b}"
+        );
+        ensure!(
+            msgs_1d2b.iter().all(|m| {
+                m.sender_kind == canban_bots::ChatSenderKind::User
+                    || m.status != ChatMessageStatus::Completed
+                    || !m.parts.is_empty()
+            }),
+            "1D-2b empty P2 left an empty Completed ghost message: {:?}",
+            format_thread_tail_summary(&msgs_1d2b)
+        );
+        world.hit("acp_sm.agy_rapid_triple_steer_empty_p2_zero_ghost");
         oracle.check_step_invariants(world)?;
 
         // 1D-3: `Agy` prompt-steer startup ordering barrier:
@@ -1368,6 +1648,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 "client_request_key": format!("sm-agy-1d3-p1-{seed}"),
             }),
         )?;
+        let user_1d3_p1 =
+            unqualified_entity_id(send_1d3["message"]["id"].as_str().unwrap()).to_owned();
         let asst_1d3 =
             unqualified_entity_id(send_1d3["assistant_message_id"].as_str().unwrap()).to_owned();
         // Wait only until `RunningPrompt` (BEFORE the 200ms pre-first-chunk delay elapses!).
@@ -1397,19 +1679,22 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(
             steer_1d3["steered"].as_bool() == Some(true)
                 && steer_1d3["native_steer"].as_bool() == Some(true)
-                && steer_1d3["cancelled_previous"].as_bool() == Some(false)
-                && unqualified_entity_id(
-                    steer_1d3["assistant_message_id"]
-                        .as_str()
-                        .unwrap_or_default()
-                ) == asst_1d3,
+                && steer_1d3["cancelled_previous"].as_bool() == Some(false),
             "1D-3 immediate steer must use native prompt-steer: {steer_1d3}"
         );
+        let user_1d3_steer =
+            unqualified_entity_id(steer_1d3["message"]["id"].as_str().unwrap()).to_owned();
         world.wait_until(5_000, |w| {
             let msgs = list_messages(w, &native_agy_tid)?;
-            Ok(msgs
+            let any_streaming = msgs
                 .iter()
-                .any(|m| m.id == asst_1d3 && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let has_p2 = msgs.iter().any(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && combined_text(m).contains("Agy barrier P2 ordered.")
+            });
+            Ok(!any_streaming && has_p2)
         })?;
         let tel_1d3 = acp.prompt_telemetry();
         let pair_1d3 = &tel_1d3[telemetry_start_1d3..];
@@ -1427,15 +1712,23 @@ pub fn run(seed: u64) -> Result<u64> {
             acp.process_spawn_count() == native_agy_spawns_base,
             "1D-3 startup barrier steer MUST NOT respawn"
         );
-        let msg_1d3 = list_messages(world, &native_agy_tid)?
-            .into_iter()
-            .find(|m| m.id == asst_1d3)
-            .context("1D-3 final message missing")?;
+        let msgs_1d3 = list_messages(world, &native_agy_tid)?;
+        let _ = assert_causal_reply_after(
+            &msgs_1d3,
+            &user_1d3_p1,
+            "Agy barrier P1 first",
+            "1D-3 startup barrier P1 reply",
+        )?;
+        let _ = assert_causal_reply_after(
+            &msgs_1d3,
+            &user_1d3_steer,
+            "Agy barrier P2 ordered.",
+            "1D-3 startup barrier P2 reply",
+        )?;
         ensure!(
-            combined_text(&msg_1d3).contains("Agy barrier P1 first")
-                && combined_text(&msg_1d3).contains("Agy barrier P2 ordered."),
-            "1D-3 message missing ordered P1/P2 content: {:?}",
-            combined_text(&msg_1d3)
+            msgs_1d3.last().is_some_and(|m| m.id != user_1d3_steer),
+            "1D-3 left dangling steer at tail: {:?}",
+            format_thread_tail_summary(&msgs_1d3)
         );
         world.hit("acp_sm.agy_startup_barrier_prompt_steer_ordered");
         oracle.check_step_invariants(world)?;
@@ -1679,8 +1972,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 "client_request_key": format!("sm-agy-1d6-swarm-{seed}"),
             }),
         )?;
-        let asst_1d6 =
-            unqualified_entity_id(send_1d6["assistant_message_id"].as_str().unwrap()).to_owned();
+        let user_1d6_send =
+            unqualified_entity_id(send_1d6["message"]["id"].as_str().unwrap()).to_owned();
         // Wait until coordinator prompt is open AND swarm observation shows active workers.
         world.wait_until(5_000, |w| {
             let _ = w.server(HOST).unwrap().call(
@@ -1715,19 +2008,23 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(
             steer_1d6["steered"].as_bool() == Some(true)
                 && steer_1d6["native_steer"].as_bool() == Some(true)
-                && steer_1d6["cancelled_previous"].as_bool() == Some(false)
-                && unqualified_entity_id(
-                    steer_1d6["assistant_message_id"]
-                        .as_str()
-                        .unwrap_or_default()
-                ) == asst_1d6,
+                && steer_1d6["cancelled_previous"].as_bool() == Some(false),
             "active /swarm steer on Agy MUST use native prompt-steer: {steer_1d6}"
         );
+        let user_1d6_steer =
+            unqualified_entity_id(steer_1d6["message"]["id"].as_str().unwrap()).to_owned();
         world.wait_until(5_000, |w| {
             let msgs = list_messages(w, &native_agy_tid)?;
-            Ok(msgs
+            let any_streaming = msgs
                 .iter()
-                .any(|m| m.id == asst_1d6 && m.status == ChatMessageStatus::Completed))
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let has_reply = msgs.iter().any(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && combined_text(m)
+                        .contains("Coordinator steered cleanly while swarm workers stayed alive.")
+            });
+            Ok(!any_streaming && has_reply)
         })?;
         ensure!(
             acp.cancel_count() == cancels_before_1d6,
@@ -1772,15 +2069,31 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             "active /swarm workers must NOT be cancelled/interrupted by Agy steer: {runs_after_1d6:?}"
         );
-        let msg_1d6 = list_messages(world, &native_agy_tid)?
-            .into_iter()
-            .find(|m| m.id == asst_1d6)
-            .context("1D-6 final message missing")?;
+        let msgs_1d6 = list_messages(world, &native_agy_tid)?;
+        let send_seq_1d6 = msgs_1d6
+            .iter()
+            .find(|m| m.id == user_1d6_send)
+            .context("1D-6 send user message missing")?
+            .sequence;
+        let steer_seq_1d6 = msgs_1d6
+            .iter()
+            .find(|m| m.id == user_1d6_steer)
+            .context("1D-6 steer user message missing")?
+            .sequence;
+        let reply_seq_1d6 = assert_causal_reply_after(
+            &msgs_1d6,
+            &user_1d6_steer,
+            "Coordinator steered cleanly while swarm workers stayed alive.",
+            "1D-6 active /swarm steer",
+        )?;
         ensure!(
-            combined_text(&msg_1d6)
-                .contains("Coordinator steered cleanly while swarm workers stayed alive."),
-            "1D-6 steered coordinator reply missing expected text: {:?}",
-            combined_text(&msg_1d6)
+            send_seq_1d6 < steer_seq_1d6 && steer_seq_1d6 < reply_seq_1d6,
+            "1D-6 causal sequence violated: send={send_seq_1d6}, steer={steer_seq_1d6}, reply={reply_seq_1d6}"
+        );
+        ensure!(
+            msgs_1d6.last().is_some_and(|m| m.id != user_1d6_steer),
+            "1D-6 left dangling user steer at tail: {:?}",
+            format_thread_tail_summary(&msgs_1d6)
         );
         // Cleanly mark the simulated swarm completed so post-test quiescence stays tidy.
         swarm_source.set_agy_raw_members(
@@ -1908,6 +2221,335 @@ pub fn run(seed: u64) -> Result<u64> {
             acp.process_spawn_count()
         );
         world.hit("acp_sm.agy_cancel_during_steer_no_resurrection");
+        oracle.check_step_invariants(world)?;
+
+        // 1D-8: Exact 6-step user bug reproduction:
+        //       1. Agy session executing -> 2. Antigravity unexpected exit (EOF) ->
+        //       3. User sends `continue` (`session/load` on same `provider_session_id`) ->
+        //       4. While executing, user sends live `chat.steer` ->
+        //       5. Agent replies -> 6. Reload from SQLite (`chat.messages.list`) and assert
+        //       strict causal sequence order `continue.seq < steer.seq < post_steer_reply.seq`
+        //       and zero dangling unanswered steer at the bottom of the thread!
+        let repro_bot = remote_call(
+            world,
+            "bot.create",
+            json!({
+                "name": "Agy Restart Steer Repro Bot",
+                "profile_id": "agy",
+            }),
+        )?;
+        let repro_bot_id = repro_bot["bot"]["id"]
+            .as_str()
+            .context("repro bot id missing")?
+            .to_owned();
+        let repro_tid = format!("thread:bot:{}", unqualified_entity_id(&repro_bot_id));
+        let repro_raw_tid = unqualified_entity_id(&repro_tid).to_owned();
+
+        // Steps 1 & 2: Executing Agy session suffers unexpected EOF/restart.
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Executing Agy turn before unexpected exit..." }
+            })],
+            inject_mid_stream_eof: true,
+            ..SimAcpScriptedTurn::default()
+        });
+        let repro_crash_send = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": repro_tid,
+                "text": "Run long task",
+                "client_request_key": format!("sm-agy-1d8-crash-{seed}"),
+            }),
+        )?;
+        let repro_crash_asst =
+            unqualified_entity_id(repro_crash_send["assistant_message_id"].as_str().unwrap())
+                .to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &repro_tid)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == repro_crash_asst && m.status == ChatMessageStatus::Failed))
+        })?;
+        let crashed_sess = latest_session_for_thread(world, &repro_raw_tid)?
+            .context("1D-8 crashed session missing")?;
+        let crashed_provider_sid = crashed_sess
+            .provider_session_id
+            .clone()
+            .context("1D-8 crashed session missing provider_session_id")?;
+        ensure!(
+            crashed_sess.state == AcpSessionState::Failed,
+            "1D-8 expected crashed session Failed before continue, got {crashed_sess:?}"
+        );
+
+        // Step 3: User sends `continue` -> reconnects via `session/load` on same `provider_session_id`.
+        acp.enqueue_turn(slow_turn(
+            "Continuing after Antigravity restart... ",
+            "never unsteered continue tail",
+            800,
+        ));
+        acp.enqueue_turn(fast_turn("Post-steer agent reply after restart."));
+        let repro_continue = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": repro_tid,
+                "text": "continue",
+                "client_request_key": format!("sm-agy-1d8-continue-{seed}"),
+            }),
+        )?;
+        let repro_continue_user_id =
+            unqualified_entity_id(repro_continue["message"]["id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let phase_ok = w
+                .server(HOST)
+                .unwrap()
+                .live_acp_session_phase(&repro_raw_tid)
+                .is_some_and(|p| p.can_native_steer());
+            let msgs = list_messages(w, &repro_tid)?;
+            let got_chunk = msgs
+                .iter()
+                .any(|m| combined_text(m).contains("Continuing after Antigravity restart..."));
+            Ok(phase_ok && got_chunk)
+        })?;
+
+        // Step 4: While executing, user sends live `chat.steer`.
+        let cancels_before_1d8 = acp.cancel_count();
+        let repro_steer = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": repro_tid,
+                "text": "Switch to final verification step",
+                "client_request_key": format!("sm-agy-1d8-steer-{seed}"),
+            }),
+        )?;
+        ensure!(
+            repro_steer["steered"].as_bool() == Some(true)
+                && repro_steer["native_steer"].as_bool() == Some(true)
+                && repro_steer["cancelled_previous"].as_bool() == Some(false),
+            "1D-8 expected Agy native prompt-steer after continue, got {repro_steer}"
+        );
+        let repro_steer_user_id =
+            unqualified_entity_id(repro_steer["message"]["id"].as_str().unwrap()).to_owned();
+
+        // Step 5: Agent finishes post-steer reply.
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &repro_tid)?;
+            let any_streaming = msgs
+                .iter()
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let has_reply = msgs.iter().any(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && combined_text(m).contains("Post-steer agent reply after restart.")
+            });
+            Ok(!any_streaming && has_reply)
+        })?;
+        ensure!(
+            acp.cancel_count() == cancels_before_1d8,
+            "1D-8 Agy steer after restart MUST send ZERO session/cancel"
+        );
+        let recovered_sess = latest_session_for_thread(world, &repro_raw_tid)?
+            .context("1D-8 recovered session missing")?;
+        ensure!(
+            recovered_sess.provider_session_id.as_deref() == Some(crashed_provider_sid.as_str()),
+            "1D-8 expected continue to reload same provider_session_id '{crashed_provider_sid}', got {:?}",
+            recovered_sess.provider_session_id
+        );
+
+        // Step 6: Reload full thread from SQLite (`chat.messages.list`, matching thread switch & return)
+        //         and assert strict causal order `continue.seq < steer.seq < post_steer_reply.seq`.
+        let reloaded_1d8: Vec<ChatMessage> = serde_json::from_value(
+            remote_call(
+                world,
+                "chat.messages.list",
+                json!({ "thread_id": repro_tid, "limit": 100 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let continue_seq_1d8 = reloaded_1d8
+            .iter()
+            .find(|m| unqualified_entity_id(&m.id) == repro_continue_user_id)
+            .context("1D-8 continue user message missing after reload")?
+            .sequence;
+        let steer_seq_1d8 = reloaded_1d8
+            .iter()
+            .find(|m| unqualified_entity_id(&m.id) == repro_steer_user_id)
+            .context("1D-8 steer user message missing after reload")?
+            .sequence;
+        let post_steer_reply_seq_1d8 = assert_causal_reply_after(
+            &reloaded_1d8,
+            &repro_steer_user_id,
+            "Post-steer agent reply after restart.",
+            "1D-8 Agy EOF -> continue -> steer -> reload",
+        )?;
+        ensure!(
+            continue_seq_1d8 < steer_seq_1d8 && steer_seq_1d8 < post_steer_reply_seq_1d8,
+            "1D-8 causal order violated after reload: continue={continue_seq_1d8}, steer={steer_seq_1d8}, post_steer_reply={post_steer_reply_seq_1d8}"
+        );
+        ensure!(
+            reloaded_1d8
+                .last()
+                .is_some_and(|m| unqualified_entity_id(&m.id) != repro_steer_user_id),
+            "1D-8 left dangling unanswered steer message at thread tail after reload: {:?}",
+            format_thread_tail_summary(&reloaded_1d8)
+        );
+        world.hit("acp_sm.agy_eof_continue_steer_causal_order");
+        oracle.check_step_invariants(world)?;
+
+        // 1D-8b: Zero-pre-steer-text (`parts = []`) edge case after Agy EOF:
+        //        `continue` emits turn-level `usage_update` (satisfying startup barrier while
+        //        leaving `msg_A.parts = []`), then `chat.steer` fires BEFORE any text/tool chunk!
+        //        Must preserve strict causal order `continue.seq < steer.seq < post_steer_reply.seq`
+        //        AND leave ZERO empty `Completed` ghost message at `seq N+1`!
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Executing before second Agy EOF..." }
+            })],
+            inject_mid_stream_eof: true,
+            ..SimAcpScriptedTurn::default()
+        });
+        let repro_crash2 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": repro_tid,
+                "text": "Run second task before EOF",
+                "client_request_key": format!("sm-agy-1d8b-crash-{seed}"),
+            }),
+        )?;
+        let repro_crash2_asst =
+            unqualified_entity_id(repro_crash2["assistant_message_id"].as_str().unwrap())
+                .to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &repro_tid)?;
+            Ok(msgs
+                .iter()
+                .any(|m| m.id == repro_crash2_asst && m.status == ChatMessageStatus::Failed))
+        })?;
+
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "usage_update",
+                    "usage": { "inputTokens": 12, "outputTokens": 0 }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "never-emitted-empty-continue-tail" }
+                }),
+            ],
+            inter_chunk_delay_ms: 1_200,
+            ..SimAcpScriptedTurn::default()
+        });
+        acp.enqueue_turn(fast_turn("Post-steer reply after zero-part continue."));
+        let empty_continue = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": repro_tid,
+                "text": "continue",
+                "client_request_key": format!("sm-agy-1d8b-continue-{seed}"),
+            }),
+        )?;
+        let empty_continue_user_id =
+            unqualified_entity_id(empty_continue["message"]["id"].as_str().unwrap()).to_owned();
+        let empty_continue_asst_id =
+            unqualified_entity_id(empty_continue["assistant_message_id"].as_str().unwrap())
+                .to_owned();
+        world.wait_until(5_000, |w| {
+            Ok(w.server(HOST)
+                .unwrap()
+                .live_acp_session_phase(&repro_raw_tid)
+                .is_some_and(|p| p.can_native_steer()))
+        })?;
+        // Confirm `msg_A` truly has `parts = []` when `chat.steer` fires!
+        let pre_steer_empty_msg = list_messages(world, &repro_tid)?
+            .into_iter()
+            .find(|m| m.id == empty_continue_asst_id)
+            .context("1D-8b pre-steer assistant message missing")?;
+        ensure!(
+            pre_steer_empty_msg.parts.is_empty(),
+            "1D-8b expected msg_A.parts == [] before steer, got {:?}",
+            pre_steer_empty_msg.parts
+        );
+        let empty_steer = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": repro_tid,
+                "text": "Pivot while zero-part prompt is still streaming",
+                "client_request_key": format!("sm-agy-1d8b-steer-{seed}"),
+            }),
+        )?;
+        ensure!(
+            empty_steer["steered"].as_bool() == Some(true)
+                && empty_steer["native_steer"].as_bool() == Some(true)
+                && empty_steer["cancelled_previous"].as_bool() == Some(false),
+            "1D-8b expected Agy native prompt-steer on zero-part continue: {empty_steer}"
+        );
+        let empty_steer_user_id =
+            unqualified_entity_id(empty_steer["message"]["id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &repro_tid)?;
+            let any_streaming = msgs
+                .iter()
+                .any(|m| m.status == ChatMessageStatus::Streaming);
+            let has_reply = msgs.iter().any(|m| {
+                m.sender_kind != canban_bots::ChatSenderKind::User
+                    && m.status == ChatMessageStatus::Completed
+                    && combined_text(m).contains("Post-steer reply after zero-part continue.")
+            });
+            Ok(!any_streaming && has_reply)
+        })?;
+        let reloaded_1d8b: Vec<ChatMessage> = serde_json::from_value(
+            remote_call(
+                world,
+                "chat.messages.list",
+                json!({ "thread_id": repro_tid, "limit": 100 }),
+            )?["messages"]
+                .clone(),
+        )?;
+        let empty_cont_seq = reloaded_1d8b
+            .iter()
+            .find(|m| unqualified_entity_id(&m.id) == empty_continue_user_id)
+            .context("1D-8b continue user message missing")?
+            .sequence;
+        let empty_steer_seq = reloaded_1d8b
+            .iter()
+            .find(|m| unqualified_entity_id(&m.id) == empty_steer_user_id)
+            .context("1D-8b steer user message missing")?
+            .sequence;
+        let empty_reply_seq = assert_causal_reply_after(
+            &reloaded_1d8b,
+            &empty_steer_user_id,
+            "Post-steer reply after zero-part continue.",
+            "1D-8b Agy EOF -> zero-part continue -> steer -> reload",
+        )?;
+        ensure!(
+            empty_cont_seq < empty_steer_seq && empty_steer_seq < empty_reply_seq,
+            "1D-8b causal order violated: continue={empty_cont_seq}, steer={empty_steer_seq}, reply={empty_reply_seq}"
+        );
+        ensure!(
+            reloaded_1d8b.iter().all(|m| {
+                m.sender_kind == canban_bots::ChatSenderKind::User
+                    || m.status != ChatMessageStatus::Completed
+                    || !m.parts.is_empty()
+            }),
+            "1D-8b left empty Completed ghost message after zero-part pre-steer handoff: {:?}",
+            format_thread_tail_summary(&reloaded_1d8b)
+        );
+        ensure!(
+            reloaded_1d8b
+                .last()
+                .is_some_and(|m| unqualified_entity_id(&m.id) != empty_steer_user_id),
+            "1D-8b left dangling steer at tail: {:?}",
+            format_thread_tail_summary(&reloaded_1d8b)
+        );
+        world.hit("acp_sm.agy_eof_continue_empty_pre_steer_causal_order");
         oracle.check_step_invariants(world)?;
 
         // =========================================================================
