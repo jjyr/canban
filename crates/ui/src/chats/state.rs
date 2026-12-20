@@ -3054,6 +3054,8 @@ pub fn is_tool_activity_part(part: &ChatContentPart) -> bool {
 pub struct ToolGroupSummary {
     pub tool_count: usize,
     pub failed_count: usize,
+    /// True when the final tool call in this group failed (governs error vs success visual style).
+    pub last_tool_failed: bool,
     pub has_in_progress_tool: bool,
     pub is_active: bool,
     pub label: String,
@@ -3065,6 +3067,8 @@ pub struct ToolGroupSummary {
 /// `Ran N tools`, `Ran 1 tool (1 failed)`, `Ran N tools (K failed)`) and never flashes
 /// individual tool/command names in the collapsed summary. When `msg_is_streaming` is `false`,
 /// orphaned in-progress tools never keep the group stuck in an active `Running` state.
+/// Visual failure styling is governed by `last_tool_failed`, while `label` still reports
+/// `({failed_count} failed)` whenever any earlier tool failed.
 pub fn summarize_tool_call_group(
     parts: &[ChatContentPart],
     msg_is_streaming: bool,
@@ -3072,6 +3076,7 @@ pub fn summarize_tool_call_group(
 ) -> ToolGroupSummary {
     let mut tool_count = 0usize;
     let mut failed_count = 0usize;
+    let mut last_tool_failed = false;
     let mut has_in_progress_tool = false;
     for part in parts {
         if let ChatContentPart::ToolCall { name, status, .. } = part
@@ -3082,9 +3087,11 @@ pub fn summarize_tool_call_group(
             if !is_tool_call_done(effective) {
                 has_in_progress_tool = true;
             }
-            if is_tool_call_failed(effective) {
+            let failed = is_tool_call_failed(effective);
+            if failed {
                 failed_count += 1;
             }
+            last_tool_failed = failed;
         }
     }
     let is_active =
@@ -3100,6 +3107,7 @@ pub fn summarize_tool_call_group(
     ToolGroupSummary {
         tool_count,
         failed_count,
+        last_tool_failed,
         has_in_progress_tool,
         is_active,
         label,

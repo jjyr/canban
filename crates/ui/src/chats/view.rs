@@ -3913,7 +3913,7 @@ fn render_tool_call_group(
     let summary =
         state::summarize_tool_call_group(parts, msg_is_streaming, trailing_in_streaming_msg);
     let is_running = summary.is_active;
-    let any_failed = summary.failed_count > 0;
+    let show_failed_style = summary.last_tool_failed;
     let summary_label = summary.label;
 
     let owned_parts: Vec<(usize, ChatContentPart)> = parts
@@ -3945,7 +3945,7 @@ fn render_tool_call_group(
 
     summary_btn = if is_running {
         summary_btn.child(live_dot(ACCENT).flex_shrink_0())
-    } else if any_failed {
+    } else if show_failed_style {
         summary_btn.child(
             text("×")
                 .text_size(px(12.))
@@ -4020,7 +4020,7 @@ fn render_tool_call_group(
                         .border_l(px(1.))
                         .border_color(if is_running {
                             ACCENT
-                        } else if any_failed {
+                        } else if show_failed_style {
                             DANGER
                         } else {
                             BORDER
@@ -4038,7 +4038,7 @@ fn render_tool_call_group(
                         .border_l(px(1.))
                         .border_color(if is_running {
                             ACCENT
-                        } else if any_failed {
+                        } else if show_failed_style {
                             DANGER
                         } else {
                             BORDER

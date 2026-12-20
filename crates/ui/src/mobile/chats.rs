@@ -12089,7 +12089,7 @@ fn render_mobile_tool_group(
         trailing_in_streaming_msg,
     );
     let is_running = summary.is_active;
-    let any_failed = summary.failed_count > 0;
+    let show_failed_style = summary.last_tool_failed;
     let summary_label = summary.label;
 
     let owned_parts: Vec<(usize, ChatContentPart)> = parts
@@ -12125,7 +12125,7 @@ fn render_mobile_tool_group(
         });
     header = if is_running {
         header.child(mobile_live_dot(ACCENT))
-    } else if any_failed {
+    } else if show_failed_style {
         header.child(
             icon_tinted(Icon::Close, DANGER)
                 .w(px(12.))
@@ -12234,7 +12234,7 @@ fn render_mobile_tool_group(
             .border_l(px(1.))
             .border_color(if is_running {
                 ACCENT
-            } else if any_failed {
+            } else if show_failed_style {
                 DANGER
             } else {
                 BORDER
@@ -12297,7 +12297,7 @@ fn render_mobile_tool_group(
             .border_l(px(1.))
             .border_color(if is_running {
                 ACCENT
-            } else if any_failed {
+            } else if show_failed_style {
                 DANGER
             } else {
                 BORDER

@@ -7222,6 +7222,72 @@ fn verify_mobile_tool_call_zero_flicker(
             && gp_fail == MobGroupPhase::Completed,
         "Mobile failed N-tool UI mismatch: lbl={lbl_fail:?} gp={gp_fail:?}"
     );
+    // Recovered failure (earlier tool failed, last tool succeeded): success style (`last_tool_failed == false`)
+    // while still reporting `(1 failed)` in the collapsed label.
+    let recovered_parts = vec![
+        ChatContentPart::ToolCall {
+            id: "mob-r-1".into(),
+            name: "rg".into(),
+            arguments: json!({}),
+            status: "completed".into(),
+            output: Some(json!("ok")),
+            error: None,
+        },
+        ChatContentPart::ToolCall {
+            id: "mob-r-2".into(),
+            name: "bash".into(),
+            arguments: json!({}),
+            status: "failed".into(),
+            output: None,
+            error: Some("exit 1".into()),
+        },
+        ChatContentPart::ToolCall {
+            id: "mob-r-3".into(),
+            name: "git diff".into(),
+            arguments: json!({}),
+            status: "completed".into(),
+            output: Some(json!("ok")),
+            error: None,
+        },
+    ];
+    let rec_sum =
+        canban_ui::chats::state::summarize_tool_call_group(&recovered_parts, false, false);
+    ensure!(
+        rec_sum.label == "Ran 3 tools (1 failed)"
+            && rec_sum.failed_count == 1
+            && !rec_sum.last_tool_failed
+            && !rec_sum.is_active,
+        "Mobile recovered N-tool failure summary must keep success style with failed count: {rec_sum:?}"
+    );
+    let rec_msg = ChatMessage {
+        id: "mob-flicker-recovered".into(),
+        thread_id: thread_id.clone(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: None,
+        external_sender: None,
+        parts: recovered_parts,
+        status: ChatMessageStatus::Completed,
+        created_at: sim_now_ms - 500,
+        updated_at: sim_now_ms,
+    };
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &[user_msg.clone(), rec_msg],
+    )?;
+    assert_no_cmd_leak(&mounted, "mobile recovered failed tools")?;
+    let (lbl_rec, gp_rec, _) = extract_ui_phases(&mounted);
+    ensure!(
+        lbl_rec.as_deref() == Some("Ran 3 tools (1 failed)") && gp_rec == MobGroupPhase::Completed,
+        "Mobile recovered N-tool UI mismatch: lbl={lbl_rec:?} gp={gp_rec:?}"
+    );
 
     // (h) Terminal orphaned `status: "running"` tool on Mobile across Completed / Interrupted / Failed
     for (idx, terminal_status) in [

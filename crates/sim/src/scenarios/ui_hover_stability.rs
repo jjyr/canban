@@ -2275,6 +2275,7 @@ fn verify_desktop_tool_call_zero_flicker(
     ensure!(
         fail_1_sum.label == "Ran 1 tool (1 failed)"
             && fail_1_sum.failed_count == 1
+            && fail_1_sum.last_tool_failed
             && !fail_1_sum.is_active,
         "1-tool failure summary mismatch: {fail_1_sum:?}"
     );
@@ -2316,8 +2317,9 @@ fn verify_desktop_tool_call_zero_flicker(
     ensure!(
         fail_multi_sum.label == "Ran 4 tools (2 failed)"
             && fail_multi_sum.failed_count == 2
+            && !fail_multi_sum.last_tool_failed
             && !fail_multi_sum.is_active,
-        "N-tool failure summary mismatch: {fail_multi_sum:?}"
+        "N-tool recovered failure summary mismatch (last tool succeeded -> success style + failed count): {fail_multi_sum:?}"
     );
     let failed_msg = ChatMessage {
         id: "flicker-failed-4".into(),
@@ -2346,8 +2348,69 @@ fn verify_desktop_tool_call_zero_flicker(
     let (lbl_fail, gp_fail, _) = extract_ui_phases(&mounted);
     ensure!(
         lbl_fail.as_deref() == Some("Ran 4 tools (2 failed)")
-            && gp_fail == GroupVisualPhase::Completed,
-        "Desktop failed N-tool UI mismatch: lbl={lbl_fail:?} gp={gp_fail:?}"
+            && gp_fail == GroupVisualPhase::Completed
+            && mounted.nodes.values().any(|n| n.text == "✓")
+            && !mounted.nodes.values().any(|n| n.text == "×"),
+        "Desktop recovered N-tool failure must render success glyph '✓' (not '×') alongside 'Ran 4 tools (2 failed)': lbl={lbl_fail:?} gp={gp_fail:?}"
+    );
+    // When the LAST tool in the group fails -> render failure style '×' alongside failed count.
+    let tail_failed_parts = vec![
+        ChatContentPart::ToolCall {
+            id: "tf-1".into(),
+            name: "rg".into(),
+            arguments: json!({}),
+            status: "completed".into(),
+            output: Some(json!("ok")),
+            error: None,
+        },
+        ChatContentPart::ToolCall {
+            id: "tf-2".into(),
+            name: "bash".into(),
+            arguments: json!({}),
+            status: "failed".into(),
+            output: None,
+            error: Some("exit 1".into()),
+        },
+    ];
+    let tail_failed_sum = chats::state::summarize_tool_call_group(&tail_failed_parts, false, false);
+    ensure!(
+        tail_failed_sum.label == "Ran 2 tools (1 failed)"
+            && tail_failed_sum.failed_count == 1
+            && tail_failed_sum.last_tool_failed
+            && !tail_failed_sum.is_active,
+        "N-tool tail-failure summary mismatch: {tail_failed_sum:?}"
+    );
+    let tail_failed_msg = ChatMessage {
+        id: "flicker-tail-failed-2".into(),
+        thread_id: MAIN_THREAD_ID.into(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: None,
+        external_sender: None,
+        parts: tail_failed_parts,
+        status: ChatMessageStatus::Completed,
+        created_at: sim_now_ms - 500,
+        updated_at: sim_now_ms,
+    };
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &[user_msg.clone(), tail_failed_msg],
+    )?;
+    assert_no_cmd_leak(&mounted, "tail-failed N-tool message")?;
+    let (lbl_tail_fail, gp_tail_fail, _) = extract_ui_phases(&mounted);
+    ensure!(
+        lbl_tail_fail.as_deref() == Some("Ran 2 tools (1 failed)")
+            && gp_tail_fail == GroupVisualPhase::Completed
+            && mounted.nodes.values().any(|n| n.text == "×")
+            && !mounted.nodes.values().any(|n| n.text == "✓"),
+        "Desktop tail-failed N-tool must render failure glyph '×' (not '✓') alongside 'Ran 2 tools (1 failed)': lbl={lbl_tail_fail:?} gp={gp_tail_fail:?}"
     );
 
     // (h) Terminal messages (Completed / Interrupted / Failed) with orphaned `status: "running"` tool
