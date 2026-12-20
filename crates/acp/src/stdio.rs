@@ -452,6 +452,36 @@ where
                         last_retired_outcome = None;
                     }
                 }
+                // If `in_flight` is empty after draining `baton_rx` (e.g. a `None` abort/reject
+                // notification arrived ahead of the loop iteration), check atomically whether no
+                // pending steer remains and finish cleanly rather than hanging in `select!`.
+                if in_flight.is_empty() {
+                    let should_finish = {
+                        let mut guard =
+                            self.active_prompt.lock().unwrap_or_else(|e| e.into_inner());
+                        let done = guard.as_ref().is_none_or(|s| {
+                            s.turn_token != turn_token || s.pending_steer_seq.is_none()
+                        });
+                        if done
+                            && let Some(slot) = guard.as_mut()
+                            && slot.turn_token == turn_token
+                        {
+                            slot.closed = true;
+                            bump_state(&slot.state_tx);
+                            *guard = None;
+                        }
+                        done
+                    };
+                    if should_finish {
+                        return last_retired_outcome.unwrap_or_else(|| {
+                            Ok(AcpSessionPromptResult {
+                                stop_reason: "end_turn".to_owned(),
+                                usage: accumulated_usage,
+                                meta: None,
+                            })
+                        });
+                    }
+                }
 
                 tokio::select! {
                     biased;
@@ -569,7 +599,7 @@ where
                                 else {
                                     return Err(rpc_err.into());
                                 };
-                                if slot.pending_steer_seq.is_some() && !slot.cancelled {
+                                if slot.pending_steer_seq.is_some() {
                                     slot.retired_seq = slot.retired_seq.max(seq);
                                     bump_state(&slot.state_tx);
                                     last_retired_outcome = Some(Err(rpc_err.into()));
@@ -750,10 +780,22 @@ where
                             if let Some(slot) = guard.as_mut()
                                 && slot.turn_token == turn_token
                             {
-                                if slot.pending_steer_seq == Some(new_seq) {
+                                if slot.cancelled {
+                                    // Explicit cancel fired after P2 was sent on wire and P2
+                                    // resolved with a JSON-RPC error (e.g. `-32800`): forward the
+                                    // error to `session_prompt` so it settles as cancelled rather
+                                    // than returning a stale retired `Ok(end_turn)`.
+                                    let (ready_tx, ready_rx) = oneshot::channel();
+                                    let _ = ready_tx.send(Err(rpc_err.clone()));
+                                    slot.current_seq = new_seq;
                                     slot.pending_steer_seq = None;
+                                    let _ = slot.baton_tx.send(Some((new_seq, ready_rx)));
+                                } else {
+                                    if slot.pending_steer_seq == Some(new_seq) {
+                                        slot.pending_steer_seq = None;
+                                    }
+                                    let _ = slot.baton_tx.send(None);
                                 }
-                                let _ = slot.baton_tx.send(None);
                                 bump_state(&slot.state_tx);
                             }
                             pending_guard.disarm();
@@ -788,6 +830,17 @@ where
                         pending_guard.disarm();
                         bail!("active ACP prompt closed during native prompt steer");
                     };
+                    if slot.cancelled {
+                        // P2 is already on the wire and `session/cancel` was sent after it:
+                        // hand P2 to `session_prompt` so it awaits cancel settlement cleanly,
+                        // and return Err so native steer is not reported as succeeded.
+                        slot.current_seq = new_seq;
+                        slot.pending_steer_seq = None;
+                        let _ = slot.baton_tx.send(Some((new_seq, rx2)));
+                        bump_state(&slot.state_tx);
+                        pending_guard.disarm();
+                        bail!("ACP prompt cancelled during native prompt steer");
+                    }
                     if slot.retired_seq >= prev_seq {
                         slot.current_seq = new_seq;
                         slot.pending_steer_seq = None;
@@ -795,16 +848,6 @@ where
                         bump_state(&slot.state_tx);
                         pending_guard.disarm();
                         return Ok(AcpSessionSteerResult { turn_id: None });
-                    }
-                    if slot.cancelled {
-                        // P2 is already on the wire and `session/cancel` was sent after it:
-                        // hand P2 to `session_prompt` so it awaits cancel settlement cleanly.
-                        slot.current_seq = new_seq;
-                        slot.pending_steer_seq = None;
-                        let _ = slot.baton_tx.send(Some((new_seq, rx2)));
-                        bump_state(&slot.state_tx);
-                        pending_guard.disarm();
-                        bail!("ACP prompt cancelled during native prompt steer");
                     }
                     if slot.closed || stream_dead || changed.is_err() {
                         if slot.pending_steer_seq == Some(new_seq) {

@@ -64,6 +64,7 @@ pub const ACP_STATE_MACHINE_REQUIRED_COVERAGE: &[&str] = &[
     "acp_sm.agy_open_permission_guard_no_concurrent_prompt",
     "acp_sm.agy_prompt_steer_reject_fallback_zero_respawn",
     "acp_sm.agy_active_swarm_steer_zero_cancel",
+    "acp_sm.agy_cancel_during_steer_no_resurrection",
     "acp_sm.workflow_hook_inherited_on_steer",
     "acp_sm.delegation_hook_inherited_on_steer",
     "acp_sm.merge_batch_hook_inherited_on_steer",
@@ -1820,6 +1821,93 @@ pub fn run(seed: u64) -> Result<u64> {
             json!({ "thread_id": native_agy_raw_tid, "include_completed": true }),
         );
         world.hit("acp_sm.agy_active_swarm_steer_zero_cancel");
+        oracle.check_step_invariants(world)?;
+
+        // 1D-7: Explicit `chat.cancel` during `Agy` native prompt-steer startup barrier MUST NOT
+        //       deadlock or resurrect the cancelled turn via `spawn_native_steer_or_fallback`!
+        let prompt_count_before_1d7 = acp.prompt_telemetry().len();
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Never emitted before cancel " }
+                }),
+                json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "never tail" }
+                }),
+            ],
+            pre_first_chunk_delay_ms: 400,
+            inter_chunk_delay_ms: 800,
+            ..SimAcpScriptedTurn::default()
+        });
+        let send_1d7 = remote_call(
+            world,
+            "chat.send",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Start P1 before cancel-during-steer",
+                "client_request_key": format!("sm-agy-1d7-p1-{seed}"),
+            }),
+        )?;
+        let asst_1d7 =
+            unqualified_entity_id(send_1d7["assistant_message_id"].as_str().unwrap()).to_owned();
+        world.wait_until(5_000, |w| {
+            Ok(w.server(HOST)
+                .unwrap()
+                .live_acp_session_phase(&native_agy_raw_tid)
+                .is_some_and(|p| p.can_native_steer()))
+        })?;
+        // Trigger native steer (blocks on startup ordering barrier), then immediately cancel!
+        let _steer_1d7 = remote_call(
+            world,
+            "chat.steer",
+            json!({
+                "thread_id": native_agy_tid,
+                "text": "Steer P2 that must NOT resurrect after chat.cancel",
+                "client_request_key": format!("sm-agy-1d7-p2-{seed}"),
+            }),
+        )?;
+        let _cancel_1d7 =
+            remote_call(world, "chat.cancel", json!({ "thread_id": native_agy_tid }))?;
+        world.wait_until(5_000, |w| {
+            let msgs = list_messages(w, &native_agy_tid)?;
+            let settled = msgs
+                .iter()
+                .any(|m| m.id == asst_1d7 && m.status == ChatMessageStatus::Interrupted);
+            let idle = w
+                .server(HOST)
+                .unwrap()
+                .live_acp_session_phase(&native_agy_raw_tid)
+                .is_some_and(|p| p.can_reuse_warm());
+            Ok(settled && idle)
+        })?;
+        // Advance virtual time to prove no delayed fallback resurrects the cancelled turn.
+        world.advance(std::time::Duration::from_millis(800))?;
+        let msgs_after_1d7 = list_messages(world, &native_agy_tid)?;
+        let pos_1d7 = msgs_after_1d7
+            .iter()
+            .position(|m| m.id == asst_1d7)
+            .context("1D-7 interrupted assistant message missing")?;
+        let resurrected = msgs_after_1d7[pos_1d7 + 1..]
+            .iter()
+            .any(|m| m.sender_kind == canban_bots::ChatSenderKind::Bot);
+        ensure!(
+            !resurrected,
+            "explicit chat.cancel during Agy steer MUST NOT resurrect a fallback turn: {:?}",
+            &msgs_after_1d7[pos_1d7..]
+        );
+        ensure!(
+            acp.prompt_telemetry().len() == prompt_count_before_1d7 + 1,
+            "cancelled steer P2 must not dispatch a second session/prompt: before={prompt_count_before_1d7}, after={}",
+            acp.prompt_telemetry().len()
+        );
+        ensure!(
+            acp.process_spawn_count() == native_agy_spawns_base,
+            "cancel-during-steer must keep warm Agy process alive: base={native_agy_spawns_base}, got={}",
+            acp.process_spawn_count()
+        );
+        world.hit("acp_sm.agy_cancel_during_steer_no_resurrection");
         oracle.check_step_invariants(world)?;
 
         // =========================================================================

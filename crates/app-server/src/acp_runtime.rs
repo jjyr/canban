@@ -513,11 +513,12 @@ struct LiveAcpSession {
 }
 
 /// Claim ticket returned by [`AppServer::try_claim_native_steer`] carrying the target live
-/// session and FIFO ordering channel for rapid consecutive steers.
+/// session, the claimed turn's cancellation token, and FIFO ordering channel for rapid steers.
 pub(crate) struct NativeSteerClaim {
     pub(crate) session: Arc<dyn StructuredSession>,
     pub(crate) provider_session_id: String,
     pub(crate) active_msg_id: String,
+    pub(crate) turn_cancel: Option<TurnCancelToken>,
     pub(crate) prev_steer_done: Option<tokio::sync::oneshot::Receiver<()>>,
     pub(crate) done_tx: tokio::sync::oneshot::Sender<()>,
 }
@@ -7527,6 +7528,18 @@ impl AppServer {
         let (desired_backend, desired_profile, desired_orchestrator) =
             self.resolve_thread_live_session_target(thread_id, bot_override, profile_override)?;
 
+        // Strict lock order: `thread_lock` (caller) -> `active_turns` -> `live_sessions` ->
+        // `pending_permissions`. Capture the claimed turn's cancellation token so an explicit
+        // `chat.cancel` settling quickly before `spawn_native_steer_or_fallback` runs can never
+        // resurrect the cancelled turn.
+        let active_turns = self.acp_runtime.active_turns.lock().unwrap();
+        let turn_cancel = active_turns.get(thread_id).map(|c| c.cancel.clone());
+        if turn_cancel
+            .as_ref()
+            .is_some_and(TurnCancelToken::is_cancelled)
+        {
+            return None;
+        }
         let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
         let entry = live_map.get_mut(thread_id)?;
         if !entry.phase.can_native_steer() || entry.closed_reason.is_some() {
@@ -7556,9 +7569,14 @@ impl AppServer {
             return None;
         }
         let active_msg_id = entry.phase.active_msg_id()?.to_owned();
+        if let Some(ctx) = active_turns.get(thread_id)
+            && !ctx.assistant_msg_id.is_empty()
+            && ctx.assistant_msg_id != active_msg_id
+        {
+            return None;
+        }
         // Do NOT send native steer (especially concurrent `session/prompt` on `Agy`) into an
         // unanswered `session/request_permission`.
-        // Strict lock order: `thread_lock` (caller) -> `live_sessions` -> `pending_permissions`.
         {
             let perms = self.acp_runtime.pending_permissions.lock().unwrap();
             let has_open_permission = perms.values().any(|p| {
@@ -7577,6 +7595,7 @@ impl AppServer {
             session: Arc::clone(&entry.session),
             provider_session_id: entry.provider_session_id.clone(),
             active_msg_id,
+            turn_cancel,
             prev_steer_done,
             done_tx,
         })
@@ -7609,6 +7628,7 @@ impl AppServer {
             let NativeSteerClaim {
                 session,
                 active_msg_id: claimed_msg_id,
+                turn_cancel,
                 prev_steer_done,
                 done_tx,
                 ..
@@ -7617,8 +7637,15 @@ impl AppServer {
             if let Some(prev) = prev_steer_done {
                 let _ = prev.await;
             }
-            // If an explicit `chat.cancel` cancelled this turn while we waited in FIFO order,
-            // abort cleanly without sending a stale steer or resurrecting the cancelled turn.
+            // If an explicit `chat.cancel` cancelled this turn while we waited in FIFO order
+            // (even if the cancel already settled the session back to `Idle`), abort cleanly
+            // without sending a stale steer or resurrecting the cancelled turn.
+            if turn_cancel
+                .as_ref()
+                .is_some_and(TurnCancelToken::is_cancelled)
+            {
+                return;
+            }
             {
                 let live_map = server.acp_runtime.live_sessions.lock().unwrap();
                 if let Some(live) = live_map.get(&thread_id)
@@ -7644,21 +7671,24 @@ impl AppServer {
                     // concurrent `chat.steer` can claim a second native steer before we cancel.
                     let thread_lock = server.acp_runtime.thread_lock(&thread_id);
                     let _thread_guard = thread_lock.lock().unwrap();
-                    let explicitly_cancelled = {
-                        let mut live_map = server.acp_runtime.live_sessions.lock().unwrap();
-                        if let Some(live) = live_map.get_mut(&thread_id)
-                            && live.phase.active_msg_id() == Some(claimed_msg_id.as_str())
-                        {
-                            if live.phase.is_cancelling() {
-                                true
+                    let explicitly_cancelled = turn_cancel
+                        .as_ref()
+                        .is_some_and(TurnCancelToken::is_cancelled)
+                        || {
+                            let mut live_map = server.acp_runtime.live_sessions.lock().unwrap();
+                            if let Some(live) = live_map.get_mut(&thread_id)
+                                && live.phase.active_msg_id() == Some(claimed_msg_id.as_str())
+                            {
+                                if live.phase.is_cancelling() {
+                                    true
+                                } else {
+                                    let _ = live.phase.transition(AgentEvent::NativeSteerFailed);
+                                    false
+                                }
                             } else {
-                                let _ = live.phase.transition(AgentEvent::NativeSteerFailed);
                                 false
                             }
-                        } else {
-                            false
-                        }
-                    };
+                        };
                     if explicitly_cancelled {
                         return;
                     }
@@ -7667,17 +7697,25 @@ impl AppServer {
                     if server.is_turn_superseded(&thread_id, &claimed_msg_id) {
                         return;
                     }
-                    // Guard against archived threads (mirroring `chat_send_or_steer`).
-                    let is_archived = server
-                        .store
-                        .lock()
-                        .unwrap()
-                        .db()
-                        .get_chat_thread(&thread_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|th| th.archived);
-                    if is_archived {
+                    // Guard against archived threads and explicitly interrupted turns (defense in
+                    // depth if `chat.cancel` settled to `Idle` before fallback ran).
+                    let abort_fallback = {
+                        let store = server.store.lock().unwrap();
+                        let archived = store
+                            .db()
+                            .get_chat_thread(&thread_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|th| th.archived);
+                        let claimed_interrupted = store
+                            .db()
+                            .get_chat_message(&claimed_msg_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|m| m.status == ChatMessageStatus::Interrupted);
+                        archived || claimed_interrupted
+                    };
+                    if abort_fallback {
                         return;
                     }
                     server.ensure_card_worktree_for_thread(
