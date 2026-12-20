@@ -28,11 +28,30 @@ use crate::orchestration::{
 /// Maximum number of `SwarmPlanStep` entries returned from `plan.json`.
 pub const MAX_AGY_PLAN_STEPS: usize = 64;
 
-/// Maximum character length for a single worker transcript item's `text` body.
+/// Maximum character length for a single tool/generic worker transcript item's `text` body.
 pub const MAX_TRANSCRIPT_TEXT_CHARS: usize = 2048;
+
+/// Maximum character length for a prose worker transcript item's `text` body
+/// (`user_input`, `system_message`, `planner_response`, `agent_message`, `user_message`).
+pub const MAX_TRANSCRIPT_PROSE_CHARS: usize = 16_384;
+
+/// Maximum character length for a worker transcript item's redacted `payload["thinking"]`.
+pub const MAX_TRANSCRIPT_THINKING_CHARS: usize = 8_192;
 
 /// Maximum character length for a single worker transcript item's `detail` line.
 pub const MAX_TRANSCRIPT_DETAIL_CHARS: usize = 256;
+
+/// Maximum number of tool calls preserved in `payload["tool_calls"]` and `payload["tool_call_details"]`.
+const MAX_TOOL_CALL_DETAILS: usize = 16;
+
+/// Maximum character length for a single string value inside `payload["tool_call_details"][].args`.
+const MAX_TOOL_ARG_STRING_CHARS: usize = 512;
+
+/// Maximum nesting depth for `payload["tool_call_details"][].args`.
+const MAX_TOOL_ARG_DEPTH: usize = 4;
+
+/// Maximum keys per object or elements per array inside `payload["tool_call_details"][].args`.
+const MAX_TOOL_ARG_CONTAINER_LEN: usize = 16;
 
 /// Maximum byte budget read from a single sidecar JSON file (`swarm.json`, `members.json`, `plan.json`).
 const MAX_META_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -978,6 +997,89 @@ fn map_transcript_status(raw: Option<&str>) -> Option<String> {
     Some(normalized.to_owned())
 }
 
+fn normalize_stringified_json_str(raw: &str) -> String {
+    if raw.len() >= 2 && raw.starts_with('"') && raw.ends_with('"') {
+        serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_owned())
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn is_sensitive_arg_key(key: &str) -> bool {
+    const SENSITIVE_SUFFIXES: &[&str] = &[
+        "API_KEY",
+        "SECRET_KEY",
+        "ACCESS_TOKEN",
+        "AUTH_TOKEN",
+        "PRIVATE_KEY",
+        "CLIENT_SECRET",
+        "PASSWORD",
+        "TOKEN",
+        "SECRET",
+        "AUTHORIZATION",
+    ];
+    let upper = key.trim().to_ascii_uppercase();
+    SENSITIVE_SUFFIXES.iter().any(|suffix| {
+        upper == *suffix
+            || (upper.len() > suffix.len()
+                && upper.ends_with(suffix)
+                && upper.as_bytes()[upper.len() - suffix.len() - 1] == b'_')
+    })
+}
+
+fn sanitize_tool_arg_value(val: &Value, depth: usize) -> Value {
+    match val {
+        Value::Null | Value::Bool(_) | Value::Number(_) => val.clone(),
+        Value::String(s) => {
+            let normalized = normalize_stringified_json_str(s);
+            let redacted = redact_transcript_text(&normalized);
+            Value::String(truncate_bounded_chars(&redacted, MAX_TOOL_ARG_STRING_CHARS))
+        }
+        Value::Array(arr) => {
+            if depth >= MAX_TOOL_ARG_DEPTH {
+                return Value::String("[truncated]".to_owned());
+            }
+            Value::Array(
+                arr.iter()
+                    .take(MAX_TOOL_ARG_CONTAINER_LEN)
+                    .map(|item| sanitize_tool_arg_value(item, depth + 1))
+                    .collect(),
+            )
+        }
+        Value::Object(map) => {
+            if depth >= MAX_TOOL_ARG_DEPTH {
+                return Value::String("[truncated]".to_owned());
+            }
+            let mut out = serde_json::Map::new();
+            for (k, v) in map.iter().take(MAX_TOOL_ARG_CONTAINER_LEN) {
+                let clean_key = truncate_bounded_chars(&redact_transcript_text(k), 128);
+                let clean_val = if is_sensitive_arg_key(k)
+                    && v.as_str().is_some_and(|s| !s.trim().is_empty())
+                {
+                    Value::String("[REDACTED]".to_owned())
+                } else {
+                    sanitize_tool_arg_value(v, depth + 1)
+                };
+                out.insert(clean_key, clean_val);
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+fn sanitize_tool_args_root(val: &Value) -> Value {
+    if let Value::String(s) = val {
+        let trimmed = s.trim();
+        if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+            || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+            && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+        {
+            return sanitize_tool_arg_value(&parsed, 0);
+        }
+    }
+    sanitize_tool_arg_value(val, 0)
+}
+
 /// Parses `<appData>/brain/<worker_conversation_id>/.system_generated/logs/transcript.jsonl`
 /// deterministically into a paginated, redacted, bounded [`ObservedWorkerTranscriptPage`].
 ///
@@ -1014,18 +1116,32 @@ pub fn parse_agy_transcript_jsonl(
         let role = opt_trimmed_str(&val, &["source", "role"]).map(str::to_ascii_lowercase);
         let status = map_transcript_status(val.get("status").and_then(Value::as_str));
 
-        let tool_names: Vec<String> = val
-            .get("tool_calls")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|tc| tc.get("name").and_then(Value::as_str))
+        let mut tool_names: Vec<String> = Vec::new();
+        let mut tool_call_details: Vec<Value> = Vec::new();
+        if let Some(arr) = val.get("tool_calls").and_then(Value::as_array) {
+            for tc in arr {
+                let Some(tc_name) = tc
+                    .get("name")
+                    .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-            .unwrap_or_default();
+                else {
+                    continue;
+                };
+                tool_names.push(tc_name.to_owned());
+                if tool_call_details.len() < MAX_TOOL_CALL_DETAILS {
+                    let raw_args = tc
+                        .get("args")
+                        .or_else(|| tc.get("arguments"))
+                        .unwrap_or(&Value::Null);
+                    let sanitized_args = sanitize_tool_args_root(raw_args);
+                    tool_call_details.push(json!({
+                        "name": truncate_bounded_chars(tc_name, MAX_TRANSCRIPT_DETAIL_CHARS),
+                        "args": sanitized_args,
+                    }));
+                }
+            }
+        }
         let name = if !tool_names.is_empty() {
             let preview: Vec<&str> = tool_names.iter().take(3).map(String::as_str).collect();
             let suffix = if tool_names.len() > 3 {
@@ -1042,10 +1158,25 @@ pub fn parse_agy_transcript_jsonl(
                 .map(|s| truncate_bounded_chars(s, MAX_TRANSCRIPT_DETAIL_CHARS))
         };
 
-        let raw_text = opt_trimmed_str(&val, &["content", "text", "thinking"]);
+        let is_prose_step = matches!(
+            kind.as_str(),
+            "user_input" | "system_message" | "planner_response" | "agent_message" | "user_message"
+        );
+        let text_limit = if is_prose_step {
+            MAX_TRANSCRIPT_PROSE_CHARS
+        } else {
+            MAX_TRANSCRIPT_TEXT_CHARS
+        };
+        // Extract visible prose ONLY (never mix `"thinking"` into `text`).
+        let raw_text = opt_trimmed_str(&val, &["response", "content", "text"]);
         let text = raw_text.map(|t| {
             let redacted = redact_transcript_text(t);
-            truncate_bounded_chars(&redacted, MAX_TRANSCRIPT_TEXT_CHARS)
+            truncate_bounded_chars(&redacted, text_limit)
+        });
+
+        let thinking = opt_trimmed_str(&val, &["thinking"]).map(|t| {
+            let redacted = redact_transcript_text(t);
+            truncate_bounded_chars(&redacted, MAX_TRANSCRIPT_THINKING_CHARS)
         });
 
         let mut detail_parts: Vec<String> = Vec::new();
@@ -1074,10 +1205,22 @@ pub fn parse_agy_transcript_jsonl(
         if let Some(code) = val.get("exit_code").and_then(Value::as_i64) {
             payload_map.insert("exit_code".to_owned(), json!(code));
         }
+        if let Some(thinking_text) = thinking {
+            payload_map.insert("thinking".to_owned(), json!(thinking_text));
+        }
         if !tool_names.is_empty() {
             payload_map.insert(
                 "tool_calls".to_owned(),
-                json!(tool_names.iter().take(16).collect::<Vec<_>>()),
+                json!(
+                    tool_names
+                        .iter()
+                        .take(MAX_TOOL_CALL_DETAILS)
+                        .collect::<Vec<_>>()
+                ),
+            );
+            payload_map.insert(
+                "tool_call_details".to_owned(),
+                Value::Array(tool_call_details),
             );
         }
         let payload = if payload_map.is_empty() {

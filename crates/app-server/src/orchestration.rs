@@ -244,18 +244,20 @@ pub(crate) fn sync_swarm_anchor_part(
 
 /// Pins `SwarmAnchor` updates to `swarm.message_id` so multi-turn swarm updates never spawn a
 /// duplicate `SwarmAnchor` onto a later turn's assistant message.
+/// Returns `true` if the owner message's inline `SwarmAnchor` actually changed.
 fn sync_swarm_anchor_to_owner_in_tx(
     db: Db<'_>,
     current_msg: &mut ChatMessage,
     swarm: &SwarmGroupRecord,
     now_ms: u64,
     out: &mut OrchestrationApplyResult,
-) -> Result<()> {
+) -> Result<bool> {
     if swarm.message_id == current_msg.id {
         if sync_swarm_anchor_part(db, current_msg, swarm)? {
             out.msg_changed = true;
+            return Ok(true);
         }
-        return Ok(());
+        return Ok(false);
     }
     if let Some(mut owner_msg) = db.get_chat_message(&swarm.message_id)?
         && sync_swarm_anchor_part(db, &mut owner_msg, swarm)?
@@ -271,20 +273,31 @@ fn sync_swarm_anchor_to_owner_in_tx(
         } else {
             out.extra_updated_messages.push(owner_msg);
         }
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
 fn sync_swarm_anchor_and_record_in_tx(
     db: Db<'_>,
     current_msg: &mut ChatMessage,
     swarm: &SwarmGroupRecord,
+    swarm_or_child_changed: bool,
+    synced_swarms: &mut std::collections::BTreeSet<String>,
     now_ms: u64,
     out: &mut OrchestrationApplyResult,
 ) -> Result<()> {
-    sync_swarm_anchor_to_owner_in_tx(db, current_msg, swarm, now_ms, out)?;
-    out.touched_swarm_id = Some(swarm.id.clone());
-    out.board_head_seq = Some(swarm.board_head_seq);
+    let anchor_changed = if swarm_or_child_changed || !synced_swarms.contains(&swarm.id) {
+        let changed = sync_swarm_anchor_to_owner_in_tx(db, current_msg, swarm, now_ms, out)?;
+        synced_swarms.insert(swarm.id.clone());
+        changed
+    } else {
+        false
+    };
+    if swarm_or_child_changed || anchor_changed {
+        out.touched_swarm_id = Some(swarm.id.clone());
+        out.board_head_seq = Some(swarm.board_head_seq);
+    }
     Ok(())
 }
 
@@ -363,22 +376,32 @@ fn ensure_swarm_group_in_tx(
     msg_id: &str,
     swarm_ref: &str,
     title: Option<&str>,
-    status: SwarmStatus,
+    status: Option<SwarmStatus>,
     plan_steps: Option<Vec<SwarmPlanStep>>,
     now_ms: u64,
     next_id: &mut impl FnMut() -> String,
-) -> Result<SwarmGroupRecord> {
+) -> Result<(SwarmGroupRecord, bool)> {
     if let Some(mut existing) = db.get_swarm_group_by_ref(thread_id, swarm_ref)? {
+        let mut changed = false;
         if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
-            existing.title = truncate_bounded_chars(t, MAX_SWARM_TITLE_CHARS);
+            let bounded = truncate_bounded_chars(t, MAX_SWARM_TITLE_CHARS);
+            if existing.title != bounded {
+                existing.title = bounded;
+                changed = true;
+            }
         }
         // Reject stale active updates once swarm has reached a terminal state.
-        if !existing.status.is_terminal() || status.is_terminal() {
-            existing.status = status;
+        if let Some(next_status) = status
+            && (!existing.status.is_terminal() || next_status.is_terminal())
+            && existing.status != next_status
+        {
+            existing.status = next_status;
+            changed = true;
         }
         if let Some(steps) = plan_steps
             && !steps.is_empty()
         {
+            let before_steps = existing.plan_steps.clone();
             if steps.len() == 1
                 && let Some(ref incoming_id) = steps[0].id
                 && !existing.plan_steps.is_empty()
@@ -406,13 +429,19 @@ fn ensure_swarm_group_in_tx(
                 bounded.truncate(64);
                 existing.plan_steps = bounded;
             }
+            if existing.plan_steps != before_steps {
+                changed = true;
+            }
         }
         if existing.status.is_terminal() && existing.finished_at.is_none() {
             existing.finished_at = Some(now_ms.max(existing.started_at));
+            changed = true;
         }
-        existing.updated_at = now_ms;
-        db.save_swarm_group(&existing)?;
-        return Ok(existing);
+        if changed {
+            existing.updated_at = now_ms;
+            db.save_swarm_group(&existing)?;
+        }
+        return Ok((existing, changed));
     }
 
     let id = format!("swarm-{}", next_id());
@@ -420,6 +449,7 @@ fn ensure_swarm_group_in_tx(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(swarm_ref);
+    let initial_status = status.unwrap_or(SwarmStatus::Active);
     let mut initial_plan_steps = plan_steps.unwrap_or_default();
     initial_plan_steps.truncate(64);
     let record = SwarmGroupRecord {
@@ -428,15 +458,15 @@ fn ensure_swarm_group_in_tx(
         message_id: msg_id.to_owned(),
         provider_swarm_ref: swarm_ref.to_owned(),
         title: truncate_bounded_chars(title_str, MAX_SWARM_TITLE_CHARS),
-        status,
+        status: initial_status,
         plan_steps: initial_plan_steps,
         board_head_seq: 0,
         started_at: now_ms,
-        finished_at: status.is_terminal().then_some(now_ms),
+        finished_at: initial_status.is_terminal().then_some(now_ms),
         updated_at: now_ms,
     };
     db.save_swarm_group(&record)?;
-    Ok(record)
+    Ok((record, true))
 }
 
 fn ensure_provisional_run_in_tx(
@@ -447,15 +477,15 @@ fn ensure_provisional_run_in_tx(
     run_key: &str,
     now_ms: u64,
     next_id: &mut impl FnMut() -> String,
-) -> Result<AgentRunRecord> {
+) -> Result<(AgentRunRecord, bool)> {
     if let Some(existing) = db.get_agent_run_by_message_key(msg_id, run_key)? {
-        return Ok(existing);
+        return Ok((existing, false));
     }
     if let Some(existing) = db.find_agent_run_by_correlation(thread_id, Some(msg_id), run_key)? {
-        return Ok(existing);
+        return Ok((existing, false));
     }
     if let Some(existing) = db.find_agent_run_by_provider_session(thread_id, run_key)? {
-        return Ok(existing);
+        return Ok((existing, false));
     }
     let record = AgentRunRecord {
         id: format!("run-{}", next_id()),
@@ -490,7 +520,7 @@ fn ensure_provisional_run_in_tx(
         updated_at: now_ms,
     };
     db.save_agent_run(&record)?;
-    Ok(record)
+    Ok((record, true))
 }
 
 /// Applies normalized subagent and swarm events to SQLite tables and updates the bounded inline
@@ -505,6 +535,7 @@ pub(crate) fn apply_normalized_events_in_tx(
     next_id: &mut impl FnMut() -> String,
 ) -> Result<OrchestrationApplyResult> {
     let mut out = OrchestrationApplyResult::default();
+    let mut synced_swarms: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     for ev in events {
         match ev {
@@ -514,18 +545,26 @@ pub(crate) fn apply_normalized_events_in_tx(
                 status,
                 plan_steps,
             } => {
-                let swarm = ensure_swarm_group_in_tx(
+                let (swarm, swarm_changed) = ensure_swarm_group_in_tx(
                     db,
                     thread_id,
                     &msg.id,
                     &swarm_ref,
                     title.as_deref(),
-                    status,
+                    Some(status),
                     Some(plan_steps),
                     now_ms,
                     next_id,
                 )?;
-                sync_swarm_anchor_and_record_in_tx(db, msg, &swarm, now_ms, &mut out)?;
+                sync_swarm_anchor_and_record_in_tx(
+                    db,
+                    msg,
+                    &swarm,
+                    swarm_changed,
+                    &mut synced_swarms,
+                    now_ms,
+                    &mut out,
+                )?;
             }
             AcpNormalizedEvent::SwarmBoardPost {
                 swarm_ref,
@@ -536,29 +575,40 @@ pub(crate) fn apply_normalized_events_in_tx(
                 text,
                 timestamp_ms,
             } => {
-                let mut swarm = ensure_swarm_group_in_tx(
-                    db,
-                    thread_id,
-                    &msg.id,
-                    &swarm_ref,
-                    None,
-                    SwarmStatus::Active,
-                    None,
-                    now_ms,
-                    next_id,
+                let (mut swarm, swarm_changed) = ensure_swarm_group_in_tx(
+                    db, thread_id, &msg.id, &swarm_ref, None, None, None, now_ms, next_id,
                 )?;
-                let post = SwarmBoardMessageRecord {
-                    swarm_id: swarm.id.clone(),
-                    seq,
-                    sender,
-                    kind,
-                    mentions,
-                    text,
-                    created_at: timestamp_ms.max(1),
+                let already_exists: bool = db.conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM swarm_board_messages WHERE swarm_id = ?1 AND seq = ?2)",
+                    params![swarm.id, seq as i64],
+                    |r| r.get(0),
+                )?;
+                let board_changed = if already_exists && swarm.board_head_seq >= seq {
+                    false
+                } else {
+                    let post = SwarmBoardMessageRecord {
+                        swarm_id: swarm.id.clone(),
+                        seq,
+                        sender,
+                        kind,
+                        mentions,
+                        text,
+                        created_at: timestamp_ms.max(1),
+                    };
+                    let inserted = db.upsert_swarm_board_message(&post)?;
+                    let head_advanced = seq > swarm.board_head_seq;
+                    swarm.board_head_seq = swarm.board_head_seq.max(seq);
+                    inserted || head_advanced
                 };
-                let _ = db.upsert_swarm_board_message(&post)?;
-                swarm.board_head_seq = swarm.board_head_seq.max(seq);
-                sync_swarm_anchor_and_record_in_tx(db, msg, &swarm, now_ms, &mut out)?;
+                sync_swarm_anchor_and_record_in_tx(
+                    db,
+                    msg,
+                    &swarm,
+                    swarm_changed || board_changed,
+                    &mut synced_swarms,
+                    now_ms,
+                    &mut out,
+                )?;
             }
             AcpNormalizedEvent::AgentRunUpsert {
                 key,
@@ -582,15 +632,7 @@ pub(crate) fn apply_normalized_events_in_tx(
             } => {
                 let swarm = if let Some(sref) = swarm_ref.as_deref() {
                     Some(ensure_swarm_group_in_tx(
-                        db,
-                        thread_id,
-                        &msg.id,
-                        sref,
-                        None,
-                        SwarmStatus::Active,
-                        None,
-                        now_ms,
-                        next_id,
+                        db, thread_id, &msg.id, sref, None, None, None, now_ms, next_id,
                     )?)
                 } else {
                     None
@@ -600,7 +642,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                     .as_deref()
                     .filter(|p| !p.is_empty() && *p != key.as_str())
                 {
-                    let parent = ensure_provisional_run_in_tx(
+                    let (parent, parent_created) = ensure_provisional_run_in_tx(
                         db,
                         thread_id,
                         &msg.id,
@@ -612,12 +654,15 @@ pub(crate) fn apply_normalized_events_in_tx(
                     if parent.provisional && sync_subagent_part_for_run(db, msg, &parent)? {
                         out.msg_changed = true;
                     }
+                    if parent_created {
+                        out.touched_run_id = Some(parent.id.clone());
+                    }
                     Some(parent)
                 } else {
                     None
                 };
 
-                let mut existing = if let Some(ref sw) = swarm {
+                let mut existing = if let Some((ref sw, _)) = swarm {
                     db.find_agent_run_by_correlation(thread_id, None, &key)
                         .ok()
                         .flatten()
@@ -705,7 +750,9 @@ pub(crate) fn apply_normalized_events_in_tx(
                     .filter(|s| !s.is_empty());
 
                 // Never revive or insert active workers inside an already-terminal SwarmGroup.
-                let effective_status = if swarm.as_ref().is_some_and(|sw| sw.status.is_terminal())
+                let effective_status = if swarm
+                    .as_ref()
+                    .is_some_and(|(sw, _)| sw.status.is_terminal())
                     && status.is_active()
                 {
                     AgentRunStatus::Stopped
@@ -713,6 +760,8 @@ pub(crate) fn apply_normalized_events_in_tx(
                     status
                 };
 
+                let is_new_run = existing.is_none();
+                let before_run = existing.clone();
                 let prev_depth = existing.as_ref().map(|ex| ex.depth);
                 let mut run = if let Some(mut ex) = existing {
                     let is_resumed_alias = (ex.provider_run_key != key || ex.message_id != msg.id)
@@ -801,7 +850,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                     if workspace_mode.is_some() {
                         ex.workspace_mode = workspace_mode;
                     }
-                    if let Some(ref sw) = swarm {
+                    if let Some((ref sw, _)) = swarm {
                         ex.swarm_id = Some(sw.id.clone());
                     }
                     if let Some(ref pid) = validated_parent_id
@@ -829,7 +878,6 @@ pub(crate) fn apply_normalized_events_in_tx(
                             ex.finished_at = Some(now_ms.max(ex.started_at));
                         }
                     }
-                    ex.updated_at = now_ms;
                     ex
                 } else {
                     let has_transcript = child_session_id.is_some()
@@ -844,7 +892,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                         message_id: msg.id.clone(),
                         acp_session_id: acp_session_id.map(str::to_owned),
                         parent_run_id: validated_parent_id,
-                        swarm_id: swarm.as_ref().map(|s| s.id.clone()),
+                        swarm_id: swarm.as_ref().map(|(s, _)| s.id.clone()),
                         provider_run_key: key,
                         provider_session_id: child_session_id,
                         origin,
@@ -884,24 +932,45 @@ pub(crate) fn apply_normalized_events_in_tx(
                         run.depth = 1;
                     }
                 }
-                db.save_agent_run(&run)?;
-                if prev_depth.is_some_and(|old| old != run.depth) || merged_provisional {
-                    detached_roots.extend(db.refresh_descendant_depths(&run.id, run.depth)?);
+
+                // Compare all semantic fields (ignoring `updated_at`, which has not been bumped).
+                let semantic_changed = is_new_run
+                    || merged_provisional
+                    || before_run.as_ref().is_none_or(|b| b != &run);
+                if semantic_changed {
+                    run.updated_at = now_ms;
+                    db.save_agent_run(&run)?;
+                    if prev_depth.is_some_and(|old| old != run.depth) || merged_provisional {
+                        detached_roots.extend(db.refresh_descendant_depths(&run.id, run.depth)?);
+                    }
                 }
 
-                if let Some(ref sw) = swarm {
-                    sync_swarm_anchor_and_record_in_tx(db, msg, sw, now_ms, &mut out)?;
+                let mut part_changed = false;
+                if let Some((ref sw, swarm_changed)) = swarm {
+                    sync_swarm_anchor_and_record_in_tx(
+                        db,
+                        msg,
+                        sw,
+                        swarm_changed || semantic_changed,
+                        &mut synced_swarms,
+                        now_ms,
+                        &mut out,
+                    )?;
                 } else if sync_subagent_part_for_run(db, msg, &run)? {
                     out.msg_changed = true;
+                    part_changed = true;
                 }
                 for detached_id in detached_roots {
                     if let Some(detached_run) = db.get_agent_run(&detached_id)?
                         && sync_subagent_part_for_run(db, msg, &detached_run)?
                     {
                         out.msg_changed = true;
+                        part_changed = true;
                     }
                 }
-                out.touched_run_id = Some(run.id);
+                if semantic_changed || part_changed {
+                    out.touched_run_id = Some(run.id);
+                }
             }
             AcpNormalizedEvent::AgentRunStep {
                 run_key,
@@ -912,7 +981,7 @@ pub(crate) fn apply_normalized_events_in_tx(
                 detail,
                 raw_payload,
             } => {
-                let mut run = ensure_provisional_run_in_tx(
+                let (mut run, created_provisional) = ensure_provisional_run_in_tx(
                     db,
                     thread_id,
                     &msg.id,
@@ -938,7 +1007,73 @@ pub(crate) fn apply_normalized_events_in_tx(
                     payload: raw_payload,
                     created_at: now_ms,
                 };
-                let saved_item = db.upsert_agent_run_item(&item)?;
+                let existing_item: Option<AgentRunItemRecord> =
+                    if let Some(ref pid) = item.provider_item_id {
+                        db.conn
+                            .query_row(
+                                "SELECT run_id, sequence, provider_item_id, kind, role, name, \
+                                 status, text, detail, payload_json, created_at \
+                                 FROM agent_run_items \
+                                 WHERE run_id = ?1 AND provider_item_id = ?2",
+                                params![run.id, pid],
+                                |r| {
+                                    let payload_str: String = r.get(9)?;
+                                    let payload =
+                                        serde_json::from_str(&payload_str).unwrap_or(Value::Null);
+                                    Ok(AgentRunItemRecord {
+                                        run_id: r.get(0)?,
+                                        sequence: r.get::<_, i64>(1)?.max(0) as u64,
+                                        provider_item_id: r.get(2)?,
+                                        kind: r.get(3)?,
+                                        role: r.get(4)?,
+                                        name: r.get(5)?,
+                                        status: r.get(6)?,
+                                        text: r.get(7)?,
+                                        detail: r.get(8)?,
+                                        payload,
+                                        created_at: r.get::<_, i64>(10)?.max(0) as u64,
+                                    })
+                                },
+                            )
+                            .optional()?
+                    } else {
+                        None
+                    };
+                let (saved_item, item_changed) = if let Some(ex_it) = existing_item {
+                    let existing_terminal = ex_it
+                        .status
+                        .as_deref()
+                        .is_some_and(|s| AgentRunStatus::from_str_lossy(s).is_terminal());
+                    let incoming_terminal = item
+                        .status
+                        .as_deref()
+                        .is_some_and(|s| AgentRunStatus::from_str_lossy(s).is_terminal());
+                    let effective_status = if existing_terminal && !incoming_terminal {
+                        ex_it.status.clone()
+                    } else {
+                        item.status.clone().or_else(|| ex_it.status.clone())
+                    };
+                    let effective_role = item.role.clone().or_else(|| ex_it.role.clone());
+                    let effective_name = item.name.clone().or_else(|| ex_it.name.clone());
+                    let effective_text = item.text.clone().or_else(|| ex_it.text.clone());
+                    let effective_detail = item.detail.clone().or_else(|| ex_it.detail.clone());
+                    let changed = ex_it.kind != item.kind
+                        || ex_it.role != effective_role
+                        || ex_it.name != effective_name
+                        || ex_it.status != effective_status
+                        || ex_it.text != effective_text
+                        || ex_it.detail != effective_detail
+                        || ex_it.payload != item.payload;
+                    if changed {
+                        (db.upsert_agent_run_item(&item)?, true)
+                    } else {
+                        (ex_it, false)
+                    }
+                } else {
+                    (db.upsert_agent_run_item(&item)?, true)
+                };
+
+                let run_before = run.clone();
                 run.step_count = db.count_agent_run_items(&run.id)?;
                 run.has_transcript = true;
                 if matches!(
@@ -964,17 +1099,33 @@ pub(crate) fn apply_normalized_events_in_tx(
                     &active_label,
                     MAX_SWARM_ACTIVITY_CHARS,
                 ));
-                run.updated_at = now_ms;
-                db.save_agent_run(&run)?;
+                let run_changed = created_provisional || run != run_before;
+                if run_changed {
+                    run.updated_at = now_ms;
+                    db.save_agent_run(&run)?;
+                }
 
+                let step_mutated = item_changed || run_changed;
+                let mut part_changed = false;
                 if let Some(ref sid) = run.swarm_id
                     && let Some(sw) = db.get_swarm_group(sid)?
                 {
-                    sync_swarm_anchor_and_record_in_tx(db, msg, &sw, now_ms, &mut out)?;
+                    sync_swarm_anchor_and_record_in_tx(
+                        db,
+                        msg,
+                        &sw,
+                        step_mutated,
+                        &mut synced_swarms,
+                        now_ms,
+                        &mut out,
+                    )?;
                 } else if sync_subagent_part_for_run(db, msg, &run)? {
                     out.msg_changed = true;
+                    part_changed = true;
                 }
-                out.touched_run_id = Some(run.id);
+                if step_mutated || part_changed {
+                    out.touched_run_id = Some(run.id);
+                }
             }
         }
     }
@@ -1212,41 +1363,78 @@ impl AppServer {
         let count = events.len();
         let observed_swarm_ref = observed.swarm_ref.clone();
         let mut next_id = || self.next_id();
-        let (updated_msg, apply_res) = self.store.lock().unwrap().write_topic("chat", |db| {
-            let existing_anchor_msg = db
-                .get_swarm_group_by_ref(thread_id, &observed_swarm_ref)?
-                .and_then(|sw| db.get_chat_message(&sw.message_id).ok().flatten());
-            let mut target_msg = if let Some(anchor_msg) = existing_anchor_msg {
-                anchor_msg
-            } else {
-                let recent = db.list_recent_chat_messages(thread_id, 20)?;
-                let Some(m) = recent
-                    .into_iter()
-                    .rev()
-                    .find(|m| m.sender_kind != canban_bots::ChatSenderKind::User)
-                else {
-                    return Ok((None, OrchestrationApplyResult::default()));
+        let (updated_msg, apply_res, snapshot_changed) =
+            self.store.lock().unwrap().write_silent(|db| {
+                let existing_anchor_msg = db
+                    .get_swarm_group_by_ref(thread_id, &observed_swarm_ref)?
+                    .and_then(|sw| db.get_chat_message(&sw.message_id).ok().flatten());
+                let mut target_msg = if let Some(anchor_msg) = existing_anchor_msg {
+                    anchor_msg
+                } else {
+                    let recent = db.list_recent_chat_messages(thread_id, 20)?;
+                    let Some(m) = recent
+                        .into_iter()
+                        .rev()
+                        .find(|m| m.sender_kind != canban_bots::ChatSenderKind::User)
+                    else {
+                        return Ok((None, OrchestrationApplyResult::default(), false));
+                    };
+                    m
                 };
-                m
-            };
-            let res = apply_normalized_events_in_tx(
-                db,
-                thread_id,
-                &mut target_msg,
-                Some(&sess.id),
-                events,
-                now_ms,
-                &mut next_id,
-            )?;
-            let saved_msg = if res.msg_changed {
-                target_msg.updated_at = now_ms;
-                db.update_chat_message(&target_msg)?;
-                Some(target_msg)
-            } else {
-                None
-            };
-            Ok((saved_msg, res))
-        })?;
+                let badge_before = db.thread_orchestration_badge(thread_id)?;
+                let last_msg_before = db.list_recent_chat_messages(thread_id, 1)?.pop();
+                let preview_before = last_msg_before.as_ref().and_then(|m| m.preview_text(140));
+
+                let res = apply_normalized_events_in_tx(
+                    db,
+                    thread_id,
+                    &mut target_msg,
+                    Some(&sess.id),
+                    events,
+                    now_ms,
+                    &mut next_id,
+                )?;
+                let saved_msg = if res.msg_changed {
+                    target_msg.updated_at = now_ms;
+                    db.update_chat_message(&target_msg)?;
+                    Some(target_msg)
+                } else {
+                    None
+                };
+
+                let any_change = res.msg_changed
+                    || !res.extra_updated_messages.is_empty()
+                    || res.touched_swarm_id.is_some()
+                    || res.touched_run_id.is_some();
+                let snapshot_changed = if any_change {
+                    let badge_after = db.thread_orchestration_badge(thread_id)?;
+                    let preview_after = if let Some(ref m) = saved_msg
+                        && last_msg_before.as_ref().is_some_and(|lm| lm.id == m.id)
+                    {
+                        m.preview_text(140)
+                    } else if let Some(extra) = res
+                        .extra_updated_messages
+                        .iter()
+                        .find(|m| last_msg_before.as_ref().is_some_and(|lm| lm.id == m.id))
+                    {
+                        extra.preview_text(140)
+                    } else {
+                        preview_before.clone()
+                    };
+                    badge_after != badge_before || preview_after != preview_before
+                } else {
+                    false
+                };
+                Ok((saved_msg, res, snapshot_changed))
+            })?;
+
+        let any_change = updated_msg.is_some()
+            || !apply_res.extra_updated_messages.is_empty()
+            || apply_res.touched_swarm_id.is_some()
+            || apply_res.touched_run_id.is_some();
+        if !any_change {
+            return Ok(0);
+        }
 
         if let Some(msg) = updated_msg {
             self.emit_chat_delta(thread_id, &msg);
@@ -1261,6 +1449,9 @@ impl AppServer {
                 apply_res.touched_run_id,
                 apply_res.board_head_seq,
             );
+        }
+        if snapshot_changed {
+            self.emit("chat", None);
         }
         Ok(count)
     }

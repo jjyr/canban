@@ -21,17 +21,19 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Context, Result, ensure};
+use canban_app_server::PushEvent;
 use canban_bots::{
     AgentRunOrigin, AgentRunRecord, AgentRunStatus, ChatContentPart, ChatMessage,
     ChatMessageStatus, ChildTranscriptItem, MAX_INLINE_SWARM_ROSTER, MAX_SWARM_PREVIEW_CHARS,
     SubagentVisibilityTier, SwarmBoardMessageRecord, SwarmGroupRecord, SwarmStatus,
 };
 use canban_runtimes::{
-    AgySwarmObservationSource, SwarmObservationSource, parse_agy_board_jsonl, parse_agy_members,
-    parse_agy_plan_json, parse_agy_swarm_meta, parse_agy_transcript_jsonl,
-    validate_safe_session_id,
+    AgySwarmObservationSource, SwarmObservationSource,
+    agy_swarm::{MAX_TRANSCRIPT_PROSE_CHARS, MAX_TRANSCRIPT_TEXT_CHARS},
+    parse_agy_board_jsonl, parse_agy_members, parse_agy_plan_json, parse_agy_swarm_meta,
+    parse_agy_transcript_jsonl, validate_safe_session_id,
 };
-use canban_types::{FailpointAction, unqualified_entity_id};
+use canban_types::{AppEvent, FailpointAction, unqualified_entity_id};
 use serde_json::{Value, json};
 
 use crate::{
@@ -216,7 +218,23 @@ fn build_initial_board_jsonl() -> String {
 fn build_worker_transcript_jsonl() -> String {
     let lines = [
         json!({"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-17T11:32:21Z","content":"Assignment delivered for worker-alpha."}).to_string(),
-        json!({"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-17T11:32:25Z","model":"gemini-4-neon-high","thinking":"Inspecting agy swarm layout","tool_calls":[{"name":"read_file","args":{"Path":"crates/runtimes/src/orchestration.rs"}},{"name":"read_board","args":{"since":1}}]}).to_string(),
+        json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-17T11:32:25Z",
+            "model": "gemini-4-neon-high",
+            "thinking": "Inspecting agy swarm layout with GEMINI_API_KEY=thinking_secret_12345678",
+            "tool_calls": [
+                {"name": "read_file", "args": {"Path": "\"crates/runtimes/src/orchestration.rs\""}},
+                {"name": "read_board", "args": {"since": 1}},
+                {"name": "run_command", "args": {
+                    "CommandLine": "curl -H \"Authorization: Bearer arg_secret_token_99999999\" https://api.example.com",
+                    "env": {"api_key": "nested_raw_secret_value_8888", "nested_deep": {"a": {"b": {"c": {"d": "too-deep"}}}}}
+                }}
+            ]
+        }).to_string(),
         json!({"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-17T11:32:30Z","exit_code":0,"content":"Checked auth headers BEARER super_secret_token_99999999 Basic dXNlcjpwYXNzMTIzNDU2 AIzaSyDummyGoogleKey1234567890 GEMINI_API_KEY=secret_value_12345678 glpat-abcdefghijklmnop ghp_abcdefghijklmnopqrstuvwxyz123456 -----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0\n-----END PRIVATE KEY----- safely."}).to_string(),
         json!({"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-17T11:32:35Z","exit_code":0,"content":"Implemented parse_agy_board_jsonl."}).to_string(),
         json!({"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-17T11:32:40Z","exit_code":0,"content":"Verified pagination cursor bounds."}).to_string(),
@@ -439,6 +457,63 @@ fn verify_pure_agy_parsers_and_guards() -> Result<()> {
         10_000,
     );
     ensure!(tx_page.items.len() == 6 && !tx_page.has_more);
+
+    // Step 1 (`PLANNER_RESPONSE`): thinking stored ONLY in `payload["thinking"]` (never leaked into `text`),
+    // backward-compatible `payload["tool_calls"]`, structured `payload["tool_call_details"]` with
+    // unquoted stringified args, depth cap, and secret redaction across thinking AND tool args.
+    let planner = &tx_page.items[1];
+    ensure!(
+        planner.kind == "planner_response" && planner.text.is_none(),
+        "PLANNER_RESPONSE without visible response must NOT leak thinking into text: {planner:?}"
+    );
+    let planner_thinking = planner.payload["thinking"]
+        .as_str()
+        .context("PLANNER_RESPONSE must preserve payload.thinking")?;
+    ensure!(
+        planner_thinking.contains("Inspecting agy swarm layout")
+            && !planner_thinking.contains("thinking_secret_12345678")
+            && planner_thinking.contains("[REDACTED]"),
+        "payload.thinking must preserve reasoning and redact secrets, got: {planner_thinking}"
+    );
+    ensure!(
+        planner.payload["model"].as_str() == Some("gemini-4-neon-high")
+            && planner.payload["tool_calls"] == json!(["read_file", "read_board", "run_command"]),
+        "PLANNER_RESPONSE must preserve model and backward-compatible tool_calls: {}",
+        planner.payload
+    );
+    let details = planner.payload["tool_call_details"]
+        .as_array()
+        .context("PLANNER_RESPONSE must populate payload.tool_call_details")?;
+    ensure!(
+        details.len() == 3
+            && details[0]["name"].as_str() == Some("read_file")
+            && details[0]["args"]["Path"].as_str() == Some("crates/runtimes/src/orchestration.rs")
+            && details[1]["name"].as_str() == Some("read_board")
+            && details[1]["args"]["since"].as_u64() == Some(1)
+            && details[2]["name"].as_str() == Some("run_command"),
+        "unexpected payload.tool_call_details: {details:?}"
+    );
+    let cmd_arg = details[2]["args"]["CommandLine"]
+        .as_str()
+        .context("run_command CommandLine arg missing")?;
+    ensure!(
+        !cmd_arg.contains("arg_secret_token_99999999") && cmd_arg.contains("[REDACTED]"),
+        "tool_call_details args must redact embedded secrets, got: {cmd_arg}"
+    );
+    ensure!(
+        details[2]["args"]["env"]["api_key"].as_str() == Some("[REDACTED]")
+            && details[2]["args"]["env"]["nested_deep"]["a"]["b"] == json!("[truncated]"),
+        "tool_call_details args must redact sensitive keys and cap nesting depth: {}",
+        details[2]["args"]
+    );
+
+    // Step 2 (`GENERIC`): preserves `exit_code` and output with all secret patterns redacted.
+    ensure!(
+        tx_page.items[2].kind == "generic"
+            && tx_page.items[2].payload["exit_code"].as_i64() == Some(0),
+        "GENERIC step must preserve exit_code: {:?}",
+        tx_page.items[2]
+    );
     let redacted_text = tx_page.items[2].text.as_deref().unwrap_or("");
     for secret in [
         "super_secret_token_99999999",
@@ -458,6 +533,52 @@ fn verify_pure_agy_parsers_and_guards() -> Result<()> {
         redacted_text.contains("[REDACTED]")
             && redacted_text.contains("[REDACTED PEM PRIVATE KEY]"),
         "expected redaction markers in worker transcript, got: {redacted_text}"
+    );
+
+    // Prose steps allow up to MAX_TRANSCRIPT_PROSE_CHARS (keeping thinking separate from response),
+    // while GENERIC outputs remain bounded by MAX_TRANSCRIPT_TEXT_CHARS and preserve non-zero exit_code.
+    let long_prose = "prose-paragraph-".repeat(200); // 3200 chars (> 2048, < 16384)
+    let long_stdout = "stdout-line-".repeat(250); // 3000 chars (> 2048)
+    let bounds_jsonl = [
+        json!({
+            "step_index": 0,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-17T11:33:00Z",
+            "thinking": "Private chain of thought",
+            "response": long_prose,
+        })
+        .to_string(),
+        json!({
+            "step_index": 1,
+            "source": "MODEL",
+            "type": "GENERIC",
+            "status": "FAILED",
+            "created_at": "2026-12-17T11:33:05Z",
+            "exit_code": 2,
+            "content": long_stdout,
+        })
+        .to_string(),
+    ]
+    .join("\n");
+    let bounds_page =
+        parse_agy_transcript_jsonl("worker-conv-bounds", &bounds_jsonl, None, None, 10, 10_000);
+    ensure!(bounds_page.items.len() == 2);
+    let prose_text = bounds_page.items[0].text.as_deref().unwrap_or("");
+    ensure!(
+        prose_text.chars().count() == long_prose.chars().count()
+            && prose_text.chars().count() <= MAX_TRANSCRIPT_PROSE_CHARS
+            && !prose_text.contains("Private chain of thought")
+            && bounds_page.items[0].payload["thinking"].as_str()
+                == Some("Private chain of thought"),
+        "prose step must preserve >2048 char response separately from thinking"
+    );
+    let generic_text = bounds_page.items[1].text.as_deref().unwrap_or("");
+    ensure!(
+        generic_text.chars().count() <= MAX_TRANSCRIPT_TEXT_CHARS
+            && bounds_page.items[1].payload["exit_code"].as_i64() == Some(2),
+        "GENERIC output must stay bounded by MAX_TRANSCRIPT_TEXT_CHARS ({MAX_TRANSCRIPT_TEXT_CHARS}) and preserve exit_code=2"
     );
     Ok(())
 }
@@ -928,6 +1049,202 @@ pub fn run(seed: u64) -> Result<u64> {
             "expected transcript page 2 of 3 with has_more=false, got: {tx_p2}"
         );
         world.hit("agy_swarm.board_and_transcript_pagination_verified");
+
+        // ------------------------------------------------------------------
+        // Phase 1b: No-op poll / RPC idempotency & semantic change detection.
+        //   Repeated `poll_swarm_observations`, `swarm.get`, `swarm.board.list`, and `swarm.list`
+        //   on unchanged sidecar files MUST emit 0 `OrchestrationDelta`, 0 `AppEvent::Changed`,
+        //   and leave `swarm.updated_at` and every worker's `updated_at` untouched.
+        //   A genuine sidecar change MUST update DB + emit `OrchestrationDelta` once, and the
+        //   subsequent poll with no further change MUST emit 0 deltas.
+        // ------------------------------------------------------------------
+        let baseline_swarm_get = remote_call(
+            world,
+            "swarm.get",
+            json!({ "thread_id": thread_id, "swarm_id": swarm_id }),
+        )?;
+        let baseline_swarm: SwarmGroupRecord =
+            serde_json::from_value(baseline_swarm_get["swarm"].clone())?;
+        let baseline_roster: Vec<AgentRunRecord> =
+            serde_json::from_value(baseline_swarm_get["roster"].clone())?;
+        let baseline_worker_updated: BTreeMap<String, u64> = baseline_roster
+            .iter()
+            .map(|r| (r.id.clone(), r.updated_at))
+            .collect();
+
+        let mut push_rx = world.server(REMOTE_HOST).unwrap().subscribe_push();
+        let app_rx = world.server(REMOTE_HOST).unwrap().subscribe();
+
+        // Advance simulation clock so any spurious SQLite write WOULD visibly bump `updated_at`.
+        world.advance(Duration::from_millis(250))?;
+        let noop_poll_1 = world
+            .server(REMOTE_HOST)
+            .unwrap()
+            .poll_swarm_observations(&raw_thread_id)?;
+        ensure!(
+            noop_poll_1 == 0,
+            "unchanged poll_swarm_observations must report 0 changes, got {noop_poll_1}"
+        );
+        for _ in 0..2 {
+            let _ = remote_call(
+                world,
+                "swarm.get",
+                json!({ "thread_id": thread_id, "swarm_id": swarm_id }),
+            )?;
+            let _ = remote_call(
+                world,
+                "swarm.board.list",
+                json!({ "thread_id": thread_id, "swarm_id": swarm_id, "limit": 20 }),
+            )?;
+            let _ = remote_call(world, "swarm.list", json!({ "thread_id": thread_id }))?;
+        }
+        world.advance(Duration::from_millis(250))?;
+        let noop_poll_2 = world
+            .server(REMOTE_HOST)
+            .unwrap()
+            .poll_swarm_observations(&raw_thread_id)?;
+        ensure!(
+            noop_poll_2 == 0,
+            "second unchanged poll_swarm_observations must report 0 changes, got {noop_poll_2}"
+        );
+
+        let mut noop_orch_deltas = 0usize;
+        let mut noop_state_changed = 0usize;
+        let mut noop_chat_deltas = 0usize;
+        while let Ok(ev) = push_rx.try_recv() {
+            match ev {
+                PushEvent::OrchestrationDelta { .. } => noop_orch_deltas += 1,
+                PushEvent::StateChanged { .. } => noop_state_changed += 1,
+                PushEvent::ChatDelta { .. } => noop_chat_deltas += 1,
+                _ => {}
+            }
+        }
+        let mut noop_app_changed = 0usize;
+        while let Ok(ev) = app_rx.try_recv() {
+            if matches!(ev, AppEvent::Changed { .. }) {
+                noop_app_changed += 1;
+            }
+        }
+        ensure!(
+            noop_orch_deltas == 0
+                && noop_state_changed == 0
+                && noop_chat_deltas == 0
+                && noop_app_changed == 0,
+            "unchanged swarm polls/RPCs must emit 0 deltas and 0 AppEvent::Changed, got orch={noop_orch_deltas} state={noop_state_changed} chat={noop_chat_deltas} app={noop_app_changed}"
+        );
+
+        let after_noop_get = remote_call(
+            world,
+            "swarm.get",
+            json!({ "thread_id": thread_id, "swarm_id": swarm_id }),
+        )?;
+        let after_noop_swarm: SwarmGroupRecord =
+            serde_json::from_value(after_noop_get["swarm"].clone())?;
+        let after_noop_roster: Vec<AgentRunRecord> =
+            serde_json::from_value(after_noop_get["roster"].clone())?;
+        let after_noop_worker_updated: BTreeMap<String, u64> = after_noop_roster
+            .iter()
+            .map(|r| (r.id.clone(), r.updated_at))
+            .collect();
+        ensure!(
+            after_noop_swarm.updated_at == baseline_swarm.updated_at
+                && after_noop_worker_updated == baseline_worker_updated,
+            "unchanged swarm polls/RPCs must NOT bump swarm.updated_at or any worker.updated_at"
+        );
+
+        // Now perform a genuine activity-only sidecar mutation on `worker-alpha` (`last_read_seq` 5 -> 6).
+        world.advance(Duration::from_millis(250))?;
+        let mut updated_members: Value = serde_json::from_str(&build_members_json(
+            "Release Pipeline Swarm",
+            false,
+            &provider_sid_1,
+        ))?;
+        updated_members["members"]["worker-alpha"]["last_read_seq"] = json!(6);
+        swarm_source.set_agy_raw_members(&provider_sid_1, updated_members.to_string());
+
+        let changed_poll = world
+            .server(REMOTE_HOST)
+            .unwrap()
+            .poll_swarm_observations(&raw_thread_id)?;
+        ensure!(
+            changed_poll > 0,
+            "genuine worker activity change must apply changes on next poll"
+        );
+        let mut real_orch_deltas = 0usize;
+        let mut real_app_changed = 0usize;
+        while let Ok(ev) = push_rx.try_recv() {
+            if matches!(ev, PushEvent::OrchestrationDelta { .. }) {
+                real_orch_deltas += 1;
+            }
+        }
+        while let Ok(ev) = app_rx.try_recv() {
+            if matches!(ev, AppEvent::Changed { .. }) {
+                real_app_changed += 1;
+            }
+        }
+        ensure!(
+            real_orch_deltas == 1 && real_app_changed == 0,
+            "activity-only worker change must emit 1 OrchestrationDelta and 0 AppEvent::Changed, got orch={real_orch_deltas} app={real_app_changed}"
+        );
+        let after_change_get = remote_call(
+            world,
+            "swarm.get",
+            json!({ "thread_id": thread_id, "swarm_id": swarm_id }),
+        )?;
+        let after_change_roster: Vec<AgentRunRecord> =
+            serde_json::from_value(after_change_get["roster"].clone())?;
+        let alpha_after = after_change_roster
+            .iter()
+            .find(|r| r.roster_name.as_deref() == Some("worker-alpha"))
+            .context("worker-alpha missing after activity change")?;
+        ensure!(
+            alpha_after.latest_activity.as_deref() == Some("ws:share · seq #6")
+                && alpha_after.updated_at > baseline_worker_updated[&alpha_after.id],
+            "worker-alpha activity and updated_at must advance on real change: {alpha_after:?}"
+        );
+        let unchanged_others = after_change_roster
+            .iter()
+            .filter(|r| r.id != alpha_after.id)
+            .all(|r| baseline_worker_updated.get(&r.id) == Some(&r.updated_at));
+        ensure!(
+            unchanged_others,
+            "all 35 unchanged workers must keep their original updated_at when only worker-alpha changed"
+        );
+
+        // Drain any events from `swarm.get` above and prove the follow-up poll emits 0 deltas.
+        world.advance(Duration::from_millis(250))?;
+        let followup_poll = world
+            .server(REMOTE_HOST)
+            .unwrap()
+            .poll_swarm_observations(&raw_thread_id)?;
+        let mut followup_orch = 0usize;
+        let mut followup_app = 0usize;
+        while let Ok(ev) = push_rx.try_recv() {
+            if matches!(ev, PushEvent::OrchestrationDelta { .. }) {
+                followup_orch += 1;
+            }
+        }
+        while let Ok(ev) = app_rx.try_recv() {
+            if matches!(ev, AppEvent::Changed { .. }) {
+                followup_app += 1;
+            }
+        }
+        ensure!(
+            followup_poll == 0 && followup_orch == 0 && followup_app == 0,
+            "follow-up poll after real change must emit 0 deltas, got poll={followup_poll} orch={followup_orch} app={followup_app}"
+        );
+        // Restore baseline members.json for subsequent phases.
+        swarm_source.set_agy_raw_members(
+            &provider_sid_1,
+            build_members_json("Release Pipeline Swarm", false, &provider_sid_1),
+        );
+        let _ = world
+            .server(REMOTE_HOST)
+            .unwrap()
+            .poll_swarm_observations(&raw_thread_id)?;
+        drop(push_rx);
+        drop(app_rx);
+        world.hit("agy_swarm.noop_poll_zero_delta_and_change_detection_verified");
         oracle.check_step_invariants(world)?;
 
         // ------------------------------------------------------------------
@@ -1516,6 +1833,99 @@ pub fn run(seed: u64) -> Result<u64> {
                 && roster_2[0].workspace_path.as_deref() == Some("/sim/wt/worker-live"),
             "expected thread_2 worker workspace fields, got: {roster_2:?}"
         );
+
+        // Transition thread_2's worker to `Waiting` (`wake_mode: "mentions"`) and verify:
+        // 1. Swarm status transitions `Active -> Waiting` cleanly and emits `OrchestrationDelta` + `AppEvent::Changed` (badge count 1 -> 0).
+        // 2. Subsequent polls while `Waiting` do NOT ping-pong back to `Active` and emit 0 deltas / 0 writes.
+        let mut t2_push_rx = world.server(REMOTE_HOST).unwrap().subscribe_push();
+        let t2_app_rx = world.server(REMOTE_HOST).unwrap().subscribe();
+        world.advance(Duration::from_millis(250))?;
+        swarm_source.set_agy_raw_members(
+            &provider_sid_2,
+            json!({
+                "title": "Second Active Swarm",
+                "members": {
+                    "worker-live": {
+                        "conversation_id": "worker-conv-live",
+                        "role": "worker",
+                        "desired_state": "RUNNING",
+                        "workspace_mode": "share",
+                        "workspace_path": "/sim/wt/worker-live",
+                        "phase": "RUNNING",
+                        "wake_mode": "mentions"
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let t2_wait_detail = remote_call(
+            world,
+            "swarm.get",
+            json!({ "thread_id": thread_2_id, "swarm_id": swarm_2_id }),
+        )?;
+        let t2_wait_swarm: SwarmGroupRecord =
+            serde_json::from_value(t2_wait_detail["swarm"].clone())?;
+        let t2_wait_roster: Vec<AgentRunRecord> =
+            serde_json::from_value(t2_wait_detail["roster"].clone())?;
+        ensure!(
+            t2_wait_swarm.status == SwarmStatus::Waiting
+                && t2_wait_roster.len() == 1
+                && t2_wait_roster[0].status == AgentRunStatus::Waiting,
+            "expected thread_2 swarm and worker to transition cleanly to Waiting: swarm={t2_wait_swarm:?} roster={t2_wait_roster:?}"
+        );
+        let mut wait_orch = 0usize;
+        let mut wait_app = 0usize;
+        while let Ok(ev) = t2_push_rx.try_recv() {
+            if matches!(ev, PushEvent::OrchestrationDelta { .. }) {
+                wait_orch += 1;
+            }
+        }
+        while let Ok(ev) = t2_app_rx.try_recv() {
+            if matches!(ev, AppEvent::Changed { topic: "chat", .. }) {
+                wait_app += 1;
+            }
+        }
+        ensure!(
+            wait_orch == 1 && wait_app == 1,
+            "Active -> Waiting badge transition must emit 1 OrchestrationDelta and 1 AppEvent::Changed(chat), got orch={wait_orch} app={wait_app}"
+        );
+        world.advance(Duration::from_millis(250))?;
+        let t2_wait_noop = world
+            .server(REMOTE_HOST)
+            .unwrap()
+            .poll_swarm_observations(&raw_thread_2_id)?;
+        let t2_wait_again = remote_call(
+            world,
+            "swarm.get",
+            json!({ "thread_id": thread_2_id, "swarm_id": swarm_2_id }),
+        )?;
+        let t2_wait_swarm_2: SwarmGroupRecord =
+            serde_json::from_value(t2_wait_again["swarm"].clone())?;
+        let t2_wait_roster_2: Vec<AgentRunRecord> =
+            serde_json::from_value(t2_wait_again["roster"].clone())?;
+        let mut wait_noop_orch = 0usize;
+        let mut wait_noop_app = 0usize;
+        while let Ok(ev) = t2_push_rx.try_recv() {
+            if matches!(ev, PushEvent::OrchestrationDelta { .. }) {
+                wait_noop_orch += 1;
+            }
+        }
+        while let Ok(ev) = t2_app_rx.try_recv() {
+            if matches!(ev, AppEvent::Changed { .. }) {
+                wait_noop_app += 1;
+            }
+        }
+        ensure!(
+            t2_wait_noop == 0
+                && wait_noop_orch == 0
+                && wait_noop_app == 0
+                && t2_wait_swarm_2.status == SwarmStatus::Waiting
+                && t2_wait_swarm_2.updated_at == t2_wait_swarm.updated_at
+                && t2_wait_roster_2[0].updated_at == t2_wait_roster[0].updated_at,
+            "Waiting swarm must stay steady with 0 deltas and unchanged updated_at across repeated polls"
+        );
+        drop(t2_push_rx);
+        drop(t2_app_rx);
 
         // Complete thread_2's swarm cleanly so `include_completed=false` becomes empty before quiescence.
         swarm_source.set_agy_raw_files(
