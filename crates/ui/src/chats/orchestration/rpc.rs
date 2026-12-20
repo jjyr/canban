@@ -7,8 +7,8 @@ use crate::backend::{
 use crate::chats::state;
 use crate::presenter::Ui;
 use canban_types::{
-    AgentRunControlAction, ChildTranscriptItem, SwarmBoardMessageRecord, SwarmBoardPreview,
-    SwarmGroupRecord,
+    AgentRunControlAction, AgentRunRecord, ChildTranscriptItem, SwarmBoardMessageRecord,
+    SwarmBoardPreview, SwarmGroupRecord,
 };
 use nsh_core::prelude::*;
 use serde_json::json;
@@ -229,7 +229,13 @@ pub fn open_subagent_inspector(
     });
     if !tid.is_empty() && !rid.is_empty() {
         fetch_run_transcript_page(ui, tid.clone(), rid, None, None);
-        fetch_nested_runs(ui, tid, mid, None);
+        fetch_nested_runs(ui, tid.clone(), mid, None);
+        let needs_list = orch.swarm_list.with_untracked(|l| {
+            !same_session_thread(&l.thread_id, &tid) || (!l.loaded_once && !l.loading)
+        });
+        if needs_list {
+            fetch_swarm_list(ui, Some(tid), true);
+        }
     }
 }
 
@@ -547,6 +553,21 @@ fn spawn_epoch_rpc<Resp, Guard, Apply>(
     );
 }
 
+fn normalize_session_thread_id(raw: &str, scope_tid: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        scope_tid.to_owned()
+    } else if canban_types::split_qualified_host_id(trimmed).is_none()
+        && let Some((host, _)) = canban_types::split_qualified_host_id(scope_tid)
+        && !host.is_empty()
+        && host != "local"
+    {
+        canban_types::qualify_host_id(host, trimmed)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 fn upsert_swarm_group(
     merged: &mut BTreeMap<(String, String), SwarmGroupRecord>,
     sw: SwarmGroupRecord,
@@ -562,79 +583,134 @@ fn upsert_swarm_group(
         .or_insert(sw);
 }
 
+fn upsert_agent_run(merged: &mut BTreeMap<String, AgentRunRecord>, run: AgentRunRecord) {
+    merged
+        .entry(run.id.clone())
+        .and_modify(|cur| {
+            if run.updated_at >= cur.updated_at {
+                *cur = run.clone();
+            }
+        })
+        .or_insert(run);
+}
+
+/// Strictly session-scoped fetch of swarms (`swarm.list`) and standalone subagent runs
+/// (`agent.runs.list`) belonging to `thread_id`. Never fetches workspace-wide swarms.
 pub fn fetch_swarm_list(ui: Ui, thread_id: Option<String>, include_completed: bool) {
+    let orch = ui.chats.orchestration;
+    let Some(tid) = thread_id
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+    else {
+        let _ = OrchestrationInspectorState::bump_gen(orch.swarm_list_gen);
+        orch.swarm_list.set(SwarmListData::default());
+        return;
+    };
+
     if !ui.has_rpc_dispatcher() {
+        let _ = OrchestrationInspectorState::bump_gen(orch.swarm_list_gen);
+        orch.swarm_list.update(|d| {
+            if !same_session_thread(&d.thread_id, &tid) {
+                *d = SwarmListData {
+                    thread_id: tid,
+                    ..Default::default()
+                };
+            }
+        });
         return;
     }
-    let orch = ui.chats.orchestration;
+
     orch.swarm_list.update(|d| {
-        d.loading = true;
+        if !same_session_thread(&d.thread_id, &tid) {
+            *d = SwarmListData {
+                thread_id: tid.clone(),
+                loading: true,
+                ..Default::default()
+            };
+        } else {
+            d.loading = true;
+        }
     });
-    let thread_id = thread_id
-        .map(|t| t.trim().to_owned())
-        .filter(|t| !t.is_empty());
+
+    let fetch_tid = tid.clone();
+    let guard_tid = tid.clone();
+    let apply_tid = tid;
     spawn_epoch_guarded(
         ui,
         orch.swarm_list_gen,
         async move {
-            let mut merged: BTreeMap<(String, String), SwarmGroupRecord> = BTreeMap::new();
-            let workspace_res = ui
+            let mut merged_swarms: BTreeMap<(String, String), SwarmGroupRecord> = BTreeMap::new();
+            let thread_res = ui
                 .call_pane_rpc(
                     "swarm.list",
                     json!({
+                        "thread_id": fetch_tid,
                         "include_completed": include_completed,
                         "limit": ORCHESTRATION_PAGE_LIMIT,
                     }),
                 )
                 .await;
-            if let Ok(Ok(resp)) = workspace_res.map(serde_json::from_value::<SwarmListRpcResponse>)
-            {
-                for sw in resp.swarms {
-                    upsert_swarm_group(&mut merged, sw);
-                }
-            }
-            if let Some(ref tid) = thread_id {
-                let thread_res = ui
-                    .call_pane_rpc(
-                        "swarm.list",
-                        json!({
-                            "thread_id": tid,
-                            "include_completed": include_completed,
-                            "limit": ORCHESTRATION_PAGE_LIMIT,
-                        }),
-                    )
-                    .await;
-                if let Ok(Ok(resp)) = thread_res.map(serde_json::from_value::<SwarmListRpcResponse>)
-                {
-                    for mut sw in resp.swarms {
-                        if sw.thread_id.trim().is_empty() {
-                            sw.thread_id = tid.clone();
-                        } else if canban_types::split_qualified_host_id(&sw.thread_id).is_none()
-                            && let Some((host, _)) = canban_types::split_qualified_host_id(tid)
-                            && !host.is_empty()
-                            && host != "local"
-                        {
-                            sw.thread_id = canban_types::qualify_host_id(host, &sw.thread_id);
-                        }
-                        upsert_swarm_group(&mut merged, sw);
+            if let Ok(Ok(resp)) = thread_res.map(serde_json::from_value::<SwarmListRpcResponse>) {
+                for mut sw in resp.swarms {
+                    sw.thread_id = normalize_session_thread_id(&sw.thread_id, &fetch_tid);
+                    if same_session_thread(&sw.thread_id, &fetch_tid) {
+                        upsert_swarm_group(&mut merged_swarms, sw);
                     }
                 }
             }
-            let mut swarms: Vec<SwarmGroupRecord> = merged.into_values().collect();
+            let mut swarms: Vec<SwarmGroupRecord> = merged_swarms.into_values().collect();
             swarms.sort_by(|a, b| {
                 (!a.status.is_active())
                     .cmp(&!b.status.is_active())
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
                     .then_with(|| a.id.cmp(&b.id))
             });
-            swarms
+
+            let mut merged_runs: BTreeMap<String, AgentRunRecord> = BTreeMap::new();
+            let runs_res = ui
+                .call_pane_rpc(
+                    "agent.runs.list",
+                    agent_runs_list_params(&fetch_tid, None, None, true),
+                )
+                .await;
+            if let Ok(Ok(resp)) = runs_res.map(serde_json::from_value::<AgentRunsListResponse>) {
+                for mut run in resp.runs {
+                    if run
+                        .swarm_id
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                    {
+                        continue;
+                    }
+                    run.thread_id = normalize_session_thread_id(&run.thread_id, &fetch_tid);
+                    if same_session_thread(&run.thread_id, &fetch_tid) {
+                        upsert_agent_run(&mut merged_runs, run);
+                    }
+                }
+            }
+            let mut subagent_runs: Vec<AgentRunRecord> = merged_runs.into_values().collect();
+            subagent_runs.sort_by(|a, b| {
+                b.status
+                    .is_active()
+                    .cmp(&a.status.is_active())
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    .then_with(|| b.started_at.cmp(&a.started_at))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+
+            (swarms, subagent_runs)
         },
-        || true,
-        move |swarms| {
+        move || {
+            orch.swarm_list
+                .with_untracked(|d| same_session_thread(&d.thread_id, &guard_tid))
+        },
+        move |(swarms, subagent_runs)| {
             orch.swarm_list.update(|d| {
+                d.thread_id = apply_tid;
                 d.loading = false;
                 d.loaded_once = true;
                 d.swarms = swarms;
+                d.subagent_runs = subagent_runs;
             });
         },
     );

@@ -1,120 +1,182 @@
-//! Persistent adaptive Swarm / Orchestration tab host inside the Right Workbench.
+//! Strictly session-scoped Swarm / Orchestration tab host inside the Right Workbench.
 //!
-//! Keeps the Swarm inspector alive across tab switches and page navigations while
-//! providing a unified 30px context strip, workspace-wide `swarm.list` switcher,
-//! and pin toggle.
+//! Unifies native Swarms (e.g. AGY) and standalone multi-subagent runs (e.g. Codex)
+//! for the currently active Task / Conversation / Bot session with zero cross-thread leakage.
 use super::sidebar::{self, WorkbenchTab};
 use super::*;
 use crate::chats::orchestration::{
-    InspectorTab, SwarmSwitcherEntry, build_swarm_switcher_menu, collect_switcher_swarms_untracked,
-    desktop_elapsed_el, fetch_swarm_list, open_swarm_inspector, render_swarm_overflow_menu_button,
+    InspectorTab, InspectorTarget, SessionOrchestrationEntry, SessionOrchestrationKind,
+    SessionSwarmTabBadge, agent_run_rail_color, build_swarm_switcher_menu, classify_agent_run_enum,
+    collect_session_orchestration_entries, compute_session_swarm_tab_badge, desktop_elapsed_el,
+    fetch_swarm_list, format_subagent_steps_label, open_subagent_inspector, open_swarm_inspector,
+    render_swarm_overflow_menu_button, resolve_active_session_thread_id, same_session_thread,
+    select_default_session_target, should_clear_target_for_session,
 };
-use canban_types::SwarmStatus;
+use canban_types::{AgentRunStatus, SwarmStatus};
 use nsh_core::element::desktop::popup_menu_at;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct SwarmTabBadge {
-    pub(super) visible: bool,
-    pub(super) working: u16,
-    pub(super) total: u16,
-    pub(super) subagents: u16,
-    pub(super) waiting_permission: u16,
+/// Resolve the single active session thread ID across Task / Conversation / Bot (tracked).
+pub(crate) fn active_session_thread_id(ui: Ui) -> Option<String> {
+    let pane = ui.focused_pane();
+    let page = pane.page.get();
+    let selected_thread = pane.chats.selected_thread.get();
+    let pane_card = pane.card.get();
+    let drilled_card = ui.files.drilled_card.get();
+    ui.snapshot.with(|s| {
+        resolve_active_session_thread_id(
+            s,
+            &page,
+            &selected_thread,
+            &pane_card,
+            drilled_card.as_deref(),
+        )
+    })
 }
 
-pub(super) fn swarm_tab_badge(ui: Ui) -> SwarmTabBadge {
-    let pane = ui.focused_pane();
-    let pinned = ui.files.swarm_pinned.get();
-    let active_tab = ui.files.workbench_tab.get() == WorkbenchTab::Swarm;
-    let has_target = pane.chats.orchestration.target.get().is_some();
-    let selected_tid = pane.chats.selected_thread.get();
-
-    let (has_active, working, total, subagents, waiting_permission) = ui.snapshot.with(|s| {
-        let mut active = false;
-        let mut cur_badge = None;
-        let mut sum_working = 0u16;
-        let mut sum_total = 0u16;
-        let mut sum_subagents = 0u16;
-        let mut sum_wait = 0u16;
-
-        for t in &s.chat_threads {
-            let Some(ref o) = t.active_orchestration else {
-                continue;
-            };
-            if o.is_empty() {
-                continue;
-            }
-            if o.active_swarm_id.is_some() || o.active_subagents > 0 {
-                active = true;
-            }
-            if t.id == selected_tid {
-                cur_badge = Some(o.clone());
-            }
-            sum_working = sum_working.saturating_add(o.swarm_working);
-            sum_total = sum_total.saturating_add(o.swarm_total);
-            sum_subagents = sum_subagents.saturating_add(o.active_subagents);
-            sum_wait = sum_wait.saturating_add(o.waiting_permission_count);
-        }
-
-        if let Some(o) = cur_badge {
-            (
-                active,
-                o.swarm_working,
-                o.swarm_total,
-                o.active_subagents,
-                o.waiting_permission_count.max(sum_wait),
+/// Resolve the single active session thread ID across Task / Conversation / Bot (untracked).
+pub(crate) fn active_session_thread_id_untracked(ui: Ui) -> Option<String> {
+    untracked(|| {
+        let pane = ui.focused_pane();
+        let page = pane.page.get_untracked();
+        let selected_thread = pane.chats.selected_thread.get_untracked();
+        let pane_card = pane.card.get_untracked();
+        let drilled_card = ui.files.drilled_card.get_untracked();
+        ui.snapshot.with_untracked(|s| {
+            resolve_active_session_thread_id(
+                s,
+                &page,
+                &selected_thread,
+                &pane_card,
+                drilled_card.as_deref(),
             )
-        } else {
-            (active, sum_working, sum_total, sum_subagents, sum_wait)
-        }
-    });
+        })
+    })
+}
 
-    let visible = pinned || active_tab || has_target || has_active;
-    SwarmTabBadge {
-        visible,
-        working,
-        total,
-        subagents,
-        waiting_permission,
+pub(super) fn swarm_tab_badge(ui: Ui) -> SessionSwarmTabBadge {
+    let active_tid = active_session_thread_id(ui);
+    let pane = ui.focused_pane();
+    let orch = pane.chats.orchestration;
+    let target = orch.target.get();
+    ui.snapshot.with(|s| {
+        orch.swarm_list.with(|list| {
+            compute_session_swarm_tab_badge(s, active_tid.as_deref(), list, target.as_ref())
+        })
+    })
+}
+
+fn swarm_tab_badge_untracked(ui: Ui) -> SessionSwarmTabBadge {
+    let active_tid = active_session_thread_id_untracked(ui);
+    let pane = untracked(|| ui.focused_pane());
+    let orch = pane.chats.orchestration;
+    let target = orch.target.get_untracked();
+    ui.snapshot.with_untracked(|s| {
+        orch.swarm_list.with_untracked(|list| {
+            compute_session_swarm_tab_badge(s, active_tid.as_deref(), list, target.as_ref())
+        })
+    })
+}
+
+fn open_session_target_untracked(pane: Ui, target: InspectorTarget) {
+    match target {
+        InspectorTarget::Swarm {
+            thread_id,
+            swarm_id,
+            title,
+        } => {
+            open_swarm_inspector(pane, thread_id, swarm_id, title, InspectorTab::Roster, None);
+        }
+        InspectorTarget::Subagent {
+            thread_id,
+            run_id,
+            role,
+            message_id,
+        } => {
+            open_subagent_inspector(pane, thread_id, run_id, role, message_id);
+        }
     }
 }
 
-/// Auto-select an active swarm from the current thread (or workspace) if the inspector
-/// currently has no target loaded, and refresh the workspace-wide `swarm.list` cache.
-pub(super) fn ensure_active_swarm_target_untracked(ui: Ui) {
-    let pane = ui.focused_pane();
-    let selected_tid = pane.chats.selected_thread.get_untracked();
-    fetch_swarm_list(
-        pane,
-        (!selected_tid.is_empty()).then(|| selected_tid.clone()),
-        true,
-    );
-    if pane
-        .chats
-        .orchestration
-        .target
-        .with_untracked(Option::is_some)
-    {
-        return;
-    }
-    let found = ui.snapshot.with_untracked(|s| {
-        let pick_from = |t: &canban_types::ChatThreadSummary| {
-            let o = t.active_orchestration.as_ref()?;
-            let sid = o.active_swarm_id.as_ref()?.clone();
-            let title = if t.title.trim().is_empty() {
-                "Swarm".to_owned()
-            } else {
-                t.title.clone()
-            };
-            Some((t.id.clone(), sid, title))
-        };
-        s.chat_threads
-            .iter()
-            .find(|t| t.id == selected_tid)
-            .and_then(pick_from)
-            .or_else(|| s.chat_threads.iter().find_map(pick_from))
+fn auto_select_session_target_untracked(ui: Ui, pane: Ui, active_tid: &str) -> bool {
+    let target = ui.snapshot.with_untracked(|s| {
+        pane.chats
+            .orchestration
+            .swarm_list
+            .with_untracked(|list| select_default_session_target(s, Some(active_tid), list))
     });
-    if let Some((tid, sid, title)) = found {
-        open_swarm_inspector(pane, tid, sid, title, InspectorTab::Roster, None);
+    if let Some(target) = target {
+        open_session_target_untracked(pane, target);
+        true
+    } else {
+        false
+    }
+}
+
+/// Synchronize orchestration target & thread-scoped list whenever `active_session_thread_id`
+/// changes or the right Workbench opens. Immediately clears any target belonging to a different
+/// session so no stale cross-thread swarm or subagent lingers.
+pub(super) fn sync_swarm_session_untracked(ui: Ui, active_tid: Option<&str>) {
+    let pane = untracked(|| ui.focused_pane());
+    let orch = pane.chats.orchestration;
+    if orch
+        .target
+        .with_untracked(|t| should_clear_target_for_session(t.as_ref(), active_tid))
+    {
+        orch.close();
+    }
+
+    let is_open = ui.files.sidebar_open.get_untracked();
+    let list_matches = active_tid.is_some_and(|tid| {
+        orch.swarm_list
+            .with_untracked(|l| same_session_thread(&l.thread_id, tid))
+    });
+
+    if !list_matches {
+        if is_open && let Some(tid) = active_tid {
+            fetch_swarm_list(pane, Some(tid.to_owned()), true);
+        } else {
+            fetch_swarm_list(pane, None, true);
+        }
+    } else if is_open
+        && let Some(tid) = active_tid
+        && orch
+            .swarm_list
+            .with_untracked(|l| !l.loaded_once && !l.loading)
+    {
+        fetch_swarm_list(pane, Some(tid.to_owned()), true);
+    }
+
+    if is_open
+        && let Some(tid) = active_tid
+        && ui.files.workbench_tab.get_untracked() == WorkbenchTab::Swarm
+        && orch.target.with_untracked(Option::is_none)
+    {
+        let _ = auto_select_session_target_untracked(ui, pane, tid);
+    }
+}
+
+/// Auto-select an active/latest swarm or standalone subagent from the current session ONLY
+/// (never falling back to another thread), and refresh the current-session orchestration list.
+pub(super) fn ensure_active_swarm_target_untracked(ui: Ui) {
+    let pane = untracked(|| ui.focused_pane());
+    let Some(active_tid) = active_session_thread_id_untracked(ui) else {
+        return;
+    };
+    let orch = pane.chats.orchestration;
+    if orch
+        .target
+        .with_untracked(|t| should_clear_target_for_session(t.as_ref(), Some(&active_tid)))
+    {
+        orch.close();
+    }
+    let needs_fetch = orch.swarm_list.with_untracked(|l| {
+        !same_session_thread(&l.thread_id, &active_tid) || (!l.loaded_once && !l.loading)
+    });
+    if needs_fetch {
+        fetch_swarm_list(pane, Some(active_tid.clone()), true);
+    }
+    if orch.target.with_untracked(Option::is_none) {
+        let _ = auto_select_session_target_untracked(ui, pane, &active_tid);
     }
 }
 
@@ -125,7 +187,9 @@ pub(crate) fn toggle_swarm(ui: Ui) {
         sidebar::close(ui);
     } else {
         ensure_active_swarm_target_untracked(ui);
-        sidebar::open_tab(ui, WorkbenchTab::Swarm);
+        if swarm_tab_badge_untracked(ui).visible {
+            sidebar::open_tab(ui, WorkbenchTab::Swarm);
+        }
     }
 }
 
@@ -155,10 +219,10 @@ fn render_empty_swarm_context_strip(ui: Ui) -> View {
                 .hover(|s| s.bg(INSET))
                 .focus(|s| s.border_1().border_color(ACCENT))
                 .on_press(move || {
-                    let pane = ui.focused_pane();
-                    let tid = pane.chats.selected_thread.get_untracked();
-                    fetch_swarm_list(pane, (!tid.is_empty()).then_some(tid), true);
-                    let items = build_swarm_switcher_menu(pane, None, None, None);
+                    let pane = untracked(|| ui.focused_pane());
+                    let active_tid = active_session_thread_id_untracked(ui);
+                    fetch_swarm_list(pane, active_tid.clone(), true);
+                    let items = build_swarm_switcher_menu(pane, active_tid.as_deref(), None, None);
                     ui.spawn(async move {
                         if let Some(bounds) = switcher_ref.measure().await {
                             popup_menu_at(
@@ -170,65 +234,98 @@ fn render_empty_swarm_context_strip(ui: Ui) -> View {
                     });
                 })
                 .child(
-                    label("Swarms")
+                    label("Swarm")
                         .text_size(px(12.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(TEXT),
                 )
                 .child(muted("▾").text_size(px(10.))),
         )
-        .child(render_swarm_overflow_menu_button(ui, None))
+        .child(render_swarm_overflow_menu_button(ui, false))
 }
 
 pub(super) fn workbench_swarm(ui: Ui) -> impl IntoElement {
-    let pane_target = computed(move || ui.focused_pane().chats.orchestration.target.get());
+    let active_tid = computed(move || active_session_thread_id(ui));
+    let pane_target = computed(move || {
+        let pane = ui.focused_pane();
+        let tid = active_tid.get()?;
+        let target = pane.chats.orchestration.target.get()?;
+        same_session_thread(target.thread_id(), &tid).then_some(target)
+    });
 
-    // Refresh workspace-wide swarm list once when mounted and whenever the Swarm tab is focused.
+    // Refresh current-session swarms & standalone subagent runs whenever the Swarm tab is open.
     effect(move || {
         let is_swarm_tab = ui.files.workbench_tab.get() == WorkbenchTab::Swarm;
         let is_open = ui.files.sidebar_open.get();
+        let cur_tid = active_tid.get();
         if is_swarm_tab && is_open {
             let pane = ui.focused_pane();
-            let already_loaded = pane
-                .chats
-                .orchestration
-                .swarm_list
-                .with_untracked(|l| l.loaded_once || l.loading);
-            if !already_loaded {
-                let tid = pane.chats.selected_thread.get_untracked();
-                fetch_swarm_list(pane, (!tid.is_empty()).then_some(tid), true);
+            if let Some(tid) = cur_tid {
+                let already_loaded = pane.chats.orchestration.swarm_list.with_untracked(|l| {
+                    same_session_thread(&l.thread_id, &tid) && (l.loaded_once || l.loading)
+                });
+                if !already_loaded {
+                    fetch_swarm_list(pane, Some(tid), true);
+                }
             }
         }
     });
 
-    let workspace_swarms: Memo<Vec<SwarmSwitcherEntry>> = computed(move || {
+    // Auto-select the active/latest current-session swarm or standalone subagent run into the
+    // inspector once loaded so the user sees Roster/Board/Transcript without an extra list-click.
+    let last_auto_tid = stored(Option::<String>::None);
+    let auto_selected_for = stored(Option::<String>::None);
+    effect(move || {
+        let is_swarm_tab = ui.files.workbench_tab.get() == WorkbenchTab::Swarm;
+        let is_open = ui.files.sidebar_open.get();
+        let cur_tid = active_tid.get();
         let pane = ui.focused_pane();
-        let _ = pane.chats.selected_thread.get();
         let _ = pane.chats.orchestration.swarm_list.with(|l| {
-            l.swarms
-                .iter()
-                .map(|s| {
-                    (
-                        s.id.clone(),
-                        s.status,
-                        s.updated_at,
-                        s.title.clone(),
-                        s.thread_id.clone(),
-                    )
-                })
-                .collect::<Vec<_>>()
+            (
+                l.thread_id.clone(),
+                l.loaded_once,
+                l.swarms.len(),
+                l.subagent_runs.len(),
+            )
         });
-        let _ = ui.snapshot.with(|s| {
-            s.chat_threads
-                .iter()
-                .filter_map(|t| {
-                    t.active_orchestration
-                        .as_ref()
-                        .map(|o| (t.id.clone(), t.title.clone(), o.clone()))
-                })
-                .collect::<Vec<_>>()
-        });
-        collect_switcher_swarms_untracked(pane)
+        if last_auto_tid.replace(cur_tid.clone()) != cur_tid || !is_swarm_tab || !is_open {
+            auto_selected_for.replace(None);
+        }
+        if !is_swarm_tab || !is_open {
+            return;
+        }
+        let Some(tid) = cur_tid else {
+            return;
+        };
+        if auto_selected_for.with(|prev| {
+            prev.as_deref()
+                .is_some_and(|p| same_session_thread(p, &tid))
+        }) {
+            return;
+        }
+        if pane
+            .chats
+            .orchestration
+            .target
+            .with_untracked(Option::is_some)
+        {
+            auto_selected_for.replace(Some(tid));
+            return;
+        }
+        if auto_select_session_target_untracked(ui, pane, &tid) {
+            auto_selected_for.replace(Some(tid));
+        }
+    });
+
+    let session_entries: Memo<Vec<SessionOrchestrationEntry>> = computed(move || {
+        let pane = ui.focused_pane();
+        let cur_tid = active_tid.get();
+        ui.snapshot.with(|s| {
+            pane.chats
+                .orchestration
+                .swarm_list
+                .with(|l| collect_session_orchestration_entries(s, cur_tid.as_deref(), l))
+        })
     });
 
     view()
@@ -244,7 +341,7 @@ pub(super) fn workbench_swarm(ui: Ui) -> impl IntoElement {
                 let pane = ui.focused_pane();
                 return untracked(|| crate::chats::orchestration::render_inspector_pane(pane));
             }
-            let list = workspace_swarms.get();
+            let list = session_entries.get();
             let pane = ui.focused_pane();
             let content = if list.is_empty() {
                 view()
@@ -253,49 +350,84 @@ pub(super) fn workbench_swarm(ui: Ui) -> impl IntoElement {
                     .items_center()
                     .justify_center()
                     .p_5()
-                    .child(muted("No active swarm").text_size(px(12.5)))
+                    .child(muted("No swarm in this session").text_size(px(12.5)))
                     .into_element()
             } else {
                 let mut col = view().flex_1().w_full().min_w(px(0.)).flex_col();
                 for item in list {
-                    let tid = item.thread_id.clone();
-                    let sid = item.swarm_id.clone();
-                    let title = item.title.clone();
-                    let rail_color = if item.waiting_permission > 0 {
-                        ATTENTION
-                    } else {
-                        match item.status {
-                            SwarmStatus::Active => ACCENT,
-                            SwarmStatus::Completed => SUCCESS,
-                            SwarmStatus::Failed => ATTENTION,
-                            _ => BORDER,
+                    let target_for_press = item.to_inspector_target();
+                    let (rail_color, dot_el, meta_right, subtitle, is_live) = match &item.kind {
+                        SessionOrchestrationKind::Swarm {
+                            status,
+                            working,
+                            total,
+                            waiting_permission,
+                            plan_progress,
+                            ..
+                        } => {
+                            let rail = if *waiting_permission > 0 {
+                                ATTENTION
+                            } else {
+                                match status {
+                                    SwarmStatus::Active => ACCENT,
+                                    SwarmStatus::Completed => SUCCESS,
+                                    SwarmStatus::Failed => ATTENTION,
+                                    _ => BORDER,
+                                }
+                            };
+                            let dot = if *waiting_permission > 0 {
+                                live_dot(ATTENTION).into_element()
+                            } else if *status == SwarmStatus::Active {
+                                live_dot(ACCENT).into_element()
+                            } else if *status == SwarmStatus::Completed {
+                                status_dot(SUCCESS).into_element()
+                            } else if *status == SwarmStatus::Failed {
+                                status_dot(DANGER).into_element()
+                            } else {
+                                status_dot(MUTED).into_element()
+                            };
+                            let meta = if let Some(plan) = plan_progress {
+                                format!("{}/{}", plan.done, plan.total)
+                            } else if *total > 0 {
+                                format!("{working}/{total}")
+                            } else {
+                                String::new()
+                            };
+                            (rail, dot, meta, None, *status == SwarmStatus::Active)
+                        }
+                        SessionOrchestrationKind::Subagent {
+                            status,
+                            step_count,
+                            task_preview,
+                            ..
+                        } => {
+                            let st = classify_agent_run_enum(*status);
+                            let rail = agent_run_rail_color(st);
+                            let dot = match status {
+                                AgentRunStatus::WaitingPermission => {
+                                    live_dot(ATTENTION).into_element()
+                                }
+                                AgentRunStatus::PendingInit | AgentRunStatus::Running => {
+                                    live_dot(ACCENT).into_element()
+                                }
+                                AgentRunStatus::Completed => status_dot(SUCCESS).into_element(),
+                                AgentRunStatus::Failed => status_dot(DANGER).into_element(),
+                                _ => status_dot(MUTED).into_element(),
+                            };
+                            let meta = if *step_count > 0 {
+                                format_subagent_steps_label(*step_count, 0)
+                            } else {
+                                String::new()
+                            };
+                            let sub = (!task_preview.is_empty()).then(|| task_preview.clone());
+                            (rail, dot, meta, sub, status.is_active())
                         }
                     };
-                    let dot_el = if item.waiting_permission > 0 {
-                        live_dot(ATTENTION).into_element()
-                    } else if item.status == SwarmStatus::Active {
-                        live_dot(ACCENT).into_element()
-                    } else if item.status == SwarmStatus::Completed {
-                        status_dot(SUCCESS).into_element()
-                    } else if item.status == SwarmStatus::Failed {
-                        status_dot(DANGER).into_element()
-                    } else {
-                        status_dot(MUTED).into_element()
-                    };
-                    let meta_right = if let Some(plan) = item.plan_progress {
-                        format!("{}/{}", plan.done, plan.total)
-                    } else if item.total > 0 {
-                        format!("{}/{}", item.working, item.total)
-                    } else {
-                        String::new()
-                    };
-                    let subtitle = (!item.in_current_thread && item.thread_title != item.title)
-                        .then(|| item.thread_title.clone());
                     let elapsed_el = desktop_elapsed_el(
                         pane,
                         (item.started_at > 0).then_some(item.started_at),
                         item.finished_at,
-                        item.status == SwarmStatus::Active,
+                        is_live,
                     );
 
                     col = col.child(
@@ -309,14 +441,10 @@ pub(super) fn workbench_swarm(ui: Ui) -> impl IntoElement {
                             .flex_row()
                             .items_stretch()
                             .on_press(move || {
-                                let target_pane = ui.focused_pane();
-                                open_swarm_inspector(
+                                let target_pane = untracked(|| ui.focused_pane());
+                                open_session_target_untracked(
                                     target_pane,
-                                    tid.clone(),
-                                    sid.clone(),
-                                    title.clone(),
-                                    InspectorTab::Roster,
-                                    None,
+                                    target_for_press.clone(),
                                 );
                             })
                             .child(

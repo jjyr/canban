@@ -127,7 +127,18 @@ pub fn open_tab(ui: Ui, tab: WorkbenchTab) {
         if tab == WorkbenchTab::Diff {
             ui.files.workbench_diff_file.set(None);
         }
-        if tab == WorkbenchTab::Swarm {
+        if tab == WorkbenchTab::Swarm
+            && ui
+                .chats
+                .orchestration
+                .target
+                .with_untracked(Option::is_none)
+            && untracked(|| ui.focused_pane())
+                .chats
+                .orchestration
+                .target
+                .with_untracked(Option::is_none)
+        {
             super::workbench_swarm::ensure_active_swarm_target_untracked(ui);
         }
         ui.files.workbench_tab.set(tab);
@@ -649,6 +660,26 @@ pub fn workbench_panel(ui: Ui) -> impl IntoElement {
         ))
     });
     let swarm_badge = computed(move || super::workbench_swarm::swarm_tab_badge(ui));
+    let active_swarm_session =
+        computed(move || super::workbench_swarm::active_session_thread_id(ui));
+    let last_swarm_session = stored(active_swarm_session.get_untracked());
+    let last_swarm_sidebar_open = stored(ui.files.sidebar_open.get_untracked());
+    effect(move || {
+        let next_session = active_swarm_session.get();
+        let is_open = ui.files.sidebar_open.get();
+        let prev_session = last_swarm_session.replace(next_session.clone());
+        let prev_open = last_swarm_sidebar_open.replace(is_open);
+        if prev_session != next_session || (!prev_open && is_open) {
+            super::workbench_swarm::sync_swarm_session_untracked(ui, next_session.as_deref());
+        }
+    });
+    effect(move || {
+        let cur_tab = tab.get();
+        let visible = swarm_badge.with(|b| b.visible);
+        if cur_tab == WorkbenchTab::Swarm && !visible {
+            ui.files.workbench_tab.set(WorkbenchTab::Board);
+        }
+    });
     let diff_dirty_count = computed(move || {
         let target = active_checkout.get()?;
         let key = target.checkout_key();

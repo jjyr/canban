@@ -33,9 +33,7 @@ use crate::chats::state;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::presenter::Ui;
 #[cfg(not(target_arch = "wasm32"))]
-use canban_types::{
-    AgentRunRecord, AgentRunStatus, SwarmPlanProgress, SwarmStatus, ThreadOrchestrationBadge,
-};
+use canban_types::{AgentRunRecord, AgentRunStatus, SwarmStatus};
 #[cfg(not(target_arch = "wasm32"))]
 use canban_ui_kit::tokens::*;
 #[cfg(not(target_arch = "wasm32"))]
@@ -53,137 +51,23 @@ use nsh_core::element::desktop::{MenuItem, popup_menu_at};
 #[cfg(not(target_arch = "wasm32"))]
 use nsh_core::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 // ---------------------------------------------------------------------------
 // Desktop Orchestration Inspector (Right Workbench `Swarm` Tab)
 // ---------------------------------------------------------------------------
 
 #[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SwarmSwitcherEntry {
-    pub(crate) thread_id: String,
-    pub(crate) thread_title: String,
-    pub(crate) swarm_id: String,
-    pub(crate) title: String,
-    pub(crate) status: SwarmStatus,
-    pub(crate) working: u16,
-    pub(crate) total: u16,
-    pub(crate) waiting_permission: u16,
-    pub(crate) plan_progress: Option<SwarmPlanProgress>,
-    pub(crate) started_at: u64,
-    pub(crate) finished_at: Option<u64>,
-    pub(crate) updated_at: u64,
-    pub(crate) in_current_thread: bool,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn collect_switcher_swarms_untracked(ui: Ui) -> Vec<SwarmSwitcherEntry> {
-    let selected_tid = ui.chats.selected_thread.get_untracked();
-    let rpc_swarms = ui
-        .chats
-        .orchestration
-        .swarm_list
-        .with_untracked(|l| l.swarms.clone());
-
-    let mut thread_meta: BTreeMap<String, (String, Option<ThreadOrchestrationBadge>)> =
-        BTreeMap::new();
+pub(crate) fn collect_switcher_entries_untracked(
+    ui: Ui,
+    active_thread_id: Option<&str>,
+) -> Vec<SessionOrchestrationEntry> {
     ui.snapshot.with_untracked(|s| {
-        for t in &s.chat_threads {
-            let label = if t.title.trim().is_empty() {
-                "Thread".to_owned()
-            } else {
-                t.title.trim().to_owned()
-            };
-            thread_meta.insert(t.id.clone(), (label, t.active_orchestration.clone()));
-        }
-    });
-
-    let mut by_key: BTreeMap<(String, String), SwarmSwitcherEntry> = BTreeMap::new();
-
-    for sw in rpc_swarms {
-        let tid = sw.thread_id.clone();
-        let (thread_title, badge) = thread_meta
-            .get(&tid)
-            .cloned()
-            .unwrap_or_else(|| ("Thread".to_owned(), None));
-        let (working, total, waiting_permission) = badge
-            .as_ref()
-            .filter(|b| b.active_swarm_id.as_deref() == Some(sw.id.as_str()))
-            .map(|b| (b.swarm_working, b.swarm_total, b.waiting_permission_count))
-            .unwrap_or((0, 0, 0));
-        let title = if sw.title.trim().is_empty() {
-            thread_title.clone()
-        } else {
-            sw.title.trim().to_owned()
-        };
-        let in_current_thread = !selected_tid.is_empty() && tid == selected_tid;
-        by_key.insert(
-            (tid.clone(), sw.id.clone()),
-            SwarmSwitcherEntry {
-                thread_id: tid,
-                thread_title,
-                swarm_id: sw.id,
-                title,
-                status: sw.status,
-                working,
-                total,
-                waiting_permission,
-                plan_progress: compute_swarm_plan_progress(&sw.plan_steps),
-                started_at: sw.started_at,
-                finished_at: sw.finished_at,
-                updated_at: sw.updated_at,
-                in_current_thread,
-            },
-        );
-    }
-
-    // Also include any active swarms surfaced in `snapshot.chat_threads` (0ms fallback & multi-host).
-    for (tid, (thread_title, badge)) in thread_meta {
-        let Some(o) = badge else {
-            continue;
-        };
-        let Some(sid) = o.active_swarm_id.clone() else {
-            continue;
-        };
-        let key = (tid.clone(), sid.clone());
-        if let Some(existing) = by_key.get_mut(&key) {
-            existing.working = existing.working.max(o.swarm_working);
-            existing.total = existing.total.max(o.swarm_total);
-            existing.waiting_permission =
-                existing.waiting_permission.max(o.waiting_permission_count);
-            continue;
-        }
-        let in_current_thread = !selected_tid.is_empty() && tid == selected_tid;
-        by_key.insert(
-            key,
-            SwarmSwitcherEntry {
-                thread_id: tid,
-                thread_title: thread_title.clone(),
-                swarm_id: sid,
-                title: thread_title,
-                status: SwarmStatus::Active,
-                working: o.swarm_working,
-                total: o.swarm_total,
-                waiting_permission: o.waiting_permission_count,
-                plan_progress: None,
-                started_at: 0,
-                finished_at: None,
-                updated_at: 0,
-                in_current_thread,
-            },
-        );
-    }
-
-    let mut list: Vec<SwarmSwitcherEntry> = by_key.into_values().collect();
-    list.sort_by(|a, b| {
-        b.in_current_thread
-            .cmp(&a.in_current_thread)
-            .then_with(|| b.status.is_active().cmp(&a.status.is_active()))
-            .then_with(|| b.updated_at.cmp(&a.updated_at))
-            .then_with(|| a.swarm_id.cmp(&b.swarm_id))
-    });
-    list
+        ui.chats
+            .orchestration
+            .swarm_list
+            .with_untracked(|list| collect_session_orchestration_entries(s, active_thread_id, list))
+    })
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -202,42 +86,42 @@ fn swarm_status_glyph(status: SwarmStatus, waiting_permission: u16) -> &'static 
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn open_swarm_owning_thread(ui: Ui, thread_id: String, swarm_id: String, title: String) {
-    let orch = ui.chats.orchestration;
-    let cur_tab = orch.tab.get_untracked();
-    let cur_worker = orch
-        .transcript_data
-        .with_untracked(|t| (!t.selected_run_id.is_empty()).then(|| t.selected_run_id.clone()));
-    state::open_thread(ui, thread_id.clone());
-    open_swarm_inspector(ui, thread_id, swarm_id, title, cur_tab, cur_worker);
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn build_swarm_switcher_menu(
     ui: Ui,
-    active_swarm_id: Option<&str>,
     active_thread_id: Option<&str>,
-    active_title: Option<&str>,
+    active_swarm_id: Option<&str>,
+    active_run_id: Option<&str>,
 ) -> Vec<MenuItem> {
-    let entries = collect_switcher_swarms_untracked(ui);
-    let selected_tid = ui.chats.selected_thread.get_untracked();
+    let entries = collect_switcher_entries_untracked(ui, active_thread_id);
     let mut items = Vec::new();
 
-    let (current_entries, other_entries): (Vec<_>, Vec<_>) =
-        entries.into_iter().partition(|e| e.in_current_thread);
+    let (swarm_entries, subagent_entries): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(SessionOrchestrationEntry::is_swarm);
 
-    for entry in current_entries {
-        let is_cur = active_swarm_id == Some(entry.swarm_id.as_str())
-            && active_thread_id.is_none_or(|t| t == entry.thread_id);
-        let glyph = swarm_status_glyph(entry.status, entry.waiting_permission);
+    for entry in swarm_entries {
+        let SessionOrchestrationKind::Swarm {
+            swarm_id,
+            status,
+            working,
+            total,
+            waiting_permission,
+            plan_progress,
+        } = entry.kind
+        else {
+            continue;
+        };
+        let is_cur = active_swarm_id == Some(swarm_id.as_str())
+            && active_thread_id.is_none_or(|t| same_session_thread(t, &entry.thread_id));
+        let glyph = swarm_status_glyph(status, waiting_permission);
         let mut lbl = format!("{glyph} {}", entry.title);
-        if let Some(plan) = entry.plan_progress {
+        if let Some(plan) = plan_progress {
             lbl.push_str(&format!(" · {}/{}", plan.done, plan.total));
-        } else if entry.total > 0 {
-            lbl.push_str(&format!(" · {}/{}", entry.working, entry.total));
+        } else if total > 0 {
+            lbl.push_str(&format!(" · {working}/{total}"));
         }
         let tid = entry.thread_id;
-        let sid = entry.swarm_id;
+        let sid = swarm_id;
         let title = entry.title;
         items.push(MenuItem::new(lbl).checked(is_cur).on_select(move || {
             open_swarm_inspector(
@@ -251,60 +135,53 @@ pub(crate) fn build_swarm_switcher_menu(
         }));
     }
 
-    if !items.is_empty() && !other_entries.is_empty() {
+    if !items.is_empty() && !subagent_entries.is_empty() {
         items.push(MenuItem::separator());
     }
 
-    for entry in other_entries {
-        let is_cur = active_swarm_id == Some(entry.swarm_id.as_str())
-            && active_thread_id.is_none_or(|t| t == entry.thread_id);
-        let glyph = swarm_status_glyph(entry.status, entry.waiting_permission);
-        let lbl = if entry.title == entry.thread_title {
-            format!("{glyph} {}", entry.title)
-        } else {
-            format!("{glyph} {} · {}", entry.title, entry.thread_title)
+    for entry in subagent_entries {
+        let SessionOrchestrationKind::Subagent {
+            run_id,
+            role,
+            message_id,
+            status,
+            step_count,
+            ..
+        } = entry.kind
+        else {
+            continue;
         };
+        let is_cur = active_run_id == Some(run_id.as_str())
+            && active_thread_id.is_none_or(|t| same_session_thread(t, &entry.thread_id));
+        let (glyph, _) = agent_run_glyph(classify_agent_run_enum(status));
+        let mut lbl = format!("{glyph} {}", entry.title);
+        if step_count > 0 {
+            lbl.push_str(&format!(
+                " · {}",
+                format_subagent_steps_label(step_count, 0)
+            ));
+        }
         let tid = entry.thread_id;
-        let sid = entry.swarm_id;
-        let title = entry.title;
+        let rid = run_id;
         items.push(MenuItem::new(lbl).checked(is_cur).on_select(move || {
-            open_swarm_inspector(
+            open_subagent_inspector(
                 ui,
                 tid.clone(),
-                sid.clone(),
-                title.clone(),
-                InspectorTab::Roster,
-                None,
+                rid.clone(),
+                role.clone(),
+                message_id.clone(),
             );
-        }));
-    }
-
-    if let (Some(tid), Some(sid)) = (active_thread_id, active_swarm_id)
-        && !tid.is_empty()
-        && tid != selected_tid
-    {
-        if !items.is_empty() {
-            items.push(MenuItem::separator());
-        }
-        let open_tid = tid.to_owned();
-        let open_sid = sid.to_owned();
-        let open_title = active_title.unwrap_or("Swarm").to_owned();
-        items.push(MenuItem::new("Open Thread ↗").on_select(move || {
-            open_swarm_owning_thread(ui, open_tid.clone(), open_sid.clone(), open_title.clone());
         }));
     }
 
     if items.is_empty() {
-        items.push(MenuItem::new("No swarms").disabled(true));
+        items.push(MenuItem::new("No swarm in this session").disabled(true));
     }
     items
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn render_swarm_overflow_menu_button(
-    ui: Ui,
-    active_swarm: Option<(String, String, String)>,
-) -> impl IntoElement {
+pub(crate) fn render_swarm_overflow_menu_button(ui: Ui, has_target: bool) -> impl IntoElement {
     let btn_ref = element_ref();
     press_target()
         .element_ref(&btn_ref)
@@ -325,37 +202,10 @@ pub(crate) fn render_swarm_overflow_menu_button(
                     ui.files.swarm_pinned.update(|p| *p = !*p);
                 }),
             ];
-            if let Some((ref tid, ref sid, ref fallback_title)) = active_swarm {
-                let selected_tid = ui.chats.selected_thread.get_untracked();
-                if !tid.is_empty() && selected_tid != *tid {
-                    let open_tid = tid.clone();
-                    let open_sid = sid.clone();
-                    let open_title = ui
-                        .chats
-                        .orchestration
-                        .swarm_data
-                        .with_untracked(|d| {
-                            d.swarm
-                                .as_ref()
-                                .map(|s| s.title.trim().to_owned())
-                                .filter(|s| !s.is_empty())
-                        })
-                        .unwrap_or_else(|| fallback_title.clone());
-                    items.push(MenuItem::new("Open Thread ↗").on_select(move || {
-                        open_swarm_owning_thread(
-                            ui,
-                            open_tid.clone(),
-                            open_sid.clone(),
-                            open_title.clone(),
-                        );
-                    }));
-                }
-            }
             if !pinned {
-                let has_swarm = active_swarm.is_some();
                 items.push(MenuItem::separator());
                 items.push(MenuItem::new("Close").on_select(move || {
-                    if has_swarm {
+                    if has_target {
                         close_inspector(ui);
                     } else {
                         crate::files::sidebar::close(ui);
@@ -576,22 +426,17 @@ fn render_swarm_overview_header(
         })
     });
 
-    let has_switcher_swarms = computed(move || {
-        let rpc_non_empty = orch.swarm_list.with(|l| !l.swarms.is_empty());
-        let snap_active = ui.snapshot.with(|s| {
-            s.chat_threads.iter().any(|t| {
-                t.active_orchestration
-                    .as_ref()
-                    .is_some_and(|o| o.active_swarm_id.is_some())
-            })
-        });
-        rpc_non_empty || snap_active
+    let tid_check = thread_id.clone();
+    let has_switcher_entries = computed(move || {
+        ui.snapshot.with(|s| {
+            orch.swarm_list
+                .with(|l| collect_session_orchestration_entries(s, Some(&tid_check), l).len() > 1)
+        })
     });
 
-    let tid_menu = thread_id.clone();
-    let sid_menu = swarm_id.clone();
-    let title_menu = title.clone();
-    let title_fallback = title.clone();
+    let tid_menu = thread_id;
+    let sid_menu = swarm_id;
+    let title_fallback = title;
 
     let switcher_btn = press_target()
         .element_ref(&switcher_ref)
@@ -605,16 +450,12 @@ fn render_swarm_overview_header(
         .hover(|s| s.bg(INSET))
         .focus(|s| s.border_1().border_color(ACCENT))
         .on_press(move || {
-            let cur_title = header_meta
-                .get_untracked()
-                .4
-                .unwrap_or_else(|| title_menu.clone());
             fetch_swarm_list(ui, Some(tid_menu.clone()), true);
             let items = build_swarm_switcher_menu(
                 ui,
-                Some(sid_menu.as_str()),
                 Some(tid_menu.as_str()),
-                Some(cur_title.as_str()),
+                Some(sid_menu.as_str()),
+                None,
             );
             ui.spawn(async move {
                 if let Some(bounds) = switcher_ref.measure().await {
@@ -655,7 +496,7 @@ fn render_swarm_overview_header(
             .min_w(px(0.)),
         )
         .child(when(
-            move || has_switcher_swarms.get(),
+            move || has_switcher_entries.get(),
             || muted("▾").text_size(px(10.)).flex_shrink_0(),
         ));
 
@@ -697,22 +538,14 @@ fn render_swarm_overview_header(
                 .gap_1p5()
                 .flex_shrink_0()
                 .child(elapsed_meta)
-                .child(render_swarm_overflow_menu_button(
-                    ui,
-                    Some((thread_id, swarm_id, title)),
-                )),
+                .child(render_swarm_overflow_menu_button(ui, true)),
         )
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn render_swarm_worker_detail_header(
-    ui: Ui,
-    thread_id: String,
-    swarm_id: String,
-    title: String,
-) -> View {
+fn render_swarm_worker_detail_header(ui: Ui, title: String) -> View {
     let orch = ui.chats.orchestration;
-    let title_fallback = title.clone();
+    let title_fallback = title;
     let live_title = computed(move || {
         orch.swarm_data.with(|d| {
             d.swarm
@@ -768,10 +601,7 @@ fn render_swarm_worker_detail_header(
                 .items_center()
                 .child(back_btn),
         )
-        .child(render_swarm_overflow_menu_button(
-            ui,
-            Some((thread_id, swarm_id, title)),
-        ))
+        .child(render_swarm_overflow_menu_button(ui, true))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -968,13 +798,9 @@ fn render_swarm_inspector(ui: Ui, thread_id: String, swarm_id: String, title: St
                 title_hdr.clone(),
             )
             .into_element(),
-            InspectorTab::Transcript => render_swarm_worker_detail_header(
-                ui,
-                tid_hdr.clone(),
-                sid_hdr.clone(),
-                title_hdr.clone(),
-            )
-            .into_element(),
+            InspectorTab::Transcript => {
+                render_swarm_worker_detail_header(ui, title_hdr.clone()).into_element()
+            }
             InspectorTab::Board => {
                 render_swarm_board_detail_header(ui, title_hdr.clone()).into_element()
             }
@@ -1001,8 +827,9 @@ fn render_swarm_inspector(ui: Ui, thread_id: String, swarm_id: String, title: St
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn render_subagent_inspector(ui: Ui, thread_id: String, _run_id: String, role: String) -> View {
+fn render_subagent_inspector(ui: Ui, thread_id: String, run_id: String, role: String) -> View {
     let orch = ui.chats.orchestration;
+    let switcher_ref = element_ref();
     let run_meta = computed(move || {
         orch.transcript_data.with(|td| {
             td.run.as_ref().map(|r| {
@@ -1014,6 +841,65 @@ fn render_subagent_inspector(ui: Ui, thread_id: String, _run_id: String, role: S
             })
         })
     });
+
+    let tid_check = thread_id.clone();
+    let has_switcher_entries = computed(move || {
+        ui.snapshot.with(|s| {
+            orch.swarm_list
+                .with(|l| collect_session_orchestration_entries(s, Some(&tid_check), l).len() > 1)
+        })
+    });
+
+    let tid_menu = thread_id.clone();
+    let rid_menu = run_id;
+    let switcher_btn = press_target()
+        .element_ref(&switcher_ref)
+        .h(px(22.))
+        .px_1p5()
+        .rounded(px(4.))
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .min_w(px(0.))
+        .hover(|s| s.bg(INSET))
+        .focus(|s| s.border_1().border_color(ACCENT))
+        .on_press(move || {
+            fetch_swarm_list(ui, Some(tid_menu.clone()), true);
+            let items = build_swarm_switcher_menu(
+                ui,
+                Some(tid_menu.as_str()),
+                None,
+                Some(rid_menu.as_str()),
+            );
+            ui.spawn(async move {
+                if let Some(bounds) = switcher_ref.measure().await {
+                    popup_menu_at(
+                        items,
+                        point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
+                    )
+                    .await;
+                }
+            });
+        })
+        .child(dynamic(move || {
+            let st = run_meta
+                .get()
+                .map(|(s, _, _)| s)
+                .unwrap_or(AgentRunVisualState::Running);
+            desktop_status_indicator(st)
+        }))
+        .child(
+            label(role)
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(TEXT)
+                .truncate()
+                .min_w(px(0.)),
+        )
+        .child(when(
+            move || has_switcher_entries.get(),
+            || muted("▾").text_size(px(10.)).flex_shrink_0(),
+        ));
 
     let strip = view()
         .w_full()
@@ -1033,23 +919,7 @@ fn render_subagent_inspector(ui: Ui, thread_id: String, _run_id: String, role: S
                 .min_w(px(0.))
                 .flex_row()
                 .items_center()
-                .gap_1p5()
-                .child(dynamic(move || {
-                    let st = run_meta
-                        .get()
-                        .map(|(s, _, _)| s)
-                        .unwrap_or(AgentRunVisualState::Running);
-                    desktop_status_indicator(st)
-                }))
-                .child(
-                    label(role)
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(TEXT)
-                        .truncate()
-                        .flex_1()
-                        .min_w(px(0.)),
-                ),
+                .child(switcher_btn),
         )
         .child(dynamic(move || {
             if let Some((st, start, finish)) = run_meta.get()

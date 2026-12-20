@@ -119,9 +119,12 @@ pub struct TranscriptInspectorData {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SwarmListData {
+    pub thread_id: String,
     pub loading: bool,
     pub loaded_once: bool,
     pub swarms: Vec<SwarmGroupRecord>,
+    /// Standalone (non-swarm) subagent runs belonging to `thread_id` (e.g. Codex multi-subagent).
+    pub subagent_runs: Vec<AgentRunRecord>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1093,4 +1096,445 @@ pub(crate) fn lookup_inline_pending_action(
         Some(_) => None,
         None => Some(None),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Strictly Session-Scoped Workbench Orchestration Projection (AGY + Codex + ...)
+// ---------------------------------------------------------------------------
+
+/// Host-aware exact session thread equality. Never matches across hosts or empty IDs.
+pub fn same_session_thread(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    pending_action_matches_thread(a, b)
+}
+
+/// Resolve the single active session thread ID across Task / Conversation / Bot:
+/// - Focused pane `page == "chats"` with non-empty `selected_thread` -> that thread ID
+///   (covers Bot primary threads, Conversations, and Task chat threads).
+/// - Focused pane `page` in `"board" | "card" | "review"` or `drilled_card_id.is_some()` ->
+///   maps the active card ID (`drilled_card_id` or `pane_card_id`) to its card chat thread
+///   (`thread:card:{card_id}` or matching thread in `snapshot.chat_threads`).
+/// - Otherwise -> `None`.
+pub fn resolve_active_session_thread_id(
+    snapshot: &canban_types::Snapshot,
+    page: &str,
+    selected_thread: &str,
+    pane_card_id: &str,
+    drilled_card_id: Option<&str>,
+) -> Option<String> {
+    if page == "chats" {
+        let tid = selected_thread.trim();
+        if !tid.is_empty() {
+            return Some(tid.to_owned());
+        }
+    }
+    let active_card_id = drilled_card_id
+        .map(str::trim)
+        .filter(|cid| !cid.is_empty())
+        .or_else(|| {
+            matches!(page, "board" | "card" | "review")
+                .then(|| pane_card_id.trim())
+                .filter(|cid| !cid.is_empty())
+        });
+    active_card_id.and_then(|cid| {
+        let card_removed = snapshot
+            .cards
+            .iter()
+            .find(|c| c.id == cid)
+            .is_some_and(|c| c.removed_at.is_some());
+        if card_removed {
+            return None;
+        }
+        Some(state::resolve_card_thread_id(snapshot, cid))
+    })
+}
+
+/// Strictly session-scoped right-hand Workbench Swarm tab badge & visibility.
+/// Unifies native Swarms (e.g. AGY) and standalone multi-subagent runs (e.g. Codex).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SessionSwarmTabBadge {
+    pub visible: bool,
+    pub working: u16,
+    pub total: u16,
+    pub subagents: u16,
+    pub waiting_permission: u16,
+}
+
+/// Pure session-scoped badge & visibility resolver for the right-hand Workbench Swarm tab.
+/// Inspects ONLY `active_thread_id` (NEVER scans or aggregates unrelated `snapshot.chat_threads`,
+/// and NEVER keeps `visible = true` when the current session has neither swarms nor subagent runs).
+pub fn compute_session_swarm_tab_badge(
+    snapshot: &canban_types::Snapshot,
+    active_thread_id: Option<&str>,
+    swarm_list: &SwarmListData,
+    current_target: Option<&InspectorTarget>,
+) -> SessionSwarmTabBadge {
+    let Some(tid) = active_thread_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return SessionSwarmTabBadge::default();
+    };
+
+    let thread_badge = snapshot
+        .chat_threads
+        .iter()
+        .find(|t| same_session_thread(&t.id, tid))
+        .and_then(|t| t.active_orchestration.as_ref());
+
+    let badge_has_swarm = thread_badge.is_some_and(|o| {
+        o.active_swarm_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || o.swarm_total > 0
+            || o.swarm_working > 0
+    });
+    let badge_has_subagents = thread_badge.is_some_and(|o| o.active_subagents > 0);
+    let badge_has_permission = thread_badge.is_some_and(|o| o.waiting_permission_count > 0);
+
+    let list_matches_session = same_session_thread(&swarm_list.thread_id, tid);
+    let session_swarms_count = if list_matches_session {
+        swarm_list
+            .swarms
+            .iter()
+            .filter(|s| same_session_thread(&s.thread_id, tid))
+            .count()
+    } else {
+        0
+    };
+    let session_subagents: Vec<&AgentRunRecord> = if list_matches_session {
+        swarm_list
+            .subagent_runs
+            .iter()
+            .filter(|r| {
+                same_session_thread(&r.thread_id, tid)
+                    && r.swarm_id.as_deref().is_none_or(|s| s.trim().is_empty())
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let target_matches_session =
+        current_target.is_some_and(|t| same_session_thread(t.thread_id(), tid));
+
+    let visible = badge_has_swarm
+        || badge_has_subagents
+        || badge_has_permission
+        || session_swarms_count > 0
+        || !session_subagents.is_empty()
+        || target_matches_session;
+
+    if !visible {
+        return SessionSwarmTabBadge::default();
+    }
+
+    let mut working = thread_badge.map_or(0, |o| o.swarm_working);
+    let total = thread_badge.map_or(0, |o| o.swarm_total);
+    let mut subagents = thread_badge.map_or(0, |o| o.active_subagents);
+    let mut waiting_permission = thread_badge.map_or(0, |o| o.waiting_permission_count);
+
+    if !session_subagents.is_empty() {
+        let active_runs = session_subagents
+            .iter()
+            .filter(|r| r.status.is_active())
+            .count()
+            .min(u16::MAX as usize) as u16;
+        let wait_runs = session_subagents
+            .iter()
+            .filter(|r| r.status == AgentRunStatus::WaitingPermission)
+            .count()
+            .min(u16::MAX as usize) as u16;
+        subagents = subagents.max(active_runs);
+        waiting_permission = waiting_permission.max(wait_runs);
+    }
+
+    if total > 0 && working > total {
+        working = total;
+    }
+
+    SessionSwarmTabBadge {
+        visible,
+        working,
+        total,
+        subagents,
+        waiting_permission,
+    }
+}
+
+/// Backend-agnostic orchestration kind inside a single active session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionOrchestrationKind {
+    Swarm {
+        swarm_id: String,
+        status: SwarmStatus,
+        working: u16,
+        total: u16,
+        waiting_permission: u16,
+        plan_progress: Option<SwarmPlanProgress>,
+    },
+    Subagent {
+        run_id: String,
+        role: String,
+        message_id: Option<String>,
+        status: AgentRunStatus,
+        step_count: u32,
+        task_preview: String,
+    },
+}
+
+/// A single current-session orchestration entry (either a native Swarm or a standalone Subagent run).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionOrchestrationEntry {
+    pub thread_id: String,
+    pub title: String,
+    pub started_at: u64,
+    pub finished_at: Option<u64>,
+    pub updated_at: u64,
+    pub kind: SessionOrchestrationKind,
+}
+
+impl SessionOrchestrationEntry {
+    pub fn is_active(&self) -> bool {
+        match &self.kind {
+            SessionOrchestrationKind::Swarm { status, .. } => status.is_active(),
+            SessionOrchestrationKind::Subagent { status, .. } => status.is_active(),
+        }
+    }
+
+    pub fn is_swarm(&self) -> bool {
+        matches!(self.kind, SessionOrchestrationKind::Swarm { .. })
+    }
+
+    pub fn stable_id(&self) -> &str {
+        match &self.kind {
+            SessionOrchestrationKind::Swarm { swarm_id, .. } => swarm_id,
+            SessionOrchestrationKind::Subagent { run_id, .. } => run_id,
+        }
+    }
+
+    pub fn to_inspector_target(&self) -> InspectorTarget {
+        match &self.kind {
+            SessionOrchestrationKind::Swarm { swarm_id, .. } => InspectorTarget::Swarm {
+                thread_id: self.thread_id.clone(),
+                swarm_id: swarm_id.clone(),
+                title: self.title.clone(),
+            },
+            SessionOrchestrationKind::Subagent {
+                run_id,
+                role,
+                message_id,
+                ..
+            } => InspectorTarget::Subagent {
+                thread_id: self.thread_id.clone(),
+                run_id: run_id.clone(),
+                role: role.clone(),
+                message_id: message_id.clone(),
+            },
+        }
+    }
+}
+
+/// Collect ONLY swarms and standalone subagent runs belonging to `active_thread_id`.
+/// Never returns entries from unrelated threads.
+pub fn collect_session_orchestration_entries(
+    snapshot: &canban_types::Snapshot,
+    active_thread_id: Option<&str>,
+    swarm_list: &SwarmListData,
+) -> Vec<SessionOrchestrationEntry> {
+    let Some(tid) = active_thread_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Vec::new();
+    };
+
+    let (thread_title, thread_badge) = snapshot
+        .chat_threads
+        .iter()
+        .find(|t| same_session_thread(&t.id, tid))
+        .map(|t| {
+            let lbl = if t.title.trim().is_empty() {
+                "Swarm".to_owned()
+            } else {
+                t.title.trim().to_owned()
+            };
+            (lbl, t.active_orchestration.clone())
+        })
+        .unwrap_or_else(|| ("Swarm".to_owned(), None));
+
+    let list_matches_session = same_session_thread(&swarm_list.thread_id, tid);
+    let mut swarms_by_id: BTreeMap<String, SessionOrchestrationEntry> = BTreeMap::new();
+
+    if list_matches_session {
+        for sw in &swarm_list.swarms {
+            if !same_session_thread(&sw.thread_id, tid) {
+                continue;
+            }
+            let (working, total, waiting_permission) = thread_badge
+                .as_ref()
+                .filter(|b| b.active_swarm_id.as_deref() == Some(sw.id.as_str()))
+                .map(|b| (b.swarm_working, b.swarm_total, b.waiting_permission_count))
+                .unwrap_or((0, 0, 0));
+            let title = if sw.title.trim().is_empty() {
+                thread_title.clone()
+            } else {
+                sw.title.trim().to_owned()
+            };
+            swarms_by_id.insert(
+                sw.id.clone(),
+                SessionOrchestrationEntry {
+                    thread_id: tid.to_owned(),
+                    title,
+                    started_at: sw.started_at,
+                    finished_at: sw.finished_at,
+                    updated_at: sw.updated_at,
+                    kind: SessionOrchestrationKind::Swarm {
+                        swarm_id: sw.id.clone(),
+                        status: sw.status,
+                        working,
+                        total,
+                        waiting_permission,
+                        plan_progress: compute_swarm_plan_progress(&sw.plan_steps),
+                    },
+                },
+            );
+        }
+    }
+
+    // 0ms fallback for an active swarm surfaced in `snapshot.chat_threads` for `active_thread_id` ONLY.
+    if let Some(ref o) = thread_badge
+        && let Some(ref sid) = o.active_swarm_id
+        && !sid.trim().is_empty()
+    {
+        if let Some(existing) = swarms_by_id.get_mut(sid) {
+            if let SessionOrchestrationKind::Swarm {
+                working,
+                total,
+                waiting_permission,
+                ..
+            } = &mut existing.kind
+            {
+                *working = (*working).max(o.swarm_working);
+                *total = (*total).max(o.swarm_total);
+                *waiting_permission = (*waiting_permission).max(o.waiting_permission_count);
+            }
+        } else {
+            swarms_by_id.insert(
+                sid.clone(),
+                SessionOrchestrationEntry {
+                    thread_id: tid.to_owned(),
+                    title: thread_title.clone(),
+                    started_at: 0,
+                    finished_at: None,
+                    updated_at: 0,
+                    kind: SessionOrchestrationKind::Swarm {
+                        swarm_id: sid.clone(),
+                        status: SwarmStatus::Active,
+                        working: o.swarm_working,
+                        total: o.swarm_total,
+                        waiting_permission: o.waiting_permission_count,
+                        plan_progress: None,
+                    },
+                },
+            );
+        }
+    }
+
+    let mut entries: Vec<SessionOrchestrationEntry> = swarms_by_id.into_values().collect();
+
+    // Standalone (non-swarm) subagent runs belonging strictly to `active_thread_id`.
+    if list_matches_session {
+        let standalone: Vec<&AgentRunRecord> = swarm_list
+            .subagent_runs
+            .iter()
+            .filter(|r| {
+                same_session_thread(&r.thread_id, tid)
+                    && r.swarm_id.as_deref().is_none_or(|s| s.trim().is_empty())
+            })
+            .collect();
+        let top_level: Vec<&AgentRunRecord> = standalone
+            .iter()
+            .copied()
+            .filter(|r| {
+                r.parent_run_id
+                    .as_deref()
+                    .is_none_or(|p| p.trim().is_empty())
+            })
+            .collect();
+        let chosen = if top_level.is_empty() {
+            standalone
+        } else {
+            top_level
+        };
+        let mut seen_runs = BTreeSet::new();
+        for run in chosen {
+            if !seen_runs.insert(run.id.clone()) {
+                continue;
+            }
+            let title = run_display_label(run);
+            let message_id = (!run.message_id.trim().is_empty()).then(|| run.message_id.clone());
+            let task_preview = run
+                .latest_activity
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let t = run.task.trim();
+                    (!t.is_empty()).then_some(t)
+                })
+                .map(|s| truncate_inline(s, 100))
+                .unwrap_or_default();
+            entries.push(SessionOrchestrationEntry {
+                thread_id: tid.to_owned(),
+                title: title.clone(),
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+                updated_at: run.updated_at,
+                kind: SessionOrchestrationKind::Subagent {
+                    run_id: run.id.clone(),
+                    role: title,
+                    message_id,
+                    status: run.status,
+                    step_count: run.step_count,
+                    task_preview,
+                },
+            });
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_swarm()
+            .cmp(&a.is_swarm())
+            .then_with(|| b.is_active().cmp(&a.is_active()))
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| b.started_at.cmp(&a.started_at))
+            .then_with(|| a.stable_id().cmp(b.stable_id()))
+    });
+    entries
+}
+
+/// Select the default inspector target for `active_thread_id`:
+/// - Active or most recent Swarm in `active_thread_id` if present.
+/// - Otherwise active or most recent standalone Subagent run in `active_thread_id` (e.g. Codex).
+/// - Otherwise `None` (NEVER falls back to another thread!).
+pub fn select_default_session_target(
+    snapshot: &canban_types::Snapshot,
+    active_thread_id: Option<&str>,
+    swarm_list: &SwarmListData,
+) -> Option<InspectorTarget> {
+    collect_session_orchestration_entries(snapshot, active_thread_id, swarm_list)
+        .into_iter()
+        .next()
+        .map(|entry| entry.to_inspector_target())
+}
+
+/// Returns `true` when `current_target` belongs to a different session than `active_thread_id`
+/// and must be cleared immediately.
+pub fn should_clear_target_for_session(
+    current_target: Option<&InspectorTarget>,
+    active_thread_id: Option<&str>,
+) -> bool {
+    let Some(target) = current_target else {
+        return false;
+    };
+    active_thread_id.is_none_or(|tid| !same_session_thread(target.thread_id(), tid))
 }
