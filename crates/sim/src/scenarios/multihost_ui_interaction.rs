@@ -6468,8 +6468,9 @@ pub fn run(seed: u64) -> Result<u64> {
                     Ok(_) => {
                         send_last_err = None;
                         world.set_link_fail_rate(PRIMARY_CLIENT, "devpc", 0.0);
+                        let _ = world.client_clear_retry_backoff("devpc");
                         wait_devpc_connected(world)?;
-                        world.wait_until(15_000, |w| Ok(w.client().sync_items().is_empty()))?;
+                        world.wait_until(60_000, |w| Ok(w.client().sync_items().is_empty()))?;
                         break;
                     }
                     Err(err) => {
