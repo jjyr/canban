@@ -59,6 +59,7 @@ fn parse_tool_json(resp: &JsonRpcResponse) -> Result<Value> {
 }
 
 const TARGET_HOST: &str = "remote-a";
+const RAW_BOT_TOKEN: &str = "7999999:AAH-sim-secret-token-security";
 
 fn count_ambient_rows(
     world: &SimWorld,
@@ -153,7 +154,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 "host_id": TARGET_HOST,
                 "platform": "telegram",
                 "name": "Security Telegram",
-                "token": "7999999:AAH-sim-secret-token-security",
+                "token": RAW_BOT_TOKEN,
                 "default_bot_id": MAIN_BOT_ID,
                 "policy": {
                     "dm_policy": "pairing",
@@ -732,6 +733,96 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         oracle.check_step_invariants(world)?;
         world.hit("channel.utf16_chunking_and_html_fallback_verified");
+
+        // =========================================================================
+        // Part 4: Persisted `last_error` Secret Scrubbing (Poll + Account Test)
+        // =========================================================================
+        channel.queue_poll_fault(
+            &account_id,
+            ChannelTransportError::Transient(format!(
+                "HTTP 502 Bad Gateway: https://api.telegram.org/bot{RAW_BOT_TOKEN}/sendMessage"
+            )),
+        );
+        let poll_err = world
+            .server(TARGET_HOST)
+            .unwrap()
+            .poll_channels_once()
+            .expect_err("injected proxy 502 poll fault must fail poll_channels_once");
+        ensure!(
+            poll_err.to_string().contains("HTTP 502 Bad Gateway"),
+            "unexpected poll error: {poll_err:#}"
+        );
+
+        let acc_list_after_poll_err = world.client_call(
+            "channel.account.list",
+            json!({ "host_id": TARGET_HOST }),
+            None,
+        )?;
+        let acc_after_poll_err = acc_list_after_poll_err["accounts"]
+            .as_array()
+            .context("accounts array missing")?
+            .iter()
+            .find(|a| a["id"].as_str().map(unqualified_entity_id) == Some(account_id.as_str()))
+            .context("account missing after poll fault")?;
+        let api_last_error = acc_after_poll_err["last_error"]
+            .as_str()
+            .context("expected persisted last_error after poll fault")?;
+        ensure!(
+            api_last_error.contains("HTTP 502 Bad Gateway")
+                && api_last_error.contains("[REDACTED]"),
+            "expected redacted 502 error in API last_error, got: {api_last_error}"
+        );
+        ensure!(
+            !api_last_error.contains(RAW_BOT_TOKEN),
+            "raw bot token leaked into API last_error: {api_last_error}"
+        );
+
+        // Verify SQLite persisted column directly as well.
+        {
+            let home = &world.servers[TARGET_HOST].home;
+            let conn = rusqlite::Connection::open(home.join("canban.sqlite"))?;
+            let db_last_error: Option<String> = conn.query_row(
+                "SELECT last_error FROM channel_accounts WHERE id = ?1",
+                [&account_id],
+                |row| row.get(0),
+            )?;
+            let db_last_error = db_last_error
+                .as_deref()
+                .context("expected SQLite channel_accounts.last_error to be populated")?;
+            ensure!(
+                db_last_error.contains("HTTP 502 Bad Gateway")
+                    && db_last_error.contains("[REDACTED]")
+                    && !db_last_error.contains(RAW_BOT_TOKEN),
+                "raw bot token leaked into SQLite channel_accounts.last_error: {db_last_error}"
+            );
+        }
+
+        // Also verify `channel.account.test` scrubs raw tokens from `last_error`.
+        channel.queue_get_me_fault(ChannelTransportError::AuthError(format!(
+            "HTTP 403 Forbidden: https://api.telegram.org/bot{RAW_BOT_TOKEN}/getMe"
+        )));
+        let test_res = world.client_call(
+            "channel.account.test",
+            json!({ "host_id": TARGET_HOST, "account_id": account_id }),
+            None,
+        )?;
+        ensure!(
+            test_res["ok"].as_bool() == Some(false),
+            "expected channel.account.test to report ok=false on injected 403, got: {test_res}"
+        );
+        let test_last_error = test_res["account"]["last_error"]
+            .as_str()
+            .context("expected last_error in channel.account.test response")?;
+        ensure!(
+            test_last_error.contains("HTTP 403 Forbidden")
+                && test_last_error.contains("[REDACTED]")
+                && !test_last_error.contains(RAW_BOT_TOKEN),
+            "raw bot token leaked into channel.account.test last_error: {test_last_error}"
+        );
+
+        // Recover account to Connected with cleared `last_error` before quiesce.
+        ensure!(world.server(TARGET_HOST).unwrap().poll_channels_once()? == 0);
+        oracle.check_step_invariants(world)?;
 
         world.heal_and_quiesce(5_000)?;
         oracle.check_quiescent_invariants(world)?;

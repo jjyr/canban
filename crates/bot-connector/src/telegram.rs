@@ -102,11 +102,11 @@ impl TelegramHttpTransport {
             .get("error_code")
             .and_then(Value::as_u64)
             .unwrap_or(u64::from(status));
-        let description = parsed
+        let raw_description = parsed
             .get("description")
             .and_then(Value::as_str)
-            .unwrap_or("unknown Telegram API error")
-            .to_owned();
+            .unwrap_or("unknown Telegram API error");
+        let description = self.redact(raw_description);
         let lower = description.to_ascii_lowercase();
 
         let err = match err_code {

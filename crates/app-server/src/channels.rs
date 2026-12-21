@@ -370,6 +370,19 @@ fn classify_transport_error(err: &anyhow::Error) -> (ChannelAccountStatus, Strin
     }
 }
 
+fn scrub_channel_secrets(text: &str, creds: ChannelTransportCredentials<'_>) -> String {
+    let mut scrubbed = text.to_owned();
+    for secret in [Some(creds.bot_token), creds.app_token, creds.app_secret]
+        .into_iter()
+        .flatten()
+    {
+        if !secret.is_empty() {
+            scrubbed = scrubbed.replace(secret, "[REDACTED]");
+        }
+    }
+    scrubbed
+}
+
 fn push_unique(list: &mut Vec<String>, value: &str) {
     if !list.iter().any(|existing| existing == value) {
         list.push(value.to_owned());
@@ -551,7 +564,7 @@ impl AppServer {
                 ),
                 Err(err) => {
                     let (st, msg) = classify_transport_error(&err);
-                    (None, None, st, Some(msg))
+                    (None, None, st, Some(scrub_channel_secrets(&msg, creds)))
                 }
             }
         } else {
@@ -805,7 +818,7 @@ impl AppServer {
                 Err(err) => {
                     let (st, msg) = classify_transport_error(err);
                     acc.status = st;
-                    acc.last_error = Some(msg);
+                    acc.last_error = Some(scrub_channel_secrets(&msg, creds));
                     (false, Value::Null)
                 }
             };
@@ -1237,7 +1250,10 @@ impl AppServer {
         let creds = secrets.as_credentials(account.app_id.as_deref());
         if let Err(err) = validate_platform_credentials(account.platform, creds) {
             let now_ms = self.now_ms();
-            let err_msg = format!("Channel credentials missing in Vault: {err}");
+            let err_msg = scrub_channel_secrets(
+                &format!("Channel credentials missing in Vault: {err}"),
+                creds,
+            );
             let _ = self.store.lock().unwrap().write_topic("chat", |db| {
                 if let Some(mut acc) = db.get_channel_account(&account.id)? {
                     acc.status = ChannelAccountStatus::AuthError;
@@ -1257,6 +1273,7 @@ impl AppServer {
             Ok(evs) => evs,
             Err(err) => {
                 let (st, msg) = classify_transport_error(&err);
+                let msg = scrub_channel_secrets(&msg, creds);
                 if st == ChannelAccountStatus::AuthError {
                     self.invalidate_cached_channel_transport(&account.id);
                 }
