@@ -1785,29 +1785,10 @@ pub(crate) fn mobile_tab_bar(
         bar
     };
 
-    if is_web {
-        view()
-            .app_class(move || {
-                Some(SharedString::from(
-                    if hidden() || effective_keyboard_height() > 0.0 {
-                        "canban-tabbar-shell canban-tabbar-hidden"
-                    } else {
-                        "canban-tabbar-shell"
-                    },
-                ))
-            })
-            .w_full()
-            .style_when(
-                move || hidden() || effective_keyboard_height() > 0.0,
-                |s| s.pointer_events(PointerEvents::None),
-            )
-            .child(build_bar())
-    } else {
-        view().child(when(
-            move || !hidden() && effective_keyboard_height() <= 0.0,
-            build_bar,
-        ))
-    }
+    view().w_full().child(when(
+        move || !hidden() && effective_keyboard_height() <= 0.0,
+        build_bar,
+    ))
 }
 
 /// Tactile segmented control shared across iOS, Android, and Gallery.

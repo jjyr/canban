@@ -1158,6 +1158,7 @@ fn verify_web_hashed_assets_and_chat_rpc(
     ensure!(
         index_html.contains("min-height: 100dvh")
             && index_html.contains("canban:viewport:keyboard")
+            && index_html.contains("appEl.style.height = `calc(${bottomEdge}px - ${topExpr})`")
             && index_html.contains("dialogs: \"container\"")
             && !index_html.contains("canban-mobile-bottom-safe")
             && index_html.contains("isWebPushSupported")

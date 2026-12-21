@@ -80,15 +80,6 @@
       background-color: color-mix(in srgb, var(--canban-surface, #131720) 82%, transparent) !important;
     }
   }
-  .canban-tabbar-shell {
-    transition: transform 220ms cubic-bezier(0.32, 0.72, 0, 1), opacity 180ms ease;
-    will-change: transform, opacity;
-  }
-  .canban-tabbar-hidden {
-    transform: translateY(100%);
-    opacity: 0;
-    pointer-events: none;
-  }
   @keyframes canban-shimmer {
     0% { transform: translateX(-100%); }
     100% { transform: translateX(100%); }
@@ -204,8 +195,7 @@
   .nsh-reduce .canban-progress-sweep::after,
   .nsh-reduce .canban-msg-in,
   .nsh-reduce .canban-sheet-up,
-  .nsh-reduce .canban-scrim-fade,
-  .nsh-reduce .canban-tabbar-shell {
+  .nsh-reduce .canban-scrim-fade {
     animation: none !important;
     transition: none !important;
   }
@@ -225,8 +215,7 @@
     .canban-progress-sweep::after,
     .canban-msg-in,
     .canban-sheet-up,
-    .canban-scrim-fade,
-    .canban-tabbar-shell {
+    .canban-scrim-fade {
       animation: none !important;
       transition: none !important;
     }
@@ -403,6 +392,8 @@
   let swReloading = false;
   let deferredInstallPrompt = null;
   let lastSyncedHash = location.hash || "";
+  let urlSyncUntil = 0;
+  let urlSyncTimer = 0;
   let prefetchedAuthPromise = null;
 
   const appEl = document.getElementById("app");
@@ -543,8 +534,22 @@
       activePlayer.hostEvent("canban:pwa:installable", { available: false });
     }
   });
+  function syncCurrentHistoryHash(targetHash) {
+    if (!targetHash) return;
+    if (location.hash !== targetHash) {
+      const u = new URL(location.href);
+      u.hash = targetHash;
+      history.replaceState(history.state, "", u.pathname + u.search + u.hash);
+    }
+  }
   window.addEventListener("hashchange", () => {
     const hash = location.hash || "";
+    if (performance.now() < urlSyncUntil && lastSyncedHash) {
+      if (hash !== lastSyncedHash) {
+        syncCurrentHistoryHash(lastSyncedHash);
+      }
+      return;
+    }
     if (!hash || hash === lastSyncedHash) return;
     lastSyncedHash = hash;
     const url = location.pathname + location.search + hash;
@@ -836,8 +841,16 @@
     const rightOffset = notZoomed
       ? Math.max(0, Math.round(window.innerWidth - (vv.offsetLeft + vv.width)))
       : 0;
-    appEl.style.top = topOffset > 0 ? `max(var(--sat), ${topOffset}px)` : "var(--sat)";
-    appEl.style.bottom = vvKbOpen ? `${vvDelta}px` : "0px";
+    const topExpr = topOffset > 0 ? `max(var(--sat), ${topOffset}px)` : "var(--sat)";
+    appEl.style.top = topExpr;
+    if (notZoomed && visibleHeight > 0) {
+      const bottomEdge = Math.round(vv.offsetTop + vv.height);
+      appEl.style.bottom = "auto";
+      appEl.style.height = `calc(${bottomEdge}px - ${topExpr})`;
+    } else {
+      appEl.style.bottom = "0px";
+      appEl.style.height = "";
+    }
     appEl.style.left = leftOffset > 0 ? `max(var(--sal), ${leftOffset}px)` : "var(--sal)";
     appEl.style.right = rightOffset > 0 ? `max(var(--sar), ${rightOffset}px)` : "var(--sar)";
     if (window.scrollY !== 0 || window.scrollX !== 0) {
@@ -848,6 +861,13 @@
     window.visualViewport.addEventListener("resize", syncVisualViewport);
     window.visualViewport.addEventListener("scroll", syncVisualViewport);
     window.addEventListener("resize", syncVisualViewport);
+    document.addEventListener("focusin", () => {
+      syncVisualViewport();
+      setTimeout(syncVisualViewport, 80);
+    }, true);
+    document.addEventListener("focusout", () => {
+      setTimeout(syncVisualViewport, 80);
+    }, true);
     syncVisualViewport();
   }
   for (const evt of ["pointerdown", "mousedown"]) {
@@ -1566,11 +1586,13 @@
         if (rawHash) {
           const normalizedHash = rawHash.startsWith("#") ? rawHash : `#${rawHash}`;
           lastSyncedHash = normalizedHash;
-          if (location.hash !== normalizedHash) {
-            const u = new URL(location.href);
-            u.hash = normalizedHash;
-            history.replaceState(history.state, "", u.pathname + u.search + u.hash);
-          }
+          urlSyncUntil = performance.now() + 300;
+          syncCurrentHistoryHash(normalizedHash);
+          if (urlSyncTimer) clearTimeout(urlSyncTimer);
+          urlSyncTimer = setTimeout(() => {
+            urlSyncTimer = 0;
+            if (lastSyncedHash) syncCurrentHistoryHash(lastSyncedHash);
+          }, 60);
         }
       } catch {}
       return { ok: true };

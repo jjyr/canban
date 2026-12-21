@@ -5250,20 +5250,12 @@ fn verify_mobile_web_layout_and_safe_areas(
             ..Default::default()
         });
         mounted.pump(&mut core, &clock);
-        let is_pointer_events_none = |mounted: &Mounted, id: NodeId| -> bool {
-            mounted.ancestors(id).any(|nid| {
-                mounted
-                    .nodes
-                    .get(&nid)
-                    .is_some_and(|n| n.pointer_events_none)
-            })
-        };
-        let tab_bar_hidden = mounted.node("Mobile tab bar").is_none_or(|id| {
-            !is_visible_node(&mounted, id) || is_pointer_events_none(&mounted, id)
-        });
+        let tab_bar_hidden = mounted
+            .node("Mobile tab bar")
+            .is_none_or(|id| !is_visible_node(&mounted, id));
         ensure!(
             tab_bar_hidden,
-            "[{device}] Mobile tab bar must be hidden when keyboard is open"
+            "[{device}] Mobile tab bar must be visually hidden/unmounted when keyboard is open"
         );
         let chats_scroll_kb_rect = mounted
             .abs_rect(chats_scroll_id)
@@ -5309,6 +5301,13 @@ fn verify_mobile_web_layout_and_safe_areas(
         )?;
         drain_default_rpcs(&driver, &diff_response, &chat_msg);
         mounted.pump(&mut core, &clock);
+
+        ensure!(
+            mounted
+                .node("Mobile tab bar")
+                .is_none_or(|id| !is_visible_node(&mounted, id)),
+            "[{device}] Mobile tab bar must be unmounted/hidden on pushed Chat conversation so it never occludes the composer"
+        );
 
         let composer_input = mounted
             .input_configs()

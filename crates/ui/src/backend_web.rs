@@ -314,7 +314,6 @@ struct WebState {
     sync: WebSyncEngine,
     prefs: WebPreferences,
     prefs_loaded: bool,
-    root_owner: Option<Owner>,
     session_gen: u64,
     flush_gen: u64,
     next_rpc_id: u64,
@@ -398,7 +397,6 @@ impl Default for WebState {
             sync: WebSyncEngine::new(),
             prefs: WebPreferences::default(),
             prefs_loaded: false,
-            root_owner: None,
             session_gen: 0,
             flush_gen: 0,
             next_rpc_id: 0,
@@ -448,6 +446,7 @@ impl Default for WebState {
 
 thread_local! {
     static STATE: RefCell<WebState> = RefCell::new(WebState::default());
+    static ROOT_OWNER: Cell<Option<Owner>> = const { Cell::new(None) };
     static FOREGROUND: Cell<bool> = const { Cell::new(true) };
     static ONLINE: Cell<bool> = const { Cell::new(true) };
 }
@@ -461,16 +460,15 @@ fn is_offline(st: &WebState) -> bool {
 /// when a child screen or sheet unmounts.
 pub fn install_root_owner() {
     let owner = Owner::current();
-    STATE.with(|s| {
-        let mut st = s.borrow_mut();
-        if st.root_owner.is_none() {
-            st.root_owner = Some(owner);
+    ROOT_OWNER.with(|slot| {
+        if slot.get().is_none() {
+            slot.set(Some(owner));
         }
     });
 }
 
 fn run_in_root_owner<R>(f: impl FnOnce() -> R) -> R {
-    let owner = STATE.with(|s| s.borrow().root_owner);
+    let owner = ROOT_OWNER.with(Cell::get);
     if let Some(owner) = owner {
         owner.run(f)
     } else {
