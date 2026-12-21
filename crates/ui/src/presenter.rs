@@ -2453,7 +2453,7 @@ impl Ui {
         crate::chats::state::creating_conversation_scopes(self)
     }
     pub fn notify(self, message: impl Into<String>) {
-        let Some(prev) = self.toast_epoch.try_get() else {
+        let Some(prev) = untracked(|| self.toast_epoch.try_get()) else {
             return;
         };
         let message = message.into();
@@ -2483,7 +2483,7 @@ impl Ui {
         if trimmed.is_empty() {
             return;
         }
-        let Some(prev) = self.toast_epoch.try_get() else {
+        let Some(prev) = untracked(|| self.toast_epoch.try_get()) else {
             return;
         };
         self.set_operation_error(trimmed);
