@@ -569,29 +569,40 @@ pub(super) fn file_editor_decorations(
     out
 }
 
-fn estimate_inline_comment_block_height(body: &str) -> f32 {
+fn avail_block_width(viewport_w: f32, gutter_w: f32) -> Option<f32> {
+    let gw = if gutter_w > 16.0 { gutter_w } else { 54.0 };
+    (viewport_w > 120.0).then(|| (viewport_w - gw).max(200.0))
+}
+
+fn estimate_inline_comment_block_height(body: &str, viewport_w: f32, gutter_w: f32) -> f32 {
+    let text_w = avail_block_width(viewport_w, gutter_w).unwrap_or(320.0) - 24.0;
+    let chars_per_line = ((text_w / 7.2).floor() as usize).max(24);
     let mut visual_lines = 0usize;
     for raw in body.lines() {
         let chars = raw.chars().count();
-        visual_lines += (chars / 56).max(1);
+        visual_lines += chars.div_ceil(chars_per_line).max(1);
     }
-    let clamped = visual_lines.clamp(1, 6) as f32;
-    // Header row (~24px) + body lines (17px each) + top/bottom padding & hairline (14px)
-    24.0 + clamped * 17.0 + 14.0
+    let clamped = visual_lines.clamp(1, 8) as f32;
+    // Header row (20px) + gap (4px) + body lines (18px each) + top/bottom padding & hairlines (14px)
+    20.0 + 4.0 + clamped * 18.0 + 14.0
 }
 
 fn inline_composer_block_height(target: &FileAnnotationTarget) -> f32 {
-    if target.snippet.trim().is_empty() {
-        122.0
-    } else {
-        140.0
-    }
+    let has_range_preview = target.end_line.is_some() && !target.snippet.trim().is_empty();
+    // Header (22) + optional range preview (20) + editor (62) + footer (24) + gaps/padding/borders (38)
+    if has_range_preview { 166.0 } else { 146.0 }
 }
 
 /// Builds reactive `EditorBlock`s placed directly below their target lines in the Files source editor:
 /// - Saved comments for this file (excluding the one currently being edited inline).
 /// - Active inline composer for this file.
-pub(super) fn file_editor_blocks(ui: Ui, key: &Key, rel_path: &str) -> Vec<EditorBlock> {
+pub(super) fn file_editor_blocks(
+    ui: Ui,
+    key: &Key,
+    rel_path: &str,
+    viewport_w: f32,
+    gutter_w: f32,
+) -> Vec<EditorBlock> {
     let mut blocks = Vec::new();
     let active_target = ui
         .files
@@ -607,7 +618,7 @@ pub(super) fn file_editor_blocks(ui: Ui, key: &Key, rel_path: &str) -> Vec<Edito
                     continue;
                 }
                 let anchor_0 = c.end_line.unwrap_or(c.line).max(c.line).saturating_sub(1) as u32;
-                let h = estimate_inline_comment_block_height(&c.body);
+                let h = estimate_inline_comment_block_height(&c.body, viewport_w, gutter_w);
                 blocks.push(EditorBlock::below(
                     format!("comment:{}", c.id),
                     anchor_0,
@@ -630,7 +641,12 @@ pub(super) fn file_editor_blocks(ui: Ui, key: &Key, rel_path: &str) -> Vec<Edito
     blocks
 }
 
-fn render_inline_file_composer_body(ui: Ui, target: FileAnnotationTarget) -> AnyElement {
+fn render_inline_file_composer_body(
+    ui: Ui,
+    target: FileAnnotationTarget,
+    viewport_w: Signal<f32>,
+    gutter_w: Signal<f32>,
+) -> AnyElement {
     let editor_ref: ComponentRef<Editor> = component_ref();
     let focused = signal(false);
     ui.spawn(async move {
@@ -664,33 +680,56 @@ fn render_inline_file_composer_body(ui: Ui, target: FileAnnotationTarget) -> Any
     });
 
     let loc_display = target.location_display();
+    let show_range_preview = target.end_line.is_some() && !target.snippet.trim().is_empty();
     let snippet_preview = target.snippet.trim().to_owned();
     let draft = ui.files.workbench_file_composer_draft;
     let is_editing = target.editing_id.is_some();
+    let submit_shortcut = if cfg!(target_os = "macos") {
+        "⌘↵"
+    } else {
+        "Ctrl+↵"
+    };
 
     let mut col = view()
         .flex_1()
         .min_w(px(0.))
         .flex_col()
-        .gap_1()
-        .px_2()
-        .py_1p5()
+        .gap_1p5()
+        .px_2p5()
+        .py_2()
         .child(
             view()
                 .w_full()
                 .min_w(px(0.))
+                .h(px(22.))
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .gap_1()
+                .gap_1p5()
                 .child(
-                    label(loc_display)
-                        .font_family(MONO_FONT)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
+                    view()
+                        .flex_1()
                         .min_w(px(0.))
-                        .flex_1(),
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .overflow_hidden()
+                        .child(
+                            icon_tinted(Icon::MessageSquare, ACCENT)
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            label(loc_display)
+                                .font_family(MONO_FONT)
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(TEXT)
+                                .truncate()
+                                .min_w(px(0.))
+                                .flex_1(),
+                        ),
                 )
                 .child(chrome_button(
                     Icon::Close,
@@ -699,7 +738,7 @@ fn render_inline_file_composer_body(ui: Ui, target: FileAnnotationTarget) -> Any
                 )),
         );
 
-    if !snippet_preview.is_empty() {
+    if show_range_preview {
         let first_line = snippet_preview.lines().next().unwrap_or("").trim();
         let line_count = snippet_preview.lines().count();
         let preview_txt = if line_count > 1 {
@@ -708,11 +747,22 @@ fn render_inline_file_composer_body(ui: Ui, target: FileAnnotationTarget) -> Any
             first_line.to_owned()
         };
         col = col.child(
-            muted(preview_txt)
-                .font_family(MONO_FONT)
-                .text_size(px(11.))
-                .truncate()
-                .min_w(px(0.)),
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .pl_1()
+                .child(view().w(px(2.)).h(px(12.)).flex_shrink_0().bg(BORDER))
+                .child(
+                    muted(preview_txt)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.))
+                        .truncate()
+                        .min_w(px(0.))
+                        .flex_1(),
+                ),
         );
     }
 
@@ -720,10 +770,11 @@ fn render_inline_file_composer_body(ui: Ui, target: FileAnnotationTarget) -> Any
         .child(
             view()
                 .w_full()
-                .h(px(56.))
+                .h(px(62.))
                 .min_w(px(0.))
+                .rounded(px(5.))
                 .bg(BACKGROUND)
-                .border_b_1()
+                .border_1()
                 .border_color(move || if focused.get() { ACCENT } else { BORDER })
                 .overflow_hidden()
                 .child(
@@ -753,7 +804,7 @@ fn render_inline_file_composer_body(ui: Ui, target: FileAnnotationTarget) -> Any
                         .line_height(px(18.))
                         .text_color(TEXT)
                         .px_2()
-                        .py_1()
+                        .py_1p5()
                         .size_full(),
                 ),
         )
@@ -763,35 +814,53 @@ fn render_inline_file_composer_body(ui: Ui, target: FileAnnotationTarget) -> Any
                 .min_w(px(0.))
                 .flex_row()
                 .items_center()
-                .justify_end()
+                .justify_between()
                 .gap_1p5()
                 .child(
-                    compact_action("Cancel", Variant::Quiet, move |_| {
-                        cancel_file_annotation(ui);
-                    })
-                    .accessibility_label("Cancel file annotation"),
+                    muted(submit_shortcut)
+                        .font_family(MONO_FONT)
+                        .text_size(px(10.5))
+                        .flex_shrink_0(),
                 )
                 .child(
-                    compact_action(
-                        if is_editing { "Save" } else { "Add" },
-                        Variant::Primary,
-                        move |_| commit_file_annotation(ui),
-                    )
-                    .accessibility_label(if is_editing {
-                        "Save file annotation"
-                    } else {
-                        "Add file annotation"
-                    })
-                    .disabled(move || draft.with(|s| s.trim().is_empty())),
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .child(
+                            compact_action("Cancel", Variant::Quiet, move |_| {
+                                cancel_file_annotation(ui);
+                            })
+                            .accessibility_label("Cancel file annotation"),
+                        )
+                        .child(
+                            compact_action(
+                                if is_editing { "Save" } else { "Add" },
+                                Variant::Primary,
+                                move |_| commit_file_annotation(ui),
+                            )
+                            .accessibility_label(if is_editing {
+                                "Save file annotation"
+                            } else {
+                                "Add file annotation"
+                            })
+                            .disabled(move || draft.with(|s| s.trim().is_empty())),
+                        ),
                 ),
         );
 
     view()
-        .w_full()
         .h_full()
         .min_w(px(0.))
+        .style_with(
+            move |s| match avail_block_width(viewport_w.get(), gutter_w.get()) {
+                Some(w) => s.w(px(w)).max_w(Percentage(1.0)),
+                None => s.w_full(),
+            },
+        )
         .flex_row()
-        .bg(INSET)
+        .bg(SURFACE)
         .border_t_1()
         .border_b_1()
         .border_color(BORDER)
@@ -800,7 +869,13 @@ fn render_inline_file_composer_body(ui: Ui, target: FileAnnotationTarget) -> Any
         .into_element()
 }
 
-fn render_inline_saved_comment(ui: Ui, key: Key, comment_id: String) -> AnyElement {
+fn render_inline_saved_comment(
+    ui: Ui,
+    key: Key,
+    comment_id: String,
+    viewport_w: Signal<f32>,
+    gutter_w: Signal<f32>,
+) -> AnyElement {
     let cid = comment_id;
     let st = ui.files.workbench_review_state;
     dynamic(move || {
@@ -814,14 +889,21 @@ fn render_inline_saved_comment(ui: Ui, key: Key, comment_id: String) -> AnyEleme
             Some(end) if end > item.line => format!("L{}-L{end}", item.line),
             _ => format!("L{}", item.line),
         };
+        let edit_label = format!("Edit inline file comment {line_badge}");
+        let delete_label = format!("Delete inline file comment {line_badge}");
         let edit_item = item.clone();
         let edit_key = key.clone();
         let del_id = item.id.clone();
 
         view()
-            .w_full()
             .h_full()
             .min_w(px(0.))
+            .style_with(
+                move |s| match avail_block_width(viewport_w.get(), gutter_w.get()) {
+                    Some(w) => s.w(px(w)).max_w(Percentage(1.0)),
+                    None => s.w_full(),
+                },
+            )
             .flex_row()
             .bg(SURFACE)
             .border_t_1()
@@ -833,23 +915,45 @@ fn render_inline_saved_comment(ui: Ui, key: Key, comment_id: String) -> AnyEleme
                     .flex_1()
                     .min_w(px(0.))
                     .flex_col()
-                    .gap_0p5()
-                    .px_2()
-                    .py_1()
+                    .gap_1()
+                    .px_2p5()
+                    .py_1p5()
                     .child(
                         view()
                             .w_full()
                             .min_w(px(0.))
+                            .h(px(20.))
                             .flex_row()
                             .items_center()
                             .justify_between()
                             .gap_1()
                             .child(
-                                label(line_badge)
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(ACCENT),
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .child(
+                                        icon_tinted(Icon::MessageSquare, ACCENT)
+                                            .w(px(11.))
+                                            .h(px(11.))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        view()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(3.))
+                                            .bg(SELECTED)
+                                            .flex_shrink_0()
+                                            .child(
+                                                label(line_badge)
+                                                    .font_family(MONO_FONT)
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(ACCENT),
+                                            ),
+                                    ),
                             )
                             .child(
                                 view()
@@ -857,39 +961,31 @@ fn render_inline_saved_comment(ui: Ui, key: Key, comment_id: String) -> AnyEleme
                                     .items_center()
                                     .gap_0p5()
                                     .flex_shrink_0()
-                                    .child(chrome_button(
-                                        Icon::Edit,
-                                        "Edit inline file comment",
-                                        move |_| {
-                                            let target = FileAnnotationTarget {
-                                                key: edit_key.clone(),
-                                                rel_path: edit_item.path.clone(),
-                                                start_line: edit_item.line,
-                                                end_line: edit_item.end_line,
-                                                snippet: edit_item.snippet.clone(),
-                                                editing_id: Some(edit_item.id.clone()),
-                                            };
-                                            let body = edit_item.body.clone();
-                                            batch(move || {
-                                                ui.files.workbench_file_composer.set(Some(target));
-                                                ui.files.workbench_file_composer_draft.set(body);
-                                            });
-                                        },
-                                    ))
-                                    .child(chrome_button(
-                                        Icon::Close,
-                                        "Delete inline file comment",
-                                        move |_| {
-                                            st.pending_comments
-                                                .update(|list| list.retain(|c| c.id != del_id));
-                                        },
-                                    )),
+                                    .child(chrome_button(Icon::Edit, edit_label, move |_| {
+                                        let target = FileAnnotationTarget {
+                                            key: edit_key.clone(),
+                                            rel_path: edit_item.path.clone(),
+                                            start_line: edit_item.line,
+                                            end_line: edit_item.end_line,
+                                            snippet: edit_item.snippet.clone(),
+                                            editing_id: Some(edit_item.id.clone()),
+                                        };
+                                        let body = edit_item.body.clone();
+                                        batch(move || {
+                                            ui.files.workbench_file_composer.set(Some(target));
+                                            ui.files.workbench_file_composer_draft.set(body);
+                                        });
+                                    }))
+                                    .child(chrome_button(Icon::Close, delete_label, move |_| {
+                                        st.pending_comments
+                                            .update(|list| list.retain(|c| c.id != del_id));
+                                    })),
                             ),
                     )
                     .child(
                         label(item.body)
                             .text_size(px(12.))
-                            .line_height(px(17.))
+                            .line_height(px(18.))
                             .text_color(TEXT)
                             .min_w(px(0.)),
                     ),
@@ -901,7 +997,13 @@ fn render_inline_saved_comment(ui: Ui, key: Key, comment_id: String) -> AnyEleme
 
 /// Renders an `EditorBlock` inside the Files source editor (either the active inline composer
 /// or a saved inline comment card directly below its target line).
-pub(super) fn render_file_editor_block(ui: Ui, key: Key, block: &EditorBlock) -> AnyElement {
+pub(super) fn render_file_editor_block(
+    ui: Ui,
+    key: Key,
+    block: &EditorBlock,
+    viewport_w: Signal<f32>,
+    gutter_w: Signal<f32>,
+) -> AnyElement {
     let id = block.id.as_str();
     if id == "composer" {
         let key_match = key;
@@ -914,12 +1016,12 @@ pub(super) fn render_file_editor_block(ui: Ui, key: Key, block: &EditorBlock) ->
             else {
                 return view().into_element();
             };
-            render_inline_file_composer_body(ui, target)
+            render_inline_file_composer_body(ui, target, viewport_w, gutter_w)
         })
         .into_element();
     }
     if let Some(comment_id) = id.strip_prefix("comment:") {
-        return render_inline_saved_comment(ui, key, comment_id.to_owned());
+        return render_inline_saved_comment(ui, key, comment_id.to_owned(), viewport_w, gutter_w);
     }
     view().into_element()
 }

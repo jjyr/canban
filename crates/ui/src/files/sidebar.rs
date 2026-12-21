@@ -2720,11 +2720,17 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
             None => (String::new(), String::new(), None),
         };
         let next_card = String::new();
+        let had_checkout = !diff_project.get_untracked().is_empty()
+            || diff_ui
+                .review_state
+                .repository
+                .with_untracked(Option::is_some);
         let repo_changed = diff_ui.review_state.repository.get_untracked() != next_repo;
         let cwd_changed = diff_ui.review_state.checkout_cwd.get_untracked() != next_cwd;
         let proj_changed =
             diff_project.get_untracked() != next_pid || diff_card.get_untracked() != next_card;
         if proj_changed || cwd_changed || repo_changed {
+            let has_next_checkout = !next_pid.is_empty() || next_repo.is_some();
             crate::review::bind_repository(diff_ui, next_repo.clone());
             batch(move || {
                 let _ = diff_project.try_set(next_pid);
@@ -2746,7 +2752,7 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                 let _ = diff_ui.review_state.error.try_set(String::new());
             });
             super::workbench_annotations::sync_workbench_draft_scope(ui, checkout.as_ref());
-            if (cwd_changed || repo_changed) && !proj_changed && diff_ui.has_rpc_dispatcher() {
+            if had_checkout && has_next_checkout && diff_ui.has_rpc_dispatcher() {
                 crate::review::invalidate_reads(diff_ui);
                 crate::review::load_refs_and_compare(diff_ui, true);
                 if diff_ui.review_state.compact_commits_open.get_untracked() {

@@ -205,7 +205,7 @@ fn WorkbenchAnnotationsProbe(props: WorkbenchAnnotationsProps) -> impl IntoEleme
 
     let act_driver = driver.clone();
     view()
-        .w(px(width))
+        .w_full()
         .h(px(WB_HEIGHT))
         .overflow_hidden()
         .child(
@@ -1581,15 +1581,10 @@ pub fn run(seed: u64) -> Result<u64> {
         // #212: Whole-line hover shows GitHub-style `+` button in the left gutter,
         // clicking opens inline composer below that line, Shift+Click extends range,
         // and saved comment renders inline with Edit & Delete.
-        let source_editor_node = ui
-            .mounted
-            .node("Source file")
-            .context("missing 'Source file' editor node")?;
         let editor_wrapper_node = ui
             .mounted
-            .ancestors(source_editor_node)
-            .nth(1)
-            .context("missing Source file wrapper node")?;
+            .node("Source file canvas")
+            .context("missing 'Source file canvas' wrapper node")?;
         let line5_y = ui.read(|u| {
             let api = files::active_editor(u).expect("mounted Files editor");
             let bounds = api.range_bounds(nsh_base::editor::EditorRange::new(
@@ -1615,8 +1610,8 @@ pub fn run(seed: u64) -> Result<u64> {
         // Verify composer is rendered inline BELOW line 5 (not pinned at the top of the panel).
         let editor_rect = ui
             .mounted
-            .abs_rect(source_editor_node)
-            .context("missing Source file abs_rect")?;
+            .abs_rect(editor_wrapper_node)
+            .context("missing Source file canvas abs_rect")?;
         let composer_node = ui
             .mounted
             .node("File annotation comment")
@@ -1629,6 +1624,20 @@ pub fn run(seed: u64) -> Result<u64> {
             composer_rect.1 >= editor_rect.1 + line5_y - 2.0,
             "Files comment composer ({composer_rect:?}) must render inline below line 5 (y={})",
             editor_rect.1 + line5_y
+        );
+        // Verify Add & Cancel buttons are NOT clipped outside the editor viewport horizontally or vertically.
+        let add_btn = ui
+            .mounted
+            .node("Add file annotation")
+            .context("missing 'Add file annotation' button")?;
+        let add_btn_rect = ui
+            .mounted
+            .abs_rect(add_btn)
+            .context("missing 'Add file annotation' abs_rect")?;
+        ensure!(
+            add_btn_rect.0 + add_btn_rect.2 <= editor_rect.0 + editor_rect.2 + 2.0
+                && add_btn_rect.3 > 10.0,
+            "Add file annotation button ({add_btn_rect:?}) must stay inside editor viewport ({editor_rect:?})"
         );
 
         // Shift+Click on line 7's `+` button extends the comment range to L5-L7.
@@ -1663,12 +1672,15 @@ pub fn run(seed: u64) -> Result<u64> {
                 && ui
                     .mounted
                     .visible_text(&format!("Inline gutter comment L5-L7 ({tag_num})"))
-                && ui.mounted.node("Edit inline file comment").is_some()
-                && ui.mounted.node("Delete inline file comment").is_some(),
+                && ui.mounted.node("Edit inline file comment L5-L7").is_some()
+                && ui
+                    .mounted
+                    .node("Delete inline file comment L5-L7")
+                    .is_some(),
             "saved Files comment must render inline under L5-L7 with Edit/Delete actions"
         );
         // Inline edit & delete cleanup so PART 4 observes the baseline 5 notes.
-        ui.press_label("Edit inline file comment")?;
+        ui.press_label("Edit inline file comment L5-L7")?;
         ui.set_editor_text(
             "File annotation comment",
             &format!("Inline gutter comment edited ({tag_num})"),
@@ -1679,14 +1691,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 .visible_text(&format!("Inline gutter comment edited ({tag_num})")),
             "inline Edit must update the saved inline comment body in place"
         );
-        // Delete the newly added inline comment (last delete button corresponds to the L5-L7 comment).
-        ui.act(|u| {
-            files::workbench_review_state(u)
-                .pending_comments
-                .update(|list| {
-                    list.retain(|c| !c.body.contains("Inline gutter comment edited"));
-                });
-        })?;
+        // Click the inline Delete button directly for the L5-L7 comment!
+        ui.press_label("Delete inline file comment L5-L7")?;
         ensure!(
             ui.mounted.visible_text("5 notes ▴"),
             "removing the temporary inline comment must restore '5 notes ▴'"
@@ -2833,10 +2839,15 @@ pub fn run(seed: u64) -> Result<u64> {
         ui.act(|u| files::sidebar::open_tab(u, WorkbenchTab::Diff))?;
         let _ = ui.drain_rpcs(world)?;
         ui.press_label("Toggle commits")?;
-        let log_rpcs = ui.drain_rpcs(world)?;
+        let _ = ui.drain_rpcs(world)?;
+        let loaded_commits_count = ui.read(|u| {
+            files::workbench_review_state(u)
+                .log_commits
+                .with_untracked(Vec::len)
+        })?;
         ensure!(
-            log_rpcs.iter().any(|m| m == "git.log"),
-            "opening Commits in compact Diff must lazily call git.log, saw: {log_rpcs:?}"
+            loaded_commits_count > 0,
+            "opening Commits in compact Diff must have commits populated (from git.refs or lazy git.log)"
         );
         let narrow_panel_id = ui
             .mounted
@@ -2855,39 +2866,47 @@ pub fn run(seed: u64) -> Result<u64> {
             .abs_rect(narrow_diff_id)
             .context("missing narrow Git diff code rect")?;
         ensure!(
-            narrow_panel_rect.3 <= 241.0
+            (narrow_panel_rect.3 - 240.0).abs() <= 1.5
                 && narrow_panel_rect.1 + narrow_panel_rect.3 <= narrow_diff_rect.1 + 1.0,
-            "narrow (<780px) Compact commits panel must render as top drawer (<=240px) above Diff: panel={narrow_panel_rect:?}, diff={narrow_diff_rect:?}"
+            "narrow (<780px) Compact commits panel must render as 240px top drawer above Diff: panel={narrow_panel_rect:?}, diff={narrow_diff_rect:?}"
+        );
+        let narrow_commits_list_id = ui
+            .mounted
+            .node("Git commits list")
+            .context("missing 'Git commits list' inside narrow Compact commits panel")?;
+        let narrow_commits_list_rect = ui
+            .mounted
+            .abs_rect(narrow_commits_list_id)
+            .context("missing narrow Git commits list rect")?;
+        ensure!(
+            narrow_commits_list_rect.3 >= 80.0,
+            "narrow 'Git commits list' scroll viewport must not collapse to 0px: rect={narrow_commits_list_rect:?}"
         );
 
-        // Select a commit from the loaded log -> Active commit banner appears -> Return to Working clears it.
-        let first_commit_sha = ui.read(|u| {
+        // Actually click a commit row from the loaded log -> Active commit banner appears -> Return to Working clears it.
+        let first_commit = ui.read(|u| {
             files::workbench_review_state(u)
                 .log_commits
                 .with_untracked(|list| {
-                    list.first()
-                        .and_then(|c| c["sha"].as_str())
-                        .map(str::to_owned)
+                    list.first().and_then(|c| {
+                        let sha = c["sha"].as_str()?.to_owned();
+                        let short = c["short_sha"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| sha.chars().take(7).collect());
+                        Some((sha, short))
+                    })
                 })
         })?;
-        let first_commit_sha =
-            first_commit_sha.context("expected at least one commit from git.log")?;
-        let first_commit_short = first_commit_sha.chars().take(7).collect::<String>();
-        ui.act({
-            let sha = first_commit_sha.clone();
-            move |u| {
-                let st = files::workbench_review_state(u);
-                st.compare_open.set(false);
-                st.three_dot.set(false);
-                st.base_ref.set(format!("{sha}^"));
-                st.compare_ref.set(sha);
-            }
-        })?;
+        let (_first_commit_sha, first_commit_short) =
+            first_commit.context("expected at least one commit from git.log")?;
+        ui.press_label(&format!("Inspect commit {first_commit_short}"))?;
         let _ = ui.drain_rpcs(world)?;
         ensure!(
             ui.mounted.node("Active commit banner").is_some()
                 && ui.mounted.visible_text(&first_commit_short),
-            "selecting a commit in compact Diff must show 'Active commit banner' with commit SHA {first_commit_short}"
+            "clicking commit row in compact Diff must show 'Active commit banner' with commit SHA {first_commit_short}"
         );
         ui.press_label("Return to working tree diff")?;
         let _ = ui.drain_rpcs(world)?;

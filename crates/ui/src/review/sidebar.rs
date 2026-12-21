@@ -499,6 +499,7 @@ fn sidebar_commit_row(
     selected: bool,
     on_click: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let a11y = format!("Inspect commit {short_sha}");
     view()
         .tooltip(hint_tooltip(format!(
             "{short_sha} · {subject} ({rel_time})"
@@ -516,6 +517,7 @@ fn sidebar_commit_row(
                 .bg(if selected { SELECTED } else { CLEAR })
                 .hover(|s| s.bg(if selected { SELECTED } else { CARD_HOVER }))
                 .focus(|s| s.border_1().border_color(ACCENT))
+                .accessibility_label(a11y)
                 .on_press(move |_: &()| on_click())
                 .child(
                     label(short_sha)
@@ -1055,10 +1057,12 @@ fn is_single_commit_ref(compare_ref: &str) -> bool {
 
 /// Compact Commits panel for the Right Workbench `Diff` tab:
 /// - `as_left_column = true` (`>= 780px`): renders as a 220px left sidebar column.
-/// - `as_left_column = false` (`< 780px`): renders as a collapsible top drawer (`max_h 240px`).
+/// - `as_left_column = false` (`< 780px`): renders as a collapsible top drawer (`h 240px`).
 pub(super) fn render_compact_commits_panel(ui: Ui, as_left_column: bool) -> impl IntoElement {
     let base = view()
         .flex_shrink_0()
+        .flex_col()
+        .min_h(px(0.))
         .bg(SURFACE)
         .overflow_hidden()
         .label("Compact commits panel")
@@ -1066,10 +1070,7 @@ pub(super) fn render_compact_commits_panel(ui: Ui, as_left_column: bool) -> impl
     if as_left_column {
         base.w(px(220.)).h_full().border_r_1().border_color(BORDER)
     } else {
-        base.w_full()
-            .max_h(px(240.))
-            .border_b_1()
-            .border_color(BORDER)
+        base.w_full().h(px(240.)).border_b_1().border_color(BORDER)
     }
 }
 

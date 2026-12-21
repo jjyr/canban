@@ -3015,9 +3015,13 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                 let drag_anchor_line: Signal<Option<u32>> = signal(None);
                 let drag_current_line: Signal<Option<u32>> = signal(None);
                 let drag_committed = signal(false);
+                let editor_viewport_w = signal(0.0_f32);
+                let editor_gutter_w = signal(54.0_f32);
+                let plus_hovered = signal(false);
 
                 let move_ed = editor;
                 let scroll_ed = editor;
+                let layout_ed = editor;
                 let dec_key = ed_key.clone();
                 let dec_rel_path = rel_path.clone();
                 let block_key = ed_key.clone();
@@ -3032,23 +3036,38 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
 
                 let plus_overlay = dynamic(move || {
                     let Some((line_1, top_y, row_h)) = hovered_gutter.get() else {
+                        plus_hovered.set(false);
                         return view().into_element();
                     };
-                    let btn_top = (top_y + ((row_h - 18.0) / 2.0).max(0.0)).max(0.0);
+                    let btn_top = (top_y + ((row_h - 16.0) / 2.0).max(0.0)).max(0.0);
                     let p_key = plus_key.clone();
                     let p_doc = plus_doc.clone();
+                    let active_fill =
+                        computed(move || plus_hovered.get() || drag_anchor_line.get().is_some());
                     press_target_view()
                         .absolute()
-                        .left(px(2.))
+                        .left(px(3.))
                         .top(px(btn_top))
-                        .w(px(18.))
-                        .h(px(18.))
+                        .w(px(16.))
+                        .h(px(16.))
                         .rounded(px(4.))
-                        .bg(ACCENT_FILL)
-                        .hover(|s| s.opacity(0.9))
+                        .border_1()
+                        .style_with(move |s| {
+                            if active_fill.get() {
+                                s.bg(ACCENT_FILL).border_color(ACCENT_FILL)
+                            } else {
+                                s.bg(SELECTED).border_color(ACCENT)
+                            }
+                        })
                         .items_center()
                         .justify_center()
                         .label(format!("Add comment on line {line_1}"))
+                        .on_mouse_enter(move |_: &MouseEvent| {
+                            let _ = plus_hovered.try_set(true);
+                        })
+                        .on_mouse_leave(move |_: &MouseEvent| {
+                            let _ = plus_hovered.try_set(false);
+                        })
                         .on_press_down(move |ev: &PressEvent| {
                             if !ev.modifiers.shift {
                                 drag_committed.set(false);
@@ -3071,7 +3090,13 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                                 ev.modifiers.shift,
                             );
                         })
-                        .child(icon_tinted(Icon::Plus, ON_ACCENT).w(px(11.)).h(px(11.)))
+                        .child(
+                            icon_tinted(Icon::Plus, move || {
+                                if active_fill.get() { ON_ACCENT } else { ACCENT }
+                            })
+                            .w(px(10.))
+                            .h(px(10.)),
+                        )
                         .into_element()
                 });
 
@@ -3081,12 +3106,48 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                     .min_h(px(0.))
                     .min_w(px(0.))
                     .flex_col()
+                    .label("Source file canvas")
+                    .on_layout(move |b: &Bounds<Points>| {
+                        let w = b.size.width.0;
+                        if (editor_viewport_w.get_untracked() - w).abs() > 0.5 {
+                            let _ = editor_viewport_w.try_set(w);
+                        }
+                        if let Some(gw) = layout_ed.api::<EditorApi>().and_then(|api| {
+                            api.range_bounds(EditorRange::new(
+                                EditorPosition::new(0, 0),
+                                EditorPosition::new(0, 0),
+                            ))
+                            .first()
+                            .map(|r| r.bounds.origin.x.0)
+                            .filter(|x| *x > 16.0 && *x < 160.0)
+                        }) && (editor_gutter_w.get_untracked() - gw).abs() > 0.5
+                        {
+                            let _ = editor_gutter_w.try_set(gw);
+                        }
+                    })
                     .on_mouse_move(move |ev: &MouseEvent| {
                         let y = ev.position.y.0;
                         last_mouse_y.set(Some(y));
-                        let hit = move_ed
+                        let (hit, gw_opt) = move_ed
                             .api::<EditorApi>()
-                            .and_then(|api| resolve_editor_line_at_y(&api, y));
+                            .map(|api| {
+                                let hit = resolve_editor_line_at_y(&api, y);
+                                let gw = api
+                                    .range_bounds(EditorRange::new(
+                                        EditorPosition::new(0, 0),
+                                        EditorPosition::new(0, 0),
+                                    ))
+                                    .first()
+                                    .map(|r| r.bounds.origin.x.0)
+                                    .filter(|x| *x > 16.0 && *x < 160.0);
+                                (hit, gw)
+                            })
+                            .unwrap_or((None, None));
+                        if let Some(gw) = gw_opt
+                            && (editor_gutter_w.get_untracked() - gw).abs() > 0.5
+                        {
+                            let _ = editor_gutter_w.try_set(gw);
+                        }
                         if hovered_gutter.get_untracked() != hit {
                             hovered_gutter.set(hit);
                         }
@@ -3161,6 +3222,8 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                                     ui,
                                     &block_key,
                                     &block_rel_path,
+                                    editor_viewport_w.get(),
+                                    editor_gutter_w.get(),
                                 )
                             })
                             .render_block(move |block: &EditorBlock| {
@@ -3168,6 +3231,8 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                                     ui,
                                     render_key.clone(),
                                     block,
+                                    editor_viewport_w,
+                                    editor_gutter_w,
                                 )
                             })
                             .on_line_number_press(move |line_0: &u32| {
