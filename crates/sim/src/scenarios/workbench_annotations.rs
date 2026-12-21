@@ -412,6 +412,22 @@ impl WorkbenchSession {
         self.pump()
     }
 
+    fn mouse_move_on_node(&mut self, node: NodeId, local_x: f32, local_y: f32) -> Result<()> {
+        let mut ev = nsh_core::MouseEvent::default();
+        ev.position = nsh_core::Point::new(px(local_x), px(local_y));
+        let payload = EventPayload::Mouse(ev);
+        {
+            let _time = self.clock.enter();
+            let _rt = self.runtime.enter();
+            ensure!(
+                self.core
+                    .component_event(node, EventKind::MouseMove, &payload),
+                "node {node:?} did not handle MouseMove"
+            );
+        }
+        self.pump()
+    }
+
     fn press_tab(&mut self, tab_label: &str) -> Result<()> {
         let btn = self
             .mounted
@@ -1560,6 +1576,120 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(
             ui.mounted.visible_text("5 notes ▴"),
             "Bottom Annotation Bar must show '5 notes ▴' after mod+shift+m note"
+        );
+
+        // #212: Whole-line hover shows GitHub-style `+` button in the left gutter,
+        // clicking opens inline composer below that line, Shift+Click extends range,
+        // and saved comment renders inline with Edit & Delete.
+        let source_editor_node = ui
+            .mounted
+            .node("Source file")
+            .context("missing 'Source file' editor node")?;
+        let editor_wrapper_node = ui
+            .mounted
+            .ancestors(source_editor_node)
+            .nth(1)
+            .context("missing Source file wrapper node")?;
+        let line5_y = ui.read(|u| {
+            let api = files::active_editor(u).expect("mounted Files editor");
+            let bounds = api.range_bounds(nsh_base::editor::EditorRange::new(
+                EditorPosition::new(4, 0),
+                EditorPosition::new(4, 0),
+            ));
+            bounds
+                .first()
+                .map(|b| b.bounds.origin.y.0 + b.bounds.size.height.0 * 0.5)
+        })?;
+        let line5_y = line5_y.context("missing bounds for line 5 in Files editor")?;
+        // Hover in the middle of the code line (x=180) — whole-line hover must show the left gutter `+`.
+        ui.mouse_move_on_node(editor_wrapper_node, 180.0, line5_y)?;
+        ensure!(
+            ui.mounted.node("Add comment on line 5").is_some(),
+            "whole-line hover on line 5 must reveal 'Add comment on line 5' gutter button"
+        );
+        ui.press_label("Add comment on line 5")?;
+        ensure!(
+            ui.mounted.visible_text("src/lib.rs:L5"),
+            "clicking gutter '+' on line 5 must open inline composer for 'src/lib.rs:L5'"
+        );
+        // Verify composer is rendered inline BELOW line 5 (not pinned at the top of the panel).
+        let editor_rect = ui
+            .mounted
+            .abs_rect(source_editor_node)
+            .context("missing Source file abs_rect")?;
+        let composer_node = ui
+            .mounted
+            .node("File annotation comment")
+            .context("missing inline 'File annotation comment' editor")?;
+        let composer_rect = ui
+            .mounted
+            .abs_rect(composer_node)
+            .context("missing inline composer abs_rect")?;
+        ensure!(
+            composer_rect.1 >= editor_rect.1 + line5_y - 2.0,
+            "Files comment composer ({composer_rect:?}) must render inline below line 5 (y={})",
+            editor_rect.1 + line5_y
+        );
+
+        // Shift+Click on line 7's `+` button extends the comment range to L5-L7.
+        let line7_y = ui.read(|u| {
+            let api = files::active_editor(u).expect("mounted Files editor");
+            let bounds = api.range_bounds(nsh_base::editor::EditorRange::new(
+                EditorPosition::new(6, 0),
+                EditorPosition::new(6, 0),
+            ));
+            bounds
+                .first()
+                .map(|b| b.bounds.origin.y.0 + b.bounds.size.height.0 * 0.5)
+        })?;
+        let line7_y = line7_y.context("missing bounds for line 7 in Files editor")?;
+        ui.mouse_move_on_node(editor_wrapper_node, 180.0, line7_y)?;
+        ensure!(
+            ui.mounted.node("Add comment on line 7").is_some(),
+            "whole-line hover on line 7 must reveal 'Add comment on line 7' gutter button"
+        );
+        ui.press_label_with_shift("Add comment on line 7")?;
+        ensure!(
+            ui.mounted.visible_text("src/lib.rs:L5-L7"),
+            "Shift+Click on line 7 gutter '+' must extend inline composer range to 'src/lib.rs:L5-L7'"
+        );
+        ui.set_editor_text(
+            "File annotation comment",
+            &format!("Inline gutter comment L5-L7 ({tag_num})"),
+        )?;
+        ui.press_label("Add file annotation")?;
+        ensure!(
+            ui.mounted.visible_text("6 notes ▴")
+                && ui
+                    .mounted
+                    .visible_text(&format!("Inline gutter comment L5-L7 ({tag_num})"))
+                && ui.mounted.node("Edit inline file comment").is_some()
+                && ui.mounted.node("Delete inline file comment").is_some(),
+            "saved Files comment must render inline under L5-L7 with Edit/Delete actions"
+        );
+        // Inline edit & delete cleanup so PART 4 observes the baseline 5 notes.
+        ui.press_label("Edit inline file comment")?;
+        ui.set_editor_text(
+            "File annotation comment",
+            &format!("Inline gutter comment edited ({tag_num})"),
+        )?;
+        ui.press_label("Save file annotation")?;
+        ensure!(
+            ui.mounted
+                .visible_text(&format!("Inline gutter comment edited ({tag_num})")),
+            "inline Edit must update the saved inline comment body in place"
+        );
+        // Delete the newly added inline comment (last delete button corresponds to the L5-L7 comment).
+        ui.act(|u| {
+            files::workbench_review_state(u)
+                .pending_comments
+                .update(|list| {
+                    list.retain(|c| !c.body.contains("Inline gutter comment edited"));
+                });
+        })?;
+        ensure!(
+            ui.mounted.visible_text("5 notes ▴"),
+            "removing the temporary inline comment must restore '5 notes ▴'"
         );
 
         // Verify ONE unified shared pool contains all 3 Diff + 2 Files notes.

@@ -11,7 +11,10 @@ use crate::review::model::{
     rank_conversation_targets, thread_send_guard_error,
 };
 use canban_ui_kit::{tokens::*, *};
-use nsh_base::editor::{Editor, EditorApi};
+use nsh_base::editor::{
+    Editor, EditorApi, EditorBlock, EditorDecoration, EditorGutterMark, EditorGutterPlacement,
+    EditorPosition, EditorRange,
+};
 use nsh_core::keymap::{OverFocused, When};
 use nsh_core::prelude::*;
 
@@ -325,13 +328,7 @@ fn clamp_snippet(raw: &str) -> String {
     }
 }
 
-pub(super) fn extract_doc_snippet(doc: &Document, start_line: u32, end_line: u32) -> String {
-    if let Some(api) = doc.editor.api::<EditorApi>() {
-        let selected = api.selected_text();
-        if !selected.trim().is_empty() {
-            return clamp_snippet(&selected);
-        }
-    }
+pub(super) fn extract_doc_lines_snippet(doc: &Document, start_line: u32, end_line: u32) -> String {
     doc.text.with_untracked(|text| {
         let start_idx = start_line.saturating_sub(1) as usize;
         let end_idx = end_line.saturating_sub(1).max(start_line.saturating_sub(1)) as usize;
@@ -344,6 +341,93 @@ pub(super) fn extract_doc_snippet(doc: &Document, start_line: u32, end_line: u32
     })
 }
 
+pub(super) fn extract_doc_snippet(doc: &Document, start_line: u32, end_line: u32) -> String {
+    if let Some(api) = doc.editor.api::<EditorApi>() {
+        let selected = api.selected_text();
+        if !selected.trim().is_empty() {
+            return clamp_snippet(&selected);
+        }
+    }
+    extract_doc_lines_snippet(doc, start_line, end_line)
+}
+
+pub(super) fn doc_relative_path(key: &Key, doc: &Document) -> String {
+    key.path()
+        .map(|p| super::menu::relative_display_path(p, &doc.scope))
+        .unwrap_or_else(|| key.display_name())
+}
+
+/// Opens (or updates) the inline Files annotation composer for an explicit 1-based line range.
+pub(super) fn open_file_annotation_composer_for_range(
+    ui: Ui,
+    key: &Key,
+    doc: &Document,
+    start_line: u32,
+    end_line: u32,
+    preserve_draft: bool,
+) {
+    if doc.uneditable.with_untracked(Option::is_some) || doc.preview.get_untracked() {
+        return;
+    }
+    sync_workbench_draft_scope_untracked(ui);
+    let start = start_line.max(1);
+    let end = end_line.max(start);
+    let rel_path = doc_relative_path(key, doc);
+    let snippet = extract_doc_lines_snippet(doc, start, end);
+    let editing_id = if preserve_draft {
+        ui.files
+            .workbench_file_composer
+            .with_untracked(|cur| cur.as_ref().and_then(|t| t.editing_id.clone()))
+    } else {
+        None
+    };
+    let target = FileAnnotationTarget {
+        key: key.clone(),
+        rel_path,
+        start_line: u64::from(start),
+        end_line: (end > start).then_some(u64::from(end)),
+        snippet,
+        editing_id,
+    };
+    batch(move || {
+        ui.files.workbench_file_composer.set(Some(target));
+        if !preserve_draft {
+            ui.files.workbench_file_composer_draft.set(String::new());
+        }
+    });
+}
+
+/// Handles a GitHub-style click on a line number or gutter `+` button in the Files editor.
+/// - `Shift + Click` while a composer is open for this file extends the line range (`L{start}-L{end}`).
+/// - Clicking a line inside an existing multi-line editor selection adopts that selection's range.
+/// - Otherwise opens the inline composer directly below `line_1`.
+pub(super) fn handle_file_gutter_line_press(
+    ui: Ui,
+    key: &Key,
+    doc: &Document,
+    line_1: u32,
+    shift_held: bool,
+) {
+    let line_1 = line_1.max(1);
+    if shift_held
+        && let Some(cur) = ui.files.workbench_file_composer.get_untracked()
+        && cur.key == *key
+        && cur.start_line > 0
+    {
+        let anchor = cur.start_line as u32;
+        let start = anchor.min(line_1);
+        let end = anchor.max(line_1);
+        open_file_annotation_composer_for_range(ui, key, doc, start, end, true);
+        return;
+    }
+    let (sel_start, sel_end) = super::menu::selection_line_range(doc);
+    if sel_end > sel_start && line_1 >= sel_start && line_1 <= sel_end {
+        open_file_annotation_composer_for_range(ui, key, doc, sel_start, sel_end, false);
+    } else {
+        open_file_annotation_composer_for_range(ui, key, doc, line_1, line_1, false);
+    }
+}
+
 /// Opens the flat inline Files annotation composer for the active editor selection or caret line.
 pub(super) fn open_file_annotation_composer(ui: Ui, key: &Key, doc: &Document) {
     if doc.uneditable.with_untracked(Option::is_some) || doc.preview.get_untracked() {
@@ -351,10 +435,7 @@ pub(super) fn open_file_annotation_composer(ui: Ui, key: &Key, doc: &Document) {
     }
     sync_workbench_draft_scope_untracked(ui);
     let (start_line, end_line) = super::menu::selection_line_range(doc);
-    let rel_path = key
-        .path()
-        .map(|p| super::menu::relative_display_path(p, &doc.scope))
-        .unwrap_or_else(|| key.display_name());
+    let rel_path = doc_relative_path(key, doc);
     let snippet = extract_doc_snippet(doc, start_line, end_line);
     let target = FileAnnotationTarget {
         key: key.clone(),
@@ -417,8 +498,436 @@ fn cancel_file_annotation(ui: Ui) {
     });
 }
 
+fn line_range_decoration(
+    start_line_1: u64,
+    end_line_1: Option<u64>,
+    highlight_line: bool,
+) -> EditorDecoration {
+    let start_0 = start_line_1.saturating_sub(1) as u32;
+    let end_0 = end_line_1
+        .unwrap_or(start_line_1)
+        .max(start_line_1)
+        .saturating_sub(1) as u32;
+    let mut dec = EditorDecoration::default();
+    dec.range = EditorRange::new(
+        EditorPosition::new(start_0, 0),
+        EditorPosition::new(end_0, 0),
+    );
+    let mut gutter = EditorGutterMark::default();
+    gutter.placement = EditorGutterPlacement::Lines;
+    gutter.style = Some(nsh_core::element::Style::from(
+        nsh_core::element::StyleRefinement::default().bg(ACCENT),
+    ));
+    dec.gutter = Some(gutter);
+    if highlight_line {
+        dec.line_style = Some(nsh_core::element::Style::from(
+            nsh_core::element::StyleRefinement::default().bg(SELECTED),
+        ));
+    }
+    dec
+}
+
+/// Builds reactive `EditorDecoration`s for the Files source editor:
+/// - Saved inline comments on this file receive an `ACCENT` gutter bar.
+/// - Active composer range and active drag-selection range receive `SELECTED` line highlight + `ACCENT` gutter bar.
+pub(super) fn file_editor_decorations(
+    ui: Ui,
+    key: &Key,
+    rel_path: &str,
+    drag_range: Option<(u32, u32)>,
+) -> Vec<EditorDecoration> {
+    let mut out = Vec::new();
+    let st = ui.files.workbench_review_state;
+    st.pending_comments.with(|list| {
+        for c in list {
+            if c.source == AnnotationSource::File && c.path == rel_path && c.line > 0 {
+                out.push(line_range_decoration(c.line, c.end_line, false));
+            }
+        }
+    });
+    ui.files.workbench_file_composer.with(|active| {
+        if let Some(target) = active
+            && &target.key == key
+            && target.start_line > 0
+        {
+            out.push(line_range_decoration(
+                target.start_line,
+                target.end_line,
+                true,
+            ));
+        }
+    });
+    if let Some((a, b)) = drag_range {
+        let start = u64::from(a.min(b).max(1));
+        let end = u64::from(a.max(b).max(1));
+        out.push(line_range_decoration(
+            start,
+            (end > start).then_some(end),
+            true,
+        ));
+    }
+    out
+}
+
+fn estimate_inline_comment_block_height(body: &str) -> f32 {
+    let mut visual_lines = 0usize;
+    for raw in body.lines() {
+        let chars = raw.chars().count();
+        visual_lines += (chars / 56).max(1);
+    }
+    let clamped = visual_lines.clamp(1, 6) as f32;
+    // Header row (~24px) + body lines (17px each) + top/bottom padding & hairline (14px)
+    24.0 + clamped * 17.0 + 14.0
+}
+
+fn inline_composer_block_height(target: &FileAnnotationTarget) -> f32 {
+    if target.snippet.trim().is_empty() {
+        122.0
+    } else {
+        140.0
+    }
+}
+
+/// Builds reactive `EditorBlock`s placed directly below their target lines in the Files source editor:
+/// - Saved comments for this file (excluding the one currently being edited inline).
+/// - Active inline composer for this file.
+pub(super) fn file_editor_blocks(ui: Ui, key: &Key, rel_path: &str) -> Vec<EditorBlock> {
+    let mut blocks = Vec::new();
+    let active_target = ui
+        .files
+        .workbench_file_composer
+        .with(|active| active.as_ref().filter(|t| &t.key == key).cloned());
+    let editing_id = active_target.as_ref().and_then(|t| t.editing_id.as_deref());
+
+    let st = ui.files.workbench_review_state;
+    st.pending_comments.with(|list| {
+        for c in list {
+            if c.source == AnnotationSource::File && c.path == rel_path && c.line > 0 {
+                if editing_id == Some(c.id.as_str()) {
+                    continue;
+                }
+                let anchor_0 = c.end_line.unwrap_or(c.line).max(c.line).saturating_sub(1) as u32;
+                let h = estimate_inline_comment_block_height(&c.body);
+                blocks.push(EditorBlock::below(
+                    format!("comment:{}", c.id),
+                    anchor_0,
+                    px(h),
+                ));
+            }
+        }
+    });
+
+    if let Some(target) = active_target {
+        let anchor_0 = target
+            .end_line
+            .unwrap_or(target.start_line)
+            .max(target.start_line)
+            .saturating_sub(1) as u32;
+        let h = inline_composer_block_height(&target);
+        blocks.push(EditorBlock::below("composer", anchor_0, px(h)));
+    }
+
+    blocks
+}
+
+fn render_inline_file_composer_body(ui: Ui, target: FileAnnotationTarget) -> AnyElement {
+    let editor_ref: ComponentRef<Editor> = component_ref();
+    let focused = signal(false);
+    ui.spawn(async move {
+        next_frame().await;
+        if let Some(api) = editor_ref.api::<EditorApi>() {
+            api.focus();
+        }
+    });
+    effect(move || {
+        if !focused.get() {
+            return;
+        }
+        on_key_with(
+            "mod+enter",
+            KeyOptions {
+                when: When::Always,
+                over_focused: OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| commit_file_annotation(ui),
+        );
+        on_key_with(
+            "escape",
+            KeyOptions {
+                when: When::Always,
+                over_focused: OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| cancel_file_annotation(ui),
+        );
+    });
+
+    let loc_display = target.location_display();
+    let snippet_preview = target.snippet.trim().to_owned();
+    let draft = ui.files.workbench_file_composer_draft;
+    let is_editing = target.editing_id.is_some();
+
+    let mut col = view()
+        .flex_1()
+        .min_w(px(0.))
+        .flex_col()
+        .gap_1()
+        .px_2()
+        .py_1p5()
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_1()
+                .child(
+                    label(loc_display)
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .min_w(px(0.))
+                        .flex_1(),
+                )
+                .child(chrome_button(
+                    Icon::Close,
+                    "Cancel file annotation",
+                    move |_| cancel_file_annotation(ui),
+                )),
+        );
+
+    if !snippet_preview.is_empty() {
+        let first_line = snippet_preview.lines().next().unwrap_or("").trim();
+        let line_count = snippet_preview.lines().count();
+        let preview_txt = if line_count > 1 {
+            format!("{first_line} (+{} lines)", line_count - 1)
+        } else {
+            first_line.to_owned()
+        };
+        col = col.child(
+            muted(preview_txt)
+                .font_family(MONO_FONT)
+                .text_size(px(11.))
+                .truncate()
+                .min_w(px(0.)),
+        );
+    }
+
+    col = col
+        .child(
+            view()
+                .w_full()
+                .h(px(56.))
+                .min_w(px(0.))
+                .bg(BACKGROUND)
+                .border_b_1()
+                .border_color(move || if focused.get() { ACCENT } else { BORDER })
+                .overflow_hidden()
+                .child(
+                    nsh_base::editor()
+                        .component_ref(&editor_ref)
+                        .value(move || Some(draft.get().into()))
+                        .on_change(move |v: &SharedString| {
+                            let _ = draft.try_set(v.to_string());
+                        })
+                        .on_focus(move |_: &()| {
+                            let _ = focused.try_set(true);
+                            let _ = ui.files.sidebar_focused.try_set(true);
+                        })
+                        .on_blur(move |_: &()| {
+                            let _ = focused.try_set(false);
+                        })
+                        .accessibility_label("File annotation comment")
+                        .placeholder("Add a comment…")
+                        .line_numbers(false)
+                        .folding(false)
+                        .soft_wrap(true)
+                        .active_line(false)
+                        .indent_guides(false)
+                        .auto_close(false)
+                        .auto_indent(false)
+                        .font_size(px(12.5))
+                        .line_height(px(18.))
+                        .text_color(TEXT)
+                        .px_2()
+                        .py_1()
+                        .size_full(),
+                ),
+        )
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap_1p5()
+                .child(
+                    compact_action("Cancel", Variant::Quiet, move |_| {
+                        cancel_file_annotation(ui);
+                    })
+                    .accessibility_label("Cancel file annotation"),
+                )
+                .child(
+                    compact_action(
+                        if is_editing { "Save" } else { "Add" },
+                        Variant::Primary,
+                        move |_| commit_file_annotation(ui),
+                    )
+                    .accessibility_label(if is_editing {
+                        "Save file annotation"
+                    } else {
+                        "Add file annotation"
+                    })
+                    .disabled(move || draft.with(|s| s.trim().is_empty())),
+                ),
+        );
+
+    view()
+        .w_full()
+        .h_full()
+        .min_w(px(0.))
+        .flex_row()
+        .bg(INSET)
+        .border_t_1()
+        .border_b_1()
+        .border_color(BORDER)
+        .child(view().w(px(2.)).flex_shrink_0().bg(ACCENT))
+        .child(col)
+        .into_element()
+}
+
+fn render_inline_saved_comment(ui: Ui, key: Key, comment_id: String) -> AnyElement {
+    let cid = comment_id;
+    let st = ui.files.workbench_review_state;
+    dynamic(move || {
+        let Some(item) = st
+            .pending_comments
+            .with(|list| list.iter().find(|c| c.id == cid).cloned())
+        else {
+            return view().into_element();
+        };
+        let line_badge = match item.end_line {
+            Some(end) if end > item.line => format!("L{}-L{end}", item.line),
+            _ => format!("L{}", item.line),
+        };
+        let edit_item = item.clone();
+        let edit_key = key.clone();
+        let del_id = item.id.clone();
+
+        view()
+            .w_full()
+            .h_full()
+            .min_w(px(0.))
+            .flex_row()
+            .bg(SURFACE)
+            .border_t_1()
+            .border_b_1()
+            .border_color(BORDER)
+            .child(view().w(px(2.)).flex_shrink_0().bg(ACCENT))
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex_col()
+                    .gap_0p5()
+                    .px_2()
+                    .py_1()
+                    .child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                label(line_badge)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ACCENT),
+                            )
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .flex_shrink_0()
+                                    .child(chrome_button(
+                                        Icon::Edit,
+                                        "Edit inline file comment",
+                                        move |_| {
+                                            let target = FileAnnotationTarget {
+                                                key: edit_key.clone(),
+                                                rel_path: edit_item.path.clone(),
+                                                start_line: edit_item.line,
+                                                end_line: edit_item.end_line,
+                                                snippet: edit_item.snippet.clone(),
+                                                editing_id: Some(edit_item.id.clone()),
+                                            };
+                                            let body = edit_item.body.clone();
+                                            batch(move || {
+                                                ui.files.workbench_file_composer.set(Some(target));
+                                                ui.files.workbench_file_composer_draft.set(body);
+                                            });
+                                        },
+                                    ))
+                                    .child(chrome_button(
+                                        Icon::Close,
+                                        "Delete inline file comment",
+                                        move |_| {
+                                            st.pending_comments
+                                                .update(|list| list.retain(|c| c.id != del_id));
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        label(item.body)
+                            .text_size(px(12.))
+                            .line_height(px(17.))
+                            .text_color(TEXT)
+                            .min_w(px(0.)),
+                    ),
+            )
+            .into_element()
+    })
+    .into_element()
+}
+
+/// Renders an `EditorBlock` inside the Files source editor (either the active inline composer
+/// or a saved inline comment card directly below its target line).
+pub(super) fn render_file_editor_block(ui: Ui, key: Key, block: &EditorBlock) -> AnyElement {
+    let id = block.id.as_str();
+    if id == "composer" {
+        let key_match = key;
+        return dynamic(move || {
+            let Some(target) = ui
+                .files
+                .workbench_file_composer
+                .get()
+                .filter(|t| t.key == key_match)
+            else {
+                return view().into_element();
+            };
+            render_inline_file_composer_body(ui, target)
+        })
+        .into_element();
+    }
+    if let Some(comment_id) = id.strip_prefix("comment:") {
+        return render_inline_saved_comment(ui, key, comment_id.to_owned());
+    }
+    view().into_element()
+}
+
 /// Flat inline annotation composer strip rendered directly below the 28px Files breadcrumb strip.
-/// Uses a 2px `ACCENT` left rail and 1px hairline dividers with zero nested borders.
+/// Kept only as a fallback when a non-source view opens a composer; editable source files render
+/// the composer inline below the target line via `EditorBlock`.
+#[allow(dead_code)]
 pub(super) fn file_composer_strip(ui: Ui, key: Key) -> impl IntoElement {
     let key_match = key;
     let active_target = computed(move || {

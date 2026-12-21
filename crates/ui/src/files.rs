@@ -17,10 +17,10 @@ pub use download::{
     copy_local_atomic,
 };
 use nsh_base::editor::{
-    Editor, EditorApi, EditorCommand, EditorPosition, EditorSearch, EditorSearchResult,
-    EditorSelection,
+    Editor, EditorApi, EditorBlock, EditorCommand, EditorPosition, EditorRange, EditorSearch,
+    EditorSearchResult, EditorSelection,
 };
-use nsh_core::{keymap::When, prelude::*};
+use nsh_core::{MouseButton, MouseEvent, PressEvent, keymap::When, prelude::*};
 use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -2432,6 +2432,44 @@ fn markdown_preview_view(ui: Ui, scope: Scope, doc: Document) -> impl IntoElemen
         })))
 }
 
+fn resolve_editor_line_at_y(api: &EditorApi, y: f32) -> Option<(u32, f32, f32)> {
+    let vis = api.visible_range();
+    let mut lo = vis.start.line;
+    let mut hi = vis.end.line;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let bounds = api.range_bounds(EditorRange::new(
+            EditorPosition::new(mid, 0),
+            EditorPosition::new(mid, 0),
+        ));
+        let (Some(first), Some(last)) = (bounds.first(), bounds.last()) else {
+            // Folded line: advance past it safely.
+            if mid == hi {
+                break;
+            }
+            lo = mid + 1;
+            continue;
+        };
+        let top = first.bounds.origin.y.0;
+        let first_h = first.bounds.size.height.0;
+        let bottom = last.bounds.origin.y.0 + last.bounds.size.height.0;
+        if y < top {
+            if mid == 0 || mid == lo {
+                break;
+            }
+            hi = mid - 1;
+        } else if y >= bottom {
+            if mid == hi {
+                break;
+            }
+            lo = mid + 1;
+        } else {
+            return Some((mid + 1, top, first_h));
+        }
+    }
+    None
+}
+
 fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     let editor = doc.editor;
     let edit_doc = doc.clone();
@@ -2823,7 +2861,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
 
     let key_for_placeholder = key.clone();
     let scope_for_placeholder = scope.clone();
-    let key_for_composer = key.clone();
+    let key_for_editor = key.clone();
     let key_for_ctx_menu = key.clone();
     let doc_for_ctx_menu = doc.clone();
     let scope_for_md = scope.clone();
@@ -2852,11 +2890,6 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                 .child(breadcrumbs_view(ui, &key, &scope))
                 .child(right_actions),
         )
-        // Flat inline annotation composer strip below the 28px breadcrumb strip
-        .child(workbench_annotations::file_composer_strip(
-            ui,
-            key_for_composer,
-        ))
         .child(find.view(ui))
         // Narrow-safe 2-row compact disk conflict banner (2px ATTENTION left rail)
         .child(when(
@@ -2973,12 +3006,122 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
             let lang = lang.clone();
             let ctx_key = key_for_ctx_menu.clone();
             let ctx_doc = doc_for_ctx_menu.clone();
+            let ed_key = key_for_editor.clone();
+            let ed_doc = doc_for_ctx_menu.clone();
+            let rel_path = workbench_annotations::doc_relative_path(&ed_key, &ed_doc);
             untracked(|| {
+                let hovered_gutter: Signal<Option<(u32, f32, f32)>> = signal(None);
+                let last_mouse_y: Signal<Option<f32>> = signal(None);
+                let drag_anchor_line: Signal<Option<u32>> = signal(None);
+                let drag_current_line: Signal<Option<u32>> = signal(None);
+                let drag_committed = signal(false);
+
+                let move_ed = editor;
+                let scroll_ed = editor;
+                let dec_key = ed_key.clone();
+                let dec_rel_path = rel_path.clone();
+                let block_key = ed_key.clone();
+                let block_rel_path = rel_path.clone();
+                let render_key = ed_key.clone();
+                let ln_key = ed_key.clone();
+                let ln_doc = ed_doc.clone();
+                let up_key = ed_key.clone();
+                let up_doc = ed_doc.clone();
+                let plus_key = ed_key;
+                let plus_doc = ed_doc;
+
+                let plus_overlay = dynamic(move || {
+                    let Some((line_1, top_y, row_h)) = hovered_gutter.get() else {
+                        return view().into_element();
+                    };
+                    let btn_top = (top_y + ((row_h - 18.0) / 2.0).max(0.0)).max(0.0);
+                    let p_key = plus_key.clone();
+                    let p_doc = plus_doc.clone();
+                    press_target_view()
+                        .absolute()
+                        .left(px(2.))
+                        .top(px(btn_top))
+                        .w(px(18.))
+                        .h(px(18.))
+                        .rounded(px(4.))
+                        .bg(ACCENT_FILL)
+                        .hover(|s| s.opacity(0.9))
+                        .items_center()
+                        .justify_center()
+                        .label(format!("Add comment on line {line_1}"))
+                        .on_press_down(move |ev: &PressEvent| {
+                            if !ev.modifiers.shift {
+                                drag_committed.set(false);
+                                drag_anchor_line.set(Some(line_1));
+                                drag_current_line.set(Some(line_1));
+                            }
+                        })
+                        .on_press(move |ev: &PressEvent| {
+                            if drag_committed.get_untracked() {
+                                drag_committed.set(false);
+                                return;
+                            }
+                            drag_anchor_line.set(None);
+                            drag_current_line.set(None);
+                            workbench_annotations::handle_file_gutter_line_press(
+                                ui,
+                                &p_key,
+                                &p_doc,
+                                line_1,
+                                ev.modifiers.shift,
+                            );
+                        })
+                        .child(icon_tinted(Icon::Plus, ON_ACCENT).w(px(11.)).h(px(11.)))
+                        .into_element()
+                });
+
                 view()
+                    .relative()
                     .flex_1()
                     .min_h(px(0.))
                     .min_w(px(0.))
                     .flex_col()
+                    .on_mouse_move(move |ev: &MouseEvent| {
+                        let y = ev.position.y.0;
+                        last_mouse_y.set(Some(y));
+                        let hit = move_ed
+                            .api::<EditorApi>()
+                            .and_then(|api| resolve_editor_line_at_y(&api, y));
+                        if hovered_gutter.get_untracked() != hit {
+                            hovered_gutter.set(hit);
+                        }
+                        if drag_anchor_line.get_untracked().is_some()
+                            && ev.pressed_button == Some(MouseButton::Left)
+                            && let Some((ln, _, _)) = hit
+                            && drag_current_line.get_untracked() != Some(ln)
+                        {
+                            drag_current_line.set(Some(ln));
+                        }
+                    })
+                    .on_mouse_leave(move |_: &MouseEvent| {
+                        last_mouse_y.set(None);
+                        if drag_anchor_line.get_untracked().is_none() {
+                            hovered_gutter.set(None);
+                        }
+                    })
+                    .on_mouse_up(move |_: &MouseEvent| {
+                        if let Some(anchor) = drag_anchor_line.get_untracked() {
+                            let cur = drag_current_line.get_untracked().unwrap_or(anchor);
+                            drag_anchor_line.set(None);
+                            drag_current_line.set(None);
+                            if cur != anchor {
+                                drag_committed.set(true);
+                                workbench_annotations::open_file_annotation_composer_for_range(
+                                    ui,
+                                    &up_key,
+                                    &up_doc,
+                                    anchor.min(cur),
+                                    anchor.max(cur),
+                                    false,
+                                );
+                            }
+                        }
+                    })
                     .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
                         menu::open_editor_context_menu(
                             ui,
@@ -3001,6 +3144,51 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                             .line_numbers(true)
                             .highlighting(true)
                             .active_line(true)
+                            .gutter_decorations_width(px(3.))
+                            .decorations(move || {
+                                let drag_range = drag_anchor_line
+                                    .get()
+                                    .map(|a| (a, drag_current_line.get().unwrap_or(a)));
+                                workbench_annotations::file_editor_decorations(
+                                    ui,
+                                    &dec_key,
+                                    &dec_rel_path,
+                                    drag_range,
+                                )
+                            })
+                            .blocks(move || {
+                                workbench_annotations::file_editor_blocks(
+                                    ui,
+                                    &block_key,
+                                    &block_rel_path,
+                                )
+                            })
+                            .render_block(move |block: &EditorBlock| {
+                                workbench_annotations::render_file_editor_block(
+                                    ui,
+                                    render_key.clone(),
+                                    block,
+                                )
+                            })
+                            .on_line_number_press(move |line_0: &u32| {
+                                workbench_annotations::handle_file_gutter_line_press(
+                                    ui,
+                                    &ln_key,
+                                    &ln_doc,
+                                    line_0.saturating_add(1),
+                                    false,
+                                );
+                            })
+                            .on_scroll(move |_: &nsh_base::editor::EditorEvent| {
+                                if let Some(y) = last_mouse_y.get_untracked() {
+                                    let hit = scroll_ed
+                                        .api::<EditorApi>()
+                                        .and_then(|api| resolve_editor_line_at_y(&api, y));
+                                    if hovered_gutter.get_untracked() != hit {
+                                        hovered_gutter.set(hit);
+                                    }
+                                }
+                            })
                             .read_only(move || edit_doc.read_only.get() || edit_doc.disk_view.get())
                             .value(move || {
                                 if value_doc.disk_view.get() {
@@ -3027,6 +3215,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                                 selection.set(selections.clone())
                             }),
                     )
+                    .child(plus_overlay)
                     .into_element()
             })
         }))
