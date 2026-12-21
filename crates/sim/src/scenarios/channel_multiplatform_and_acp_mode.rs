@@ -25,9 +25,10 @@ use canban_acp::{
 };
 use canban_bot_connector::{
     ChannelTransportError, DISCORD_MAX_CHARS, FEISHU_MAX_CHARS, FeishuWsFrame, InboundEvent,
-    SLACK_MAX_CHARS, TELEGRAM_MAX_UTF16_UNITS, channel_thread_id, decode_pbbp2_frame,
+    OutboundEdit, SLACK_MAX_CHARS, TELEGRAM_MAX_UTF16_UNITS, channel_thread_id, decode_pbbp2_frame,
     encode_pbbp2_frame, parse_discord_message_create, parse_feishu_event_payload,
-    parse_slack_event_envelope, utf16_len,
+    parse_slack_event_envelope, slack::build_edit_message_payload as build_slack_edit_payload,
+    utf16_len,
 };
 use canban_bots::{
     ChannelPlatform, ChatMessage, ChatMessageStatus, ChatSenderKind, MAIN_BOT_ID,
@@ -313,6 +314,42 @@ fn verify_pure_parsers_and_feishu_proto3() -> Result<()> {
     ensure!(
         parse_slack_event_envelope("acc-sl", Some("UBOT01"), 23, &slack_changed_subtype).is_none(),
         "Slack message_changed subtype must be ignored"
+    );
+
+    // 2b. Slack `edit_message` payload construction MUST truncate oversized multi-byte UTF-8 text to `SLACK_MAX_CHARS`
+    let oversized_slack_text: String = "🚀日本語abc".repeat(600); // 7 chars * 600 = 4200 chars > SLACK_MAX_CHARS (3900)
+    ensure!(
+        oversized_slack_text.chars().count() > SLACK_MAX_CHARS,
+        "test Slack edit text must exceed SLACK_MAX_CHARS"
+    );
+    let slack_edit_payload = build_slack_edit_payload(&OutboundEdit {
+        chat_id: "C99999".to_owned(),
+        message_id: "1700000123.456789".to_owned(),
+        text: oversized_slack_text.clone(),
+        parse_mode: None,
+    });
+    let truncated_slack_text = slack_edit_payload["text"]
+        .as_str()
+        .context("Slack edit payload missing text field")?;
+    ensure!(
+        slack_edit_payload["channel"].as_str() == Some("C99999")
+            && slack_edit_payload["ts"].as_str() == Some("1700000123.456789")
+            && truncated_slack_text.chars().count() <= SLACK_MAX_CHARS
+            && truncated_slack_text.chars().count() == SLACK_MAX_CHARS
+            && oversized_slack_text.starts_with(truncated_slack_text),
+        "Slack edit_message payload must truncate oversized UTF-8 text to SLACK_MAX_CHARS ({SLACK_MAX_CHARS}), got {} chars",
+        truncated_slack_text.chars().count()
+    );
+    let short_slack_text = "Short 🚀 update";
+    let short_slack_payload = build_slack_edit_payload(&OutboundEdit {
+        chat_id: "C99999".to_owned(),
+        message_id: "1700000123.456789".to_owned(),
+        text: short_slack_text.to_owned(),
+        parse_mode: None,
+    });
+    ensure!(
+        short_slack_payload["text"].as_str() == Some(short_slack_text),
+        "Slack edit_message payload must preserve short UTF-8 text verbatim"
     );
 
     // 3. Feishu v2 `im.message.receive_v1` parser

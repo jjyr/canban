@@ -252,6 +252,22 @@ pub fn chunk_chars(text: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
+pub fn truncate_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
+}
+
+pub fn build_edit_message_payload(req: &OutboundEdit) -> Value {
+    let text = truncate_chars(&req.text, SLACK_MAX_CHARS);
+    json!({
+        "channel": req.chat_id,
+        "ts": req.message_id,
+        "text": text,
+    })
+}
+
 fn parse_slack_ts_ms(ts: &str) -> u64 {
     let mut parts = ts.split('.');
     let secs = parts
@@ -482,11 +498,7 @@ impl ChannelTransport for SlackTransport {
     }
 
     fn edit_message(&self, req: &OutboundEdit) -> Result<OutboundMessageReceipt> {
-        let payload = json!({
-            "channel": req.chat_id,
-            "ts": req.message_id,
-            "text": req.text,
-        });
+        let payload = build_edit_message_payload(req);
         let result = self.call_api("chat.update", &self.bot_token, &payload)?;
         let message_id = result
             .get("ts")
