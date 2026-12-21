@@ -233,12 +233,78 @@ pub fn workbench(ui: Ui) -> impl IntoElement {
                             .min_w(px(0.))
                             .min_h(px(0.))
                             .overflow_hidden()
-                            .flex_col()
-                            .child(when(
-                                move || st.sidebar_open.get(),
-                                move || render_files_pane(ui, data, LayoutDensity::Compact),
-                            ))
-                            .child(diff_scroll_pane())
+                            .on_layout(move |b: &Bounds<Points>| {
+                                let is_wide = b.size.width.0 >= 780.0;
+                                if st.compact_wide.get_untracked() != is_wide {
+                                    let _ = st.compact_wide.try_set(is_wide);
+                                }
+                            })
+                            .child(
+                                when(
+                                    move || st.compact_wide.get() && st.compact_commits_open.get(),
+                                    move || {
+                                        view()
+                                            .flex_1()
+                                            .w_full()
+                                            .min_w(px(0.))
+                                            .min_h(px(0.))
+                                            .overflow_hidden()
+                                            .flex_row()
+                                            .child(super::sidebar::render_compact_commits_panel(
+                                                ui, true,
+                                            ))
+                                            .child(
+                                                view()
+                                                    .flex_1()
+                                                    .min_w(px(0.))
+                                                    .min_h(px(0.))
+                                                    .overflow_hidden()
+                                                    .flex_col()
+                                                    .child(
+                                                        super::sidebar::render_compact_active_commit_bar(
+                                                            ui,
+                                                        ),
+                                                    )
+                                                    .child(when(
+                                                        move || st.sidebar_open.get(),
+                                                        move || {
+                                                            render_files_pane(
+                                                                ui,
+                                                                data,
+                                                                LayoutDensity::Compact,
+                                                            )
+                                                        },
+                                                    ))
+                                                    .child(diff_scroll_pane()),
+                                            )
+                                    },
+                                )
+                                .otherwise(move || {
+                                    view()
+                                        .flex_1()
+                                        .w_full()
+                                        .min_w(px(0.))
+                                        .min_h(px(0.))
+                                        .overflow_hidden()
+                                        .flex_col()
+                                        .child(when(
+                                            move || st.compact_commits_open.get(),
+                                            move || {
+                                                super::sidebar::render_compact_commits_panel(
+                                                    ui, false,
+                                                )
+                                            },
+                                        ))
+                                        .child(super::sidebar::render_compact_active_commit_bar(ui))
+                                        .child(when(
+                                            move || st.sidebar_open.get(),
+                                            move || {
+                                                render_files_pane(ui, data, LayoutDensity::Compact)
+                                            },
+                                        ))
+                                        .child(diff_scroll_pane())
+                                }),
+                            )
                     },
                 )
                 .otherwise(move || {

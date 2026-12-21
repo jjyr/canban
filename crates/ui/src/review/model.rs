@@ -509,6 +509,8 @@ pub struct State {
     pub file_targets: Stored<std::collections::BTreeMap<String, ElementRef>>,
     pub card_drawer_open: Signal<bool>,
     pub commits_open: Signal<bool>,
+    pub compact_commits_open: Signal<bool>,
+    pub compact_wide: Signal<bool>,
     /// "git" (ad-hoc Git comparison), "card_local" (Card worktree/branch), or "github_pr" (remote PR)
     pub mode: Signal<String>,
     pub review_card_id: Signal<String>,
@@ -615,6 +617,8 @@ impl State {
             file_targets: stored(Default::default()),
             card_drawer_open: signal(false),
             commits_open: signal(false),
+            compact_commits_open: signal(false),
+            compact_wide: signal(false),
             mode: signal("git".into()),
             review_card_id: signal(String::new()),
             base_ref: signal(String::new()),

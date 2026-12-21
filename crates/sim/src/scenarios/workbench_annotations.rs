@@ -2825,6 +2825,102 @@ pub fn run(seed: u64) -> Result<u64> {
         ui.assert_bar_hidden("After clearing summary-only bar")?;
         world.hit("workbench_annotations.mounted_last_note_discard_preserves_summary");
 
+        // =====================================================================
+        // PART 16 — Compact Workbench Commits + Diff (#211):
+        //           Top drawer when narrow (<780px), left 220px column when wide (>=780px),
+        //           commit selection + Active commit banner + Return to Working.
+        // =====================================================================
+        ui.act(|u| files::sidebar::open_tab(u, WorkbenchTab::Diff))?;
+        let _ = ui.drain_rpcs(world)?;
+        ui.press_label("Toggle commits")?;
+        let log_rpcs = ui.drain_rpcs(world)?;
+        ensure!(
+            log_rpcs.iter().any(|m| m == "git.log"),
+            "opening Commits in compact Diff must lazily call git.log, saw: {log_rpcs:?}"
+        );
+        let narrow_panel_id = ui
+            .mounted
+            .node("Compact commits panel")
+            .context("missing 'Compact commits panel' in narrow compact Diff")?;
+        let narrow_panel_rect = ui
+            .mounted
+            .abs_rect(narrow_panel_id)
+            .context("missing narrow Compact commits panel rect")?;
+        let narrow_diff_id = ui
+            .mounted
+            .node("Git diff code")
+            .context("missing 'Git diff code' below narrow commits panel")?;
+        let narrow_diff_rect = ui
+            .mounted
+            .abs_rect(narrow_diff_id)
+            .context("missing narrow Git diff code rect")?;
+        ensure!(
+            narrow_panel_rect.3 <= 241.0
+                && narrow_panel_rect.1 + narrow_panel_rect.3 <= narrow_diff_rect.1 + 1.0,
+            "narrow (<780px) Compact commits panel must render as top drawer (<=240px) above Diff: panel={narrow_panel_rect:?}, diff={narrow_diff_rect:?}"
+        );
+
+        // Select a commit from the loaded log -> Active commit banner appears -> Return to Working clears it.
+        let first_commit_sha = ui.read(|u| {
+            files::workbench_review_state(u)
+                .log_commits
+                .with_untracked(|list| {
+                    list.first()
+                        .and_then(|c| c["sha"].as_str())
+                        .map(str::to_owned)
+                })
+        })?;
+        let first_commit_sha =
+            first_commit_sha.context("expected at least one commit from git.log")?;
+        let first_commit_short = first_commit_sha.chars().take(7).collect::<String>();
+        ui.act({
+            let sha = first_commit_sha.clone();
+            move |u| {
+                let st = files::workbench_review_state(u);
+                st.compare_open.set(false);
+                st.three_dot.set(false);
+                st.base_ref.set(format!("{sha}^"));
+                st.compare_ref.set(sha);
+            }
+        })?;
+        let _ = ui.drain_rpcs(world)?;
+        ensure!(
+            ui.mounted.node("Active commit banner").is_some()
+                && ui.mounted.visible_text(&first_commit_short),
+            "selecting a commit in compact Diff must show 'Active commit banner' with commit SHA {first_commit_short}"
+        );
+        ui.press_label("Return to working tree diff")?;
+        let _ = ui.drain_rpcs(world)?;
+        ensure!(
+            ui.mounted.node("Active commit banner").is_none(),
+            "clicking 'Return to working tree diff' must hide 'Active commit banner'"
+        );
+
+        // Widen workbench to >=780px -> Compact commits panel switches to 220px left column beside Diff!
+        ui.core.set_viewport(size(px(920.), px(780.)));
+        ui.pump()?;
+        let wide_panel_id = ui
+            .mounted
+            .node("Compact commits panel")
+            .context("missing 'Compact commits panel' in wide compact Diff")?;
+        let wide_panel_rect = ui
+            .mounted
+            .abs_rect(wide_panel_id)
+            .context("missing wide Compact commits panel rect")?;
+        let wide_diff_id = ui
+            .mounted
+            .node("Git diff code")
+            .context("missing 'Git diff code' beside wide commits panel")?;
+        let wide_diff_rect = ui
+            .mounted
+            .abs_rect(wide_diff_id)
+            .context("missing wide Git diff code rect")?;
+        ensure!(
+            (wide_panel_rect.2 - 220.0).abs() <= 1.5
+                && wide_panel_rect.0 + wide_panel_rect.2 <= wide_diff_rect.0 + 1.5,
+            "wide (>=780px) Compact commits panel must render as 220px left column beside Diff: panel={wide_panel_rect:?}, diff={wide_diff_rect:?}"
+        );
+
         // Final quiesce, oracle verification, and zero-OS-spawn check.
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;

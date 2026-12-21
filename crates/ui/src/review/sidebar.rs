@@ -1045,6 +1045,106 @@ pub(crate) fn compact_branch_base(ui: Ui) -> Option<(String, bool)> {
     }
 }
 
+fn is_single_commit_ref(compare_ref: &str) -> bool {
+    !compare_ref.is_empty()
+        && !matches!(
+            compare_ref,
+            "UNCOMMITTED" | "WORKDIR" | "STAGED" | "UNSTAGED" | "HEAD"
+        )
+}
+
+/// Compact Commits panel for the Right Workbench `Diff` tab:
+/// - `as_left_column = true` (`>= 780px`): renders as a 220px left sidebar column.
+/// - `as_left_column = false` (`< 780px`): renders as a collapsible top drawer (`max_h 240px`).
+pub(super) fn render_compact_commits_panel(ui: Ui, as_left_column: bool) -> impl IntoElement {
+    let base = view()
+        .flex_shrink_0()
+        .bg(SURFACE)
+        .overflow_hidden()
+        .label("Compact commits panel")
+        .child(render_commits(ui));
+    if as_left_column {
+        base.w(px(220.)).h_full().border_r_1().border_color(BORDER)
+    } else {
+        base.w_full()
+            .max_h(px(240.))
+            .border_b_1()
+            .border_color(BORDER)
+    }
+}
+
+/// Single-line active commit context strip rendered above the compact Diff when inspecting a commit.
+pub(super) fn render_compact_active_commit_bar(ui: Ui) -> impl IntoElement {
+    let st = ui.review_state;
+    dynamic(move || {
+        if !st.compact.get() || st.mode.get() != "git" || st.three_dot.get() {
+            return view().into_element();
+        }
+        let compare_ref = st.compare_ref.get();
+        if !is_single_commit_ref(&compare_ref) {
+            return view().into_element();
+        }
+        let (short_sha, subject) = st.log_commits.with(|list| {
+            list.iter()
+                .find(|c| c["sha"].as_str() == Some(compare_ref.as_str()))
+                .map(|c| {
+                    let s = c["short_sha"]
+                        .as_str()
+                        .filter(|v| !v.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| compare_ref.chars().take(8).collect());
+                    let subj = c["subject"].as_str().unwrap_or("").to_owned();
+                    (s, subj)
+                })
+                .unwrap_or_else(|| (compare_ref.chars().take(8).collect(), String::new()))
+        });
+        view()
+            .w_full()
+            .min_w(px(0.))
+            .h(px(26.))
+            .px_2()
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_1p5()
+            .bg(INSET)
+            .border_b_1()
+            .border_color(BORDER)
+            .label("Active commit banner")
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .overflow_hidden()
+                    .child(
+                        label(short_sha)
+                            .font_family(MONO_FONT)
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ACCENT)
+                            .flex_shrink_0(),
+                    )
+                    .children(
+                        (!subject.is_empty())
+                            .then(|| muted(subject).text_size(px(11.)).truncate().min_w(px(0.))),
+                    ),
+            )
+            .child(
+                compact_action("Working", Variant::Quiet, move |_| {
+                    st.compare_open.set(false);
+                    st.three_dot.set(false);
+                    select_git_pair(ui, "HEAD", "UNCOMMITTED");
+                })
+                .accessibility_label("Return to working tree diff"),
+            )
+            .into_element()
+    })
+}
+
 pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
     let st = ui.review_state;
     let file_count = computed(move || {
@@ -1137,6 +1237,39 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
             .into_element()
     });
 
+    let commits_btn = when(
+        move || st.mode.get() != "github_pr",
+        move || {
+            let commits_active = computed(move || {
+                st.compact_commits_open.get()
+                    || (st.mode.get() == "git"
+                        && !st.three_dot.get()
+                        && is_single_commit_ref(&st.compare_ref.get()))
+            });
+            view()
+                .flex_shrink_0()
+                .tooltip(hint_tooltip("Browse commit history").placement(Placement::Bottom))
+                .child(
+                    compact_toggle_pill(commits_active, "Toggle commits", move || {
+                        let next = !st.compact_commits_open.get_untracked();
+                        st.compact_commits_open.set(next);
+                        if next {
+                            st.compare_open.set(false);
+                            if !st.compact_wide.get_untracked() {
+                                st.sidebar_open.set(false);
+                            }
+                            if !st.log_loading.get_untracked()
+                                && st.log_commits.with_untracked(Vec::is_empty)
+                            {
+                                git_ops::load_branch_log(ui, log_branch_untracked(st), false);
+                            }
+                        }
+                    })
+                    .child(compact_toggle_label("Commits", commits_active)),
+                )
+        },
+    );
+
     let compare_btn = when(
         move || st.mode.get() != "github_pr",
         move || {
@@ -1168,7 +1301,11 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
             .tooltip(hint_tooltip("Toggle changed files").placement(Placement::Bottom))
             .child(
                 compact_toggle_pill(files_open, "Toggle changed files", move || {
-                    st.sidebar_open.update(|v| *v = !*v)
+                    let next = !st.sidebar_open.get_untracked();
+                    st.sidebar_open.set(next);
+                    if next && !st.compact_wide.get_untracked() {
+                        st.compact_commits_open.set(false);
+                    }
                 })
                 .gap_1()
                 .child(compact_toggle_label("Files", files_open))
@@ -1249,6 +1386,7 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
                         .gap_0p5()
                         .child(working_btn)
                         .child(branch_btn)
+                        .child(commits_btn)
                         .child(compare_btn),
                 )
                 .child(

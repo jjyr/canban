@@ -2682,6 +2682,7 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
     let diff_review_state = ui.files.workbench_review_state;
     diff_review_state.compact.set(true);
     diff_review_state.sidebar_open.set(false);
+    diff_review_state.compact_commits_open.set(false);
     let diff_ui = Ui {
         project: diff_project,
         card: diff_card,
@@ -2738,6 +2739,8 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                 let _ = diff_ui.review_state.compare_ref.try_set(String::new());
                 let _ = diff_ui.review_state.three_dot.try_set(false);
                 let _ = diff_ui.review_state.log_branch.try_set(String::new());
+                let _ = diff_ui.review_state.log_commits.try_set(Vec::new());
+                let _ = diff_ui.review_state.log_has_more.try_set(false);
                 let _ = diff_ui.review_state.selected_file.try_set(String::new());
                 let _ = diff_ui.review_state.active_line.try_set(None);
                 let _ = diff_ui.review_state.error.try_set(String::new());
@@ -2746,6 +2749,13 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
             if (cwd_changed || repo_changed) && !proj_changed && diff_ui.has_rpc_dispatcher() {
                 crate::review::invalidate_reads(diff_ui);
                 crate::review::load_refs_and_compare(diff_ui, true);
+                if diff_ui.review_state.compact_commits_open.get_untracked() {
+                    crate::review::git_ops::load_branch_log(
+                        diff_ui,
+                        diff_ui.review_state.log_branch.get_untracked(),
+                        false,
+                    );
+                }
             }
         }
     });
