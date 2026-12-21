@@ -588,6 +588,9 @@ pub(crate) fn check_bots_invariants_cached(
         //     and Snapshot `active_orchestration` badge DB parity.
         check_orchestration_db_invariants(world, host_name, &handle.home, snap)?;
 
+        // 3c. TokenUsage DB, session reset, and Insights conservation invariants.
+        check_token_usage_invariants(world, host_name, &handle.home, &server, snap)?;
+
         // 4. `Needs You` badge count == open actionable count + unique IDs + resolution integrity.
         let open_list_val =
             server.call("action.list", json!({ "status": "open", "limit": 1000 }))?;
@@ -3260,5 +3263,268 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
     if checked_any {
         world.hit("oracle.reboot_zero_streaming_and_active_acp_checked");
     }
+    Ok(())
+}
+
+/// Validates TokenUsage invariants for a single host:
+/// 1. Every persisted `token_usage` row has valid non-negative counters, non-empty metadata,
+///    `cached_read_tokens <= total_input_tokens()`, and `cache_hit_ratio()` in `[0.0, 1.0]`.
+/// 2. Root rows (`is_subagent == 0`) per `session_id` form dense monotonic `turn_index` `0..N`.
+/// 3. `chat.session_usage` returns `None` when a thread's latest session is `Closed` (zero leak
+///    across `New Context`) and matches exact DB session totals otherwise.
+/// 4. `insights.token_usage` satisfies strict conservation across `totals`, `buckets`,
+///    `by_model`, `by_runtime`, and persisted DB rows, with descending input ordering.
+fn check_token_usage_invariants(
+    world: &SimWorld,
+    host_name: &str,
+    home: &std::path::Path,
+    server: &canban_app_server::AppServer,
+    snap: &canban_types::Snapshot,
+) -> Result<()> {
+    let db_path = home.join("canban.sqlite");
+    if !db_path.exists() {
+        return Ok(());
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+
+    let mut stmt = conn.prepare(
+        "SELECT thread_id, session_id, runtime, model, turn_index, is_subagent,
+                uncached_input_tokens, cached_read_tokens, cached_write_tokens,
+                output_tokens, thought_tokens, created_at
+         FROM token_usage
+         ORDER BY id ASC",
+    )?;
+
+    let mut total_db_usage = canban_types::TokenUsage::default();
+    let mut total_db_rows: u64 = 0;
+    let mut min_ts: Option<u64> = None;
+    let mut max_ts: Option<u64> = None;
+    let mut root_turns_by_session: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut root_usage_by_session: BTreeMap<String, (canban_types::TokenUsage, u32)> =
+        BTreeMap::new();
+
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, i64>(4)?,
+            r.get::<_, i64>(5)?,
+            r.get::<_, i64>(6)?,
+            r.get::<_, i64>(7)?,
+            r.get::<_, i64>(8)?,
+            r.get::<_, i64>(9)?,
+            r.get::<_, i64>(10)?,
+            r.get::<_, i64>(11)?,
+        ))
+    })?;
+
+    for row in rows {
+        let (
+            thread_id,
+            session_id,
+            runtime,
+            model,
+            turn_idx_raw,
+            is_subagent_raw,
+            uncached_raw,
+            cached_read_raw,
+            cached_write_raw,
+            output_raw,
+            thought_raw,
+            created_at_raw,
+        ) = row?;
+
+        ensure!(
+            !thread_id.trim().is_empty()
+                && !session_id.trim().is_empty()
+                && !runtime.trim().is_empty()
+                && !model.trim().is_empty(),
+            "[{host_name}] TOKEN USAGE METADATA VIOLATION: empty field (thread={thread_id:?} session={session_id:?} runtime={runtime:?} model={model:?})"
+        );
+        ensure!(
+            turn_idx_raw >= 0
+                && uncached_raw >= 0
+                && cached_read_raw >= 0
+                && cached_write_raw >= 0
+                && output_raw >= 0
+                && thought_raw >= 0
+                && created_at_raw > 0,
+            "[{host_name}] TOKEN USAGE BOUNDS VIOLATION: negative counter or zero timestamp"
+        );
+
+        let usage = canban_types::TokenUsage {
+            uncached_input_tokens: uncached_raw as u64,
+            cached_read_tokens: cached_read_raw as u64,
+            cached_write_tokens: cached_write_raw as u64,
+            output_tokens: output_raw as u64,
+            thought_tokens: thought_raw as u64,
+        };
+        let total_in = usage.total_input_tokens();
+        ensure!(
+            usage.cached_read_tokens <= total_in,
+            "[{host_name}] TOKEN USAGE CACHE OVERFLOW: cached_read ({}) > total_input ({total_in})",
+            usage.cached_read_tokens
+        );
+        if let Some(ratio) = usage.cache_hit_ratio() {
+            ensure!(
+                ratio.is_finite() && (0.0..=1.0).contains(&ratio),
+                "[{host_name}] TOKEN USAGE CACHE RATIO OUT OF RANGE: {ratio}"
+            );
+        }
+
+        let ts = created_at_raw as u64;
+        min_ts = Some(min_ts.map_or(ts, |cur| cur.min(ts)));
+        max_ts = Some(max_ts.map_or(ts, |cur| cur.max(ts)));
+        total_db_usage.add_assign(&usage);
+        total_db_rows += 1;
+
+        if is_subagent_raw == 0 {
+            root_turns_by_session
+                .entry(session_id.clone())
+                .or_default()
+                .push(turn_idx_raw as u32);
+            let entry = root_usage_by_session.entry(session_id).or_default();
+            entry.0.add_assign(&usage);
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
+
+    // 2. Dense monotonic turn_index per session for root turns.
+    for (sid, mut indices) in root_turns_by_session {
+        indices.sort_unstable();
+        for (expected, actual) in indices.iter().enumerate() {
+            ensure!(
+                *actual == expected as u32,
+                "[{host_name}] TOKEN USAGE TURN_INDEX VIOLATION for session '{sid}': expected dense 0..{}, got {indices:?}",
+                indices.len()
+            );
+        }
+    }
+
+    // 3. Per-thread `chat.session_usage` parity & New Context reset check.
+    let mut latest_sess_stmt = conn.prepare(
+        "SELECT id, state FROM acp_sessions WHERE thread_id = ?1 ORDER BY generation DESC, updated_at DESC, id DESC LIMIT 1",
+    )?;
+    for th in &snap.chat_threads {
+        let latest_sess: Option<(String, String)> = match latest_sess_stmt
+            .query_row(rusqlite::params![&th.id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+            Ok(v) => Some(v),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(err) => return Err(err.into()),
+        };
+        let Ok(resp) = server.call("chat.session_usage", json!({ "thread_id": th.id })) else {
+            continue;
+        };
+        let rpc_su: Option<canban_types::SessionTokenUsage> = resp
+            .get("session_usage")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
+        match latest_sess {
+            Some((_, ref state)) if state == "closed" => {
+                ensure!(
+                    rpc_su.is_none(),
+                    "[{host_name}] TOKEN USAGE NEW-CONTEXT LEAK: thread '{}' has closed latest session but chat.session_usage returned {rpc_su:?}",
+                    th.id
+                );
+            }
+            Some((ref sid, _)) => {
+                if let Some((expected_usage, expected_turns)) = root_usage_by_session.get(sid) {
+                    let su = rpc_su.with_context(|| {
+                        format!(
+                            "[{host_name}] TOKEN USAGE MISSING: thread '{}' session '{}' has {} persisted turns but chat.session_usage returned None",
+                            th.id, sid, expected_turns
+                        )
+                    })?;
+                    ensure!(
+                        su.session_id == *sid
+                            && su.usage == *expected_usage
+                            && su.turns == *expected_turns,
+                        "[{host_name}] TOKEN USAGE SESSION PARITY VIOLATION for thread '{}' session '{}': rpc={su:?} expected_usage={expected_usage:?} expected_turns={expected_turns}",
+                        th.id,
+                        sid
+                    );
+                }
+            }
+            None => {}
+        }
+    }
+
+    // 4. `insights.token_usage` strict conservation across totals, buckets, by_model, by_runtime.
+    if total_db_rows > 0 {
+        let start = min_ts.unwrap_or(0);
+        let end = max_ts.unwrap_or(start).saturating_add(1);
+        let mid = start.saturating_add((end.saturating_sub(start)) / 2);
+        let boundaries = if mid > start && mid < end {
+            vec![start, mid, end]
+        } else {
+            vec![start, end]
+        };
+        let val = server.call("insights.token_usage", json!({ "boundaries": boundaries }))?;
+        let parsed: canban_ui::insights::model::TokenUsageInput = serde_json::from_value(val)
+            .with_context(|| format!("[{host_name}] failed to deserialize insights.token_usage"))?;
+
+        ensure!(
+            parsed.totals.usage() == total_db_usage && parsed.totals.turns == total_db_rows,
+            "[{host_name}] INSIGHTS TOKEN USAGE DB PARITY VIOLATION: rpc_totals={:?} db_usage={total_db_usage:?} db_rows={total_db_rows}",
+            parsed.totals
+        );
+
+        let mut bucket_sum = canban_types::TokenUsage::default();
+        let mut bucket_turns = 0u64;
+        for b in &parsed.buckets {
+            bucket_sum.add_assign(&b.usage());
+            bucket_turns += b.turns;
+        }
+        ensure!(
+            bucket_sum == total_db_usage && bucket_turns == total_db_rows,
+            "[{host_name}] INSIGHTS TOKEN USAGE BUCKET CONSERVATION VIOLATION: buckets=({bucket_sum:?}, {bucket_turns}) vs totals=({total_db_usage:?}, {total_db_rows})"
+        );
+
+        let mut model_sum = canban_types::TokenUsage::default();
+        let mut model_turns = 0u64;
+        let mut prev_in = u64::MAX;
+        for m in &parsed.by_model {
+            let u = m.usage();
+            ensure!(
+                u.total_input_tokens() <= prev_in,
+                "[{host_name}] INSIGHTS TOKEN USAGE BY_MODEL ORDER VIOLATION"
+            );
+            prev_in = u.total_input_tokens();
+            model_sum.add_assign(&u);
+            model_turns += m.turns;
+        }
+        ensure!(
+            model_sum == total_db_usage && model_turns == total_db_rows,
+            "[{host_name}] INSIGHTS TOKEN USAGE BY_MODEL CONSERVATION VIOLATION: by_model=({model_sum:?}, {model_turns}) vs totals=({total_db_usage:?}, {total_db_rows})"
+        );
+
+        let mut rt_sum = canban_types::TokenUsage::default();
+        let mut rt_turns = 0u64;
+        let mut prev_rt_in = u64::MAX;
+        for r in &parsed.by_runtime {
+            let u = r.usage();
+            ensure!(
+                u.total_input_tokens() <= prev_rt_in,
+                "[{host_name}] INSIGHTS TOKEN USAGE BY_RUNTIME ORDER VIOLATION"
+            );
+            prev_rt_in = u.total_input_tokens();
+            rt_sum.add_assign(&u);
+            rt_turns += r.turns;
+        }
+        ensure!(
+            rt_sum == total_db_usage && rt_turns == total_db_rows,
+            "[{host_name}] INSIGHTS TOKEN USAGE BY_RUNTIME CONSERVATION VIOLATION: by_runtime=({rt_sum:?}, {rt_turns}) vs totals=({total_db_usage:?}, {total_db_rows})"
+        );
+
+        world.hit("oracle.token_usage_invariants_checked");
+    }
+
     Ok(())
 }

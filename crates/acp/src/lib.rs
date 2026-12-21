@@ -12,6 +12,7 @@ pub mod normalize_agy;
 pub mod protocol;
 pub mod skills;
 pub mod stdio;
+pub mod token_usage;
 pub mod transport;
 
 pub use codex_app_server::CodexAppServerSession;
@@ -43,4 +44,8 @@ pub use protocol::{
 };
 pub use skills::{AcpSkillDiscovery, MAX_PROJECT_SKILLS, discover_project_skills};
 pub use stdio::AcpStdioClient;
+pub use token_usage::{
+    encode_canonical_token_usage, is_additive_usage_key, parse_usage_update_turn_usage,
+    parse_wire_context_usage, parse_wire_token_usage,
+};
 pub use transport::{AgentTransport, BoxFuture, StructuredSession};

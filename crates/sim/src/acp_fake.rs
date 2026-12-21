@@ -159,6 +159,13 @@ pub struct SimAcpScriptedTurn {
     /// Optional trailing `session/update` frames emitted right AFTER `session/prompt` settles
     /// with `stopReason: "cancelled"` (mirroring `pi-acp` abort flush race, BUG-P3).
     pub post_cancel_trailing_updates: Vec<Value>,
+    /// Optional custom `usage` payload returned in `session/prompt` result (or fallback for
+    /// Codex when `codex_token_usage_steps` is empty).
+    pub usage: Option<Value>,
+    /// Optional scripted Codex `thread/tokenUsage/updated` `tokenUsage` payloads emitted during
+    /// a Codex turn prior to `turn/completed`. When non-empty, `turn/completed` omits `usage`
+    /// to match real `codex app-server` wire behavior.
+    pub codex_token_usage_steps: Vec<Value>,
 }
 
 impl Default for SimAcpScriptedTurn {
@@ -179,6 +186,8 @@ impl Default for SimAcpScriptedTurn {
             cancel_settle_delay_ms: 0,
             inflight_pre_steer_chunk: None,
             post_cancel_trailing_updates: Vec::new(),
+            usage: None,
+            codex_token_usage_steps: Vec::new(),
         }
     }
 }
@@ -2213,12 +2222,16 @@ async fn run_sim_acp_agent(
                         // continue streaming under P2 in the next iteration!
                         let steer_text = extract_prompt_blocks(&next_params).join("\n");
                         let (_, _, meta_req_key) = extract_canban_meta(&next_params);
+                        let handoff_usage = turn
+                            .usage
+                            .clone()
+                            .unwrap_or_else(|| json!({ "inputTokens": 42, "outputTokens": 18 }));
                         let handoff_resp = json!({
                             "jsonrpc": JSONRPC_VERSION,
                             "id": req_id,
                             "result": {
                                 "stopReason": "end_turn",
-                                "usage": { "inputTokens": 42, "outputTokens": 18 },
+                                "usage": handoff_usage,
                             }
                         });
                         if write_json_line(&mut agent_tx, &handoff_resp, chunk)
@@ -2315,12 +2328,15 @@ async fn run_sim_acp_agent(
                         } else {
                             turn.stop_reason
                         };
+                        let result_usage = turn
+                            .usage
+                            .unwrap_or_else(|| json!({ "inputTokens": 42, "outputTokens": 18 }));
                         json!({
                             "jsonrpc": JSONRPC_VERSION,
                             "id": req_id,
                             "result": {
                                 "stopReason": stop_reason,
-                                "usage": { "inputTokens": 42, "outputTokens": 18 },
+                                "usage": result_usage,
                             }
                         })
                     };
@@ -4264,16 +4280,37 @@ async fn run_sim_codex_app_server_agent(
                 } else {
                     "completed"
                 };
+                let mut emitted_codex_token_usage = false;
+                for token_usage_payload in &turn.codex_token_usage_steps {
+                    let notif = json!({
+                        "jsonrpc": JSONRPC_VERSION,
+                        "method": "thread/tokenUsage/updated",
+                        "params": {
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                            "tokenUsage": token_usage_payload,
+                        }
+                    });
+                    if write_json_line(&mut agent_tx, &notif, chunk).await.is_err() {
+                        break;
+                    }
+                    emitted_codex_token_usage = true;
+                }
+                let mut turn_obj = json!({
+                    "id": turn_id,
+                    "status": status,
+                });
+                if !emitted_codex_token_usage {
+                    turn_obj["usage"] = turn
+                        .usage
+                        .unwrap_or_else(|| json!({ "inputTokens": 42, "outputTokens": 18 }));
+                }
                 let completed = json!({
                     "jsonrpc": JSONRPC_VERSION,
                     "method": "turn/completed",
                     "params": {
                         "threadId": thread_id,
-                        "turn": {
-                            "id": turn_id,
-                            "status": status,
-                            "usage": { "inputTokens": 42, "outputTokens": 18 },
-                        }
+                        "turn": turn_obj,
                     }
                 });
                 if write_json_line(&mut agent_tx, &completed, chunk)

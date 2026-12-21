@@ -779,6 +779,7 @@ impl DesktopSimSession {
         Ok(())
     }
 
+    #[track_caller]
     fn pump_until<F>(
         &mut self,
         world: &mut SimWorld,
@@ -789,13 +790,18 @@ impl DesktopSimSession {
     where
         F: FnMut(&mut Self, &SimWorld) -> Result<bool>,
     {
+        let caller = std::panic::Location::caller();
         let start = world.now_ms();
         loop {
             if pred(self, world)? {
                 return Ok(());
             }
             if world.now_ms().saturating_sub(start) >= timeout_ms {
-                bail!("DesktopSimSession::pump_until timed out after {timeout_ms}ms virtual time");
+                bail!(
+                    "DesktopSimSession::pump_until timed out after {timeout_ms}ms virtual time at {}:{}",
+                    caller.file(),
+                    caller.line()
+                );
             }
             self.step_world(world, include_host_events)?;
         }
@@ -5600,6 +5606,7 @@ pub fn run(seed: u64) -> Result<u64> {
                                         }
                                     }
                                 }
+                                canban_bots::ChatDeltaPatch::SessionTokenUsage { .. } => {}
                             }
                         }
                     }

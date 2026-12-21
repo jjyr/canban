@@ -525,6 +525,7 @@ pub struct State {
     pub expanded_tools: Signal<BTreeSet<String>>,
     pub expanded_thinking: Signal<BTreeSet<String>>,
     pub threads: Signal<BTreeMap<String, ThreadMessagesState>>,
+    pub session_usage: Signal<BTreeMap<String, canban_types::SessionTokenUsage>>,
     pub acp_runtimes: Signal<AcpRuntimesState>,
     pub acp_runtimes_owner_host: Signal<Option<String>>,
     pub acp_runtimes_by_host: Signal<BTreeMap<String, AcpRuntimesState>>,
@@ -588,6 +589,7 @@ impl State {
             expanded_tools: signal(BTreeSet::new()),
             expanded_thinking: signal(BTreeSet::new()),
             threads: signal(BTreeMap::new()),
+            session_usage: signal(BTreeMap::new()),
             acp_runtimes: signal(AcpRuntimesState::default()),
             acp_runtimes_owner_host: signal(None),
             acp_runtimes_by_host: signal(BTreeMap::new()),
@@ -6293,6 +6295,17 @@ pub fn apply_chat_delta_event(
         return;
     }
 
+    if let ChatDeltaPatch::SessionTokenUsage { session_usage } = delta_patch {
+        ui.chats.session_usage.update(|map| {
+            if let Some(su) = session_usage {
+                map.insert(qualified_tid.clone(), su);
+            } else {
+                map.remove(&qualified_tid);
+            }
+        });
+        return;
+    }
+
     let (delta_clears_pending, delta_clears_stop, terminal_settlement, streaming_resumes_id) =
         match &delta_patch {
             ChatDeltaPatch::FullMessage { message } => {
@@ -6669,7 +6682,20 @@ pub fn hydrate_thread_from_cache(ui: Ui, thread_id: &str) -> bool {
     else {
         return false;
     };
+    let cached_session_usage: Option<canban_types::SessionTokenUsage> = val
+        .get("session_usage")
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let has_cached_usage = val.get("session_usage").is_some();
     let tid = thread_id.to_owned();
+    if has_cached_usage {
+        ui.chats.session_usage.update(|map| {
+            if let Some(su) = cached_session_usage {
+                map.insert(tid.clone(), su);
+            } else {
+                map.remove(&tid);
+            }
+        });
+    }
     ui.chats.threads.update(|map| {
         let entry = map.entry(tid.clone()).or_default();
         if entry.initialized {
@@ -7300,6 +7326,10 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
             Ok(val) => {
                 let incoming: Vec<ChatMessage> =
                     serde_json::from_value(val["messages"].clone()).unwrap_or_default();
+                let incoming_session_usage: Option<canban_types::SessionTokenUsage> = val
+                    .get("session_usage")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok());
+                let has_session_usage_field = val.get("session_usage").is_some();
                 let mut latest_seq = 0u64;
                 let mut confirmed_keys: Vec<String> = Vec::new();
                 let mut saw_real_assistant = false;
@@ -7313,6 +7343,15 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                         s.remove(&tid_cb);
                     });
                     let mut idle_after_turn_start = false;
+                    if has_session_usage_field {
+                        ui.chats.session_usage.update(|map| {
+                            if let Some(su) = incoming_session_usage {
+                                map.insert(tid_cb.clone(), su);
+                            } else {
+                                map.remove(&tid_cb);
+                            }
+                        });
+                    }
                     ui.chats.threads.update(|map| {
                         let entry = map.entry(tid_cb.clone()).or_default();
                         let prev_highwater = entry.highwater_sequence;

@@ -607,10 +607,23 @@ impl AppServer {
         let messages =
             db.list_chat_messages_page(&thread.id, before_sequence, after_sequence, limit)?;
         let read_cursor = db.get_chat_read(&thread.id)?;
+        let session_usage = self.active_session_token_usage_for_thread(&db, &thread.id)?;
         Ok(json!({
             "thread": thread,
             "messages": messages,
             "read_cursor": read_cursor,
+            "session_usage": session_usage,
+        }))
+    }
+
+    pub(super) fn chat_session_usage_rpc(&self, p: Value) -> Result<Value> {
+        let thread_id = crate::bots::canonical_thread_id(strp(&p, "thread_id")?);
+        let store = self.store.lock().unwrap();
+        let db = store.db();
+        let session_usage = self.active_session_token_usage_for_thread(&db, thread_id)?;
+        Ok(json!({
+            "thread_id": thread_id,
+            "session_usage": session_usage,
         }))
     }
 

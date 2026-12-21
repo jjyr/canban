@@ -5740,6 +5740,12 @@ fn thread_view_inner(
                 }
             }
             for patch in patches {
+                if matches!(
+                    patch,
+                    canban_types::ChatDeltaPatch::SessionTokenUsage { .. }
+                ) {
+                    continue;
+                }
                 if let canban_types::ChatDeltaPatch::FullMessage { message } = patch {
                     if let Some(key) = message.client_request_key.as_deref() {
                         list.retain(|m| {

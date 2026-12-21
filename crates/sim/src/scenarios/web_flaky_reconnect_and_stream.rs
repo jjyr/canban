@@ -257,6 +257,7 @@ impl StreamDeltaAccumulator {
                                     self.completed_received_at_ms = Some(received_at_ms);
                                 }
                             }
+                            ChatDeltaPatch::SessionTokenUsage { .. } => {}
                         }
                     }
                 }

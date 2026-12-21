@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 36;
+pub const CURRENT: u32 = 37;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -153,6 +153,11 @@ const STEPS: &[Migration] = &[
         version: 36,
         up: agent_runs_workspace_up,
         down: agent_runs_workspace_down,
+    },
+    Migration {
+        version: 37,
+        up: token_usage_up,
+        down: token_usage_down,
     },
 ];
 
@@ -1480,6 +1485,42 @@ fn activity_up(tx: &Transaction<'_>) -> Result<()> {
 
 fn activity_down(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("DROP TABLE IF EXISTS activity_segments;")?;
+    Ok(())
+}
+
+fn token_usage_up(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS token_usage(\
+            id INTEGER PRIMARY KEY,\
+            thread_id TEXT NOT NULL,\
+            session_id TEXT NOT NULL,\
+            message_id TEXT,\
+            project_id TEXT,\
+            card_id TEXT,\
+            bot_id TEXT,\
+            runtime TEXT NOT NULL,\
+            model TEXT NOT NULL,\
+            turn_index INTEGER NOT NULL DEFAULT 0,\
+            is_subagent INTEGER NOT NULL DEFAULT 0,\
+            status TEXT NOT NULL DEFAULT 'completed',\
+            uncached_input_tokens INTEGER NOT NULL DEFAULT 0,\
+            cached_read_tokens INTEGER NOT NULL DEFAULT 0,\
+            cached_write_tokens INTEGER NOT NULL DEFAULT 0,\
+            output_tokens INTEGER NOT NULL DEFAULT 0,\
+            thought_tokens INTEGER NOT NULL DEFAULT 0,\
+            context_used_tokens INTEGER,\
+            context_window_tokens INTEGER,\
+            created_at INTEGER NOT NULL\
+        );\
+        CREATE INDEX IF NOT EXISTS token_usage_time ON token_usage(created_at);\
+        CREATE INDEX IF NOT EXISTS token_usage_session ON token_usage(session_id, created_at);\
+        CREATE INDEX IF NOT EXISTS token_usage_thread ON token_usage(thread_id, created_at);",
+    )?;
+    Ok(())
+}
+
+fn token_usage_down(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("DROP TABLE IF EXISTS token_usage;")?;
     Ok(())
 }
 

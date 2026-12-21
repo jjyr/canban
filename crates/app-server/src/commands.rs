@@ -461,6 +461,7 @@ impl AppServer {
             "insights.events" => self.insights_events(&p),
             "insights.activity" => self.insights_activity(&p),
             "insights.activity_buckets" => self.insights_activity_buckets(&p),
+            "insights.token_usage" => self.insights_token_usage(&p),
             "execution.get" => {
                 let s = self.snapshot()?;
                 if let Some(tid) = p["terminal_id"].as_str().filter(|v| !v.is_empty()) {
@@ -1622,6 +1623,7 @@ impl AppServer {
             "chat.thread.delete" => self.chat_thread_delete_rpc(p),
             "chat.threads.list" => self.chat_threads_list_rpc(p),
             "chat.messages.list" => self.chat_messages_list_rpc(p),
+            "chat.session_usage" => self.chat_session_usage_rpc(p),
             "chat.send" => self.chat_send_rpc(p),
             "chat.steer" => self.chat_steer_rpc(p),
             "chat.cancel" => self.chat_cancel_rpc(p),

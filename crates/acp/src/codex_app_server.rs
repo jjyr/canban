@@ -16,6 +16,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use canban_chat::TokenUsage;
 use serde_json::{Map, Value, json};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -99,6 +100,7 @@ where
     pending: Arc<Mutex<PendingMap>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
     root_thread_id: Arc<Mutex<Option<String>>>,
+    resumed_threads: Arc<Mutex<BTreeSet<String>>>,
     state: Mutex<CodexSessionState>,
     event_tx: mpsc::Sender<AcpEvent>,
     event_rx: Mutex<mpsc::Receiver<AcpEvent>>,
@@ -142,6 +144,7 @@ where
         let pending = Arc::new(Mutex::new(PendingMap::new()));
         let active_turn = Arc::new(Mutex::new(None));
         let root_thread_id = Arc::new(Mutex::new(None));
+        let resumed_threads = Arc::new(Mutex::new(BTreeSet::new()));
 
         let writer_pending = Arc::clone(&pending);
         let writer_active_turn = Arc::clone(&active_turn);
@@ -155,6 +158,7 @@ where
         let reader_pending = Arc::clone(&pending);
         let reader_active_turn = Arc::clone(&active_turn);
         let reader_root_thread = Arc::clone(&root_thread_id);
+        let reader_resumed_threads = Arc::clone(&resumed_threads);
         let reader_outbound = outbound_tx.clone();
         let reader_event_tx = event_tx.clone();
         let reader_task = tokio::spawn(run_reader(
@@ -162,6 +166,7 @@ where
             reader_pending,
             reader_active_turn,
             reader_root_thread,
+            reader_resumed_threads,
             reader_outbound,
             reader_event_tx,
         ));
@@ -172,6 +177,7 @@ where
             pending,
             active_turn,
             root_thread_id,
+            resumed_threads,
             state: Mutex::new(CodexSessionState::default()),
             event_tx,
             event_rx: Mutex::new(event_rx),
@@ -404,6 +410,7 @@ where
         let value = self.request("thread/resume", Value::Object(req)).await?;
         let thread_id = extract_thread_id(&value).unwrap_or(requested_id);
         *self.root_thread_id.lock().await = Some(thread_id.clone());
+        self.resumed_threads.lock().await.insert(thread_id.clone());
         self.refresh_available_commands(&thread_id, &cwd).await;
         Ok(AcpSessionLoadResult {
             session_id: thread_id,
@@ -625,7 +632,7 @@ where
         {
             let mut active = self.active_turn.lock().await;
             if let Some(current) = active.take() {
-                let _ = current.done_tx.send(build_turn_result(&start_val));
+                let _ = current.done_tx.send(build_turn_result(&start_val, None));
             }
         }
 
@@ -1440,7 +1447,10 @@ fn extract_turn_id(val: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn build_turn_result(params: &Value) -> Result<AcpSessionPromptResult> {
+fn build_turn_result(
+    params: &Value,
+    turn_usage_delta: Option<TokenUsage>,
+) -> Result<AcpSessionPromptResult> {
     let turn = params.get("turn").unwrap_or(params);
     let status = turn
         .get("status")
@@ -1462,7 +1472,9 @@ fn build_turn_result(params: &Value) -> Result<AcpSessionPromptResult> {
         "interrupted" | "cancelled" => "cancelled".to_owned(),
         other => other.to_owned(),
     };
-    let usage = turn.get("usage").or_else(|| params.get("usage")).cloned();
+    let usage = turn_usage_delta
+        .map(|u| crate::token_usage::encode_canonical_token_usage(&u))
+        .or_else(|| turn.get("usage").or_else(|| params.get("usage")).cloned());
     Ok(AcpSessionPromptResult {
         stop_reason,
         usage,
@@ -1507,6 +1519,8 @@ struct ReaderState {
     streamed_text_items: BTreeSet<String>,
     known_child_threads: BTreeSet<String>,
     pending_spawns: BTreeMap<String, PendingSpawnMeta>,
+    committed_thread_usage: BTreeMap<String, TokenUsage>,
+    latest_thread_usage: BTreeMap<String, TokenUsage>,
 }
 
 impl ReaderState {
@@ -1527,6 +1541,53 @@ impl ReaderState {
             let _ = self.pending_spawns.pop_first();
         }
         self.pending_spawns.insert(item_id, meta);
+    }
+
+    fn record_thread_token_usage(
+        &mut self,
+        thread_id: &str,
+        total: TokenUsage,
+        last: TokenUsage,
+        was_resumed: bool,
+    ) -> TokenUsage {
+        let cap = MAX_KNOWN_CHILD_THREADS + 4;
+        if !self.committed_thread_usage.contains_key(thread_id) {
+            if self.committed_thread_usage.len() >= cap {
+                let _ = self.committed_thread_usage.pop_first();
+            }
+            let baseline = if was_resumed {
+                total.saturating_sub(&last)
+            } else {
+                TokenUsage::default()
+            };
+            self.committed_thread_usage
+                .insert(thread_id.to_owned(), baseline);
+        }
+        if !self.latest_thread_usage.contains_key(thread_id)
+            && self.latest_thread_usage.len() >= cap
+        {
+            let _ = self.latest_thread_usage.pop_first();
+        }
+        self.latest_thread_usage.insert(thread_id.to_owned(), total);
+        let base = self
+            .committed_thread_usage
+            .get(thread_id)
+            .copied()
+            .unwrap_or_default();
+        total.saturating_sub(&base)
+    }
+
+    fn commit_turn_usage(&mut self, thread_id: &str) -> Option<TokenUsage> {
+        let latest = self.latest_thread_usage.get(thread_id).copied()?;
+        let base = self
+            .committed_thread_usage
+            .get(thread_id)
+            .copied()
+            .unwrap_or_default();
+        let delta = latest.saturating_sub(&base);
+        self.committed_thread_usage
+            .insert(thread_id.to_owned(), latest);
+        (!delta.is_empty()).then_some(delta)
     }
 }
 
@@ -1559,6 +1620,7 @@ async fn run_reader<R: AsyncRead + Unpin + Send + 'static>(
     pending: Arc<Mutex<PendingMap>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
     root_thread_id: Arc<Mutex<Option<String>>>,
+    resumed_threads: Arc<Mutex<BTreeSet<String>>>,
     outbound_tx: mpsc::Sender<Vec<u8>>,
     event_tx: mpsc::Sender<AcpEvent>,
 ) {
@@ -1576,6 +1638,7 @@ async fn run_reader<R: AsyncRead + Unpin + Send + 'static>(
                         &pending,
                         &active_turn,
                         &root_thread_id,
+                        &resumed_threads,
                         &outbound_tx,
                         &event_tx,
                         &mut reader_state,
@@ -1604,6 +1667,7 @@ async fn run_reader<R: AsyncRead + Unpin + Send + 'static>(
                         &pending,
                         &active_turn,
                         &root_thread_id,
+                        &resumed_threads,
                         &outbound_tx,
                         &event_tx,
                         &mut reader_state,
@@ -1625,11 +1689,13 @@ async fn run_reader<R: AsyncRead + Unpin + Send + 'static>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_raw_line(
     raw_bytes: &[u8],
     pending: &Arc<Mutex<PendingMap>>,
     active_turn: &Arc<Mutex<Option<ActiveTurn>>>,
     root_thread_id: &Arc<Mutex<Option<String>>>,
+    resumed_threads: &Arc<Mutex<BTreeSet<String>>>,
     outbound_tx: &mpsc::Sender<Vec<u8>>,
     event_tx: &mpsc::Sender<AcpEvent>,
     reader_state: &mut ReaderState,
@@ -1731,9 +1797,121 @@ async fn handle_raw_line(
                 if matches_active {
                     reader_state.streamed_text_items.clear();
                     reader_state.pending_spawns.clear();
-                    let turn_result = build_turn_result(&params);
+                    let usage_tid = completed_thread_id
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| guard.as_ref().map(|c| c.thread_id.clone()))
+                        .unwrap_or_default();
+                    let turn_delta = if usage_tid.is_empty() {
+                        None
+                    } else {
+                        reader_state.commit_turn_usage(&usage_tid)
+                    };
+                    let turn_result = build_turn_result(&params, turn_delta);
                     if let Some(current) = guard.take() {
                         let _ = current.done_tx.send(turn_result);
+                    }
+                } else {
+                    drop(guard);
+                    let root_tid = root_thread_id.lock().await.clone();
+                    if let Some(ctid) = completed_thread_id.filter(|s| !s.is_empty()) {
+                        let is_child = reader_state.known_child_threads.contains(ctid)
+                            || root_tid
+                                .as_deref()
+                                .is_some_and(|root| !root.is_empty() && root != ctid);
+                        if is_child && let Some(child_delta) = reader_state.commit_turn_usage(ctid)
+                        {
+                            let status = params
+                                .get("turn")
+                                .and_then(|t| t.get("status"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("completed");
+                            let upd = AcpSessionUpdateParams {
+                                session_id: root_tid.unwrap_or_else(|| ctid.to_owned()),
+                                update: json!({
+                                    "sessionUpdate": "usage_update",
+                                    "isSubagent": true,
+                                    "agentThreadId": ctid,
+                                    "final": true,
+                                    "status": status,
+                                    "_meta": {
+                                        "canban": {
+                                            "turnUsage": crate::token_usage::encode_canonical_token_usage(&child_delta),
+                                        }
+                                    }
+                                }),
+                                meta: None,
+                            };
+                            emit_reader_event(event_tx, active_turn, AcpEvent::SessionUpdate(upd))
+                                .await;
+                        }
+                    }
+                }
+                return;
+            }
+            if method == "thread/tokenUsage/updated" {
+                let tid = params
+                    .get("threadId")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !tid.is_empty()
+                    && let Some(token_usage) = params.get("tokenUsage")
+                {
+                    let total = token_usage
+                        .get("total")
+                        .and_then(|v| {
+                            crate::token_usage::parse_wire_token_usage(
+                                v,
+                                crate::launch::AcpBackendKind::Codex,
+                            )
+                        })
+                        .unwrap_or_default();
+                    let last = token_usage
+                        .get("last")
+                        .and_then(|v| {
+                            crate::token_usage::parse_wire_token_usage(
+                                v,
+                                crate::launch::AcpBackendKind::Codex,
+                            )
+                        })
+                        .unwrap_or_default();
+                    if !total.is_empty() || !last.is_empty() {
+                        let was_resumed = resumed_threads.lock().await.remove(tid);
+                        let turn_delta =
+                            reader_state.record_thread_token_usage(tid, total, last, was_resumed);
+                        let root_tid = root_thread_id.lock().await.clone();
+                        let is_child = reader_state.known_child_threads.contains(tid)
+                            || root_tid
+                                .as_deref()
+                                .is_some_and(|root| !root.is_empty() && root != tid);
+                        if !is_child {
+                            let window = token_usage
+                                .get("modelContextWindow")
+                                .and_then(Value::as_u64)
+                                .filter(|&w| w > 0);
+                            let mut upd = json!({
+                                "sessionUpdate": "usage_update",
+                                "used": last.total_tokens(),
+                                "_meta": {
+                                    "canban": {
+                                        "turnUsage": crate::token_usage::encode_canonical_token_usage(&turn_delta),
+                                    }
+                                }
+                            });
+                            if let Some(size) = window {
+                                upd["size"] = json!(size);
+                            }
+                            emit_reader_event(
+                                event_tx,
+                                active_turn,
+                                AcpEvent::SessionUpdate(AcpSessionUpdateParams {
+                                    session_id: tid.to_owned(),
+                                    update: upd,
+                                    meta: None,
+                                }),
+                            )
+                            .await;
+                        }
                     }
                 }
                 return;

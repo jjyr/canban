@@ -2,7 +2,7 @@
 
 Status: active contract (reconciled 2026-12-10).
 
-Insights is a streamlined multi-day cockpit (`14D` default, `30D`, `90D`) focused on three visual sections: **Projects**, **Machines**, and **Agents**. It combines personal active dwell time (`Me`), Agent working duration (`Agent`), and task throughput across local and connected remote hosts without cluttering the screen with legacy 1D hourly swimlanes or redundant summary tables.
+Insights is a streamlined multi-day cockpit (`14D` default, `30D`, `90D`) focused on four visual sections: **Projects**, **Machines**, **Agents**, and **Token Usage**. It combines personal active dwell time (`Me`), Agent working duration (`Agent`), task throughput, and token/prompt-cache efficiency across local and connected remote hosts without cluttering the screen with legacy 1D hourly swimlanes or redundant summary tables.
 
 ## Periods, scope, and chrome controls
 
@@ -31,13 +31,18 @@ Insights is a streamlined multi-day cockpit (`14D` default, `30D`, `90D`) focuse
 3. **Agents**:
    - Header with count and a **`Profile` | `Model`** grouping toggle.
    - Descending horizontal bar ranking showing each Profile or Model's working duration, share percentage, task count, card count, and average time per task in row tooltips.
+4. **Token Usage**:
+   - Header showing aggregate token-weighted prompt cache hit percentage (`Cache <pct>%`) alongside total input and output volume, plus a **`Model` | `Runtime`** grouping toggle.
+   - Daily combo chart pairing stacked input bars (cached vs uncached) with a `Cache %` polyline and day-level breakdown tooltips.
+   - Descending ranking (sorted by total input volume) showing each Model or Runtime's cache hit bar (`0–100%`), cache percentage, input volume, and output volume, with full breakdowns in row tooltips.
 
-## Time and Agent activity collection
+## Time, Agent activity, and Token Usage collection
 
 - **Personal dwell (`Me`)**: `crates/ui/src/activity.rs` tracks page, Card, and Workbench focus transitions via `DwellMachine` (`Card`, `Terminal`, `Other` lanes) and checks macOS `CGEventSourceSecondsSinceLastEventType` on the existing 60-second `utility_clock` interval (zero extra background timers, zero keystroke/pointer hooks, and zero cross-application focus sampling). Activity enforces a 300-second idle cutoff (with 60-second clock grace), drops segments shorter than 5 seconds, checkpoints every 5 minutes, caps in-memory pending segments at 500, and flushes closed/checkpointed segments asynchronously to the local host via `activity.record`, incrementing `ui.activity_flush_seq` on successful flushes so Insights updates automatically.
-- **Agent working duration (`Agent`)**: `crates/app-server/src/observation.rs` and `activity.rs` derive Agent work directly from Robot (ACP) / runtime state transitions (`working`, minimum 2 seconds). Completed intervals flush during runtime `tick()` and server shutdown; live open `working` intervals are merged on query.
-- **Storage, RPCs, and multi-host merging**: Segments persist in SQLite table `activity_segments` without foreign keys (so deleted Cards/Projects keep historical durations) and prune automatically after 400 days alongside event pruning. `activity.record` routes strictly to the local host, while `insights.activity` (`<= 8` days, boundary-clipped + live open intervals) and `insights.activity_buckets` (`<= 400` boundaries) query all connected hosts and merge local dwell with per-host Agent activity.
-- **Intentional omissions & scope**: Commit counts and token/cost usage statistics are intentionally omitted. Dwell records active Canban window focus and does not track time spent in external tools.
+- **Agent working duration (`Agent`)**: `crates/app-server/src/observation.rs` and `activity.rs` derive Agent work directly from Robot / runtime state transitions (`working`, minimum 2 seconds). Completed intervals flush during runtime `tick()` and server shutdown; live open `working` intervals are merged on query.
+- **Token Usage & Prompt Cache**: Per-turn `TokenUsage` (`uncached_input_tokens`, `cached_read_tokens`, `cached_write_tokens`, `output_tokens`, `thought_tokens`) and `ContextUsage` (`used_tokens`, `window_tokens`) are normalized at the agent transport boundary, persisted in SQLite table `token_usage` without foreign keys (400-day retention alongside `activity_segments`), streamed live to the active Chats composer footer via `ChatDeltaPatch::SessionTokenUsage`, and aggregated across connected hosts via `insights.token_usage`.
+- **Storage, RPCs, and multi-host merging**: Segments persist in SQLite table `activity_segments` without foreign keys (so deleted Cards/Projects keep historical durations) and prune automatically after 400 days alongside event pruning. `activity.record` routes strictly to the local host, while `insights.activity` (`<= 8` days, boundary-clipped + live open intervals), `insights.activity_buckets` (`<= 400` boundaries), and `insights.token_usage` (`<= 400` boundaries) query all connected hosts and merge results deterministically.
+- **Intentional omissions & scope**: Commit counts and billing/pricing estimates are intentionally omitted. Dwell records active Canban window focus and does not track time spent in external tools.
 
 ## Verification
 

@@ -538,6 +538,14 @@ fn is_transient_storage_error(err: &anyhow::Error) -> bool {
         || lower.contains("disk i/o error")
 }
 
+/// Identifies transient server-side per-thread turn overlap when replaying a queued `chat.send`
+/// against a thread that momentarily has an active turn settling.
+fn is_transient_busy_error(err: &anyhow::Error) -> bool {
+    let lower = format!("{err:#}").to_ascii_lowercase();
+    lower.contains("already has an active acp turn")
+        || lower.contains("concurrent turn stole steer slot")
+}
+
 /// Pure bounded exponential backoff (100ms..=2000ms) for deferred outbox retries after
 /// transient server storage errors.
 fn transient_storage_retry_delay_ms(attempts: u32) -> u64 {
@@ -5563,7 +5571,8 @@ impl MultiHostClient {
                 Ok(_) => (false, false, None),
                 Err(err) => {
                     let mut conn = is_connection_error(err);
-                    let mut transient_storage = !conn && is_transient_storage_error(err);
+                    let mut transient_storage =
+                        !conn && (is_transient_storage_error(err) || is_transient_busy_error(err));
                     let msg = format!("{err:#}");
                     let need_refresh =
                         !conn && !transient_storage && needs_snapshot_refresh_on_error(&msg);

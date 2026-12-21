@@ -103,21 +103,26 @@ fn merge_prompt_usage(acc: Option<Value>, next: Option<Value>) -> Option<Value> 
     match (acc, next) {
         (Some(Value::Object(mut a)), Some(Value::Object(b))) => {
             for (k, v) in b {
-                match (a.get(&k), &v) {
-                    (Some(Value::Number(an)), Value::Number(bn)) => {
-                        if let (Some(au), Some(bu)) = (an.as_u64(), bn.as_u64()) {
-                            a.insert(k, json!(au.saturating_add(bu)));
-                        } else if let (Some(ai), Some(bi)) = (an.as_i64(), bn.as_i64()) {
-                            a.insert(k, json!(ai.saturating_add(bi)));
-                        } else if let (Some(af), Some(bf)) = (an.as_f64(), bn.as_f64()) {
-                            a.insert(k, json!(af + bf));
-                        } else {
+                if crate::token_usage::is_additive_usage_key(&k) {
+                    match (a.get(&k), &v) {
+                        (Some(Value::Number(an)), Value::Number(bn)) => {
+                            if let (Some(au), Some(bu)) = (an.as_u64(), bn.as_u64()) {
+                                a.insert(k, json!(au.saturating_add(bu)));
+                            } else if let (Some(ai), Some(bi)) = (an.as_i64(), bn.as_i64()) {
+                                a.insert(k, json!(ai.saturating_add(bi)));
+                            } else if let (Some(af), Some(bf)) = (an.as_f64(), bn.as_f64()) {
+                                a.insert(k, json!(af + bf));
+                            } else {
+                                a.insert(k, v);
+                            }
+                        }
+                        _ => {
                             a.insert(k, v);
                         }
                     }
-                    _ => {
-                        a.insert(k, v);
-                    }
+                } else {
+                    // Non-additive fields (e.g. context window size, latest occupancy) replace.
+                    a.insert(k, v);
                 }
             }
             Some(Value::Object(a))

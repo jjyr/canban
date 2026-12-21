@@ -309,6 +309,13 @@ impl AcpSessionPromptResult {
     pub fn parsed_stop_reason(&self) -> AcpStopReason {
         AcpStopReason::from_wire(&self.stop_reason)
     }
+
+    /// Parses the wire `usage` payload into a canonical [`canban_chat::TokenUsage`].
+    pub fn token_usage(&self, backend: AcpBackendKind) -> Option<canban_chat::TokenUsage> {
+        self.usage
+            .as_ref()
+            .and_then(|raw| crate::token_usage::parse_wire_token_usage(raw, backend))
+    }
 }
 
 /// Parameters for ACP `session/cancel` notification.

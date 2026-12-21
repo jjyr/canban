@@ -984,6 +984,13 @@ impl ReadCache {
                         applied = true;
                     }
                 }
+                ChatDeltaPatch::SessionTokenUsage { session_usage } => {
+                    page["session_usage"] = match session_usage {
+                        Some(su) => serde_json::to_value(su)?,
+                        None => serde_json::Value::Null,
+                    };
+                    applied = true;
+                }
                 other => {
                     let target_is_terminal = messages
                         .iter()
@@ -1079,6 +1086,13 @@ impl ReadCache {
                         merge_chat_message(&mut messages, full_msg);
                         applied = true;
                     }
+                }
+                ChatDeltaPatch::SessionTokenUsage { session_usage } => {
+                    page["session_usage"] = match session_usage {
+                        Some(su) => serde_json::to_value(su)?,
+                        None => serde_json::Value::Null,
+                    };
+                    applied = true;
                 }
                 other => {
                     let target_is_terminal = messages

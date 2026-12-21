@@ -2,11 +2,13 @@ mod chat_cache;
 mod client_queue;
 mod compaction;
 mod orchestration;
+mod token_usage;
 
 pub use chat_cache::*;
 pub use client_queue::*;
 pub use compaction::*;
 pub use orchestration::*;
+pub use token_usage::*;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -814,6 +816,10 @@ pub enum ChatDeltaPatch {
     FullMessage {
         message: ChatMessage,
     },
+    SessionTokenUsage {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_usage: Option<SessionTokenUsage>,
+    },
 }
 
 impl ChatDeltaPatch {
@@ -824,6 +830,7 @@ impl ChatDeltaPatch {
             | Self::AppendThinking { message_id, .. }
             | Self::UpsertPart { message_id, .. } => message_id.as_str(),
             Self::FullMessage { message } => message.id.as_str(),
+            Self::SessionTokenUsage { .. } => "",
         }
     }
 
@@ -906,6 +913,7 @@ impl ChatDeltaPatch {
                     false
                 }
             }
+            Self::SessionTokenUsage { .. } => true,
         }
     }
 }

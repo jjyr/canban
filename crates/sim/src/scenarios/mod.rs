@@ -36,6 +36,7 @@ pub mod sessions_and_adoption;
 mod standalone_git;
 pub mod subagent_swarm_ui;
 mod terminal_reading;
+pub mod token_usage;
 pub mod transport_auth;
 mod ui_hover_stability;
 pub mod ui_perf_async;
@@ -105,6 +106,7 @@ pub enum Scenario {
     ChannelMultiplatformAndAcpMode,
     CodexSubagent,
     SubagentSwarmUi,
+    TokenUsage,
     WorkbenchAnnotations,
     Chaos,
 }
@@ -151,6 +153,7 @@ impl Scenario {
         Scenario::ChannelMultiplatformAndAcpMode,
         Scenario::CodexSubagent,
         Scenario::SubagentSwarmUi,
+        Scenario::TokenUsage,
         Scenario::WorkbenchAnnotations,
     ];
 
@@ -197,6 +200,7 @@ impl Scenario {
             Scenario::ChannelMultiplatformAndAcpMode => "channel_multiplatform_and_acp_mode",
             Scenario::CodexSubagent => "codex_subagent",
             Scenario::SubagentSwarmUi => "subagent_swarm_ui",
+            Scenario::TokenUsage => "token_usage",
             Scenario::WorkbenchAnnotations => "workbench_annotations",
             Scenario::Chaos => "chaos",
         }
@@ -277,6 +281,7 @@ impl Scenario {
             }
             "codex_subagent" | "codex" => Ok(Scenario::CodexSubagent),
             "subagent_swarm_ui" | "orchestration_ui" => Ok(Scenario::SubagentSwarmUi),
+            "token_usage" | "tokens" | "cache_usage" => Ok(Scenario::TokenUsage),
             "workbench_annotations" | "annotations" => Ok(Scenario::WorkbenchAnnotations),
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => bail!(
@@ -329,6 +334,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::ChannelMultiplatformAndAcpMode => channel_multiplatform_and_acp_mode::run(seed),
         Scenario::CodexSubagent => codex_subagent::run(seed),
         Scenario::SubagentSwarmUi => subagent_swarm_ui::run(seed),
+        Scenario::TokenUsage => token_usage::run(seed),
         Scenario::WorkbenchAnnotations => workbench_annotations::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }

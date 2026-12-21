@@ -263,6 +263,7 @@ pub(super) fn pump_at_with_prune_state(
                 now_ms,
             )?;
             let _ = db.prune_activity_segments(ACTIVITY_RETENTION_MS, now_ms)?;
+            let _ = db.prune_token_usage(ACTIVITY_RETENTION_MS, now_ms)?;
         }
     }
     Ok(())

@@ -584,4 +584,161 @@ impl AppServer {
         }
         Ok(json!({ "buckets": buckets }))
     }
+
+    pub(super) fn insights_token_usage(&self, p: &Value) -> Result<Value> {
+        let raw_bounds = p
+            .get("boundaries")
+            .and_then(Value::as_array)
+            .context("boundaries array is required")?;
+        ensure!(
+            (2..=MAX_BUCKET_BOUNDARIES).contains(&raw_bounds.len()),
+            "boundaries must contain between 2 and {MAX_BUCKET_BOUNDARIES} timestamps"
+        );
+        let mut boundaries = Vec::with_capacity(raw_bounds.len());
+        for b in raw_bounds {
+            let ms = b.as_u64().context("boundaries entries must be integers")?;
+            if let Some(&prev) = boundaries.last() {
+                ensure!(ms > prev, "boundaries must be strictly increasing");
+            }
+            boundaries.push(ms);
+        }
+        let project_raw = opt_id(p, "project_id")?;
+        let first = boundaries[0];
+        let last = *boundaries.last().unwrap();
+
+        #[derive(Clone, Default)]
+        struct UsageAccum {
+            usage: canban_types::TokenUsage,
+            turns: u64,
+        }
+        impl UsageAccum {
+            fn add(&mut self, u: &canban_types::TokenUsage) {
+                self.usage.add_assign(u);
+                self.turns = self.turns.saturating_add(1);
+            }
+        }
+
+        let mut totals = UsageAccum::default();
+        let mut buckets: Vec<UsageAccum> = vec![UsageAccum::default(); boundaries.len() - 1];
+        let mut by_model: HashMap<(String, String), UsageAccum> = HashMap::new();
+        let mut by_runtime: HashMap<String, UsageAccum> = HashMap::new();
+
+        let history_start = {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            let project = project_raw
+                .as_deref()
+                .map(|pid| super::resolve_project_id(db, pid).unwrap_or_else(|_| pid.to_owned()));
+            db.for_each_token_usage(first, last, project.as_deref(), |sample| {
+                let idx = boundaries.partition_point(|&b| b <= sample.created_at);
+                if idx == 0 || idx >= boundaries.len() {
+                    return Ok(());
+                }
+                let bucket_idx = idx - 1;
+                totals.add(&sample.usage);
+                buckets[bucket_idx].add(&sample.usage);
+                let runtime_key = if sample.runtime.trim().is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    sample.runtime.trim().to_owned()
+                };
+                let model_key = if sample.model.trim().is_empty() {
+                    runtime_key.clone()
+                } else {
+                    sample.model.trim().to_owned()
+                };
+                by_model
+                    .entry((model_key, runtime_key.clone()))
+                    .or_default()
+                    .add(&sample.usage);
+                by_runtime
+                    .entry(runtime_key)
+                    .or_default()
+                    .add(&sample.usage);
+                Ok(())
+            })?;
+            db.oldest_token_usage_ms(project.as_deref())?
+        };
+
+        let mut model_rows: Vec<((String, String), UsageAccum)> = by_model.into_iter().collect();
+        model_rows.sort_by(|a, b| {
+            b.1.usage
+                .total_input_tokens()
+                .cmp(&a.1.usage.total_input_tokens())
+                .then_with(|| b.1.usage.output_tokens.cmp(&a.1.usage.output_tokens))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut runtime_rows: Vec<(String, UsageAccum)> = by_runtime.into_iter().collect();
+        runtime_rows.sort_by(|a, b| {
+            b.1.usage
+                .total_input_tokens()
+                .cmp(&a.1.usage.total_input_tokens())
+                .then_with(|| b.1.usage.output_tokens.cmp(&a.1.usage.output_tokens))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let buckets_json: Vec<Value> = boundaries
+            .windows(2)
+            .zip(buckets)
+            .map(|(w, acc)| {
+                json!({
+                    "start_ms": w[0],
+                    "end_ms": w[1],
+                    "uncached_input_tokens": acc.usage.uncached_input_tokens,
+                    "cached_read_tokens": acc.usage.cached_read_tokens,
+                    "cached_write_tokens": acc.usage.cached_write_tokens,
+                    "output_tokens": acc.usage.output_tokens,
+                    "thought_tokens": acc.usage.thought_tokens,
+                    "turns": acc.turns,
+                })
+            })
+            .collect();
+
+        let by_model_json: Vec<Value> = model_rows
+            .into_iter()
+            .map(|((model, runtime), acc)| {
+                json!({
+                    "model": model,
+                    "runtime": runtime,
+                    "uncached_input_tokens": acc.usage.uncached_input_tokens,
+                    "cached_read_tokens": acc.usage.cached_read_tokens,
+                    "cached_write_tokens": acc.usage.cached_write_tokens,
+                    "output_tokens": acc.usage.output_tokens,
+                    "thought_tokens": acc.usage.thought_tokens,
+                    "turns": acc.turns,
+                })
+            })
+            .collect();
+
+        let by_runtime_json: Vec<Value> = runtime_rows
+            .into_iter()
+            .map(|(runtime, acc)| {
+                json!({
+                    "runtime": runtime,
+                    "uncached_input_tokens": acc.usage.uncached_input_tokens,
+                    "cached_read_tokens": acc.usage.cached_read_tokens,
+                    "cached_write_tokens": acc.usage.cached_write_tokens,
+                    "output_tokens": acc.usage.output_tokens,
+                    "thought_tokens": acc.usage.thought_tokens,
+                    "turns": acc.turns,
+                })
+            })
+            .collect();
+
+        Ok(json!({
+            "totals": {
+                "uncached_input_tokens": totals.usage.uncached_input_tokens,
+                "cached_read_tokens": totals.usage.cached_read_tokens,
+                "cached_write_tokens": totals.usage.cached_write_tokens,
+                "output_tokens": totals.usage.output_tokens,
+                "thought_tokens": totals.usage.thought_tokens,
+                "turns": totals.turns,
+            },
+            "buckets": buckets_json,
+            "by_model": by_model_json,
+            "by_runtime": by_runtime_json,
+            "history_start": history_start,
+        }))
+    }
 }

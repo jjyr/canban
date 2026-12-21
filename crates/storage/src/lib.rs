@@ -3,6 +3,7 @@ pub mod channels;
 pub mod env;
 pub mod migrations;
 pub mod orchestration;
+pub mod token_usage;
 pub mod vault;
 pub mod web_push;
 pub mod web_sessions;

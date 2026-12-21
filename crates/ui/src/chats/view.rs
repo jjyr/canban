@@ -6028,6 +6028,11 @@ fn composer(ui: Ui) -> impl IntoElement {
         state::attach_pasted_and_paths(ui, files, parse_file_uris(&uris));
     });
 
+    let session_usage = computed(move || {
+        let tid = ui.chats.selected_thread.get();
+        ui.chats.session_usage.with(|m| m.get(&tid).cloned())
+    });
+
     let scope_project = computed(move || {
         let tid = ui.chats.selected_thread.get();
         ui.snapshot
@@ -6544,12 +6549,16 @@ fn composer(ui: Ui) -> impl IntoElement {
                         )
                         .child(dynamic(move || {
                             let fm = footer_model.get();
+                            let su = session_usage.get();
                             let mut right = view()
                                 .min_h(px(28.))
                                 .flex_row()
                                 .items_center()
-                                .gap_1p5()
+                                .gap_2()
                                 .flex_shrink_0();
+                            if let Some(usage) = su.filter(|u| !u.is_empty()) {
+                                right = right.child(render_session_token_usage(usage));
+                            }
                             if !fm.bot_enabled {
                                 right = right.child(status("Disabled", Tone::Neutral));
                                 if let Some(bid) = fm.bot_id.clone() {
@@ -6620,6 +6629,120 @@ fn composer(ui: Ui) -> impl IntoElement {
                             .child(notice(move || reference_error.get(), Tone::Attention))
                     },
                 )),
+        )
+}
+
+fn format_tokens_compact(n: u64) -> String {
+    if n >= 1_000_000 {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
+    } else if n >= 100_000 {
+        format!("{}k", (n + 500) / 1_000)
+    } else if n >= 1_000 {
+        format!("{:.1}k", n as f64 / 1_000.0)
+    } else {
+        n.to_string()
+    }
+}
+
+fn render_session_token_usage(summary: canban_types::SessionTokenUsage) -> View {
+    let mut inline_parts: Vec<String> = Vec::with_capacity(2);
+    if let Some(ctx) = summary.context.filter(|c| !c.is_empty()) {
+        if let Some(win) = ctx.window_tokens.filter(|&w| w > 0) {
+            inline_parts.push(format!(
+                "{}/{}",
+                format_tokens_compact(ctx.used_tokens),
+                format_tokens_compact(win)
+            ));
+        } else {
+            inline_parts.push(format_tokens_compact(ctx.used_tokens));
+        }
+    }
+    if let Some(ratio) = summary.usage.cache_hit_ratio() {
+        inline_parts.push(format!("Cache {:.0}%", ratio * 100.0));
+    }
+    let inline_text = if inline_parts.is_empty() {
+        format!(
+            "{} tok",
+            format_tokens_compact(summary.usage.total_tokens())
+        )
+    } else {
+        inline_parts.join(" · ")
+    };
+
+    let mut tip_lines: Vec<String> = Vec::new();
+    if let Some(ctx) = summary.context.filter(|c| !c.is_empty()) {
+        if let Some(win) = ctx.window_tokens.filter(|&w| w > 0) {
+            let pct = ctx.utilization_ratio().unwrap_or(0.0) * 100.0;
+            tip_lines.push(format!(
+                "Context {} / {} ({:.0}%)",
+                format_tokens_compact(ctx.used_tokens),
+                format_tokens_compact(win),
+                pct
+            ));
+        } else {
+            tip_lines.push(format!(
+                "Context {}",
+                format_tokens_compact(ctx.used_tokens)
+            ));
+        }
+    }
+    let total_in = summary.usage.total_input_tokens();
+    if let Some(ratio) = summary.usage.cache_hit_ratio() {
+        tip_lines.push(format!("Cache hit {:.1}%", ratio * 100.0));
+    }
+    if total_in > 0 {
+        let mut detail = format!(
+            "Input {} (Cached {} · Uncached {}",
+            format_tokens_compact(total_in),
+            format_tokens_compact(summary.usage.cached_read_tokens),
+            format_tokens_compact(summary.usage.uncached_input_tokens),
+        );
+        if summary.usage.cached_write_tokens > 0 {
+            detail.push_str(&format!(
+                " · Write {}",
+                format_tokens_compact(summary.usage.cached_write_tokens)
+            ));
+        }
+        detail.push(')');
+        tip_lines.push(detail);
+    }
+    if summary.usage.output_tokens > 0 {
+        if summary.usage.thought_tokens > 0 {
+            tip_lines.push(format!(
+                "Output {} (Thought {})",
+                format_tokens_compact(summary.usage.output_tokens),
+                format_tokens_compact(summary.usage.thought_tokens),
+            ));
+        } else {
+            tip_lines.push(format!(
+                "Output {}",
+                format_tokens_compact(summary.usage.output_tokens)
+            ));
+        }
+    }
+    if summary.turns > 0 {
+        tip_lines.push(format!(
+            "{} {}",
+            summary.turns,
+            if summary.turns == 1 { "turn" } else { "turns" }
+        ));
+    }
+    let tip = tip_lines.join("\n");
+
+    view()
+        .flex_row()
+        .items_center()
+        .px_1p5()
+        .py_0p5()
+        .rounded(px(5.))
+        .hover(|s| s.bg(INSET))
+        .tooltip(hint_tooltip(tip).placement(Placement::Top))
+        .child(
+            text(inline_text)
+                .font_family(MONO_FONT)
+                .tabular_nums()
+                .text_size(px(11.))
+                .text_color(MUTED),
         )
 }
 

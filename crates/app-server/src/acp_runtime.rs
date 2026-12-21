@@ -1177,6 +1177,12 @@ impl Drop for ActiveTurnGuard {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+struct LiveTokenUsageState {
+    latest_context: Option<canban_types::ContextUsage>,
+    latest_turn_hint: Option<canban_types::TokenUsage>,
+}
+
 /// Per-`AppServer` ACP runtime state (zero process-global mutable statics).
 pub struct AcpRuntime {
     transport: RwLock<Arc<dyn AgentTransport>>,
@@ -1197,6 +1203,7 @@ pub struct AcpRuntime {
     active_turns: Mutex<BTreeMap<String, ActiveTurnContext>>,
     thread_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     folded_swarm_tool_calls: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
+    token_usage_state: Mutex<BTreeMap<String, LiveTokenUsageState>>,
 }
 
 impl AcpRuntime {
@@ -1220,6 +1227,7 @@ impl AcpRuntime {
             active_turns: Mutex::new(BTreeMap::new()),
             thread_locks: Mutex::new(BTreeMap::new()),
             folded_swarm_tool_calls: Mutex::new(BTreeMap::new()),
+            token_usage_state: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1588,6 +1596,7 @@ impl AcpRuntime {
         self.workflow_hooks.lock().unwrap().clear();
         self.active_turns.lock().unwrap().clear();
         self.folded_swarm_tool_calls.lock().unwrap().clear();
+        self.token_usage_state.lock().unwrap().clear();
     }
 
     pub fn active_message_for_thread(&self, thread_id: &str) -> Option<(String, String)> {
@@ -5561,7 +5570,12 @@ impl AppServer {
                 let _ = self.poll_swarm_observations(&thread.id);
             }
 
-            let (effects, dead_session, cancel_settle_tx, current_msg_id) = {
+            let prompt_token_usage = final_res
+                .as_ref()
+                .ok()
+                .and_then(|r| r.token_usage(backend_kind));
+
+            let (effects, dead_session, cancel_settle_tx, current_msg_id, active_model_snapshot) = {
                 let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
                 let cur_mid = active_msg_id_cell
                     .lock()
@@ -5573,6 +5587,7 @@ impl AppServer {
                         .as_ref()
                         .is_some_and(|c| Arc::ptr_eq(c, &active_msg_id_cell))
                 {
+                    let active_model = live.active_model.clone();
                     let close_reason = live.closed_reason.clone();
                     let effs = live.phase.transition(AgentEvent::PromptSettled {
                         cancelled: was_cancelled,
@@ -5584,14 +5599,38 @@ impl AppServer {
                     live.native_steer_tail = None;
                     let settle_tx = live.cancelling.take();
                     if live.phase.is_dead() {
-                        (effs, live_map.remove(&thread.id), settle_tx, cur_mid)
+                        (
+                            effs,
+                            live_map.remove(&thread.id),
+                            settle_tx,
+                            cur_mid,
+                            active_model,
+                        )
                     } else {
-                        (effs, None, settle_tx, cur_mid)
+                        (effs, None, settle_tx, cur_mid, active_model)
                     }
                 } else {
-                    (Vec::new(), None, None, cur_mid)
+                    (Vec::new(), None, None, cur_mid, None)
                 }
             };
+
+            let turn_usage_status = if was_cancelled {
+                "interrupted"
+            } else {
+                "completed"
+            };
+            // Persist token usage BEFORE emitting terminal `FullMessage(Completed)` so no
+            // SQLite write sits between terminal delta delivery and `ActiveTurnGuard::drop`
+            // (preventing instant client auto-drain from racing `active_turns` release).
+            self.record_turn_token_usage(
+                &thread,
+                &acp_session_id,
+                Some(&current_msg_id),
+                backend_kind,
+                active_model_snapshot.as_deref(),
+                prompt_token_usage,
+                turn_usage_status,
+            );
 
             let keep_parked = effects
                 .iter()
@@ -5698,18 +5737,37 @@ impl AppServer {
             if self.stopped() || self.sim_abrupt_crash.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            let removed = {
+            let (removed, cur_mid_err, err_model_snapshot) = {
                 let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
+                let cur_mid = active_msg_id_cell
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 if live_map.get(&thread.id).is_some_and(|e| {
                     e.active_msg_id_cell
                         .as_ref()
                         .is_some_and(|c| Arc::ptr_eq(c, &active_msg_id_cell))
                 }) {
-                    live_map.remove(&thread.id)
+                    let removed = live_map.remove(&thread.id);
+                    let model = removed.as_ref().and_then(|s| s.active_model.clone());
+                    (removed, cur_mid, model)
                 } else {
-                    None
+                    (None, cur_mid, None)
                 }
             };
+            self.record_turn_token_usage(
+                &thread,
+                &acp_session_id,
+                Some(&cur_mid_err),
+                backend_kind,
+                err_model_snapshot.as_deref(),
+                None,
+                if cancel.is_cancelled() {
+                    "interrupted"
+                } else {
+                    "failed"
+                },
+            );
             if let Some(mut old) = removed {
                 let reason = err.to_string();
                 let effects = old.phase.transition(AgentEvent::PromptFailed { reason });
@@ -6597,6 +6655,14 @@ impl AppServer {
             backend_kind,
             Some(cwd),
             &update_params.update,
+        ) {
+            return;
+        }
+        if self.maybe_handle_usage_update_frame(
+            thread_id,
+            acp_session_id,
+            backend_kind,
+            update_params,
         ) {
             return;
         }
@@ -7734,6 +7800,14 @@ impl AppServer {
         backend_kind: AcpBackendKind,
         update_params: &canban_acp::AcpSessionUpdateParams,
     ) -> SessionUpdateOutcome {
+        if self.maybe_handle_usage_update_frame(
+            thread_id,
+            acp_session_id,
+            backend_kind,
+            update_params,
+        ) {
+            return SessionUpdateOutcome::NoOp;
+        }
         let now_ms = self.now_ms();
         let agy_folded_entry = if backend_kind == AcpBackendKind::Agy {
             update_params
@@ -9295,6 +9369,7 @@ impl AppServer {
                 }
             };
             let prev = db.latest_acp_session_for_thread(&thread.id)?;
+            let prev_id_to_clear = prev.as_ref().map(|s| s.id.clone());
             let next_generation = prev.as_ref().map_or(2, |s| s.generation.saturating_add(1));
             if let Some(mut sess) = prev {
                 sess.provider_session_id = None;
@@ -9319,9 +9394,277 @@ impl AppServer {
                 };
                 db.save_acp_session(&sentinel)?;
             }
-            Ok(next_generation)
+            Ok((next_generation, prev_id_to_clear))
         })?;
+        let (next_gen, prev_id_to_clear) = next_gen;
+        if let Some(prev_sid) = prev_id_to_clear {
+            self.acp_runtime
+                .token_usage_state
+                .lock()
+                .unwrap()
+                .remove(&prev_sid);
+        }
+        self.emit_chat_delta_patch(
+            thread_id,
+            &canban_bots::ChatDeltaPatch::SessionTokenUsage {
+                session_usage: None,
+            },
+        );
         Ok(next_gen)
+    }
+
+    pub(crate) fn active_session_token_usage_for_thread(
+        &self,
+        db: &canban_storage::Db<'_>,
+        thread_id: &str,
+    ) -> Result<Option<canban_types::SessionTokenUsage>> {
+        let Some(latest_sess) = db.latest_acp_session_for_thread(thread_id)? else {
+            return Ok(None);
+        };
+        if latest_sess.state == AcpSessionState::Closed {
+            return Ok(None);
+        }
+        let mut summary = db.session_token_usage(&latest_sess.id)?;
+        let live_ctx = self
+            .acp_runtime
+            .token_usage_state
+            .lock()
+            .unwrap()
+            .get(&latest_sess.id)
+            .and_then(|s| s.latest_context);
+        if live_ctx.is_some() {
+            summary.context = live_ctx;
+        }
+        Ok((!summary.is_empty() || summary.turns > 0).then_some(summary))
+    }
+
+    fn resolve_token_usage_scope(
+        db: &canban_storage::Db<'_>,
+        thread: &ChatThread,
+        backend_kind: AcpBackendKind,
+        active_model: Option<&str>,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+    ) {
+        let mut project_id = thread
+            .scope_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_global_project_id(s))
+            .map(str::to_owned);
+        let card_id = match &thread.owner {
+            ThreadOwner::Resource(r) if r.kind == "card" && !r.id.trim().is_empty() => {
+                if project_id.is_none()
+                    && let Ok(card) = db.get::<Card>(&r.id)
+                {
+                    project_id = Some(card.project_id);
+                }
+                Some(r.id.clone())
+            }
+            _ => None,
+        };
+        let bot_id = thread.bot_id.clone();
+        let runtime = backend_kind.as_str().to_owned();
+        let model = active_model
+            .or(thread.acp_model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&runtime)
+            .to_owned();
+        (project_id, card_id, bot_id, runtime, model)
+    }
+
+    fn maybe_handle_usage_update_frame(
+        &self,
+        thread_id: &str,
+        acp_session_id: &str,
+        backend_kind: AcpBackendKind,
+        update_params: &canban_acp::AcpSessionUpdateParams,
+    ) -> bool {
+        let kind = update_params
+            .update
+            .get("sessionUpdate")
+            .or_else(|| update_params.update.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if kind != "usage_update" {
+            return false;
+        }
+
+        let is_subagent = update_params
+            .update
+            .get("isSubagent")
+            .and_then(Value::as_bool)
+            == Some(true);
+        let is_final = update_params.update.get("final").and_then(Value::as_bool) == Some(true);
+
+        if is_subagent {
+            if is_final
+                && let Some(usage) = canban_acp::parse_usage_update_turn_usage(
+                    &update_params.update,
+                    update_params.meta.as_ref(),
+                    backend_kind,
+                )
+            {
+                let status = update_params
+                    .update
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("completed")
+                    .to_owned();
+                let now_ms = self.now_ms();
+                let active_model = self
+                    .acp_runtime
+                    .live_sessions
+                    .lock()
+                    .unwrap()
+                    .get(thread_id)
+                    .and_then(|s| s.active_model.clone());
+                let mut store = self.store.lock().unwrap();
+                let _ = store.write_silent(|db| {
+                    let Some(thread) = db.get_chat_thread(thread_id)? else {
+                        return Ok(());
+                    };
+                    let (project_id, card_id, bot_id, runtime, model) =
+                        Self::resolve_token_usage_scope(
+                            &db,
+                            &thread,
+                            backend_kind,
+                            active_model.as_deref(),
+                        );
+                    let sample = canban_types::TokenUsageSample {
+                        id: None,
+                        thread_id: thread.id,
+                        session_id: acp_session_id.to_owned(),
+                        message_id: None,
+                        project_id,
+                        card_id,
+                        bot_id,
+                        runtime,
+                        model,
+                        turn_index: 0,
+                        is_subagent: true,
+                        status,
+                        usage,
+                        context: None,
+                        created_at: now_ms,
+                    };
+                    let _ = db.insert_token_usage(&sample)?;
+                    Ok(())
+                });
+            }
+            return true;
+        }
+
+        let ctx_opt = canban_acp::parse_wire_context_usage(&update_params.update);
+        let hint_opt = canban_acp::parse_usage_update_turn_usage(
+            &update_params.update,
+            update_params.meta.as_ref(),
+            backend_kind,
+        );
+        let live_ctx = {
+            let mut map = self.acp_runtime.token_usage_state.lock().unwrap();
+            let entry = map.entry(acp_session_id.to_owned()).or_default();
+            if let Some(ctx) = ctx_opt {
+                entry.latest_context = Some(ctx);
+            }
+            if let Some(hint) = hint_opt {
+                entry.latest_turn_hint = Some(hint);
+            }
+            entry.latest_context
+        };
+
+        if let Some(ctx) = live_ctx {
+            let summary_opt = {
+                let store = self.store.lock().unwrap();
+                store
+                    .db()
+                    .session_token_usage(acp_session_id)
+                    .ok()
+                    .map(|mut s| {
+                        s.context = Some(ctx);
+                        s
+                    })
+            };
+            if let Some(summary) = summary_opt.filter(|s| !s.is_empty() || s.turns > 0) {
+                self.emit_chat_delta_patch(
+                    thread_id,
+                    &canban_bots::ChatDeltaPatch::SessionTokenUsage {
+                        session_usage: Some(summary),
+                    },
+                );
+            }
+        }
+
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_turn_token_usage(
+        &self,
+        thread: &ChatThread,
+        acp_session_id: &str,
+        message_id: Option<&str>,
+        backend_kind: AcpBackendKind,
+        active_model: Option<&str>,
+        prompt_usage: Option<canban_types::TokenUsage>,
+        status: &str,
+    ) {
+        let (latest_context, latest_hint) = {
+            let mut map = self.acp_runtime.token_usage_state.lock().unwrap();
+            let entry = map.entry(acp_session_id.to_owned()).or_default();
+            (entry.latest_context, entry.latest_turn_hint.take())
+        };
+        let effective_usage = prompt_usage.or(latest_hint);
+        let Some(usage) = effective_usage.filter(|u| !u.is_empty()) else {
+            return;
+        };
+        let now_ms = self.now_ms();
+        let summary_opt = {
+            let mut store = self.store.lock().unwrap();
+            store
+                .write_silent(|db| {
+                    let prev_summary = db.session_token_usage(acp_session_id)?;
+                    let (project_id, card_id, bot_id, runtime, model) =
+                        Self::resolve_token_usage_scope(&db, thread, backend_kind, active_model);
+                    let sample = canban_types::TokenUsageSample {
+                        id: None,
+                        thread_id: thread.id.clone(),
+                        session_id: acp_session_id.to_owned(),
+                        message_id: message_id.map(str::to_owned),
+                        project_id,
+                        card_id,
+                        bot_id,
+                        runtime,
+                        model,
+                        turn_index: prev_summary.turns,
+                        is_subagent: false,
+                        status: status.to_owned(),
+                        usage,
+                        context: latest_context,
+                        created_at: now_ms,
+                    };
+                    let _ = db.insert_token_usage(&sample)?;
+                    let mut next_summary = db.session_token_usage(acp_session_id)?;
+                    if next_summary.context.is_none() {
+                        next_summary.context = latest_context;
+                    }
+                    Ok(next_summary)
+                })
+                .ok()
+        };
+        if let Some(summary) = summary_opt {
+            self.emit_chat_delta_patch(
+                &thread.id,
+                &canban_bots::ChatDeltaPatch::SessionTokenUsage {
+                    session_usage: Some(summary),
+                },
+            );
+        }
     }
 
     pub(crate) fn can_attach_post_turn_git_changes(
