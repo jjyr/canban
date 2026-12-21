@@ -109,6 +109,9 @@ enum ReadChunkFault {
     VersionMismatch,
     StalledOffset,
     InvalidBase64,
+    MisalignedOffset,
+    NextOffsetMismatch,
+    TruncatedEof,
 }
 
 #[derive(Default)]
@@ -375,6 +378,7 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
                                 let slice = &bytes[start..end];
                                 let mut next_offset = end as u64;
                                 let mut total_size_out = total_size;
+                                let mut offset_out = offset;
                                 let mut version = input
                                     .files
                                     .get(&req_path)
@@ -392,17 +396,27 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
                                             version = format!("{version}-mutated");
                                         }
                                         ReadChunkFault::StalledOffset => {
+                                            data_base64.clear();
                                             next_offset = offset;
                                             eof = false;
                                         }
                                         ReadChunkFault::InvalidBase64 => {
                                             data_base64 = "!!!invalid-base64!!!".to_owned();
                                         }
+                                        ReadChunkFault::MisalignedOffset => {
+                                            offset_out = offset.saturating_add(1);
+                                        }
+                                        ReadChunkFault::NextOffsetMismatch => {
+                                            next_offset = offset.saturating_add(1);
+                                        }
+                                        ReadChunkFault::TruncatedEof => {
+                                            eof = true;
+                                        }
                                     }
                                 }
                                 Ok(serde_json::to_value(WorkspaceFileChunk {
                                     path: req_path.clone(),
-                                    offset,
+                                    offset: offset_out,
                                     next_offset,
                                     total_size: total_size_out,
                                     version,
@@ -1213,6 +1227,24 @@ impl EditorSession {
                 ReadChunkFault::InvalidBase64,
                 "/sim-downloads/bad-b64.txt",
                 "Invalid download chunk encoding",
+            ),
+            (
+                "misaligned offset",
+                ReadChunkFault::MisalignedOffset,
+                "/sim-downloads/misaligned.txt",
+                "Remote file download offset mismatch",
+            ),
+            (
+                "chunk length mismatch",
+                ReadChunkFault::NextOffsetMismatch,
+                "/sim-downloads/length-mismatch.txt",
+                "Remote file download chunk length mismatch",
+            ),
+            (
+                "truncated eof",
+                ReadChunkFault::TruncatedEof,
+                "/sim-downloads/truncated-eof.txt",
+                "Incomplete remote download",
             ),
         ] {
             let dest = PathBuf::from(dest_name);
