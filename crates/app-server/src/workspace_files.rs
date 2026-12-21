@@ -97,6 +97,58 @@ fn absolute_target(directory: &str, path: &str) -> Result<PathBuf> {
     Ok(directory.join(path))
 }
 
+/// Caller authorization boundary for single-file read/download operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileAccessAuth<'a> {
+    /// Authenticated host user (`app.sock` / paired Noise_XX): OS-permission-bound;
+    /// absolute paths, relative `../` sibling links, and symlinks are all permitted.
+    User,
+    /// Sandboxed agent caller: target must resolve strictly inside `workspace_root`.
+    #[allow(dead_code)]
+    Agent { workspace_root: &'a Path },
+}
+
+/// Shared path resolver for single-file reads (`workspace.file.read` and
+/// `workspace.file.read_chunk`), enforcing containment strictly according to `auth`.
+fn resolve_readable_file(
+    auth: FileAccessAuth<'_>,
+    directory: &str,
+    raw_path: &str,
+) -> Result<PathBuf> {
+    match auth {
+        FileAccessAuth::User => absolute_target(directory, raw_path)?
+            .canonicalize()
+            .with_context(|| format!("Cannot open {raw_path}")),
+        FileAccessAuth::Agent { workspace_root } => {
+            ensure!(
+                workspace_root.is_absolute(),
+                "An absolute workspace directory is required"
+            );
+            let canonical_root = workspace_root.canonicalize().with_context(|| {
+                format!(
+                    "Workspace directory is unavailable: {}",
+                    workspace_root.display()
+                )
+            })?;
+            ensure!(
+                canonical_root.is_dir(),
+                "Workspace directory is unavailable"
+            );
+            let root_str = workspace_root
+                .to_str()
+                .context("Workspace directory is not UTF-8")?;
+            let canonical = absolute_target(root_str, raw_path)?
+                .canonicalize()
+                .with_context(|| format!("Cannot open {raw_path}"))?;
+            ensure!(
+                canonical.starts_with(&canonical_root),
+                "File path escapes the workspace root"
+            );
+            Ok(canonical)
+        }
+    }
+}
+
 fn read_text(path: &Path) -> Result<WorkspaceFile> {
     let metadata = path.metadata()?;
     ensure!(
@@ -355,32 +407,22 @@ impl AppServer {
         Ok(serde_json::to_value(search(directory, query)?)?)
     }
 
-    pub(super) fn workspace_file_read(&self, p: Value) -> Result<Value> {
+    pub(super) fn workspace_file_read(&self, auth: FileAccessAuth<'_>, p: Value) -> Result<Value> {
         self.check_failpoint("workspace.files.read")?;
         let path = strp(&p, "path")?;
         let directory = p["directory"].as_str().unwrap_or_default();
-        let canonical = absolute_target(directory, path)?
-            .canonicalize()
-            .with_context(|| format!("Cannot open {path}"))?;
+        let canonical = resolve_readable_file(auth, directory, path)?;
         Ok(serde_json::to_value(read_text(&canonical)?)?)
     }
 
-    pub(super) fn workspace_file_read_chunk(&self, p: Value) -> Result<Value> {
+    pub(super) fn workspace_file_read_chunk(
+        &self,
+        auth: FileAccessAuth<'_>,
+        p: Value,
+    ) -> Result<Value> {
         self.check_failpoint("workspace.files.read_chunk")?;
         let path = strp(&p, "path")?;
-        let directory = strp(&p, "directory")?;
-        let root = Path::new(directory);
-        ensure!(
-            root.is_absolute(),
-            "An absolute workspace directory is required"
-        );
-        let canonical_root = root
-            .canonicalize()
-            .with_context(|| format!("Workspace directory is unavailable: {directory}"))?;
-        ensure!(
-            canonical_root.is_dir(),
-            "Workspace directory is unavailable"
-        );
+        let directory = p["directory"].as_str().unwrap_or_default();
         let offset = match p.get("offset") {
             None | Some(Value::Null) => 0,
             Some(v) => v.as_u64().context("Invalid read offset")?,
@@ -394,13 +436,7 @@ impl AppServer {
         } else {
             DEFAULT_READ_CHUNK_BYTES
         };
-        let canonical = absolute_target(directory, path)?
-            .canonicalize()
-            .with_context(|| format!("Cannot open {path}"))?;
-        ensure!(
-            canonical.starts_with(&canonical_root),
-            "File path escapes the workspace root"
-        );
+        let canonical = resolve_readable_file(auth, directory, path)?;
         Ok(serde_json::to_value(read_chunk(
             &canonical, offset, max_bytes,
         )?)?)

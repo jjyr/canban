@@ -33,6 +33,7 @@ const EDIT: &str = "Type and select";
 const OPEN_A: &str = "Open first file";
 const OPEN_B: &str = "Open second file";
 const OPEN_BIN: &str = "Open binary file";
+const OPEN_OUTSIDE_BIN: &str = "Open outside binary file";
 const JUMP: &str = "Open first file at line 42";
 const TOGGLE: &str = "Toggle file sidebar";
 const RUN_CMD: &str = "Run editor command";
@@ -251,6 +252,7 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
     let path = file.path.clone();
     let other = format!("{}.other", path);
     let bin_path = "/sim/archive.bin".to_owned();
+    let outside_bin_path = "/tmp/terminal-artifact.bin".to_owned();
     let bin_bytes: Vec<u8> = (0..20usize)
         .map(|i| match i % 4 {
             0 => 0x00,
@@ -259,6 +261,7 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
             _ => (0x80 + i) as u8,
         })
         .collect();
+    let outside_bin_bytes: Vec<u8> = b"\x00terminal-outside-root-bin".to_vec();
     {
         let mut input = driver.0.lock().unwrap();
         input.default_download_dir = Some(PathBuf::from("/sim-downloads"));
@@ -272,6 +275,9 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
             },
         );
         input.binary_files.insert(bin_path.clone(), bin_bytes);
+        input
+            .binary_files
+            .insert(outside_bin_path.clone(), outside_bin_bytes);
     }
     files::set_local_download_fs(
         ui,
@@ -477,6 +483,7 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
     let open_a = open.clone();
     let open_b = open.clone();
     let open_bin = open.clone();
+    let open_outside_bin = open.clone();
     let update = driver.clone();
     let observe = driver.clone();
     let cmd_driver = driver.clone();
@@ -507,6 +514,11 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
             view()
                 .label(OPEN_BIN)
                 .on_press(move |_: &()| open_bin(bin_path.clone(), None)),
+        )
+        .child(
+            view()
+                .label(OPEN_OUTSIDE_BIN)
+                .on_press(move |_: &()| open_outside_bin(outside_bin_path.clone(), None)),
         )
         .child(
             view()
@@ -1330,6 +1342,45 @@ impl EditorSession {
         ensure!(
             self.mounted.node("Download file").is_none(),
             "closing clean binary tab must return to previous editable tab"
+        );
+
+        // 7. Remote binary file outside the workspace root (e.g. opened from Terminal link):
+        //    must still expose Download and stream exact bytes via workspace.file.read_chunk.
+        let expected_outside = {
+            let mut input = self.driver.0.lock().unwrap();
+            input.chunk_size_override = Some(10);
+            input.read_chunk_calls.clear();
+            input.read_chunk_count = 0;
+            input.last_op_error.clear();
+            input
+                .binary_files
+                .get("/tmp/terminal-artifact.bin")
+                .cloned()
+                .context("outside binary fixture")?
+        };
+        self.press(OPEN_OUTSIDE_BIN)?;
+        ensure!(
+            self.mounted.node("Download file").is_some(),
+            "outside-workspace binary placeholder must expose Download button"
+        );
+        self.press("Download file")?;
+        let outside_dest = PathBuf::from("/sim-downloads/terminal-artifact.bin");
+        self.answer_save_dialog(outside_dest.clone())?;
+        {
+            let input = self.driver.0.lock().unwrap();
+            ensure!(
+                input.downloaded_files.get(&outside_dest) == Some(&expected_outside)
+                    && input.read_chunk_calls.len() == 3
+                    && input.read_chunk_calls[0].0 == "remote-a"
+                    && input.read_chunk_calls[0].1 == "/tmp/terminal-artifact.bin",
+                "outside-workspace remote binary download must transfer exact raw bytes: calls={:?}",
+                input.read_chunk_calls
+            );
+        }
+        self.key("meta+w")?;
+        ensure!(
+            self.mounted.node("Download file").is_none(),
+            "closing outside binary tab must return to previous editable tab"
         );
         Ok(())
     }

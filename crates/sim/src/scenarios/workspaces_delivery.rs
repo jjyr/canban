@@ -2818,84 +2818,179 @@ fn verify_workspace_file_download(
         "read_chunk must reject out-of-range offset, directory, missing file, and max_bytes=0"
     );
 
-    // Security regression lock-in for `workspace.file.read_chunk`:
-    // (a) `../` traversal & absolute path outside workspace root -> fails with "escapes the workspace root"
-    // (b) symlink inside workspace pointing outside workspace root -> fails with "escapes the workspace root"
-    // (c) invalid `offset` (`-1` and `"bad"`) -> fails with "Invalid read offset"
+    // Read <-> ReadChunk parity & authenticated-user product contract:
+    // `workspace.file.read` and `workspace.file.read_chunk` are authenticated user-only RPCs
+    // (never exposed to MCP/agents), so any regular file the host user can read via `read`
+    // must also be downloadable via `read_chunk`:
+    // (a) Relative `../` sibling paths (e.g. monorepo/Markdown/Terminal relative links) ->
+    //     allowed consistently by BOTH `workspace.file.read` and `workspace.file.read_chunk`.
+    // (b) Absolute paths outside workspace root (Terminal/Chat links, worktrees, or General
+    //     conversations with empty `directory`) -> allowed by BOTH `read` and `read_chunk`.
+    // (c) Symlinks inside workspace pointing to readable files (e.g., `target -> ~/.cache/...`) ->
+    //     allowed consistently by BOTH `read` and `read_chunk`.
+    // (d) Relative path without an absolute `directory` -> rejected consistently by BOTH.
+    // (e) Invalid `offset` (`-1` and `"bad"`) -> rejected with "Invalid read offset".
     let outside_dir = tempfile::tempdir()?;
-    let outside_file = outside_dir.path().join("outside-secret.bin");
-    std::fs::write(&outside_file, b"outside-secret")?;
-    let sibling_outside = remote
+    let outside_text_file = outside_dir.path().join("terminal-opened.txt");
+    std::fs::write(
+        &outside_text_file,
+        b"opened from terminal outside workspace\n",
+    )?;
+    let outside_bin_file = outside_dir.path().join("terminal-artifact.bin");
+    let outside_bin_bytes = b"\x00\x89PNG\r\noutside-binary-payload";
+    std::fs::write(&outside_bin_file, outside_bin_bytes)?;
+    let sibling_file = remote
         .parent()
         .context("remote workspace directory missing parent")?
-        .join("outside-traversal-secret.bin");
-    std::fs::write(&sibling_outside, b"sibling-secret")?;
+        .join("sibling-relative.txt");
+    std::fs::write(&sibling_file, b"sibling-relative-content\n")?;
 
-    let traversal_err = world
-        .client_call(
+    let sibling_read = world.client_call(
+        "workspace.file.read",
+        json!({
+            "host_id": "remote-a",
+            "directory": remote,
+            "path": "../sibling-relative.txt",
+        }),
+        None,
+    )?;
+    let sibling_chunk: canban_types::WorkspaceFileChunk =
+        serde_json::from_value(world.client_call(
             "workspace.file.read_chunk",
             json!({
                 "host_id": "remote-a",
                 "directory": remote,
-                "path": "../outside-traversal-secret.bin",
+                "path": "../sibling-relative.txt",
                 "offset": 0,
                 "max_bytes": 1024,
             }),
             None,
-        )
-        .err()
-        .context("read_chunk must reject ../ path traversal outside workspace root")?;
-    let _ = std::fs::remove_file(&sibling_outside);
-    let traversal_msg = format!("{traversal_err:#}");
+        )?)?;
+    let _ = std::fs::remove_file(&sibling_file);
     ensure!(
-        traversal_msg.contains("escapes the workspace root"),
-        "expected ../ traversal error to contain 'escapes the workspace root', got: {traversal_msg}"
+        sibling_read["text"].as_str() == Some("sibling-relative-content\n")
+            && super::file_editor_ui::b64_decode(&sibling_chunk.data_base64)?
+                == b"sibling-relative-content\n"
+            && sibling_chunk.eof,
+        "read and read_chunk must both allow authenticated user relative ../ sibling files"
     );
 
-    let abs_escape_err = world
-        .client_call(
-            "workspace.file.read_chunk",
-            json!({
-                "host_id": "remote-a",
-                "directory": remote,
-                "path": outside_file,
-                "offset": 0,
-                "max_bytes": 1024,
-            }),
-            None,
-        )
-        .err()
-        .context("read_chunk must reject absolute path outside workspace root")?;
-    let abs_escape_msg = format!("{abs_escape_err:#}");
+    // Relative path without an absolute directory must be rejected consistently.
     ensure!(
-        abs_escape_msg.contains("escapes the workspace root"),
-        "expected absolute escape error to contain 'escapes the workspace root', got: {abs_escape_msg}"
-    );
-
-    #[cfg(unix)]
-    {
-        let escape_link = remote.join("src/escape-link.bin");
-        let _ = std::fs::remove_file(&escape_link);
-        std::os::unix::fs::symlink(&outside_file, &escape_link)?;
-        let symlink_err = world
+        world
             .client_call(
+                "workspace.file.read",
+                json!({
+                    "host_id": "remote-a",
+                    "directory": "",
+                    "path": "src/payload.bin",
+                }),
+                None,
+            )
+            .is_err()
+            && world
+                .client_call(
+                    "workspace.file.read_chunk",
+                    json!({
+                        "host_id": "remote-a",
+                        "directory": "",
+                        "path": "src/payload.bin",
+                        "offset": 0,
+                        "max_bytes": 1024,
+                    }),
+                    None,
+                )
+                .is_err(),
+        "relative paths without an absolute directory must be rejected by both read and read_chunk"
+    );
+
+    // Absolute file outside workspace root (Terminal / Chat link) with workspace `directory`:
+    // both `workspace.file.read` and `workspace.file.read_chunk` must succeed.
+    let outside_read = world.client_call(
+        "workspace.file.read",
+        json!({
+            "host_id": "remote-a",
+            "directory": remote,
+            "path": outside_text_file,
+        }),
+        None,
+    )?;
+    ensure!(
+        outside_read["text"].as_str() == Some("opened from terminal outside workspace\n"),
+        "workspace.file.read must open absolute terminal file outside workspace root: {outside_read:?}"
+    );
+    let outside_text_chunk: canban_types::WorkspaceFileChunk =
+        serde_json::from_value(world.client_call(
+            "workspace.file.read_chunk",
+            json!({
+                "host_id": "remote-a",
+                "directory": remote,
+                "path": outside_text_file,
+                "offset": 0,
+                "max_bytes": 1024,
+            }),
+            None,
+        )?)?;
+    ensure!(
+        super::file_editor_ui::b64_decode(&outside_text_chunk.data_base64)?
+            == b"opened from terminal outside workspace\n"
+            && outside_text_chunk.eof,
+        "read_chunk must download absolute file readable by workspace.file.read: {outside_text_chunk:?}"
+    );
+
+    // Absolute binary file outside workspace root (with project `directory` AND with empty `directory`).
+    for dir_val in [json!(remote), json!(""), serde_json::Value::Null] {
+        let bin_chunk: canban_types::WorkspaceFileChunk =
+            serde_json::from_value(world.client_call(
                 "workspace.file.read_chunk",
                 json!({
                     "host_id": "remote-a",
-                    "directory": remote,
-                    "path": "src/escape-link.bin",
+                    "directory": dir_val,
+                    "path": outside_bin_file,
                     "offset": 0,
                     "max_bytes": 1024,
                 }),
                 None,
-            )
-            .err()
-            .context("read_chunk must reject symlink pointing outside workspace root")?;
-        let _ = std::fs::remove_file(&escape_link);
-        let symlink_msg = format!("{symlink_err:#}");
+            )?)?;
         ensure!(
-            symlink_msg.contains("escapes the workspace root"),
-            "expected symlink escape error to contain 'escapes the workspace root', got: {symlink_msg}"
+            super::file_editor_ui::b64_decode(&bin_chunk.data_base64)? == outside_bin_bytes
+                && bin_chunk.eof,
+            "read_chunk must download absolute binary file outside workspace root: {bin_chunk:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let linked_text = remote.join("src/linked-terminal.txt");
+        let _ = std::fs::remove_file(&linked_text);
+        std::os::unix::fs::symlink(&outside_text_file, &linked_text)?;
+        let sym_read = world.client_call(
+            "workspace.file.read",
+            json!({
+                "host_id": "remote-a",
+                "directory": remote,
+                "path": "src/linked-terminal.txt",
+            }),
+            None,
+        )?;
+        let sym_chunk: canban_types::WorkspaceFileChunk =
+            serde_json::from_value(world.client_call(
+                "workspace.file.read_chunk",
+                json!({
+                    "host_id": "remote-a",
+                    "directory": remote,
+                    "path": "src/linked-terminal.txt",
+                    "offset": 0,
+                    "max_bytes": 1024,
+                }),
+                None,
+            )?)?;
+        let _ = std::fs::remove_file(&linked_text);
+        ensure!(
+            sym_read["text"].as_str() == Some("opened from terminal outside workspace\n")
+                && super::file_editor_ui::b64_decode(&sym_chunk.data_base64)?
+                    == b"opened from terminal outside workspace\n",
+            "read and read_chunk must both succeed on readable workspace symlinks"
         );
     }
 
