@@ -39,7 +39,7 @@ def main():
             )
 
         run("corpus", "--jobs", "4", "--report-json", str(artifacts / "corpus.json"))
-        run("run", "--seed", "2026", "--seeds", "1", "--assert-coverage",
+        run("run", "--seed", "2026", "--seeds", "1", "--jobs", "4", "--assert-coverage",
             "--report-json", str(artifacts / "gate-a.json"))
         run(
             "random", "--scenario", "chaos", "--seeds", "12", "--jobs", "4",

@@ -61,9 +61,9 @@ env = { CANBAN_UPDATES_DISABLED = "1", CANBAN_GH_BIN = "/usr/bin/false" }
 run = "cargo nextest run --workspace --locked"
 
 [tasks.sim]
-description = "Run one complete deterministic simulation round (all 18 DST scenarios + chaos; pass -- --seed <N> [--scenario <name>] to replay)"
+description = "Run one complete deterministic simulation round (all DST scenarios + chaos; pass -- --seed <N> [--scenario <name>] to replay)"
 env = { CANBAN_UPDATES_DISABLED = "1", CANBAN_GH_BIN = "/usr/bin/false" }
-run = "cargo run --locked -p canban-sim --bin canban-sim -- run"
+run = "cargo run --locked -p canban-sim --bin canban-sim -- run --jobs 4"
 
 [tasks.random-sim]
 description = "Continuously run random-seed DST until Ctrl-C, printing failing seeds (pass -- --fail-fast to stop immediately on error)"

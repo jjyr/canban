@@ -1336,7 +1336,7 @@ impl InvariantOracle {
     ) -> Result<()> {
         self.check_github_polling_invariants(world)?;
         self.check_server_monotonicity_and_notifications(world, cache)?;
-        self.check_no_plaintext_secrets_in_outbox(world)?;
+        self.check_no_plaintext_secrets_in_outbox(world, cache)?;
         self.check_client_merged_view_invariants(world, cache)?;
         self.check_herdr_runtime_parity_cached(world, cache)?;
         self.check_workflow_invariants(world, cache)?;
@@ -1428,8 +1428,8 @@ impl InvariantOracle {
         crate::oracle_bots::check_bots_quiescent_reboot_invariants_cached(world, &cache)?;
         Self::check_quiescent_reboot_invariants_cached(world, &cache)?;
         Self::check_wire_dedup_invariants(world)?;
-        Self::check_sqlite_integrity(world)?;
-        Self::check_post_bounce_recovery_all(world)?;
+        Self::check_sqlite_integrity_cached(world, &cache)?;
+        Self::check_post_bounce_recovery_all(world, &cache)?;
         world.hit("oracle.quiescent_invariants_checked");
         Ok(())
     }
@@ -1989,7 +1989,11 @@ impl InvariantOracle {
     /// #5 (P0 #1): Recursively scans ALL client data dirs (including `cache/hosts/*.outbox.json`,
     /// `cache/hosts/*.json`, read caches, `hosts.json`), every live server `Snapshot` JSON, and
     /// every `SimHerdr::sent_inputs()` payload for plaintext tracked secrets.
-    fn check_no_plaintext_secrets_in_outbox(&mut self, world: &SimWorld) -> Result<()> {
+    fn check_no_plaintext_secrets_in_outbox(
+        &mut self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
         // Walk all client data dirs (primary + any secondary clients) recursively.
         let mut scan_roots = BTreeSet::new();
         scan_roots.insert(world.client_data_dir.clone());
@@ -2033,9 +2037,10 @@ impl InvariantOracle {
 
         // Scan serialized server snapshots and Herdr terminal inputs as well.
         for (host_name, handle) in &world.servers {
-            if let Some(srv) = handle.server() {
-                let snap = srv.snapshot()?;
-                let serialized = serde_json::to_string(&snap)?;
+            if let Some(raw_bytes) = cache.server_snapshot_json(host_name)? {
+                let serialized = std::str::from_utf8(&raw_bytes).with_context(|| {
+                    format!("[{host_name}] serialized server Snapshot JSON was not valid UTF-8")
+                })?;
                 for secret in &self.tracked_secrets {
                     ensure!(
                         !serialized.contains(secret.as_str()),
@@ -2054,18 +2059,7 @@ impl InvariantOracle {
             }
             // Scan orchestration SQLite tables (`agent_runs`, `agent_run_items`, `swarm_groups`,
             // `swarm_board_messages`) for any leaked plaintext tracked secrets.
-            let db_path = handle.home.join("canban.sqlite");
-            if db_path.exists() {
-                let conn = rusqlite::Connection::open_with_flags(
-                    &db_path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )
-                .with_context(|| {
-                    format!(
-                        "[{host_name}] failed to open {} for orchestration secret hygiene scan",
-                        db_path.display()
-                    )
-                })?;
+            let _ = cache.with_server_ro_conn(host_name, |conn| {
                 let queries = [
                     (
                         "agent_runs",
@@ -2085,7 +2079,7 @@ impl InvariantOracle {
                     ),
                 ];
                 for (table, sql) in queries {
-                    let mut stmt = conn.prepare(sql).with_context(|| {
+                    let mut stmt = conn.prepare_cached(sql).with_context(|| {
                         format!("[{host_name}] failed to prepare secret hygiene scan for {table}")
                     })?;
                     let rows =
@@ -2109,7 +2103,8 @@ impl InvariantOracle {
                         }
                     }
                 }
-            }
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -2794,23 +2789,25 @@ impl InvariantOracle {
             );
 
             const MAX_SIM_SNAPSHOT_JSON_BYTES: usize = 512 * 1024;
-            let raw_bytes = serde_json::to_vec(&snap)
-                .with_context(|| format!("[{host_name}] failed to serialize server Snapshot"))?;
-            let snap_val = serde_json::to_value(snap).unwrap_or(serde_json::Value::Null);
-            if let Some(obj) = snap_val.as_object() {
-                for forbidden in [
-                    "agent_runs",
-                    "agent_run_items",
-                    "swarm_groups",
-                    "swarm_board_messages",
-                ] {
-                    ensure!(
-                        !obj.contains_key(forbidden),
-                        "[{host_name}] BOUNDED SNAPSHOT VIOLATION: Snapshot must never embed '{forbidden}'"
-                    );
-                }
+            let raw_bytes = cache
+                .server_snapshot_json(host_name)?
+                .with_context(|| format!("[{host_name}] missing cached server Snapshot JSON"))?;
+            const FORBIDDEN_SNAPSHOT_KEYS: &[&str] = &[
+                "agent_runs",
+                "agent_run_items",
+                "swarm_groups",
+                "swarm_board_messages",
+            ];
+            if let Some(forbidden) =
+                json_object_has_forbidden_top_level_key(&raw_bytes, FORBIDDEN_SNAPSHOT_KEYS)
+            {
+                bail!(
+                    "[{host_name}] BOUNDED SNAPSHOT VIOLATION: Snapshot must never embed '{forbidden}'"
+                );
             }
             if raw_bytes.len() > MAX_SIM_SNAPSHOT_JSON_BYTES {
+                let snap_val: serde_json::Value =
+                    serde_json::from_slice(&raw_bytes).unwrap_or(serde_json::Value::Null);
                 let mut fields: Vec<(String, usize)> =
                     crate::wire_telemetry::measure_snapshot_fields(&snap_val)
                         .into_iter()
@@ -3056,47 +3053,66 @@ impl InvariantOracle {
                     db_path.display()
                 )
             })?;
+            Self::check_sqlite_integrity_conn(world, host_name, &db_path, &conn)?;
+        }
+        Ok(())
+    }
 
-            let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check")?;
-            let fk_rows: Vec<(String, i64, String, i64)> = fk_stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, i64>(3)?,
-                    ))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            ensure!(
-                fk_rows.is_empty(),
-                "[{host_name}] SQLite PRAGMA foreign_key_check failed on {}: {fk_rows:?}",
-                db_path.display()
-            );
+    fn check_sqlite_integrity_cached(world: &SimWorld, cache: &StepSnapshotCache) -> Result<()> {
+        for (host_name, handle) in &world.servers {
+            let db_path = handle.home.join("canban.sqlite");
+            cache.with_server_ro_conn(host_name, |conn| {
+                Self::check_sqlite_integrity_conn(world, host_name, &db_path, conn)
+            })?;
+        }
+        Ok(())
+    }
 
-            let mut qc_stmt = conn.prepare("PRAGMA quick_check")?;
-            let qc_rows: Vec<String> = qc_stmt
-                .query_map([], |row| row.get::<_, String>(0))?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            ensure!(
-                qc_rows == vec!["ok".to_owned()],
-                "[{host_name}] SQLite PRAGMA quick_check failed on {}: {qc_rows:?}",
-                db_path.display()
-            );
+    fn check_sqlite_integrity_conn(
+        world: &SimWorld,
+        host_name: &str,
+        db_path: &Path,
+        conn: &Connection,
+    ) -> Result<()> {
+        let mut fk_stmt = conn.prepare_cached("PRAGMA foreign_key_check")?;
+        let fk_rows: Vec<(String, i64, String, i64)> = fk_stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        ensure!(
+            fk_rows.is_empty(),
+            "[{host_name}] SQLite PRAGMA foreign_key_check failed on {}: {fk_rows:?}",
+            db_path.display()
+        );
 
-            // GitHub source bodies must stay in disposable cache, never persisted into SQLite `github_issues`.
-            let gh_rows: i64 =
-                conn.query_row("SELECT COUNT(*) FROM github_issues", [], |row| row.get(0))?;
-            ensure!(
-                gh_rows == 0,
-                "[{host_name}] SQLite table github_issues must remain empty, found {gh_rows} rows"
-            );
-            world.hit("oracle.sqlite_integrity_checked");
-            if world.config.fs_durability == crate::world::FsDurability::Full
-                && !world.config.sqlite_synchronous_off
-            {
-                world.hit("oracle.full_durability_checked");
-            }
+        let mut qc_stmt = conn.prepare_cached("PRAGMA quick_check")?;
+        let qc_rows: Vec<String> = qc_stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        ensure!(
+            qc_rows == vec!["ok".to_owned()],
+            "[{host_name}] SQLite PRAGMA quick_check failed on {}: {qc_rows:?}",
+            db_path.display()
+        );
+
+        // GitHub source bodies must stay in disposable cache, never persisted into SQLite `github_issues`.
+        let gh_rows: i64 =
+            conn.query_row("SELECT COUNT(*) FROM github_issues", [], |row| row.get(0))?;
+        ensure!(
+            gh_rows == 0,
+            "[{host_name}] SQLite table github_issues must remain empty, found {gh_rows} rows"
+        );
+        world.hit("oracle.sqlite_integrity_checked");
+        if world.config.fs_durability == crate::world::FsDurability::Full
+            && !world.config.sqlite_synchronous_off
+        {
+            world.hit("oracle.full_durability_checked");
         }
         Ok(())
     }
@@ -3176,10 +3192,86 @@ impl InvariantOracle {
         Ok(())
     }
 
-    fn check_post_bounce_recovery_all(world: &SimWorld) -> Result<()> {
+    fn check_post_bounce_recovery_inner(
+        world: &SimWorld,
+        host_name: &str,
+        snap: &Snapshot,
+        conn: Option<&Connection>,
+    ) -> Result<()> {
+        for t in &snap.terminals {
+            if let Some(agent) = t.agent.as_ref() {
+                ensure!(
+                    agent.state != "starting",
+                    "[{host_name}] post-bounce recovery failed: AgentRun {} stuck in state=\"starting\"",
+                    t.id
+                );
+            }
+        }
+        for q in &snap.questions {
+            ensure!(
+                q.state != "delivering",
+                "[{host_name}] post-bounce recovery failed: Question {} stuck in state=\"delivering\"",
+                q.id
+            );
+        }
+        // Post-bounce recovery: 0 active `agent_runs` on dead/missing ACP sessions + clean FK check.
+        if let Some(conn) = conn {
+            let mut fk_stmt = conn.prepare_cached("PRAGMA foreign_key_check")?;
+            let fk_rows: Vec<(String, i64, String, i64)> = fk_stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            ensure!(
+                fk_rows.is_empty(),
+                "[{host_name}] post-bounce PRAGMA foreign_key_check failed: {fk_rows:?}"
+            );
+            let orphan_active_runs: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM agent_runs r
+                 LEFT JOIN acp_sessions s ON s.id = r.acp_session_id
+                 WHERE r.status IN ('pending_init', 'running', 'waiting', 'waiting_permission', 'delegated')
+                   AND (r.acp_session_id IS NULL
+                        OR s.id IS NULL
+                        OR s.state NOT IN ('starting', 'running', 'waiting_permission'))",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                orphan_active_runs == 0,
+                "[{host_name}] post-bounce recovery failed: {orphan_active_runs} active agent_runs remain on dead/missing ACP sessions"
+            );
+            let orphan_active_swarms: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM swarm_groups g
+                 WHERE g.status IN ('active', 'waiting')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM acp_sessions s
+                       WHERE s.thread_id = g.thread_id
+                         AND s.state IN ('starting', 'running', 'waiting_permission')
+                   )",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                orphan_active_swarms == 0,
+                "[{host_name}] post-bounce recovery failed: {orphan_active_swarms} active swarm_groups remain on threads without active ACP sessions"
+            );
+        }
+        world.hit("oracle.post_bounce_recovery_checked");
+        Ok(())
+    }
+
+    fn check_post_bounce_recovery_all(world: &SimWorld, cache: &StepSnapshotCache) -> Result<()> {
         for (host_name, handle) in &world.servers {
-            if handle.server().is_some() && handle.ever_bounced.load(Ordering::SeqCst) {
-                Self::check_post_bounce_recovery(world, host_name)?;
+            if handle.server().is_some()
+                && handle.ever_bounced.load(Ordering::SeqCst)
+                && let Some(snap) = cache.server(host_name)
+            {
+                let mut ran = false;
+                cache.with_server_ro_conn(host_name, |conn| {
+                    ran = true;
+                    Self::check_post_bounce_recovery_inner(world, host_name, snap, Some(conn))
+                })?;
+                if !ran {
+                    Self::check_post_bounce_recovery_inner(world, host_name, snap, None)?;
+                }
             }
         }
         Ok(())
@@ -4486,6 +4578,99 @@ impl InvariantOracle {
     }
 }
 
+/// Scans raw UTF-8 JSON object bytes for any matching top-level key without building a DOM.
+/// Assumes unescaped ASCII keys as emitted by `serde_json::to_vec(&snap)`.
+fn json_object_has_forbidden_top_level_key(
+    raw: &[u8],
+    forbidden: &[&'static str],
+) -> Option<&'static str> {
+    let n = raw.len();
+    let mut i = 0usize;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < n && matches!(raw[*idx], b' ' | b'\t' | b'\r' | b'\n') {
+            *idx += 1;
+        }
+    };
+    let skip_string = |idx: &mut usize| -> Option<(usize, usize)> {
+        if raw.get(*idx) != Some(&b'"') {
+            return None;
+        }
+        *idx += 1;
+        let start = *idx;
+        while *idx < n {
+            match raw[*idx] {
+                b'\\' => *idx += 2,
+                b'"' => {
+                    let end = *idx;
+                    *idx += 1;
+                    return Some((start, end));
+                }
+                _ => *idx += 1,
+            }
+        }
+        None
+    };
+    skip_ws(&mut i);
+    if raw.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    loop {
+        skip_ws(&mut i);
+        if raw.get(i) == Some(&b'}') {
+            return None;
+        }
+        let (ks, ke) = skip_string(&mut i)?;
+        let key = &raw[ks..ke];
+        for &target in forbidden {
+            if key == target.as_bytes() {
+                return Some(target);
+            }
+        }
+        skip_ws(&mut i);
+        if raw.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        let mut depth = 0usize;
+        while i < n {
+            match raw[i] {
+                b'"' => {
+                    skip_string(&mut i)?;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                b'{' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b'}' | b']' => {
+                    if depth == 0 {
+                        break;
+                    }
+                    depth -= 1;
+                    i += 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                b',' if depth == 0 => break,
+                _ => i += 1,
+            }
+        }
+        skip_ws(&mut i);
+        match raw.get(i) {
+            Some(b',') => i += 1,
+            Some(b'}') => return None,
+            _ => return None,
+        }
+    }
+}
+
+type CachedThreadMessages = (Rc<Vec<canban_bots::ChatMessage>>, u64);
+
 /// Per-step read-only cache of every live server's `Snapshot` and every live client's
 /// `merged_snapshot`, populated once per `check_step_invariants` / `check_quiescent_invariants`
 /// pass so sub-checks share identical immutable snapshots without redundant SQLite reads or
@@ -4493,12 +4678,18 @@ impl InvariantOracle {
 pub(crate) struct StepSnapshotCache {
     servers: BTreeMap<String, Snapshot>,
     clients: BTreeMap<String, Snapshot>,
+    server_homes: BTreeMap<String, std::path::PathBuf>,
+    server_json_bytes: std::cell::RefCell<BTreeMap<String, Rc<Vec<u8>>>>,
+    server_ro_conns: std::cell::RefCell<BTreeMap<String, Option<Connection>>>,
+    thread_messages: std::cell::RefCell<BTreeMap<(String, String), CachedThreadMessages>>,
 }
 
 impl StepSnapshotCache {
     pub(crate) fn capture(world: &SimWorld) -> Result<Self> {
         let mut servers = BTreeMap::new();
+        let mut server_homes = BTreeMap::new();
         for (host_name, handle) in &world.servers {
+            server_homes.insert(host_name.clone(), handle.home.clone());
             if let Some(server) = handle.server() {
                 servers.insert(host_name.clone(), server.snapshot()?);
             }
@@ -4510,7 +4701,14 @@ impl StepSnapshotCache {
                 world.client_merged_snapshot_on(&client_name)?,
             );
         }
-        Ok(Self { servers, clients })
+        Ok(Self {
+            servers,
+            clients,
+            server_homes,
+            server_json_bytes: std::cell::RefCell::new(BTreeMap::new()),
+            server_ro_conns: std::cell::RefCell::new(BTreeMap::new()),
+            thread_messages: std::cell::RefCell::new(BTreeMap::new()),
+        })
     }
 
     pub(crate) fn server(&self, host_name: &str) -> Option<&Snapshot> {
@@ -4519,6 +4717,92 @@ impl StepSnapshotCache {
 
     pub(crate) fn client(&self, client_name: &str) -> Option<&Snapshot> {
         self.clients.get(client_name)
+    }
+
+    pub(crate) fn server_snapshot_json(&self, host_name: &str) -> Result<Option<Rc<Vec<u8>>>> {
+        if let Some(existing) = self.server_json_bytes.borrow().get(host_name) {
+            return Ok(Some(Rc::clone(existing)));
+        }
+        let Some(snap) = self.servers.get(host_name) else {
+            return Ok(None);
+        };
+        let bytes = Rc::new(
+            serde_json::to_vec(snap)
+                .with_context(|| format!("[{host_name}] failed to serialize server Snapshot"))?,
+        );
+        self.server_json_bytes
+            .borrow_mut()
+            .insert(host_name.to_owned(), Rc::clone(&bytes));
+        Ok(Some(bytes))
+    }
+
+    pub(crate) fn with_server_ro_conn<T>(
+        &self,
+        host_name: &str,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if !self.server_ro_conns.borrow().contains_key(host_name) {
+            let conn = if let Some(home) = self.server_homes.get(host_name) {
+                let db_path = home.join("canban.sqlite");
+                if db_path.exists() {
+                    Some(
+                        Connection::open_with_flags(
+                            &db_path,
+                            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "[{host_name}] failed to open {} read-only",
+                                db_path.display()
+                            )
+                        })?,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            self.server_ro_conns
+                .borrow_mut()
+                .insert(host_name.to_owned(), conn);
+        }
+        let guard = self.server_ro_conns.borrow();
+        let Some(conn) = guard.get(host_name).and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        f(conn).map(Some)
+    }
+
+    pub(crate) fn cached_thread_messages(
+        &self,
+        server: &canban_app_server::AppServer,
+        host_name: &str,
+        thread_id: &str,
+    ) -> Result<(Rc<Vec<canban_bots::ChatMessage>>, u64)> {
+        let key = (host_name.to_owned(), thread_id.to_owned());
+        if let Some((existing, read_seq)) = self.thread_messages.borrow().get(&key) {
+            return Ok((Rc::clone(existing), *read_seq));
+        }
+        let page = server.call(
+            "chat.messages.list",
+            serde_json::json!({ "thread_id": thread_id, "limit": 1000 }),
+        )?;
+        let read_seq = page
+            .get("read_cursor")
+            .and_then(|v| v.get("last_read_sequence"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let messages: Vec<canban_bots::ChatMessage> = serde_json::from_value(
+            page.get("messages")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([])),
+        )?;
+        let rc = Rc::new(messages);
+        self.thread_messages
+            .borrow_mut()
+            .insert(key, (Rc::clone(&rc), read_seq));
+        Ok((rc, read_seq))
     }
 }
 

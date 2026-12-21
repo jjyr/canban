@@ -23,6 +23,8 @@ local-host = [
     "dep:canban-updater",
     "dep:canban-scheduler",
     "dep:signal-hook",
+    "dep:nsh-platform-macos",
+    "dep:nsh-platform-linux",
     "canban-terminal/pty-local",
 ]
 web-client = ["dep:nsh-platform-web"]
@@ -61,10 +63,10 @@ qrcode.workspace = true
 regex = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
-nsh-platform-macos.workspace = true
+nsh-platform-macos = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nsh-platform-linux.workspace = true
+nsh-platform-linux = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 nsh-platform-web = { workspace = true, optional = true }

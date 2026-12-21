@@ -305,12 +305,8 @@ pub(crate) fn check_bots_invariants_cached(
         // 3. Zero `ChatMessage` sequence gaps, valid read cursors, `ActionCard` status sync,
         //    and valid `RichEmbed(kind: "card")` payloads across all threads.
         for thread in &snap.chat_threads {
-            let page = server.call(
-                "chat.messages.list",
-                json!({ "thread_id": thread.id, "limit": 1000 }),
-            )?;
-            let messages: Vec<ChatMessage> =
-                serde_json::from_value(page.get("messages").cloned().unwrap_or_else(|| json!([])))?;
+            let (messages, read_seq) =
+                cache.cached_thread_messages(&server, host_name, &thread.id)?;
             if !messages.is_empty() {
                 let first_seq = messages[0].sequence;
                 if thread.last_sequence <= 1000 {
@@ -342,7 +338,7 @@ pub(crate) fn check_bots_invariants_cached(
             let is_bot_direct_thread =
                 thread.id == canban_bots::MAIN_THREAD_ID || thread.id.starts_with("thread:bot:");
             let mut saw_completed_non_user = false;
-            for msg in &messages {
+            for msg in messages.iter() {
                 for part in &msg.parts {
                     if let ChatContentPart::Text { text } = part {
                         ensure!(
@@ -531,11 +527,6 @@ pub(crate) fn check_bots_invariants_cached(
             if saw_completed_non_user {
                 world.hit("oracle.session_completeness_no_empty_completed_checked");
             }
-            let read_seq = page
-                .get("read_cursor")
-                .and_then(|v| v.get("last_read_sequence"))
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
             ensure!(
                 read_seq <= thread.last_sequence,
                 "[{host_name}] CHAT READ CURSOR OUT OF BOUNDS: thread '{}' last_read_sequence={} > last_sequence={}",
@@ -586,10 +577,10 @@ pub(crate) fn check_bots_invariants_cached(
 
         // 3b. Orchestration DB invariants: DAG acyclicity, depth <= 8, monotonic lifecycle,
         //     and Snapshot `active_orchestration` badge DB parity.
-        check_orchestration_db_invariants(world, host_name, &handle.home, snap)?;
+        check_orchestration_db_invariants(world, host_name, cache, snap)?;
 
         // 3c. TokenUsage DB, session reset, and Insights conservation invariants.
-        check_token_usage_invariants(world, host_name, &handle.home, &server, snap)?;
+        check_token_usage_invariants(world, host_name, cache, &server, snap)?;
 
         // 4. `Needs You` badge count == open actionable count + unique IDs + resolution integrity.
         let open_list_val =
@@ -728,38 +719,33 @@ pub(crate) fn check_bots_invariants_cached(
                 }
             }
 
-            let db_path = handle.home.join("canban.sqlite");
-            if db_path.exists()
-                && let Ok(conn) = rusqlite::Connection::open_with_flags(
-                    &db_path,
-                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-                )
-                && let Ok(mut stmt) = conn.prepare(
+            cache.with_server_ro_conn(host_name, |conn| {
+                if let Ok(mut stmt) = conn.prepare_cached(
                     "SELECT account_id, chat_id, COALESCE(topic_id, ''), COUNT(*) \
                      FROM channel_ambient_messages \
                      GROUP BY account_id, chat_id, COALESCE(topic_id, '')",
-                )
-                && let Ok(rows) = stmt.query_map([], |row| {
+                ) && let Ok(rows) = stmt.query_map([], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
                         row.get::<_, i64>(3)?,
                     ))
-                })
-            {
-                for row in rows.flatten() {
-                    let (acc_id, chat_id, topic_id, count) = row;
-                    let limit = max_limit_by_account
-                        .get(acc_id.as_str())
-                        .copied()
-                        .unwrap_or(canban_bots::DEFAULT_AMBIENT_BUFFER_LIMIT);
-                    ensure!(
-                        (count as usize) <= limit,
-                        "[{host_name}] CHANNEL AMBIENT BUFFER BOUND VIOLATION: ({acc_id}, {chat_id}, {topic_id}) has {count} rows > limit {limit}"
-                    );
+                }) {
+                    for row in rows.flatten() {
+                        let (acc_id, chat_id, topic_id, count) = row;
+                        let limit = max_limit_by_account
+                            .get(acc_id.as_str())
+                            .copied()
+                            .unwrap_or(canban_bots::DEFAULT_AMBIENT_BUFFER_LIMIT);
+                        ensure!(
+                            (count as usize) <= limit,
+                            "[{host_name}] CHANNEL AMBIENT BUFFER BOUND VIOLATION: ({acc_id}, {chat_id}, {topic_id}) has {count} rows > limit {limit}"
+                        );
+                    }
                 }
-            }
+                Ok(())
+            })?;
         }
     }
 
@@ -2015,20 +2001,25 @@ fn check_untrusted_hard_wall_policy() -> Result<()> {
 fn check_orchestration_db_invariants(
     world: &SimWorld,
     host_name: &str,
-    home: &std::path::Path,
+    cache: &StepSnapshotCache,
     snap: &canban_types::Snapshot,
 ) -> Result<()> {
-    let db_path = home.join("canban.sqlite");
-    if !db_path.exists() {
-        return Ok(());
-    }
-    let conn = rusqlite::Connection::open_with_flags(
-        &db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    cache
+        .with_server_ro_conn(host_name, |conn| {
+            check_orchestration_db_invariants_conn(world, host_name, conn, snap)
+        })?
+        .unwrap_or(());
+    Ok(())
+}
 
+fn check_orchestration_db_invariants_conn(
+    world: &SimWorld,
+    host_name: &str,
+    conn: &rusqlite::Connection,
+    snap: &canban_types::Snapshot,
+) -> Result<()> {
     // 1. DAG acyclicity, bounded depth, monotonic lifecycle on `agent_runs`.
-    let mut run_stmt = conn.prepare(
+    let mut run_stmt = conn.prepare_cached(
         "SELECT id, parent_run_id, status, depth, pending_action_id, started_at, finished_at
          FROM agent_runs",
     )?;
@@ -2402,17 +2393,15 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
 
         let mut messages_by_thread: BTreeMap<
             String,
-            (&canban_bots::ChatThreadSummary, Vec<ChatMessage>),
+            (
+                &canban_bots::ChatThreadSummary,
+                std::rc::Rc<Vec<ChatMessage>>,
+            ),
         > = BTreeMap::new();
         for thread in &snap.chat_threads {
-            let page = server.call(
-                "chat.messages.list",
-                json!({ "thread_id": thread.id, "limit": 1000 }),
-            )?;
-            let messages: Vec<ChatMessage> =
-                serde_json::from_value(page.get("messages").cloned().unwrap_or_else(|| json!([])))?;
+            let (messages, _) = cache.cached_thread_messages(&server, host_name, &thread.id)?;
             let mut has_completed_assistant = false;
-            for msg in &messages {
+            for msg in messages.iter() {
                 ensure!(
                     msg.status != ChatMessageStatus::Streaming,
                     "[{host_name}] STUCK STREAMING MESSAGE AT QUIESCENCE: thread '{}' message '{}' (seq={}) still has status=Streaming with 0 active ACP prompts",
@@ -2552,7 +2541,7 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                     }
                 }
                 for (tid, (_, msgs)) in &messages_by_thread {
-                    for m in msgs {
+                    for m in msgs.iter() {
                         if !matches!(m.sender_kind, ChatSenderKind::Bot | ChatSenderKind::Agent)
                             && m.client_request_key
                                 .as_deref()
@@ -2637,7 +2626,7 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                 let mut combined_text_by_thread: BTreeMap<String, String> = BTreeMap::new();
                 for (tid, (_, msgs)) in &messages_by_thread {
                     let mut all_text = String::new();
-                    for m in msgs {
+                    for m in msgs.iter() {
                         if m.sender_kind != ChatSenderKind::User
                             && m.status == ChatMessageStatus::Completed
                         {
@@ -2971,7 +2960,7 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
                         continue;
                     };
                     let mut window_text = String::new();
-                    for m in msgs {
+                    for m in msgs.iter() {
                         if m.sender_kind != ChatSenderKind::User
                             && m.status == ChatMessageStatus::Completed
                             && m.sequence > *trig_seq
@@ -3174,88 +3163,85 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
         let channel_ack_fp_fired = fp_stats
             .get(canban_types::FP_CHANNEL_AFTER_SEND_BEFORE_ACK)
             .is_some_and(|st| st.fired > 0);
-        let db_path = handle.home.join("canban.sqlite");
         if !had_storage_fault
             && !channel_ack_fp_fired
             && !world.host_was_faulted(host_name)
             && !snap.channel_accounts.is_empty()
-            && db_path.exists()
-            && let Ok(conn) = rusqlite::Connection::open_with_flags(
-                &db_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )
         {
-            let clean_enabled_accounts: BTreeSet<&str> = snap
-                .channel_accounts
-                .iter()
-                .filter(|acc| {
-                    acc.enabled
-                        && acc.status == canban_bots::ChannelAccountStatus::Connected
-                        && !handle.channel_transport.had_send_fault(&acc.id)
-                })
-                .map(|acc| acc.id.as_str())
-                .collect();
-            let mut verified_channel_reply = false;
-            for (tid, (_, msgs)) in &messages_by_thread {
-                let Some(rest) = tid.strip_prefix("thread:channel:") else {
-                    continue;
-                };
-                let mut parts = rest.splitn(4, ':');
-                let Some(acc_id) = parts.next() else {
-                    continue;
-                };
-                let Some(_bot_id) = parts.next() else {
-                    continue;
-                };
-                let Some(chat_id) = parts.next() else {
-                    continue;
-                };
-                if !clean_enabled_accounts.contains(acc_id) {
-                    continue;
-                }
-                let recorded = handle.channel_transport.recorded_for(acc_id);
-                for msg in msgs {
-                    if msg.sender_kind != ChatSenderKind::Bot
-                        || msg.status != ChatMessageStatus::Completed
-                    {
+            cache.with_server_ro_conn(host_name, |conn| {
+                let clean_enabled_accounts: BTreeSet<&str> = snap
+                    .channel_accounts
+                    .iter()
+                    .filter(|acc| {
+                        acc.enabled
+                            && acc.status == canban_bots::ChannelAccountStatus::Connected
+                            && !handle.channel_transport.had_send_fault(&acc.id)
+                    })
+                    .map(|acc| acc.id.as_str())
+                    .collect();
+                let mut verified_channel_reply = false;
+                for (tid, (_, msgs)) in &messages_by_thread {
+                    let Some(rest) = tid.strip_prefix("thread:channel:") else {
+                        continue;
+                    };
+                    let mut parts = rest.splitn(4, ':');
+                    let Some(acc_id) = parts.next() else {
+                        continue;
+                    };
+                    let Some(_bot_id) = parts.next() else {
+                        continue;
+                    };
+                    let Some(chat_id) = parts.next() else {
+                        continue;
+                    };
+                    if !clean_enabled_accounts.contains(acc_id) {
                         continue;
                     }
-                    let text = combined_message_text(msg);
-                    if text.trim().is_empty() {
-                        continue;
+                    let recorded = handle.channel_transport.recorded_for(acc_id);
+                    for msg in msgs.iter() {
+                        if msg.sender_kind != ChatSenderKind::Bot
+                            || msg.status != ChatMessageStatus::Completed
+                        {
+                            continue;
+                        }
+                        let text = combined_message_text(msg);
+                        if text.trim().is_empty() {
+                            continue;
+                        }
+                        let ack_key = format!("channel_outbound_ack:{}", msg.id);
+                        let acked: bool = conn
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM operations WHERE id = ?1)",
+                                [&ack_key],
+                                |r| r.get::<_, i64>(0),
+                            )
+                            .map(|v| v != 0)
+                            .unwrap_or(false);
+                        ensure!(
+                            acked,
+                            "[{host_name}] CHANNEL REPLY COMPLETENESS VIOLATION: completed Bot message '{}' (seq={}, text={:?}) in channel thread '{}' was NEVER delivered/acked to account '{}'",
+                            msg.id,
+                            msg.sequence,
+                            text,
+                            tid,
+                            acc_id
+                        );
+                        ensure!(
+                            recorded.iter().any(|op| op.chat_id == chat_id),
+                            "[{host_name}] CHANNEL REPLY COMPLETENESS VIOLATION: acked Bot message '{}' in channel thread '{}' has zero recorded outbound ops on SimChannelTransport for account '{}' chat '{}'",
+                            msg.id,
+                            tid,
+                            acc_id,
+                            chat_id
+                        );
+                        verified_channel_reply = true;
                     }
-                    let ack_key = format!("channel_outbound_ack:{}", msg.id);
-                    let acked: bool = conn
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM operations WHERE id = ?1)",
-                            [&ack_key],
-                            |r| r.get::<_, i64>(0),
-                        )
-                        .map(|v| v != 0)
-                        .unwrap_or(false);
-                    ensure!(
-                        acked,
-                        "[{host_name}] CHANNEL REPLY COMPLETENESS VIOLATION: completed Bot message '{}' (seq={}, text={:?}) in channel thread '{}' was NEVER delivered/acked to account '{}'",
-                        msg.id,
-                        msg.sequence,
-                        text,
-                        tid,
-                        acc_id
-                    );
-                    ensure!(
-                        recorded.iter().any(|op| op.chat_id == chat_id),
-                        "[{host_name}] CHANNEL REPLY COMPLETENESS VIOLATION: acked Bot message '{}' in channel thread '{}' has zero recorded outbound ops on SimChannelTransport for account '{}' chat '{}'",
-                        msg.id,
-                        tid,
-                        acc_id,
-                        chat_id
-                    );
-                    verified_channel_reply = true;
                 }
-            }
-            if verified_channel_reply {
-                world.hit("oracle.channel_reply_completeness_checked");
-            }
+                if verified_channel_reply {
+                    world.hit("oracle.channel_reply_completeness_checked");
+                }
+                Ok(())
+            })?;
         }
 
         checked_any = true;
@@ -3277,20 +3263,26 @@ pub(crate) fn check_bots_quiescent_reboot_invariants_cached(
 fn check_token_usage_invariants(
     world: &SimWorld,
     host_name: &str,
-    home: &std::path::Path,
+    cache: &StepSnapshotCache,
     server: &canban_app_server::AppServer,
     snap: &canban_types::Snapshot,
 ) -> Result<()> {
-    let db_path = home.join("canban.sqlite");
-    if !db_path.exists() {
-        return Ok(());
-    }
-    let conn = rusqlite::Connection::open_with_flags(
-        &db_path,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    cache
+        .with_server_ro_conn(host_name, |conn| {
+            check_token_usage_invariants_conn(world, host_name, conn, server, snap)
+        })?
+        .unwrap_or(());
+    Ok(())
+}
 
-    let mut stmt = conn.prepare(
+fn check_token_usage_invariants_conn(
+    world: &SimWorld,
+    host_name: &str,
+    conn: &rusqlite::Connection,
+    server: &canban_app_server::AppServer,
+    snap: &canban_types::Snapshot,
+) -> Result<()> {
+    let mut stmt = conn.prepare_cached(
         "SELECT thread_id, session_id, runtime, model, turn_index, is_subagent,
                 uncached_input_tokens, cached_read_tokens, cached_write_tokens,
                 output_tokens, thought_tokens, created_at

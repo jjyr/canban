@@ -217,7 +217,7 @@ pub fn expand(ui: Ui) -> impl IntoElement {
     })
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, target_os = "macos", feature = "local-host"))]
 mod tests {
     use canban_ui_kit::tokens::MONO_FONT;
     use nsh_core::{

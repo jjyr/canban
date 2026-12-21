@@ -720,12 +720,42 @@ fn agent_catalog_and_diagnostics_detect_custom_prefix_pi_via_hc_env_path() {
 fn resolve_pr_remote_matches_upstream_and_falls_back_to_github_urls() {
     use canban_workspaces::compare::PrRemoteSource;
 
+    struct IsolatedGitConfigRunner(canban_exec::SystemRunner);
+    impl canban_exec::CommandRunner for IsolatedGitConfigRunner {
+        fn run(&self, spec: &canban_exec::CommandSpec) -> Result<canban_exec::ExecOutput> {
+            let mut isolated = spec.clone();
+            isolated
+                .env_set
+                .insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
+            isolated
+                .env_set
+                .insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
+            self.0.run(&isolated)
+        }
+        fn find_executable(&self, name: &str) -> Option<PathBuf> {
+            self.0.find_executable(name)
+        }
+        fn shell_env(&self) -> canban_exec::ShellEnvSnapshot {
+            self.0.shell_env()
+        }
+        fn hostname(&self) -> String {
+            self.0.hostname()
+        }
+        fn is_system(&self) -> bool {
+            self.0.is_system()
+        }
+    }
+
     let (_dir, app, project, _card) = setup();
     let repo_dir = PathBuf::from(&project.directory);
-    let ops = app.ops();
+    let ops = canban_workspaces::Ops::local_with_runner(Arc::new(IsolatedGitConfigRunner(
+        canban_exec::SystemRunner,
+    )));
     let run_git = |args: &[&str]| {
         let out = canban_exec::raw_command("git")
             .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
             .current_dir(&repo_dir)
             .output()
             .unwrap();

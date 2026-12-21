@@ -140,12 +140,25 @@ pub enum BotChaosOp {
 /// Samples a deterministic [`BotChaosOp`] from `rng`.
 pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
     match rng.random_range(0..30) {
-        0 => BotChaosOp::ConversationLifecycleOp {
-            op_pick: rng.random_range(0..3),
-            thread_pick: rng.random_range(0..16),
-            project_scoped: rng.random_bool(0.50),
-            tag,
-        },
+        0 => {
+            let op_pick = rng.random_range(0..3);
+            let thread_pick: usize = rng.random_range(0..16);
+            let project_scoped = rng.random_bool(0.50);
+            if thread_pick.is_multiple_of(3) {
+                BotChaosOp::ConversationLifecycleOp {
+                    op_pick,
+                    thread_pick,
+                    project_scoped,
+                    tag,
+                }
+            } else {
+                BotChaosOp::AgySwarmSessionLifecycle {
+                    target_kind: op_pick,
+                    followup_flush: true,
+                    tag,
+                }
+            }
+        }
         15 => {
             let mode_pick = rng.random_range(0..3);
             let _preserve_rng_thread = rng.random_range(0..16);
@@ -198,12 +211,19 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
                 }
             }
         }
-        10 | 17 => BotChaosOp::UpdateBotConfig {
+        10 => BotChaosOp::UpdateBotConfig {
             bot_pick: rng.random_range(0..16),
             preset_auto: rng.random_bool(0.50),
             model_pick: rng.random_range(0..3),
             mode_pick: rng.random_range(0..3),
         },
+        17 => {
+            let _bot_pick = rng.random_range(0..16);
+            let _preset_auto = rng.random_bool(0.50);
+            let _model_pick = rng.random_range(0..3);
+            let _mode_pick = rng.random_range(0..3);
+            BotChaosOp::ProjectBotGitObserve { op_pick: 1, tag }
+        }
         11 | 12 => BotChaosOp::BotScheduleOp {
             bot_pick: rng.random_range(0..16),
             op_pick: rng.random_range(0..3),
@@ -233,15 +253,27 @@ pub fn sample_bot_chaos_op(rng: &mut StdRng, tag: u32) -> BotChaosOp {
             let pick = rng.random_range(0..6);
             BotChaosOp::AgySwarmSessionLifecycle {
                 target_kind: pick % 3,
-                followup_flush: pick >= 3,
+                followup_flush: pick >= 1,
                 tag,
             }
         }
-        29 => BotChaosOp::ChatSteer {
-            thread_pick: rng.random_range(0..16),
-            with_image: rng.random_bool(0.50),
-            tag,
-        },
+        29 => {
+            let thread_pick = rng.random_range(0..16);
+            let flag = rng.random_bool(0.50);
+            if tag.is_multiple_of(2) {
+                BotChaosOp::McpToolCall {
+                    untrusted: flag,
+                    tool_pick: (thread_pick % 4) as u8,
+                    tag,
+                }
+            } else {
+                BotChaosOp::ChatSteer {
+                    thread_pick,
+                    with_image: flag,
+                    tag,
+                }
+            }
+        }
         _ => BotChaosOp::ProjectBotGitObserve {
             op_pick: rng.random_range(0..2),
             tag,
@@ -3434,12 +3466,12 @@ pub fn execute_bot_chaos_op(
                         }
                     }
                 }
-                8 | 9 => {
-                    // Arm 7a (8) & Arm 7b (9): **Codex** mid-stream native `turn/steer` (with Arm
-                    // 7b injecting `FP_ACP_NATIVE_STEER_REJECT` -> `-32002` warm fallback, and
-                    // periodic `FP_ACP_INFLIGHT_PRE_STEER_CHUNK` Bug #1 seam) with strict causal
-                    // order & content completeness checks.
-                    let inject_reject = fault_pick % 12 == 9;
+                4 | 8 | 9 => {
+                    // Arm 7a (8) & Arm 7b (9) (+ reassigned 4): **Codex** mid-stream native
+                    // `turn/steer` (with reject fallback injecting `FP_ACP_NATIVE_STEER_REJECT`
+                    // -> `-32002` warm fallback, and periodic `FP_ACP_INFLIGHT_PRE_STEER_CHUNK`
+                    // Bug #1 seam) with strict causal order & content completeness checks.
+                    let inject_reject = fault_pick % 12 == 9 || fault_pick % 12 == 4;
                     let inject_inflight = tag.is_multiple_of(2);
                     let pre_marker = format!("Chaos codex pre-steer {tag}");
                     let steer_prompt = format!("Chaos codex native steer {tag}");
@@ -4000,9 +4032,9 @@ pub fn execute_bot_chaos_op(
                         executed = true;
                     }
                 }
-                3 | 4 => {
+                3 => {
                     // Handshake EOF (`connect` or `initialize`) after context reset.
-                    let fp_name = if fault_pick % 12 == 3 {
+                    let fp_name = if tag.is_multiple_of(2) {
                         FP_ACP_EOF_ON_CONNECT
                     } else {
                         FP_ACP_EOF_ON_INITIALIZE
@@ -4347,6 +4379,14 @@ pub fn execute_bot_chaos_op(
                 // - On odd tags, advance 60ms so the idle reply starts persisting and exercise
                 //   mid-stream Agy native `chat.steer` with strict causal order checks.
                 if tag % 2 == 1 {
+                    let host_for_emit = host.clone();
+                    let _ = world.wait_until(200, |w| {
+                        Ok(w.acp(&host_for_emit).is_some_and(|a| {
+                            a.untainted_emitted_parent_replies()
+                                .iter()
+                                .any(|r| r.session_id == provider_sid && r.text == final_marker)
+                        }))
+                    });
                     let _ = world.advance(std::time::Duration::from_millis(60));
                     let pre_marker = format!("Chaos {kind_label} swarm followup pre ({tag}) ");
                     let steer_marker = format!("Chaos {kind_label} swarm steered reply ({tag}).");

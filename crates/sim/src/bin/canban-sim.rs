@@ -54,7 +54,7 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         seeds: u64,
         /// Parallel worker threads (default: 1; e.g. `--jobs 4`).
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, overrides_with = "jobs")]
         jobs: usize,
         /// Operations per chaos run.
         #[arg(long, default_value_t = 40)]
@@ -109,7 +109,7 @@ enum Command {
         #[arg(long)]
         duration: Option<u64>,
         /// Parallel worker threads (default: 1; e.g. `--jobs 4`).
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, overrides_with = "jobs")]
         jobs: usize,
         /// Number of random operations per chaos seed.
         #[arg(long, default_value_t = 40)]
@@ -143,7 +143,7 @@ enum Command {
         #[arg(long, default_value = DEFAULT_CORPUS_FILE)]
         file: PathBuf,
         /// Parallel worker threads (default: 1; e.g. `--jobs 4`).
-        #[arg(long, default_value_t = 1)]
+        #[arg(long, default_value_t = 1, overrides_with = "jobs")]
         jobs: usize,
         /// Default operations count when a corpus line omits `[ops]`.
         #[arg(long, default_value_t = 40)]
@@ -2014,6 +2014,32 @@ fn resolve_corpus_path(file: &Path) -> PathBuf {
     file.to_path_buf()
 }
 
+fn scenario_cost_rank(sc: Scenario) -> u16 {
+    match sc {
+        Scenario::MultihostUiInteraction => 1000,
+        Scenario::GitHubSync => 900,
+        Scenario::ClientPages => 850,
+        Scenario::WorkspacesDelivery => 800,
+        Scenario::CardAutomation => 780,
+        Scenario::Chaos => 750,
+        Scenario::ProjectImportExport => 720,
+        Scenario::AcpStateMachineAndSteer => 680,
+        Scenario::UiPerfAsync => 650,
+        Scenario::ReviewAndEvents => 620,
+        Scenario::BotRedesignLifecycle => 610,
+        Scenario::ChannelMultiplatformAndAcpMode => 580,
+        Scenario::RemoteHostReboot => 500,
+        Scenario::UiHoverStability => 450,
+        Scenario::AcpLifecycleRecovery => 440,
+        Scenario::MultihostChatFastpath => 400,
+        Scenario::WorkbenchAnnotations => 390,
+        Scenario::RemoteFaults => 380,
+        Scenario::EnvSync => 360,
+        Scenario::TransportAuth => 340,
+        _ => 200,
+    }
+}
+
 fn run_corpus(
     file: PathBuf,
     jobs: usize,
@@ -2026,6 +2052,21 @@ fn run_corpus(
     let entries = load_replay_file(&resolved, default_ops)?;
     let total = entries.len();
     let workers = jobs.max(1).min(total.max(1));
+    let mut indexed_entries: Vec<(usize, ReplayEntry)> = entries
+        .into_iter()
+        .enumerate()
+        .map(|(i, e)| (i + 1, e))
+        .collect();
+    if workers > 1 {
+        indexed_entries.sort_by(|a, b| {
+            b.1.ops
+                .cmp(&a.1.ops)
+                .then_with(|| {
+                    scenario_cost_rank(b.1.scenario).cmp(&scenario_cost_rank(a.1.scenario))
+                })
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    }
 
     println!(
         "Replaying {} corpus regression seed(s) from {} (jobs={workers}, seed_timeout={})...",
@@ -2045,7 +2086,7 @@ fn run_corpus(
     let total_coverage: Arc<Mutex<CoverageTracker>> = Arc::new(Mutex::new(CoverageTracker::new()));
     let total_wire: Arc<Mutex<WirePayloadTracker>> =
         Arc::new(Mutex::new(WirePayloadTracker::new()));
-    let entries_ref = Arc::new(entries);
+    let entries_ref = Arc::new(indexed_entries);
     let started = Instant::now();
 
     let timeout_hook: Option<TimeoutHook> = report_json.clone().map(|report_path| {
@@ -2116,10 +2157,10 @@ fn run_corpus(
             scope.spawn(move || {
                 loop {
                     let idx = next_idx.fetch_add(1, Ordering::SeqCst);
-                    let Some(entry) = entries.get(idx) else {
+                    let Some((n, entry)) = entries.get(idx) else {
                         break;
                     };
-                    let n = idx + 1;
+                    let n = *n;
                     println!(
                         "[{n}/{total} w{worker_id}] START {:<15} seed={} ops={}",
                         entry.scenario.name(),
@@ -2402,6 +2443,14 @@ fn run_suite(
     ));
     let total = plan.len();
     let workers = jobs.max(1).min(total.max(1));
+    let mut plan = plan;
+    if workers > 1 && report_scenario == "all" {
+        plan.sort_by(|a, b| {
+            scenario_cost_rank(b.scenario)
+                .cmp(&scenario_cost_rank(a.scenario))
+                .then_with(|| a.seed.cmp(&b.seed))
+        });
+    }
     let plan_ref = Arc::new(plan);
     let next_idx = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
@@ -3220,8 +3269,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            403,
-            "full suite coverage gate must require 403 properties"
+            412,
+            "full suite coverage gate must require 412 properties"
         );
         assert_eq!(
             unique.len(),

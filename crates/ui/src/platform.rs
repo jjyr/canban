@@ -5,23 +5,23 @@
 use anyhow::{Context, Result, ensure};
 #[cfg(not(feature = "local-host"))]
 use anyhow::{Result, ensure};
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(feature = "local-host", any(target_os = "macos", target_os = "linux")))]
 use std::{marker::PhantomData, sync::Mutex};
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(feature = "local-host", any(target_os = "macos", target_os = "linux")))]
 #[derive(Clone)]
 struct WindowLaunch {
     title: String,
     size: (i32, i32),
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(feature = "local-host", any(target_os = "macos", target_os = "linux")))]
 static WINDOW_LAUNCH: Mutex<Option<WindowLaunch>> = Mutex::new(None);
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(feature = "local-host", any(target_os = "macos", target_os = "linux")))]
 struct WindowHost<C>(PhantomData<C>);
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(all(feature = "local-host", any(target_os = "macos", target_os = "linux")))]
 impl<C> nsh_core::element::Component for WindowHost<C>
 where
     C: nsh_core::element::Component,
@@ -76,16 +76,16 @@ pub const ON_THIS_MACHINE: &str = "on this machine";
 /// Registers Canban's native UI sets and platform-specific native components
 /// before launching the main application window.
 pub fn init_host(ui_sets: Vec<nsh_core::element::Registry>) {
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "local-host", target_os = "macos"))]
     {
         nsh_platform_macos::set_components(canban_terminal::native::register);
         nsh_platform_macos::set_ui_sets(ui_sets);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "local-host", target_os = "linux"))]
     {
         nsh_platform_linux::set_ui_sets(ui_sets);
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(all(feature = "local-host", any(target_os = "macos", target_os = "linux"))))]
     {
         let _ = ui_sets;
     }
@@ -99,14 +99,14 @@ where
     C::Props: Default,
 {
     let title = title.into();
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[cfg(all(feature = "local-host", any(target_os = "macos", target_os = "linux")))]
     {
         *WINDOW_LAUNCH.lock().unwrap_or_else(|e| e.into_inner()) = Some(WindowLaunch {
             title: title.clone(),
             size,
         });
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(all(feature = "local-host", target_os = "macos"))]
     {
         let code = nsh_platform_macos::run_app(
             nsh_platform_macos::AppSource::Rust(
@@ -122,7 +122,7 @@ where
         );
         code == std::process::ExitCode::SUCCESS
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "local-host", target_os = "linux"))]
     {
         let code = nsh_platform_linux::run_app(
             nsh_platform_linux::AppSource::Rust(
@@ -138,7 +138,7 @@ where
         );
         code == nsh_platform_linux::gtk4::glib::ExitCode::SUCCESS
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(all(feature = "local-host", any(target_os = "macos", target_os = "linux"))))]
     {
         let _ = (app_id, title, size);
         false

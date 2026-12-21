@@ -1874,6 +1874,7 @@ pub fn run(seed: u64) -> Result<u64> {
 fn run_issue3_polling_efficiency(seed: u64) -> Result<u64> {
     let mut cfg = SimWorldConfig::mobile_default(seed ^ 0x1553_0003, "github_sync_issue3");
     cfg.remote_hosts = vec!["remote-a".into()];
+    cfg.tick_ms = 100;
 
     run_with_world(cfg, |world| {
         let mut oracle = InvariantOracle::default();

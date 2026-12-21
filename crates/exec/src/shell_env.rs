@@ -268,7 +268,7 @@ fn kill_probe_process(child: &mut std::process::Child) {
         if let Ok(pgid) = i32::try_from(child.id())
             && pgid > 0
         {
-            // SAFETY: `child` was spawned in its own process group (`process_group(0)`),
+            // SAFETY: `child` was spawned in its own session via `setsid()` (so `pgid == pid`),
             // so `-pgid` terminates the shell and any grandchild holding stdout open.
             unsafe {
                 let _ = kill(-pgid, SIGKILL);
@@ -297,7 +297,21 @@ fn run_shell_probe_bytes(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        // Start a new session without a controlling TTY (with pgid == pid) so
+        // interactive shell probes (`-ilc`) never suspend on SIGTTIN/SIGTTOU
+        // while `kill(-pgid, SIGKILL)` still tears down the process group.
+        // SAFETY: `setsid` is async-signal-safe and takes no pointers.
+        unsafe {
+            cmd.pre_exec(|| {
+                unsafe extern "C" {
+                    fn setsid() -> i32;
+                }
+                if setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
 
     let mut child = cmd.spawn().ok()?;

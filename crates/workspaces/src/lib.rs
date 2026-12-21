@@ -1488,8 +1488,36 @@ mod tests {
     }
     #[test]
     fn remote_urls_prioritizes_preferred_remote_and_handles_non_git_directories() {
+        struct IsolatedGitConfigRunner(canban_exec::SystemRunner);
+        impl canban_exec::CommandRunner for IsolatedGitConfigRunner {
+            fn run(&self, spec: &canban_exec::CommandSpec) -> Result<canban_exec::ExecOutput> {
+                let mut isolated = spec.clone();
+                isolated
+                    .env_set
+                    .insert("GIT_CONFIG_GLOBAL".into(), "/dev/null".into());
+                isolated
+                    .env_set
+                    .insert("GIT_CONFIG_NOSYSTEM".into(), "1".into());
+                self.0.run(&isolated)
+            }
+            fn find_executable(&self, name: &str) -> Option<PathBuf> {
+                self.0.find_executable(name)
+            }
+            fn shell_env(&self) -> canban_exec::ShellEnvSnapshot {
+                self.0.shell_env()
+            }
+            fn hostname(&self) -> String {
+                self.0.hostname()
+            }
+            fn is_system(&self) -> bool {
+                self.0.is_system()
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
-        let ops = Ops::local();
+        let ops = Ops::local_with_runner(std::sync::Arc::new(IsolatedGitConfigRunner(
+            canban_exec::SystemRunner,
+        )));
         assert!(
             ops.remote_urls(dir.path().to_str().unwrap(), "origin")
                 .is_empty()
@@ -1501,8 +1529,8 @@ mod tests {
 
         let repo = dir.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
-        checked(&repo, &["init", "-b", "main"]).unwrap();
-        checked(
+        ops.checked(&repo, &["init", "-b", "main"]).unwrap();
+        ops.checked(
             &repo,
             &[
                 "remote",
@@ -1512,7 +1540,7 @@ mod tests {
             ],
         )
         .unwrap();
-        checked(
+        ops.checked(
             &repo,
             &["remote", "add", "origin", "git@github.com:jjyr/canban.git"],
         )
