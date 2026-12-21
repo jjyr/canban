@@ -795,9 +795,11 @@ fn verify_mobile_chat_refresh_and_embeds(
     mounted.press(&mut core, &clock, "Chat actions")?;
     ensure!(
         mounted.contains_text("Bot Settings")
-            && mounted.contains_text("Switch Engine / Model")
-            && mounted.contains_text("Board"),
-        "tapping 'Chat actions' (...) must open the mobile Actions sheet with 'Bot Settings', 'Switch Engine / Model', and 'Board'"
+            && mounted.contains_text("Board")
+            && !mounted.contains_text("Switch Engine / Model")
+            && !mounted.contains_text("Promote to Card")
+            && !mounted.contains_text("New Context"),
+        "tapping 'Chat actions' (...) must open the mobile Actions sheet with 'Bot Settings' and 'Board', omitting redundant 'Switch Engine / Model', 'Promote to Card', and 'New Context'"
     );
 
     Ok(())

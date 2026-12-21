@@ -5064,13 +5064,9 @@ fn handle_workbench_action(
     m: &ChatThreadViewModel,
     action: &str,
     bot_settings_open: Signal<bool>,
-    quick_model_picker_open: Signal<bool>,
 ) {
     trigger_haptic(Haptic::Selection);
     match action {
-        "switch_engine" => {
-            open_quick_model_picker(ui, &m.host_id, quick_model_picker_open);
-        }
         "bot_settings" | "channel_bindings" | "rename" | "delete" => {
             open_thread_settings(ui, state, m, bot_settings_open);
         }
@@ -5078,114 +5074,6 @@ fn handle_workbench_action(
             if m.is_conversation {
                 archive_conversation(ui, state, m.thread_id.clone(), bot_settings_open);
             }
-        }
-        "promote_to_card" => {
-            let tid = m.thread_id.clone();
-            if ui.is_entity_pending_untracked(&tid) {
-                return;
-            }
-            let scope_id = m.scope_id.clone().filter(|p| !is_global_project(p));
-            let host_opt = remote_host_for_entity(ui, &tid);
-            let msg_id = ui.chats.threads.with_untracked(|map| {
-                map.get(&tid).and_then(|st| {
-                    st.messages
-                        .iter()
-                        .rev()
-                        .find(|msg| {
-                            !msg.id.starts_with("optimistic:")
-                                && msg.parts.iter().any(|p| {
-                                    matches!(p, ChatContentPart::Text { text } if !text.trim().is_empty())
-                                })
-                        })
-                        .or_else(|| {
-                            st.messages
-                                .iter()
-                                .rev()
-                                .find(|msg| !msg.id.starts_with("optimistic:"))
-                        })
-                        .map(|msg| msg.id.clone())
-                })
-            });
-            let Some(message_id) = msg_id else {
-                ui.notify("No message to promote");
-                return;
-            };
-            let guard = ui.begin_in_flight_guard(
-                tid.clone(),
-                InFlightMutationKind::ThreadSettingsUpdate {
-                    title: None,
-                    acp_agent: None,
-                    acp_model: None,
-                    reasoning_effort: None,
-                    orchestrator: None,
-                },
-            );
-            ui.spawn(async move {
-                let mut params = json!({
-                    "thread_id": tid,
-                    "message_id": message_id,
-                });
-                if let Some(pid) = scope_id {
-                    params["project_id"] = json!(pid);
-                }
-                if let Some(ref h) = host_opt {
-                    params["host_id"] = json!(h);
-                }
-                match ui
-                    .call_routed_async("chat.promote_to_card", params, host_opt.as_deref())
-                    .await
-                {
-                    Ok(val) => {
-                        if let Some(card_val) = val.get("card") {
-                            ui.record_committed_write(
-                                "card.create",
-                                card_val,
-                                host_opt.as_deref().unwrap_or(""),
-                            );
-                        }
-                        guard.finish(true, None);
-                        ui.notify("Promoted to Card");
-                    }
-                    Err(err) => {
-                        guard.finish(false, Some(format!("Promote failed: {err}")));
-                    }
-                }
-            });
-        }
-        "new_context" => {
-            let tid = m.thread_id.clone();
-            if ui.is_entity_pending_untracked(&tid) {
-                return;
-            }
-            let host_opt = remote_host_for_entity(ui, &tid);
-            let guard = ui.begin_in_flight_guard(
-                tid.clone(),
-                InFlightMutationKind::ThreadSettingsUpdate {
-                    title: None,
-                    acp_agent: None,
-                    acp_model: None,
-                    reasoning_effort: None,
-                    orchestrator: None,
-                },
-            );
-            ui.spawn(async move {
-                let mut params = json!({ "thread_id": tid });
-                if let Some(ref h) = host_opt {
-                    params["host_id"] = json!(h);
-                }
-                match ui
-                    .call_routed_async("chat.new_context", params, host_opt.as_deref())
-                    .await
-                {
-                    Ok(_) => {
-                        guard.finish(true, None);
-                        ui.notify("Started new context");
-                    }
-                    Err(err) => {
-                        guard.finish(false, Some(format!("New context failed: {err}")));
-                    }
-                }
-            });
         }
         "copy_link" => {
             let link = format!("/?thread={}", encode_thread_query(&m.thread_id));
@@ -8846,21 +8734,17 @@ fn chat_actions_sheet_body(
     state: MobileState,
     m: ChatThreadViewModel,
     bot_settings_open: Signal<bool>,
-    quick_model_picker_open: Signal<bool>,
     actions_sheet_open: Signal<bool>,
 ) -> View {
     let mut actions: Vec<(&'static str, &'static str, Icon, bool)> = Vec::new();
     if !m.is_conversation {
         actions.push(("bot_settings", "Bot Settings", Icon::Settings, false));
     }
-    actions.push(("switch_engine", "Switch Engine / Model", Icon::Agent, false));
     if m.is_conversation {
         actions.push(("rename", "Rename", Icon::Edit, false));
         actions.push(("archive", "Archive", Icon::Archive, false));
         actions.push(("delete", "Delete", Icon::Close, true));
     }
-    actions.push(("promote_to_card", "Promote to Card", Icon::Plus, false));
-    actions.push(("new_context", "New Context", Icon::Refresh, false));
     actions.push(("copy_link", "Copy Link", Icon::Copy, false));
     actions.push(("board", "Board", Icon::Board, false));
     if thread_diff_card_id(ui, &m).is_some() {
@@ -8901,14 +8785,7 @@ fn chat_actions_sheet_body(
                 )
                 .on_press(move |_: &()| {
                     let _ = actions_sheet_open.try_set(false);
-                    handle_workbench_action(
-                        ui,
-                        state,
-                        &m_row,
-                        action_id,
-                        bot_settings_open,
-                        quick_model_picker_open,
-                    );
+                    handle_workbench_action(ui, state, &m_row, action_id, bot_settings_open);
                 })
                 .into_element()
         })
@@ -8952,14 +8829,7 @@ fn pushed_page_shell(
                 "Actions".to_owned(),
                 true,
                 close_cb,
-                chat_actions_sheet_body(
-                    ui,
-                    state,
-                    m,
-                    bot_settings_open,
-                    quick_model_picker_open,
-                    actions_sheet_open,
-                ),
+                chat_actions_sheet_body(ui, state, m, bot_settings_open, actions_sheet_open),
             )
             .into_element()
         }));
@@ -8993,209 +8863,115 @@ fn pushed_page_shell(
 
     if is_ios() {
         let scope_ios = scope_host_id.clone();
-        page =
-            page.header_right_items(move || {
-                let m = model.get();
-                let host_scope = if m.host_id.trim().is_empty() {
-                    scope_ios.as_deref()
-                } else {
-                    Some(m.host_id.as_str())
-                };
-                if let Some(ext) = m.external_channel {
-                    let bound_bot_id = m.bot_id.clone().unwrap_or_else(|| {
-                        ui.snapshot.with_untracked(|s| {
-                            qualify_bot_id_for_host(s, &m.host_id, &ext.bound_bot_id)
-                        })
-                    });
-                    let mut header_items = vec![
-                        HeaderItem::symbol("gearshape")
-                            .key("chat-bot-settings")
-                            .label("Bot Settings")
-                            .on_press(move || {
-                                trigger_haptic(Haptic::Selection);
-                                state.open_sheet(MobileSheet::BotSettings(bound_bot_id.clone()));
-                            }),
-                    ];
-                    if let Some(item) = ios_header_reconnect_item(ui, state, host_scope) {
-                        header_items.push(item);
-                    }
-                    return header_items;
-                }
-                let is_conv = m.is_conversation;
-                let mut items: Vec<MenuItem> = Vec::new();
-                if !is_conv {
-                    let m_bot = m.clone();
-                    items.push(MenuItem::new("Bot Settings").symbol("gearshape").on_select(
-                        move || {
-                            handle_workbench_action(
-                                ui,
-                                state,
-                                &m_bot,
-                                "bot_settings",
-                                bot_settings_open,
-                                quick_model_picker_open,
-                            )
-                        },
-                    ));
-                }
-                let m_eng = m.clone();
-                items.push(
-                    MenuItem::new("Switch Engine / Model")
-                        .symbol("slider.horizontal.3")
-                        .on_select(move || {
-                            handle_workbench_action(
-                                ui,
-                                state,
-                                &m_eng,
-                                "switch_engine",
-                                bot_settings_open,
-                                quick_model_picker_open,
-                            )
-                        }),
-                );
-                if is_conv {
-                    let m_ren = m.clone();
-                    let m_arc = m.clone();
-                    let m_del = m.clone();
-                    items.push(MenuItem::new("Rename").symbol("pencil").on_select(move || {
-                        handle_workbench_action(
-                            ui,
-                            state,
-                            &m_ren,
-                            "rename",
-                            bot_settings_open,
-                            quick_model_picker_open,
-                        )
-                    }));
-                    items.push(MenuItem::new("Archive").symbol("archivebox").on_select(
-                        move || {
-                            handle_workbench_action(
-                                ui,
-                                state,
-                                &m_arc,
-                                "archive",
-                                bot_settings_open,
-                                quick_model_picker_open,
-                            )
-                        },
-                    ));
-                    items.push(MenuItem::new("Delete").symbol("trash").on_select(move || {
-                        handle_workbench_action(
-                            ui,
-                            state,
-                            &m_del,
-                            "delete",
-                            bot_settings_open,
-                            quick_model_picker_open,
-                        )
-                    }));
-                }
-                let m_promote = m.clone();
-                items.push(
-                    MenuItem::new("Promote to Card")
-                        .symbol("arrow.up.right.square")
-                        .on_select(move || {
-                            handle_workbench_action(
-                                ui,
-                                state,
-                                &m_promote,
-                                "promote_to_card",
-                                bot_settings_open,
-                                quick_model_picker_open,
-                            )
-                        }),
-                );
-                let m_new_ctx = m.clone();
-                items.push(
-                    MenuItem::new("New Context")
-                        .symbol("arrow.clockwise")
-                        .on_select(move || {
-                            handle_workbench_action(
-                                ui,
-                                state,
-                                &m_new_ctx,
-                                "new_context",
-                                bot_settings_open,
-                                quick_model_picker_open,
-                            )
-                        }),
-                );
-                let m_link = m.clone();
-                items.push(
-                    MenuItem::new("Copy Link")
-                        .symbol("link")
-                        .on_select(move || {
-                            handle_workbench_action(
-                                ui,
-                                state,
-                                &m_link,
-                                "copy_link",
-                                bot_settings_open,
-                                quick_model_picker_open,
-                            )
-                        }),
-                );
-                let m_board = m.clone();
-                items.push(
-                    MenuItem::new("Board")
-                        .symbol("rectangle.3.group")
-                        .on_select(move || {
-                            handle_workbench_action(
-                                ui,
-                                state,
-                                &m_board,
-                                "board",
-                                bot_settings_open,
-                                quick_model_picker_open,
-                            )
-                        }),
-                );
-                if thread_diff_card_id(ui, &m).is_some() {
-                    let m_diff = m.clone();
-                    items.push(
-                        MenuItem::new("Diff")
-                            .symbol("arrow.left.arrow.right")
-                            .on_select(move || {
-                                handle_workbench_action(
-                                    ui,
-                                    state,
-                                    &m_diff,
-                                    "diff",
-                                    bot_settings_open,
-                                    quick_model_picker_open,
-                                )
-                            }),
-                    );
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                {
-                    let m_shell = m.clone();
-                    items.push(
-                        MenuItem::new("Shell")
-                            .symbol("terminal")
-                            .on_select(move || {
-                                handle_workbench_action(
-                                    ui,
-                                    state,
-                                    &m_shell,
-                                    "shell",
-                                    bot_settings_open,
-                                    quick_model_picker_open,
-                                )
-                            }),
-                    );
-                }
+        page = page.header_right_items(move || {
+            let m = model.get();
+            let host_scope = if m.host_id.trim().is_empty() {
+                scope_ios.as_deref()
+            } else {
+                Some(m.host_id.as_str())
+            };
+            if let Some(ext) = m.external_channel {
+                let bound_bot_id = m.bot_id.clone().unwrap_or_else(|| {
+                    ui.snapshot.with_untracked(|s| {
+                        qualify_bot_id_for_host(s, &m.host_id, &ext.bound_bot_id)
+                    })
+                });
                 let mut header_items = vec![
-                    HeaderItem::symbol("ellipsis.circle")
-                        .key("chat-workbench-menu")
-                        .label("Actions")
-                        .menu(items),
+                    HeaderItem::symbol("gearshape")
+                        .key("chat-bot-settings")
+                        .label("Bot Settings")
+                        .on_press(move || {
+                            trigger_haptic(Haptic::Selection);
+                            state.open_sheet(MobileSheet::BotSettings(bound_bot_id.clone()));
+                        }),
                 ];
                 if let Some(item) = ios_header_reconnect_item(ui, state, host_scope) {
                     header_items.push(item);
                 }
-                header_items
-            });
+                return header_items;
+            }
+            let is_conv = m.is_conversation;
+            let mut items: Vec<MenuItem> = Vec::new();
+            if !is_conv {
+                let m_bot = m.clone();
+                items.push(MenuItem::new("Bot Settings").symbol("gearshape").on_select(
+                    move || {
+                        handle_workbench_action(
+                            ui,
+                            state,
+                            &m_bot,
+                            "bot_settings",
+                            bot_settings_open,
+                        )
+                    },
+                ));
+            }
+            if is_conv {
+                let m_ren = m.clone();
+                let m_arc = m.clone();
+                let m_del = m.clone();
+                items.push(MenuItem::new("Rename").symbol("pencil").on_select(move || {
+                    handle_workbench_action(ui, state, &m_ren, "rename", bot_settings_open)
+                }));
+                items.push(
+                    MenuItem::new("Archive")
+                        .symbol("archivebox")
+                        .on_select(move || {
+                            handle_workbench_action(ui, state, &m_arc, "archive", bot_settings_open)
+                        }),
+                );
+                items.push(MenuItem::new("Delete").symbol("trash").on_select(move || {
+                    handle_workbench_action(ui, state, &m_del, "delete", bot_settings_open)
+                }));
+            }
+            let m_link = m.clone();
+            items.push(
+                MenuItem::new("Copy Link")
+                    .symbol("link")
+                    .on_select(move || {
+                        handle_workbench_action(ui, state, &m_link, "copy_link", bot_settings_open)
+                    }),
+            );
+            let m_board = m.clone();
+            items.push(
+                MenuItem::new("Board")
+                    .symbol("rectangle.3.group")
+                    .on_select(move || {
+                        handle_workbench_action(ui, state, &m_board, "board", bot_settings_open)
+                    }),
+            );
+            if thread_diff_card_id(ui, &m).is_some() {
+                let m_diff = m.clone();
+                items.push(
+                    MenuItem::new("Diff")
+                        .symbol("arrow.left.arrow.right")
+                        .on_select(move || {
+                            handle_workbench_action(ui, state, &m_diff, "diff", bot_settings_open)
+                        }),
+                );
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let m_shell = m.clone();
+                items.push(
+                    MenuItem::new("Shell")
+                        .symbol("terminal")
+                        .on_select(move || {
+                            handle_workbench_action(ui, state, &m_shell, "shell", bot_settings_open)
+                        }),
+                );
+            }
+            let mut header_items = vec![
+                HeaderItem::symbol("ellipsis.circle")
+                    .key("chat-workbench-menu")
+                    .label("Actions")
+                    .menu(items),
+            ];
+            if let Some(item) = ios_header_reconnect_item(ui, state, host_scope) {
+                header_items.push(item);
+            }
+            header_items
+        });
     } else {
         let center = dynamic(move || {
             let m = model.get();
