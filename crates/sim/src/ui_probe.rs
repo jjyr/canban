@@ -608,7 +608,17 @@ impl SimMountedTree {
 
     /// 160-frame best-effort settle pump dispatching layout/scroll events (WebUI probe).
     pub fn pump_web(&mut self, core: &mut Core<ApproxTextEngine>, clock: &Clock) -> Result<()> {
-        self.pump_with(
+        let _ = self.pump_web_changes(core, clock)?;
+        Ok(())
+    }
+
+    /// 160-frame best-effort settle pump returning [`MountChanges`] for 0-rebuild assertions.
+    pub fn pump_web_changes(
+        &mut self,
+        core: &mut Core<ApproxTextEngine>,
+        clock: &Clock,
+    ) -> Result<MountChanges> {
+        let report = self.pump_with(
             core,
             clock,
             PumpOptions {
@@ -622,7 +632,7 @@ impl SimMountedTree {
                 bail_on_timeout: false,
             },
         )?;
-        Ok(())
+        Ok(report.changes)
     }
 
     pub fn visible(&self, mut id: NodeId) -> bool {

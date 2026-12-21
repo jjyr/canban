@@ -968,6 +968,8 @@ fn WebUiSimApp(props: WebUiSimAppProps) -> impl IntoElement {
     navigation::watch(ui);
     terminals::watch(ui);
 
+    let authed = signal(true);
+    state.set_web_layout_preview(true);
     view()
         .size_full()
         .child(
@@ -981,7 +983,20 @@ fn WebUiSimApp(props: WebUiSimAppProps) -> impl IntoElement {
                     action(ui, state);
                 }),
         )
-        .child(mobile::screen(ui, state))
+        // Mirror `CanbanWeb`'s outer `dynamic(phase)` boundary WITHOUT `untracked`:
+        // any accidental tracked signal read inside `mobile::screen` (such as reading
+        // keyboard height during screen construction) will re-run this outer `dynamic`
+        // and immediately trip `ZeroRebuildWatch`.
+        .child(dynamic(move || {
+            let _ = authed.get();
+            mobile::screen(ui, state).into_element()
+        }))
+}
+
+#[derive(Debug, Clone)]
+struct ZeroRebuildWatch {
+    context: String,
+    nodes: Vec<(String, NodeId)>,
 }
 
 /// Mounted Mobile WebUI session (`mobile::screen` + `WebSyncEngine` + real `canban-web` gateway
@@ -1015,6 +1030,8 @@ pub struct WebUiSimSession {
     refresh_requested: Arc<AtomicBool>,
     text_input_seq: u32,
     next_health_rpc_id: u64,
+    zero_rebuild_watch: Option<ZeroRebuildWatch>,
+    zero_rebuild_pumps_checked: usize,
 }
 
 impl WebUiSimSession {
@@ -1176,6 +1193,8 @@ impl WebUiSimSession {
             refresh_requested,
             text_input_seq: 0,
             next_health_rpc_id: 1,
+            zero_rebuild_watch: None,
+            zero_rebuild_pumps_checked: 0,
         };
         session.set_wan_latency(world, wan_uplink_ms, wan_downlink_ms);
         Ok(session)
@@ -1347,6 +1366,7 @@ impl WebUiSimSession {
     /// `import_snapshot_json`, `export_outbox_json` / `import_outbox_json`, and
     /// `export_cache_json` / `import_cache_json` (no in-RAM snapshot clone).
     pub fn simulate_browser_reload(&mut self, now_ms: u64) -> Result<(bool, bool)> {
+        self.clear_zero_rebuild_watch();
         let (outbox_json, cache_json, snap_json) = {
             let eng = self.engine.lock().unwrap();
             (
@@ -1495,10 +1515,103 @@ impl WebUiSimSession {
         Ok((false, result_bytes))
     }
 
+    fn check_zero_rebuild(&mut self, changes: &crate::ui_probe::MountChanges) -> Result<()> {
+        let Some(watch) = &self.zero_rebuild_watch else {
+            return Ok(());
+        };
+        self.zero_rebuild_pumps_checked += 1;
+        for (name, id) in &watch.nodes {
+            let deleted = changes.deleted.contains(id);
+            let detached = changes.detached.contains(id);
+            let recreated = changes.created.contains(id);
+            let missing = !self.mounted.nodes.contains_key(id);
+            ensure!(
+                !deleted && !detached && !recreated && !missing,
+                "WebUI 0-REBUILD VIOLATION [{}]: component {name:?} ({id:?}) was rebuilt/unmounted \
+                 (deleted={deleted}, detached={detached}, recreated={recreated}, missing={missing}; \
+                 frame created={} detached={} deleted={})",
+                watch.context,
+                changes.created.len(),
+                changes.detached.len(),
+                changes.deleted.len(),
+            );
+        }
+        Ok(())
+    }
+
+    fn find_composer_input(&self) -> Result<NodeId> {
+        self.mounted
+            .input_by_placeholder("Message, #Task, @agent, /command…")
+            .or_else(|| self.mounted.input_by_placeholder("Queue follow-up…"))
+            .or_else(|| {
+                self.mounted
+                    .input_by_placeholder("Message (queues offline)…")
+            })
+            .or_else(|| self.mounted.input_by_placeholder("Reply as @"))
+            .context("missing mounted WebUI chat composer input")
+    }
+
+    /// Arms continuous 0-rebuild verification on the mounted chat composer container and
+    /// `<textarea>` input across every subsequent `pump()` / `event()` until cleared.
+    pub fn watch_chat_composer_zero_rebuild(&mut self, context: impl Into<String>) -> Result<()> {
+        let input_id = self.find_composer_input()?;
+        let composer_id = self
+            .mounted
+            .node("Chat composer")
+            .context("missing mounted WebUI 'Chat composer' container")?;
+        self.zero_rebuild_watch = Some(ZeroRebuildWatch {
+            context: context.into(),
+            nodes: vec![
+                ("Chat composer".to_owned(), composer_id),
+                ("Chat composer input".to_owned(), input_id),
+            ],
+        });
+        Ok(())
+    }
+
+    pub fn clear_zero_rebuild_watch(&mut self) {
+        self.zero_rebuild_watch = None;
+    }
+
+    pub fn zero_rebuild_pumps_checked(&self) -> usize {
+        self.zero_rebuild_pumps_checked
+    }
+
+    /// Simulates the Mobile WebUI `index.html` `visualViewport` keyboard host event
+    /// (`canban:viewport:keyboard`) and `#app` height resize.
+    pub fn set_web_keyboard(&mut self, open: bool, height: f32) -> Result<()> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        let effective_h = if open && height > 0.0 { height } else { 0.0 };
+        self.core.host_event(
+            "canban:viewport:keyboard",
+            &json!({ "open": open, "height": effective_h }),
+        );
+        self.core.set_viewport(nsh_core::geometry::size(
+            px(393.0),
+            px((852.0 - effective_h).max(200.0)),
+        ));
+        let changes = self.mounted.pump_web_changes(&mut self.core, &self.clock)?;
+        self.check_zero_rebuild(&changes)
+    }
+
+    /// Dispatches `EventKind::Focus` on the mounted chat composer input.
+    pub fn focus_composer(&mut self) -> Result<()> {
+        let input = self.find_composer_input()?;
+        self.event(input, EventKind::Focus, &EventPayload::None)
+    }
+
+    /// Dispatches `EventKind::Blur` on the mounted chat composer input.
+    pub fn blur_composer(&mut self) -> Result<()> {
+        let input = self.find_composer_input()?;
+        self.event(input, EventKind::Blur, &EventPayload::None)
+    }
+
     pub fn pump(&mut self) -> Result<()> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
-        self.mounted.pump_web(&mut self.core, &self.clock)
+        let changes = self.mounted.pump_web_changes(&mut self.core, &self.clock)?;
+        self.check_zero_rebuild(&changes)
     }
 
     fn event(&mut self, node: NodeId, kind: EventKind, payload: &EventPayload) -> Result<()> {
@@ -1508,7 +1621,8 @@ impl WebUiSimSession {
             self.core.component_event(node, kind, payload),
             "{kind:?} handler missing on {node:?}"
         );
-        self.mounted.pump_web(&mut self.core, &self.clock)
+        let changes = self.mounted.pump_web_changes(&mut self.core, &self.clock)?;
+        self.check_zero_rebuild(&changes)
     }
 
     pub fn press(&mut self, label: &str) -> Result<()> {

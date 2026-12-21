@@ -9877,6 +9877,13 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
                 });
             }
             let t0 = world.now_ms();
+            // Arm continuous 0-rebuild guard across focus, soft keyboard open/close/reopen,
+            // typing, Send, live streaming `chat.delta`, and reply completion.
+            web.watch_chat_composer_zero_rebuild("chaos_webui_send_and_keyboard")?;
+            web.focus_composer()?;
+            web.set_web_keyboard(true, 300.0)?;
+            web.set_web_keyboard(false, 0.0)?;
+            web.set_web_keyboard(true, 300.0)?;
             web.type_composer(&format!("Chaos WebUI send {seed}"))?;
             web.press("Send")?;
             ensure!(
@@ -9886,6 +9893,8 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             web.pump_until(world, 20_000, true, |sess, _| {
                 Ok(sess.mounted.text(&format!("ChaosWebReply-{seed}")))
             })?;
+            web.set_web_keyboard(false, 0.0)?;
+            web.clear_zero_rebuild_watch();
 
             // Mounted WebUI (`WebUiSimSession` + `WebSyncEngine` + real `canban-web` WS `/api/events`)
             // live mid-stream `chat.steer` + thread switch + browser reload + full rendered DOM
@@ -9958,6 +9967,9 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
                     ..SimAcpScriptedTurn::default()
                 });
             }
+            web.watch_chat_composer_zero_rebuild("chaos_webui_steer_and_stream")?;
+            web.focus_composer()?;
+            web.set_web_keyboard(true, 300.0)?;
             web.type_composer(&web_send_txt)?;
             web.press("Send")?;
             web.pump_until(world, 25_000, true, |sess, w| {
@@ -9968,6 +9980,11 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
                 Ok(phase_ok && sess.mounted.text(&web_pre_txt))
             })
             .context("CHAOS UI SWARM (WebUI): steer target did not reach can_native_steer + visible pre-steer chunk")?;
+            // Toggle soft keyboard mid-stream while typing & queuing a steer message:
+            // must preserve exact composer container & input NodeId (0 rebuilds).
+            web.set_web_keyboard(false, 0.0)?;
+            web.focus_composer()?;
+            web.set_web_keyboard(true, 300.0)?;
             web.type_composer(&web_steer_txt)?;
             web.press("Queue")?;
             web.pump_until(world, 8_000, true, |sess, _| {
@@ -9994,6 +10011,14 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
                     && !sess.has_in_flight_or_pending()
                     && sess.mounted.text(&web_reply_full))
             })?;
+            web.set_web_keyboard(false, 0.0)?;
+            ensure!(
+                web.zero_rebuild_pumps_checked() >= 4,
+                "CHAOS UI SWARM (WebUI): expected >=4 continuous 0-rebuild pump checks, got {}",
+                web.zero_rebuild_pumps_checked()
+            );
+            web.clear_zero_rebuild_watch();
+            world.hit("chaos.webui.composer_zero_rebuild_verified");
             for _ in 0..3 {
                 web.step_world(world, true)?;
             }

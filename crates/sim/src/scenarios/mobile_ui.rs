@@ -5474,7 +5474,8 @@ fn verify_mobile_web_layout_and_safe_areas(
             *swarm_sheet_opened.lock().unwrap()
         );
 
-        // Open keyboard on pushed Chat thread: Send clears keyboard cleanly (without extra safe_bottom gap).
+        // Open keyboard on pushed Chat thread: Send clears keyboard cleanly (without extra safe_bottom gap)
+        // and the composer input node stays mounted in place (zero remount / focus loss).
         core.set_viewport(size(px(w), px(app_kb_h)));
         core.set_environment(Environment {
             window: size(px(w), px(app_kb_h)),
@@ -5489,6 +5490,22 @@ fn verify_mobile_web_layout_and_safe_areas(
             ..Default::default()
         });
         mounted.pump(&mut core, &clock);
+        let composer_under_kb = mounted
+            .input_configs()
+            .find_map(|(id, cfg)| {
+                (cfg.placeholder == "Message, #Task, @agent, /command…"
+                    || cfg.placeholder == "Queue follow-up…"
+                    || cfg.placeholder == "Message (queues offline)…"
+                    || cfg.placeholder.starts_with("Reply as @"))
+                .then_some(id)
+            })
+            .with_context(|| {
+                format!("[{device}] missing mobile chat composer input under keyboard")
+            })?;
+        ensure!(
+            composer_under_kb == reopened_composer,
+            "[{device}] chat composer input remounted when keyboard opened (before={reopened_composer:?} after={composer_under_kb:?})"
+        );
         let send_kb_rect = mounted
             .abs_rect(send_id)
             .with_context(|| format!("[{device}] missing Chat Send rect under keyboard"))?;

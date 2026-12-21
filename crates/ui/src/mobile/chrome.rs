@@ -99,84 +99,42 @@ pub(crate) fn debounced_search_signal(raw: Signal<String>, delay_ms: u64) -> Sig
     debounced
 }
 
-#[cfg(target_arch = "wasm32")]
-mod web_kb {
-    use nsh_core::prelude::*;
-    use std::cell::{Cell, RefCell};
+#[derive(Clone, Copy)]
+struct WebKeyboardHeight(Signal<f32>);
 
-    thread_local! {
-        static INSTALLED: Cell<bool> = const { Cell::new(false) };
-        static HEIGHT_SIGNAL: RefCell<Option<Signal<f32>>> = const { RefCell::new(None) };
-        static LAST_HEIGHT: Cell<f32> = const { Cell::new(0.0) };
-    }
-
-    pub(super) fn install() {
-        let already = INSTALLED.with(|flag| {
-            let prev = flag.get();
-            flag.set(true);
-            prev
-        });
-        if already {
-            return;
-        }
-        on_host_event("canban:viewport:keyboard", |payload| {
-            let open = payload
-                .get("open")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let raw_h = payload
-                .get("height")
-                .and_then(serde_json::Value::as_f64)
-                .unwrap_or(0.0) as f32;
-            let height = if open && raw_h > 0.0 { raw_h } else { 0.0 };
-            LAST_HEIGHT.with(|c| c.set(height));
-            let sig = HEIGHT_SIGNAL.with(|cell| *cell.borrow());
-            if let Some(sig) = sig {
-                let _ = sig.try_set(height);
-            }
-        });
-        cleanup(|| {
-            INSTALLED.with(|flag| flag.set(false));
-            HEIGHT_SIGNAL.with(|cell| *cell.borrow_mut() = None);
-        });
-    }
-
-    pub(super) fn height() -> f32 {
-        install();
-        let existing = HEIGHT_SIGNAL.with(|cell| *cell.borrow());
-        if let Some(sig) = existing
-            && let Some(val) = sig.try_get()
-        {
-            return val;
-        }
-        let initial = LAST_HEIGHT.with(Cell::get);
-        let sig = signal(initial);
-        HEIGHT_SIGNAL.with(|cell| *cell.borrow_mut() = Some(sig));
-        sig.get()
-    }
-}
-
-/// Ensures the Web `visualViewport` keyboard bridge is installed in the current scope.
+/// Ensures the Web `visualViewport` keyboard bridge is installed in the current scope
+/// without subscribing the caller's reactive tracking scope to keyboard height updates.
+/// Uses per-tree context (`provide_context`) so multiple mounted instances (including
+/// concurrent DST sessions) stay isolated with zero process-global mutable statics.
 pub(crate) fn install_web_keyboard_bridge() {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let _ = web_kb::height();
+    if use_context::<WebKeyboardHeight>().is_some() {
+        return;
     }
+    let sig = signal(0.0_f32);
+    provide_context(WebKeyboardHeight(sig));
+    on_host_event("canban:viewport:keyboard", move |payload| {
+        let open = payload
+            .get("open")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let raw_h = payload
+            .get("height")
+            .and_then(serde_json::Value::as_f64)
+            .unwrap_or(0.0) as f32;
+        let height = if open && raw_h > 0.0 { raw_h } else { 0.0 };
+        let _ = sig.try_set(height);
+    });
 }
 
 /// Effective software keyboard height in logical pixels.
-/// On `wasm32`, merges `nsh_core::prelude::keyboard_height()` with the host
+/// Merges `nsh_core::prelude::keyboard_height()` with the host `canban:viewport:keyboard`
 /// `visualViewport` bridge so shrinking `#app` above the keyboard still reports open state.
 pub(crate) fn effective_keyboard_height() -> f32 {
     let env_kb = keyboard_height().0;
-    #[cfg(target_arch = "wasm32")]
-    {
-        env_kb.max(web_kb::height())
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        env_kb
-    }
+    let host_kb = use_context::<WebKeyboardHeight>()
+        .and_then(|ctx| ctx.0.try_get())
+        .unwrap_or(0.0);
+    env_kb.max(host_kb)
 }
 
 /// Total height of the Mobile Web bottom tab bar (`1px` top border + `54px` tab row +
