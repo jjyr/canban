@@ -8017,6 +8017,7 @@ fn run_phase_10_stuck_writing_regressions(
         total_sessions_10f >= 2,
         "Test 10f: expected >= 2 acp_sessions rows for {raw_t10f} to exercise multi-row cancel cleanup, got {total_sessions_10f}"
     );
+    // [B-ORACLE] Direct server DB read to verify zero lingering Streaming messages.
     let srv_msgs_10f: Vec<ChatMessage> = serde_json::from_value(
         world.server_call(
             "devpc",

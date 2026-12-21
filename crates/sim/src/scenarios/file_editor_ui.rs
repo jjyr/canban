@@ -104,6 +104,13 @@ pub(super) fn b64_decode(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[derive(Clone, Copy)]
+enum ReadChunkFault {
+    VersionMismatch,
+    StalledOffset,
+    InvalidBase64,
+}
+
 #[derive(Default)]
 struct Input {
     snapshot: Option<Snapshot>,
@@ -116,6 +123,7 @@ struct Input {
     read_chunk_count: usize,
     chunk_size_override: Option<usize>,
     fail_read_chunk_at: Option<usize>,
+    read_chunk_fault_at: Option<(usize, ReadChunkFault)>,
     legacy_no_read_chunk: bool,
     default_download_dir: Option<PathBuf>,
     last_save_dialog: Option<nsh_core::file_dialog::SaveDialog>,
@@ -365,20 +373,41 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
                                 let start = offset as usize;
                                 let end = start.saturating_add(max_bytes).min(bytes.len());
                                 let slice = &bytes[start..end];
-                                let next_offset = end as u64;
-                                let version = input
+                                let mut next_offset = end as u64;
+                                let mut total_size_out = total_size;
+                                let mut version = input
                                     .files
                                     .get(&req_path)
                                     .map(|f| format!("{total_size}:{}", f.revision))
                                     .unwrap_or_else(|| format!("{total_size}:bin"));
+                                let mut data_base64 = b64_encode(slice);
+                                let mut eof = next_offset >= total_size;
+                                if let Some((fault_at, fault_kind)) = input.read_chunk_fault_at
+                                    && fault_at == input.read_chunk_count
+                                {
+                                    input.read_chunk_fault_at = None;
+                                    match fault_kind {
+                                        ReadChunkFault::VersionMismatch => {
+                                            total_size_out = total_size + 4;
+                                            version = format!("{version}-mutated");
+                                        }
+                                        ReadChunkFault::StalledOffset => {
+                                            next_offset = offset;
+                                            eof = false;
+                                        }
+                                        ReadChunkFault::InvalidBase64 => {
+                                            data_base64 = "!!!invalid-base64!!!".to_owned();
+                                        }
+                                    }
+                                }
                                 Ok(serde_json::to_value(WorkspaceFileChunk {
                                     path: req_path.clone(),
                                     offset,
                                     next_offset,
-                                    total_size,
+                                    total_size: total_size_out,
                                     version,
-                                    data_base64: b64_encode(slice),
-                                    eof: next_offset >= total_size,
+                                    data_base64,
+                                    eof,
                                 })
                                 .unwrap())
                             }
@@ -1161,6 +1190,57 @@ impl EditorSession {
                     && !input.last_op_error.is_empty(),
                 "failed chunk download must abort staged file and record error"
             );
+        }
+
+        // 4b. Mid-download adversarial chunk faults: version/size change, stalled offset,
+        //     and invalid base64 must each abort staging (leaving any existing target untouched)
+        //     and surface a clear user-visible error.
+        for (label, fault, dest_name, expected_err) in [
+            (
+                "version/size change",
+                ReadChunkFault::VersionMismatch,
+                "/sim-downloads/version-changed.txt",
+                "File changed on remote host",
+            ),
+            (
+                "stalled chunk",
+                ReadChunkFault::StalledOffset,
+                "/sim-downloads/stalled.txt",
+                "Remote file download stalled",
+            ),
+            (
+                "invalid base64",
+                ReadChunkFault::InvalidBase64,
+                "/sim-downloads/bad-b64.txt",
+                "Invalid download chunk encoding",
+            ),
+        ] {
+            let dest = PathBuf::from(dest_name);
+            let sentinel = b"existing-target-untouched".to_vec();
+            {
+                let mut input = self.driver.0.lock().unwrap();
+                input.chunk_size_override = Some(6);
+                input.read_chunk_count = 0;
+                input.read_chunk_fault_at = Some((2, fault));
+                input.aborted_downloads.clear();
+                input.last_op_error.clear();
+                input
+                    .downloaded_files
+                    .insert(dest.clone(), sentinel.clone());
+            }
+            self.key("meta+shift+s")?;
+            self.answer_save_dialog(dest.clone())?;
+            {
+                let input = self.driver.0.lock().unwrap();
+                ensure!(
+                    input.aborted_downloads.contains(&dest)
+                        && input.downloaded_files.get(&dest) == Some(&sentinel)
+                        && input.last_op_error.contains(expected_err),
+                    "mid-download {label} must abort staged file, leave target untouched, and surface '{expected_err}': aborted={:?}, err={:?}",
+                    input.aborted_downloads,
+                    input.last_op_error
+                );
+            }
         }
 
         // 5. Legacy remote daemon fallback (no workspace.file.read_chunk) writes open buffer text.

@@ -3402,11 +3402,33 @@ impl SimWorld {
         let pair_res = if self.client_named(PRIMARY_CLIENT).is_some()
             && (client_host_id != "local" || self.config.desktop_local)
         {
-            self.client_call(
-                "web.pair.create",
-                json!({ "host_id": client_host_id, "ttl_secs": 300 }),
-                None,
-            )?
+            let params = json!({ "host_id": client_host_id, "ttl_secs": 300 });
+            match self.client_call("web.pair.create", params.clone(), None) {
+                Ok(res) => res,
+                Err(err) => {
+                    let msg = format!("{err:#}").to_ascii_lowercase();
+                    let is_transient_conn = msg.contains("closed multiplexed rpc stream")
+                        || msg.contains("broken pipe")
+                        || msg.contains("connection reset")
+                        || msg.contains("not connected")
+                        || msg.contains("unexpected eof")
+                        || msg.contains("early eof");
+                    if !is_transient_conn {
+                        return Err(err);
+                    }
+                    // A previously half-open/RST yamux connection may surface on the first
+                    // post-repair RPC before `MultiHostClient` reconnects; wait for recovery
+                    // and retry once.
+                    let _ = self.advance(Duration::from_millis(100));
+                    let hid = client_host_id.clone();
+                    let _ = self.wait_until(20_000, |w| {
+                        Ok(w.client_host_summaries()
+                            .iter()
+                            .any(|s| s.id == hid && s.is_connected()))
+                    });
+                    self.client_call("web.pair.create", params, None)?
+                }
+            }
         } else {
             self.server_call(&target_host, "web.pair.create", json!({ "ttl_secs": 300 }))?
         };

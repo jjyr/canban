@@ -2072,13 +2072,18 @@ pub fn run(seed: u64) -> Result<u64> {
         // Test 8: Round 1 `WebSyncEngine` Offline Cold-Boot Snapshot Hydration,
         //         Quota Eviction, Non-HoL Per-Entity Outbox, & `WebNetworkHealth`
         // =====================================================================
-        verify_web_sync_engine_round1_resilience(world, seed, &session_id)?;
+        verify_web_sync_engine_round1_resilience(world, seed, &session_id, &session_token)?;
 
         // =====================================================================
         // Test 9: Round 2 `WebSyncEngine` Session-Scoped Drafts & ACP Runtimes
         //         Cold-Boot Reload Hydration + Strict Session Isolation/Wipe
         // =====================================================================
-        verify_web_sync_drafts_and_acp_runtimes_session_isolation(world, seed, &session_id)?;
+        verify_web_sync_drafts_and_acp_runtimes_session_isolation(
+            world,
+            seed,
+            &session_id,
+            &session_token,
+        )?;
 
         // =====================================================================
         // Test 10: Mounted WebUI (`WebUiSimSession` + `WebSyncEngine` + real
@@ -2100,6 +2105,7 @@ fn verify_mounted_webui_live_steer_dom_parity(
     if let Some(exec) = world.exec_runner("local-server") {
         exec.register_executable("agy", "/sim/bin/agy");
     }
+    // [B-SETUP] Raise scheduler concurrency cap before mounting the WebUI steer test.
     let _ = world.server_call(
         "local-server",
         "scheduler.configure",
@@ -2429,13 +2435,19 @@ fn verify_web_sync_engine_round1_resilience(
     world: &mut crate::world::SimWorld,
     seed: u64,
     session_id: &str,
+    session_token: &str,
 ) -> Result<()> {
     // -------------------------------------------------------------------------
     // 8.1 Offline cold-boot snapshot + read-cache + outbox JSON persistence &
     //     hydration -> offline mutations -> online reconcile
     // -------------------------------------------------------------------------
     let t0 = world.now_ms();
-    let init_state = world.server_call("local-server", "app.state", json!({ "view": "mobile" }))?;
+    let init_state = world.web_rpc(
+        "local-server",
+        session_token,
+        "app.state",
+        json!({ "view": "mobile" }),
+    )?;
     let init_snap: canban_types::Snapshot = serde_json::from_value(init_state["snapshot"].clone())
         .context("Test 8.1 deserialize mobile snapshot")?;
 
@@ -2449,13 +2461,23 @@ fn verify_web_sync_engine_round1_resilience(
     eng1.update_server_snapshot_at(init_snap.clone(), t0);
 
     let list_params = json!({ "thread_id": MAIN_THREAD_ID, "limit": MAX_MESSAGES_PER_THREAD });
-    let list_resp = world.server_call("local-server", "chat.messages.list", list_params.clone())?;
+    let list_resp = world.web_rpc(
+        "local-server",
+        session_token,
+        "chat.messages.list",
+        list_params.clone(),
+    )?;
     ensure!(
         eng1.record_online_read("chat.messages.list", &list_params, &list_resp, t0),
         "Test 8.1 failed to cache chat.messages.list"
     );
     let rt_params = json!({});
-    let rt_resp = world.server_call("local-server", "acp.runtimes.list", rt_params.clone())?;
+    let rt_resp = world.web_rpc(
+        "local-server",
+        session_token,
+        "acp.runtimes.list",
+        rt_params.clone(),
+    )?;
     ensure!(
         eng1.record_online_read("acp.runtimes.list", &rt_params, &rt_resp, t0),
         "Test 8.1 failed to cache acp.runtimes.list"
@@ -2598,7 +2620,8 @@ fn verify_web_sync_engine_round1_resilience(
             "Test 8.1 expected ready replays on reconnect"
         );
         for replay in ready {
-            let reply = world.server_call("local-server", replay.method, replay.params)?;
+            let reply =
+                world.web_rpc("local-server", session_token, replay.method, replay.params)?;
             let outcome = eng2.record_replay_ok(&replay.mutation_id, &reply, now);
             ensure!(
                 matches!(outcome, ReplayOutcome::Applied { .. }),
@@ -2608,8 +2631,12 @@ fn verify_web_sync_engine_round1_resilience(
         }
     }
     let synced_at = world.now_ms();
-    let synced_state =
-        world.server_call("local-server", "app.state", json!({ "view": "mobile" }))?;
+    let synced_state = world.web_rpc(
+        "local-server",
+        session_token,
+        "app.state",
+        json!({ "view": "mobile" }),
+    )?;
     let synced_snap: canban_types::Snapshot =
         serde_json::from_value(synced_state["snapshot"].clone())?;
     eng2.update_server_snapshot_at(synced_snap.clone(), synced_at);
@@ -2619,6 +2646,7 @@ fn verify_web_sync_engine_round1_resilience(
             && synced_snap.cards.iter().any(|c| c.title == cold_card_title),
         "Test 8.1 reconciled server snapshot missing cold-boot card or sync timestamp"
     );
+    // [B-ORACLE] Direct server DB read to verify exact single-copy persistence after outbox replay.
     let server_msgs_after_cold: Vec<ChatMessage> = serde_json::from_value(
         world.server_call("local-server", "chat.messages.list", list_params.clone())?["messages"]
             .clone(),
@@ -2749,8 +2777,9 @@ fn verify_web_sync_engine_round1_resilience(
     // -------------------------------------------------------------------------
     let mut hol_cards = Vec::with_capacity(4);
     for label in ['B', 'C', 'D', 'E'] {
-        let created = world.server_call(
+        let created = world.web_rpc(
             "local-server",
+            session_token,
             "card.create",
             json!({
                 "project_id": GLOBAL_PROJECT_ID,
@@ -2763,7 +2792,12 @@ fn verify_web_sync_engine_round1_resilience(
         hol_cards.push((label, cid, rev));
     }
     let hol_snap: canban_types::Snapshot = serde_json::from_value(
-        world.server_call("local-server", "app.state", json!({ "view": "mobile" }))?["snapshot"]
+        world.web_rpc(
+            "local-server",
+            session_token,
+            "app.state",
+            json!({ "view": "mobile" }),
+        )?["snapshot"]
             .clone(),
     )?;
     let t_hol = world.now_ms();
@@ -2855,7 +2889,7 @@ fn verify_web_sync_engine_round1_resilience(
 
     // Complete B1, C1, D1, E1 against real server while Entity A is still in backoff!
     for replay in batch1.into_iter().skip(1).chain(batch2) {
-        let reply = world.server_call("local-server", replay.method, replay.params)?;
+        let reply = world.web_rpc("local-server", session_token, replay.method, replay.params)?;
         let out = hol_eng.record_replay_ok(&replay.mutation_id, &reply, t_hol + 50);
         ensure!(matches!(out, ReplayOutcome::Applied { .. }));
     }
@@ -2876,7 +2910,12 @@ fn verify_web_sync_engine_round1_resilience(
         "Test 8.3 expected only A1 ready after backoff, got {:?}",
         batch3.iter().map(|r| &r.mutation_id).collect::<Vec<_>>()
     );
-    let a1_reply = world.server_call("local-server", batch3[0].method, batch3[0].params.clone())?;
+    let a1_reply = world.web_rpc(
+        "local-server",
+        session_token,
+        batch3[0].method,
+        batch3[0].params.clone(),
+    )?;
     ensure!(matches!(
         hol_eng.record_replay_ok(&batch3[0].mutation_id, &a1_reply, t_hol + 1_030),
         ReplayOutcome::Applied { .. }
@@ -2887,14 +2926,19 @@ fn verify_web_sync_engine_round1_resilience(
         "Test 8.3 expected A2 ready immediately after A1 applied, got {:?}",
         batch4.iter().map(|r| &r.mutation_id).collect::<Vec<_>>()
     );
-    let a2_reply = world.server_call("local-server", batch4[0].method, batch4[0].params.clone())?;
+    let a2_reply = world.web_rpc(
+        "local-server",
+        session_token,
+        batch4[0].method,
+        batch4[0].params.clone(),
+    )?;
     ensure!(matches!(
         hol_eng.record_replay_ok(&batch4[0].mutation_id, &a2_reply, t_hol + 1_040),
         ReplayOutcome::Applied { .. }
     ));
     ensure!(hol_eng.pending_count() == 0);
 
-    // Verify strict FIFO order on server DB (`A1.sequence < A2.sequence`) and all 4 cards updated.
+    // [B-ORACLE] Direct server DB read to verify strict FIFO order (`A1.sequence < A2.sequence`).
     let hol_msgs: Vec<ChatMessage> = serde_json::from_value(
         world.server_call("local-server", "chat.messages.list", list_params)?["messages"].clone(),
     )?;
@@ -3057,6 +3101,7 @@ fn verify_web_sync_drafts_and_acp_runtimes_session_isolation(
     world: &mut crate::world::SimWorld,
     seed: u64,
     session_id: &str,
+    session_token: &str,
 ) -> Result<()> {
     let mut eng1 = WebSyncEngine::new();
     eng1.reset_for_session(Some(session_id.to_owned()));
@@ -3107,7 +3152,12 @@ fn verify_web_sync_drafts_and_acp_runtimes_session_isolation(
         "Test 9 identical set_drafts must be idempotent (changed=false)"
     );
 
-    let local_runtimes = world.server_call("local-server", "acp.runtimes.list", json!({}))?;
+    let local_runtimes = world.web_rpc(
+        "local-server",
+        session_token,
+        "acp.runtimes.list",
+        json!({}),
+    )?;
     let remote_runtimes = json!({
         "default_acp_agent": "codex",
         "runtimes": [{

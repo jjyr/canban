@@ -562,8 +562,9 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("remote General chat.thread.create missing thread.id")?
             .to_owned();
 
-        // Confirm authoritative server placement on real AppServers (zero cross-host misrouting).
+        // [B-ORACLE] Confirm authoritative server placement on real AppServers (zero cross-host misrouting).
         let local_srv_state = world.server_call("local-server", "app.state", json!({}))?;
+        // [B-ORACLE] Confirm authoritative server placement on devpc AppServer.
         let devpc_srv_state = world.server_call("devpc", "app.state", json!({}))?;
         let srv_has_thread = |state: &Value, tid: &str| {
             state["snapshot"]["chat_threads"]

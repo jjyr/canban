@@ -97,6 +97,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let local_pk = world.servers["local-server"]
             .server_pubkey()
             .expect("local-server server_pubkey");
+        // [B-ORACLE] Direct server ping to read authoritative server_id for pinning test.
         let remote_b_server_id =
             world.server_call("remote-b.ts.net", "app.ping", json!({}))?["server_id"]
                 .as_str()
@@ -154,9 +155,11 @@ pub fn run(seed: u64) -> Result<u64> {
                 .any(|s| s.id == "remote-b.ts.net"),
             "remote-b.ts.net must be removed before fresh pairing"
         );
+        // [B-ADMIN] Server-side device list before revoking pre-authorized keys.
         let initial_devs_b = world.server_call("remote-b.ts.net", "device.list", json!({}))?;
         for dev in initial_devs_b["devices"].as_array().into_iter().flatten() {
             if let Some(id) = dev["id"].as_str() {
+                // [B-ADMIN] Server-side device revocation to force fresh Noise_XX pairing.
                 world.server_call(
                     "remote-b.ts.net",
                     "device.revoke",
@@ -164,6 +167,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 )?;
             }
         }
+        // [B-ORACLE] Server-side device list snapshot before pairing.
         let pre_pair_devs = world.server_call("remote-b.ts.net", "device.list", json!({}))?;
         let pre_pair_ids: BTreeSet<String> = pre_pair_devs["devices"]
             .as_array()
@@ -172,6 +176,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .filter_map(|d| d["id"].as_str().map(str::to_owned))
             .collect();
 
+        // [B-ADMIN] Server-side invite creation for fresh pairing flow.
         let invite = world.server_call(
             "remote-b.ts.net",
             "device.invite.create",
@@ -354,7 +359,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "Expected auth_failed on invite replay, got: {replay_err:#}"
         );
 
-        // Short-lived invite TTL expiry via unauthorized client keypair MUST also fail with `auth_failed`.
+        // [B-ADMIN] Short-lived invite TTL expiry via unauthorized client keypair MUST also fail with `auth_failed`.
         let expiring = world.server_call(
             "remote-b.ts.net",
             "device.invite.create",
@@ -380,7 +385,7 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("auth.invite_single_use");
 
         // Duplicate `server_id` rejection via REAL MultiHostClient:
-        // 1) Pre-handshake rejection when `?sid=...` is encoded in the URI (must NOT consume the invite).
+        // [B-ADMIN] 1) Pre-handshake rejection when `?sid=...` is encoded in the URI (must NOT consume the invite).
         let dup_sid_invite = world.server_call(
             "remote-b.ts.net",
             "device.invite.create",
@@ -458,7 +463,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "Expected duplicate server_id error after handshake, got: {dup_bare_err}"
         );
 
-        // 3) Self-loopback guard: attempting to pair local-server via MultiHostClient is rejected.
+        // [B-ADMIN] 3) Self-loopback guard: attempting to pair local-server via MultiHostClient is rejected.
         let local_invite = world.server_call(
             "local-server",
             "device.invite.create",
@@ -543,6 +548,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // (b) Real `MultiHostClient` live revocation -> `HostConnectionState::AuthFailed`
         //     + retry-loop halting + clean RPC auth errors + unaffected host health
         // -------------------------------------------------------------------------
+        // [B-ADMIN] Server-side live device revocation to trigger AuthFailed.
         let revoke_res = world.server_call(
             "remote-b.ts.net",
             "device.revoke",
@@ -1130,6 +1136,7 @@ pub fn run(seed: u64) -> Result<u64> {
         world.client_run_on("ui-client", 15_000, |client| async move {
             client.remove_host("remote-b.ts.net")
         })?;
+        // [B-ADMIN] Server-side invite creation to re-pair after key rotation.
         let repair_invite = world.server_call(
             "remote-b.ts.net",
             "device.invite.create",
@@ -1318,6 +1325,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .map(|(_, r)| r.to_owned())
             .unwrap_or_else(|| pid_a.clone());
         let polled_title = format!("Polled Fallback Card {seed}");
+        // [B-PEER-FAULT] External server-side card creation to verify polling fallback.
         let polled_card = world.server_call(
             "remote-a",
             "card.create",

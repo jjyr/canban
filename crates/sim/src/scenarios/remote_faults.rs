@@ -205,6 +205,7 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             Some(&project_id),
         )?;
+        // [B-PEER-FAULT] Concurrent external server mutation for 3-way disjoint auto-merge.
         world.server_call(
             "remote-a",
             "card.update",
@@ -255,6 +256,7 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             Some(&project_id),
         )?;
+        // [B-PEER-FAULT] Concurrent external server mutation to trigger same-field conflict.
         world.server_call(
             "remote-a",
             "card.update",
@@ -306,6 +308,7 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
             Some(&project_id),
         )?;
+        // [B-PEER-FAULT] Concurrent external server mutation for Retry/UseEdited conflict.
         world.server_call(
             "remote-a",
             "card.update",
@@ -451,6 +454,7 @@ pub fn run(seed: u64) -> Result<u64> {
         oracle.check_quiescent_invariants(world)?;
 
         // 7. Instant Disconnect Right After Sync + Concurrent External Mutation (Update + Archive):
+        // [B-PEER-FAULT] External server-side card creation before instant disconnect.
         let fresh_srv = world.server_call(
             "remote-a",
             "card.create",
@@ -496,6 +500,7 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.heal_and_quiesce(20_000)?;
 
+        // [B-PEER-FAULT] External server-side card creation for concurrent archive test.
         let ext_arch = world.server_call(
             "remote-a",
             "card.create",
@@ -533,6 +538,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .find(|c| c.id == fresh_raw_id)
             .unwrap()
             .revision;
+        // [B-PEER-FAULT] External server-side card update for concurrent mutation test.
         world.server_call(
             "remote-a",
             "card.update",
@@ -544,6 +550,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 "body": "externally-updated-body",
             }),
         )?;
+        // [B-PEER-FAULT] External server-side card archive for concurrent mutation test.
         world.server_call(
             "remote-a",
             "card.archive",

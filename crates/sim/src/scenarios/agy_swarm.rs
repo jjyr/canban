@@ -1286,6 +1286,7 @@ pub fn run(seed: u64) -> Result<u64> {
             .map(|r| (r.id.clone(), r.updated_at))
             .collect();
 
+        // [B-ORACLE] Direct server push-stream observation for no-op poll silence check.
         let mut push_rx = world.server(REMOTE_HOST).unwrap().subscribe_push();
         let app_rx = world.server(REMOTE_HOST).unwrap().subscribe();
 
@@ -2051,6 +2052,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // Transition thread_2's worker to `Waiting` (`wake_mode: "mentions"`) and verify:
         // 1. Swarm status transitions `Active -> Waiting` cleanly and emits `OrchestrationDelta` + `AppEvent::Changed` (badge count 1 -> 0).
         // 2. Subsequent polls while `Waiting` do NOT ping-pong back to `Active` and emit 0 deltas / 0 writes.
+        // [B-ORACLE] Direct server push-stream observation for Waiting-state delta check.
         let mut t2_push_rx = world.server(REMOTE_HOST).unwrap().subscribe_push();
         let t2_app_rx = world.server(REMOTE_HOST).unwrap().subscribe();
         world.advance(Duration::from_millis(250))?;

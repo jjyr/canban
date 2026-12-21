@@ -2593,6 +2593,117 @@ fn verify_workspace_file_download(
         reassembled.len()
     );
 
+    // Adversarial SimNet sub-case (a): partition `ui-client <-> remote-a` between chunk 0
+    // and chunk 1, assert mid-download failure, then heal + reconnect + retry to byte-exact completion.
+    let part_chunk0: canban_types::WorkspaceFileChunk =
+        serde_json::from_value(world.client_call(
+            "workspace.file.read_chunk",
+            json!({
+                "host_id": "remote-a",
+                "directory": remote,
+                "path": "src/payload.bin",
+                "offset": 0,
+                "max_bytes": 16384,
+            }),
+            None,
+        )?)?;
+    ensure!(
+        part_chunk0.offset == 0 && !part_chunk0.eof && part_chunk0.next_offset == 16384,
+        "unexpected pre-partition chunk 0 header: {part_chunk0:?}"
+    );
+    world.partition("ui-client", "remote-a");
+    world.advance(Duration::from_millis(100))?;
+    ensure!(
+        world
+            .client_call(
+                "workspace.file.read_chunk",
+                json!({
+                    "host_id": "remote-a",
+                    "directory": remote,
+                    "path": "src/payload.bin",
+                    "offset": part_chunk0.next_offset,
+                    "max_bytes": 16384,
+                }),
+                None,
+            )
+            .is_err(),
+        "mid-download chunk 1 must fail while ui-client <-> remote-a is partitioned"
+    );
+    world.repair("ui-client", "remote-a");
+    world.heal_and_quiesce(20_000)?;
+    world.wait_until(15_000, |w| {
+        Ok(w.client_host_summaries()
+            .iter()
+            .any(|s| s.id == "remote-a" && s.is_connected()))
+    })?;
+    let mut retry_reassembled = Vec::new();
+    let mut retry_offset = 0u64;
+    loop {
+        let chunk: canban_types::WorkspaceFileChunk = serde_json::from_value(world.client_call(
+            "workspace.file.read_chunk",
+            json!({
+                "host_id": "remote-a",
+                "directory": remote,
+                "path": "src/payload.bin",
+                "offset": retry_offset,
+                "max_bytes": 16384,
+            }),
+            None,
+        )?)?;
+        retry_reassembled.extend(super::file_editor_ui::b64_decode(&chunk.data_base64)?);
+        retry_offset = chunk.next_offset;
+        if chunk.eof {
+            break;
+        }
+    }
+    ensure!(
+        retry_reassembled == remote_bin,
+        "post-partition retry download mismatch: len={}",
+        retry_reassembled.len()
+    );
+
+    // Adversarial SimNet sub-case (b): truncate `src/payload.bin` below `offset` between chunk 0
+    // and chunk 1, asserting explicit server error.
+    let trunc_chunk0: canban_types::WorkspaceFileChunk =
+        serde_json::from_value(world.client_call(
+            "workspace.file.read_chunk",
+            json!({
+                "host_id": "remote-a",
+                "directory": remote,
+                "path": "src/payload.bin",
+                "offset": 0,
+                "max_bytes": 16384,
+            }),
+            None,
+        )?)?;
+    ensure!(
+        trunc_chunk0.next_offset == 16384 && !trunc_chunk0.eof,
+        "unexpected pre-truncation chunk 0 header: {trunc_chunk0:?}"
+    );
+    std::fs::write(&remote_bin_path, &remote_bin[..128])?;
+    let trunc_err = world
+        .client_call(
+            "workspace.file.read_chunk",
+            json!({
+                "host_id": "remote-a",
+                "directory": remote,
+                "path": "src/payload.bin",
+                "offset": trunc_chunk0.next_offset,
+                "max_bytes": 16384,
+            }),
+            None,
+        )
+        .err()
+        .context("mid-download truncation below offset must fail explicitly")?;
+    let trunc_msg = format!("{trunc_err:#}");
+    ensure!(
+        trunc_msg.contains("Read offset exceeds file size")
+            || trunc_msg.contains("File changed during download"),
+        "unexpected mid-download truncation error: {trunc_msg}"
+    );
+    // Restore original payload before subsequent checks.
+    std::fs::write(&remote_bin_path, &remote_bin)?;
+
     let local_chunk: canban_types::WorkspaceFileChunk =
         serde_json::from_value(world.client_call(
             "workspace.file.read_chunk",
