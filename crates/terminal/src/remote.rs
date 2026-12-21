@@ -1,5 +1,5 @@
-//! Remote Herdr PTY transport speaking Generation-1 binary framing over `canban-transport`
-//! (`yamux/1` sub-streams or authenticated TCP via `herdr.connect`), without local `hc`/`exec`.
+//! Remote PTY transport speaking Generation-1 binary framing over `canban-transport`
+//! (`yamux/1` sub-streams or authenticated TCP via `pty.connect`), without local `hc`/`exec`.
 use crate::session::{
     DisplayFacts, PtyAttachParams, PtyAttachment, PtyEvent, PtyTransport, PtyWriter,
 };
@@ -203,7 +203,7 @@ async fn connect_and_attach(
     let (read_half, mut write_half) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
-    // `herdr.connect` MUST be the first frame with zero pipelined bytes.
+    // `pty.connect` MUST be the first frame with zero pipelined bytes.
     let mut attach_spec = json!({
         "cols": params.cols,
         "rows": params.rows,
@@ -212,39 +212,39 @@ async fn connect_and_attach(
     if !params.display.is_empty() {
         attach_spec["display"] = params.display.to_json();
     }
-    let mut hc_params = serde_json::Map::new();
-    hc_params.insert("terminal".into(), json!(params.terminal));
+    let mut connect_params = serde_json::Map::new();
+    connect_params.insert("terminal".into(), json!(params.terminal));
     if !params.core_id.is_empty() {
-        hc_params.insert("expected_core_id".into(), json!(params.core_id));
+        connect_params.insert("expected_core_id".into(), json!(params.core_id));
     }
-    hc_params.insert("compression".into(), json!("zstd-s2c"));
-    hc_params.insert("attach".into(), attach_spec);
+    connect_params.insert("compression".into(), json!("zstd-s2c"));
+    connect_params.insert("attach".into(), attach_spec);
     let connect_req = json!({
         "jsonrpc": "2.0",
         "id": 0,
-        "method": "herdr.connect",
-        "params": Value::Object(hc_params),
+        "method": "pty.connect",
+        "params": Value::Object(connect_params),
     });
     write_json_line_async(&mut write_half, &connect_req).await?;
 
     let connect_line = read_bounded_line(&mut reader, MAX_FRAME_BYTES)
         .await?
-        .context("Remote daemon closed connection during herdr.connect")?;
+        .context("Remote daemon closed connection during pty.connect")?;
     let connect_reply: Value = serde_json::from_str(&connect_line)?;
     if let Some(err) = connect_reply.get("error") {
-        let msg = err["message"].as_str().unwrap_or("herdr.connect rejected");
+        let msg = err["message"].as_str().unwrap_or("pty.connect rejected");
         bail!("{msg}");
     }
     ensure!(
         connect_reply["result"]["ready"] == true,
-        "herdr.connect handshake failed: {connect_reply}"
+        "pty.connect handshake failed: {connect_reply}"
     );
     let use_zstd = connect_reply["result"]["compression"].as_str() == Some("zstd-s2c");
     if connect_reply["result"]["attached"] == true {
         let channel = u32::try_from(
             connect_reply["result"]["channel"]
                 .as_u64()
-                .context("Herdr fast-attach channel missing")?,
+                .context("PTY fast-attach channel missing")?,
         )?;
         let automatic_input = connect_reply["result"]["automatic_input"] == true;
         let resized_on_attach = connect_reply["result"]["resized_on_attach"] == true;
@@ -488,7 +488,7 @@ impl Drop for RemoteAttachment {
 }
 
 /// [`PtyTransport`] backed by [`canban_transport::ClientTransport`] (`yamux/1` sub-streams
-/// or direct TCP + per-device bearer token) using `herdr.connect`.
+/// or direct TCP + per-device bearer token) using `pty.connect`.
 pub struct RemotePtyTransport {
     transport: Arc<ClientTransport>,
     runtime: tokio::runtime::Handle,
@@ -736,12 +736,12 @@ mod tests {
             None => {
                 let line = read_bounded_line(&mut reader, MAX_FRAME_BYTES)
                     .await?
-                    .context("EOF before herdr.connect")?;
+                    .context("EOF before pty.connect")?;
                 serde_json::from_str(&line)?
             }
         };
 
-        ensure!(connect_val["method"] == "herdr.connect");
+        ensure!(connect_val["method"] == "pty.connect");
         let terminal = connect_val["params"]["terminal"]
             .as_str()
             .unwrap_or("")

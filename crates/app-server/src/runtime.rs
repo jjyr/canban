@@ -149,7 +149,7 @@ impl AppServer {
     }
 
     /// Serves a single unauthenticated local framed JSON-RPC stream (matching the local Unix
-    /// socket dispatcher: request/response RPCs, `app.subscribe`, and `herdr.connect`) over any
+    /// socket dispatcher: request/response RPCs, `app.subscribe`, and `pty.connect`) over any
     /// generic async bidirectional stream (such as `tokio::io::DuplexStream` or a simulated
     /// `turmoil::net::TcpStream`).
     pub async fn serve_local_stream<S>(self: Arc<Self>, stream: S) -> Result<()>
@@ -425,20 +425,19 @@ async fn serve_stream(
             return Ok(());
         }
 
-        if method == "herdr.connect" {
+        if method == "pty.connect" {
             if !first {
-                let err_reply = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"herdr.connect must be the first frame on a relay socket"}});
+                let err_reply = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"pty.connect must be the first frame on a relay socket"}});
                 let _ = write_json_line_async(&mut writer, &err_reply).await;
                 return Ok(());
             }
             if has_pipelined {
-                let err_reply = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Unexpected bytes pipelined after herdr.connect"}});
+                let err_reply = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Unexpected bytes pipelined after pty.connect"}});
                 let _ = write_json_line_async(&mut writer, &err_reply).await;
                 return Ok(());
             }
             let params = input["params"].clone();
-            return handle_herdr_connect(server, reader.into_inner(), writer, &params, stop_rx)
-                .await;
+            return handle_pty_connect(server, reader.into_inner(), writer, &params, stop_rx).await;
         }
 
         if method == "app.subscribe" {
@@ -1615,7 +1614,7 @@ async fn stream_pty_attachment(
     Ok(())
 }
 
-async fn handle_herdr_connect(
+async fn handle_pty_connect(
     server: Arc<AppServer>,
     read_half: tokio::io::ReadHalf<TransportStream>,
     mut writer: tokio::io::WriteHalf<TransportStream>,
@@ -2308,7 +2307,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn async_herdr_connect_relay_forwards_bytes_and_cleans_up_viewer_and_tcp_count() {
+    fn async_pty_connect_relay_forwards_bytes_and_cleans_up_viewer_and_tcp_count() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
 
@@ -2359,7 +2358,7 @@ mod tests {
             &json!({
                 "jsonrpc": "2.0",
                 "id": 1,
-                "method": "herdr.connect",
+                "method": "pty.connect",
                 "params": {
                     "terminal": term_id,
                     "attach": {"cols": 80, "rows": 24},

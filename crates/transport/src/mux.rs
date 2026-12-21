@@ -1,5 +1,5 @@
 //! Single-connection stream multiplexing (`yamux/1`) over authenticated TCP links.
-//! Allows concurrent JSON-RPC requests, push subscriptions, and multiple `herdr.connect`
+//! Allows concurrent JSON-RPC requests, push subscriptions, and multiple `pty.connect`
 //! interactive terminal relays to share one persistent TCP connection per remote host.
 use anyhow::Result;
 use futures_util::task::AtomicWaker;

@@ -105,7 +105,7 @@ fn single_tcp_yamux_multiplexes_rpc_subscribe_and_multiple_herdr_relays() {
         relay_cfg.relay_endpoint
     );
 
-    // Open TWO concurrent herdr.connect terminal relays over the single TCP yamux session.
+    // Open TWO concurrent pty.connect terminal relays over the single TCP yamux session.
     let pty_client = canban_pty::Client::new(relay_cfg);
     let att1 = pty_client.attach(&term_1, 80, 24).unwrap();
     let att2 = pty_client.attach(&term_2, 80, 24).unwrap();

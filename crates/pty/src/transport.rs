@@ -85,7 +85,7 @@ pub fn handshake_relay<S: Read + Write>(
     if let Some(core_id) = expected_core_id {
         params["expected_core_id"] = json!(core_id);
     }
-    let mut req = json!({"jsonrpc": "2.0", "id": 0, "method": "herdr.connect", "params": params});
+    let mut req = json!({"jsonrpc": "2.0", "id": 0, "method": "pty.connect", "params": params});
     if let Some(token) = auth_token.filter(|t| !t.is_empty()) {
         req["auth"] = json!(token);
     }
