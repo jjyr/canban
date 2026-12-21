@@ -524,7 +524,7 @@ struct ReactiveRuntimeProbe;
 /// During whole-window / `Core` teardown, unfinished spawned futures are dropped
 /// while `Runtime` itself is being dropped (outside `Runtime::enter()`), so RAII
 /// `Drop` guards must skip signal cleanup when no runtime is entered.
-fn reactive_runtime_entered() -> bool {
+pub(crate) fn reactive_runtime_entered() -> bool {
     try_global::<ReactiveRuntimeProbe>().is_some()
 }
 
@@ -2453,19 +2453,22 @@ impl Ui {
         crate::chats::state::creating_conversation_scopes(self)
     }
     pub fn notify(self, message: impl Into<String>) {
+        let Some(prev) = self.toast_epoch.try_get() else {
+            return;
+        };
         let message = message.into();
-        self.status.set(message.clone());
+        let _ = self.status.try_set(message.clone());
         if message.trim().is_empty() {
-            self.toast.set(String::new());
+            let _ = self.toast.try_set(String::new());
             return;
         }
-        let next = self.toast_epoch.get_untracked() + 1;
-        self.toast_epoch.set(next);
-        self.toast.set(message);
+        let next = prev.wrapping_add(1);
+        let _ = self.toast_epoch.try_set(next);
+        let _ = self.toast.try_set(message);
         self.owner.run(|| {
             set_timeout(std::time::Duration::from_millis(2500), move || {
                 if self.toast_epoch.try_get() == Some(next) {
-                    self.toast.try_set(String::new());
+                    let _ = self.toast.try_set(String::new());
                 }
             });
         });
@@ -2480,15 +2483,18 @@ impl Ui {
         if trimmed.is_empty() {
             return;
         }
+        let Some(prev) = self.toast_epoch.try_get() else {
+            return;
+        };
         self.set_operation_error(trimmed);
         let _ = self.status.try_set(trimmed.to_owned());
-        let next = self.toast_epoch.get_untracked() + 1;
+        let next = prev.wrapping_add(1);
         let _ = self.toast_epoch.try_set(next);
         let _ = self.toast.try_set(trimmed.to_owned());
         self.owner.run(|| {
             set_timeout(std::time::Duration::from_millis(4500), move || {
                 if self.toast_epoch.try_get() == Some(next) {
-                    self.toast.try_set(String::new());
+                    let _ = self.toast.try_set(String::new());
                 }
             });
         });

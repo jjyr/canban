@@ -130,11 +130,10 @@ mod web_kb {
                 .unwrap_or(0.0) as f32;
             let height = if open && raw_h > 0.0 { raw_h } else { 0.0 };
             LAST_HEIGHT.with(|c| c.set(height));
-            HEIGHT_SIGNAL.with(|cell| {
-                if let Some(sig) = *cell.borrow() {
-                    let _ = sig.try_set(height);
-                }
-            });
+            let sig = HEIGHT_SIGNAL.with(|cell| *cell.borrow());
+            if let Some(sig) = sig {
+                let _ = sig.try_set(height);
+            }
         });
         cleanup(|| {
             INSTALLED.with(|flag| flag.set(false));

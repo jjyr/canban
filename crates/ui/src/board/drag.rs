@@ -763,9 +763,18 @@ impl BoardDrag {
         });
     }
     pub fn row_unmounted(self, id: &str) {
-        if should_abort_unmounted_row(self.phase.try_get(), self.lifted.try_get().as_deref(), id) {
-            self.clear();
-        }
+        let id = id.to_owned();
+        self.owner.run(|| {
+            set_timeout(std::time::Duration::ZERO, move || {
+                if should_abort_unmounted_row(
+                    self.phase.try_get(),
+                    self.lifted.try_get().as_deref(),
+                    &id,
+                ) {
+                    self.clear();
+                }
+            });
+        });
     }
     pub fn start(self, card: Card, reference: ElementRef, event: &PanEvent) {
         if !can_start_drag(
@@ -1141,9 +1150,9 @@ impl BoardDrag {
             return;
         }
         let had_session = self.session.replace(None).is_some();
-        self.phase.set(0);
-        self.ghost.set(None);
-        self.lifted.set(String::new());
+        let _ = self.phase.try_set(0);
+        let _ = self.ghost.try_set(None);
+        let _ = self.lifted.try_set(String::new());
         self.x.set(0.);
         self.y.set(0.);
         self.sync_with(false);

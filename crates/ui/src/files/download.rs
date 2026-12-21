@@ -435,6 +435,27 @@ async fn download_remote_file(
             }
         };
 
+        if chunk.offset != offset {
+            if let Some(w) = writer.take() {
+                let _ = w.abort().await;
+            }
+            bail!(
+                "Remote file download offset mismatch (expected {offset}, got {})",
+                chunk.offset
+            );
+        }
+
+        let expected_next = offset.saturating_add(decoded.len() as u64);
+        if chunk.next_offset != expected_next {
+            if let Some(w) = writer.take() {
+                let _ = w.abort().await;
+            }
+            bail!(
+                "Remote file download chunk length mismatch (expected next offset {expected_next}, got {})",
+                chunk.next_offset
+            );
+        }
+
         if !chunk.eof && chunk.next_offset <= offset {
             if let Some(w) = writer.take() {
                 let _ = w.abort().await;
@@ -454,6 +475,12 @@ async fn download_remote_file(
 
         offset = chunk.next_offset;
         if chunk.eof {
+            if offset != expected_size {
+                if let Some(w) = writer.take() {
+                    let _ = w.abort().await;
+                }
+                bail!("Incomplete remote download (received {offset} of {expected_size} bytes)");
+            }
             if let Some(w) = writer.take() {
                 w.commit().await?;
             }
@@ -503,7 +530,47 @@ fn prompt_and_download(
         }
     };
 
+    struct DownloadTaskGuard {
+        native_modal: Signal<bool>,
+        modal_active: bool,
+        progress: Option<DownloadProgress>,
+    }
+
+    impl DownloadTaskGuard {
+        fn clear_modal(&mut self) {
+            if self.modal_active {
+                self.modal_active = false;
+                let _ = self.native_modal.try_set(false);
+            }
+        }
+
+        fn attach_progress(&mut self, progress: DownloadProgress) {
+            self.progress = Some(progress);
+        }
+
+        fn clear_progress(&mut self) {
+            if let Some(progress) = self.progress.take() {
+                progress.set(None);
+            }
+        }
+    }
+
+    impl Drop for DownloadTaskGuard {
+        fn drop(&mut self) {
+            if !crate::presenter::reactive_runtime_entered() {
+                return;
+            }
+            self.clear_modal();
+            self.clear_progress();
+        }
+    }
+
     ui.native_modal.set(true);
+    let mut task_guard = DownloadTaskGuard {
+        native_modal: ui.native_modal,
+        modal_active: true,
+        progress: None,
+    };
     if let Some(editor) = editor
         && let Some(api) = editor.api::<EditorApi>()
     {
@@ -520,7 +587,7 @@ fn prompt_and_download(
             dialog = dialog.directory(dir);
         }
         let result = dialog.save_file().await;
-        let _ = ui.native_modal.try_set(false);
+        task_guard.clear_modal();
         let dest = match result {
             Ok(Some(path)) => path,
             Ok(None) => {
@@ -547,6 +614,7 @@ fn prompt_and_download(
             active_seq: download_seq,
             status: download_status,
         };
+        task_guard.attach_progress(progress);
         let dest_name = path_display_name(&dest);
         progress.set(Some(format!("Downloading {dest_name}…")));
 
@@ -586,7 +654,7 @@ fn prompt_and_download(
             }
         };
 
-        progress.set(None);
+        task_guard.clear_progress();
         match outcome {
             Ok(()) => ui.notify(format!("Downloaded {dest_name}")),
             Err(error) => {
