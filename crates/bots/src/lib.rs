@@ -163,6 +163,26 @@ pub enum PermissionMode {
     RequireApproval,
 }
 
+/// Three-tier permission classification derived from [`PermissionPolicy`].
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionTier {
+    Strict,
+    Balanced,
+    #[default]
+    Auto,
+}
+
+impl PermissionTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Balanced => "balanced",
+            Self::Auto => "auto",
+        }
+    }
+}
+
 /// Simplified user-facing permission preset for a Bot.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
@@ -226,6 +246,17 @@ impl PermissionPolicy {
         }
     }
 
+    /// Balanced tier: read, memory, and dispatch auto-approved; decision & config require approval.
+    pub fn balanced() -> Self {
+        Self {
+            read: PermissionMode::AutoApprove,
+            memory: PermissionMode::AutoApprove,
+            dispatch: PermissionMode::AutoApprove,
+            decision: PermissionMode::RequireApproval,
+            config: PermissionMode::RequireApproval,
+        }
+    }
+
     /// Auto preset: auto-approve all domains for `TrustedOwner`.
     /// Note: `SourceTrust::UntrustedExternal` still enforces the hard wall in [`Self::effective_mode`].
     pub fn auto() -> Self {
@@ -238,6 +269,27 @@ impl PermissionPolicy {
         }
     }
 
+    pub fn from_tier(tier: PermissionTier) -> Self {
+        match tier {
+            PermissionTier::Strict => Self::strict(),
+            PermissionTier::Balanced => Self::balanced(),
+            PermissionTier::Auto => Self::auto(),
+        }
+    }
+
+    pub fn tier(&self) -> PermissionTier {
+        if self.dispatch == PermissionMode::AutoApprove
+            && self.decision == PermissionMode::AutoApprove
+            && self.config == PermissionMode::AutoApprove
+        {
+            PermissionTier::Auto
+        } else if self.dispatch == PermissionMode::AutoApprove {
+            PermissionTier::Balanced
+        } else {
+            PermissionTier::Strict
+        }
+    }
+
     pub fn from_preset(preset: PermissionPreset) -> Self {
         match preset {
             PermissionPreset::Strict => Self::strict(),
@@ -246,13 +298,9 @@ impl PermissionPolicy {
     }
 
     pub fn preset(&self) -> PermissionPreset {
-        if self.dispatch == PermissionMode::AutoApprove
-            && self.decision == PermissionMode::AutoApprove
-            && self.config == PermissionMode::AutoApprove
-        {
-            PermissionPreset::Auto
-        } else {
-            PermissionPreset::Strict
+        match self.tier() {
+            PermissionTier::Auto => PermissionPreset::Auto,
+            PermissionTier::Strict | PermissionTier::Balanced => PermissionPreset::Strict,
         }
     }
 

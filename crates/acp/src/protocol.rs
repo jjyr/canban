@@ -74,6 +74,19 @@ pub fn is_acp_method_not_found(err: &anyhow::Error) -> bool {
     false
 }
 
+/// Returns `true` when `err` indicates a JSON-RPC invalid-params rejection (`-32602`),
+/// such as an unrecognized `modeId` after an upstream backend mode rename.
+pub fn is_acp_invalid_params(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(rpc_err) = cause.downcast_ref::<AcpJsonRpcError>()
+            && rpc_err.code == -32602
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Single environment variable entry passed to an ACP-hosted MCP server child process.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcpMcpServerEnv {
@@ -410,7 +423,7 @@ impl AcpExecutionMode {
             "strict" | "ask" | "plan" | "review" | "read-only" | "readonly" | "on-request" => {
                 Self::Strict
             }
-            "balanced" | "default" | "edit" | "on-failure" => Self::Balanced,
+            "balanced" | "default" | "accept-edits" | "edit" | "on-failure" => Self::Balanced,
             "auto" | "yolo" | "bypass" | "full-auto" | "never" => Self::Auto,
             _ => Self::default(),
         }
@@ -443,65 +456,214 @@ fn normalize_mode_token(raw: &str) -> String {
         .collect()
 }
 
-/// Maps an abstract [`AcpExecutionMode`] to a concrete backend mode identifier.
+/// Exact wire `approvalPolicy` values accepted by Codex (`codex app-server`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CodexApprovalPolicy {
+    OnRequest,
+    OnFailure,
+    Never,
+}
+
+impl CodexApprovalPolicy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OnRequest => "on-request",
+            Self::OnFailure => "on-failure",
+            Self::Never => "never",
+        }
+    }
+
+    pub const fn from_execution_mode(mode: AcpExecutionMode) -> Self {
+        match mode {
+            AcpExecutionMode::Strict => Self::OnRequest,
+            AcpExecutionMode::Balanced => Self::OnFailure,
+            AcpExecutionMode::Auto => Self::Never,
+        }
+    }
+}
+
+/// Exact permission mode identifiers accepted by Antigravity (`agy acp`).
 ///
-/// - For [`AcpBackendKind::Codex`], returns Codex's exact `approvalPolicy` values:
-///   `"on-request"` (`Strict`), `"on-failure"` (`Balanced`), `"never"` (`Auto`).
-/// - For [`AcpBackendKind::Agy`] and [`AcpBackendKind::Pi`], matches against `available_modes`
-///   using case-insensitive id/name heuristics, returning `None` if no matching mode is advertised.
+/// Intentionally excludes `"plan"`, which is a planning-workflow slash-command mode rather
+/// than a permission/approval tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AgySessionMode {
+    Default,
+    AcceptEdits,
+    Auto,
+}
+
+impl AgySessionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "accept-edits",
+            Self::Auto => "auto",
+        }
+    }
+
+    pub const fn from_execution_mode(mode: AcpExecutionMode) -> Self {
+        match mode {
+            AcpExecutionMode::Strict => Self::Default,
+            AcpExecutionMode::Balanced => Self::AcceptEdits,
+            AcpExecutionMode::Auto => Self::Auto,
+        }
+    }
+}
+
+/// Structured result of resolving an abstract [`AcpExecutionMode`] to a concrete backend mode ID.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModeResolution {
+    /// Wire `modeId` to pass to `session/set_mode` (or `None` to skip calling `session/set_mode`).
+    pub mode_id: Option<String>,
+    /// Diagnostic warning emitted when advertised backend modes drift from the typed mode enum
+    /// or fail to match the requested execution mode.
+    pub warning: Option<String>,
+}
+
+fn format_advertised_modes(available_modes: &[AcpModeOption]) -> String {
+    available_modes
+        .iter()
+        .map(|opt| opt.id.trim())
+        .filter(|id| !id.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn find_exact_mode_id(available_modes: &[AcpModeOption], expected_id: &str) -> Option<String> {
+    let norm_expected = normalize_mode_token(expected_id);
+    available_modes.iter().find_map(|opt| {
+        let trimmed = opt.id.trim();
+        (!trimmed.is_empty() && normalize_mode_token(trimmed) == norm_expected)
+            .then(|| trimmed.to_owned())
+    })
+}
+
+fn match_mode_keywords(available_modes: &[AcpModeOption], keywords: &[&str]) -> Option<String> {
+    let candidates: Vec<(&str, String, String)> = available_modes
+        .iter()
+        .filter_map(|opt| {
+            let trimmed_id = opt.id.trim();
+            if trimmed_id.is_empty() {
+                return None;
+            }
+            Some((
+                trimmed_id,
+                normalize_mode_token(trimmed_id),
+                normalize_mode_token(&opt.name),
+            ))
+        })
+        .collect();
+
+    for &kw in keywords {
+        if let Some((id, _, _)) = candidates
+            .iter()
+            .find(|(_, norm_id, norm_name)| norm_id == kw || norm_name == kw)
+        {
+            return Some((*id).to_owned());
+        }
+        if let Some((id, _, _)) = candidates
+            .iter()
+            .find(|(_, norm_id, norm_name)| norm_id.contains(kw) || norm_name.contains(kw))
+        {
+            return Some((*id).to_owned());
+        }
+    }
+    None
+}
+
+/// Maps an abstract [`AcpExecutionMode`] to a concrete backend mode identifier with explicit
+/// drift diagnostics when a backend's advertised modes do not match the expected typed enum.
+///
+/// - For [`AcpBackendKind::Codex`], maps exhaustively to [`CodexApprovalPolicy`].
+/// - For [`AcpBackendKind::Agy`], maps exhaustively to [`AgySessionMode`] (`"default"`,
+///   `"accept-edits"`, `"auto"`). When `available_modes` is non-empty and lacks the expected ID,
+///   emits a warning and safely falls back to `"default"` (if advertised) or `None` — never
+///   fuzzy-matching workflow modes such as `"plan"`.
+/// - For [`AcpBackendKind::Pi`], matches advertised modes against permission keywords (excluding
+///   `"plan"`), returning a warning if `available_modes` is non-empty and unmatched.
+pub fn resolve_backend_mode(
+    backend: AcpBackendKind,
+    mode: AcpExecutionMode,
+    available_modes: &[AcpModeOption],
+) -> ModeResolution {
+    match backend {
+        AcpBackendKind::Codex => ModeResolution {
+            mode_id: Some(
+                CodexApprovalPolicy::from_execution_mode(mode)
+                    .as_str()
+                    .to_owned(),
+            ),
+            warning: None,
+        },
+        AcpBackendKind::Agy => {
+            let expected = AgySessionMode::from_execution_mode(mode).as_str();
+            if available_modes.is_empty() {
+                return ModeResolution {
+                    mode_id: Some(expected.to_owned()),
+                    warning: None,
+                };
+            }
+            if let Some(exact) = find_exact_mode_id(available_modes, expected) {
+                return ModeResolution {
+                    mode_id: Some(exact),
+                    warning: None,
+                };
+            }
+            let advertised = format_advertised_modes(available_modes);
+            if let Some(safe_default) =
+                find_exact_mode_id(available_modes, AgySessionMode::Default.as_str())
+            {
+                return ModeResolution {
+                    mode_id: Some(safe_default.clone()),
+                    warning: Some(format!(
+                        "Agy advertised modes [{advertised}] do not contain expected mode '{expected}' for '{mode}'; falling back to '{safe_default}'"
+                    )),
+                };
+            }
+            ModeResolution {
+                mode_id: None,
+                warning: Some(format!(
+                    "Agy advertised modes [{advertised}] do not contain expected mode '{expected}' or fallback 'default' for '{mode}'; skipping session/set_mode"
+                )),
+            }
+        }
+        AcpBackendKind::Pi => {
+            if available_modes.is_empty() {
+                return ModeResolution {
+                    mode_id: None,
+                    warning: None,
+                };
+            }
+            let keywords: &[&str] = match mode {
+                AcpExecutionMode::Auto => &["auto", "yolo", "bypass", "full-auto", "code"],
+                AcpExecutionMode::Strict => &["ask", "review", "strict", "read-only"],
+                AcpExecutionMode::Balanced => &["default", "balanced", "code", "edit"],
+            };
+            if let Some(matched) = match_mode_keywords(available_modes, keywords) {
+                return ModeResolution {
+                    mode_id: Some(matched),
+                    warning: None,
+                };
+            }
+            let advertised = format_advertised_modes(available_modes);
+            ModeResolution {
+                mode_id: None,
+                warning: Some(format!(
+                    "Pi advertised modes [{advertised}] do not match execution mode '{mode}'; skipping session/set_mode"
+                )),
+            }
+        }
+    }
+}
+
+/// Convenience wrapper around [`resolve_backend_mode`] returning only the resolved wire `modeId`.
 pub fn resolve_backend_mode_id(
     backend: AcpBackendKind,
     mode: AcpExecutionMode,
     available_modes: &[AcpModeOption],
 ) -> Option<String> {
-    match backend {
-        AcpBackendKind::Codex => {
-            let policy = match mode {
-                AcpExecutionMode::Strict => "on-request",
-                AcpExecutionMode::Balanced => "on-failure",
-                AcpExecutionMode::Auto => "never",
-            };
-            Some(policy.to_owned())
-        }
-        AcpBackendKind::Agy | AcpBackendKind::Pi => {
-            let keywords: &[&str] = match mode {
-                AcpExecutionMode::Auto => &["auto", "yolo", "bypass", "full-auto", "code"],
-                AcpExecutionMode::Strict => &["ask", "plan", "review", "strict", "read-only"],
-                AcpExecutionMode::Balanced => &["default", "balanced", "code", "edit"],
-            };
-
-            let candidates: Vec<(&str, String, String)> = available_modes
-                .iter()
-                .filter_map(|opt| {
-                    let trimmed_id = opt.id.trim();
-                    if trimmed_id.is_empty() {
-                        return None;
-                    }
-                    Some((
-                        trimmed_id,
-                        normalize_mode_token(trimmed_id),
-                        normalize_mode_token(&opt.name),
-                    ))
-                })
-                .collect();
-
-            for &kw in keywords {
-                if let Some((id, _, _)) = candidates
-                    .iter()
-                    .find(|(_, norm_id, norm_name)| norm_id == kw || norm_name == kw)
-                {
-                    return Some((*id).to_owned());
-                }
-                if let Some((id, _, _)) = candidates
-                    .iter()
-                    .find(|(_, norm_id, norm_name)| norm_id.contains(kw) || norm_name.contains(kw))
-                {
-                    return Some((*id).to_owned());
-                }
-            }
-            None
-        }
-    }
+    resolve_backend_mode(backend, mode, available_modes).mode_id
 }
 
 /// Splits an effort-suffixed model ID (`-low`, `-medium`, `-high`, `-xhigh`, `-max`, or `/...`)

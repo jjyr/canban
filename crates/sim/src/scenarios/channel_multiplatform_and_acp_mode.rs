@@ -18,10 +18,10 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use canban_acp::{
     ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpBackendKind, AcpExecutionMode, AcpLaunchConfig,
-    AcpModeOption, AcpModelOption, AcpStdioClient, AgentTransport, BoxFuture, JSONRPC_VERSION,
-    StructuredSession, normalize_capabilities_for_backend, normalize_reasoning_effort,
-    resolve_backend_mode_id, resolve_backend_model_id, split_model_effort_suffix,
-    supported_efforts_for_model,
+    AcpModeOption, AcpModelOption, AcpStdioClient, AgentTransport, AgySessionMode, BoxFuture,
+    CodexApprovalPolicy, JSONRPC_VERSION, StructuredSession, normalize_capabilities_for_backend,
+    normalize_reasoning_effort, resolve_backend_mode, resolve_backend_mode_id,
+    resolve_backend_model_id, split_model_effort_suffix, supported_efforts_for_model,
 };
 use canban_bot_connector::{
     ChannelTransportError, DISCORD_MAX_CHARS, FEISHU_MAX_CHARS, FeishuWsFrame, InboundEvent,
@@ -561,6 +561,8 @@ impl AgentTransport for AgyEffortVariantsTransport {
                                         "currentModeId": "default",
                                         "availableModes": [
                                             { "id": "default", "name": "Default" },
+                                            { "id": "accept-edits", "name": "Accept edits" },
+                                            { "id": "auto", "name": "Auto" },
                                             { "id": "plan", "name": "Plan" }
                                         ]
                                     }
@@ -1493,9 +1495,9 @@ pub fn run(seed: u64) -> Result<u64> {
             (token, sess.current_mode.clone())
         };
         ensure!(
-            untrusted_mode.as_deref() == Some("plan")
+            untrusted_mode.as_deref() == Some("default")
                 || untrusted_mode.as_deref() == Some("on-request"),
-            "UntrustedExternal ACP turn must clamp execution mode to Strict (plan/on-request) even on default Auto bot, got: {untrusted_mode:?}"
+            "UntrustedExternal ACP turn must clamp execution mode to Strict (default/on-request, never plan) even on default Auto bot, got: {untrusted_mode:?}"
         );
         let srv = world.server(TARGET_HOST).unwrap();
         let claims = srv
@@ -1569,38 +1571,126 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         let agy_modes = vec![
             AcpModeOption {
-                id: "plan".to_owned(),
-                name: "Plan".to_owned(),
-                description: None,
-            },
-            AcpModeOption {
                 id: "default".to_owned(),
                 name: "Default".to_owned(),
-                description: None,
+                description: Some(
+                    "Ask before edits and commands, per your permission settings.".to_owned(),
+                ),
             },
             AcpModeOption {
-                id: "full-auto".to_owned(),
-                name: "Full Auto".to_owned(),
-                description: None,
+                id: "accept-edits".to_owned(),
+                name: "Accept edits".to_owned(),
+                description: Some("Approve file edits in the workspace without asking.".to_owned()),
+            },
+            AcpModeOption {
+                id: "auto".to_owned(),
+                name: "Auto".to_owned(),
+                description: Some(
+                    "Approve edits and safe commands; ask before irreversible actions.".to_owned(),
+                ),
+            },
+            AcpModeOption {
+                id: "plan".to_owned(),
+                name: "Plan".to_owned(),
+                description: Some("Plan carefully before executing a task.".to_owned()),
             },
         ];
         ensure!(
             resolve_backend_mode_id(AcpBackendKind::Agy, AcpExecutionMode::Strict, &agy_modes)
                 .as_deref()
-                == Some("plan")
+                == Some("default")
                 && resolve_backend_mode_id(
                     AcpBackendKind::Agy,
                     AcpExecutionMode::Balanced,
                     &agy_modes,
                 )
                 .as_deref()
-                    == Some("default")
+                    == Some("accept-edits")
                 && resolve_backend_mode_id(AcpBackendKind::Agy, AcpExecutionMode::Auto, &agy_modes)
                     .as_deref()
-                    == Some("full-auto")
+                    == Some("auto")
+                && resolve_backend_mode_id(AcpBackendKind::Agy, AcpExecutionMode::Strict, &[])
+                    .as_deref()
+                    == Some("default")
+                && resolve_backend_mode_id(AcpBackendKind::Agy, AcpExecutionMode::Balanced, &[])
+                    .as_deref()
+                    == Some("accept-edits")
+                && resolve_backend_mode_id(AcpBackendKind::Agy, AcpExecutionMode::Auto, &[])
+                    .as_deref()
+                    == Some("auto")
                 && resolve_backend_mode_id(AcpBackendKind::Pi, AcpExecutionMode::Strict, &[])
                     .is_none(),
             "Agy/Pi resolve_backend_mode_id mismatch"
+        );
+        let pi_plan_only = vec![AcpModeOption {
+            id: "plan".to_owned(),
+            name: "Plan".to_owned(),
+            description: None,
+        }];
+        let pi_plan_res =
+            resolve_backend_mode(AcpBackendKind::Pi, AcpExecutionMode::Strict, &pi_plan_only);
+        ensure!(
+            pi_plan_res.mode_id.is_none() && pi_plan_res.warning.is_some(),
+            "Pi Strict must never match workflow 'plan' mode and must emit a warning, got: {pi_plan_res:?}"
+        );
+        // Typed enum drift check: when Agy advertises renamed/unknown modes (without accept-edits
+        // or auto), resolve_backend_mode must emit a warning and safely fall back to 'default' (or
+        // None if 'default' is also absent), never falling into 'plan'.
+        ensure!(
+            AgySessionMode::from_execution_mode(AcpExecutionMode::Strict).as_str() == "default"
+                && AgySessionMode::from_execution_mode(AcpExecutionMode::Balanced).as_str()
+                    == "accept-edits"
+                && AgySessionMode::from_execution_mode(AcpExecutionMode::Auto).as_str() == "auto"
+                && CodexApprovalPolicy::from_execution_mode(AcpExecutionMode::Strict).as_str()
+                    == "on-request"
+                && CodexApprovalPolicy::from_execution_mode(AcpExecutionMode::Balanced).as_str()
+                    == "on-failure"
+                && CodexApprovalPolicy::from_execution_mode(AcpExecutionMode::Auto).as_str()
+                    == "never",
+            "Typed AgySessionMode / CodexApprovalPolicy mapping mismatch"
+        );
+        let drifted_agy_with_default = vec![
+            AcpModeOption {
+                id: "default".to_owned(),
+                name: "Default".to_owned(),
+                description: None,
+            },
+            AcpModeOption {
+                id: "plan".to_owned(),
+                name: "Plan".to_owned(),
+                description: None,
+            },
+        ];
+        let drifted_fallback = resolve_backend_mode(
+            AcpBackendKind::Agy,
+            AcpExecutionMode::Auto,
+            &drifted_agy_with_default,
+        );
+        ensure!(
+            drifted_fallback.mode_id.as_deref() == Some("default")
+                && drifted_fallback
+                    .warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains("auto") && w.contains("default")),
+            "Drifted Agy modes with default must warn and fall back to 'default', got: {drifted_fallback:?}"
+        );
+        let drifted_no_default = vec![AcpModeOption {
+            id: "plan".to_owned(),
+            name: "Plan".to_owned(),
+            description: None,
+        }];
+        let drifted_skip = resolve_backend_mode(
+            AcpBackendKind::Agy,
+            AcpExecutionMode::Strict,
+            &drifted_no_default,
+        );
+        ensure!(
+            drifted_skip.mode_id.is_none()
+                && drifted_skip
+                    .warning
+                    .as_deref()
+                    .is_some_and(|w| w.contains("default") && w.contains("plan")),
+            "Drifted Agy modes without 'default' must warn and skip set_mode (never pick 'plan'), got: {drifted_skip:?}"
         );
         let pi_modes = vec![
             AcpModeOption {
@@ -2511,7 +2601,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "Codex Turn 4 expected approvalPolicy=never & no effort field, got: {t4}"
         );
 
-        // 4c. Agy ACP backend: verify `Strict` maps to `"plan"` via `session/set_mode`
+        // 4c. Agy ACP backend: verify `Strict` maps to `"default"` (never `"plan"`!) via
+        //     `session/set_mode`, `Balanced` permission policy maps to `"accept-edits"`,
         //     and `AcpLaunchConfig.reasoning_effort` receives `"medium"`.
         let agy_bot_res = world.client_call(
             "bot.create",
@@ -2538,7 +2629,7 @@ pub fn run(seed: u64) -> Result<u64> {
         acp.enqueue_turn(SimAcpScriptedTurn {
             updates: vec![json!({
                 "sessionUpdate": "agent_message_chunk",
-                "content": { "type": "text", "text": "Agy strict plan reply." }
+                "content": { "type": "text", "text": "Agy strict default reply." }
             })],
             ..SimAcpScriptedTurn::default()
         });
@@ -2569,16 +2660,88 @@ pub fn run(seed: u64) -> Result<u64> {
                     && cfg.reasoning_effort.as_deref() == Some("medium"),
                 "expected Agy launch config with reasoning_effort=medium, got: {cfg:?}"
             );
-            let set_mode_called = st.received_requests[reqs_before_agy..]
+            let set_mode_default = st.received_requests[reqs_before_agy..]
+                .iter()
+                .any(|(m, p)| {
+                    m == "session/set_mode"
+                        && p.get("modeId").and_then(Value::as_str) == Some("default")
+                });
+            let set_mode_plan = st.received_requests[reqs_before_agy..]
                 .iter()
                 .any(|(m, p)| {
                     m == "session/set_mode"
                         && p.get("modeId").and_then(Value::as_str) == Some("plan")
                 });
             ensure!(
-                set_mode_called,
-                "expected Agy session/set_mode with modeId='plan' for Strict mode, requests: {:?}",
+                set_mode_default && !set_mode_plan,
+                "expected Agy session/set_mode with modeId='default' (never 'plan') for Strict mode, requests: {:?}",
                 &st.received_requests[reqs_before_agy..]
+            );
+        }
+
+        // Clearing explicit `mode` and saving a UI Balanced `permission_policy`
+        // (`dispatch=auto_approve`, `decision/config=require_approval`) must live-switch
+        // Agy to `accept-edits` rather than collapsing into `Strict` or `plan`.
+        world.client_call(
+            "bot.update",
+            json!({
+                "host_id": TARGET_HOST,
+                "bot_id": agy_bot_id,
+                "mode": null,
+                "permission_policy": {
+                    "read": "auto_approve",
+                    "memory": "auto_approve",
+                    "dispatch": "auto_approve",
+                    "decision": "require_approval",
+                    "config": "require_approval",
+                },
+            }),
+            None,
+        )?;
+        let reqs_before_balanced = acp.state().lock().unwrap().received_requests.len();
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Agy balanced accept-edits reply." }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        let agy_bal_send = world.client_call(
+            "chat.send",
+            json!({
+                "host_id": TARGET_HOST,
+                "thread_id": agy_thread_id,
+                "client_request_key": format!("agy-mode-bal-{seed}"),
+                "text": "Run agy balanced permission policy",
+                "trigger_turn": true,
+            }),
+            None,
+        )?;
+        let agy_bal_aid = agy_bal_send["assistant_message_id"]
+            .as_str()
+            .context("agy balanced assistant_message_id missing")?
+            .to_owned();
+        wait_for_completed_message_id(world, &agy_thread_id, &agy_bal_aid)?;
+        {
+            let st = acp.state().lock().unwrap();
+            let set_mode_accept_edits =
+                st.received_requests[reqs_before_balanced..]
+                    .iter()
+                    .any(|(m, p)| {
+                        m == "session/set_mode"
+                            && p.get("modeId").and_then(Value::as_str) == Some("accept-edits")
+                    });
+            let set_mode_plan =
+                st.received_requests[reqs_before_balanced..]
+                    .iter()
+                    .any(|(m, p)| {
+                        m == "session/set_mode"
+                            && p.get("modeId").and_then(Value::as_str) == Some("plan")
+                    });
+            ensure!(
+                set_mode_accept_edits && !set_mode_plan,
+                "expected Agy Balanced permission_policy to dispatch session/set_mode('accept-edits') and never 'plan', requests: {:?}",
+                &st.received_requests[reqs_before_balanced..]
             );
         }
 

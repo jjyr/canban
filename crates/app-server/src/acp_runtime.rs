@@ -12,8 +12,9 @@ use canban_acp::{
     AcpInitializeParams, AcpLaunchConfig, AcpModeOption, AcpPermissionOption, AcpPermissionRequest,
     AcpPermissionResponse, AcpSessionCancelParams, AcpSessionPromptParams, AcpSessionSetModeParams,
     AcpSessionSetModelParams, AcpSessionSteerParams, AcpStopReason, AgentTransport,
-    McpBridgeConfig, PermissionResponder, StructuredSession, is_acp_cancel_error,
-    is_acp_method_not_found, normalize_reasoning_effort, resolve_backend_mode_id,
+    McpBridgeConfig, ModeResolution, PermissionResponder, StructuredSession, is_acp_cancel_error,
+    is_acp_invalid_params, is_acp_method_not_found, normalize_reasoning_effort,
+    resolve_backend_mode,
 };
 use canban_bots::{
     AcpSessionRecord, AcpSessionState, ActionCard, ActionCardOption, Bot, BotCommandInfo,
@@ -79,16 +80,16 @@ pub struct AcpTurnRequest {
     pub client_request_key: Option<String>,
 }
 
-fn resolve_effective_mode_id(
+fn resolve_effective_mode(
     backend_kind: AcpBackendKind,
     bot_opt: Option<&Bot>,
     source_trust: SourceTrust,
     available_modes: &[AcpModeOption],
-) -> Option<String> {
+) -> ModeResolution {
     // Hard security boundary: untrusted external channel senders ALWAYS clamp to Strict
     // regardless of the Bot's owner-facing default Mode (e.g. Auto).
     if source_trust == SourceTrust::UntrustedExternal {
-        return resolve_backend_mode_id(backend_kind, AcpExecutionMode::Strict, available_modes);
+        return resolve_backend_mode(backend_kind, AcpExecutionMode::Strict, available_modes);
     }
 
     if let Some(raw_mode) = bot_opt
@@ -103,19 +104,23 @@ fn resolve_effective_mode_id(
             _ => None,
         };
         return match abstract_mode {
-            Some(exec_mode) => resolve_backend_mode_id(backend_kind, exec_mode, available_modes),
-            None => Some(raw_mode.to_owned()),
+            Some(exec_mode) => resolve_backend_mode(backend_kind, exec_mode, available_modes),
+            None => ModeResolution {
+                mode_id: Some(raw_mode.to_owned()),
+                warning: None,
+            },
         };
     }
 
     let exec_mode = match bot_opt
-        .map(|b| b.permission_policy.preset())
+        .map(|b| b.permission_policy.tier())
         .unwrap_or_default()
     {
-        canban_bots::PermissionPreset::Strict => AcpExecutionMode::Strict,
-        canban_bots::PermissionPreset::Auto => AcpExecutionMode::Auto,
+        canban_bots::PermissionTier::Strict => AcpExecutionMode::Strict,
+        canban_bots::PermissionTier::Balanced => AcpExecutionMode::Balanced,
+        canban_bots::PermissionTier::Auto => AcpExecutionMode::Auto,
     };
-    resolve_backend_mode_id(backend_kind, exec_mode, available_modes)
+    resolve_backend_mode(backend_kind, exec_mode, available_modes)
 }
 
 fn thread_overrides_bot_backend(
@@ -4468,12 +4473,20 @@ impl AppServer {
             desired_effort.as_deref(),
             &cached_available_models,
         );
-        let desired_mode = resolve_effective_mode_id(
+        let desired_mode_res = resolve_effective_mode(
             backend_kind,
             bot_opt.as_ref(),
             req.source_trust,
             &cached_available_modes,
         );
+        if let Some(ref warn) = desired_mode_res.warning {
+            eprintln!(
+                "Canban agent mode warning (thread={}, backend={}): {warn}",
+                thread.id,
+                backend_kind.as_str()
+            );
+        }
+        let desired_mode = desired_mode_res.mode_id;
 
         // 1. Warm reuse -> 2. session/load -> 3. fallback session/new
         // Warm reuse requires an exact match on `source_trust` and `bot_id` (in addition to
@@ -4748,7 +4761,14 @@ impl AppServer {
                                 cleanup_on_cancel(None, None);
                                 return Ok(());
                             }
-                            if res.is_err() {
+                            if let Err(err) = res {
+                                if !is_acp_method_not_found(&err) {
+                                    eprintln!(
+                                        "Canban agent session/set_mode warning (thread={}, backend={}, mode_id={mode_id}): {err:#}; rotating session",
+                                        thread.id,
+                                        backend_kind.as_str()
+                                    );
+                                }
                                 live_switch_ok = false;
                             }
                         }
@@ -5158,12 +5178,20 @@ impl AppServer {
                     return Err(err);
                 }
             }
-            let resolved_mode_id = resolve_effective_mode_id(
+            let resolved_mode = resolve_effective_mode(
                 backend_kind,
                 bot_opt.as_ref(),
                 req.source_trust,
                 &available_modes,
             );
+            if let Some(ref warn) = resolved_mode.warning {
+                eprintln!(
+                    "Canban agent mode warning (thread={}, backend={}): {warn}",
+                    thread.id,
+                    backend_kind.as_str()
+                );
+            }
+            let mut resolved_mode_id = resolved_mode.mode_id;
             if let Some(ref mode_id) = resolved_mode_id {
                 let set_mode_res = tokio::select! {
                     biased;
@@ -5178,10 +5206,19 @@ impl AppServer {
                 if cancel.is_cancelled() {
                     return Ok(());
                 }
-                if let Err(err) = set_mode_res
-                    && !is_acp_method_not_found(&err)
-                {
-                    return Err(err);
+                if let Err(err) = set_mode_res {
+                    if is_acp_method_not_found(&err) {
+                        // Backend does not implement `session/set_mode`; continue silently.
+                    } else if is_acp_invalid_params(&err) {
+                        eprintln!(
+                            "Canban agent session/set_mode rejected (thread={}, backend={}, mode_id={mode_id}): {err:#}; continuing with backend default mode",
+                            thread.id,
+                            backend_kind.as_str()
+                        );
+                        resolved_mode_id = None;
+                    } else {
+                        return Err(err);
+                    }
                 }
             }
             if resolved_effort.is_some() {

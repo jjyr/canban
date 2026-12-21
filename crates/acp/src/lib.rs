@@ -37,10 +37,11 @@ pub use protocol::{
     AcpSessionLoadParams, AcpSessionLoadResult, AcpSessionNewParams, AcpSessionNewResult,
     AcpSessionPromptParams, AcpSessionPromptResult, AcpSessionSetModeParams,
     AcpSessionSetModelParams, AcpSessionSteerParams, AcpSessionSteerResult, AcpSessionUpdateParams,
-    AcpStopReason, JSONRPC_VERSION, PermissionResponder, is_acp_cancel_error,
-    is_acp_method_not_found, normalize_capabilities_for_backend, normalize_reasoning_effort,
-    parse_available_commands_update, resolve_backend_mode_id, resolve_backend_model_id,
-    split_model_effort_suffix, supported_efforts_for_model,
+    AcpStopReason, AgySessionMode, CodexApprovalPolicy, JSONRPC_VERSION, ModeResolution,
+    PermissionResponder, is_acp_cancel_error, is_acp_invalid_params, is_acp_method_not_found,
+    normalize_capabilities_for_backend, normalize_reasoning_effort,
+    parse_available_commands_update, resolve_backend_mode, resolve_backend_mode_id,
+    resolve_backend_model_id, split_model_effort_suffix, supported_efforts_for_model,
 };
 pub use skills::{AcpSkillDiscovery, MAX_PROJECT_SKILLS, discover_project_skills};
 pub use stdio::AcpStdioClient;

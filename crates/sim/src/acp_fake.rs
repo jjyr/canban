@@ -1226,6 +1226,8 @@ async fn run_sim_acp_agent(
                                 "currentModeId": "default",
                                 "availableModes": [
                                     { "id": "default", "name": "Default" },
+                                    { "id": "accept-edits", "name": "Accept edits" },
+                                    { "id": "auto", "name": "Auto" },
                                     { "id": "plan", "name": "Plan" }
                                 ]
                             }

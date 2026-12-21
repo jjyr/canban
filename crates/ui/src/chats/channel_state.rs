@@ -5,8 +5,8 @@ use crate::InFlightMutationKind;
 use crate::presenter::Ui;
 use canban_types::{
     ChannelAccountSummary, ChannelBinding, ChannelPlatform, ChannelPolicyConfig, DmPolicy, DmScope,
-    GroupPolicy, GroupSenderPolicy, GroupTrigger, MAIN_BOT_ID, PairingRequest, PermissionMode,
-    PermissionPolicy, Snapshot,
+    GroupPolicy, GroupSenderPolicy, GroupTrigger, MAIN_BOT_ID, PairingRequest, PermissionPolicy,
+    Snapshot,
 };
 use nsh_core::prelude::*;
 use serde_json::json;
@@ -37,28 +37,17 @@ pub enum BotPermissionTier {
 
 impl BotPermissionTier {
     pub fn from_policy(policy: &PermissionPolicy) -> Self {
-        if policy.dispatch == PermissionMode::AutoApprove
-            && policy.decision == PermissionMode::AutoApprove
-            && policy.config == PermissionMode::AutoApprove
-        {
-            Self::Auto
-        } else if policy.dispatch == PermissionMode::AutoApprove {
-            Self::Balanced
-        } else {
-            Self::Strict
+        match policy.tier() {
+            canban_types::PermissionTier::Strict => Self::Strict,
+            canban_types::PermissionTier::Balanced => Self::Balanced,
+            canban_types::PermissionTier::Auto => Self::Auto,
         }
     }
 
     pub fn to_policy(self) -> PermissionPolicy {
         match self {
             Self::Strict => PermissionPolicy::strict(),
-            Self::Balanced => PermissionPolicy {
-                read: PermissionMode::AutoApprove,
-                memory: PermissionMode::AutoApprove,
-                dispatch: PermissionMode::AutoApprove,
-                decision: PermissionMode::RequireApproval,
-                config: PermissionMode::RequireApproval,
-            },
+            Self::Balanced => PermissionPolicy::balanced(),
             Self::Auto => PermissionPolicy::auto(),
         }
     }

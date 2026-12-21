@@ -18,7 +18,7 @@ use canban_types::{
     AcpSessionState, ChannelAccountStatus, ChannelAccountSummary, ChannelBinding, ChannelPlatform,
     ChannelPolicyConfig, DmPolicy, DmScope, GroupPolicy, GroupSenderPolicy, GroupTrigger,
     HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID, OrchestratorConfig, PairingRequest, PairingStatus,
-    PermissionMode, PermissionPolicy, Snapshot, legacy_agy_orchestrator_preset,
+    PermissionPolicy, Snapshot, legacy_agy_orchestrator_preset,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::{Haptic, prelude::*};
@@ -1039,28 +1039,17 @@ pub(crate) fn render_bots_section(
 // ---------------------------------------------------------------------------
 
 fn permission_tier_from_policy(policy: &PermissionPolicy) -> usize {
-    if policy.dispatch == PermissionMode::AutoApprove
-        && policy.decision == PermissionMode::AutoApprove
-        && policy.config == PermissionMode::AutoApprove
-    {
-        2
-    } else if policy.dispatch == PermissionMode::AutoApprove {
-        1
-    } else {
-        0
+    match policy.tier() {
+        canban_types::PermissionTier::Auto => 2,
+        canban_types::PermissionTier::Balanced => 1,
+        canban_types::PermissionTier::Strict => 0,
     }
 }
 
 fn permission_policy_for_tier(tier: usize) -> PermissionPolicy {
     match tier {
         2 => PermissionPolicy::auto(),
-        1 => PermissionPolicy {
-            read: PermissionMode::AutoApprove,
-            memory: PermissionMode::AutoApprove,
-            dispatch: PermissionMode::AutoApprove,
-            decision: PermissionMode::RequireApproval,
-            config: PermissionMode::RequireApproval,
-        },
+        1 => PermissionPolicy::balanced(),
         _ => PermissionPolicy::strict(),
     }
 }
