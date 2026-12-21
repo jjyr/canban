@@ -2294,6 +2294,19 @@ fn verify_workspace_files(world: &mut crate::world::SimWorld) -> Result<()> {
     world.hit("workspaces.editor_survives_sync");
     world.hit("workspaces.files_host_routed");
 
+    verify_workspace_file_writes(world, &local, &remote, &file)?;
+    verify_workspace_file_download(world, &local, &remote)?;
+    super::file_editor_ui::verify_workspace_file_list(world, &local, &remote)?;
+    Ok(())
+}
+
+#[inline(never)]
+fn verify_workspace_file_writes(
+    world: &mut crate::world::SimWorld,
+    local: &std::path::Path,
+    remote: &std::path::Path,
+    file: &serde_json::Value,
+) -> Result<()> {
     let params = json!({
         "host_id": "remote-a", "path": file["path"], "revision": file["revision"], "text": "edited\n"
     });
@@ -2473,6 +2486,268 @@ fn verify_workspace_files(world: &mut crate::world::SimWorld) -> Result<()> {
         "Save As must reject binary data, >1 MiB payloads, and directory targets"
     );
     world.hit("workspaces.files_save_as");
-    super::file_editor_ui::verify_workspace_file_list(world, &local, &remote)?;
+    Ok(())
+}
+
+#[inline(never)]
+fn verify_workspace_file_download(
+    world: &mut crate::world::SimWorld,
+    local: &std::path::Path,
+    remote: &std::path::Path,
+) -> Result<()> {
+    // Verify stateless chunked binary download (`workspace.file.read_chunk`), policy,
+    // failpoints, temp-file hygiene, host isolation, and real atomic local staging.
+    let policy = canban_types::RpcPolicy::for_method("workspace.file.read_chunk");
+    ensure!(
+        policy.read_only
+            && !policy.local_only
+            && !policy.cacheable_read
+            && !policy.is_web_allowed(),
+        "unexpected RpcPolicy for workspace.file.read_chunk: {policy:?}"
+    );
+    let remote_bin_path = remote.join("src/payload.bin");
+    let local_bin_path = local.join("src/payload.bin");
+    let mut remote_bin = Vec::with_capacity(40 * 1024);
+    for i in 0..(40 * 1024usize) {
+        remote_bin.push(match i % 4 {
+            0 => 0x00,
+            1 => 0xFF,
+            2 => 0xFE,
+            _ => (i % 251) as u8,
+        });
+    }
+    let local_bin = vec![0x80u8, 0x00, 0x7F, 0xFF, 0x01];
+    std::fs::write(&remote_bin_path, &remote_bin)?;
+    std::fs::write(&local_bin_path, &local_bin)?;
+    std::fs::write(remote.join("src/empty.bin"), [])?;
+    std::fs::write(remote.join(".canban-download-hidden-temp"), "temp")?;
+
+    let hidden_search = world.client_call(
+        "workspace.file.search",
+        json!({"host_id": "remote-a", "directory": remote, "query": "canban-download"}),
+        None,
+    )?;
+    ensure!(
+        hidden_search.as_array().is_some_and(Vec::is_empty),
+        "workspace.file.search must skip .canban-download-* temp files"
+    );
+
+    let mut reassembled = Vec::new();
+    let mut offset = 0u64;
+    let mut expected_version: Option<String> = None;
+    let mut chunk_count = 0usize;
+    let mut armed_chunk_fault = false;
+    loop {
+        if chunk_count == 1 && !armed_chunk_fault {
+            armed_chunk_fault = true;
+            world.failpoints("remote-a").arm(
+                "workspace.files.read_chunk",
+                canban_types::FailpointAction::FailOnce("read_chunk interrupted".into()),
+            );
+            ensure!(
+                world
+                    .client_call(
+                        "workspace.file.read_chunk",
+                        json!({
+                            "host_id": "remote-a",
+                            "directory": remote,
+                            "path": "src/payload.bin",
+                            "offset": offset,
+                            "max_bytes": 16384,
+                        }),
+                        None,
+                    )
+                    .is_err(),
+                "Expected workspace.files.read_chunk failpoint to fail"
+            );
+        }
+        let chunk: canban_types::WorkspaceFileChunk = serde_json::from_value(world.client_call(
+            "workspace.file.read_chunk",
+            json!({
+                "host_id": "remote-a",
+                "directory": remote,
+                "path": "src/payload.bin",
+                "offset": offset,
+                "max_bytes": 16384,
+            }),
+            None,
+        )?)?;
+        ensure!(
+            chunk.offset == offset && chunk.total_size == remote_bin.len() as u64,
+            "unexpected chunk header: {chunk:?}"
+        );
+        match &expected_version {
+            None => expected_version = Some(chunk.version.clone()),
+            Some(v) => ensure!(v == &chunk.version, "version changed unexpectedly"),
+        }
+        reassembled.extend(super::file_editor_ui::b64_decode(&chunk.data_base64)?);
+        offset = chunk.next_offset;
+        chunk_count += 1;
+        if chunk.eof {
+            break;
+        }
+    }
+    ensure!(
+        chunk_count == 3 && reassembled == remote_bin,
+        "multi-chunk binary download mismatch: chunks={chunk_count}, len={}",
+        reassembled.len()
+    );
+
+    let local_chunk: canban_types::WorkspaceFileChunk =
+        serde_json::from_value(world.client_call(
+            "workspace.file.read_chunk",
+            json!({
+                "host_id": "local",
+                "directory": local,
+                "path": "src/payload.bin",
+                "offset": 0,
+                "max_bytes": 1024,
+            }),
+            None,
+        )?)?;
+    ensure!(
+        local_chunk.eof
+            && super::file_editor_ui::b64_decode(&local_chunk.data_base64)? == local_bin,
+        "local and remote binary read_chunk results must stay isolated"
+    );
+
+    let empty_chunk: canban_types::WorkspaceFileChunk =
+        serde_json::from_value(world.client_call(
+            "workspace.file.read_chunk",
+            json!({
+                "host_id": "remote-a",
+                "directory": remote,
+                "path": "src/empty.bin",
+                "offset": 0,
+                "max_bytes": 1024,
+            }),
+            None,
+        )?)?;
+    ensure!(
+        empty_chunk.total_size == 0
+            && empty_chunk.next_offset == 0
+            && empty_chunk.data_base64.is_empty()
+            && empty_chunk.eof,
+        "0-byte file chunk must return eof with empty data"
+    );
+
+    let mut mutated_bin = remote_bin.clone();
+    mutated_bin.extend_from_slice(b"tail");
+    std::fs::write(&remote_bin_path, &mutated_bin)?;
+    let mutated_chunk: canban_types::WorkspaceFileChunk =
+        serde_json::from_value(world.client_call(
+            "workspace.file.read_chunk",
+            json!({
+                "host_id": "remote-a",
+                "directory": remote,
+                "path": "src/payload.bin",
+                "offset": 16384,
+                "max_bytes": 16384,
+            }),
+            None,
+        )?)?;
+    ensure!(
+        mutated_chunk.total_size == mutated_bin.len() as u64
+            && Some(&mutated_chunk.version) != expected_version.as_ref(),
+        "mid-download file mutation must surface a changed total_size/version"
+    );
+    ensure!(
+        world
+            .client_call(
+                "workspace.file.read_chunk",
+                json!({
+                    "host_id": "remote-a",
+                    "directory": remote,
+                    "path": "src/payload.bin",
+                    "offset": mutated_bin.len() as u64 + 1,
+                    "max_bytes": 1024,
+                }),
+                None,
+            )
+            .is_err()
+            && world
+                .client_call(
+                    "workspace.file.read_chunk",
+                    json!({
+                        "host_id": "remote-a",
+                        "directory": remote,
+                        "path": "src",
+                        "offset": 0,
+                        "max_bytes": 1024,
+                    }),
+                    None,
+                )
+                .is_err()
+            && world
+                .client_call(
+                    "workspace.file.read_chunk",
+                    json!({
+                        "host_id": "remote-a",
+                        "directory": remote,
+                        "path": "src/missing.bin",
+                        "offset": 0,
+                        "max_bytes": 1024,
+                    }),
+                    None,
+                )
+                .is_err()
+            && world
+                .client_call(
+                    "workspace.file.read_chunk",
+                    json!({
+                        "host_id": "remote-a",
+                        "directory": remote,
+                        "path": "src/empty.bin",
+                        "offset": 0,
+                        "max_bytes": 0,
+                    }),
+                    None,
+                )
+                .is_err(),
+        "read_chunk must reject out-of-range offset, directory, missing file, and max_bytes=0"
+    );
+
+    // Real atomic local staging & copy verification inside an isolated temp dir.
+    let stage_dir = tempfile::tempdir()?;
+    let dst = stage_dir.path().join("downloaded.bin");
+    let mut staged = canban_ui::files::StagedLocalFile::open(&dst, "t1")?;
+    staged.write_all(&local_bin)?;
+    staged.commit()?;
+    ensure!(
+        std::fs::read(&dst)? == local_bin,
+        "StagedLocalFile::commit must atomically publish bytes"
+    );
+    let mut aborted = canban_ui::files::StagedLocalFile::open(&dst, "t2")?;
+    aborted.write_all(b"partial")?;
+    aborted.abort()?;
+    ensure!(
+        std::fs::read(&dst)? == local_bin && std::fs::read_dir(stage_dir.path())?.count() == 1,
+        "aborted staged download must preserve target and remove temp file"
+    );
+    {
+        let mut dropped = canban_ui::files::StagedLocalFile::open(&dst, "t3")?;
+        dropped.write_all(b"dropped")?;
+    }
+    ensure!(
+        std::fs::read(&dst)? == local_bin && std::fs::read_dir(stage_dir.path())?.count() == 1,
+        "dropped staged download must preserve target and remove temp file"
+    );
+    let copied = stage_dir.path().join("copied.bin");
+    canban_ui::files::copy_local_atomic(&remote_bin_path, &copied, "c1")?;
+    ensure!(
+        std::fs::read(&copied)? == mutated_bin,
+        "copy_local_atomic must copy binary bytes intact"
+    );
+    canban_ui::files::copy_local_atomic(&copied, &copied, "c2")?;
+    ensure!(
+        std::fs::read(&copied)? == mutated_bin,
+        "copy_local_atomic self-copy must not truncate source"
+    );
+    ensure!(
+        canban_ui::files::copy_local_atomic(&remote_bin_path, stage_dir.path(), "c3").is_err(),
+        "copy_local_atomic must reject directory targets"
+    );
+
+    world.hit("workspaces.files_download");
     Ok(())
 }

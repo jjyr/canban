@@ -1,9 +1,9 @@
-//! In-app dialogs for closing dirty tabs and remote Save As path entry.
+//! In-app dialogs for closing dirty tabs and saving untitled remote files.
 use super::*;
 
 fn close_confirm_dialog(ui: Ui) -> impl IntoElement {
     dynamic(move || {
-        let Some(prompt) = ui.files.close_prompt.get() else {
+        let Some(prompt) = ui.files.close_prompt().get() else {
             return view().into_element();
         };
         let doc = ui
@@ -15,7 +15,7 @@ fn close_confirm_dialog(ui: Ui) -> impl IntoElement {
         };
 
         let dismiss = move || {
-            ui.files.close_prompt.set(None);
+            ui.files.close_prompt().set(None);
             if let Some(api) = doc.editor.api::<EditorApi>() {
                 api.focus();
             }
@@ -64,7 +64,7 @@ fn close_confirm_dialog(ui: Ui) -> impl IntoElement {
                     )
                     .child(
                         action("Discard", Variant::Danger, move |_| {
-                            ui.files.close_prompt.set(None);
+                            ui.files.close_prompt().set(None);
                             force_close_tab(ui, &discard_key);
                             request_close_tabs(ui, discard_remaining.clone());
                         })
@@ -73,7 +73,7 @@ fn close_confirm_dialog(ui: Ui) -> impl IntoElement {
                     )
                     .child(
                         action("Save", Variant::Primary, move |_| {
-                            ui.files.close_prompt.set(None);
+                            ui.files.close_prompt().set(None);
                             save_then_close(
                                 ui,
                                 save_key.clone(),
@@ -105,9 +105,9 @@ fn close_confirm_dialog(ui: Ui) -> impl IntoElement {
 
 fn save_as_dialog(ui: Ui) -> impl IntoElement {
     when(
-        move || ui.files.save_as_dialog.with(Option::is_some),
+        move || ui.files.save_as_dialog().with(Option::is_some),
         move || {
-            let Some(initial) = ui.files.save_as_dialog.get_untracked() else {
+            let Some(initial) = ui.files.save_as_dialog().get_untracked() else {
                 return view().into_element();
             };
             let Some(doc) = ui
@@ -115,7 +115,7 @@ fn save_as_dialog(ui: Ui) -> impl IntoElement {
                 .docs
                 .with_untracked(|docs| docs.get(&initial.key).cloned())
             else {
-                ui.files.save_as_dialog.set(None);
+                ui.files.save_as_dialog().set(None);
                 return view().into_element();
             };
             let path_input = signal(initial.path);
@@ -123,14 +123,14 @@ fn save_as_dialog(ui: Ui) -> impl IntoElement {
             let scope_text = scope_label_untracked(ui, &doc.scope);
 
             let dismiss = move || {
-                ui.files.save_as_dialog.set(None);
+                ui.files.save_as_dialog().set(None);
                 if let Some(api) = doc.editor.api::<EditorApi>() {
                     api.focus();
                 }
             };
 
             let submit = move || {
-                let Some(state) = ui.files.save_as_dialog.get_untracked() else {
+                let Some(state) = ui.files.save_as_dialog().get_untracked() else {
                     return;
                 };
                 let Some(current_doc) = ui
@@ -138,7 +138,7 @@ fn save_as_dialog(ui: Ui) -> impl IntoElement {
                     .docs
                     .with_untracked(|docs| docs.get(&state.key).cloned())
                 else {
-                    ui.files.save_as_dialog.set(None);
+                    ui.files.save_as_dialog().set(None);
                     return;
                 };
                 if current_doc.saving.get_untracked() {
@@ -173,7 +173,7 @@ fn save_as_dialog(ui: Ui) -> impl IntoElement {
                         .justify_between()
                         .items_center()
                         .gap_2()
-                        .child(label("Save As").font_weight(FontWeight::SEMIBOLD))
+                        .child(label("Save File").font_weight(FontWeight::SEMIBOLD))
                         .child(chrome_button(
                             Icon::Close,
                             "Close Save As dialog",
@@ -187,7 +187,7 @@ fn save_as_dialog(ui: Ui) -> impl IntoElement {
                         move |next| {
                             if path_input.with_untracked(|cur| cur != next) {
                                 path_input.set(next.to_owned());
-                                ui.files.save_as_dialog.update(|slot| {
+                                ui.files.save_as_dialog().update(|slot| {
                                     if let Some(state) = slot {
                                         state.path = next.to_owned();
                                         state.error.clear();
@@ -205,7 +205,7 @@ fn save_as_dialog(ui: Ui) -> impl IntoElement {
                 )
                 .child(when(
                     move || {
-                        ui.files.save_as_dialog.with(|s| {
+                        ui.files.save_as_dialog().with(|s| {
                             s.as_ref()
                                 .is_some_and(|d| d.overwrite_confirm_path.is_some())
                         })
@@ -213,7 +213,7 @@ fn save_as_dialog(ui: Ui) -> impl IntoElement {
                     move || {
                         notice(
                             move || {
-                                ui.files.save_as_dialog.with(|s| {
+                                ui.files.save_as_dialog().with(|s| {
                                     s.as_ref()
                                         .and_then(|d| d.overwrite_confirm_path.as_ref())
                                         .map(|path| format!("{path} already exists."))
@@ -227,13 +227,13 @@ fn save_as_dialog(ui: Ui) -> impl IntoElement {
                 .child(when(
                     move || {
                         ui.files
-                            .save_as_dialog
+                            .save_as_dialog()
                             .with(|s| s.as_ref().is_some_and(|d| !d.error.is_empty()))
                     },
                     move || {
                         notice(
                             move || {
-                                ui.files.save_as_dialog.with(|s| {
+                                ui.files.save_as_dialog().with(|s| {
                                     s.as_ref().map(|d| d.error.clone()).unwrap_or_default()
                                 })
                             },
@@ -253,7 +253,7 @@ fn save_as_dialog(ui: Ui) -> impl IntoElement {
                         .child(
                             action(
                                 move || {
-                                    let overwrite = ui.files.save_as_dialog.with(|s| {
+                                    let overwrite = ui.files.save_as_dialog().with(|s| {
                                         s.as_ref()
                                             .is_some_and(|d| d.overwrite_confirm_path.is_some())
                                     });

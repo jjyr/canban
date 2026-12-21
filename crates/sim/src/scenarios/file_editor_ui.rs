@@ -4,7 +4,8 @@ use canban_types::{
     AcpSessionRecord, AcpSessionState, Bot, BotScope, ChatContentPart, ChatMessage,
     ChatMessageStatus, ChatSenderKind, ChatThreadSummary, HostConnectionState, HostSummary,
     MAIN_BOT_ID, MAIN_THREAD_ID, Project, RichEmbed, Snapshot, TerminalContext, TerminalEntry,
-    TerminalRuntime, ThreadOwner, WorkspaceDirList, WorkspaceFile, qualify_host_id,
+    TerminalRuntime, ThreadOwner, WorkspaceDirList, WorkspaceFile, WorkspaceFileChunk,
+    qualify_host_id,
 };
 use canban_ui::{
     chats::state::{AcpRuntimesState, ThreadMessagesState},
@@ -31,6 +32,7 @@ const READ: &str = "Observe file";
 const EDIT: &str = "Type and select";
 const OPEN_A: &str = "Open first file";
 const OPEN_B: &str = "Open second file";
+const OPEN_BIN: &str = "Open binary file";
 const JUMP: &str = "Open first file at line 42";
 const TOGGLE: &str = "Toggle file sidebar";
 const RUN_CMD: &str = "Run editor command";
@@ -44,19 +46,170 @@ struct Reading {
     offset: f32,
 }
 
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub(super) fn b64_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(B64_TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(B64_TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+pub(super) fn b64_decode(input: &str) -> Result<Vec<u8>> {
+    fn val(b: u8) -> Result<u32> {
+        match b {
+            b'A'..=b'Z' => Ok((b - b'A') as u32),
+            b'a'..=b'z' => Ok((b - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((b - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(anyhow::anyhow!("invalid base64 byte: {b}")),
+        }
+    }
+    let bytes = input.as_bytes();
+    ensure!(bytes.len().is_multiple_of(4), "invalid base64 length");
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    for quad in bytes.as_chunks::<4>().0 {
+        let a = val(quad[0])?;
+        let b = val(quad[1])?;
+        let pad_c = quad[2] == b'=';
+        let pad_d = quad[3] == b'=';
+        let c = if pad_c { 0 } else { val(quad[2])? };
+        let d = if pad_d { 0 } else { val(quad[3])? };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((triple >> 16) & 0xFF) as u8);
+        if !pad_c {
+            out.push(((triple >> 8) & 0xFF) as u8);
+        }
+        if !pad_d {
+            out.push((triple & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Default)]
 struct Input {
     snapshot: Option<Snapshot>,
     reading: Option<Reading>,
     files: BTreeMap<String, WorkspaceFile>,
+    binary_files: BTreeMap<String, Vec<u8>>,
     saved: Option<String>,
     save_as_calls: Vec<(String, String, String, bool)>,
+    read_chunk_calls: Vec<(String, String, u64)>,
+    read_chunk_count: usize,
+    chunk_size_override: Option<usize>,
+    fail_read_chunk_at: Option<usize>,
+    legacy_no_read_chunk: bool,
+    default_download_dir: Option<PathBuf>,
+    last_save_dialog: Option<nsh_core::file_dialog::SaveDialog>,
+    downloaded_files: BTreeMap<PathBuf, Vec<u8>>,
+    copied_files: Vec<(PathBuf, PathBuf)>,
+    aborted_downloads: Vec<PathBuf>,
+    last_op_error: String,
     save_seq: u64,
     line: u32,
     insert_text: String,
     command: String,
     hold: bool,
     release: Option<oneshot::Sender<()>>,
+}
+
+struct SimDownloadWriter {
+    driver: Driver,
+    target: PathBuf,
+    buf: std::sync::Mutex<Vec<u8>>,
+}
+
+impl files::LocalDownloadWriter for SimDownloadWriter {
+    fn write_chunk(&self, bytes: Vec<u8>) -> files::DownloadFuture<()> {
+        self.buf.lock().unwrap().extend_from_slice(&bytes);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn commit(self: Box<Self>) -> files::DownloadFuture<()> {
+        let bytes = std::mem::take(&mut *self.buf.lock().unwrap());
+        self.driver
+            .0
+            .lock()
+            .unwrap()
+            .downloaded_files
+            .insert(self.target, bytes);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn abort(self: Box<Self>) -> files::DownloadFuture<()> {
+        self.driver
+            .0
+            .lock()
+            .unwrap()
+            .aborted_downloads
+            .push(self.target);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+struct SimLocalDownloadFs {
+    driver: Driver,
+}
+
+impl files::LocalDownloadFs for SimLocalDownloadFs {
+    fn default_download_dir(&self) -> Option<PathBuf> {
+        self.driver.0.lock().unwrap().default_download_dir.clone()
+    }
+
+    fn begin_write(
+        &self,
+        target: PathBuf,
+        _temp_id: String,
+    ) -> files::DownloadFuture<Box<dyn files::LocalDownloadWriter>> {
+        let driver = self.driver.clone();
+        Box::pin(async move {
+            Ok(Box::new(SimDownloadWriter {
+                driver,
+                target,
+                buf: std::sync::Mutex::new(Vec::new()),
+            }) as Box<dyn files::LocalDownloadWriter>)
+        })
+    }
+
+    fn copy_local(
+        &self,
+        source: PathBuf,
+        target: PathBuf,
+        _temp_id: String,
+    ) -> files::DownloadFuture<()> {
+        let mut input = self.driver.0.lock().unwrap();
+        input.copied_files.push((source.clone(), target.clone()));
+        let key = source.to_string_lossy().into_owned();
+        let bytes = input
+            .binary_files
+            .get(&key)
+            .cloned()
+            .or_else(|| input.files.get(&key).map(|f| f.text.as_bytes().to_vec()));
+        if let Some(bytes) = bytes {
+            input.downloaded_files.insert(target, bytes);
+            Box::pin(async { Ok(()) })
+        } else {
+            Box::pin(async { Err(anyhow::anyhow!("missing local source fixture")) })
+        }
+    }
 }
 
 type Driver = SimPropHandle<Input>;
@@ -86,8 +239,18 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
     let driver = props.driver.get_untracked();
     let path = file.path.clone();
     let other = format!("{}.other", path);
+    let bin_path = "/sim/archive.bin".to_owned();
+    let bin_bytes: Vec<u8> = (0..20usize)
+        .map(|i| match i % 4 {
+            0 => 0x00,
+            1 => 0xFF,
+            2 => 0xFE,
+            _ => (0x80 + i) as u8,
+        })
+        .collect();
     {
         let mut input = driver.0.lock().unwrap();
+        input.default_download_dir = Some(PathBuf::from("/sim-downloads"));
         input.files.insert(path.clone(), file.clone());
         input.files.insert(
             other.clone(),
@@ -97,7 +260,21 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
                 revision: file.revision.clone(),
             },
         );
+        input.binary_files.insert(bin_path.clone(), bin_bytes);
     }
+    files::set_local_download_fs(
+        ui,
+        std::rc::Rc::new(SimLocalDownloadFs {
+            driver: driver.clone(),
+        }),
+    );
+    let err_driver = driver.clone();
+    effect(move || {
+        let err = ui.operation_error.get();
+        if !err.is_empty() {
+            err_driver.0.lock().unwrap().last_op_error = err;
+        }
+    });
     let rpc = driver.clone();
     let rpc_host = expected_host.clone();
     ui.set_rpc_dispatcher(
@@ -151,14 +328,75 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
                     input.files.insert(req_path.clone(), saved.clone());
                     Ok(json!({"state":"saved","file": saved}))
                 })
+            } else if method == "workspace.file.read_chunk" {
+                let req_host = params["host_id"].as_str().unwrap_or_default().to_owned();
+                let offset = params["offset"].as_u64().unwrap_or(0);
+                let requested_max = params["max_bytes"].as_u64().unwrap_or(512 * 1024) as usize;
+                let max_bytes = input
+                    .chunk_size_override
+                    .map(|cap| requested_max.min(cap))
+                    .unwrap_or(requested_max);
+                input
+                    .read_chunk_calls
+                    .push((req_host, req_path.clone(), offset));
+                input.read_chunk_count += 1;
+                Some(if !host_ok {
+                    Err(anyhow::anyhow!("unexpected host for read_chunk"))
+                } else if input.legacy_no_read_chunk {
+                    Err(anyhow::anyhow!(
+                        "Unknown operation: workspace.file.read_chunk"
+                    ))
+                } else if input.fail_read_chunk_at == Some(input.read_chunk_count) {
+                    input.fail_read_chunk_at = None;
+                    Err(anyhow::anyhow!("injected read_chunk failure"))
+                } else {
+                    let raw = input.binary_files.get(&req_path).cloned().or_else(|| {
+                        input
+                            .files
+                            .get(&req_path)
+                            .map(|f| f.text.as_bytes().to_vec())
+                    });
+                    match raw {
+                        Some(bytes) => {
+                            let total_size = bytes.len() as u64;
+                            if offset > total_size {
+                                Err(anyhow::anyhow!("Read offset exceeds file size"))
+                            } else {
+                                let start = offset as usize;
+                                let end = start.saturating_add(max_bytes).min(bytes.len());
+                                let slice = &bytes[start..end];
+                                let next_offset = end as u64;
+                                let version = input
+                                    .files
+                                    .get(&req_path)
+                                    .map(|f| format!("{total_size}:{}", f.revision))
+                                    .unwrap_or_else(|| format!("{total_size}:bin"));
+                                Ok(serde_json::to_value(WorkspaceFileChunk {
+                                    path: req_path.clone(),
+                                    offset,
+                                    next_offset,
+                                    total_size,
+                                    version,
+                                    data_base64: b64_encode(slice),
+                                    eof: next_offset >= total_size,
+                                })
+                                .unwrap())
+                            }
+                        }
+                        None => Err(anyhow::anyhow!("Cannot open {req_path}")),
+                    }
+                })
             } else {
                 None
             };
-            let file_result = immediate
-                .is_none()
+            let is_binary_read = immediate.is_none() && input.binary_files.contains_key(&req_path);
+            let file_result = (immediate.is_none() && !is_binary_read)
                 .then(|| input.files.get(&req_path).cloned())
                 .flatten();
-            let delayed = (immediate.is_none() && std::mem::take(&mut input.hold)).then(|| {
+            let delayed = (immediate.is_none()
+                && !is_binary_read
+                && std::mem::take(&mut input.hold))
+            .then(|| {
                 let (send, recv) = oneshot::channel();
                 input.release = Some(send);
                 recv
@@ -168,6 +406,9 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
                     return resp;
                 }
                 ensure!(method == "workspace.file.read" && host_ok);
+                if is_binary_read {
+                    anyhow::bail!("The file contains binary data");
+                }
                 let result = file_result.context("missing file fixture")?;
                 if let Some(wait) = delayed {
                     wait.await?;
@@ -192,6 +433,7 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
     open(path.clone(), None);
     let open_a = open.clone();
     let open_b = open.clone();
+    let open_bin = open.clone();
     let update = driver.clone();
     let observe = driver.clone();
     let cmd_driver = driver.clone();
@@ -217,6 +459,11 @@ fn FileProbe(props: FileProbeProps) -> impl IntoElement {
             view()
                 .label(OPEN_B)
                 .on_press(move |_: &()| open_b(other.clone(), None)),
+        )
+        .child(
+            view()
+                .label(OPEN_BIN)
+                .on_press(move |_: &()| open_bin(bin_path.clone(), None)),
         )
         .child(
             view()
@@ -458,23 +705,76 @@ impl EditorSession {
         Ok(())
     }
 
-    fn answer_save_dialog(&mut self, chosen: PathBuf) -> Result<()> {
+    fn answer_save_dialog(&mut self, chosen: PathBuf) -> Result<nsh_core::file_dialog::SaveDialog> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
-        let req = self
+        let (req, dialog) = self
             .mounted
             .file_requests
             .iter()
             .rev()
-            .find_map(|(id, req)| matches!(req, FileRequest::SaveDialog(_)).then_some(*id))
+            .find_map(|(id, req)| match req {
+                FileRequest::SaveDialog(d) => Some((*id, d.clone())),
+                _ => None,
+            })
             .context("missing SaveDialog file request")?;
         self.mounted.file_requests.clear();
+        self.driver.0.lock().unwrap().last_save_dialog = Some(dialog.clone());
         ensure!(self.core.component_event(
             ROOT_ID,
             EventKind::FileRequest,
             &EventPayload::file_answer(req, vec![chosen])
         ));
         self.mounted.pump(&mut self.core, &self.clock);
+        Ok(dialog)
+    }
+
+    fn cancel_save_dialog(&mut self) -> Result<nsh_core::file_dialog::SaveDialog> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        let (req, dialog) = self
+            .mounted
+            .file_requests
+            .iter()
+            .rev()
+            .find_map(|(id, req)| match req {
+                FileRequest::SaveDialog(d) => Some((*id, d.clone())),
+                _ => None,
+            })
+            .context("missing SaveDialog file request")?;
+        self.mounted.file_requests.clear();
+        self.driver.0.lock().unwrap().last_save_dialog = Some(dialog.clone());
+        ensure!(self.core.component_event(
+            ROOT_ID,
+            EventKind::FileRequest,
+            &EventPayload::file_answer(req, Vec::new())
+        ));
+        self.mounted.pump(&mut self.core, &self.clock);
+        Ok(dialog)
+    }
+
+    pub(super) fn download_current(&mut self, tag: u32) -> Result<()> {
+        let before = self.read()?;
+        self.key("meta+shift+s")?;
+        let dest = PathBuf::from(format!("/sim-downloads/chaos-{tag}.txt"));
+        self.answer_save_dialog(dest.clone())?;
+        let downloaded = self
+            .driver
+            .0
+            .lock()
+            .unwrap()
+            .downloaded_files
+            .get(&dest)
+            .cloned()
+            .context("chaos download did not commit bytes")?;
+        ensure!(
+            downloaded == before.text.as_bytes(),
+            "chaos download content mismatch"
+        );
+        ensure!(
+            self.read()? == before,
+            "chaos download must not retarget or alter the active editor buffer"
+        );
         Ok(())
     }
 
@@ -712,17 +1012,7 @@ impl EditorSession {
             "confirming overwrite must save as and close the Save As dialog"
         );
 
-        // Save As onto a brand-new path via mod+shift+s shortcut.
-        let copy_path = format!("{main_path}.copy");
-        self.key("meta+shift+s")?;
-        ensure!(self.mounted.node("Save As path").is_some());
-        self.input_event("Save As path", EventKind::ChangeText, &copy_path)?;
-        self.press("Confirm Save As")?;
-        ensure!(
-            self.mounted.node("Save As path").is_none()
-                && self.driver.0.lock().unwrap().files.contains_key(&copy_path),
-            "Save As shortcut did not write the new path"
-        );
+        self.verify_remote_download(other_path)?;
 
         // Dirty-tab Close Confirmation: Cancel -> Discard -> Save & Close.
         self.insert("unsaved ")?;
@@ -760,17 +1050,243 @@ impl EditorSession {
         Ok(())
     }
 
-    fn verify_local_save_as(&mut self) -> Result<()> {
-        self.insert("local copy ")?;
-        let expected = self.read()?.text;
+    #[inline(never)]
+    fn verify_remote_download(&mut self, other_path: &str) -> Result<()> {
+        // 1. Clean remote file Download via mod+shift+s: native SaveDialog, multi-chunk
+        //    workspace.file.read_chunk, no remote Save As dialog, no tab retargeting.
+        let save_as_before = {
+            let mut input = self.driver.0.lock().unwrap();
+            input.chunk_size_override = Some(6);
+            input.read_chunk_calls.clear();
+            input.read_chunk_count = 0;
+            input.last_op_error.clear();
+            input.save_as_calls.len()
+        };
         self.key("meta+shift+s")?;
-        let target = PathBuf::from("/local/saved_as.rs");
-        self.answer_save_dialog(target)?;
+        ensure!(
+            self.mounted.node("Save As path").is_none(),
+            "Download shortcut must open native SaveDialog rather than remote Save As dialog"
+        );
+        let dl_dest = PathBuf::from("/sim-downloads/downloaded.txt");
+        let dialog = self.answer_save_dialog(dl_dest.clone())?;
+        ensure!(
+            dialog.directory == Some(PathBuf::from("/sim-downloads"))
+                && dialog.button_label.as_deref() == Some("Download"),
+            "remote Download dialog must use local default_download_dir: {dialog:?}"
+        );
+        {
+            let input = self.driver.0.lock().unwrap();
+            ensure!(
+                input.downloaded_files.get(&dl_dest).map(Vec::as_slice)
+                    == Some(b"hello new file\n".as_slice())
+                    && input.read_chunk_calls
+                        == vec![
+                            ("remote-a".into(), other_path.into(), 0),
+                            ("remote-a".into(), other_path.into(), 6),
+                            ("remote-a".into(), other_path.into(), 12),
+                        ]
+                    && input.save_as_calls.len() == save_as_before,
+                "remote clean Download must stream chunks and not call save_as: calls={:?}",
+                input.read_chunk_calls
+            );
+        }
+        ensure!(
+            self.read()?.text == "hello new file\n",
+            "Download must not retarget or alter the open tab"
+        );
+
+        // 2. Cancelled SaveDialog performs zero RPCs and writes nothing.
+        {
+            let mut input = self.driver.0.lock().unwrap();
+            input.read_chunk_calls.clear();
+            input.downloaded_files.clear();
+        }
+        self.command("editor-download")?;
+        self.cancel_save_dialog()?;
+        {
+            let input = self.driver.0.lock().unwrap();
+            ensure!(
+                input.read_chunk_calls.is_empty() && input.downloaded_files.is_empty(),
+                "cancelling Download must not invoke read_chunk or write files"
+            );
+        }
+
+        // 3. Dirty remote buffer Download writes live editor text without calling read_chunk.
+        self.insert("dirty ")?;
+        let expected_dirty = self.read()?.text;
+        ensure!(
+            expected_dirty.contains("dirty ") && expected_dirty != "hello new file\n",
+            "expected editor insert to dirty buffer, got {expected_dirty:?}"
+        );
+        self.command("editor-download")?;
+        let dirty_dest = PathBuf::from("/sim-downloads/dirty.txt");
+        self.answer_save_dialog(dirty_dest.clone())?;
+        {
+            let input = self.driver.0.lock().unwrap();
+            let actual_bytes = input.downloaded_files.get(&dirty_dest).cloned();
+            ensure!(
+                input.read_chunk_calls.is_empty()
+                    && actual_bytes.as_deref() == Some(expected_dirty.as_bytes())
+                    && input.save_as_calls.len() == save_as_before,
+                "dirty remote Download must write the in-memory buffer: expected={expected_dirty:?}, actual={:?}, read_chunk_calls={:?}, save_as_len={} (before={save_as_before}), last_op_error={:?}",
+                actual_bytes.as_deref().map(String::from_utf8_lossy),
+                input.read_chunk_calls,
+                input.save_as_calls.len(),
+                input.last_op_error,
+            );
+        }
+        ensure!(
+            self.read()?.text == expected_dirty,
+            "dirty remote Download must keep the buffer intact"
+        );
+        self.command("editor-revert")?;
+
+        // 4. Mid-download read_chunk failure aborts staging and surfaces an error.
+        {
+            let mut input = self.driver.0.lock().unwrap();
+            input.chunk_size_override = Some(6);
+            input.read_chunk_count = 0;
+            input.fail_read_chunk_at = Some(2);
+            input.aborted_downloads.clear();
+            input.last_op_error.clear();
+        }
+        self.key("meta+shift+s")?;
+        let failed_dest = PathBuf::from("/sim-downloads/failed.txt");
+        self.answer_save_dialog(failed_dest.clone())?;
+        {
+            let input = self.driver.0.lock().unwrap();
+            ensure!(
+                input.aborted_downloads.contains(&failed_dest)
+                    && !input.downloaded_files.contains_key(&failed_dest)
+                    && !input.last_op_error.is_empty(),
+                "failed chunk download must abort staged file and record error"
+            );
+        }
+
+        // 5. Legacy remote daemon fallback (no workspace.file.read_chunk) writes open buffer text.
+        {
+            let mut input = self.driver.0.lock().unwrap();
+            input.legacy_no_read_chunk = true;
+            input.last_op_error.clear();
+        }
+        self.command("editor-download")?;
+        let legacy_dest = PathBuf::from("/sim-downloads/legacy.txt");
+        self.answer_save_dialog(legacy_dest.clone())?;
+        {
+            let mut input = self.driver.0.lock().unwrap();
+            input.legacy_no_read_chunk = false;
+            ensure!(
+                input.downloaded_files.get(&legacy_dest).map(Vec::as_slice)
+                    == Some(b"hello new file\n".as_slice())
+                    && input.last_op_error.is_empty(),
+                "legacy remote daemon without read_chunk must fall back to open text buffer"
+            );
+        }
+
+        // 6. Remote uneditable binary file Download from placeholder.
+        let expected_bin = {
+            let mut input = self.driver.0.lock().unwrap();
+            input.chunk_size_override = Some(7);
+            input.read_chunk_calls.clear();
+            input.read_chunk_count = 0;
+            input.last_op_error.clear();
+            input
+                .binary_files
+                .get("/sim/archive.bin")
+                .cloned()
+                .context("binary fixture")?
+        };
+        self.press(OPEN_BIN)?;
+        ensure!(
+            self.mounted.node("Download file").is_some(),
+            "remote uneditable binary placeholder must expose Download button"
+        );
+        self.press("Download file")?;
+        let bin_dest = PathBuf::from("/sim-downloads/archive.bin");
+        self.answer_save_dialog(bin_dest.clone())?;
+        {
+            let input = self.driver.0.lock().unwrap();
+            ensure!(
+                input.downloaded_files.get(&bin_dest) == Some(&expected_bin)
+                    && input.read_chunk_calls.len() == 3
+                    && input.read_chunk_calls[0].0 == "remote-a"
+                    && input.read_chunk_calls[0].1 == "/sim/archive.bin",
+                "remote binary download must transfer exact raw bytes across chunks"
+            );
+        }
+        self.key("meta+w")?;
+        ensure!(
+            self.mounted.node("Download file").is_none(),
+            "closing clean binary tab must return to previous editable tab"
+        );
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn verify_local_download(&mut self, main_path: &str) -> Result<()> {
+        let before = self.read()?;
+        let expected_dir = PathBuf::from(main_path)
+            .parent()
+            .map(PathBuf::from)
+            .context("local file parent")?;
+
+        // Clean local file Download via mod+shift+s copies source directly without save_as.
+        self.key("meta+shift+s")?;
+        let clean_dest = PathBuf::from("/local/downloaded_clean.rs");
+        let dialog = self.answer_save_dialog(clean_dest.clone())?;
+        ensure!(
+            dialog.directory == Some(expected_dir)
+                && dialog.button_label.as_deref() == Some("Download"),
+            "local Download dialog must start in local parent dir: {dialog:?}"
+        );
+        {
+            let input = self.driver.0.lock().unwrap();
+            ensure!(
+                input.copied_files == vec![(PathBuf::from(main_path), clean_dest.clone())]
+                    && input.downloaded_files.get(&clean_dest).map(Vec::as_slice)
+                        == Some(before.text.as_bytes())
+                    && input.save_as_calls.is_empty(),
+                "clean local Download must use copy_local without save_as"
+            );
+        }
+        ensure!(
+            self.read()? == before,
+            "local clean Download must not retarget the active tab"
+        );
+
+        // Dirty local file Download writes the in-memory buffer without copy_local or save_as.
+        self.insert("local copy ")?;
+        let expected_dirty = self.read()?.text;
+        self.key("meta+shift+s")?;
+        let dirty_dest = PathBuf::from("/local/downloaded_dirty.rs");
+        self.answer_save_dialog(dirty_dest.clone())?;
+        {
+            let input = self.driver.0.lock().unwrap();
+            ensure!(
+                input.copied_files.len() == 1
+                    && input.downloaded_files.get(&dirty_dest).map(Vec::as_slice)
+                        == Some(expected_dirty.as_bytes())
+                    && input.save_as_calls.is_empty(),
+                "dirty local Download must write the in-memory buffer without copy_local or save_as"
+            );
+        }
+
+        // Local Untitled -> Save still routes through SaveDialog + workspace.file.save_as.
+        self.command("editor-new-file")?;
+        self.insert("local untitled\n")?;
+        self.press("Save file")?;
+        let untitled_target = PathBuf::from("/local/saved_untitled.rs");
+        self.answer_save_dialog(untitled_target)?;
         let driver = self.driver.0.lock().unwrap();
         ensure!(
             driver.save_as_calls.last()
-                == Some(&("local".into(), "/local/saved_as.rs".into(), expected, true)),
-            "local Save As dialog did not invoke workspace.file.save_as with overwrite=true"
+                == Some(&(
+                    "local".into(),
+                    "/local/saved_untitled.rs".into(),
+                    "local untitled\n".into(),
+                    true,
+                )),
+            "local untitled Save did not invoke workspace.file.save_as with overwrite=true"
         );
         Ok(())
     }
@@ -861,7 +1377,7 @@ pub(super) fn verify(now: u64, seed: u64, snapshot: &Snapshot, file: Value) -> R
         nsh_core::platform::Os::MacOs,
         "local",
     )?
-    .verify_local_save_as()?;
+    .verify_local_download(&main_path)?;
     let mut large_file = file;
     let original = "Aa\n".repeat(10_001);
     large_file["text"] = Value::String(original.clone());
@@ -2878,6 +3394,7 @@ pub(super) fn verify_workspace_file_list(
     std::fs::write(remote_root.join(".gitignore"), "target/\n")?;
     std::fs::write(remote_root.join(".DS_Store"), "ds")?;
     std::fs::write(remote_root.join(".canban-save-1234"), "temp")?;
+    std::fs::write(remote_root.join(".canban-download-5678"), "temp")?;
 
     std::fs::create_dir_all(&local_root)?;
     std::fs::write(local_root.join("local-only.txt"), "local\n")?;
@@ -2961,8 +3478,10 @@ pub(super) fn verify_workspace_file_list(
         );
     }
     ensure!(
-        !hidden_names.iter().any(|n| n.starts_with(".canban-save-")),
-        "workspace.file.list must always skip .canban-save-* temp files"
+        !hidden_names
+            .iter()
+            .any(|n| n.starts_with(".canban-save-") || n.starts_with(".canban-download-")),
+        "workspace.file.list must always skip .canban-save-* and .canban-download-* temp files"
     );
 
     // 3. Subdirectory listing reports canonical subdir path and root-relative rel_path.

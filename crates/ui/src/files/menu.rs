@@ -126,8 +126,8 @@ fn common_file_items(ui: Ui, key: &Key, doc: &Document) -> Vec<MenuItem> {
 
     let save_key = key.clone();
     let save_doc = doc.clone();
-    let save_as_key = key.clone();
-    let save_as_doc = doc.clone();
+    let download_key = key.clone();
+    let download_doc = doc.clone();
     let revert_doc = doc.clone();
     let reload_key = key.clone();
     let reload_doc = doc.clone();
@@ -137,10 +137,12 @@ fn common_file_items(ui: Ui, key: &Key, doc: &Document) -> Vec<MenuItem> {
             .shortcut("mod+s")
             .disabled(save_disabled)
             .on_select(move || save(ui, save_key.clone(), save_doc.clone())),
-        MenuItem::new("Save As…")
+        MenuItem::new("Download…")
             .shortcut("mod+shift+s")
-            .disabled(saving || uneditable)
-            .on_select(move || save_as(ui, save_as_key.clone(), save_as_doc.clone(), None)),
+            .disabled(saving)
+            .on_select(move || {
+                download::download_document(ui, download_key.clone(), download_doc.clone())
+            }),
         MenuItem::new("Save All")
             .disabled(!any_saveable_untracked(ui))
             .on_select(move || save_all(ui)),

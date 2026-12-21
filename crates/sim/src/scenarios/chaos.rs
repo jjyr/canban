@@ -801,6 +801,7 @@ pub struct ChaosStep {
 enum EditorInteraction {
     EditAt(u32),
     SwitchWithPendingRead,
+    Download(u32),
 }
 
 /// Deterministic materialized operation for Chaos DST replay and shrinking.
@@ -1321,6 +1322,7 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
         let editor = match ui_rng.random_range(0..12) {
             0 => Some(EditorInteraction::SwitchWithPendingRead),
             1..=4 => Some(EditorInteraction::EditAt(ui_rng.random_range(12..120))),
+            5 => Some(EditorInteraction::Download(tag)),
             _ => None,
         };
         let output = ui_rng
@@ -1997,6 +1999,10 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                 Some(EditorInteraction::SwitchWithPendingRead) => {
                     editor.late_read(world.client_merged_snapshot()?)?;
                     world.hit("chaos.editor_late_read");
+                }
+                Some(EditorInteraction::Download(tag)) => {
+                    editor.download_current(tag)?;
+                    world.hit("chaos.editor_download");
                 }
                 None => {}
             }

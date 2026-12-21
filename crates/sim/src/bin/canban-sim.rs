@@ -906,6 +906,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "workspaces.files_atomic_retry",
     "workspaces.files_conflict_keeps_disk",
     "workspaces.files_save_as",
+    "workspaces.files_download",
     "workspaces.files_list",
     "workflow.script_executed",
     "workflow.script_herdr_pty",
@@ -1656,6 +1657,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.editor_snapshot_stable",
     "chaos.editor_draft_selection",
     "chaos.editor_late_read",
+    "chaos.editor_download",
     "chaos.terminal_history_held",
     "chaos.terminal_followed",
     "chaos.comment_draft_survives_sync",
@@ -3269,8 +3271,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            412,
-            "full suite coverage gate must require 412 properties"
+            413,
+            "full suite coverage gate must require 413 properties"
         );
         assert_eq!(
             unique.len(),
@@ -3328,8 +3330,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            119,
-            "chaos random coverage gate must require 119 properties"
+            120,
+            "chaos random coverage gate must require 120 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -3345,8 +3347,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            125,
-            "chaos 24-seed coverage gate must require 125 properties"
+            126,
+            "chaos 24-seed coverage gate must require 126 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),

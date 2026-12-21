@@ -120,6 +120,7 @@ impl RpcPolicy {
             "agent.catalog" => policy(true, false, true, false, BLOCK),
             "device.list" => policy(false, false, true, false, BLOCK),
             "directory.list" => policy(true, false, false, false, BLOCK),
+            "workspace.file.read_chunk" => policy(true, false, false, false, BLOCK),
             "herdr.check" => policy(false, false, true, false, BLOCK),
             "host.probe" => policy(false, false, true, false, BLOCK),
             "host.discover" => policy(false, true, true, false, BLOCK),

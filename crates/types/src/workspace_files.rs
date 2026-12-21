@@ -30,6 +30,17 @@ pub struct WorkspaceFile {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct WorkspaceFileChunk {
+    pub path: String,
+    pub offset: u64,
+    pub next_offset: u64,
+    pub total_size: u64,
+    pub version: String,
+    pub data_base64: String,
+    pub eof: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum WorkspaceFileSave {
     Saved { revision: String },

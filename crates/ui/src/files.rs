@@ -1,5 +1,6 @@
 //! Host-scoped file picker and source documents shared by both panes.
 mod dialogs;
+mod download;
 mod find;
 mod menu;
 pub mod sidebar;
@@ -11,6 +12,10 @@ mod workbench_tasks;
 use crate::presenter::Ui;
 use canban_types::{WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave, WorkspaceFileSaveAs};
 use canban_ui_kit::{tokens::*, *};
+pub use download::{
+    DownloadFuture, LocalDownloadFs, LocalDownloadWriter, OsLocalDownloadFs, StagedLocalFile,
+    copy_local_atomic,
+};
 use nsh_base::editor::{
     Editor, EditorApi, EditorCommand, EditorPosition, EditorSearch, EditorSearchResult,
     EditorSelection,
@@ -144,6 +149,16 @@ pub struct WorkbenchWorkerWorktree {
 }
 
 #[derive(Clone, Copy)]
+struct FilesOverlayState {
+    untitled_seq: Signal<u64>,
+    close_prompt: Signal<Option<ClosePrompt>>,
+    save_as_dialog: Signal<Option<SaveAsDialogState>>,
+    download_fs: Stored<Option<std::rc::Rc<dyn LocalDownloadFs>>>,
+    download_status: Signal<Option<String>>,
+    download_seq: Signal<u64>,
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct State {
     pub sidebar_open: Signal<bool>,
     pub sidebar_focused: Signal<bool>,
@@ -170,9 +185,7 @@ pub(crate) struct State {
     tabs: Signal<Vec<Key>>,
     pinned_in_project: Signal<BTreeMap<String, BTreeSet<Key>>>,
     pub(crate) selected: Signal<Option<Key>>,
-    untitled_seq: Signal<u64>,
-    close_prompt: Signal<Option<ClosePrompt>>,
-    save_as_dialog: Signal<Option<SaveAsDialogState>>,
+    overlays: Stored<FilesOverlayState>,
     picker: Signal<bool>,
     scope: Signal<Option<Scope>>,
     results: Signal<Vec<WorkspaceFileMatch>>,
@@ -213,9 +226,14 @@ impl State {
             tabs: signal(Vec::new()),
             pinned_in_project: signal(BTreeMap::new()),
             selected: signal(None),
-            untitled_seq: signal(0),
-            close_prompt: signal(None),
-            save_as_dialog: signal(None),
+            overlays: stored(FilesOverlayState {
+                untitled_seq: signal(0),
+                close_prompt: signal(None),
+                save_as_dialog: signal(None),
+                download_fs: stored(None),
+                download_status: signal(None),
+                download_seq: signal(0),
+            }),
             picker: signal(false),
             scope: signal(None),
             results: signal(Vec::new()),
@@ -244,13 +262,37 @@ impl State {
         self.search_epoch.update(|epoch| *epoch += 1);
     }
 
+    pub(super) fn untitled_seq(self) -> Signal<u64> {
+        self.overlays.with(|o| o.untitled_seq)
+    }
+
+    pub(super) fn close_prompt(self) -> Signal<Option<ClosePrompt>> {
+        self.overlays.with(|o| o.close_prompt)
+    }
+
+    pub(super) fn save_as_dialog(self) -> Signal<Option<SaveAsDialogState>> {
+        self.overlays.with(|o| o.save_as_dialog)
+    }
+
+    pub(super) fn download_fs(self) -> Stored<Option<std::rc::Rc<dyn LocalDownloadFs>>> {
+        self.overlays.with(|o| o.download_fs)
+    }
+
+    pub(super) fn download_status(self) -> Signal<Option<String>> {
+        self.overlays.with(|o| o.download_status)
+    }
+
+    pub(super) fn download_seq(self) -> Signal<u64> {
+        self.overlays.with(|o| o.download_seq)
+    }
+
     pub(crate) fn has_modal_open(self) -> bool {
-        self.close_prompt.with(Option::is_some) || self.save_as_dialog.with(Option::is_some)
+        self.close_prompt().with(Option::is_some) || self.save_as_dialog().with(Option::is_some)
     }
 
     pub(crate) fn has_modal_open_untracked(self) -> bool {
-        self.close_prompt.with_untracked(Option::is_some)
-            || self.save_as_dialog.with_untracked(Option::is_some)
+        self.close_prompt().with_untracked(Option::is_some)
+            || self.save_as_dialog().with_untracked(Option::is_some)
     }
 }
 
@@ -1082,7 +1124,7 @@ pub(crate) fn new_file(ui: Ui) {
 
 pub(crate) fn new_file_in_scope(ui: Ui, scope: Scope) {
     let mut seq = 0;
-    ui.files.untitled_seq.update(|next| {
+    ui.files.untitled_seq().update(|next| {
         *next += 1;
         seq = *next;
     });
@@ -1188,7 +1230,7 @@ pub(crate) fn request_close_tabs(ui: Ui, mut keys: Vec<Key>) {
         };
         if is_modified_untracked(&key, &doc) {
             select_tab(ui, key.clone());
-            ui.files.close_prompt.set(Some(ClosePrompt {
+            ui.files.close_prompt().set(Some(ClosePrompt {
                 key,
                 remaining: keys,
             }));
@@ -1657,7 +1699,7 @@ fn save(ui: Ui, key: Key, doc: Document) {
 
 fn save_then_close(ui: Ui, key: Key, doc: Document, close_after: Option<Vec<Key>>) {
     if key.is_untitled() {
-        save_as(ui, key, doc, close_after);
+        save_untitled(ui, key, doc, close_after);
         return;
     }
     if !dirty_untracked(&doc) && !doc.saving.get_untracked() {
@@ -1722,7 +1764,7 @@ fn save_with_revision(
     });
 }
 
-fn save_as(ui: Ui, key: Key, doc: Document, close_after: Option<Vec<Key>>) {
+fn save_untitled(ui: Ui, key: Key, doc: Document, close_after: Option<Vec<Key>>) {
     if doc.saving.get_untracked() {
         return;
     }
@@ -1743,7 +1785,7 @@ fn save_as(ui: Ui, key: Key, doc: Document, close_after: Option<Vec<Key>>) {
         ui.spawn(async move {
             next_frame().await;
             let mut dialog = file_dialog()
-                .title("Save As")
+                .title("Save")
                 .button_label("Save")
                 .file_name(file_name);
             if let Some(dir) = parent_dir {
@@ -1785,7 +1827,7 @@ fn save_as(ui: Ui, key: Key, doc: Document, close_after: Option<Vec<Key>>) {
         }
         None => file_name,
     };
-    ui.files.save_as_dialog.set(Some(SaveAsDialogState {
+    ui.files.save_as_dialog().set(Some(SaveAsDialogState {
         key,
         path: default_path,
         error: String::new(),
@@ -1828,7 +1870,7 @@ fn perform_save_as(
         match result {
             Ok(WorkspaceFileSaveAs::Saved { file }) => {
                 if from_dialog {
-                    ui.files.save_as_dialog.set(None);
+                    ui.files.save_as_dialog().set(None);
                 }
                 let new_key = retarget_after_save_as(ui, &old_key, doc, file);
                 ui.notify("File saved");
@@ -1839,7 +1881,7 @@ fn perform_save_as(
             }
             Ok(WorkspaceFileSaveAs::Exists { path }) => {
                 if from_dialog {
-                    ui.files.save_as_dialog.update(|slot| {
+                    ui.files.save_as_dialog().update(|slot| {
                         if let Some(state) = slot {
                             state.error.clear();
                             state.overwrite_confirm_path = Some(path);
@@ -1853,7 +1895,7 @@ fn perform_save_as(
             Err(error) => {
                 let msg = error.to_string();
                 if from_dialog {
-                    ui.files.save_as_dialog.update(|slot| {
+                    ui.files.save_as_dialog().update(|slot| {
                         if let Some(state) = slot {
                             state.overwrite_confirm_path = None;
                             state.error = msg;
@@ -2052,7 +2094,7 @@ pub(crate) fn save_all(ui: Ui) {
     }
     if let Some((key, doc)) = first_untitled {
         select_tab(ui, key.clone());
-        save_as(ui, key, doc, None);
+        save_untitled(ui, key, doc, None);
     }
 }
 
@@ -2071,10 +2113,15 @@ pub(crate) fn save_active(ui: Ui) {
     }
 }
 
-pub(crate) fn save_as_active(ui: Ui) {
+pub(crate) fn download_active(ui: Ui) {
     if let Some((key, doc)) = active_document(ui) {
-        save_as(ui, key, doc, None);
+        download::download_document(ui, key, doc);
     }
+}
+
+/// Overrides the local download filesystem implementation for deterministic simulation testing.
+pub fn set_local_download_fs(ui: Ui, fs: std::rc::Rc<dyn LocalDownloadFs>) {
+    ui.files.download_fs().replace(Some(fs));
 }
 
 pub(crate) fn reload_active(ui: Ui) {
@@ -2273,9 +2320,17 @@ fn breadcrumbs_view(ui: Ui, key: &Key, scope: &Scope) -> impl IntoElement {
         .child(scroll().horizontal().scrollbar(false).child(row))
 }
 
-fn uneditable_placeholder(ui: Ui, key: &Key, info: UneditableFile) -> impl IntoElement {
+fn uneditable_placeholder(
+    ui: Ui,
+    key: &Key,
+    scope: &Scope,
+    info: UneditableFile,
+) -> impl IntoElement {
     let is_local = key.host == "local";
     let name = filename(&info.path).to_owned();
+    let dl_host = key.host.clone();
+    let dl_dir = scope.directory.clone();
+    let dl_path = info.path.clone();
     let open_path = info.path.clone();
     let reveal_target = info.path.clone();
     let copy_target = info.path.clone();
@@ -2285,7 +2340,21 @@ fn uneditable_placeholder(ui: Ui, key: &Key, info: UneditableFile) -> impl IntoE
         .flex_wrap()
         .items_center()
         .justify_center()
-        .gap_2();
+        .gap_2()
+        .child(
+            action(
+                "Download…",
+                if is_local {
+                    Variant::Quiet
+                } else {
+                    Variant::Primary
+                },
+                move |_| {
+                    download::download_path(ui, dl_host.clone(), dl_dir.clone(), dl_path.clone());
+                },
+            )
+            .accessibility_label("Download file"),
+        );
     if is_local {
         actions = actions
             .child(
@@ -2435,8 +2504,8 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
 
     let save_doc = doc.clone();
     let save_key = key.clone();
-    let save_as_doc = doc.clone();
-    let save_as_key = key.clone();
+    let download_doc = doc.clone();
+    let download_key = key.clone();
     let close_key = key.clone();
     let comment_shortcut_doc = doc.clone();
     let comment_shortcut_key = key.clone();
@@ -2477,10 +2546,10 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
             on_key_with("mod+s", keys, move |_| save(ui, key.clone(), doc.clone()));
         }
         {
-            let doc = save_as_doc.clone();
-            let key = save_as_key.clone();
+            let doc = download_doc.clone();
+            let key = download_key.clone();
             on_key_with("mod+shift+s", keys, move |_| {
-                save_as(ui, key.clone(), doc.clone(), None)
+                download::download_document(ui, key.clone(), doc.clone())
             });
         }
         {
@@ -2515,6 +2584,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     let ro_toggle_doc = doc.clone();
     let status_disk_doc = doc.clone();
     let status_uneditable = doc.uneditable;
+    let status_download = ui.files.download_status();
 
     let mut right_actions = view().flex_row().items_center().gap_0p5().flex_shrink_0();
 
@@ -2752,6 +2822,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
     );
 
     let key_for_placeholder = key.clone();
+    let scope_for_placeholder = scope.clone();
     let key_for_composer = key.clone();
     let key_for_ctx_menu = key.clone();
     let doc_for_ctx_menu = doc.clone();
@@ -2884,8 +2955,9 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
         .child(dynamic(move || {
             let (is_uneditable, is_preview) = body_mode.get();
             if is_uneditable && let Some(info) = uneditable_sig.get_untracked() {
+                let sc = scope_for_placeholder.clone();
                 return untracked(|| {
-                    uneditable_placeholder(ui, &key_for_placeholder, info).into_element()
+                    uneditable_placeholder(ui, &key_for_placeholder, &sc, info).into_element()
                 });
             }
             if is_preview {
@@ -3004,6 +3076,16 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                             move || status_disk_doc.disk_status.with(Option::is_some),
                             move || {
                                 text(move || status_disk_doc.disk_status.get().unwrap_or_default())
+                                    .text_size(px(10.5))
+                                    .text_color(ACCENT)
+                                    .truncate()
+                                    .min_w(px(0.))
+                            },
+                        ))
+                        .child(when(
+                            move || status_download.with(Option::is_some),
+                            move || {
+                                text(move || status_download.get().unwrap_or_default())
                                     .text_size(px(10.5))
                                     .text_color(ACCENT)
                                     .truncate()

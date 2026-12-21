@@ -400,6 +400,9 @@ fn open_tree_file_menu(
         filename(&scope.directory).to_owned(),
     );
     let open_path = abs_path.clone();
+    let dl_host = scope.host.clone();
+    let dl_dir = scope.directory.clone();
+    let dl_abs = abs_path.clone();
     let diff_rel = rel_path.clone();
     let copy_rel = rel_path;
     let copy_abs = abs_path.clone();
@@ -412,6 +415,9 @@ fn open_tree_file_menu(
             sidebar::open_diff_file(ui, diff_rel.clone());
         }));
     }
+    items.push(MenuItem::new("Download…").on_select(move || {
+        download::download_path(ui, dl_host.clone(), dl_dir.clone(), dl_abs.clone());
+    }));
     items.push(MenuItem::separator());
     items.push(MenuItem::new("Copy Relative Path").on_select(move || {
         drop(set_clipboard_text(&copy_rel));

@@ -1,22 +1,88 @@
 use crate::{AppServer, strp};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use canban_context::{FsDurability, digest};
 use canban_types::{
-    WorkspaceDirEntry, WorkspaceDirList, WorkspaceFile, WorkspaceFileMatch, WorkspaceFileSave,
-    WorkspaceFileSaveAs,
+    WorkspaceDirEntry, WorkspaceDirList, WorkspaceFile, WorkspaceFileChunk, WorkspaceFileMatch,
+    WorkspaceFileSave, WorkspaceFileSaveAs,
 };
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 const MAX_FILE_BYTES: usize = 1024 * 1024;
+const DEFAULT_READ_CHUNK_BYTES: usize = 512 * 1024;
+const MAX_READ_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_SEARCH_ENTRIES: usize = 24_000;
 const MAX_RESULTS: usize = 40;
 const MAX_LIST_ENTRIES: usize = 1000;
+
+fn file_version_token(metadata: &fs::Metadata) -> String {
+    let (secs, nanos) = metadata
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    format!("{}:{secs}:{nanos}", metadata.len())
+}
+
+fn read_chunk(path: &Path, offset: u64, max_bytes: usize) -> Result<WorkspaceFileChunk> {
+    let metadata = path.metadata()?;
+    ensure!(
+        metadata.is_file(),
+        "The path does not identify a regular file"
+    );
+    ensure!(max_bytes > 0, "Chunk size must be positive");
+    let total_size = metadata.len();
+    let version = file_version_token(&metadata);
+    ensure!(offset <= total_size, "Read offset exceeds file size");
+    let target_len = (total_size - offset).min(max_bytes.min(MAX_READ_CHUNK_BYTES) as u64) as usize;
+    let mut buf = Vec::with_capacity(target_len);
+    let mut file = File::open(path)?;
+    if target_len > 0 {
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset))?;
+        }
+        buf.resize(target_len, 0);
+        let mut filled = 0;
+        while filled < target_len {
+            let n = file.read(&mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        buf.truncate(filled);
+        if buf.len() < target_len {
+            bail!("File changed during download");
+        }
+    }
+    let after = file.metadata()?;
+    if after.len() != total_size || file_version_token(&after) != version {
+        bail!("File changed during download");
+    }
+    let next_offset = offset + buf.len() as u64;
+    let eof = next_offset >= total_size;
+    let path = path
+        .to_str()
+        .context("The file path is not UTF-8")?
+        .to_owned();
+    Ok(WorkspaceFileChunk {
+        path,
+        offset,
+        next_offset,
+        total_size,
+        version,
+        data_base64: B64.encode(&buf),
+        eof,
+    })
+}
 
 fn absolute_target(directory: &str, path: &str) -> Result<PathBuf> {
     let path = Path::new(path);
@@ -107,6 +173,7 @@ fn search(directory: &str, query: &str) -> Result<Vec<WorkspaceFileMatch>> {
                 name,
                 ".git" | ".canban" | ".local" | "target" | "node_modules"
             ) || name.starts_with(".canban-save-")
+                || name.starts_with(".canban-download-")
             {
                 continue;
             }
@@ -190,7 +257,7 @@ fn list_dir(directory: &str, raw_path: &str, include_hidden: bool) -> Result<Wor
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if name.starts_with(".canban-save-") {
+        if name.starts_with(".canban-save-") || name.starts_with(".canban-download-") {
             continue;
         }
         if !include_hidden
@@ -296,6 +363,28 @@ impl AppServer {
             .canonicalize()
             .with_context(|| format!("Cannot open {path}"))?;
         Ok(serde_json::to_value(read_text(&canonical)?)?)
+    }
+
+    pub(super) fn workspace_file_read_chunk(&self, p: Value) -> Result<Value> {
+        self.check_failpoint("workspace.files.read_chunk")?;
+        let path = strp(&p, "path")?;
+        let directory = p["directory"].as_str().unwrap_or_default();
+        let offset = p["offset"].as_u64().unwrap_or(0);
+        let max_bytes = if p.get("max_bytes").is_some_and(|v| !v.is_null()) {
+            let raw = p["max_bytes"]
+                .as_u64()
+                .context("max_bytes must be a positive integer")?;
+            ensure!(raw > 0, "Chunk size must be positive");
+            usize::try_from(raw).unwrap_or(MAX_READ_CHUNK_BYTES)
+        } else {
+            DEFAULT_READ_CHUNK_BYTES
+        };
+        let canonical = absolute_target(directory, path)?
+            .canonicalize()
+            .with_context(|| format!("Cannot open {path}"))?;
+        Ok(serde_json::to_value(read_chunk(
+            &canonical, offset, max_bytes,
+        )?)?)
     }
 
     pub(super) fn workspace_file_save(&self, p: Value) -> Result<Value> {

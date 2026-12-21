@@ -3450,6 +3450,7 @@ impl MultiHostClient {
             "workspace.file.list"
                 | "workspace.file.search"
                 | "workspace.file.read"
+                | "workspace.file.read_chunk"
                 | "workspace.file.save"
                 | "workspace.file.save_as"
         ) {

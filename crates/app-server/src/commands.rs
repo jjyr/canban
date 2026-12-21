@@ -295,6 +295,7 @@ impl AppServer {
             "workspace.file.list" => self.workspace_file_list(p),
             "workspace.file.search" => self.workspace_file_search(p),
             "workspace.file.read" => self.workspace_file_read(p),
+            "workspace.file.read_chunk" => self.workspace_file_read_chunk(p),
             "workspace.file.save" => self.workspace_file_save(p),
             "workspace.file.save_as" => self.workspace_file_save_as(p),
             "project.update" => self.update_project(p),

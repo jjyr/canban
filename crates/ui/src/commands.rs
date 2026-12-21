@@ -220,12 +220,12 @@ pub const CATALOG: &[Command] = &[
         keywords: "save write file disk",
     },
     Command {
-        id: "editor-save-as",
-        title: "Editor: Save As…",
+        id: "editor-download",
+        title: "Editor: Download…",
         key: "mod+shift+s",
         display: platform_str!("⇧⌘S", "Ctrl+Shift+S"),
         context: "Editor",
-        keywords: "save as copy duplicate path",
+        keywords: "download save copy export local file",
     },
     Command {
         id: "editor-save-all",
@@ -834,9 +834,9 @@ pub fn execute(ui: Ui, id: &str) {
             crate::files::save_active(ui);
             return;
         }
-        "editor-save-as" => {
+        "editor-download" => {
             ui.quick_open.set(false);
-            crate::files::save_as_active(ui);
+            crate::files::download_active(ui);
             return;
         }
         "editor-save-all" => {
@@ -1613,7 +1613,7 @@ pub fn bindings(ui: Ui) {
                         == crate::files::sidebar::WorkbenchTab::Files
                     && ui.files.selected.with_untracked(Option::is_some)
                 {
-                    // Let Files editor's `mod+shift+s` (Save As) handle the shortcut when a document is open.
+                    // Let Files editor's `mod+shift+s` (Download) handle the shortcut when a document is open.
                     return;
                 }
                 if command.id == "new-terminal"
