@@ -15,6 +15,9 @@ use rusqlite::{Connection, params};
 use serde::{Serialize, de::DeserializeOwned};
 use std::path::{Path, PathBuf};
 
+pub const SNAPSHOT_ACTIVE_CHAT_THREADS_LIMIT: usize = 200;
+pub const SNAPSHOT_ARCHIVED_CHAT_THREADS_LIMIT: usize = 200;
+
 pub trait Record: Serialize + DeserializeOwned {
     const TABLE: &'static str;
     fn data(&self) -> Result<String> {
@@ -1057,7 +1060,10 @@ impl Db<'_> {
                 .into_iter()
                 .take(200)
                 .collect(),
-            chat_threads: self.list_chat_thread_summaries(200)?,
+            chat_threads: self.list_snapshot_chat_thread_summaries(
+                SNAPSHOT_ACTIVE_CHAT_THREADS_LIMIT,
+                SNAPSHOT_ARCHIVED_CHAT_THREADS_LIMIT,
+            )?,
             pending_actions: self.list_pending_actions(Some(PendingActionStatus::Open), 200)?,
             acp_sessions: self.list_acp_sessions(200)?,
             channel_accounts: self.list_channel_accounts()?,

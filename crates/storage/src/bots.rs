@@ -597,8 +597,76 @@ impl Db<'_> {
     }
 
     pub fn list_chat_thread_summaries(&self, limit: usize) -> Result<Vec<ChatThreadSummary>> {
+        self.list_chat_thread_summaries_by_archived(false, limit)
+    }
+
+    pub fn list_chat_thread_summaries_with_archived(
+        &self,
+        limit: usize,
+        include_archived: bool,
+    ) -> Result<Vec<ChatThreadSummary>> {
+        if include_archived {
+            self.list_snapshot_chat_thread_summaries(limit, limit)
+        } else {
+            self.list_chat_thread_summaries(limit)
+        }
+    }
+
+    pub fn list_snapshot_chat_thread_summaries(
+        &self,
+        active_limit: usize,
+        archived_limit: usize,
+    ) -> Result<Vec<ChatThreadSummary>> {
+        let mut out = if active_limit > 0 {
+            self.list_chat_thread_summaries_by_archived(false, active_limit)?
+        } else {
+            Vec::new()
+        };
+        if archived_limit > 0 {
+            out.extend(self.list_chat_thread_summaries_by_archived(true, archived_limit)?);
+        }
+        Ok(out)
+    }
+
+    fn list_chat_thread_summaries_by_archived(
+        &self,
+        archived: bool,
+        limit: usize,
+    ) -> Result<Vec<ChatThreadSummary>> {
         let capped = limit.clamp(1, 2000) as i64;
-        let mut q = self.conn.prepare(
+        let sql = if archived {
+            "SELECT t.id, t.owner_kind, t.owner_id, t.scope_id, t.bot_id, t.title, \
+                    t.acp_agent, t.acp_model, t.reasoning_effort, t.orchestrator_json, t.pinned, \
+                    t.last_message_at, t.last_sequence, t.archived, t.external_channel_json, t.created_at, \
+                    COALESCE(r.last_read_sequence, 0) AS last_read_sequence, \
+                    (SELECT m.parts_json FROM chat_messages m \
+                     WHERE m.thread_id = t.id ORDER BY m.sequence DESC LIMIT 1) AS last_parts, \
+                    (SELECT s.state FROM acp_sessions s \
+                     WHERE s.thread_id = t.id \
+                       AND s.state IN ('starting', 'running', 'waiting_permission') \
+                     ORDER BY s.updated_at DESC LIMIT 1) AS active_acp_state, \
+                    (SELECT COUNT(*) FROM chat_messages m \
+                     WHERE m.thread_id = t.id \
+                       AND m.sequence > COALESCE(r.last_read_sequence, 0) \
+                       AND m.status = 'completed' \
+                       AND m.sender_kind != 'user') AS unread_reply_count, \
+                    (SELECT m.parts_json FROM chat_messages m \
+                     WHERE m.thread_id = t.id \
+                       AND m.sequence > COALESCE(r.last_read_sequence, 0) \
+                       AND m.status = 'failed' \
+                     ORDER BY m.sequence DESC LIMIT 1) AS unread_error_parts, \
+                    (SELECT s.last_error FROM acp_sessions s \
+                     WHERE s.thread_id = t.id \
+                       AND s.state = 'failed' \
+                       AND s.last_error IS NOT NULL \
+                       AND TRIM(s.last_error) != '' \
+                     ORDER BY s.updated_at DESC LIMIT 1) AS failed_session_error \
+             FROM chat_threads t \
+             LEFT JOIN chat_reads r ON r.thread_id = t.id \
+             WHERE t.archived = 1 \
+             ORDER BY t.last_message_at DESC, t.created_at DESC, t.id ASC \
+             LIMIT ?1"
+        } else {
             "SELECT t.id, t.owner_kind, t.owner_id, t.scope_id, t.bot_id, t.title, \
                     t.acp_agent, t.acp_model, t.reasoning_effort, t.orchestrator_json, t.pinned, \
                     t.last_message_at, t.last_sequence, t.archived, t.external_channel_json, t.created_at, \
@@ -629,8 +697,9 @@ impl Db<'_> {
              LEFT JOIN chat_reads r ON r.thread_id = t.id \
              WHERE t.archived = 0 \
              ORDER BY t.pinned DESC, t.last_message_at DESC, t.id ASC \
-             LIMIT ?1",
-        )?;
+             LIMIT ?1"
+        };
+        let mut q = self.conn.prepare(sql)?;
         let rows = q.query_map([capped], |row| {
             let thread = thread_from_row(row)?;
             let last_read_seq: i64 = row.get(16)?;

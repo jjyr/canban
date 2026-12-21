@@ -390,6 +390,116 @@ pub fn run(seed: u64) -> Result<u64> {
                 && updated_general["thread"]["archived"].as_bool() == Some(true),
             "chat.thread.update did not apply all fields: {updated_general}"
         );
+        // Regression gate: archived conversations MUST remain present in `Snapshot.chat_threads`
+        // (both server DB snapshot and multi-host client snapshot) so Desktop Archive -> Conversations
+        // and Mobile Archived Conversations never render empty after archive/refresh.
+        // [B-ORACLE] verify archived conversation is present in server snapshot with archived=true
+        let server_archived = world
+            .server(PRIMARY_HOST)
+            .unwrap()
+            .snapshot()?
+            .chat_threads
+            .into_iter()
+            .find(|t| t.id == raw_general_thread_id)
+            .context(
+                "archived general conversation disappeared from server Snapshot.chat_threads",
+            )?;
+        ensure!(
+            server_archived.archived && server_archived.title == "Renamed General Conv",
+            "unexpected server archived thread summary: {server_archived:?}"
+        );
+        // Wait for multi-host client snapshot hydration to reflect `archived = true` (not vanish).
+        world.wait_until(10_000, |w| {
+            let snap = w.client_merged_snapshot()?;
+            Ok(snap.chat_threads.iter().any(|t| {
+                t.id == general_thread_id && t.archived && t.title == "Renamed General Conv"
+            }))
+        })?;
+        let archived_client_snap = world.client_merged_snapshot()?;
+        let archived_entries =
+            canban_ui::archive::model::conversation_entries(&archived_client_snap, "");
+        ensure!(
+            archived_entries
+                .iter()
+                .any(|e| e.thread_id == general_thread_id && e.title == "Renamed General Conv"),
+            "Desktop Archive -> Conversations must list archived general conversation '{general_thread_id}', got: {archived_entries:?}"
+        );
+        let active_rendered =
+            canban_ui::chats::state::rendered_chat_thread_ids(&archived_client_snap, PRIMARY_HOST);
+        ensure!(
+            !active_rendered.contains(&general_thread_id),
+            "archived conversation '{general_thread_id}' must not appear in active Chats list"
+        );
+        // `chat.threads.list` excludes archived by default and includes them when `include_archived: true`.
+        let list_default = remote_call(world, "chat.threads.list", json!({ "limit": 100 }))?;
+        ensure!(
+            !list_default["threads"]
+                .as_array()
+                .context("chat.threads.list default missing threads array")?
+                .iter()
+                .any(|t| t["id"].as_str() == Some(raw_general_thread_id.as_str())),
+            "chat.threads.list without include_archived should exclude archived thread '{raw_general_thread_id}'"
+        );
+        let list_with_archived = remote_call(
+            world,
+            "chat.threads.list",
+            json!({ "limit": 100, "include_archived": true }),
+        )?;
+        ensure!(
+            list_with_archived["threads"]
+                .as_array()
+                .context("chat.threads.list include_archived missing threads array")?
+                .iter()
+                .any(|t| {
+                    t["id"].as_str() == Some(raw_general_thread_id.as_str())
+                        && t["archived"].as_bool() == Some(true)
+                }),
+            "chat.threads.list with include_archived=true must include archived thread '{raw_general_thread_id}'"
+        );
+        // Restore (`archived: false`) must remove it from Archive and return it to active Chats.
+        let restored_general = remote_call(
+            world,
+            "chat.thread.update",
+            json!({ "thread_id": general_thread_id, "archived": false }),
+        )?;
+        ensure!(
+            restored_general["thread"]["archived"].as_bool() == Some(false),
+            "expected restored conversation archived=false, got: {restored_general}"
+        );
+        world.wait_until(10_000, |w| {
+            let snap = w.client_merged_snapshot()?;
+            Ok(snap
+                .chat_threads
+                .iter()
+                .any(|t| t.id == general_thread_id && !t.archived))
+        })?;
+        let restored_client_snap = world.client_merged_snapshot()?;
+        ensure!(
+            !canban_ui::archive::model::conversation_entries(&restored_client_snap, "")
+                .iter()
+                .any(|e| e.thread_id == general_thread_id),
+            "restored conversation '{general_thread_id}' must leave Desktop Archive -> Conversations"
+        );
+        ensure!(
+            canban_ui::chats::state::rendered_chat_thread_ids(&restored_client_snap, PRIMARY_HOST)
+                .contains(&general_thread_id),
+            "restored conversation '{general_thread_id}' must reappear in active Chats"
+        );
+        // Re-archive before deletion so we also verify deleting an archived conversation works cleanly.
+        let _ = remote_call(
+            world,
+            "chat.thread.update",
+            json!({ "thread_id": general_thread_id, "archived": true }),
+        )?;
+        world.wait_until(10_000, |w| {
+            let snap = w.client_merged_snapshot()?;
+            Ok(snap
+                .chat_threads
+                .iter()
+                .any(|t| t.id == general_thread_id && t.archived))
+        })?;
+        world.hit("chat_to_kanban.archived_conversation_roundtrip");
+
         // Archiving `MAIN_THREAD_ID` must be rejected.
         let main_archive_err = remote_call(
             world,

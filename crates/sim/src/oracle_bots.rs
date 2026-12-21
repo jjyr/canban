@@ -2197,6 +2197,51 @@ fn check_orchestration_db_invariants_conn(
         );
     }
 
+    // 4. Archived & active `chat_threads` Snapshot DB parity:
+    //    Ensure archived threads are never silently dropped from `Snapshot.chat_threads`
+    //    (within the bounded active/archived snapshot caps) and active threads are never
+    //    starved by archived threads.
+    let snap_threads_by_id: BTreeMap<&str, bool> = snap
+        .chat_threads
+        .iter()
+        .map(|t| (t.id.as_str(), t.archived))
+        .collect();
+    let mut active_stmt = conn.prepare(
+        "SELECT id FROM chat_threads WHERE archived = 0 \
+         ORDER BY pinned DESC, last_message_at DESC, id ASC LIMIT ?1",
+    )?;
+    let expected_active_ids: Vec<String> = active_stmt
+        .query_map(
+            [canban_storage::SNAPSHOT_ACTIVE_CHAT_THREADS_LIMIT as i64],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in &expected_active_ids {
+        ensure!(
+            snap_threads_by_id.get(id.as_str()) == Some(&false),
+            "[{host_name}] SNAPSHOT ACTIVE THREAD PARITY VIOLATION: active thread '{id}' missing or marked archived in Snapshot.chat_threads"
+        );
+    }
+    let mut archived_stmt = conn.prepare(
+        "SELECT id FROM chat_threads WHERE archived = 1 \
+         ORDER BY last_message_at DESC, created_at DESC, id ASC LIMIT ?1",
+    )?;
+    let expected_archived_ids: Vec<String> = archived_stmt
+        .query_map(
+            [canban_storage::SNAPSHOT_ARCHIVED_CHAT_THREADS_LIMIT as i64],
+            |r| r.get(0),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for id in &expected_archived_ids {
+        ensure!(
+            snap_threads_by_id.get(id.as_str()) == Some(&true),
+            "[{host_name}] SNAPSHOT ARCHIVED THREAD PARITY VIOLATION: archived thread '{id}' missing or not marked archived in Snapshot.chat_threads"
+        );
+    }
+    if !expected_archived_ids.is_empty() {
+        world.hit("oracle.archived_chat_threads_snapshot_parity");
+    }
+
     Ok(())
 }
 

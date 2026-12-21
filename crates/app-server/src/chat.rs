@@ -542,6 +542,10 @@ impl AppServer {
 
     pub(super) fn chat_threads_list_rpc(&self, p: Value) -> Result<Value> {
         let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(200) as usize;
+        let include_archived = p
+            .get("include_archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let scope_id = p
             .get("scope_id")
             .and_then(Value::as_str)
@@ -553,7 +557,9 @@ impl AppServer {
             .map(crate::bots::canonical_bot_id)
             .filter(|s| !s.is_empty());
         let store = self.store.lock().unwrap();
-        let mut threads = store.db().list_chat_thread_summaries(limit)?;
+        let mut threads = store
+            .db()
+            .list_chat_thread_summaries_with_archived(limit, include_archived)?;
         if let Some(scope) = scope_id {
             threads.retain(|t| t.scope_id.as_deref() == Some(scope));
         }
