@@ -780,49 +780,46 @@ fn bot_drawer_body(
                     } else {
                         AcpRuntimesState::fallback_preview()
                     };
-                    let agent = if is_create {
+                    let (bot_agent, selected_model, bot_effort, bot_orch) = if is_create {
                         ui.chats.bot_settings.with(|s| {
-                            if s.acp_agent.is_empty() {
-                                "agy".to_owned()
-                            } else {
-                                s.acp_agent.clone()
-                            }
+                            (
+                                (!s.acp_agent.trim().is_empty()).then(|| s.acp_agent.clone()),
+                                s.model.clone(),
+                                s.reasoning_effort.clone(),
+                                s.orchestrator.clone(),
+                            )
                         })
                     } else {
                         active_bot
                             .get()
-                            .map(|b| state::bot_effective_acp_agent(&b, &rt_state))
-                            .unwrap_or_else(|| {
-                                if rt_state.default_acp_agent.trim().is_empty() {
-                                    "agy".to_owned()
+                            .map(|b| {
+                                let a = b.acp_agent.trim();
+                                let agent_opt = if !a.is_empty() {
+                                    Some(a.to_owned())
                                 } else {
-                                    rt_state.default_acp_agent.clone()
-                                }
+                                    let pid = b.profile_id.trim();
+                                    (!pid.is_empty() && rt_state.runtime(pid).is_some())
+                                        .then(|| pid.to_owned())
+                                };
+                                (agent_opt, b.model, b.reasoning_effort, b.orchestrator)
                             })
+                            .unwrap_or((None, None, None, None))
                     };
-                    let Some(rt_entry) = rt_state.runtime(&agent).cloned() else {
+                    let bot_layer = canban_types::SessionConfigLayer {
+                        agent: bot_agent.as_deref(),
+                        model: selected_model.as_deref(),
+                        effort: bot_effort.as_deref(),
+                        orchestrator: bot_orch.as_ref(),
+                    };
+                    let resolved = state::resolve_ui_session_config_from_layers(
+                        canban_types::SessionConfigLayer::default(),
+                        Some(bot_layer),
+                        &rt_state,
+                    );
+                    let Some(rt_entry) = rt_state.runtime(&resolved.agent).cloned() else {
                         return view().into_element();
                     };
-                    let selected_model = if is_create {
-                        ui.chats.bot_settings.with(|s| s.model.clone())
-                    } else {
-                        active_bot.get().and_then(|b| b.model)
-                    };
-                    let effective_model = selected_model
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .or_else(|| {
-                            rt_entry
-                                .capabilities
-                                .as_ref()
-                                .and_then(|c| c.current_model_id.as_deref())
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                        });
-                    if rt_entry.supports_orchestrator
-                        && effective_model.is_some_and(state::is_any_orchestrator_model_id)
-                    {
+                    if resolved.is_orchestrator {
                         return view()
                             .pt_1()
                             .gap_1p5()
@@ -860,7 +857,7 @@ fn bot_drawer_body(
                     }
                     let supported = state::supported_efforts_for_acp_model(
                         &rt_entry,
-                        selected_model.as_deref(),
+                        resolved.display_model.as_deref(),
                     );
                     if supported.is_empty() {
                         return view().into_element();

@@ -534,6 +534,25 @@ impl AgentTransport for AgyEffortVariantsTransport {
                                         { "modelId": "pi-default", "name": "Pi Default" }
                                     ]
                                 })
+                            } else if backend == AcpBackendKind::Codex {
+                                json!({
+                                    "currentModelId": "gpt-5.4",
+                                    "currentReasoningEffort": "medium",
+                                    "availableModels": [
+                                        {
+                                            "modelId": "gpt-5.4",
+                                            "name": "GPT-5.4",
+                                            "supportedReasoningEfforts": ["low", "medium", "high", "xhigh"],
+                                            "defaultReasoningEffort": "medium"
+                                        },
+                                        {
+                                            "modelId": "o4-mini",
+                                            "name": "o4-mini",
+                                            "supportedReasoningEfforts": ["low", "high"],
+                                            "defaultReasoningEffort": "low"
+                                        }
+                                    ]
+                                })
                             } else {
                                 json!({
                                     "currentModelId": "gemini-4-neon-medium",
@@ -542,6 +561,10 @@ impl AgentTransport for AgyEffortVariantsTransport {
                                         { "modelId": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)" },
                                         { "modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)" },
                                         { "modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)" },
+                                        { "modelId": "gemini-4-carbon-medium", "name": "Gemini 4 Carbon (Medium)" },
+                                        { "modelId": "gemini-4-carbon-high", "name": "Gemini 4 Carbon (High)" },
+                                        { "modelId": "gemini-helium-medium", "name": "Gemini Helium (Medium)" },
+                                        { "modelId": "gemini-helium-high", "name": "Gemini Helium (High)" },
                                         { "modelId": "gemini-4-hydrogen-medium", "name": "Gemini 4 Hydrogen (Medium)" },
                                         { "modelId": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)" },
                                         { "modelId": "gemini-4-hydrogen-xhigh", "name": "Gemini 4 Hydrogen (XHigh)" },
@@ -2078,6 +2101,9 @@ pub fn run(seed: u64) -> Result<u64> {
                     supports_orchestrator: true,
                     orchestration_caps: None,
                     capabilities: Some(ui_agy_caps),
+                    default_model: None,
+                    default_effort: None,
+                    default_orchestrator: None,
                     probe_error: None,
                 },
                 canban_ui::chats::state::AcpRuntimeEntry {
@@ -2090,6 +2116,9 @@ pub fn run(seed: u64) -> Result<u64> {
                     supports_orchestrator: false,
                     orchestration_caps: None,
                     capabilities: Some(ui_codex_caps),
+                    default_model: None,
+                    default_effort: None,
+                    default_orchestrator: None,
                     probe_error: None,
                 },
                 canban_ui::chats::state::AcpRuntimeEntry {
@@ -2102,6 +2131,9 @@ pub fn run(seed: u64) -> Result<u64> {
                     supports_orchestrator: false,
                     orchestration_caps: None,
                     capabilities: Some(ui_pi_caps),
+                    default_model: None,
+                    default_effort: None,
+                    default_orchestrator: None,
                     probe_error: None,
                 },
             ],
@@ -3365,6 +3397,709 @@ pub fn run(seed: u64) -> Result<u64> {
                     .any(|b| b.id == orch_bot_id && b.orchestrator.is_none()),
             "Snapshot must reflect cleared orchestrator after switching away from orchestrator model"
         );
+
+        // 4g. Unified Session-Config & Runtime Defaults across Settings -> Runtimes,
+        //     New Conversation, New Bot, New Task/Card, Desktop/Mobile UI parity,
+        //     warm-session invalidation, single-model effort non-leakage, and `agy` settings.json.
+        {
+            let rt_orch_v1 = canban_types::OrchestratorConfig {
+                planner_model: Some("gemini-4-neon".to_owned()),
+                planner_effort: Some("medium".to_owned()),
+                worker_model: Some("gemini-helium".to_owned()),
+                worker_effort: Some("high".to_owned()),
+            };
+            let rt_ev_rx = world.server(TARGET_HOST).unwrap().subscribe();
+            let _ = world.client_call(
+                "config.agents.save",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "op": "set_profile_options",
+                    "id": "agy",
+                    "model": "orchestrator",
+                    "orchestrator": rt_orch_v1,
+                }),
+                None,
+            )?;
+            let mut saw_acp_runtimes_on_agents_update = false;
+            while let Ok(ev) = rt_ev_rx.try_recv() {
+                if matches!(
+                    ev,
+                    canban_types::AppEvent::Changed {
+                        topic: "acp_runtimes",
+                        ..
+                    }
+                ) {
+                    saw_acp_runtimes_on_agents_update = true;
+                }
+            }
+            ensure!(
+                saw_acp_runtimes_on_agents_update,
+                "agents.update changing runtime defaults must emit 'acp_runtimes' event"
+            );
+
+            let rt_list_val =
+                world.client_call("acp.runtimes.list", json!({ "host_id": TARGET_HOST }), None)?;
+            let ui_rt_orch: canban_ui::chats::state::AcpRuntimesState =
+                serde_json::from_value(rt_list_val.clone())
+                    .context("acp.runtimes.list with runtime defaults must deserialize")?;
+            let agy_rt = ui_rt_orch.runtime("agy").context("agy runtime missing")?;
+            ensure!(
+                agy_rt.default_model.as_deref() == Some("orchestrator")
+                    && agy_rt.default_effort.is_none()
+                    && agy_rt.default_orchestrator.as_ref() == Some(&rt_orch_v1)
+                    && agy_rt
+                        .capabilities
+                        .as_ref()
+                        .and_then(|c| c.current_model_id.as_deref())
+                        == Some("gemini-4-neon"),
+                "acp.runtimes.list must expose agy runtime defaults overriding handshake current_model_id: {agy_rt:?}"
+            );
+
+            // 1) New Conversation (Default model/agent -> inherits Runtime Default Orchestrator).
+            let conv_res = world.client_call(
+                "chat.thread.create",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "title": format!("Default Runtime Orch Conv {seed}"),
+                }),
+                None,
+            )?;
+            let conv_tid = conv_res["thread"]["id"]
+                .as_str()
+                .context("default runtime conv id missing")?
+                .to_owned();
+            let snap_conv = world.server(TARGET_HOST).unwrap().snapshot()?;
+            let conv_summary = snap_conv
+                .chat_threads
+                .iter()
+                .find(|t| t.id == conv_tid)
+                .context("conv thread missing from snapshot")?;
+            let main_bot_snap = snap_conv
+                .bots
+                .iter()
+                .find(|b| b.id == canban_types::MAIN_BOT_ID);
+            let resolved_conv = canban_ui::chats::state::resolve_ui_session_config(
+                Some(conv_summary),
+                main_bot_snap,
+                &ui_rt_orch,
+            );
+            let conv_desktop_pill = canban_ui::chats::state::thread_acp_pill_label(
+                conv_summary,
+                main_bot_snap,
+                &ui_rt_orch,
+            );
+            let conv_mobile_pill = canban_ui::mobile::chats::format_thread_acp_label(
+                &resolved_conv.agent,
+                resolved_conv.explicit_or_bot_model.as_deref(),
+                resolved_conv.configured_effort.as_deref(),
+                resolved_conv.effective_orchestrator.as_ref(),
+                &ui_rt_orch,
+            );
+            let conv_default_row = canban_ui::chats::state::thread_bot_default_model_label(
+                &resolved_conv.agent,
+                main_bot_snap,
+                &ui_rt_orch,
+            );
+            ensure!(
+                resolved_conv.is_orchestrator
+                    && resolved_conv.effective_orchestrator.as_ref() == Some(&rt_orch_v1)
+                    && conv_desktop_pill == "agy · Orchestrator (Neon Med / Helium High)"
+                    && conv_mobile_pill == "agy · Orchestrator (Neon Med / Helium High)"
+                    && conv_default_row == "Default (Orchestrator)",
+                "Default Conversation must show Runtime Default Orchestrator on Desktop & Mobile (not neon high): resolved={resolved_conv:?} desktop={conv_desktop_pill:?} mobile={conv_mobile_pill:?} row={conv_default_row:?}"
+            );
+
+            // Live turn on Default Conversation must pass `--settings` + `session/set_model`.
+            let launches_before_conv = effort_transport.launched_configs().len();
+            let set_models_before_conv = effort_transport.set_model_calls().len();
+            let conv_send_1 = world.client_call(
+                "chat.send",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "thread_id": conv_tid,
+                    "client_request_key": format!("rt-def-conv-1-{seed}"),
+                    "text": "Run default conversation under runtime orchestrator default",
+                    "trigger_turn": true,
+                }),
+                None,
+            )?;
+            let conv_aid_1 = conv_send_1["assistant_message_id"]
+                .as_str()
+                .context("conv assistant_message_id missing")?
+                .to_owned();
+            wait_for_completed_message_id(world, &conv_tid, &conv_aid_1)?;
+            let conv_launches_1 = effort_transport.launched_configs();
+            ensure!(
+                conv_launches_1.len() == launches_before_conv + 1,
+                "expected 1 launch for default conversation turn"
+            );
+            let conv_cfg_1 = &conv_launches_1[launches_before_conv];
+            ensure!(
+                conv_cfg_1.pre_args.len() == 2 && conv_cfg_1.pre_args[0] == "--settings",
+                "Default conversation must emit agy orchestrator --settings pre_args, got: {:?}",
+                conv_cfg_1.pre_args
+            );
+            let conv_settings_1: Value = serde_json::from_str(&conv_cfg_1.pre_args[1])?;
+            let conv_set_models_1 = &effort_transport.set_model_calls()[set_models_before_conv..];
+            ensure!(
+                conv_cfg_1.model.as_deref() == Some("gemini-pro-orchestrator-neon")
+                    && conv_settings_1["orchestrator"]["planner"].as_str()
+                        == Some("Gemini 4 Neon (Medium)")
+                    && conv_settings_1["orchestrator"]["executor"].as_str()
+                        == Some("Gemini Helium (High)")
+                    && conv_set_models_1
+                        .iter()
+                        .any(|m| m == "gemini-pro-orchestrator-neon"),
+                "Default conversation wire config mismatch: cfg={conv_cfg_1:?} settings={conv_settings_1} set_models={conv_set_models_1:?}"
+            );
+
+            // Partial thread orchestrator override merges over runtime default.
+            let _ = world.client_call(
+                "chat.thread.update",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "thread_id": conv_tid,
+                    "orchestrator": { "planner_effort": "high" },
+                }),
+                None,
+            )?;
+            let snap_partial = world.server(TARGET_HOST).unwrap().snapshot()?;
+            let partial_summary = snap_partial
+                .chat_threads
+                .iter()
+                .find(|t| t.id == conv_tid)
+                .context("partial override conv missing")?;
+            let partial_pill = canban_ui::chats::state::thread_acp_pill_label(
+                partial_summary,
+                main_bot_snap,
+                &ui_rt_orch,
+            );
+            ensure!(
+                partial_pill == "agy · Orchestrator (Neon High / Helium High)",
+                "partial thread orchestrator override must merge over runtime default, got: {partial_pill:?}"
+            );
+            let launches_before_partial = effort_transport.launched_configs().len();
+            let conv_send_partial = world.client_call(
+                "chat.send",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "thread_id": conv_tid,
+                    "client_request_key": format!("rt-def-conv-partial-{seed}"),
+                    "text": "Verify merged partial orchestrator override on wire",
+                    "trigger_turn": true,
+                }),
+                None,
+            )?;
+            let conv_aid_partial = conv_send_partial["assistant_message_id"]
+                .as_str()
+                .context("conv partial assistant_message_id missing")?
+                .to_owned();
+            wait_for_completed_message_id(world, &conv_tid, &conv_aid_partial)?;
+            let partial_launches = effort_transport.launched_configs();
+            ensure!(
+                partial_launches.len() == launches_before_partial + 1,
+                "partial orchestrator override must respawn warm session"
+            );
+            let partial_settings: Value =
+                serde_json::from_str(&partial_launches[launches_before_partial].pre_args[1])?;
+            ensure!(
+                partial_settings["orchestrator"]["planner"].as_str()
+                    == Some("Gemini 4 Neon (High)")
+                    && partial_settings["orchestrator"]["executor"].as_str()
+                        == Some("Gemini Helium (High)"),
+                "partial override wire settings mismatch: {partial_settings}"
+            );
+
+            // Explicit non-orchestrator override suppresses runtime default orchestrator;
+            // clearing back to Default restores runtime default orchestrator.
+            let _ = world.client_call(
+                "chat.thread.update",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "thread_id": conv_tid,
+                    "acp_model": "gemini-4-carbon",
+                }),
+                None,
+            )?;
+            let snap_non_orch = world.server(TARGET_HOST).unwrap().snapshot()?;
+            let non_orch_summary = snap_non_orch
+                .chat_threads
+                .iter()
+                .find(|t| t.id == conv_tid)
+                .context("non-orch conv missing")?;
+            let resolved_non_orch = canban_ui::chats::state::resolve_ui_session_config(
+                Some(non_orch_summary),
+                main_bot_snap,
+                &ui_rt_orch,
+            );
+            ensure!(
+                !resolved_non_orch.is_orchestrator
+                    && resolved_non_orch.effective_orchestrator.is_none()
+                    && resolved_non_orch.display_model.as_deref() == Some("gemini-4-carbon"),
+                "explicit non-orchestrator thread model must suppress runtime default orchestrator: {resolved_non_orch:?}"
+            );
+            let _ = world.client_call(
+                "chat.thread.update",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "thread_id": conv_tid,
+                    "acp_model": Value::Null,
+                }),
+                None,
+            )?;
+            let snap_restored = world.server(TARGET_HOST).unwrap().snapshot()?;
+            let restored_summary = snap_restored
+                .chat_threads
+                .iter()
+                .find(|t| t.id == conv_tid)
+                .context("restored conv missing")?;
+            ensure!(
+                canban_ui::chats::state::thread_acp_pill_label(
+                    restored_summary,
+                    main_bot_snap,
+                    &ui_rt_orch,
+                ) == "agy · Orchestrator (Neon Med / Helium High)",
+                "clearing thread model back to Default must restore runtime default orchestrator"
+            );
+
+            // Updating runtime default orchestrator via `agents.update` invalidates warm session
+            // on the next turn.
+            let rt_orch_v2 = canban_types::OrchestratorConfig {
+                planner_model: Some("gemini-4-neon".to_owned()),
+                planner_effort: Some("medium".to_owned()),
+                worker_model: Some("gemini-4-hydrogen".to_owned()),
+                worker_effort: Some("xhigh".to_owned()),
+            };
+            let _ = world.client_call(
+                "config.agents.save",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "op": "set_profile_options",
+                    "id": "agy",
+                    "model": "orchestrator",
+                    "orchestrator": rt_orch_v2,
+                }),
+                None,
+            )?;
+            let launches_before_v2 = effort_transport.launched_configs().len();
+            let conv_send_v2 = world.client_call(
+                "chat.send",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "thread_id": conv_tid,
+                    "client_request_key": format!("rt-def-conv-v2-{seed}"),
+                    "text": "Verify warm session respawns when Settings runtime orchestrator changes",
+                    "trigger_turn": true,
+                }),
+                None,
+            )?;
+            let conv_aid_v2 = conv_send_v2["assistant_message_id"]
+                .as_str()
+                .context("conv v2 assistant_message_id missing")?
+                .to_owned();
+            wait_for_completed_message_id(world, &conv_tid, &conv_aid_v2)?;
+            let v2_launches = effort_transport.launched_configs();
+            ensure!(
+                v2_launches.len() == launches_before_v2 + 1,
+                "updating runtime orchestrator must respawn warm session"
+            );
+            let v2_settings: Value =
+                serde_json::from_str(&v2_launches[launches_before_v2].pre_args[1])?;
+            ensure!(
+                v2_settings["orchestrator"]["executor"].as_str()
+                    == Some("Gemini 4 Hydrogen (XHigh)"),
+                "respawned warm session must apply updated runtime orchestrator: {v2_settings}"
+            );
+
+            let rt_list_v2 =
+                world.client_call("acp.runtimes.list", json!({ "host_id": TARGET_HOST }), None)?;
+            let ui_rt_v2: canban_ui::chats::state::AcpRuntimesState =
+                serde_json::from_value(rt_list_v2)?;
+
+            // 2) New Bot (omitting acp_agent & model -> adopts default_acp_agent + Runtime Default).
+            let def_bot_res = world.client_call(
+                "bot.create",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "name": "Default Runtime Bot",
+                    "slug": format!("def-rt-bot-{seed}"),
+                    "scope": "specialist",
+                }),
+                None,
+            )?;
+            let def_bot_id = unqualified_entity_id(
+                def_bot_res["bot"]["id"]
+                    .as_str()
+                    .context("def bot id missing")?,
+            )
+            .to_owned();
+            let def_bot_tid = format!("thread:bot:{def_bot_id}");
+            let snap_def_bot = world.server(TARGET_HOST).unwrap().snapshot()?;
+            let def_bot = snap_def_bot
+                .bots
+                .iter()
+                .find(|b| b.id == def_bot_id)
+                .context("def bot missing from snapshot")?;
+            let def_bot_thread = snap_def_bot
+                .chat_threads
+                .iter()
+                .find(|t| t.id == def_bot_tid)
+                .context("def bot thread missing from snapshot")?;
+            ensure!(
+                def_bot.acp_agent == "agy"
+                    && def_bot.model.is_none()
+                    && def_bot.orchestrator.is_none()
+                    && canban_ui::chats::state::bot_acp_pill_label(def_bot, &ui_rt_v2)
+                        == "agy · Orchestrator (Neon Med / Hydrogen XHigh)"
+                    && canban_ui::chats::state::thread_acp_pill_label(
+                        def_bot_thread,
+                        Some(def_bot),
+                        &ui_rt_v2,
+                    ) == "agy · Orchestrator (Neon Med / Hydrogen XHigh)",
+                "New Bot at Default must adopt default_acp_agent + Runtime Default Orchestrator"
+            );
+            let launches_before_bot = effort_transport.launched_configs().len();
+            let bot_send = world.client_call(
+                "chat.send",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "thread_id": def_bot_tid,
+                    "client_request_key": format!("rt-def-bot-1-{seed}"),
+                    "text": "Run default new bot under runtime orchestrator default",
+                    "trigger_turn": true,
+                }),
+                None,
+            )?;
+            let bot_aid = bot_send["assistant_message_id"]
+                .as_str()
+                .context("def bot assistant_message_id missing")?
+                .to_owned();
+            wait_for_completed_message_id(world, &def_bot_tid, &bot_aid)?;
+            let bot_launches = effort_transport.launched_configs();
+            let bot_cfg = &bot_launches[launches_before_bot];
+            let bot_settings: Value = serde_json::from_str(&bot_cfg.pre_args[1])?;
+            ensure!(
+                bot_cfg.model.as_deref() == Some("gemini-pro-orchestrator-neon")
+                    && bot_settings["orchestrator"]["planner"].as_str()
+                        == Some("Gemini 4 Neon (Medium)")
+                    && bot_settings["orchestrator"]["executor"].as_str()
+                        == Some("Gemini 4 Hydrogen (XHigh)"),
+                "New Bot live ACP launch must apply runtime default orchestrator: cfg={bot_cfg:?} settings={bot_settings}"
+            );
+
+            // 3) New Task / Card (pre-message UI + live ACP dispatch + switching default runtime to codex).
+            let task_proj_dir = world.project_dir(&format!("rt-def-proj-{seed}"))?;
+            world
+                .exec_runner(TARGET_HOST)
+                .unwrap()
+                .register_git_repo(&task_proj_dir, crate::exec::SimGitRepo::default());
+            let task_proj = world.client_call(
+                "project.create",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "name": format!("RT Default Proj {seed}"),
+                    "directory": task_proj_dir,
+                }),
+                None,
+            )?;
+            let task_proj_id = unqualified_entity_id(
+                task_proj["id"]
+                    .as_str()
+                    .or_else(|| task_proj["project"]["id"].as_str())
+                    .context("task project id missing")?,
+            )
+            .to_owned();
+            let card_agy = world.client_call(
+                "card.create",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "project_id": task_proj_id,
+                    "title": format!("Task Default Agy {seed}"),
+                }),
+                None,
+            )?;
+            let card_agy_id = unqualified_entity_id(
+                card_agy["id"]
+                    .as_str()
+                    .or_else(|| card_agy["card"]["id"].as_str())
+                    .context("card_agy id missing")?,
+            )
+            .to_owned();
+            let card_agy_tid = format!("thread:card:{card_agy_id}");
+
+            // Pre-message Task session UI (thread=None, bot=None) resolves runtime default!
+            let pre_task_resolved =
+                canban_ui::chats::state::resolve_ui_session_config(None, None, &ui_rt_v2);
+            ensure!(
+                pre_task_resolved.agent == "agy"
+                    && pre_task_resolved.is_orchestrator
+                    && canban_ui::chats::state::format_session_pill_label(
+                        &pre_task_resolved,
+                        &ui_rt_v2,
+                    ) == "agy · Orchestrator (Neon Med / Hydrogen XHigh)"
+                    && canban_ui::mobile::chats::format_thread_acp_label(
+                        &pre_task_resolved.agent,
+                        None,
+                        None,
+                        None,
+                        &ui_rt_v2,
+                    ) == "agy · Orchestrator (Neon Med / Hydrogen XHigh)",
+                "Pre-message Task thread must display Runtime Default Orchestrator: {pre_task_resolved:?}"
+            );
+
+            // Live Task ACP turn (bot_id=None, profile_id=None) uses default_acp_agent + Runtime Default!
+            let launches_before_task_agy = effort_transport.launched_configs().len();
+            let task_agy_send = world.client_call(
+                "chat.send",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "thread_id": card_agy_tid,
+                    "client_request_key": format!("rt-def-task-agy-{seed}"),
+                    "text": "Run task card under default agy orchestrator",
+                    "trigger_turn": true,
+                }),
+                None,
+            )?;
+            let task_agy_aid = task_agy_send["assistant_message_id"]
+                .as_str()
+                .context("task agy assistant_message_id missing")?
+                .to_owned();
+            wait_for_completed_message_id(world, &card_agy_tid, &task_agy_aid)?;
+            let task_agy_launches = effort_transport.launched_configs();
+            let task_agy_cfg = &task_agy_launches[launches_before_task_agy];
+            let task_agy_settings: Value = serde_json::from_str(&task_agy_cfg.pre_args[1])?;
+            ensure!(
+                task_agy_cfg.backend == AcpBackendKind::Agy
+                    && task_agy_cfg.model.as_deref() == Some("gemini-pro-orchestrator-neon")
+                    && task_agy_settings["orchestrator"]["executor"].as_str()
+                        == Some("Gemini 4 Hydrogen (XHigh)"),
+                "Task card ACP turn must apply agy runtime default orchestrator: {task_agy_cfg:?} {task_agy_settings}"
+            );
+
+            // 4) Non-agy runtime (`codex`): configure Runtime Default (`gpt-5.4` + `xhigh`),
+            //    switch default runtime via `acp.runtimes.set_default`, verify event + sync +
+            //    single-model effort non-leakage + Task dispatch on codex!
+            let _ = world.client_call(
+                "config.agents.save",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "op": "set_profile_options",
+                    "id": "codex",
+                    "model": "gpt-5.4",
+                    "effort": "xhigh",
+                }),
+                None,
+            )?;
+            let set_def_rx = world.server(TARGET_HOST).unwrap().subscribe();
+            let set_def_codex = world.client_call(
+                "acp.runtimes.set_default",
+                json!({ "host_id": TARGET_HOST, "agent": "codex" }),
+                None,
+            )?;
+            ensure!(
+                set_def_codex["default_acp_agent"].as_str() == Some("codex"),
+                "acp.runtimes.set_default must return codex: {set_def_codex}"
+            );
+            let mut saw_set_def_event = false;
+            while let Ok(ev) = set_def_rx.try_recv() {
+                if matches!(
+                    ev,
+                    canban_types::AppEvent::Changed {
+                        topic: "acp_runtimes",
+                        ..
+                    }
+                ) {
+                    saw_set_def_event = true;
+                }
+            }
+            ensure!(
+                saw_set_def_event,
+                "acp.runtimes.set_default must emit 'acp_runtimes' event"
+            );
+            let cfg_after_codex = world.server(TARGET_HOST).unwrap().config();
+            ensure!(
+                cfg_after_codex.default_acp_agent.as_deref() == Some("codex"),
+                "persist_default_acp_agent must update default_acp_agent: {cfg_after_codex:?}"
+            );
+            if cfg_after_codex
+                .runtimes
+                .iter()
+                .any(|p| p.id == "codex" && p.enabled && !p.is_identity())
+            {
+                ensure!(
+                    cfg_after_codex.default_agent == "codex",
+                    "persist_default_acp_agent must sync default_agent when codex is enabled"
+                );
+            }
+
+            // Dispatch a second Task card on codex so codex capabilities cache populates and
+            // verify live wire launch receives `gpt-5.4` + `xhigh`!
+            let card_codex = world.client_call(
+                "card.create",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "project_id": task_proj_id,
+                    "title": format!("Task Default Codex {seed}"),
+                }),
+                None,
+            )?;
+            let card_codex_id = unqualified_entity_id(
+                card_codex["id"]
+                    .as_str()
+                    .or_else(|| card_codex["card"]["id"].as_str())
+                    .context("card_codex id missing")?,
+            )
+            .to_owned();
+            let card_codex_tid = format!("thread:card:{card_codex_id}");
+            let launches_before_task_codex = effort_transport.launched_configs().len();
+            let task_codex_send = world.client_call(
+                "chat.send",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "thread_id": card_codex_tid,
+                    "client_request_key": format!("rt-def-task-codex-{seed}"),
+                    "text": "Run task card under default codex runtime model & effort",
+                    "trigger_turn": true,
+                }),
+                None,
+            )?;
+            let task_codex_aid = task_codex_send["assistant_message_id"]
+                .as_str()
+                .context("task codex assistant_message_id missing")?
+                .to_owned();
+            wait_for_completed_message_id(world, &card_codex_tid, &task_codex_aid)?;
+            let task_codex_launches = effort_transport.launched_configs();
+            let task_codex_cfg = &task_codex_launches[launches_before_task_codex];
+            ensure!(
+                task_codex_cfg.backend == AcpBackendKind::Codex
+                    && task_codex_cfg.model.as_deref() == Some("gpt-5.4")
+                    && task_codex_cfg.reasoning_effort.as_deref() == Some("xhigh"),
+                "Task card on codex must apply runtime default gpt-5.4 + xhigh: {task_codex_cfg:?}"
+            );
+
+            // Verify Desktop & Mobile UI for codex runtime default + effort non-leakage on o4-mini!
+            let rt_list_codex =
+                world.client_call("acp.runtimes.list", json!({ "host_id": TARGET_HOST }), None)?;
+            let ui_rt_codex: canban_ui::chats::state::AcpRuntimesState =
+                serde_json::from_value(rt_list_codex)?;
+            let pre_codex_task =
+                canban_ui::chats::state::resolve_ui_session_config(None, None, &ui_rt_codex);
+            let codex_desktop_pill =
+                canban_ui::chats::state::format_session_pill_label(&pre_codex_task, &ui_rt_codex);
+            let codex_mobile_pill = canban_ui::mobile::chats::format_thread_acp_label(
+                &pre_codex_task.agent,
+                None,
+                None,
+                None,
+                &ui_rt_codex,
+            );
+            ensure!(
+                pre_codex_task.agent == "codex"
+                    && pre_codex_task.display_model.as_deref() == Some("gpt-5.4")
+                    && pre_codex_task.configured_effort.as_deref() == Some("xhigh")
+                    && codex_desktop_pill == "codex · gpt-5.4 · XHigh"
+                    && codex_mobile_pill == "codex · GPT-5.4 · XHigh",
+                "Codex runtime default UI mismatch: resolved={pre_codex_task:?} desktop={codex_desktop_pill:?} mobile={codex_mobile_pill:?}"
+            );
+            let codex_o4_override = canban_ui::chats::state::resolve_ui_session_config_from_layers(
+                canban_types::SessionConfigLayer {
+                    agent: Some("codex"),
+                    model: Some("o4-mini"),
+                    ..Default::default()
+                },
+                None,
+                &ui_rt_codex,
+            );
+            let codex_o4_pill = canban_ui::chats::state::format_session_pill_label(
+                &codex_o4_override,
+                &ui_rt_codex,
+            );
+            ensure!(
+                codex_o4_override.configured_effort.is_none()
+                    && codex_o4_pill == "codex · o4-mini · Low",
+                "Overriding codex model to o4-mini must NOT leak gpt-5.4 runtime default effort 'xhigh': resolved={codex_o4_override:?} pill={codex_o4_pill:?}"
+            );
+
+            // 5) Pure `parse_agy_settings_defaults` parser matrix.
+            let parsed_orch = canban_runtimes::parse_agy_settings_defaults(
+                r#"{
+                    "model": "Orchestrator (Neon)",
+                    "orchestrator": {
+                        "planner": "Gemini Neon (Medium)",
+                        "executor": "Gemini Helium (High)"
+                    }
+                }"#,
+                &[],
+            );
+            ensure!(
+                parsed_orch.model.as_deref() == Some("orchestrator")
+                    && parsed_orch.effort.is_none()
+                    && parsed_orch.orchestrator
+                        == Some(canban_types::OrchestratorConfig {
+                            planner_model: Some("gemini-4-neon".to_owned()),
+                            planner_effort: Some("medium".to_owned()),
+                            worker_model: Some("gemini-helium".to_owned()),
+                            worker_effort: Some("high".to_owned()),
+                        }),
+                "parse_agy_settings_defaults orchestrator parse mismatch: {parsed_orch:?}"
+            );
+            let parsed_legacy_single = canban_runtimes::parse_agy_settings_defaults(
+                r#"{
+                    "model": "Gemini 4 Neon (Medium)",
+                    "orchestrator": {
+                        "planner": "Gemini 4 Neon (Medium)"
+                    }
+                }"#,
+                &[],
+            );
+            ensure!(
+                parsed_legacy_single.model.as_deref() == Some("gemini-4-neon")
+                    && parsed_legacy_single.effort.as_deref() == Some("medium")
+                    && parsed_legacy_single.orchestrator.is_none(),
+                "parse_agy_settings_defaults legacy single model must normalize without leaking stale orchestrator: {parsed_legacy_single:?}"
+            );
+            let parsed_unknown = canban_runtimes::parse_agy_settings_defaults(
+                r#"{ "model": "Nonexistent Future Model 999" }"#,
+                &[],
+            );
+            ensure!(
+                parsed_unknown.model.is_none()
+                    && parsed_unknown.effort.is_none()
+                    && parsed_unknown.orchestrator.is_none(),
+                "parse_agy_settings_defaults must safely return empty for unknown model: {parsed_unknown:?}"
+            );
+
+            // Restore default runtime and clear runtime defaults before final quiesce.
+            let _ = world.client_call(
+                "acp.runtimes.set_default",
+                json!({ "host_id": TARGET_HOST, "agent": "agy" }),
+                None,
+            )?;
+            let _ = world.client_call(
+                "config.agents.save",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "op": "set_profile_options",
+                    "id": "agy",
+                    "model": Value::Null,
+                    "effort": Value::Null,
+                    "orchestrator": Value::Null,
+                }),
+                None,
+            )?;
+            let _ = world.client_call(
+                "config.agents.save",
+                json!({
+                    "host_id": TARGET_HOST,
+                    "op": "set_profile_options",
+                    "id": "codex",
+                    "model": Value::Null,
+                    "effort": Value::Null,
+                }),
+                None,
+            )?;
+            world.hit("acp.runtime_defaults_unified_session_verified");
+        }
 
         // Restore default SimAcpTransport on target host before final quiesce.
         world.server(TARGET_HOST).unwrap().set_acp_transport(acp);

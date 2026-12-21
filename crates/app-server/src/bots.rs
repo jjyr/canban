@@ -753,17 +753,28 @@ impl AppServer {
         } else {
             serde_json::to_value(&*active)?
         };
+        let sync_default_agent = active
+            .runtimes
+            .iter()
+            .any(|p| p.id == next_agent && p.enabled && !p.is_identity());
         if let Some(obj) = raw.as_object_mut() {
             obj.insert("default_acp_agent".to_owned(), json!(&next_agent));
+            if sync_default_agent {
+                obj.insert("default_agent".to_owned(), json!(&next_agent));
+            }
         }
         canban_context::atomic_with_durability(
             &path,
             &serde_json::to_vec_pretty(&raw)?,
             self.fs_durability,
         )?;
-        active.default_acp_agent = Some(next_agent);
+        active.default_acp_agent = Some(next_agent.clone());
+        if sync_default_agent {
+            active.default_agent = next_agent;
+        }
         drop(active);
         self.emit("configuration", None);
+        self.emit("acp_runtimes", None);
         Ok(())
     }
 
@@ -1135,6 +1146,7 @@ impl AppServer {
         spawn_bg_if_empty: bool,
     ) -> Value {
         let empty_env = std::collections::BTreeMap::new();
+        let cfg = self.config();
         let default_agent = self.default_acp_agent();
         let cached_caps = self.acp_agent_capabilities();
         let catalog = canban_runtimes::builtin_catalog();
@@ -1198,6 +1210,9 @@ impl AppServer {
                 };
                 let caps =
                     caps.map(|c| canban_acp::normalize_capabilities_for_backend(acp_backend, &c));
+                let rt_defaults = self.resolve_runtime_defaults(&cfg, acp_backend, None);
+                let (default_model, default_effort, default_orchestrator) =
+                    normalize_runtime_defaults_for_caps(acp_backend, rt_defaults, caps.as_ref());
                 let mut entry = json!({
                     "id": id,
                     "name": label,
@@ -1208,6 +1223,9 @@ impl AppServer {
                     "supports_orchestrator": kind == canban_runtimes::AcpBackendKind::Agy,
                     "orchestration_caps": kind.orchestration_caps(),
                     "capabilities": caps,
+                    "default_model": default_model,
+                    "default_effort": default_effort,
+                    "default_orchestrator": default_orchestrator,
                 });
                 if let Some(err) = probe_errors.get(id) {
                     entry["probe_error"] = json!(err);
@@ -1277,4 +1295,78 @@ fn codex_models_from_disk_or_catalog(
         })
         .collect();
     (models, from_disk)
+}
+
+fn normalize_runtime_defaults_for_caps(
+    backend: canban_acp::AcpBackendKind,
+    defaults: canban_runtimes::RuntimeDefaults,
+    caps: Option<&canban_acp::AcpAgentCapabilities>,
+) -> (
+    Option<String>,
+    Option<String>,
+    Option<canban_bots::OrchestratorConfig>,
+) {
+    let raw_model = defaults
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut effort = defaults
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    if let Some(ref m) = raw_model
+        && backend == canban_acp::AcpBackendKind::Agy
+        && canban_bots::is_orchestrator_model_id(m)
+    {
+        let orch = defaults
+            .orchestrator
+            .and_then(canban_bots::OrchestratorConfig::into_non_empty)
+            .or_else(|| canban_bots::legacy_agy_orchestrator_preset(m));
+        return (
+            Some(canban_bots::ORCHESTRATOR_MODEL_ID.to_owned()),
+            None,
+            orch,
+        );
+    }
+
+    let model = raw_model.map(|m| {
+        if let Some((base, suffix_eff)) = canban_runtimes::split_agy_effort_suffix(&m)
+            && caps.is_some_and(|c| c.models.iter().any(|opt| opt.id.eq_ignore_ascii_case(base)))
+        {
+            if effort.is_none() {
+                effort = Some(suffix_eff.to_owned());
+            }
+            base.to_owned()
+        } else {
+            m
+        }
+    });
+
+    if let (Some(mid), Some(c)) = (model.as_deref(), caps)
+        && let Some(matched) = c.models.iter().find(|opt| opt.id.eq_ignore_ascii_case(mid))
+    {
+        if matched.supported_efforts.is_empty() {
+            effort = None;
+        } else if let Some(ref eff) = effort {
+            let ok = matched
+                .supported_efforts
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case(eff))
+                || (eff.eq_ignore_ascii_case("xhigh")
+                    && matched
+                        .supported_efforts
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case("max")));
+            if !ok {
+                effort = None;
+            }
+        }
+    }
+
+    (model, effort, None)
 }

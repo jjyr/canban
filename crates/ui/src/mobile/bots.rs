@@ -465,7 +465,13 @@ pub(crate) fn build_bots_list_with_host_runtimes(
                 host_name,
                 host_offline,
                 acp_agent: default_agent.clone(),
-                acp_label: default_agent,
+                acp_label: chat_state::format_acp_pill_label(
+                    default_agent,
+                    None,
+                    None,
+                    None,
+                    host_rt,
+                ),
                 badges,
                 needs_you,
                 unread: primary_thread.map(|t| t.unread_count).unwrap_or(0),
@@ -1072,31 +1078,6 @@ pub(crate) fn runtime_supports_orchestrator(rt_state: &AcpRuntimesState, agent: 
         .is_some_and(|r| r.supports_orchestrator)
 }
 
-pub(crate) fn effective_model_for_agent<'a>(
-    rt_state: &'a AcpRuntimesState,
-    agent: &str,
-    model: Option<&'a str>,
-) -> Option<&'a str> {
-    model.map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
-        rt_state
-            .runtime(agent)
-            .and_then(|r| r.capabilities.as_ref())
-            .and_then(|c| c.current_model_id.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    })
-}
-
-pub(crate) fn is_orchestrator_mode(
-    rt_state: &AcpRuntimesState,
-    agent: &str,
-    model: Option<&str>,
-) -> bool {
-    runtime_supports_orchestrator(rt_state, agent)
-        && effective_model_for_agent(rt_state, agent, model)
-            .is_some_and(chat_state::is_any_orchestrator_model_id)
-}
-
 /// Returns `(canonical_value, display_label)` effort options supported by `(agent, model)`,
 /// reusing the canonical desktop/settings `supported_efforts_for_acp_model` logic while
 /// preserving `"Max"` display labels for `-max`-only models over canonical `"xhigh"` values.
@@ -1428,7 +1409,16 @@ pub(crate) fn model_effort_or_orchestrator_section(
         let raw_rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
         let rt_state = effective_acp_runtimes(&raw_rt);
         let model_opt = (!cur_model.trim().is_empty()).then_some(cur_model.trim());
-        is_orchestrator_mode(&rt_state, &cur_agent, model_opt)
+        chat_state::resolve_ui_session_config_from_layers(
+            canban_types::SessionConfigLayer {
+                agent: Some(&cur_agent),
+                model: model_opt,
+                ..Default::default()
+            },
+            None,
+            &rt_state,
+        )
+        .is_orchestrator
     });
 
     let effort_lbl = if use_section_headers {
@@ -1831,15 +1821,33 @@ fn searchable_model_dropdown_inner(
     });
 
     let default_label_memo = computed(move || {
-        let Some(is_planner) = orch_role else {
-            return "Default".to_owned();
-        };
         let cur_host = target_host.get();
         let cur_agent = selected_agent.get();
         let raw_rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
         let rt_state = effective_acp_runtimes(&raw_rt);
-        let def_id = chat_state::default_orchestrator_role_model(is_planner);
-        let disp = chat_state::acp_model_display_name(rt_state.runtime(&cur_agent), def_id);
+        let rt = rt_state.runtime(&cur_agent);
+        let Some(is_planner) = orch_role else {
+            return rt
+                .and_then(|r| r.effective_default_model())
+                .map(|dm| chat_state::acp_model_display_name(rt, dm))
+                .filter(|s| !s.is_empty())
+                .map(|disp| format!("Default ({disp})"))
+                .unwrap_or_else(|| "Default".to_owned());
+        };
+        let rt_orch = rt.and_then(|r| r.effective_default_orchestrator());
+        let def_id = rt_orch
+            .as_ref()
+            .and_then(|o| {
+                if is_planner {
+                    o.planner_model.as_deref()
+                } else {
+                    o.worker_model.as_deref()
+                }
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| chat_state::default_orchestrator_role_model(is_planner));
+        let disp = chat_state::acp_model_display_name(rt, def_id);
         format!("Default ({disp})")
     });
 
@@ -2407,7 +2415,17 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
         let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &target_host_id);
         let rt_state = effective_acp_runtimes(&raw_rt);
         let mdl_opt = (!mdl.is_empty()).then_some(mdl.as_str());
-        if is_orchestrator_mode(&rt_state, &agent, mdl_opt) {
+        if chat_state::resolve_ui_session_config_from_layers(
+            canban_types::SessionConfigLayer {
+                agent: Some(&agent),
+                model: mdl_opt,
+                ..Default::default()
+            },
+            None,
+            &rt_state,
+        )
+        .is_orchestrator
+        {
             if let Some(cfg) = build_orchestrator_config(
                 &rt_state,
                 &agent,
@@ -2969,7 +2987,16 @@ pub(crate) fn bot_settings_sheet_body(
         let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &bot_host_save);
         let rt_state = effective_acp_runtimes(&raw_rt);
         let mdl_opt = (!mdl.is_empty()).then_some(mdl.as_str());
-        let is_orch = is_orchestrator_mode(&rt_state, &agent, mdl_opt);
+        let is_orch = chat_state::resolve_ui_session_config_from_layers(
+            canban_types::SessionConfigLayer {
+                agent: Some(&agent),
+                model: mdl_opt,
+                ..Default::default()
+            },
+            None,
+            &rt_state,
+        )
+        .is_orchestrator;
         let effort_val = if is_orch {
             None
         } else {

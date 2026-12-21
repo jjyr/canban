@@ -1,7 +1,7 @@
 //! Chat thread/message RPCs (`chat.*`) and atomic CAS PendingAction RPCs (`action.*`).
 
 use super::*;
-use crate::acp_runtime::AcpTurnRequest;
+use crate::acp_runtime::SessionTurnRequest;
 use canban_acp::AcpContentBlock;
 use canban_bots::{
     ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind, EmbedField,
@@ -849,7 +849,7 @@ impl AppServer {
                         } else {
                             saved_msg.preview_text(4000).unwrap_or_default()
                         };
-                        let fallback_turn_req = AcpTurnRequest {
+                        let fallback_turn_req = SessionTurnRequest {
                             thread_id: thread_id.clone(),
                             prompt_text: fallback_prompt_text,
                             prompt_blocks: prompt_blocks.clone(),
@@ -1218,7 +1218,7 @@ impl AppServer {
                                     ThreadOwner::Resource(_) => None,
                                 })
                         };
-                    let turn_req = AcpTurnRequest {
+                    let turn_req = SessionTurnRequest {
                         thread_id: thread_id.clone(),
                         prompt_text,
                         prompt_blocks: prompt_blocks.clone(),

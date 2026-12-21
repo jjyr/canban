@@ -1765,7 +1765,7 @@ fn read_jsonl_tail_bounded_readonly(
     Ok(Some(text))
 }
 
-fn resolve_default_app_data_root() -> Option<PathBuf> {
+pub(crate) fn resolve_default_app_data_root() -> Option<PathBuf> {
     if let Ok(raw) = std::env::var("ANTIGRAVITY_CLI_HOME") {
         let trimmed = raw.trim();
         if !trimmed.is_empty() {

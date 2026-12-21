@@ -1025,24 +1025,25 @@ impl AppServer {
                 tag: Some(format!("schedule:{sched_id}")),
             });
             if let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade)
-                && let Err(err) = server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
-                    thread_id,
-                    prompt_text,
-                    prompt_blocks: Vec::new(),
-                    bot_id: Some(bot_id),
-                    profile_id: None,
-                    cwd: None,
-                    source_trust: canban_bots::SourceTrust::TrustedOwner,
-                    force_new_context: false,
-                    extra_system_prompt: None,
-                    workflow_run_id: None,
-                    workflow_step_key: None,
-                    workflow_visit: None,
-                    card_id: None,
-                    merge_batch_id: None,
-                    trigger_message_id: Some(saved_msg.id.clone()),
-                    client_request_key: saved_msg.client_request_key.clone(),
-                })
+                && let Err(err) =
+                    server_arc.spawn_session_turn(crate::acp_runtime::SessionTurnRequest {
+                        thread_id,
+                        prompt_text,
+                        prompt_blocks: Vec::new(),
+                        bot_id: Some(bot_id),
+                        profile_id: None,
+                        cwd: None,
+                        source_trust: canban_bots::SourceTrust::TrustedOwner,
+                        force_new_context: false,
+                        extra_system_prompt: None,
+                        workflow_run_id: None,
+                        workflow_step_key: None,
+                        workflow_visit: None,
+                        card_id: None,
+                        merge_batch_id: None,
+                        trigger_message_id: Some(saved_msg.id.clone()),
+                        client_request_key: saved_msg.client_request_key.clone(),
+                    })
             {
                 let fail_now = self.now_ms();
                 let _ = self.store.lock().unwrap().write(|db| {
@@ -1139,7 +1140,7 @@ impl AppServer {
         let mut assistant_message_id: Option<String> = None;
         let mut spawn_err: Option<anyhow::Error> = None;
         if let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
-            match server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
+            match server_arc.spawn_session_turn(crate::acp_runtime::SessionTurnRequest {
                 thread_id: thread_id.clone(),
                 prompt_text,
                 prompt_blocks: Vec::new(),

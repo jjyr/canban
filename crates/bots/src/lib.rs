@@ -2,10 +2,12 @@ pub use canban_chat::*;
 
 mod channel_dto;
 mod routing;
+mod session_config;
 mod slug;
 
 pub use channel_dto::*;
 pub use routing::*;
+pub use session_config::*;
 pub use slug::*;
 
 use serde::{Deserialize, Serialize};

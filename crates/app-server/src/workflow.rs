@@ -1100,7 +1100,7 @@ impl AppServer {
             let spawn_res = if let Some(err) = prep_err {
                 Err(err)
             } else {
-                server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
+                server_arc.spawn_session_turn(crate::acp_runtime::SessionTurnRequest {
                     thread_id: item.thread_id.clone(),
                     prompt_text: item.prompt_text,
                     prompt_blocks: Vec::new(),

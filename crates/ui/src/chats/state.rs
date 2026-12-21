@@ -4,10 +4,11 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
     AcpSessionState, AppEvent, Bot, BotCommandInfo, BotScope, ChatContentPart, ChatDeltaPatch,
     ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
-    GLOBAL_PROJECT_ID, HostConnectionState, HostSummary, MAIN_BOT_ID, MAIN_THREAD_ID,
-    ORCHESTRATOR_MODEL_ID, OrchestratorConfig, PendingAction, PendingActionStatus,
-    PermissionPreset, Project, ResourceRef, RuntimeConfig, Snapshot, ThreadOwner, bot_thread_id,
-    is_global_project_id, is_orchestrator_model_id,
+    GLOBAL_PROJECT_ID, HandshakeFallback, HostConnectionState, HostSummary, MAIN_BOT_ID,
+    MAIN_THREAD_ID, ORCHESTRATOR_MODEL_ID, OrchestratorConfig, PendingAction, PendingActionStatus,
+    PermissionPreset, Project, ResolvedSessionConfig, ResourceRef, RuntimeConfig,
+    SessionConfigLayer, Snapshot, ThreadOwner, bot_thread_id, is_global_project_id,
+    is_orchestrator_model_id, resolve_session_agent, resolve_session_config,
 };
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,12 @@ pub struct AcpRuntimeEntry {
     #[serde(default)]
     pub capabilities: Option<AcpRuntimeCapabilities>,
     #[serde(default)]
+    pub default_model: Option<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub default_orchestrator: Option<OrchestratorConfig>,
+    #[serde(default)]
     pub probe_error: Option<String>,
 }
 
@@ -82,6 +89,67 @@ impl AcpRuntimeEntry {
     pub fn effective_orchestration_caps(&self) -> canban_runtimes::RuntimeOrchestrationCaps {
         self.orchestration_caps
             .unwrap_or_else(|| canban_runtimes::RuntimeOrchestrationCaps::for_catalog_id(&self.id))
+    }
+
+    /// Runtime-configured default model (`config.runtimes` / CLI adapter), falling back to
+    /// handshake `capabilities.current_model_id`.
+    pub fn effective_default_model(&self) -> Option<&str> {
+        self.default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                self.capabilities
+                    .as_ref()
+                    .and_then(|c| c.current_model_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+    }
+
+    /// Runtime-configured default Orchestrator config when this runtime supports orchestrator
+    /// and its effective default model is an orchestrator model.
+    pub fn effective_default_orchestrator(&self) -> Option<OrchestratorConfig> {
+        if !self.supports_orchestrator
+            || !self
+                .effective_default_model()
+                .is_some_and(is_any_orchestrator_model_id)
+        {
+            return None;
+        }
+        self.default_orchestrator
+            .as_ref()
+            .and_then(|o| o.clone().into_non_empty())
+    }
+
+    pub fn as_default_layer(&self) -> SessionConfigLayer<'_> {
+        SessionConfigLayer {
+            agent: Some(self.id.as_str()),
+            model: self
+                .default_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            effort: self
+                .default_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            orchestrator: self.default_orchestrator.as_ref(),
+        }
+    }
+
+    pub fn handshake_fallback(&self) -> HandshakeFallback<'_> {
+        HandshakeFallback {
+            current_model_id: self
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.current_model_id.as_deref()),
+            current_effort: self
+                .capabilities
+                .as_ref()
+                .and_then(|c| c.current_effort.as_deref()),
+        }
     }
 }
 
@@ -196,6 +264,9 @@ impl AcpRuntimesState {
                         supports_image: true,
                         supports_load: true,
                     }),
+                    default_model: None,
+                    default_effort: None,
+                    default_orchestrator: None,
                     probe_error: None,
                 },
                 AcpRuntimeEntry {
@@ -229,6 +300,9 @@ impl AcpRuntimesState {
                         supports_image: true,
                         supports_load: true,
                     }),
+                    default_model: None,
+                    default_effort: None,
+                    default_orchestrator: None,
                     probe_error: None,
                 },
                 AcpRuntimeEntry {
@@ -243,6 +317,9 @@ impl AcpRuntimesState {
                         canban_runtimes::RuntimeOrchestrationCaps::for_catalog_id("pi"),
                     ),
                     capabilities: None,
+                    default_model: None,
+                    default_effort: None,
+                    default_orchestrator: None,
                     probe_error: None,
                 },
             ],
@@ -2377,12 +2454,7 @@ pub fn supported_efforts_for_acp_model(
     let effective = selected_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            caps.current_model_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+        .or_else(|| rt.effective_default_model());
     let Some(mid) = effective else {
         return Vec::new();
     };
@@ -2418,9 +2490,11 @@ pub(crate) fn is_effort_supported(supported: &[String], effort: Option<&str>) ->
 /// Precedence:
 /// 1. Explicit / inherited effort parameter
 /// 2. Legacy suffixed effort extracted from `effective_model`
-/// 3. Runtime `caps.current_effort` (only when effective model matches `caps.current_model_id`)
-/// 4. Matched model's `default_effort`
-/// 5. Fallback when the effective model supports efforts: `"medium"` if supported, else first supported tier
+/// 3. Runtime-configured `rt.default_effort` (only when effective model matches `rt.default_model`,
+///    or `rt.default_model` is unset and effective model matches `caps.current_model_id`)
+/// 4. Runtime `caps.current_effort` (only when effective model matches `caps.current_model_id`)
+/// 5. Matched model's `default_effort`
+/// 6. Fallback when the effective model supports efforts: `"medium"` if supported, else first supported tier
 ///
 /// Returns `None` for Orchestrator mode and for models that do not support reasoning effort
 /// when no explicit/inferred effort is supplied.
@@ -2433,11 +2507,7 @@ pub fn resolve_effective_display_effort(
     let raw_model = effective_model
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            caps.and_then(|c| c.current_model_id.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        });
+        .or_else(|| rt.and_then(AcpRuntimeEntry::effective_default_model));
     if rt.is_some_and(|r| r.supports_orchestrator)
         && raw_model.is_some_and(is_any_orchestrator_model_id)
     {
@@ -2463,6 +2533,37 @@ pub fn resolve_effective_display_effort(
     let caps = rt.capabilities.as_ref()?;
     let collapsed = collapse_acp_model_options(&caps.models);
     let norm_effective = raw_model.map(|m| normalize_selected_model_id(m, &collapsed));
+
+    // Layer 3 / 3.5: runtime-configured `default_effort` (only when model matches runtime default).
+    if let (Some(eff_id), Some(rt_eff)) = (
+        norm_effective,
+        rt.default_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        let model_matches_rt_default = match rt
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(def_m) => {
+                eff_id.eq_ignore_ascii_case(normalize_selected_model_id(def_m, &collapsed))
+            }
+            None => caps
+                .current_model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none_or(|cur| {
+                    eff_id.eq_ignore_ascii_case(normalize_selected_model_id(cur, &collapsed))
+                }),
+        };
+        if model_matches_rt_default && is_effort_supported(&supported, Some(rt_eff)) {
+            return Some(rt_eff.to_owned());
+        }
+    }
 
     if let (Some(eff_id), Some(cur_raw)) = (
         norm_effective,
@@ -2517,15 +2618,133 @@ pub fn resolve_effective_display_effort(
     supported.into_iter().next()
 }
 
-pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
-    let agent = bot_effective_acp_agent(bot, runtimes);
-    format_acp_pill_label(
-        agent,
-        bot.model.clone(),
-        bot.reasoning_effort.clone(),
-        bot.orchestrator.clone(),
-        runtimes,
+/// Unified UI session configuration resolver backed by `canban_types::resolve_session_config`.
+/// Used across Desktop Chats, Desktop Bot Drawer, Mobile Chats, Mobile Task Cards, and Mobile Bots.
+pub fn resolve_ui_session_config_from_layers(
+    thread: SessionConfigLayer<'_>,
+    bot: Option<SessionConfigLayer<'_>>,
+    runtimes: &AcpRuntimesState,
+) -> ResolvedSessionConfig {
+    let default_agent = if runtimes.default_acp_agent.trim().is_empty() {
+        "agy"
+    } else {
+        runtimes.default_acp_agent.trim()
+    };
+    let (agent, _, _) = resolve_session_agent(
+        thread.agent,
+        bot.is_some(),
+        bot.as_ref().and_then(|b| b.agent),
+        default_agent,
+    );
+    let rt = runtimes.runtime(&agent);
+    let supports_orch = rt.is_some_and(|r| r.supports_orchestrator);
+    let rt_layer = rt
+        .map(AcpRuntimeEntry::as_default_layer)
+        .unwrap_or_default();
+    let handshake = rt
+        .map(AcpRuntimeEntry::handshake_fallback)
+        .unwrap_or_default();
+    let raw_models = rt
+        .and_then(|r| r.capabilities.as_ref())
+        .map(|c| c.models.as_slice())
+        .unwrap_or(&[]);
+    resolve_session_config(
+        thread,
+        bot,
+        rt_layer,
+        default_agent,
+        supports_orch,
+        handshake,
+        |model_id| {
+            extract_collapsed_model_effort(model_id, raw_models).map(|(_, eff)| eff.to_owned())
+        },
     )
+}
+
+/// Resolves the canonical session configuration for any `(thread?, bot?, runtimes)` triple
+/// (Conversations, Bot chats, pre-message/active Task threads).
+pub fn resolve_ui_session_config(
+    thread: Option<&ChatThreadSummary>,
+    bot: Option<&Bot>,
+    runtimes: &AcpRuntimesState,
+) -> ResolvedSessionConfig {
+    let thread_layer = thread
+        .map(SessionConfigLayer::from_thread_summary)
+        .unwrap_or_default();
+    let bot_layer = bot.map(|b| {
+        let mut layer = SessionConfigLayer::from_bot(b);
+        if layer.agent.is_none() {
+            let pid = b.profile_id.trim();
+            if !pid.is_empty() && runtimes.runtime(pid).is_some() {
+                layer.agent = Some(pid);
+            }
+        }
+        layer
+    });
+    resolve_ui_session_config_from_layers(thread_layer, bot_layer, runtimes)
+}
+
+/// Formats the bottom-left session pill label directly from a [`ResolvedSessionConfig`].
+pub fn format_session_pill_label(
+    resolved: &ResolvedSessionConfig,
+    runtimes: &AcpRuntimesState,
+) -> String {
+    let rt = runtimes.runtime(&resolved.agent);
+    if resolved.is_orchestrator {
+        return format!(
+            "{} · {}",
+            resolved.agent,
+            acp_orchestrator_pill_summary(resolved.effective_orchestrator.as_ref(), rt)
+        );
+    }
+    let raw_models = rt
+        .and_then(|r| r.capabilities.as_ref())
+        .map(|c| c.models.as_slice())
+        .unwrap_or(&[]);
+    let model_label =
+        resolved.display_model.as_deref().map(|m| {
+            match extract_collapsed_model_effort(m, raw_models) {
+                Some((base, _)) => base.to_owned(),
+                None => m.to_owned(),
+            }
+        });
+    let resolved_effort = resolve_effective_display_effort(
+        rt,
+        resolved.display_model.as_deref(),
+        resolved.configured_effort.as_deref(),
+    );
+    let mut parts = vec![resolved.agent.clone()];
+    if let Some(m) = model_label {
+        parts.push(m);
+    }
+    if let Some(eff) = reasoning_effort_short_label(resolved_effort.as_deref()) {
+        parts.push(eff.to_owned());
+    }
+    parts.join(" · ")
+}
+
+/// Formats the `Default (...)` model row label directly from a [`ResolvedSessionConfig`].
+pub fn format_session_default_model_label(
+    resolved: &ResolvedSessionConfig,
+    runtimes: &AcpRuntimesState,
+) -> String {
+    let rt = runtimes.runtime(&resolved.agent);
+    if let Some(raw_model) = resolved.bot_model.as_deref() {
+        let short_name = acp_model_display_name(rt, raw_model);
+        return format!("Default (Bot: {short_name})");
+    }
+    if let Some(default_model) = rt.and_then(AcpRuntimeEntry::effective_default_model) {
+        let display = acp_model_display_name(rt, default_model);
+        if !display.is_empty() {
+            return format!("Default ({display})");
+        }
+    }
+    "Default".to_owned()
+}
+
+pub fn bot_acp_pill_label(bot: &Bot, runtimes: &AcpRuntimesState) -> String {
+    let resolved = resolve_ui_session_config(None, Some(bot), runtimes);
+    format_session_pill_label(&resolved, runtimes)
 }
 
 /// Returns `false` only when the Bot's ACP runtime explicitly reports `supports_image == false`.
@@ -2548,67 +2767,7 @@ pub fn thread_effective_acp_agent(
     bot: Option<&Bot>,
     runtimes: &AcpRuntimesState,
 ) -> String {
-    if let Some(agent) = thread
-        .acp_agent
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return agent.to_owned();
-    }
-    if let Some(b) = bot {
-        return bot_effective_acp_agent(b, runtimes);
-    }
-    if !runtimes.default_acp_agent.trim().is_empty() {
-        return runtimes.default_acp_agent.clone();
-    }
-    "agy".to_owned()
-}
-
-fn thread_overrides_bot_agent(
-    thread: &ChatThreadSummary,
-    bot: Option<&Bot>,
-    runtimes: &AcpRuntimesState,
-) -> bool {
-    let Some(thread_agent) = thread
-        .acp_agent
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    let Some(b) = bot else {
-        return true;
-    };
-    let explicit_agent = b.acp_agent.trim();
-    let bot_agent = if !explicit_agent.is_empty() {
-        explicit_agent.to_owned()
-    } else if !b.profile_id.trim().is_empty() && runtimes.runtime(b.profile_id.trim()).is_some() {
-        b.profile_id.trim().to_owned()
-    } else {
-        bot_effective_acp_agent(b, runtimes)
-    };
-    !thread_agent.eq_ignore_ascii_case(bot_agent.trim())
-}
-
-fn thread_overrides_bot_model(thread: &ChatThreadSummary, bot: Option<&Bot>) -> bool {
-    let Some(thread_model) = thread
-        .acp_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    let bot_model = bot
-        .and_then(|b| b.model.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    match bot_model {
-        Some(bm) => !thread_model.eq_ignore_ascii_case(bm),
-        None => true,
-    }
+    resolve_ui_session_config(Some(thread), bot, runtimes).agent
 }
 
 pub fn thread_effective_acp_model(
@@ -2616,22 +2775,7 @@ pub fn thread_effective_acp_model(
     bot: Option<&Bot>,
     runtimes: &AcpRuntimesState,
 ) -> Option<String> {
-    thread
-        .acp_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            if thread_overrides_bot_agent(thread, bot, runtimes) {
-                None
-            } else {
-                bot.and_then(|b| b.model.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            }
-        })
+    resolve_ui_session_config(Some(thread), bot, runtimes).explicit_or_bot_model
 }
 
 pub fn thread_effective_reasoning_effort(
@@ -2639,24 +2783,7 @@ pub fn thread_effective_reasoning_effort(
     bot: Option<&Bot>,
     runtimes: &AcpRuntimesState,
 ) -> Option<String> {
-    thread
-        .reasoning_effort
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            if thread_overrides_bot_agent(thread, bot, runtimes)
-                || thread_overrides_bot_model(thread, bot)
-            {
-                None
-            } else {
-                bot.and_then(|b| b.reasoning_effort.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            }
-        })
+    resolve_ui_session_config(Some(thread), bot, runtimes).configured_effort
 }
 
 pub fn thread_effective_orchestrator(
@@ -2664,38 +2791,7 @@ pub fn thread_effective_orchestrator(
     bot: Option<&Bot>,
     runtimes: &AcpRuntimesState,
 ) -> Option<OrchestratorConfig> {
-    let thread_orch = thread
-        .orchestrator
-        .as_ref()
-        .and_then(|o| o.clone().into_non_empty());
-    let bot_orch = bot
-        .and_then(|b| b.orchestrator.as_ref())
-        .and_then(|o| o.clone().into_non_empty());
-    let switched_agent = thread_overrides_bot_agent(thread, bot, runtimes);
-    let non_orch_model_override = thread
-        .acp_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some_and(|m| !is_any_orchestrator_model_id(m));
-    match (thread_orch, bot_orch) {
-        (Some(child), Some(base)) => {
-            if switched_agent || non_orch_model_override {
-                Some(child)
-            } else {
-                child.merge_fallback(&base).into_non_empty()
-            }
-        }
-        (Some(child), None) => Some(child),
-        (None, Some(base)) => {
-            if switched_agent || non_orch_model_override {
-                None
-            } else {
-                Some(base)
-            }
-        }
-        (None, None) => None,
-    }
+    resolve_ui_session_config(Some(thread), bot, runtimes).effective_orchestrator
 }
 
 /// Inherited Bot reasoning effort for `thread` (present only when `thread` has not overridden
@@ -2706,28 +2802,7 @@ pub fn thread_inherited_bot_effort(
     bot: Option<&Bot>,
     runtimes: &AcpRuntimesState,
 ) -> Option<String> {
-    if thread_overrides_bot_agent(thread, bot, runtimes) || thread_overrides_bot_model(thread, bot)
-    {
-        return None;
-    }
-    if let Some(eff) = bot
-        .and_then(|b| b.reasoning_effort.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(eff.to_owned());
-    }
-    let bot_model = bot
-        .and_then(|b| b.model.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let agent = thread_effective_acp_agent(thread, bot, runtimes);
-    let raw_models = runtimes
-        .runtime(&agent)
-        .and_then(|r| r.capabilities.as_ref())
-        .map(|c| c.models.as_slice())
-        .unwrap_or(&[]);
-    extract_collapsed_model_effort(bot_model, raw_models).map(|(_, eff)| eff.to_owned())
+    resolve_ui_session_config(Some(thread), bot, runtimes).inherited_bot_effort
 }
 
 /// Label for the `Default` effort segment in the desktop composer Effort picker:
@@ -2759,63 +2834,22 @@ pub fn thread_default_effort_button_label(
     }
 }
 
-/// Inherited Bot orchestrator config for `thread` (present only when `thread` has not overridden
-/// the Bot's engine or picked a non-orchestrator model).
-pub(crate) fn thread_inherited_bot_orchestrator(
-    thread: &ChatThreadSummary,
-    bot: Option<&Bot>,
-    runtimes: &AcpRuntimesState,
-) -> Option<OrchestratorConfig> {
-    if thread_overrides_bot_agent(thread, bot, runtimes) {
-        return None;
-    }
-    let non_orch_model_override = thread
-        .acp_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some_and(|m| !is_any_orchestrator_model_id(m));
-    if non_orch_model_override {
-        return None;
-    }
-    bot.and_then(|b| b.orchestrator.as_ref())
-        .and_then(|o| o.clone().into_non_empty())
-}
-
 /// Label for the `Default` model option in the per-thread quick model switcher:
 /// returns `"Default (Bot: <model>)"` when the Bot defines an explicit default model on
-/// the same engine, `"Default (<model>)"` when the active runtime exposes `current_model_id`,
+/// the same engine, `"Default (<model>)"` when the active runtime exposes a default/current model,
 /// otherwise `"Default"`.
 pub fn thread_bot_default_model_label(
     active_agent: &str,
     bot: Option<&Bot>,
     runtimes: &AcpRuntimesState,
 ) -> String {
-    let rt = runtimes.runtime(active_agent);
-    let bot_explicit_model = bot.and_then(|b| {
-        let bot_agent = bot_effective_acp_agent(b, runtimes);
-        if active_agent.trim().eq_ignore_ascii_case(bot_agent.trim()) {
-            b.model.as_deref().map(str::trim).filter(|s| !s.is_empty())
-        } else {
-            None
-        }
-    });
-    if let Some(raw_model) = bot_explicit_model {
-        let short_name = acp_model_display_name(rt, raw_model);
-        return format!("Default (Bot: {short_name})");
-    }
-    if let Some(current_model) = rt
-        .and_then(|r| r.capabilities.as_ref())
-        .and_then(|c| c.current_model_id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let display = acp_model_display_name(rt, current_model);
-        if !display.is_empty() {
-            return format!("Default ({display})");
-        }
-    }
-    "Default".to_owned()
+    let thread_layer = SessionConfigLayer {
+        agent: Some(active_agent),
+        ..Default::default()
+    };
+    let bot_layer = bot.map(SessionConfigLayer::from_bot);
+    let resolved = resolve_ui_session_config_from_layers(thread_layer, bot_layer, runtimes);
+    format_session_default_model_label(&resolved, runtimes)
 }
 
 pub fn format_acp_pill_label(
@@ -2825,47 +2859,14 @@ pub fn format_acp_pill_label(
     orchestrator: Option<OrchestratorConfig>,
     runtimes: &AcpRuntimesState,
 ) -> String {
-    let rt = runtimes.runtime(&agent);
-    let caps = rt.and_then(|r| r.capabilities.as_ref());
-    let raw_model = explicit_model
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            caps.and_then(|c| c.current_model_id.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
-    if rt.is_some_and(|r| r.supports_orchestrator)
-        && raw_model
-            .as_deref()
-            .is_some_and(is_any_orchestrator_model_id)
-    {
-        return format!(
-            "{agent} · {}",
-            acp_orchestrator_pill_summary(orchestrator.as_ref(), rt)
-        );
-    }
-    let raw_models = caps.map(|c| c.models.as_slice()).unwrap_or(&[]);
-    let model_label =
-        raw_model
-            .as_deref()
-            .map(|m| match extract_collapsed_model_effort(m, raw_models) {
-                Some((base, _)) => base.to_owned(),
-                None => m.to_owned(),
-            });
-    let resolved_effort =
-        resolve_effective_display_effort(rt, raw_model.as_deref(), effort.as_deref());
-    let mut parts = vec![agent];
-    if let Some(m) = model_label {
-        parts.push(m);
-    }
-    if let Some(eff) = reasoning_effort_short_label(resolved_effort.as_deref()) {
-        parts.push(eff.to_owned());
-    }
-    parts.join(" · ")
+    let thread_layer = SessionConfigLayer {
+        agent: Some(agent.as_str()),
+        model: explicit_model.as_deref(),
+        effort: effort.as_deref(),
+        orchestrator: orchestrator.as_ref(),
+    };
+    let resolved = resolve_ui_session_config_from_layers(thread_layer, None, runtimes);
+    format_session_pill_label(&resolved, runtimes)
 }
 
 pub fn effective_acp_agent_for_thread(
@@ -2875,16 +2876,7 @@ pub fn effective_acp_agent_for_thread(
 ) -> String {
     let thread = snapshot.chat_threads.iter().find(|t| t.id == thread_id);
     let bot = bot_for_thread(snapshot, thread_id);
-    if let Some(t) = thread {
-        return thread_effective_acp_agent(t, bot.as_ref(), runtimes);
-    }
-    if let Some(b) = bot.as_ref() {
-        return bot_effective_acp_agent(b, runtimes);
-    }
-    if !runtimes.default_acp_agent.trim().is_empty() {
-        return runtimes.default_acp_agent.clone();
-    }
-    "agy".to_owned()
+    resolve_ui_session_config(thread, bot.as_ref(), runtimes).agent
 }
 
 pub fn thread_acp_pill_label(
@@ -2892,11 +2884,8 @@ pub fn thread_acp_pill_label(
     bot: Option<&Bot>,
     runtimes: &AcpRuntimesState,
 ) -> String {
-    let agent = thread_effective_acp_agent(thread, bot, runtimes);
-    let model = thread_effective_acp_model(thread, bot, runtimes);
-    let effort = thread_effective_reasoning_effort(thread, bot, runtimes);
-    let orchestrator = thread_effective_orchestrator(thread, bot, runtimes);
-    format_acp_pill_label(agent, model, effort, orchestrator, runtimes)
+    let resolved = resolve_ui_session_config(Some(thread), bot, runtimes);
+    format_session_pill_label(&resolved, runtimes)
 }
 
 pub fn thread_supports_image(

@@ -4,6 +4,8 @@ pub use acp::{
     AcpBackendKind, AcpRuntimeConfig, acp_args_for_backend, acp_backend_for_catalog_id,
     acp_backend_for_runtime, acp_binary_for_backend, resolve_acp_runtime_config,
 };
+pub mod agy_settings;
+pub use agy_settings::{RuntimeDefaults, parse_agy_settings_defaults, read_cli_runtime_defaults};
 pub mod agy_swarm;
 pub use agy_swarm::{
     AgyBoardParseResult, AgyMemberRaw, AgyMembersParseResult, AgyPlanParseResult, AgySwarmMeta,

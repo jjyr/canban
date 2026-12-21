@@ -7,7 +7,7 @@ use crate::presenter::Ui;
 use canban_types::{
     ActionCard, ActionCardOption, ChannelPlatform, ChatContentPart, ChatMessage, ChatMessageStatus,
     ChatSenderKind, ExternalChannelMeta, GLOBAL_PROJECT_ID, OrchestratorConfig, PendingAction,
-    PendingActionStatus, RichEmbed,
+    PendingActionStatus, ResolvedSessionConfig, RichEmbed,
 };
 use canban_ui_kit::{markdown::MarkdownInput, tokens::*, *};
 use nsh_core::prelude::*;
@@ -21,14 +21,7 @@ const GROUP_WINDOW_MS: u64 = 300_000;
 struct ComposerModelPicker {
     host_id: String,
     thread_id: String,
-    acp_agent: String,
-    explicit_thread_model: Option<String>,
-    explicit_thread_effort: Option<String>,
-    inherited_bot_effort: Option<String>,
-    effective_model: Option<String>,
-    explicit_thread_orchestrator: Option<OrchestratorConfig>,
-    inherited_bot_orchestrator: Option<OrchestratorConfig>,
-    bot_default_model: Option<String>,
+    session: ResolvedSessionConfig,
     bot_default_label: String,
     pill_label: String,
 }
@@ -281,122 +274,17 @@ fn build_composer_model_picker(ui: Ui) -> Option<ComposerModelPicker> {
             return None;
         }
 
-        let (
-            resolved_thread_id,
-            acp_agent,
-            explicit_thread_model,
-            explicit_thread_effort,
-            inherited_bot_effort,
-            effective_model,
-            explicit_thread_orchestrator,
-            inherited_bot_orchestrator,
-            pill_label,
-        ) = if let Some(t) = thread {
-            let agent = state::thread_effective_acp_agent(t, bot.as_ref(), &runtimes);
-            let explicit_model = t
-                .acp_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let explicit_effort = t
-                .reasoning_effort
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let inherited_effort = state::thread_inherited_bot_effort(t, bot.as_ref(), &runtimes);
-            let model = state::thread_effective_acp_model(t, bot.as_ref(), &runtimes);
-            let explicit_orch = t
-                .orchestrator
-                .clone()
-                .and_then(OrchestratorConfig::into_non_empty);
-            let inherited_orch =
-                state::thread_inherited_bot_orchestrator(t, bot.as_ref(), &runtimes);
-            let label = state::thread_acp_pill_label(t, bot.as_ref(), &runtimes);
-            (
-                t.id.clone(),
-                agent,
-                explicit_model,
-                explicit_effort,
-                inherited_effort,
-                model,
-                explicit_orch,
-                inherited_orch,
-                label,
-            )
-        } else if let Some(b) = &bot {
-            let agent = state::bot_effective_acp_agent(b, &runtimes);
-            let model = b
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let inherited_effort = b
-                .reasoning_effort
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            let inherited_orch = b
-                .orchestrator
-                .clone()
-                .and_then(OrchestratorConfig::into_non_empty);
-            let label = state::bot_acp_pill_label(b, &runtimes);
-            (
-                thread_id.clone(),
-                agent,
-                None,
-                None,
-                inherited_effort,
-                model,
-                None,
-                inherited_orch,
-                label,
-            )
-        } else {
-            let agent = state::effective_acp_agent_for_thread(snap, &thread_id, &runtimes);
-            let label = state::format_acp_pill_label(agent.clone(), None, None, None, &runtimes);
-            (
-                thread_id.clone(),
-                agent,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-                label,
-            )
-        };
-
-        let bot_default_model = bot.as_ref().and_then(|b| {
-            let bot_agent = state::bot_effective_acp_agent(b, &runtimes);
-            if acp_agent.trim().eq_ignore_ascii_case(bot_agent.trim()) {
-                b.model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            } else {
-                None
-            }
-        });
-        let bot_default_label =
-            state::thread_bot_default_model_label(&acp_agent, bot.as_ref(), &runtimes);
+        let resolved_thread_id = thread
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| thread_id.clone());
+        let session = state::resolve_ui_session_config(thread, bot.as_ref(), &runtimes);
+        let pill_label = state::format_session_pill_label(&session, &runtimes);
+        let bot_default_label = state::format_session_default_model_label(&session, &runtimes);
 
         Some(ComposerModelPicker {
             host_id,
             thread_id: resolved_thread_id,
-            acp_agent,
-            explicit_thread_model,
-            explicit_thread_effort,
-            inherited_bot_effort,
-            effective_model,
-            explicit_thread_orchestrator,
-            inherited_bot_orchestrator,
-            bot_default_model,
+            session,
             bot_default_label,
             pill_label,
         })
@@ -530,8 +418,11 @@ fn acp_runtime_dropdown_pill(
         .gap_1p5()
         .min_w(px(0.))
         .child(dynamic(move || {
-            let agent_id =
-                picker.with(|p| p.as_ref().map(|m| m.acp_agent.clone()).unwrap_or_default());
+            let agent_id = picker.with(|p| {
+                p.as_ref()
+                    .map(|m| m.session.agent.clone())
+                    .unwrap_or_default()
+            });
             icon_tinted(acp_runtime_icon(&agent_id), MUTED)
                 .w(px(12.5))
                 .h(px(12.5))
@@ -617,7 +508,7 @@ fn acp_runtime_popover_body(
             AcpRuntimesState::fallback_preview()
         };
         rt_state
-            .runtime(&p.acp_agent)
+            .runtime(&p.session.agent)
             .is_some_and(|r| !state::acp_model_options_for_runtime(r).is_empty())
     });
 
@@ -656,7 +547,7 @@ fn acp_runtime_popover_body(
                 .items_center()
                 .gap_1();
             for rt in entries {
-                let is_sel = rt.id.eq_ignore_ascii_case(&p.acp_agent);
+                let is_sel = rt.id.eq_ignore_ascii_case(&p.session.agent);
                 let tid = p.thread_id.clone();
                 let rid = rt.id.clone();
                 let short_id = rt.id.clone();
@@ -830,7 +721,7 @@ fn acp_runtime_popover_body(
             } else {
                 AcpRuntimesState::fallback_preview()
             };
-            let active_runtime = rt_state.runtime(&p.acp_agent);
+            let active_runtime = rt_state.runtime(&p.session.agent);
             let supports_orch = active_runtime.is_some_and(|r| r.supports_orchestrator);
             let models_list = active_runtime
                 .map(state::acp_model_options_for_runtime)
@@ -841,9 +732,10 @@ fn acp_runtime_popover_body(
             let default_matches = q.is_empty()
                 || default_label.to_ascii_lowercase().contains(&q)
                 || "default".contains(&q);
-            let is_default_model = p.explicit_thread_model.is_none();
+            let is_default_model = p.session.thread_model.is_none();
             let current_explicit = p
-                .explicit_thread_model
+                .session
+                .thread_model
                 .as_deref()
                 .map(|raw| normalize_selected_model_id(raw, &models_list).to_owned())
                 .unwrap_or_default();
@@ -851,13 +743,10 @@ fn acp_runtime_popover_body(
             let mut rows = view().w_full().px_1p5().pb_1p5().gap_0p5();
             if default_matches {
                 let tid_def = p.thread_id.clone();
-                let eff_default_model = p.bot_default_model.as_deref().or_else(|| {
-                    active_runtime
-                        .and_then(|r| r.capabilities.as_ref())
-                        .and_then(|c| c.current_model_id.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                });
+                let eff_default_model =
+                    p.session.bot_model.as_deref().or_else(|| {
+                        active_runtime.and_then(AcpRuntimeEntry::effective_default_model)
+                    });
                 let keep_open_for_default = (supports_orch
                     && eff_default_model.is_some_and(state::is_any_orchestrator_model_id))
                     || active_runtime.is_some_and(|rt| {
@@ -950,23 +839,18 @@ fn acp_runtime_popover_body(
             } else {
                 AcpRuntimesState::fallback_preview()
             };
-            let active_runtime = rt_state.runtime(&p.acp_agent).cloned();
+            let active_runtime = rt_state.runtime(&p.session.agent).cloned();
             let supports_orch = active_runtime
                 .as_ref()
                 .is_some_and(|r| r.supports_orchestrator);
             let caps = active_runtime
                 .as_ref()
                 .and_then(|r| r.capabilities.as_ref());
-            let effective_model = p
-                .effective_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    caps.and_then(|c| c.current_model_id.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                });
+            let effective_model = p.session.display_model.as_deref().or_else(|| {
+                active_runtime
+                    .as_ref()
+                    .and_then(AcpRuntimeEntry::effective_default_model)
+            });
             let is_orchestrator_mode =
                 supports_orch && effective_model.is_some_and(state::is_any_orchestrator_model_id);
 
@@ -991,13 +875,13 @@ fn acp_runtime_popover_body(
                             move || {
                                 picker.with(|p| {
                                     p.as_ref()
-                                        .and_then(|m| m.explicit_thread_orchestrator.clone())
+                                        .and_then(|m| m.session.thread_orchestrator.clone())
                                 })
                             },
                             move || {
                                 picker.with(|p| {
                                     p.as_ref()
-                                        .and_then(|m| m.inherited_bot_orchestrator.clone())
+                                        .and_then(|m| m.session.inherited_bot_orchestrator.clone())
                                 })
                             },
                             Some(sub_menu_open),
@@ -1008,18 +892,18 @@ fn acp_runtime_popover_body(
                         .into_element();
                 }
             } else if let Some(rt) = active_runtime.as_ref() {
-                let supported_efforts =
-                    supported_efforts_for_acp_model(rt, p.effective_model.as_deref());
+                let supported_efforts = supported_efforts_for_acp_model(rt, effective_model);
                 if !supported_efforts.is_empty() {
                     let mut explicit_effort = p
-                        .explicit_thread_effort
+                        .session
+                        .thread_effort
                         .as_deref()
                         .map(str::trim)
                         .map(str::to_ascii_lowercase)
                         .unwrap_or_default();
                     if explicit_effort.is_empty()
                         && let Some(c) = caps
-                        && let Some(raw_model) = p.explicit_thread_model.as_deref()
+                        && let Some(raw_model) = p.session.thread_model.as_deref()
                         && let Some((_, eff)) = extract_collapsed_model_effort(raw_model, &c.models)
                     {
                         explicit_effort = eff.to_owned();
@@ -1030,10 +914,10 @@ fn acp_runtime_popover_body(
                     let default_eff_label = state::thread_default_effort_button_label(
                         Some(rt),
                         effective_model,
-                        p.inherited_bot_effort.as_deref(),
+                        p.session.inherited_bot_effort.as_deref(),
                         &supported_efforts,
                     );
-                    let has_explicit_effort = p.explicit_thread_effort.is_some();
+                    let has_explicit_effort = p.session.thread_effort.is_some();
                     let tid = p.thread_id.clone();
                     let mut row = view().flex_row().flex_wrap().items_center().gap_1();
                     {
@@ -6889,6 +6773,13 @@ pub(super) fn acp_model_combobox(
         if collapsed.is_empty() {
             return view().into_element();
         }
+        let default_row_label = rt_entry
+            .effective_default_model()
+            .map(|dm| acp_model_display_name(Some(rt_entry), dm))
+            .filter(|s| !s.is_empty())
+            .map(|disp| format!("Default ({disp})"))
+            .unwrap_or_else(|| "Default".to_owned());
+        let default_trigger_label = default_row_label.clone();
         let models_for_trigger = collapsed.clone();
         let models_for_list = collapsed;
 
@@ -6922,7 +6813,7 @@ pub(super) fn acp_model_combobox(
                             let cur = selected_model();
                             let trimmed = cur.as_deref().map(str::trim).unwrap_or("");
                             if trimmed.is_empty() {
-                                "Default".to_owned()
+                                default_trigger_label.clone()
                             } else {
                                 let normalized =
                                     normalize_selected_model_id(trimmed, &models_for_trigger);
@@ -6955,6 +6846,7 @@ pub(super) fn acp_model_combobox(
                 move || dropdown_open.get(),
                 move || {
                     let models = models_for_list.clone();
+                    let def_row_lbl = default_row_label.clone();
                     view()
                         .pt_1()
                         .pb_1()
@@ -6987,14 +6879,20 @@ pub(super) fn acp_model_combobox(
                             )
                             .to_owned();
                             let mut list = view().gap_0p5();
-                            if q.is_empty() || "default".contains(&q) {
+                            if q.is_empty()
+                                || "default".contains(&q)
+                                || def_row_lbl.to_ascii_lowercase().contains(&q)
+                            {
                                 let is_def = cur.is_empty();
-                                list =
-                                    list.child(dropdown_option_row("Default", is_def, move || {
+                                list = list.child(dropdown_option_row(
+                                    def_row_lbl.clone(),
+                                    is_def,
+                                    move || {
                                         on_select_model(None);
                                         search_query.set(String::new());
                                         dropdown_open.set(false);
-                                    }));
+                                    },
+                                ));
                             }
                             let mut matched = 0usize;
                             for opt in &models {
@@ -7104,7 +7002,25 @@ fn acp_orchestrator_role_row(
     on_select_model: impl Fn(Option<String>) + Clone + 'static,
     on_select_effort: impl Fn(Option<String>) + Clone + 'static,
 ) -> AnyElement {
-    let default_model_id = default_orchestrator_role_model(is_planner);
+    let rt_default_orch = rt.effective_default_orchestrator();
+    let rt_role_default_model = rt_default_orch.as_ref().and_then(|o| {
+        if is_planner {
+            o.planner_model.as_deref()
+        } else {
+            o.worker_model.as_deref()
+        }
+    });
+    let rt_role_default_effort = rt_default_orch.as_ref().and_then(|o| {
+        if is_planner {
+            o.planner_effort.as_deref()
+        } else {
+            o.worker_effort.as_deref()
+        }
+    });
+    let default_model_id = rt_role_default_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_orchestrator_role_model(is_planner));
     let default_model_label = acp_model_display_name(Some(&rt), default_model_id);
     let norm_explicit_model = explicit_model
         .as_deref()
@@ -7220,7 +7136,16 @@ fn acp_orchestrator_role_row(
         } else {
             None
         };
-        let default_eff = default_effort_for_acp_model(&rt, active_model);
+        let default_eff = rt_role_default_effort
+            .filter(|_| {
+                norm_explicit_model.is_none()
+                    || norm_explicit_model
+                        .as_deref()
+                        .is_some_and(|m| m.eq_ignore_ascii_case(default_model_id))
+            })
+            .filter(|e| is_effort_supported(&role_efforts, Some(e)))
+            .map(str::to_ascii_lowercase)
+            .or_else(|| default_effort_for_acp_model(&rt, active_model));
         let eff_btn_label = match (
             valid_exp_e.as_deref(),
             valid_inh_e.as_deref(),

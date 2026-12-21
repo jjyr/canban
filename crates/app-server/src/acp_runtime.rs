@@ -59,9 +59,9 @@ pub struct ReconcileReport {
     pub superseded_permissions: usize,
 }
 
-/// Parameters describing an ACP prompt turn to execute on a `ChatThread`.
+/// Parameters describing a session prompt turn to execute on a `ChatThread`.
 #[derive(Clone, Debug)]
-pub struct AcpTurnRequest {
+pub struct SessionTurnRequest {
     pub thread_id: String,
     pub prompt_text: String,
     pub prompt_blocks: Vec<AcpContentBlock>,
@@ -123,98 +123,12 @@ fn resolve_effective_mode(
     resolve_backend_mode(backend_kind, exec_mode, available_modes)
 }
 
-fn thread_overrides_bot_backend(
-    thread: &ChatThread,
-    bot_opt: Option<&Bot>,
-    backend_kind: AcpBackendKind,
-    default_acp_agent: &str,
-    config: &Config,
-) -> bool {
-    let Some(bot) = bot_opt else {
-        return false;
-    };
-    let bot_raw = {
-        let a = bot.acp_agent.trim();
-        if !a.is_empty() {
-            a
-        } else {
-            let p = bot.profile_id.trim();
-            if canban_types::is_legacy_role_id(p) {
-                ""
-            } else {
-                p
-            }
-        }
-    };
-    let effective_bot_agent = if bot_raw.is_empty() {
-        default_acp_agent.to_owned()
-    } else {
-        crate::bots::normalize_acp_agent_from_input(bot_raw, config)
-            .unwrap_or_else(|| bot_raw.to_owned())
-    };
-    if let Some(bot_bk) = normalize_backend_kind(&effective_bot_agent) {
-        return bot_bk != backend_kind;
+fn map_acp_to_profile_backend(kind: AcpBackendKind) -> canban_runtimes::AcpBackendKind {
+    match kind {
+        AcpBackendKind::Agy => canban_runtimes::AcpBackendKind::Agy,
+        AcpBackendKind::Codex => canban_runtimes::AcpBackendKind::Codex,
+        AcpBackendKind::Pi => canban_runtimes::AcpBackendKind::Pi,
     }
-    thread
-        .acp_agent
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some_and(|ta| !ta.eq_ignore_ascii_case(&effective_bot_agent))
-}
-
-fn resolve_effective_reasoning_effort(
-    thread: &ChatThread,
-    bot_opt: Option<&Bot>,
-    inherit_bot_model_settings: bool,
-) -> Option<String> {
-    thread
-        .reasoning_effort
-        .as_deref()
-        .and_then(normalize_reasoning_effort)
-        .or_else(|| {
-            if inherit_bot_model_settings {
-                bot_opt
-                    .and_then(|b| b.reasoning_effort.as_deref())
-                    .and_then(normalize_reasoning_effort)
-            } else {
-                None
-            }
-        })
-        .map(str::to_owned)
-}
-
-fn resolve_effective_orchestrator(
-    thread: &ChatThread,
-    bot_opt: Option<&Bot>,
-    raw_desired_model: Option<&str>,
-    inherit_bot_model_settings: bool,
-) -> Option<canban_bots::OrchestratorConfig> {
-    if !raw_desired_model.is_some_and(canban_bots::is_orchestrator_model_id) {
-        return None;
-    }
-    let mut base = canban_bots::OrchestratorConfig::default();
-    if inherit_bot_model_settings && let Some(bot) = bot_opt {
-        if let Some(ref bot_orch) = bot.orchestrator {
-            base = bot_orch.merge_fallback(&base);
-        } else if let Some(preset) = bot
-            .model
-            .as_deref()
-            .and_then(canban_bots::legacy_agy_orchestrator_preset)
-        {
-            base = preset.merge_fallback(&base);
-        }
-    }
-    if let Some(ref thread_orch) = thread.orchestrator {
-        base = thread_orch.merge_fallback(&base);
-    } else if let Some(preset) = thread
-        .acp_model
-        .as_deref()
-        .and_then(canban_bots::legacy_agy_orchestrator_preset)
-    {
-        base = preset.merge_fallback(&base);
-    }
-    base.into_non_empty()
 }
 
 fn clamp_desired_effort(
@@ -3569,38 +3483,220 @@ impl AppServer {
         self.home.to_string_lossy().into_owned()
     }
 
-    /// Spawns or drives an ACP prompt turn asynchronously on the server's Tokio runtime.
+    /// Resolves runtime-level default `(model, effort, orchestrator)` from Canban's
+    /// `config.runtimes[backend]` (Layer 3), falling back on real hosts (`allow_system_fs`) to
+    /// the pluggable CLI settings adapter (Layer 3.5, e.g. `agy` `settings.json`).
+    pub(crate) fn resolve_runtime_defaults(
+        &self,
+        config: &Config,
+        backend_kind: AcpBackendKind,
+        profile: Option<&RuntimeConfig>,
+    ) -> canban_runtimes::RuntimeDefaults {
+        let profile_owned;
+        let resolved_prof = match profile {
+            Some(p) => Some(p),
+            None => {
+                profile_owned = config
+                    .runtimes
+                    .iter()
+                    .find(|p| p.id.eq_ignore_ascii_case(backend_kind.as_str()) && !p.is_identity())
+                    .cloned();
+                profile_owned.as_ref()
+            }
+        };
+
+        let prof_model = resolved_prof
+            .and_then(|p| p.model.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let prof_effort = resolved_prof
+            .and_then(|p| p.effort.as_deref())
+            .and_then(normalize_reasoning_effort)
+            .map(str::to_owned);
+        let prof_orch = resolved_prof.and_then(RuntimeConfig::effective_orchestrator);
+
+        if let Some(ref m) = prof_model {
+            if backend_kind == AcpBackendKind::Agy && canban_bots::is_orchestrator_model_id(m) {
+                let orchestrator =
+                    prof_orch.or_else(|| canban_bots::legacy_agy_orchestrator_preset(m));
+                return canban_runtimes::RuntimeDefaults {
+                    model: Some(canban_bots::ORCHESTRATOR_MODEL_ID.to_owned()),
+                    effort: None,
+                    orchestrator,
+                };
+            }
+            return canban_runtimes::RuntimeDefaults {
+                model: Some(m.clone()),
+                effort: prof_effort,
+                orchestrator: None,
+            };
+        }
+
+        let allow_system_fs =
+            self.exec_runner.is_system() && !self.acp_runtime.is_custom_transport();
+        if allow_system_fs {
+            let mut cli_models: Vec<canban_runtimes::ModelOption> = Vec::new();
+            if backend_kind == AcpBackendKind::Agy {
+                if let Some(caps) = self.acp_runtime.cached_capabilities(backend_kind.as_str()) {
+                    let norm =
+                        canban_acp::normalize_capabilities_for_backend(AcpBackendKind::Agy, &caps);
+                    cli_models = norm
+                        .models
+                        .into_iter()
+                        .map(|m| canban_runtimes::ModelOption {
+                            id: m.id,
+                            label: m.name,
+                            supported_efforts: Some(m.supported_efforts),
+                            default_effort: m.default_effort,
+                            effort_labels: m.effort_labels,
+                        })
+                        .collect();
+                }
+                let probed = self.probed_agy_models();
+                if !probed.is_empty() {
+                    cli_models = canban_runtimes::merge_agy_models(&cli_models, &probed);
+                }
+            }
+            let mut cli_defaults = canban_runtimes::read_cli_runtime_defaults(
+                map_acp_to_profile_backend(backend_kind),
+                None,
+                &cli_models,
+            );
+            if cli_defaults.model.is_some() {
+                let cli_is_orch = backend_kind == AcpBackendKind::Agy
+                    && cli_defaults
+                        .model
+                        .as_deref()
+                        .is_some_and(canban_bots::is_orchestrator_model_id);
+                if !cli_is_orch && let Some(pe) = prof_effort {
+                    cli_defaults.effort = Some(pe);
+                }
+                return cli_defaults;
+            }
+        }
+
+        canban_runtimes::RuntimeDefaults {
+            model: None,
+            effort: prof_effort,
+            orchestrator: None,
+        }
+    }
+
+    /// Single backend session configuration resolver unifying Conversation, Bot, Task, Workflow,
+    /// Schedule, Channel, and MergeBatch turns onto `canban_bots::resolve_session_config`.
+    fn resolve_session_target(
+        &self,
+        config: &Config,
+        thread: &ChatThread,
+        bot_opt: Option<&Bot>,
+        backend_kind: AcpBackendKind,
+        profile: Option<&RuntimeConfig>,
+        default_agent: &str,
+    ) -> canban_bots::ResolvedSessionConfig {
+        let runtime_defaults = self.resolve_runtime_defaults(config, backend_kind, profile);
+
+        let norm_bot_agent = bot_opt.map(|bot| {
+            let a = bot.acp_agent.trim();
+            let raw = if !a.is_empty() {
+                a
+            } else {
+                let p = bot.profile_id.trim();
+                if canban_types::is_legacy_role_id(p) {
+                    ""
+                } else {
+                    p
+                }
+            };
+            if raw.is_empty() {
+                default_agent.to_owned()
+            } else {
+                crate::bots::normalize_acp_agent_from_input(raw, config)
+                    .unwrap_or_else(|| raw.to_owned())
+            }
+        });
+        let norm_bot_backend = norm_bot_agent
+            .as_deref()
+            .and_then(normalize_backend_kind)
+            .map(|bk| bk.as_str().to_owned())
+            .or(norm_bot_agent);
+
+        let thread_layer = canban_bots::SessionConfigLayer {
+            agent: Some(backend_kind.as_str()),
+            model: thread
+                .acp_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            effort: thread
+                .reasoning_effort
+                .as_deref()
+                .and_then(normalize_reasoning_effort),
+            orchestrator: thread.orchestrator.as_ref(),
+        };
+        let bot_layer = bot_opt.map(|bot| canban_bots::SessionConfigLayer {
+            agent: norm_bot_backend.as_deref(),
+            model: bot
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            effort: bot
+                .reasoning_effort
+                .as_deref()
+                .and_then(normalize_reasoning_effort),
+            orchestrator: bot.orchestrator.as_ref(),
+        });
+        let runtime_layer = canban_bots::SessionConfigLayer {
+            agent: Some(backend_kind.as_str()),
+            model: runtime_defaults.model.as_deref(),
+            effort: runtime_defaults.effort.as_deref(),
+            orchestrator: runtime_defaults.orchestrator.as_ref(),
+        };
+
+        canban_bots::resolve_session_config(
+            thread_layer,
+            bot_layer,
+            runtime_layer,
+            default_agent,
+            backend_kind == AcpBackendKind::Agy,
+            canban_bots::HandshakeFallback::default(),
+            |_| None,
+        )
+    }
+
+    /// Spawns or drives a session prompt turn asynchronously on the server's Tokio runtime.
     ///
     /// Returns the created streaming assistant `ChatMessage` ID immediately after persisting
     /// the initial `streaming` row so callers can correlate deltas.
-    pub fn spawn_acp_turn(self: &Arc<Self>, req: AcpTurnRequest) -> Result<Option<String>> {
-        self.spawn_acp_turn_with_outbound_target(req, None)
+    pub fn spawn_session_turn(self: &Arc<Self>, req: SessionTurnRequest) -> Result<Option<String>> {
+        self.spawn_session_turn_with_outbound_target(req, None)
     }
 
-    pub(crate) fn spawn_acp_turn_with_outbound_target(
+    pub(crate) fn spawn_session_turn_with_outbound_target(
         self: &Arc<Self>,
-        req: AcpTurnRequest,
+        req: SessionTurnRequest,
         outbound_target: Option<crate::channels::OutboundReplyTarget>,
     ) -> Result<Option<String>> {
-        self.spawn_acp_turn_inner(req, None, Vec::new(), outbound_target)
+        self.spawn_session_turn_inner(req, None, Vec::new(), outbound_target)
     }
 
-    /// Spawns an ACP prompt turn asynchronously, optionally registering a [`DelegationWriteback`]
+    /// Spawns a session prompt turn asynchronously, optionally registering a [`DelegationWriteback`]
     /// hook and `delegation_chain` so the caller Bot's `Subagent` part is updated when the target
     /// turn finishes and nested delegations cannot form cycles.
-    pub(crate) fn spawn_acp_turn_with_delegation(
+    pub(crate) fn spawn_session_turn_with_delegation(
         self: &Arc<Self>,
-        req: AcpTurnRequest,
+        req: SessionTurnRequest,
         delegation: Option<DelegationWriteback>,
         delegation_chain: Vec<String>,
     ) -> Result<Option<String>> {
-        self.spawn_acp_turn_inner(req, delegation, delegation_chain, None)
+        self.spawn_session_turn_inner(req, delegation, delegation_chain, None)
     }
 
     pub(crate) fn spawn_prepared_acp_turn(
         self: &Arc<Self>,
         handle: tokio::runtime::Handle,
-        req: AcpTurnRequest,
+        req: SessionTurnRequest,
         prepared: PreparedAcpTurn,
         cancel: TurnCancelToken,
         delegation: Option<DelegationWriteback>,
@@ -3622,7 +3718,7 @@ impl AppServer {
     pub(crate) fn spawn_prepared_acp_turn_with_hooks(
         self: &Arc<Self>,
         handle: tokio::runtime::Handle,
-        req: AcpTurnRequest,
+        req: SessionTurnRequest,
         prepared: PreparedAcpTurn,
         cancel: TurnCancelToken,
         inherited_hooks: InheritedTurnHooks,
@@ -3754,9 +3850,9 @@ impl AppServer {
         assistant_msg_id
     }
 
-    fn spawn_acp_turn_inner(
+    fn spawn_session_turn_inner(
         self: &Arc<Self>,
-        req: AcpTurnRequest,
+        req: SessionTurnRequest,
         delegation: Option<DelegationWriteback>,
         delegation_chain: Vec<String>,
         outbound_target: Option<crate::channels::OutboundReplyTarget>,
@@ -3810,9 +3906,12 @@ impl AppServer {
         Ok(Some(assistant_msg_id))
     }
 
-    /// Runs an ACP prompt turn to completion directly on the caller's async task (useful in DST
+    /// Runs a session prompt turn to completion directly on the caller's async task (useful in DST
     /// and deterministic in-process verification).
-    pub async fn run_acp_turn(self: &Arc<Self>, req: AcpTurnRequest) -> Result<ChatMessage> {
+    pub async fn run_session_turn(
+        self: &Arc<Self>,
+        req: SessionTurnRequest,
+    ) -> Result<ChatMessage> {
         let canonical_tid = bots::canonical_thread_id(&req.thread_id).to_owned();
         let (
             assistant_msg_id,
@@ -3995,7 +4094,7 @@ impl AppServer {
         }
     }
 
-    fn prepare_acp_turn(&self, req: &AcpTurnRequest) -> Result<PreparedAcpTurn> {
+    fn prepare_acp_turn(&self, req: &SessionTurnRequest) -> Result<PreparedAcpTurn> {
         let config = self.config();
         let now_ms = self.now_ms();
         let canonical_tid = bots::canonical_thread_id(&req.thread_id);
@@ -4012,7 +4111,7 @@ impl AppServer {
         db: Db<'_>,
         config: &Config,
         now_ms: u64,
-        req: &AcpTurnRequest,
+        req: &SessionTurnRequest,
     ) -> Result<PreparedAcpTurn> {
         let canonical_tid = bots::canonical_thread_id(&req.thread_id);
         let thread = db
@@ -4323,7 +4422,7 @@ impl AppServer {
     #[allow(clippy::too_many_arguments)]
     async fn drive_acp_turn(
         self: &Arc<Self>,
-        req: AcpTurnRequest,
+        req: SessionTurnRequest,
         active_msg_id_cell: Arc<Mutex<String>>,
         acp_session_id: String,
         backend_kind: AcpBackendKind,
@@ -4417,44 +4516,18 @@ impl AppServer {
         let turn_bot_id = bot_opt.as_ref().map(|b| b.id.clone());
         let cfg = self.config();
         let default_agent = self.default_acp_agent();
-        let agent_overridden = thread_overrides_bot_backend(
+        let profile_for_defaults = self.resolve_acp_runtime(&cfg, &profile_id).ok();
+        let resolved_session = self.resolve_session_target(
+            &cfg,
             &thread,
             bot_opt.as_ref(),
             backend_kind,
+            profile_for_defaults.as_ref(),
             &default_agent,
-            &cfg,
         );
-        let thread_model = thread
-            .acp_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let bot_model = bot_opt
-            .as_ref()
-            .and_then(|b| b.model.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let raw_desired_model = thread_model
-            .or(if agent_overridden { None } else { bot_model })
-            .map(str::to_owned);
-        let thread_overrides_bot_model =
-            thread_model.is_some_and(|tm| !bot_model.is_some_and(|bm| bm.eq_ignore_ascii_case(tm)));
-        let inherit_bot_model_settings = !agent_overridden && !thread_overrides_bot_model;
-        let raw_desired_effort = resolve_effective_reasoning_effort(
-            &thread,
-            bot_opt.as_ref(),
-            inherit_bot_model_settings,
-        );
-        let effective_orchestrator = if backend_kind == AcpBackendKind::Agy {
-            resolve_effective_orchestrator(
-                &thread,
-                bot_opt.as_ref(),
-                raw_desired_model.as_deref(),
-                inherit_bot_model_settings,
-            )
-        } else {
-            None
-        };
+        let raw_desired_model = resolved_session.configured_model;
+        let raw_desired_effort = resolved_session.configured_effort;
+        let effective_orchestrator = resolved_session.effective_orchestrator;
         let cached_caps = self.acp_runtime.cached_capabilities(backend_kind.as_str());
         let cached_available_models = cached_caps
             .as_ref()
@@ -8568,40 +8641,19 @@ impl AppServer {
             .ok()?;
         let backend_kind =
             canban_runtimes::acp_backend_for_runtime(&profile).map(map_profile_backend)?;
-        let effective_orchestrator = if backend_kind == AcpBackendKind::Agy {
-            let agent_overridden = thread_overrides_bot_backend(
-                &thread,
-                bot_opt.as_ref(),
-                backend_kind,
-                &default_agent,
-                &config,
-            );
-            let thread_model = thread
-                .acp_model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let bot_model = bot_opt
-                .as_ref()
-                .and_then(|b| b.model.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let raw_desired_model = thread_model
-                .or(if agent_overridden { None } else { bot_model })
-                .map(str::to_owned);
-            let thread_overrides_bot_model = thread_model
-                .is_some_and(|tm| !bot_model.is_some_and(|bm| bm.eq_ignore_ascii_case(tm)));
-            let inherit_bot_model_settings = !agent_overridden && !thread_overrides_bot_model;
-            resolve_effective_orchestrator(
-                &thread,
-                bot_opt.as_ref(),
-                raw_desired_model.as_deref(),
-                inherit_bot_model_settings,
-            )
-        } else {
-            None
-        };
-        Some((backend_kind, profile.id, effective_orchestrator))
+        let resolved_session = self.resolve_session_target(
+            &config,
+            &thread,
+            bot_opt.as_ref(),
+            backend_kind,
+            Some(&profile),
+            &default_agent,
+        );
+        Some((
+            backend_kind,
+            profile.id,
+            resolved_session.effective_orchestrator,
+        ))
     }
 
     /// Attempts to claim a live `RunningPrompt` (or pipelined `SteeringNative`) session for native
@@ -8722,7 +8774,7 @@ impl AppServer {
         thread_id: String,
         claim: NativeSteerClaim,
         steer_params: AcpSessionSteerParams,
-        fallback_turn_req: AcpTurnRequest,
+        fallback_turn_req: SessionTurnRequest,
     ) {
         let server = Arc::clone(self);
         let handle_for_fallback = handle.clone();

@@ -2424,7 +2424,7 @@ impl AppServer {
         let mut assistant_message_id: Option<String> = None;
         let mut wakeup_error: Option<String> = None;
         if let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
-            let turn_req = crate::acp_runtime::AcpTurnRequest {
+            let turn_req = crate::acp_runtime::SessionTurnRequest {
                 thread_id: thread_id.clone(),
                 prompt_text: text.to_owned(),
                 prompt_blocks: Vec::new(),
@@ -2442,7 +2442,7 @@ impl AppServer {
                 trigger_message_id: Some(saved_msg.id.clone()),
                 client_request_key: saved_msg.client_request_key.clone(),
             };
-            match server_arc.spawn_acp_turn_with_delegation(
+            match server_arc.spawn_session_turn_with_delegation(
                 turn_req,
                 delegation_hook.clone(),
                 next_delegation_chain,

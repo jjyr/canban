@@ -22,9 +22,8 @@ use super::{
 use crate::chats::{
     commands as chat_commands,
     state::{
-        self as chat_state, AcpRuntimesState, ThreadMessagesState, bot_effective_acp_agent,
-        has_available_acp_runtime, is_main_bot, is_main_bot_id, is_main_thread_id,
-        strip_host_prefix,
+        self as chat_state, AcpRuntimesState, ThreadMessagesState, has_available_acp_runtime,
+        is_main_bot, is_main_bot_id, is_main_thread_id, strip_host_prefix,
     },
 };
 use crate::presenter::*;
@@ -32,8 +31,7 @@ use canban_types::{
     AcpSessionState, ActionCard, ActionCardOption, AppEvent, BotCommandInfo, ChatContentPart,
     ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
     ExternalChannelMeta, GLOBAL_PROJECT_ID, MAIN_BOT_ID, OrchestratorConfig, PendingAction,
-    PendingActionStatus, ResourceRef, RichEmbed, ThreadOwner, legacy_agy_orchestrator_preset,
-    next_chat_follow_state,
+    PendingActionStatus, ResourceRef, RichEmbed, ThreadOwner, next_chat_follow_state,
 };
 use canban_ui_kit::{pull_refresh_scroll, tokens::*, *};
 use nsh_base::nav_page;
@@ -2557,17 +2555,7 @@ struct ChatThreadViewModel {
     host_offline: bool,
     is_multi_host: bool,
     bot_id: Option<String>,
-    bot_acp_agent: String,
-    bot_model: Option<String>,
-    thread_acp_model: Option<String>,
-    bot_default_agent: Option<String>,
-    bot_default_model: Option<String>,
-    thread_reasoning_effort: Option<String>,
-    inherited_bot_effort: Option<String>,
-    reasoning_effort: Option<String>,
-    thread_orchestrator: Option<OrchestratorConfig>,
-    inherited_bot_orchestrator: Option<OrchestratorConfig>,
-    orchestrator: Option<OrchestratorConfig>,
+    session: canban_types::ResolvedSessionConfig,
     bot_enabled: bool,
     title: String,
     subtitle: Option<String>,
@@ -2657,23 +2645,40 @@ pub fn format_thread_acp_label(
     orchestrator: Option<&OrchestratorConfig>,
     runtimes: &AcpRuntimesState,
 ) -> String {
+    let resolved = chat_state::resolve_ui_session_config_from_layers(
+        canban_types::SessionConfigLayer {
+            agent: Some(agent),
+            model,
+            effort,
+            orchestrator,
+        },
+        None,
+        runtimes,
+    );
+    format_resolved_mobile_session_label(&resolved, runtimes)
+}
+
+fn format_resolved_mobile_session_label(
+    resolved: &canban_types::ResolvedSessionConfig,
+    runtimes: &AcpRuntimesState,
+) -> String {
+    let agent = resolved.agent.as_str();
     let rt = runtimes.runtime(agent);
-    let caps = rt.and_then(|r| r.capabilities.as_ref());
-    let eff_model = model.map(str::trim).filter(|s| !s.is_empty()).or_else(|| {
-        caps.and_then(|c| c.current_model_id.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    });
+    let eff_model = resolved.display_model.as_deref();
     let eff_is_orch = eff_model.is_some_and(chat_state::is_any_orchestrator_model_id)
         && (!runtimes.loaded || super::bots::runtime_supports_orchestrator(runtimes, agent));
     if eff_is_orch {
         return format!(
             "{agent} · {}",
-            chat_state::acp_orchestrator_pill_summary(orchestrator, rt)
+            chat_state::acp_orchestrator_pill_summary(resolved.effective_orchestrator.as_ref(), rt)
         );
     }
-    let (norm_model, norm_effort) =
-        super::bots::normalize_legacy_model_and_effort(eff_model, effort, runtimes, agent);
+    let (norm_model, norm_effort) = super::bots::normalize_legacy_model_and_effort(
+        eff_model,
+        resolved.configured_effort.as_deref(),
+        runtimes,
+        agent,
+    );
     let resolved_effort =
         chat_state::resolve_effective_display_effort(rt, eff_model, norm_effort.as_deref());
     let mut parts = vec![agent.to_owned()];
@@ -2845,111 +2850,10 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
                 })
                 .unwrap_or_else(|| "Chat".to_owned())
         };
-        let bot_default_agent = bot.map(|b| bot_effective_acp_agent(b, &runtimes));
-        let bot_default_model = bot
-            .and_then(|b| b.model.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let fallback_agent = bot_default_agent.clone().unwrap_or_else(|| {
-            if runtimes.default_acp_agent.trim().is_empty() {
-                "agy".to_owned()
-            } else {
-                runtimes.default_acp_agent.clone()
-            }
-        });
-        let thread_agent = thread
-            .and_then(|t| t.acp_agent.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let bot_acp_agent = thread_agent
-            .map(str::to_owned)
-            .unwrap_or_else(|| fallback_agent.clone());
-        let agent_overridden =
-            thread_agent.is_some_and(|ta| !ta.eq_ignore_ascii_case(&fallback_agent));
-        let thread_acp_model = thread
-            .and_then(|t| t.acp_model.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let bot_model = thread_acp_model.clone().or_else(|| {
-            if agent_overridden {
-                None
-            } else {
-                bot_default_model.clone()
-            }
-        });
-        let model_overridden = thread_acp_model.as_deref().is_some_and(|tm| {
-            bot_default_model
-                .as_deref()
-                .is_none_or(|bm| !tm.eq_ignore_ascii_case(bm))
-        });
-        let bot_default_effort = bot
-            .and_then(|b| b.reasoning_effort.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let thread_reasoning_effort = thread
-            .and_then(|t| t.reasoning_effort.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let inherited_bot_effort = if agent_overridden || model_overridden {
-            None
-        } else {
-            bot_default_effort.clone().or_else(|| {
-                let raw_model = bot_default_model.as_deref()?;
-                let raw_models = runtimes
-                    .runtime(&bot_acp_agent)
-                    .and_then(|r| r.capabilities.as_ref())
-                    .map(|c| c.models.as_slice())
-                    .unwrap_or(&[]);
-                chat_state::extract_collapsed_model_effort(raw_model, raw_models)
-                    .map(|(_, eff)| eff.to_owned())
-            })
-        };
-        let reasoning_effort = thread_reasoning_effort
-            .clone()
-            .or_else(|| inherited_bot_effort.clone());
-        let eff_is_orch = bot_model
-            .as_deref()
-            .is_some_and(chat_state::is_any_orchestrator_model_id)
-            && (!runtimes.loaded
-                || super::bots::runtime_supports_orchestrator(&runtimes, &bot_acp_agent));
-        let (thread_orchestrator, inherited_bot_orchestrator, orchestrator) = if eff_is_orch {
-            let thread_orch = thread
-                .and_then(|t| t.orchestrator.as_ref())
-                .and_then(|o| o.clone().into_non_empty());
-            let bot_orch = if agent_overridden {
-                None
-            } else {
-                bot.and_then(|b| b.orchestrator.as_ref())
-                    .and_then(|o| o.clone().into_non_empty())
-            };
-            let merged = match (&thread_orch, &bot_orch) {
-                (Some(t_orch), Some(b_orch)) => t_orch.merge_fallback(b_orch).into_non_empty(),
-                (Some(t_orch), None) => Some(t_orch.clone()),
-                (None, Some(b_orch)) => Some(b_orch.clone()),
-                (None, None) => None,
-            };
-            let effective = merged.or_else(|| {
-                bot_model
-                    .as_deref()
-                    .and_then(legacy_agy_orchestrator_preset)
-            });
-            (thread_orch, bot_orch, effective)
-        } else {
-            (None, None, None)
-        };
-        let acp_label = format_thread_acp_label(
-            &bot_acp_agent,
-            bot_model.as_deref(),
-            reasoning_effort.as_deref(),
-            orchestrator.as_ref(),
-            &runtimes,
-        );
+        let session = chat_state::resolve_ui_session_config(thread, bot, &runtimes);
+        let acp_label = format_resolved_mobile_session_label(&session, &runtimes);
         let supports_image = match runtimes
-            .runtime(&bot_acp_agent)
+            .runtime(&session.agent)
             .and_then(|r| r.capabilities.as_ref())
         {
             Some(caps) => caps.supports_image,
@@ -3035,17 +2939,7 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             host_offline,
             is_multi_host,
             bot_id: resolved_bot_id,
-            bot_acp_agent,
-            bot_model,
-            thread_acp_model,
-            bot_default_agent,
-            bot_default_model,
-            thread_reasoning_effort,
-            inherited_bot_effort,
-            reasoning_effort,
-            thread_orchestrator,
-            inherited_bot_orchestrator,
-            orchestrator,
+            session,
             bot_enabled,
             title,
             subtitle,
@@ -3178,26 +3072,6 @@ fn enqueue_mobile_thread_update(
     }
 }
 
-fn quick_picker_effective_model(
-    agent: &str,
-    explicit_model: &str,
-    bot_default_agent: Option<&str>,
-    bot_default_model: Option<&str>,
-) -> Option<String> {
-    let trimmed = explicit_model.trim();
-    if !trimmed.is_empty() {
-        return Some(trimmed.to_owned());
-    }
-    if bot_default_agent.is_some_and(|ba| ba.eq_ignore_ascii_case(agent)) {
-        bot_default_model
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    } else {
-        None
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn quick_picker_effort_row(
     ui: Ui,
@@ -3251,11 +3125,34 @@ fn quick_picker_effort_row(
                     let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
                     let rt = rt_state.runtime(&cur_agent)?;
                     let resolved = if label == "PLANNER EFFORT" || label == "WORKER EFFORT" {
+                        let is_planner = label == "PLANNER EFFORT";
                         let active_model = eff_model
                             .as_deref()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())?;
-                        chat_state::default_effort_for_acp_model(rt, active_model)
+                        let rt_orch = rt.effective_default_orchestrator();
+                        let rt_role_model = rt_orch.as_ref().and_then(|o| {
+                            if is_planner {
+                                o.planner_model.as_deref()
+                            } else {
+                                o.worker_model.as_deref()
+                            }
+                        });
+                        let rt_role_eff = rt_orch.as_ref().and_then(|o| {
+                            if is_planner {
+                                o.planner_effort.as_deref()
+                            } else {
+                                o.worker_effort.as_deref()
+                            }
+                        });
+                        let matches_rt_role = rt_role_model
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .is_none_or(|rm| rm.eq_ignore_ascii_case(active_model));
+                        rt_role_eff
+                            .filter(|_| matches_rt_role)
+                            .map(str::to_owned)
+                            .or_else(|| chat_state::default_effort_for_acp_model(rt, active_model))
                     } else {
                         let collapsed = rt
                             .capabilities
@@ -3414,8 +3311,21 @@ fn quick_picker_sub_model_dropdown(
             let disp = chat_state::acp_model_display_name(rt_state.runtime(&cur_agent), inh_id);
             format!("Default (Bot: {disp})")
         } else {
-            let def_id = chat_state::default_orchestrator_role_model(is_planner);
-            let disp = chat_state::acp_model_display_name(rt_state.runtime(&cur_agent), def_id);
+            let rt = rt_state.runtime(&cur_agent);
+            let rt_orch = rt.and_then(|r| r.effective_default_orchestrator());
+            let def_id = rt_orch
+                .as_ref()
+                .and_then(|o| {
+                    if is_planner {
+                        o.planner_model.as_deref()
+                    } else {
+                        o.worker_model.as_deref()
+                    }
+                })
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| chat_state::default_orchestrator_role_model(is_planner));
+            let disp = chat_state::acp_model_display_name(rt, def_id);
             format!("Default ({disp})")
         }
     });
@@ -3604,42 +3514,25 @@ fn quick_model_picker_sheet_body(
     let filter_query = signal(String::new());
 
     let host_memo = computed(move || model.with(|m| m.host_id.clone()));
-    let agent_memo = computed(move || model.with(|m| m.bot_acp_agent.clone()));
+    let agent_memo = computed(move || model.with(|m| m.session.agent.clone()));
 
     let explicit_model_memo = computed(move || {
         model.with(|m| {
             let raw_rt = chat_state::acp_runtimes_for_host(ui, &m.host_id);
             let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
             let (norm_explicit, _) = super::bots::normalize_legacy_model_and_effort(
-                m.thread_acp_model.as_deref(),
-                m.thread_reasoning_effort.as_deref(),
+                m.session.thread_model.as_deref(),
+                m.session.thread_effort.as_deref(),
                 &rt_state,
-                &m.bot_acp_agent,
+                &m.session.agent,
             );
             norm_explicit
         })
     });
 
-    let effective_model_memo = computed(move || {
-        let cur_explicit = explicit_model_memo.get();
-        model.with(|m| {
-            quick_picker_effective_model(
-                &m.bot_acp_agent,
-                &cur_explicit,
-                m.bot_default_agent.as_deref(),
-                m.bot_default_model.as_deref(),
-            )
-        })
-    });
+    let effective_model_memo = computed(move || model.with(|m| m.session.display_model.clone()));
 
-    let is_orch_memo = computed(move || {
-        let cur_host = host_memo.get();
-        let cur_agent = agent_memo.get();
-        let eff_model = effective_model_memo.get();
-        let raw_rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
-        let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
-        super::bots::is_orchestrator_mode(&rt_state, &cur_agent, eff_model.as_deref())
-    });
+    let is_orch_memo = computed(move || model.with(|m| m.session.is_orchestrator));
 
     let explicit_effort_memo = computed(move || {
         if is_orch_memo.get() {
@@ -3650,14 +3543,14 @@ fn quick_model_picker_sheet_body(
             let raw_rt = chat_state::acp_runtimes_for_host(ui, &m.host_id);
             let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
             let (_, inferred_effort) = super::bots::normalize_legacy_model_and_effort(
-                m.thread_acp_model.as_deref(),
-                m.thread_reasoning_effort.as_deref(),
+                m.session.thread_model.as_deref(),
+                m.session.thread_effort.as_deref(),
                 &rt_state,
-                &m.bot_acp_agent,
+                &m.session.agent,
             );
             super::bots::validated_effort_for_model(
                 &rt_state,
-                &m.bot_acp_agent,
+                &m.session.agent,
                 eff_model.as_deref(),
                 inferred_effort.as_deref(),
             )
@@ -3673,9 +3566,9 @@ fn quick_model_picker_sheet_body(
             let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
             super::bots::validated_effort_for_model(
                 &rt_state,
-                &m.bot_acp_agent,
+                &m.session.agent,
                 eff_model.as_deref(),
-                m.inherited_bot_effort.as_deref(),
+                m.session.inherited_bot_effort.as_deref(),
             )
         })
     });
@@ -3685,16 +3578,19 @@ fn quick_model_picker_sheet_body(
             let raw_rt = chat_state::acp_runtimes_for_host(ui, &m.host_id);
             let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
             let (pm, pe_raw) = super::bots::normalize_legacy_model_and_effort(
-                m.thread_orchestrator
+                m.session
+                    .thread_orchestrator
                     .as_ref()
                     .and_then(|o| o.planner_model.as_deref()),
-                m.thread_orchestrator
+                m.session
+                    .thread_orchestrator
                     .as_ref()
                     .and_then(|o| o.planner_effort.as_deref()),
                 &rt_state,
-                &m.bot_acp_agent,
+                &m.session.agent,
             );
             let inh_pm = m
+                .session
                 .inherited_bot_orchestrator
                 .as_ref()
                 .and_then(|o| o.planner_model.as_deref())
@@ -3703,22 +3599,25 @@ fn quick_model_picker_sheet_body(
             let pe_target = (!pm.is_empty()).then_some(pm.as_str()).or(inh_pm);
             let pe = super::bots::validated_effort_for_orchestrator_role(
                 &rt_state,
-                &m.bot_acp_agent,
+                &m.session.agent,
                 true,
                 pe_target,
                 pe_raw.as_deref(),
             );
             let (wm, we_raw) = super::bots::normalize_legacy_model_and_effort(
-                m.thread_orchestrator
+                m.session
+                    .thread_orchestrator
                     .as_ref()
                     .and_then(|o| o.worker_model.as_deref()),
-                m.thread_orchestrator
+                m.session
+                    .thread_orchestrator
                     .as_ref()
                     .and_then(|o| o.worker_effort.as_deref()),
                 &rt_state,
-                &m.bot_acp_agent,
+                &m.session.agent,
             );
             let inh_wm = m
+                .session
                 .inherited_bot_orchestrator
                 .as_ref()
                 .and_then(|o| o.worker_model.as_deref())
@@ -3727,7 +3626,7 @@ fn quick_model_picker_sheet_body(
             let we_target = (!wm.is_empty()).then_some(wm.as_str()).or(inh_wm);
             let we = super::bots::validated_effort_for_orchestrator_role(
                 &rt_state,
-                &m.bot_acp_agent,
+                &m.session.agent,
                 false,
                 we_target,
                 we_raw.as_deref(),
@@ -3740,37 +3639,41 @@ fn quick_model_picker_sheet_body(
             let raw_rt = chat_state::acp_runtimes_for_host(ui, &m.host_id);
             let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
             let (inh_pm, inh_pe_raw) = super::bots::normalize_legacy_model_and_effort(
-                m.inherited_bot_orchestrator
+                m.session
+                    .inherited_bot_orchestrator
                     .as_ref()
                     .and_then(|o| o.planner_model.as_deref()),
-                m.inherited_bot_orchestrator
+                m.session
+                    .inherited_bot_orchestrator
                     .as_ref()
                     .and_then(|o| o.planner_effort.as_deref()),
                 &rt_state,
-                &m.bot_acp_agent,
+                &m.session.agent,
             );
             let (inh_wm, inh_we_raw) = super::bots::normalize_legacy_model_and_effort(
-                m.inherited_bot_orchestrator
+                m.session
+                    .inherited_bot_orchestrator
                     .as_ref()
                     .and_then(|o| o.worker_model.as_deref()),
-                m.inherited_bot_orchestrator
+                m.session
+                    .inherited_bot_orchestrator
                     .as_ref()
                     .and_then(|o| o.worker_effort.as_deref()),
                 &rt_state,
-                &m.bot_acp_agent,
+                &m.session.agent,
             );
             let pm_opt = (!inh_pm.is_empty()).then_some(inh_pm);
             let wm_opt = (!inh_wm.is_empty()).then_some(inh_wm);
             let pe = super::bots::validated_effort_for_orchestrator_role(
                 &rt_state,
-                &m.bot_acp_agent,
+                &m.session.agent,
                 true,
                 pm_opt.as_deref(),
                 inh_pe_raw.as_deref(),
             );
             let we = super::bots::validated_effort_for_orchestrator_role(
                 &rt_state,
-                &m.bot_acp_agent,
+                &m.session.agent,
                 false,
                 wm_opt.as_deref(),
                 inh_we_raw.as_deref(),
@@ -3821,6 +3724,14 @@ fn quick_model_picker_sheet_body(
         if let Some(inh) = inh_planner_model_memo.get() {
             return Some(inh);
         }
+        if let Some(rt_pm) = model.with(|m| {
+            m.session
+                .runtime_default_orchestrator
+                .as_ref()
+                .and_then(|o| o.planner_model.clone())
+        }) {
+            return Some(rt_pm);
+        }
         Some(chat_state::default_orchestrator_role_model(true).to_owned())
     });
     let worker_eff_model_memo = computed(move || {
@@ -3832,12 +3743,20 @@ fn quick_model_picker_sheet_body(
         if let Some(inh) = inh_worker_model_memo.get() {
             return Some(inh);
         }
+        if let Some(rt_wm) = model.with(|m| {
+            m.session
+                .runtime_default_orchestrator
+                .as_ref()
+                .and_then(|o| o.worker_model.clone())
+        }) {
+            return Some(rt_wm);
+        }
         Some(chat_state::default_orchestrator_role_model(false).to_owned())
     });
 
     let select_engine: Rc<dyn Fn(String)> = Rc::new(move |rid: String| {
         let m = model.get_untracked();
-        if m.bot_acp_agent.eq_ignore_ascii_case(&rid) {
+        if m.session.agent.eq_ignore_ascii_case(&rid) {
             return;
         }
         let kind = InFlightMutationKind::ThreadSettingsUpdate {
@@ -3873,22 +3792,32 @@ fn quick_model_picker_sheet_body(
             .map(str::to_owned);
         let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &m.host_id);
         let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
-        let eff_model = quick_picker_effective_model(
-            &m.bot_acp_agent,
-            next_explicit.as_deref().unwrap_or(""),
-            m.bot_default_agent.as_deref(),
-            m.bot_default_model.as_deref(),
+        let next_session = chat_state::resolve_ui_session_config_from_layers(
+            canban_types::SessionConfigLayer {
+                agent: Some(&m.session.agent),
+                model: next_explicit.as_deref(),
+                ..Default::default()
+            },
+            m.session
+                .bot_agent
+                .as_deref()
+                .map(|ba| canban_types::SessionConfigLayer {
+                    agent: Some(ba),
+                    model: m.session.bot_model.as_deref(),
+                    ..Default::default()
+                }),
+            &rt_state,
         );
-        let is_orch =
-            super::bots::is_orchestrator_mode(&rt_state, &m.bot_acp_agent, eff_model.as_deref());
+        let eff_model = next_session.display_model.clone();
+        let is_orch = next_session.is_orchestrator;
         // Only reset an explicit `thread.reasoning_effort` override when it becomes unsupported
         // (or when entering Orchestrator mode); never persist inherited `bot.reasoning_effort`.
-        let reset_effort = match m.thread_reasoning_effort.as_deref() {
+        let reset_effort = match m.session.thread_effort.as_deref() {
             Some(explicit_eff) => {
                 is_orch
                     || super::bots::validated_effort_for_model(
                         &rt_state,
-                        &m.bot_acp_agent,
+                        &m.session.agent,
                         eff_model.as_deref(),
                         Some(explicit_eff),
                     )
@@ -3904,7 +3833,7 @@ fn quick_model_picker_sheet_body(
         let clear_orchestrator = !explicit_is_orch;
         let has_efforts = !super::bots::supported_effort_options_for_model(
             &rt_state,
-            &m.bot_acp_agent,
+            &m.session.agent,
             eff_model.as_deref(),
         )
         .is_empty();
@@ -3949,12 +3878,13 @@ fn quick_model_picker_sheet_body(
             .map(str::to_owned);
         match next_effort.as_deref() {
             None => {
-                if m.thread_reasoning_effort.is_none() {
+                if m.session.thread_effort.is_none() {
                     return;
                 }
             }
             Some(val) => {
-                if m.thread_reasoning_effort
+                if m.session
+                    .thread_effort
                     .as_deref()
                     .and_then(super::bots::normalize_effort_value)
                     == Some(val)
@@ -3996,12 +3926,14 @@ fn quick_model_picker_sheet_body(
             (!t.is_empty() && !chat_state::is_any_orchestrator_model_id(t)).then(|| t.to_owned())
         };
         let inh_pm = m
+            .session
             .inherited_bot_orchestrator
             .as_ref()
             .and_then(|o| o.planner_model.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let inh_wm = m
+            .session
             .inherited_bot_orchestrator
             .as_ref()
             .and_then(|o| o.worker_model.as_deref())
@@ -4009,14 +3941,14 @@ fn quick_model_picker_sheet_body(
             .filter(|s| !s.is_empty());
         let p_effort = super::bots::validated_effort_for_orchestrator_role(
             &rt_state,
-            &m.bot_acp_agent,
+            &m.session.agent,
             true,
             p_model.as_deref().or(inh_pm),
             pe.as_deref(),
         );
         let w_effort = super::bots::validated_effort_for_orchestrator_role(
             &rt_state,
-            &m.bot_acp_agent,
+            &m.session.agent,
             false,
             w_model.as_deref().or(inh_wm),
             we.as_deref(),
@@ -4051,10 +3983,11 @@ fn quick_model_picker_sheet_body(
     let select_planner_model: Rc<dyn Fn(String)> = Rc::new(move |next_pm: String| {
         let (host_now, agent_now, inh_pm) = model.with_untracked(|m| {
             let inh = m
+                .session
                 .inherited_bot_orchestrator
                 .as_ref()
                 .and_then(|o| o.planner_model.clone());
-            (m.host_id.clone(), m.bot_acp_agent.clone(), inh)
+            (m.host_id.clone(), m.session.agent.clone(), inh)
         });
         let (_, cur_pe, cur_wm, cur_we) = orch_parts_memo.get_untracked();
         let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &host_now);
@@ -4079,10 +4012,11 @@ fn quick_model_picker_sheet_body(
     let select_worker_model: Rc<dyn Fn(String)> = Rc::new(move |next_wm: String| {
         let (host_now, agent_now, inh_wm) = model.with_untracked(|m| {
             let inh = m
+                .session
                 .inherited_bot_orchestrator
                 .as_ref()
                 .and_then(|o| o.worker_model.clone());
-            (m.host_id.clone(), m.bot_acp_agent.clone(), inh)
+            (m.host_id.clone(), m.session.agent.clone(), inh)
         });
         let (cur_pm, cur_pe, _, cur_we) = orch_parts_memo.get_untracked();
         let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &host_now);
@@ -4323,8 +4257,7 @@ fn quick_model_picker_sheet_body(
             let cur_host = host_memo.get();
             let cur_agent = agent_memo.get();
             let cur_explicit = explicit_model_memo.get();
-            let (bot_def_agent, bot_def_model) =
-                model.with(|m| (m.bot_default_agent.clone(), m.bot_default_model.clone()));
+            let bot_def_model = model.with(|m| m.session.bot_model.clone());
             let raw_rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
             let is_loading = raw_rt.loading;
             let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
@@ -4335,20 +4268,15 @@ fn quick_model_picker_sheet_body(
             let q_trimmed = q_raw.trim();
             let q_lower = q_trimmed.to_ascii_lowercase();
 
-            let default_label = bot_def_agent
+            let default_label = bot_def_model
                 .as_deref()
-                .filter(|ba| ba.eq_ignore_ascii_case(&cur_agent))
-                .and(bot_def_model.as_deref())
                 .map(|bm| resolve_model_display_name(&cur_agent, bm, &rt_state))
                 .filter(|s| !s.is_empty())
                 .map(|display| format!("Default (Bot: {display})"))
                 .or_else(|| {
                     rt_state
                         .runtime(&cur_agent)
-                        .and_then(|r| r.capabilities.as_ref())
-                        .and_then(|c| c.current_model_id.as_deref())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
+                        .and_then(|r| r.effective_default_model())
                         .map(|cm| resolve_model_display_name(&cur_agent, cm, &rt_state))
                         .filter(|s| !s.is_empty())
                         .map(|display| format!("Default ({display})"))
@@ -4678,53 +4606,57 @@ fn thread_settings_sheet_body(
         let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &thread_host);
         let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
         let (norm_model, norm_effort) = super::bots::normalize_legacy_model_and_effort(
-            m.bot_model.as_deref(),
-            m.reasoning_effort.as_deref(),
+            m.session.explicit_or_bot_model.as_deref(),
+            m.session.configured_effort.as_deref(),
             &rt_state,
-            &m.bot_acp_agent,
+            &m.session.agent,
         );
         let valid_effort = super::bots::validated_effort_for_model(
             &rt_state,
-            &m.bot_acp_agent,
+            &m.session.agent,
             (!norm_model.is_empty()).then_some(norm_model.as_str()),
             norm_effort.as_deref(),
         );
         let (pm, pe_raw) = super::bots::normalize_legacy_model_and_effort(
-            m.orchestrator
+            m.session
+                .effective_orchestrator
                 .as_ref()
                 .and_then(|o| o.planner_model.as_deref()),
-            m.orchestrator
+            m.session
+                .effective_orchestrator
                 .as_ref()
                 .and_then(|o| o.planner_effort.as_deref()),
             &rt_state,
-            &m.bot_acp_agent,
+            &m.session.agent,
         );
         let pe = super::bots::validated_effort_for_model(
             &rt_state,
-            &m.bot_acp_agent,
+            &m.session.agent,
             (!pm.is_empty()).then_some(pm.as_str()),
             pe_raw.as_deref(),
         );
         let (wm, we_raw) = super::bots::normalize_legacy_model_and_effort(
-            m.orchestrator
+            m.session
+                .effective_orchestrator
                 .as_ref()
                 .and_then(|o| o.worker_model.as_deref()),
-            m.orchestrator
+            m.session
+                .effective_orchestrator
                 .as_ref()
                 .and_then(|o| o.worker_effort.as_deref()),
             &rt_state,
-            &m.bot_acp_agent,
+            &m.session.agent,
         );
         let we = super::bots::validated_effort_for_model(
             &rt_state,
-            &m.bot_acp_agent,
+            &m.session.agent,
             (!wm.is_empty()).then_some(wm.as_str()),
             we_raw.as_deref(),
         );
         (norm_model, valid_effort, pm, pe, wm, we)
     };
     let title_sig = signal(m.title.clone());
-    let agent_sig = signal(m.bot_acp_agent.clone());
+    let agent_sig = signal(m.session.agent.clone());
     let model_sig = signal(initial_model);
     let effort_sig: Signal<Option<String>> = signal(initial_effort);
     let planner_model_sig = signal(init_planner_model);
@@ -4764,7 +4696,16 @@ fn thread_settings_sheet_body(
         let raw_rt = chat_state::acp_runtimes_for_host_untracked(ui, &host_now);
         let rt_state = super::bots::effective_acp_runtimes(&raw_rt);
         let new_model_opt = (!new_model.is_empty()).then_some(new_model.as_str());
-        let is_orch = super::bots::is_orchestrator_mode(&rt_state, &new_agent, new_model_opt);
+        let is_orch = chat_state::resolve_ui_session_config_from_layers(
+            canban_types::SessionConfigLayer {
+                agent: Some(&new_agent),
+                model: new_model_opt,
+                ..Default::default()
+            },
+            None,
+            &rt_state,
+        )
+        .is_orchestrator;
         let new_effort = if is_orch {
             None
         } else {
@@ -6483,8 +6424,8 @@ fn thread_view_inner(
                 chat_state::thread_scope_project_id(s, &m.thread_id),
             )
         });
-        let next_key = (!m.bot_acp_agent.trim().is_empty())
-            .then(|| (host, m.bot_acp_agent.clone(), scope_key));
+        let next_key = (!m.session.agent.trim().is_empty())
+            .then(|| (host, m.session.agent.clone(), scope_key));
         let ev_tick = commands_event_tick.get();
         let prev_key = commands_key.with(|k| k.clone());
         let prev_tick = last_commands_event_tick.get();
@@ -8692,7 +8633,7 @@ fn thread_view_inner(
                         model.with(|m| {
                             (
                                 m.external_channel.is_some(),
-                                m.bot_acp_agent.clone(),
+                                m.session.agent.clone(),
                                 m.acp_label.clone(),
                             )
                         })

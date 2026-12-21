@@ -118,6 +118,9 @@ fn build_runtimes_state() -> AcpRuntimesState {
         supports_orchestrator: id == "agy",
         orchestration_caps: Some(RuntimeOrchestrationCaps::for_catalog_id(id)),
         capabilities: None,
+        default_model: None,
+        default_effort: None,
+        default_orchestrator: None,
         probe_error: None,
     };
     AcpRuntimesState {

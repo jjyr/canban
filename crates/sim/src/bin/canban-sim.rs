@@ -1185,6 +1185,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "channel.parsers_and_feishu_proto3_verified",
     "channel.untrusted_external_guardrail_under_default_auto_verified",
     "acp.mode_and_reasoning_effort_verified",
+    "acp.runtime_defaults_unified_session_verified",
     "acp_proto.claude_nested_depth2_verified",
     "acp_proto.claude_mid_child_permission_verified",
     "acp_proto.claude_agent_id_resume_verified",
@@ -1569,6 +1570,7 @@ const CHANNEL_MULTIPLATFORM_AND_ACP_MODE_REQUIRED_COVERAGE: &[&str] = &[
     "channel.parsers_and_feishu_proto3_verified",
     "channel.untrusted_external_guardrail_under_default_auto_verified",
     "acp.mode_and_reasoning_effort_verified",
+    "acp.runtime_defaults_unified_session_verified",
 ];
 
 const AGY_SWARM_REQUIRED_COVERAGE: &[&str] = &[

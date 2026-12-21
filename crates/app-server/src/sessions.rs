@@ -318,7 +318,7 @@ impl AppServer {
             self.emit("chat", None);
             if let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade)
                 && let Some(assistant_msg_id) =
-                    server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
+                    server_arc.spawn_session_turn(crate::acp_runtime::SessionTurnRequest {
                         thread_id: dispatch.thread_id,
                         prompt_text: dispatch.prompt_text,
                         prompt_blocks: Vec::new(),

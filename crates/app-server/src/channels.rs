@@ -2,7 +2,7 @@
 //! inbound polling/routing, pairing lifecycle, and outbound reply delivery.
 
 use super::*;
-use crate::acp_runtime::AcpTurnRequest;
+use crate::acp_runtime::SessionTurnRequest;
 use canban_bot_connector::{
     ChannelBotIdentity, ChannelTransport, ChannelTransportError, DiscordTransport, FeishuTransport,
     InboundEvent, OutboundSend, PAIRING_CODE_TTL_MS, RouteOutcome, SlackTransport,
@@ -1653,8 +1653,8 @@ impl AppServer {
                 self.check_failpoint(canban_types::FP_CHANNEL_OFFSET_AFTER_MSG_BEFORE_DISPATCH)?;
 
                 if let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
-                    let _ = server_arc.spawn_acp_turn_with_outbound_target(
-                        AcpTurnRequest {
+                    let _ = server_arc.spawn_session_turn_with_outbound_target(
+                        SessionTurnRequest {
                             thread_id: thread_id.clone(),
                             prompt_text,
                             prompt_blocks: Vec::new(),

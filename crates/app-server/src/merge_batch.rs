@@ -1244,7 +1244,7 @@ impl AppServer {
                         .is_some_and(|k| k.starts_with(&resume_key_prefix))
                 {
                     // Reuse an un-dispatched resume message (e.g. after `is_busy` re-queue or a
-                    // crash before `spawn_acp_turn` started) without ever falling back to the
+                    // crash before `spawn_session_turn` started) without ever falling back to the
                     // already-delivered initial `merge_batch:{id}` trigger message.
                     (resume_prompt, existing, false)
                 } else {
@@ -1322,7 +1322,7 @@ impl AppServer {
             self.emit_chat_delta(&thread_id, &saved_msg);
         }
 
-        let spawn_res = server_arc.spawn_acp_turn(crate::acp_runtime::AcpTurnRequest {
+        let spawn_res = server_arc.spawn_session_turn(crate::acp_runtime::SessionTurnRequest {
             thread_id: thread_id.clone(),
             prompt_text,
             prompt_blocks: Vec::new(),
