@@ -519,7 +519,11 @@ pub(crate) fn bind_channel_sheet_body(
     let selected_account_id = signal(initial_selected);
     let platform = signal(ChannelPlatform::Telegram);
     let creds = ChannelCredSignals::new();
-    cleanup(move || creds.scrub());
+    cleanup(move || {
+        ui.owner.run(|| {
+            set_timeout(std::time::Duration::ZERO, move || creds.scrub());
+        });
+    });
     let verifying = signal(false);
     let verified_handle: Signal<Option<String>> = signal(None);
     let verified_name: Signal<Option<String>> = signal(None);
@@ -1161,8 +1165,12 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     let edit_platform = signal(ChannelPlatform::Telegram);
     let edit_creds = ChannelCredSignals::new();
     cleanup(move || {
-        add_creds.scrub();
-        edit_creds.scrub();
+        ui.owner.run(|| {
+            set_timeout(std::time::Duration::ZERO, move || {
+                add_creds.scrub();
+                edit_creds.scrub();
+            });
+        });
     });
     let edit_busy = signal(false);
     let edit_error = signal(String::new());

@@ -5081,6 +5081,9 @@ fn handle_workbench_action(
         }
         "promote_to_card" => {
             let tid = m.thread_id.clone();
+            if ui.is_entity_pending_untracked(&tid) {
+                return;
+            }
             let scope_id = m.scope_id.clone().filter(|p| !is_global_project(p));
             let host_opt = remote_host_for_entity(ui, &tid);
             let msg_id = ui.chats.threads.with_untracked(|map| {
@@ -5107,6 +5110,16 @@ fn handle_workbench_action(
                 ui.notify("No message to promote");
                 return;
             };
+            let guard = ui.begin_in_flight_guard(
+                tid.clone(),
+                InFlightMutationKind::ThreadSettingsUpdate {
+                    title: None,
+                    acp_agent: None,
+                    acp_model: None,
+                    reasoning_effort: None,
+                    orchestrator: None,
+                },
+            );
             ui.spawn(async move {
                 let mut params = json!({
                     "thread_id": tid,
@@ -5122,14 +5135,39 @@ fn handle_workbench_action(
                     .call_routed_async("chat.promote_to_card", params, host_opt.as_deref())
                     .await
                 {
-                    Ok(_) => ui.notify("Promoted to Card"),
-                    Err(err) => ui.notify(format!("Promote failed: {err}")),
+                    Ok(val) => {
+                        if let Some(card_val) = val.get("card") {
+                            ui.record_committed_write(
+                                "card.create",
+                                card_val,
+                                host_opt.as_deref().unwrap_or(""),
+                            );
+                        }
+                        guard.finish(true, None);
+                        ui.notify("Promoted to Card");
+                    }
+                    Err(err) => {
+                        guard.finish(false, Some(format!("Promote failed: {err}")));
+                    }
                 }
             });
         }
         "new_context" => {
             let tid = m.thread_id.clone();
+            if ui.is_entity_pending_untracked(&tid) {
+                return;
+            }
             let host_opt = remote_host_for_entity(ui, &tid);
+            let guard = ui.begin_in_flight_guard(
+                tid.clone(),
+                InFlightMutationKind::ThreadSettingsUpdate {
+                    title: None,
+                    acp_agent: None,
+                    acp_model: None,
+                    reasoning_effort: None,
+                    orchestrator: None,
+                },
+            );
             ui.spawn(async move {
                 let mut params = json!({ "thread_id": tid });
                 if let Some(ref h) = host_opt {
@@ -5139,8 +5177,13 @@ fn handle_workbench_action(
                     .call_routed_async("chat.new_context", params, host_opt.as_deref())
                     .await
                 {
-                    Ok(_) => ui.notify("Started new context"),
-                    Err(err) => ui.notify(format!("New context failed: {err}")),
+                    Ok(_) => {
+                        guard.finish(true, None);
+                        ui.notify("Started new context");
+                    }
+                    Err(err) => {
+                        guard.finish(false, Some(format!("New context failed: {err}")));
+                    }
                 }
             });
         }

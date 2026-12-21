@@ -115,7 +115,11 @@ fn save_as_dialog(ui: Ui) -> impl IntoElement {
                 .docs
                 .with_untracked(|docs| docs.get(&initial.key).cloned())
             else {
-                ui.files.save_as_dialog().set(None);
+                ui.owner.run(|| {
+                    set_timeout(std::time::Duration::ZERO, move || {
+                        let _ = ui.files.save_as_dialog().try_set(None);
+                    });
+                });
                 return view().into_element();
             };
             let path_input = signal(initial.path);
