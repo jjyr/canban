@@ -116,6 +116,7 @@ impl AppServer {
             Ok(json!({"ok":true}))
         })?;
         self.cancel_card_workflow_turns(card_id);
+        self.evict_live_sessions_for_card(card_id);
         if let Err(error) = self.close_archived_agents(card_id) {
             self.store.lock().unwrap().write(|db| {
                 let mut card: Card = db.get(card_id)?;

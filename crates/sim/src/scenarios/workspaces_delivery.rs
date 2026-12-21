@@ -2818,6 +2818,109 @@ fn verify_workspace_file_download(
         "read_chunk must reject out-of-range offset, directory, missing file, and max_bytes=0"
     );
 
+    // Security regression lock-in for `workspace.file.read_chunk`:
+    // (a) `../` traversal & absolute path outside workspace root -> fails with "escapes the workspace root"
+    // (b) symlink inside workspace pointing outside workspace root -> fails with "escapes the workspace root"
+    // (c) invalid `offset` (`-1` and `"bad"`) -> fails with "Invalid read offset"
+    let outside_dir = tempfile::tempdir()?;
+    let outside_file = outside_dir.path().join("outside-secret.bin");
+    std::fs::write(&outside_file, b"outside-secret")?;
+    let sibling_outside = remote
+        .parent()
+        .context("remote workspace directory missing parent")?
+        .join("outside-traversal-secret.bin");
+    std::fs::write(&sibling_outside, b"sibling-secret")?;
+
+    let traversal_err = world
+        .client_call(
+            "workspace.file.read_chunk",
+            json!({
+                "host_id": "remote-a",
+                "directory": remote,
+                "path": "../outside-traversal-secret.bin",
+                "offset": 0,
+                "max_bytes": 1024,
+            }),
+            None,
+        )
+        .err()
+        .context("read_chunk must reject ../ path traversal outside workspace root")?;
+    let _ = std::fs::remove_file(&sibling_outside);
+    let traversal_msg = format!("{traversal_err:#}");
+    ensure!(
+        traversal_msg.contains("escapes the workspace root"),
+        "expected ../ traversal error to contain 'escapes the workspace root', got: {traversal_msg}"
+    );
+
+    let abs_escape_err = world
+        .client_call(
+            "workspace.file.read_chunk",
+            json!({
+                "host_id": "remote-a",
+                "directory": remote,
+                "path": outside_file,
+                "offset": 0,
+                "max_bytes": 1024,
+            }),
+            None,
+        )
+        .err()
+        .context("read_chunk must reject absolute path outside workspace root")?;
+    let abs_escape_msg = format!("{abs_escape_err:#}");
+    ensure!(
+        abs_escape_msg.contains("escapes the workspace root"),
+        "expected absolute escape error to contain 'escapes the workspace root', got: {abs_escape_msg}"
+    );
+
+    #[cfg(unix)]
+    {
+        let escape_link = remote.join("src/escape-link.bin");
+        let _ = std::fs::remove_file(&escape_link);
+        std::os::unix::fs::symlink(&outside_file, &escape_link)?;
+        let symlink_err = world
+            .client_call(
+                "workspace.file.read_chunk",
+                json!({
+                    "host_id": "remote-a",
+                    "directory": remote,
+                    "path": "src/escape-link.bin",
+                    "offset": 0,
+                    "max_bytes": 1024,
+                }),
+                None,
+            )
+            .err()
+            .context("read_chunk must reject symlink pointing outside workspace root")?;
+        let _ = std::fs::remove_file(&escape_link);
+        let symlink_msg = format!("{symlink_err:#}");
+        ensure!(
+            symlink_msg.contains("escapes the workspace root"),
+            "expected symlink escape error to contain 'escapes the workspace root', got: {symlink_msg}"
+        );
+    }
+
+    for bad_offset in [json!(-1), json!("bad")] {
+        let offset_err = world
+            .client_call(
+                "workspace.file.read_chunk",
+                json!({
+                    "host_id": "remote-a",
+                    "directory": remote,
+                    "path": "src/payload.bin",
+                    "offset": bad_offset,
+                    "max_bytes": 1024,
+                }),
+                None,
+            )
+            .err()
+            .with_context(|| format!("read_chunk must reject invalid offset {bad_offset}"))?;
+        let offset_msg = format!("{offset_err:#}");
+        ensure!(
+            offset_msg.contains("Invalid read offset"),
+            "expected invalid offset error to contain 'Invalid read offset', got: {offset_msg}"
+        );
+    }
+
     // Real atomic local staging & copy verification inside an isolated temp dir.
     let stage_dir = tempfile::tempdir()?;
     let dst = stage_dir.path().join("downloaded.bin");

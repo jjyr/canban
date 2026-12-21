@@ -8526,6 +8526,77 @@ impl AppServer {
         }
     }
 
+    /// Cancels any active turns and evicts all warm live ACP sessions bound to `card_id`
+    /// (including `thread:card:{card_id}`, workflow-bound threads for the card, and any live
+    /// session whose persisted `ChatThread` owner is this card).
+    pub fn evict_live_sessions_for_card(&self, card_id: &str) {
+        let mut thread_ids = vec![format!("thread:card:{card_id}")];
+        for tid in self.acp_runtime.active_threads_for_card_workflows(card_id) {
+            if !thread_ids.contains(&tid) {
+                thread_ids.push(tid);
+            }
+        }
+        let live_tids: Vec<String> = {
+            let live = self.acp_runtime.live_sessions.lock().unwrap();
+            live.keys().cloned().collect()
+        };
+        if !live_tids.is_empty() {
+            let store = self.store.lock().unwrap();
+            let db = store.db();
+            for tid in live_tids {
+                if thread_ids.contains(&tid) {
+                    continue;
+                }
+                if let Ok(Some(thread)) = db.get_chat_thread(&tid)
+                    && matches!(
+                        &thread.owner,
+                        canban_bots::ThreadOwner::Resource(r)
+                            if r.kind == "card" && r.id == card_id
+                    )
+                {
+                    thread_ids.push(tid);
+                }
+            }
+        }
+        for tid in thread_ids {
+            let _ = self.cancel_acp_turn(&tid);
+            self.evict_live_session(&tid);
+        }
+    }
+
+    /// Cancels any active turns and evicts all warm live ACP sessions whose `cwd` resides
+    /// under `dir` (for example when a worktree is removed or garbage-collected).
+    pub fn evict_live_sessions_under_dir(&self, dir: &Path) {
+        if dir.as_os_str().is_empty() {
+            return;
+        }
+        let canonical_dir = dir.canonicalize().ok();
+        let matching: Vec<String> = {
+            let live = self.acp_runtime.live_sessions.lock().unwrap();
+            live.iter()
+                .filter_map(|(tid, sess)| {
+                    if sess.cwd.is_empty() {
+                        return None;
+                    }
+                    let cwd_path = Path::new(&sess.cwd);
+                    let under = cwd_path.starts_with(dir)
+                        || canonical_dir.as_ref().is_some_and(|cdir| {
+                            cwd_path.starts_with(cdir)
+                                || cwd_path
+                                    .canonicalize()
+                                    .ok()
+                                    .is_some_and(|ccwd| ccwd.starts_with(cdir))
+                        });
+                    under.then(|| tid.clone())
+                })
+                .collect()
+        };
+        for tid in matching {
+            let _ = self.cancel_acp_turn(&tid);
+            self.evict_live_session(&tid);
+        }
+    }
+
     /// Cancels an active ACP turn on `thread_id`, marks partial streaming messages `interrupted`,
     /// supersedes open permission actions for that session, and frees the slot while keeping a
     /// healthy warm ACP child process and its MCP token alive for fast warm reuse on the next turn.

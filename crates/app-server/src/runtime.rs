@@ -1627,8 +1627,12 @@ async fn handle_herdr_connect(
     let want_zstd = params["compression"].as_str() == Some("zstd-s2c");
     let attach_spec = params.get("attach").filter(|v| v.is_object()).cloned();
     let (target, _viewer) = if let Some(terminal) = terminal.as_ref() {
-        let srv = server.clone();
-        let core_res = tokio::task::spawn_blocking(move || srv.verified_core_id()).await?;
+        let core_res = if server.inline_workers {
+            server.verified_core_id()
+        } else {
+            let srv = server.clone();
+            tokio::task::spawn_blocking(move || srv.verified_core_id()).await?
+        };
         let core_id = match core_res {
             Ok(id) => {
                 if let Some(expected) = expected_core_id
@@ -1678,12 +1682,16 @@ async fn handle_herdr_connect(
             .unwrap_or(24)
             .max(1);
         let display = parse_display_facts(&spec["display"]);
-        let term_owned = term.to_owned();
-        let attach_backend = backend.clone();
-        let attach_res = tokio::task::spawn_blocking(move || {
-            attach_backend.attach(&term_owned, cols, rows, display.as_ref())
-        })
-        .await?;
+        let attach_res = if server.inline_workers {
+            backend.attach(term, cols, rows, display.as_ref())
+        } else {
+            let term_owned = term.to_owned();
+            let attach_backend = backend.clone();
+            tokio::task::spawn_blocking(move || {
+                attach_backend.attach(&term_owned, cols, rows, display.as_ref())
+            })
+            .await?
+        };
         let attachment = match attach_res {
             Ok(att) => att,
             Err(e) => {
@@ -1782,11 +1790,15 @@ async fn handle_herdr_connect(
                 .unwrap_or(24)
                 .max(1);
             let display = parse_display_facts(&req_params["display"]);
-            let attach_backend = backend.clone();
-            let attach_res = tokio::task::spawn_blocking(move || {
-                attach_backend.attach(&term_name, cols, rows, display.as_ref())
-            })
-            .await?;
+            let attach_res = if server.inline_workers {
+                backend.attach(&term_name, cols, rows, display.as_ref())
+            } else {
+                let attach_backend = backend.clone();
+                tokio::task::spawn_blocking(move || {
+                    attach_backend.attach(&term_name, cols, rows, display.as_ref())
+                })
+                .await?
+            };
             match attach_res {
                 Ok(att) => {
                     let reply = json!({
@@ -1817,11 +1829,14 @@ async fn handle_herdr_connect(
                 }
             }
         } else {
-            let call_backend = backend.clone();
-            let method_owned = method.to_owned();
-            let call_res =
+            let call_res = if server.inline_workers {
+                backend.call(method, req_params)
+            } else {
+                let call_backend = backend.clone();
+                let method_owned = method.to_owned();
                 tokio::task::spawn_blocking(move || call_backend.call(&method_owned, req_params))
-                    .await?;
+                    .await?
+            };
             let reply = match call_res {
                 Ok(res) => json!({"jsonrpc": "2.0", "id": req_id, "result": res}),
                 Err(e) => json!({

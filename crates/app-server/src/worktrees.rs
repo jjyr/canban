@@ -230,6 +230,7 @@ impl AppServer {
                 force,
             )?;
         }
+        self.evict_live_sessions_under_dir(Path::new(&wt.path));
 
         let res = self.mutate("worktree.remove", &p, |db| {
             db.conn
@@ -412,6 +413,8 @@ impl AppServer {
                     }));
                     continue;
                 }
+                self.evict_live_sessions_for_card(&card.id);
+                self.evict_live_sessions_under_dir(Path::new(wt_path));
                 cleared_card_ids.push(card.id.clone());
                 changed = true;
             }
@@ -499,6 +502,7 @@ impl AppServer {
                     }));
                     continue;
                 }
+                self.evict_live_sessions_under_dir(Path::new(&wt.path));
                 removed_wt_ids.push(wt.id.clone());
                 changed = true;
             }

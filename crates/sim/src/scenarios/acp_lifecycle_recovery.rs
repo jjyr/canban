@@ -3043,6 +3043,121 @@ pub fn run(seed: u64) -> Result<u64> {
             oracle.check_step_invariants(world)?;
         }
 
+        // 12. Warm ACP session eviction on `card.archive`:
+        // Create a card on `remote-a`, warm its `thread:card:{card_id}` live ACP session,
+        // archive the card over real client RPC, and assert the live session is evicted with
+        // zero leaked MCP bearer tokens.
+        {
+            let archive_dir = world.project_dir(&format!("acp-card-archive-{seed}"))?;
+            let archive_proj = remote_call(
+                world,
+                "project.create",
+                json!({
+                    "name": format!("ACP Archive Evict {seed}"),
+                    "directory": archive_dir,
+                }),
+            )?;
+            let archive_pid = archive_proj["id"]
+                .as_str()
+                .context("archive project missing id")?
+                .to_owned();
+            let archive_card = world.client_call(
+                "card.create",
+                json!({
+                    "project_id": archive_pid,
+                    "title": format!("Archive Evict Card {seed}"),
+                }),
+                Some(&archive_pid),
+            )?;
+            let archive_cid = archive_card["id"]
+                .as_str()
+                .context("archive card missing id")?
+                .to_owned();
+            let archive_rev = archive_card["revision"]
+                .as_u64()
+                .context("archive card missing revision")?;
+            let raw_archive_cid = unqualified_entity_id(&archive_cid).to_owned();
+            let raw_card_tid = format!("thread:card:{raw_archive_cid}");
+
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "Warm card thread session ready." }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+            let card_send = remote_call(
+                world,
+                "chat.send",
+                json!({
+                    "thread_id": raw_card_tid,
+                    "client_request_key": format!("acp-card-archive-warm-{seed}"),
+                    "text": "Warm up card ACP session before archive",
+                }),
+            )?;
+            let raw_card_aid = unqualified_entity_id(
+                card_send["assistant_message_id"]
+                    .as_str()
+                    .context("card warm send missing assistant_message_id")?,
+            )
+            .to_owned();
+            world.wait_until(10_000, |w| {
+                let srv = w.server(REMOTE_HOST).unwrap();
+                let list = srv.call(
+                    "chat.messages.list",
+                    json!({ "thread_id": raw_card_tid, "limit": 20 }),
+                )?;
+                let msgs: Vec<ChatMessage> = serde_json::from_value(list["messages"].clone())?;
+                Ok(msgs
+                    .iter()
+                    .any(|m| m.id == raw_card_aid && m.status == ChatMessageStatus::Completed))
+            })?;
+
+            let (tokens_before, live_before) = {
+                let srv = world.server(REMOTE_HOST).unwrap();
+                (
+                    srv.active_mcp_token_count(),
+                    srv.has_live_acp_session(&raw_card_tid),
+                )
+            };
+            ensure!(
+                live_before,
+                "expected warm live ACP session on {raw_card_tid} before card.archive"
+            );
+            ensure!(
+                tokens_before >= 1,
+                "expected at least 1 active MCP bearer token before card.archive, got {tokens_before}"
+            );
+
+            let _ = world.client_call(
+                "card.archive",
+                json!({
+                    "card_id": archive_cid,
+                    "revision": archive_rev,
+                    "request_key": format!("acp-card-archive-{seed}"),
+                }),
+                Some(&archive_pid),
+            )?;
+
+            let srv = world.server(REMOTE_HOST).unwrap();
+            ensure!(
+                !srv.has_live_acp_session(&raw_card_tid),
+                "card.archive must evict warm live ACP session for {raw_card_tid}"
+            );
+            ensure!(
+                !srv.live_acp_session_snapshots()
+                    .iter()
+                    .any(|(tid, _, _, _)| tid == &raw_card_tid),
+                "card.archive must remove {raw_card_tid} from live_acp_session_snapshots"
+            );
+            let tokens_after = srv.active_mcp_token_count();
+            ensure!(
+                tokens_after < tokens_before,
+                "card.archive must revoke MCP bearer token for evicted card session (before={tokens_before}, after={tokens_after})"
+            );
+            oracle.check_step_invariants(world)?;
+        }
+
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))

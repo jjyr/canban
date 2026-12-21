@@ -33,7 +33,8 @@ fn file_version_token(metadata: &fs::Metadata) -> String {
 }
 
 fn read_chunk(path: &Path, offset: u64, max_bytes: usize) -> Result<WorkspaceFileChunk> {
-    let metadata = path.metadata()?;
+    let mut file = File::open(path)?;
+    let metadata = file.metadata()?;
     ensure!(
         metadata.is_file(),
         "The path does not identify a regular file"
@@ -44,7 +45,6 @@ fn read_chunk(path: &Path, offset: u64, max_bytes: usize) -> Result<WorkspaceFil
     ensure!(offset <= total_size, "Read offset exceeds file size");
     let target_len = (total_size - offset).min(max_bytes.min(MAX_READ_CHUNK_BYTES) as u64) as usize;
     let mut buf = Vec::with_capacity(target_len);
-    let mut file = File::open(path)?;
     if target_len > 0 {
         if offset > 0 {
             file.seek(SeekFrom::Start(offset))?;
@@ -368,8 +368,23 @@ impl AppServer {
     pub(super) fn workspace_file_read_chunk(&self, p: Value) -> Result<Value> {
         self.check_failpoint("workspace.files.read_chunk")?;
         let path = strp(&p, "path")?;
-        let directory = p["directory"].as_str().unwrap_or_default();
-        let offset = p["offset"].as_u64().unwrap_or(0);
+        let directory = strp(&p, "directory")?;
+        let root = Path::new(directory);
+        ensure!(
+            root.is_absolute(),
+            "An absolute workspace directory is required"
+        );
+        let canonical_root = root
+            .canonicalize()
+            .with_context(|| format!("Workspace directory is unavailable: {directory}"))?;
+        ensure!(
+            canonical_root.is_dir(),
+            "Workspace directory is unavailable"
+        );
+        let offset = match p.get("offset") {
+            None | Some(Value::Null) => 0,
+            Some(v) => v.as_u64().context("Invalid read offset")?,
+        };
         let max_bytes = if p.get("max_bytes").is_some_and(|v| !v.is_null()) {
             let raw = p["max_bytes"]
                 .as_u64()
@@ -382,6 +397,10 @@ impl AppServer {
         let canonical = absolute_target(directory, path)?
             .canonicalize()
             .with_context(|| format!("Cannot open {path}"))?;
+        ensure!(
+            canonical.starts_with(&canonical_root),
+            "File path escapes the workspace root"
+        );
         Ok(serde_json::to_value(read_chunk(
             &canonical, offset, max_bytes,
         )?)?)
