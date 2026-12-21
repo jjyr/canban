@@ -38,6 +38,7 @@ pub fn CanbanWeb() -> impl IntoElement {
 
     let ui = Ui::new();
     ui.set_mobile_shell(true);
+    super::chrome::install_web_keyboard_bridge();
     let state = MobileState::new();
     backend_web::install_root_owner();
     crate::links::install(ui);
@@ -793,7 +794,7 @@ pub fn CanbanWeb() -> impl IntoElement {
                         )
                         .into_element()
                 }
-                AuthPhase::Authenticated => super::screen(ui, state).into_element(),
+                AuthPhase::Authenticated => untracked(|| super::screen(ui, state).into_element()),
             }
         }))
 }

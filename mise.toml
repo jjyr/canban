@@ -168,6 +168,11 @@ run = "python3 scripts/test-dev.py"
 description = "Test DST soak issue formatting and deduplication helper"
 run = "python3 scripts/test-dst-soak-issue.py"
 
+[tasks.test-webui-chat]
+description = "Run real-browser Playwright E2E tests for WebUI chat input, focus, streaming, queue, and interrupt"
+depends = ["build-web-wasm"]
+run = "node scripts/test-webui-chat.mjs"
+
 [tasks.test-install]
 depends = ["build"]
 run = "python3 scripts/test-install.py"
