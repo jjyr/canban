@@ -1359,6 +1359,8 @@ fn DesktopOrchProbe(props: DesktopOrchProbeProps) -> impl IntoElement {
                     loading: false,
                     initialized: true,
                     highwater_sequence: 1,
+                    has_more_before: false,
+                    loading_older: false,
                     error: String::new(),
                 },
             );
@@ -1499,6 +1501,8 @@ fn MobileOrchProbe(props: MobileOrchProbeProps) -> impl IntoElement {
                     loading: false,
                     initialized: true,
                     highwater_sequence: 1,
+                    has_more_before: false,
+                    loading_older: false,
                     error: String::new(),
                 },
             );
@@ -1509,6 +1513,8 @@ fn MobileOrchProbe(props: MobileOrchProbeProps) -> impl IntoElement {
                     loading: false,
                     initialized: true,
                     highwater_sequence: 1,
+                    has_more_before: false,
+                    loading_older: false,
                     error: String::new(),
                 },
             );
@@ -1519,6 +1525,8 @@ fn MobileOrchProbe(props: MobileOrchProbeProps) -> impl IntoElement {
                     loading: false,
                     initialized: true,
                     highwater_sequence: 1,
+                    has_more_before: false,
+                    loading_older: false,
                     error: String::new(),
                 },
             );
@@ -1529,6 +1537,8 @@ fn MobileOrchProbe(props: MobileOrchProbeProps) -> impl IntoElement {
                     loading: false,
                     initialized: true,
                     highwater_sequence: 1,
+                    has_more_before: false,
+                    loading_older: false,
                     error: String::new(),
                 },
             );

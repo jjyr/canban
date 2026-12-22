@@ -526,6 +526,8 @@ pub struct ThreadMessagesState {
     pub loading: bool,
     pub initialized: bool,
     pub highwater_sequence: u64,
+    pub has_more_before: bool,
+    pub loading_older: bool,
     pub error: String,
 }
 
@@ -4964,11 +4966,8 @@ pub fn create_conversation(ui: Ui, project_id: String) {
             ui.chats.threads.update(|map| {
                 map.entry(thread_id.clone())
                     .or_insert_with(|| ThreadMessagesState {
-                        messages: Vec::new(),
-                        loading: false,
                         initialized: true,
-                        highwater_sequence: 0,
-                        error: String::new(),
+                        ..Default::default()
                     });
             });
             touch_thread_lru(ui, &thread_id);
@@ -5039,11 +5038,8 @@ pub fn create_conversation(ui: Ui, project_id: String) {
                         ui.chats.threads.update(|map| {
                             map.entry(tid.clone())
                                 .or_insert_with(|| ThreadMessagesState {
-                                    messages: Vec::new(),
-                                    loading: false,
                                     initialized: true,
-                                    highwater_sequence: 0,
-                                    error: String::new(),
+                                    ..Default::default()
                                 });
                         });
                         touch_thread_lru(ui, &tid);
@@ -6674,6 +6670,10 @@ pub fn hydrate_thread_from_cache(ui: Ui, thread_id: &str) -> bool {
     let cached_session_usage: Option<canban_types::SessionTokenUsage> = val
         .get("session_usage")
         .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let cached_has_more_before = val
+        .get("has_more_before")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let has_cached_usage = val.get("session_usage").is_some();
     let tid = thread_id.to_owned();
     if has_cached_usage {
@@ -6697,6 +6697,7 @@ pub fn hydrate_thread_from_cache(ui: Ui, thread_id: &str) -> bool {
             .cloned()
             .collect();
         entry.messages = cached_messages;
+        entry.has_more_before = cached_has_more_before;
         sort_chat_messages_preserving_order(&mut entry.messages);
         for opt in pending_optimistic {
             let matched_real = opt.client_request_key.as_deref().is_some_and(|key| {
@@ -7295,26 +7296,45 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
         entry.error.clear();
     });
 
-    let mut params = json!({
-        "thread_id": thread_id,
-        "limit": 100,
-    });
-    if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
-        params["host_id"] = json!(host_id);
-    }
-    if let Some(after) = after_seq {
-        // Re-fetch from the last known sequence - 1 so in-place streaming updates on the latest
-        // message are picked up cleanly without missing chunks.
-        params["after_sequence"] = json!(after.saturating_sub(1));
-    }
-
+    let remote_host = remote_host_for_thread(ui, &thread_id);
     let tid_cb = thread_id.clone();
     ui.spawn(async move {
-        let res = ui.call_pane_rpc("chat.messages.list", params).await;
+        let mut req_limit = DESKTOP_MESSAGES_PAGE_LIMIT;
+        let mut req_max_bytes: u64 = 1024 * 1024;
+        let res = loop {
+            let mut params = json!({
+                "thread_id": tid_cb,
+                "limit": req_limit,
+                "max_bytes": req_max_bytes,
+            });
+            if let Some(ref host_id) = remote_host {
+                params["host_id"] = json!(host_id);
+            }
+            if let Some(after) = after_seq {
+                // Re-fetch from the last known sequence - 1 so in-place streaming updates on the latest
+                // message are picked up cleanly without missing chunks.
+                params["after_sequence"] = json!(after.saturating_sub(1));
+            }
+            match ui.call_pane_rpc("chat.messages.list", params).await {
+                Ok(val) => break Ok(val),
+                Err(err) => {
+                    if crate::web_sync::is_timeout_error_text(&err.to_string())
+                        && let Some((next_limit, next_bytes)) =
+                            crate::web_sync::next_shrunk_chat_page_budget(req_limit, req_max_bytes)
+                    {
+                        req_limit = next_limit;
+                        req_max_bytes = next_bytes;
+                        continue;
+                    }
+                    break Err(err);
+                }
+            }
+        };
         let scope_alive = match res {
             Ok(val) => {
                 let incoming: Vec<ChatMessage> =
                     serde_json::from_value(val["messages"].clone()).unwrap_or_default();
+                let incoming_has_more = val.get("has_more_before").and_then(Value::as_bool);
                 let incoming_session_usage: Option<canban_types::SessionTokenUsage> = val
                     .get("session_usage")
                     .and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -7380,6 +7400,11 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                             incoming,
                             after_seq.is_none(),
                         );
+                        if after_seq.is_none()
+                            && let Some(more) = incoming_has_more
+                        {
+                            entry.has_more_before = more;
+                        }
                         entry.highwater_sequence = entry
                             .messages
                             .iter()

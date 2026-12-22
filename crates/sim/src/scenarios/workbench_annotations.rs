@@ -2179,6 +2179,8 @@ pub fn run(seed: u64) -> Result<u64> {
                         loading: false,
                         initialized: true,
                         highwater_sequence: 99,
+                        has_more_before: false,
+                        loading_older: false,
                         error: String::new(),
                     },
                 );
@@ -2440,6 +2442,8 @@ pub fn run(seed: u64) -> Result<u64> {
                         loading: false,
                         initialized: true,
                         highwater_sequence: 50,
+                        has_more_before: false,
+                        loading_older: false,
                         error: String::new(),
                     },
                 );

@@ -548,6 +548,8 @@ enum InFlightWebRpc {
         params: Value,
         exec_at_ms: u64,
         downlink_ms: u64,
+        timeout_ms: u64,
+        deadline_ms: u64,
         response: mpsc::UnboundedSender<Result<Value>>,
         outbox_op_id: Option<String>,
         is_snapshot_refresh: bool,
@@ -557,7 +559,9 @@ enum InFlightWebRpc {
         method: &'static str,
         params: Value,
         downlink_ms: u64,
-        rx: mpsc::UnboundedReceiver<Result<Value>>,
+        timeout_ms: u64,
+        deadline_ms: u64,
+        rx: mpsc::UnboundedReceiver<(Result<Value>, usize)>,
         response: Option<mpsc::UnboundedSender<Result<Value>>>,
         outbox_op_id: Option<String>,
         is_snapshot_refresh: bool,
@@ -567,6 +571,8 @@ enum InFlightWebRpc {
         method: &'static str,
         params: Value,
         reply_at_ms: u64,
+        timeout_ms: u64,
+        deadline_ms: u64,
         result: Result<Value>,
         response: Option<mpsc::UnboundedSender<Result<Value>>>,
         outbox_op_id: Option<String>,
@@ -1018,6 +1024,10 @@ pub struct WebUiSimSession {
     offline_partition_applied: bool,
     wan_uplink_ms: u64,
     wan_downlink_ms: u64,
+    wan_bandwidth_bps: Option<u64>,
+    enforce_http_timeouts: bool,
+    http_timeout_override_ms: Option<u64>,
+    pub http_timeouts_triggered: usize,
     in_flight: Vec<InFlightWebRpc>,
     pending_ws: VecDeque<PendingWsFrame>,
     pub stale_chat_list_override: Option<Value>,
@@ -1181,6 +1191,10 @@ impl WebUiSimSession {
             offline_partition_applied: false,
             wan_uplink_ms: 0,
             wan_downlink_ms: 0,
+            wan_bandwidth_bps: None,
+            enforce_http_timeouts: true,
+            http_timeout_override_ms: None,
+            http_timeouts_triggered: 0,
             in_flight: Vec::new(),
             pending_ws: VecDeque::new(),
             stale_chat_list_override: None,
@@ -1288,6 +1302,103 @@ impl WebUiSimSession {
         );
         self.wan_uplink_ms = uplink_ms.saturating_sub(base_ms);
         self.wan_downlink_ms = downlink_ms.saturating_sub(base_ms);
+    }
+
+    /// Applies deterministic downlink WAN bandwidth throttling (`bytes/sec`) for HTTP `/api/rpc`
+    /// responses, adding `wire_bytes * 1000 / bps` ms of virtual transfer time per response.
+    pub fn set_wan_bandwidth_bps(&mut self, bytes_per_sec: Option<u64>) {
+        self.wan_bandwidth_bps = bytes_per_sec.filter(|&bps| bps > 0);
+    }
+
+    /// Overrides the client HTTP RPC timeout (`ms`) for fault-injection tests; pass `None` to
+    /// use `WebNetworkHealth::adaptive_http_timeout_ms(method)` (the production default).
+    pub fn set_http_timeout_override_ms(&mut self, timeout_ms: Option<u64>) {
+        self.http_timeout_override_ms = timeout_ms;
+    }
+
+    /// Seeds a realistic large-history chat thread on `host_name` directly via storage with
+    /// `msg_count` messages, each containing a `Text` marker (`{marker_prefix}-{seq}`) and a
+    /// high-entropy `ToolCall.output` payload of roughly `payload_bytes_per_msg` bytes so wire
+    /// transfer sizes exercise byte-budgeted pagination and slow-WAN bandwidth throttling.
+    pub fn seed_large_chat_history_thread(
+        world: &mut SimWorld,
+        host_name: &str,
+        session_token: &str,
+        title: &str,
+        marker_prefix: &str,
+        msg_count: usize,
+        payload_bytes_per_msg: usize,
+    ) -> Result<String> {
+        let created = world.web_rpc(
+            host_name,
+            session_token,
+            "chat.thread.create",
+            json!({
+                "scope_id": canban_types::GLOBAL_PROJECT_ID,
+                "title": title,
+            }),
+        )?;
+        let tid = created["thread"]["id"]
+            .as_str()
+            .context("seed_large_chat_history_thread: missing thread.id")?
+            .to_owned();
+        for idx in 1..=msg_count {
+            // Deterministic pseudo-random printable payload so gzip retains realistic size.
+            let mut blob = String::with_capacity(payload_bytes_per_msg);
+            let mut state = (idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A;
+            const ALPHABET: &[u8] =
+                b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 _-./:=+";
+            while blob.len() < payload_bytes_per_msg {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let ch = ALPHABET[(state as usize) % ALPHABET.len()] as char;
+                blob.push(ch);
+            }
+            let is_user = idx % 2 == 1;
+            let parts = if is_user {
+                vec![canban_types::ChatContentPart::Text {
+                    text: format!("{marker_prefix}-{idx} user prompt"),
+                }]
+            } else {
+                vec![
+                    canban_types::ChatContentPart::ToolCall {
+                        id: format!("tool-{idx}"),
+                        name: "read_file".to_owned(),
+                        arguments: json!({ "path": format!("src/module_{idx}.rs") }),
+                        status: "completed".to_owned(),
+                        output: Some(json!({ "content": blob })),
+                        error: None,
+                    },
+                    canban_types::ChatContentPart::Text {
+                        text: format!("{marker_prefix}-{idx} assistant reply"),
+                    },
+                ]
+            };
+            world.server_call(
+                host_name,
+                "chat.send",
+                json!({
+                    "thread_id": &tid,
+                    "sender_kind": if is_user { "user" } else { "bot" },
+                    "sender_id": if is_user { "user" } else { canban_types::MAIN_BOT_ID },
+                    "parts": parts,
+                    "trigger_turn": false,
+                }),
+            )?;
+        }
+        Ok(tid)
+    }
+
+    fn effective_http_timeout_ms(&self, method: &str) -> u64 {
+        if let Some(ov) = self.http_timeout_override_ms {
+            return ov.max(1_000);
+        }
+        self.engine
+            .lock()
+            .unwrap()
+            .health
+            .adaptive_http_timeout_ms(method)
     }
 
     pub fn set_offline(&mut self, world: &mut SimWorld, offline: bool) -> Result<()> {
@@ -1799,12 +1910,15 @@ impl WebUiSimSession {
                 params: wire_params.clone(),
                 queued_offline: false,
             });
+            let timeout_ms = self.effective_http_timeout_ms(req.method);
             self.in_flight.push(InFlightWebRpc::WaitingUplink {
                 rpc_id,
                 method: req.method,
                 params: wire_params,
                 exec_at_ms: now_ms.saturating_add(self.wan_uplink_ms),
                 downlink_ms: self.wan_downlink_ms,
+                timeout_ms,
+                deadline_ms: now_ms.saturating_add(timeout_ms),
                 response: req.response,
                 outbox_op_id: None,
                 is_snapshot_refresh: false,
@@ -1841,6 +1955,7 @@ impl WebUiSimSession {
                 .unwrap()
                 .health
                 .record_rpc_start(rpc_id, now_ms);
+            let timeout_ms = self.effective_http_timeout_ms(replay.method);
             let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel();
             self.in_flight.push(InFlightWebRpc::WaitingUplink {
                 rpc_id,
@@ -1848,6 +1963,8 @@ impl WebUiSimSession {
                 params: replay.params,
                 exec_at_ms: now_ms.saturating_add(self.wan_uplink_ms),
                 downlink_ms: self.wan_downlink_ms,
+                timeout_ms,
+                deadline_ms: now_ms.saturating_add(timeout_ms),
                 response: dummy_tx,
                 outbox_op_id: Some(replay.mutation_id),
                 is_snapshot_refresh: false,
@@ -1893,6 +2010,7 @@ impl WebUiSimSession {
             .unwrap()
             .health
             .record_rpc_start(rpc_id, now_ms);
+        let timeout_ms = self.effective_http_timeout_ms("app.state");
         let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel();
         self.in_flight.push(InFlightWebRpc::WaitingUplink {
             rpc_id,
@@ -1900,6 +2018,8 @@ impl WebUiSimSession {
             params,
             exec_at_ms: now_ms.saturating_add(self.wan_uplink_ms),
             downlink_ms: self.wan_downlink_ms,
+            timeout_ms,
+            deadline_ms: now_ms.saturating_add(timeout_ms),
             response: dummy_tx,
             outbox_op_id: None,
             is_snapshot_refresh: true,
@@ -2093,11 +2213,24 @@ impl WebUiSimSession {
                     params,
                     exec_at_ms,
                     downlink_ms,
+                    timeout_ms,
+                    deadline_ms,
                     response,
                     outbox_op_id,
                     is_snapshot_refresh,
                 } => {
-                    if exec_at_ms <= now_before {
+                    if self.enforce_http_timeouts && now_before >= deadline_ms {
+                        self.http_timeouts_triggered += 1;
+                        completed_outbox_or_ui.push((
+                            rpc_id,
+                            method,
+                            params,
+                            Err(anyhow!("Request timed out after {timeout_ms}ms")),
+                            Some(response),
+                            outbox_op_id,
+                            is_snapshot_refresh,
+                        ));
+                    } else if exec_at_ms <= now_before {
                         let pool = world.web_http_pool();
                         let target_host = self.host_name.clone();
                         let session_token = self.session_token.clone();
@@ -2106,8 +2239,9 @@ impl WebUiSimSession {
                         let world_wire_log = world.web_wire_log().clone();
                         let wire_dedup = Arc::clone(&self.wire_dedup);
                         let clock_ms = world.shared_elapsed_ms();
-                        let (res_tx, res_rx) = mpsc::unbounded_channel::<Result<Value>>();
+                        let (res_tx, res_rx) = mpsc::unbounded_channel::<(Result<Value>, usize)>();
                         world.web_client_spawn_local(move || async move {
+                            let mut wire_bytes = 0usize;
                             let res = async {
                                 let authority = format!("{target_host}:{SIM_WEB_PORT}");
                                 let req = SimHttpRequest::post_json(
@@ -2123,6 +2257,7 @@ impl WebUiSimSession {
                                 let req_bytes = req.body.len();
                                 let resp = pool.roundtrip(&target_host, SIM_WEB_PORT, &req).await?;
                                 let raw_len = resp.body.len();
+                                wire_bytes = raw_len;
                                 let parsed: Value = serde_json::from_slice(&resp.body)
                                     .with_context(|| {
                                         format!(
@@ -2177,13 +2312,15 @@ impl WebUiSimSession {
                                 Ok(result)
                             }
                             .await;
-                            let _ = res_tx.send(res);
+                            let _ = res_tx.send((res, wire_bytes));
                         })?;
                         next_flight.push(InFlightWebRpc::InFlightTurmoil {
                             rpc_id,
                             method,
                             params,
                             downlink_ms,
+                            timeout_ms,
+                            deadline_ms,
                             rx: res_rx,
                             response: Some(response),
                             outbox_op_id,
@@ -2196,6 +2333,8 @@ impl WebUiSimSession {
                             params,
                             exec_at_ms,
                             downlink_ms,
+                            timeout_ms,
+                            deadline_ms,
                             response,
                             outbox_op_id,
                             is_snapshot_refresh,
@@ -2207,70 +2346,112 @@ impl WebUiSimSession {
                     method,
                     params,
                     downlink_ms,
+                    timeout_ms,
+                    deadline_ms,
                     mut rx,
                     response,
                     outbox_op_id,
                     is_snapshot_refresh,
-                } => match rx.try_recv() {
-                    Ok(res) => {
-                        if downlink_ms == 0 {
+                } => {
+                    if self.enforce_http_timeouts && now_before >= deadline_ms {
+                        self.http_timeouts_triggered += 1;
+                        completed_outbox_or_ui.push((
+                            rpc_id,
+                            method,
+                            params,
+                            Err(anyhow!("Request timed out after {timeout_ms}ms")),
+                            response,
+                            outbox_op_id,
+                            is_snapshot_refresh,
+                        ));
+                        continue;
+                    }
+                    match rx.try_recv() {
+                        Ok((res, wire_bytes)) => {
+                            let transfer_ms = self
+                                .wan_bandwidth_bps
+                                .filter(|&bps| bps > 0)
+                                .map_or(0, |bps| (wire_bytes as u64).saturating_mul(1_000) / bps);
+                            let total_downlink = downlink_ms.saturating_add(transfer_ms);
+                            if total_downlink == 0 {
+                                completed_outbox_or_ui.push((
+                                    rpc_id,
+                                    method,
+                                    params,
+                                    res,
+                                    response,
+                                    outbox_op_id,
+                                    is_snapshot_refresh,
+                                ));
+                            } else {
+                                next_flight.push(InFlightWebRpc::WaitingDownlink {
+                                    rpc_id,
+                                    method,
+                                    params,
+                                    reply_at_ms: now_before.saturating_add(total_downlink),
+                                    timeout_ms,
+                                    deadline_ms,
+                                    result: res,
+                                    response,
+                                    outbox_op_id,
+                                    is_snapshot_refresh,
+                                });
+                            }
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
                             completed_outbox_or_ui.push((
                                 rpc_id,
                                 method,
                                 params,
-                                res,
+                                Err(anyhow!("turmoil WebUI HTTP task closed unexpectedly")),
                                 response,
                                 outbox_op_id,
                                 is_snapshot_refresh,
                             ));
-                        } else {
-                            next_flight.push(InFlightWebRpc::WaitingDownlink {
+                        }
+                        Err(mpsc::error::TryRecvError::Empty) => {
+                            next_flight.push(InFlightWebRpc::InFlightTurmoil {
                                 rpc_id,
                                 method,
                                 params,
-                                reply_at_ms: now_before.saturating_add(downlink_ms),
-                                result: res,
+                                downlink_ms,
+                                timeout_ms,
+                                deadline_ms,
+                                rx,
                                 response,
                                 outbox_op_id,
                                 is_snapshot_refresh,
                             });
                         }
                     }
-                    Err(mpsc::error::TryRecvError::Disconnected) => {
-                        completed_outbox_or_ui.push((
-                            rpc_id,
-                            method,
-                            params,
-                            Err(anyhow!("turmoil WebUI HTTP task closed unexpectedly")),
-                            response,
-                            outbox_op_id,
-                            is_snapshot_refresh,
-                        ));
-                    }
-                    Err(mpsc::error::TryRecvError::Empty) => {
-                        next_flight.push(InFlightWebRpc::InFlightTurmoil {
-                            rpc_id,
-                            method,
-                            params,
-                            downlink_ms,
-                            rx,
-                            response,
-                            outbox_op_id,
-                            is_snapshot_refresh,
-                        });
-                    }
-                },
+                }
                 InFlightWebRpc::WaitingDownlink {
                     rpc_id,
                     method,
                     params,
                     reply_at_ms,
+                    timeout_ms,
+                    deadline_ms,
                     result,
                     response,
                     outbox_op_id,
                     is_snapshot_refresh,
                 } => {
-                    if reply_at_ms <= now_before {
+                    if self.enforce_http_timeouts
+                        && now_before >= deadline_ms
+                        && reply_at_ms > deadline_ms
+                    {
+                        self.http_timeouts_triggered += 1;
+                        completed_outbox_or_ui.push((
+                            rpc_id,
+                            method,
+                            params,
+                            Err(anyhow!("Request timed out after {timeout_ms}ms")),
+                            response,
+                            outbox_op_id,
+                            is_snapshot_refresh,
+                        ));
+                    } else if reply_at_ms <= now_before {
                         completed_outbox_or_ui.push((
                             rpc_id,
                             method,
@@ -2286,6 +2467,8 @@ impl WebUiSimSession {
                             method,
                             params,
                             reply_at_ms,
+                            timeout_ms,
+                            deadline_ms,
                             result,
                             response,
                             outbox_op_id,

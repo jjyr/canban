@@ -2464,11 +2464,8 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                         ui.chats.threads.update(|map| {
                             map.entry(new_tid.clone())
                                 .or_insert_with(|| ThreadMessagesState {
-                                    messages: Vec::new(),
-                                    loading: false,
                                     initialized: true,
-                                    highwater_sequence: 0,
-                                    error: String::new(),
+                                    ..Default::default()
                                 });
                         });
                     }

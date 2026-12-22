@@ -10154,6 +10154,82 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             }
             world.hit("chaos.ui_wan_swarm.webui_steer_causal_order");
 
+            // Restore normal WAN latency before setting up the large-history slow-WAN slice.
+            web.set_wan_latency(world, 20, 20);
+            {
+                let large_tid = WebUiSimSession::seed_large_chat_history_thread(
+                    world,
+                    &web_host,
+                    web.session_token(),
+                    &format!("Chaos Large History {seed}"),
+                    &format!("ChaosLarge-{seed}"),
+                    36,
+                    12 * 1024,
+                )?;
+                web.refresh_server_snapshot_world(world)?;
+                let slow_bps = 45_000 + ((seed % 4) * 15_000);
+                web.set_wan_latency(world, wan_up_ms.min(1_500), wan_down_ms.min(2_000));
+                web.set_wan_bandwidth_bps(Some(slow_bps));
+                let timeouts_before = web.http_timeouts_triggered;
+                {
+                    let tid = large_tid.clone();
+                    web.act(move |_, st| {
+                        st.pop();
+                        st.push_chat(tid);
+                    })?;
+                }
+                {
+                    let tid = large_tid.clone();
+                    web.pump_until(world, 30_000, true, move |sess, _| {
+                        let loaded = sess.read({
+                            let tid = tid.clone();
+                            move |ui, _| {
+                                ui.chats.threads.with_untracked(|m| {
+                                    m.get(&tid)
+                                        .is_some_and(|st| st.initialized && !st.messages.is_empty())
+                                })
+                            }
+                        })?;
+                        Ok(loaded
+                            && sess
+                                .mounted
+                                .text(&format!("ChaosLarge-{seed}-36 assistant reply")))
+                    })?;
+                }
+                ensure!(
+                    web.http_timeouts_triggered == timeouts_before,
+                    "CHAOS UI SWARM (WebUI): large-history cold open timed out on slow WAN ({slow_bps} B/s)"
+                );
+                if web.mounted.node("Load earlier").is_some() {
+                    web.press("Load earlier")?;
+                    web.pump_until(world, 25_000, true, |sess, _| {
+                        Ok(!sess.has_in_flight_or_pending())
+                    })?;
+                }
+                let seqs = web.read({
+                    let tid = large_tid.clone();
+                    move |ui, _| {
+                        ui.chats.threads.with_untracked(|m| {
+                            m.get(&tid)
+                                .map(|st| {
+                                    st.messages
+                                        .iter()
+                                        .map(|msg| msg.sequence)
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default()
+                        })
+                    }
+                })?;
+                ensure!(
+                    !seqs.is_empty() && seqs.windows(2).all(|w| w[0] < w[1]),
+                    "CHAOS UI SWARM (WebUI): large-history sequences not strictly ascending: {seqs:?}"
+                );
+                web.set_wan_bandwidth_bps(None);
+                web.set_wan_latency(world, 20, 20);
+                world.hit("chaos.ui_wan_swarm.webui_large_history_slow_wan");
+            }
+
             // Restore normal WAN latency before setting up the offline burst fixtures via real WebUI HTTP RPCs.
             web.set_wan_latency(world, 20, 20);
             let chaos_card = world.web_rpc(

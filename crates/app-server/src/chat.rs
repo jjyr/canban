@@ -575,6 +575,10 @@ impl AppServer {
         let before_sequence = p.get("before_sequence").and_then(Value::as_u64);
         let after_sequence = p.get("after_sequence").and_then(Value::as_u64);
         let limit = p.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+        let max_bytes = p
+            .get("max_bytes")
+            .and_then(Value::as_u64)
+            .map(|b| (b as usize).clamp(1024, 16 * 1024 * 1024));
         let store = self.store.lock().unwrap();
         let db = store.db();
         let thread = match db.get_chat_thread(thread_id)? {
@@ -588,6 +592,9 @@ impl AppServer {
                         "thread": synthetic,
                         "messages": [],
                         "read_cursor": Value::Null,
+                        "has_more_before": false,
+                        "oldest_sequence": Value::Null,
+                        "truncated_by_bytes": false,
                     }));
                 }
                 if let Some(raw_bot_id) = thread_id.strip_prefix("thread:bot:")
@@ -603,6 +610,9 @@ impl AppServer {
                             "thread": synthetic,
                             "messages": [],
                             "read_cursor": Value::Null,
+                            "has_more_before": false,
+                            "oldest_sequence": Value::Null,
+                            "truncated_by_bytes": false,
                         }));
                     }
                 } else {
@@ -610,15 +620,23 @@ impl AppServer {
                 }
             }
         };
-        let messages =
-            db.list_chat_messages_page(&thread.id, before_sequence, after_sequence, limit)?;
+        let page = db.list_chat_messages_page_bounded(
+            &thread.id,
+            before_sequence,
+            after_sequence,
+            limit,
+            max_bytes,
+        )?;
         let read_cursor = db.get_chat_read(&thread.id)?;
         let session_usage = self.active_session_token_usage_for_thread(&db, &thread.id)?;
         Ok(json!({
             "thread": thread,
-            "messages": messages,
+            "messages": page.messages,
             "read_cursor": read_cursor,
             "session_usage": session_usage,
+            "has_more_before": page.has_more_before,
+            "oldest_sequence": page.oldest_sequence,
+            "truncated_by_bytes": page.truncated_by_bytes,
         }))
     }
 

@@ -4627,6 +4627,8 @@ fn verify_ui_task_agent_mentions_and_mobile_mine(world: &mut crate::world::SimWo
                     loading: false,
                     initialized: true,
                     highwater_sequence: 2,
+                    has_more_before: false,
+                    loading_older: false,
                     error: String::new(),
                 },
             );

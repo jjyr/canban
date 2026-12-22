@@ -1035,11 +1035,8 @@ fn seed_empty_thread_cache(ui: Ui, thread_id: &str) {
     ui.chats.threads.update(|map| {
         map.entry(thread_id.to_owned())
             .or_insert_with(|| ThreadMessagesState {
-                messages: Vec::new(),
-                loading: false,
                 initialized: true,
-                highwater_sequence: 0,
-                error: String::new(),
+                ..Default::default()
             });
     });
 }
@@ -5443,9 +5440,9 @@ fn thread_view_inner(
     });
     let needs_you_expanded = signal(true);
     chat_state::hydrate_thread_from_cache(ui, &thread_id);
-    let initial_msgs = ui.chats.threads.with_untracked(|map| {
+    let (initial_msgs, initial_has_more_before) = ui.chats.threads.with_untracked(|map| {
         map.get(&thread_id)
-            .map(|st| st.messages.clone())
+            .map(|st| (st.messages.clone(), st.has_more_before))
             .unwrap_or_default()
     });
     let already_initialized_empty = ui.chats.threads.with_untracked(|map| {
@@ -5454,6 +5451,8 @@ fn thread_view_inner(
     });
     let initially_hydrated = !initial_msgs.is_empty() || already_initialized_empty;
     let messages: Signal<Vec<ChatMessage>> = signal(initial_msgs);
+    let has_more_before = signal(initial_has_more_before);
+    let loading_older = signal(false);
     let visible_limit = signal(10_usize);
     let hydrated = signal(initially_hydrated);
     if !initially_hydrated {
@@ -5971,7 +5970,7 @@ fn thread_view_inner(
                 .map(|m| m.sequence)
                 .min()
         });
-        const MOBILE_MESSAGES_PAGE_LIMIT: u64 = 200;
+        const MOBILE_MESSAGES_PAGE_LIMIT: u64 = crate::web_sync::WEB_CHAT_INITIAL_PAGE_LIMIT;
         let after_seq = ui.chats.threads.with_untracked(|map| {
             map.get(&tid)
                 .filter(|st| st.initialized && st.highwater_sequence > 0)
@@ -5997,22 +5996,48 @@ fn thread_view_inner(
         let delta_flush_timer = std::rc::Rc::clone(&delta_flush_timer);
         let pending_delta_patches = std::rc::Rc::clone(&pending_delta_patches);
         ui.spawn(async move {
-            let res: anyhow::Result<Vec<ChatMessage>> = {
-                let mut req_params = json!({ "thread_id": tid.clone(), "limit": 200 });
+            let mut req_limit = MOBILE_MESSAGES_PAGE_LIMIT;
+            let mut req_max_bytes = crate::web_sync::WEB_CHAT_INITIAL_MAX_BYTES;
+            let res: anyhow::Result<(Vec<ChatMessage>, Option<bool>)> = loop {
+                let mut req_params = json!({
+                    "thread_id": tid.clone(),
+                    "limit": req_limit,
+                    "max_bytes": req_max_bytes,
+                });
                 if let Some(after) = after_seq {
                     req_params["after_sequence"] = json!(after.saturating_sub(1));
                 }
                 if let Some(ref h) = remote_host {
                     req_params["host_id"] = json!(h);
                 }
-                ui.call_routed_async("chat.messages.list", req_params, None)
+                match ui
+                    .call_routed_async("chat.messages.list", req_params, None)
                     .await
-                    .map(|val| {
-                        val.get("messages")
+                {
+                    Ok(val) => {
+                        let parsed = val
+                            .get("messages")
                             .cloned()
                             .and_then(|v| serde_json::from_value(v).ok())
-                            .unwrap_or_default()
-                    })
+                            .unwrap_or_default();
+                        let more = val.get("has_more_before").and_then(Value::as_bool);
+                        break Ok((parsed, more));
+                    }
+                    Err(err) => {
+                        if crate::web_sync::is_timeout_error_text(&err.to_string())
+                            && let Some((next_limit, next_bytes)) =
+                                crate::web_sync::next_shrunk_chat_page_budget(
+                                    req_limit,
+                                    req_max_bytes,
+                                )
+                        {
+                            req_limit = next_limit;
+                            req_max_bytes = next_bytes;
+                            continue;
+                        }
+                        break Err(err);
+                    }
+                }
             };
 
             if fetch_epoch.try_with(|v| *v) != Some(ticket) {
@@ -6020,7 +6045,7 @@ fn thread_view_inner(
             }
             let _ = loading.try_set(false);
             match res {
-                Ok(parsed) => {
+                Ok((parsed, incoming_has_more)) => {
                     let mut merged_list: Vec<ChatMessage> = Vec::new();
                     let mut last_seq = 0u64;
                     let mut confirmed_keys: Vec<String> = Vec::new();
@@ -6057,6 +6082,11 @@ fn thread_view_inner(
                             parsed,
                             after_seq.is_none(),
                         );
+                        if after_seq.is_none()
+                            && let Some(more) = incoming_has_more
+                        {
+                            entry.has_more_before = more;
+                        }
                         entry.loading = false;
                         entry.initialized = true;
                         entry.highwater_sequence = entry
@@ -6188,6 +6218,11 @@ fn thread_view_inner(
                         newly_settled.as_ref().map(|_| merged_list.clone());
                     if !messages.try_set(merged_list) {
                         return;
+                    }
+                    if after_seq.is_none()
+                        && let Some(more) = incoming_has_more
+                    {
+                        let _ = has_more_before.try_set(more);
                     }
                     if clear_pending_turn {
                         ui.chats.pending_turns.update(|map| {
@@ -7313,11 +7348,15 @@ fn thread_view_inner(
                                 .child(when(
                                     move || {
                                         hydrated.get()
-                                            && messages
+                                            && (messages
                                                 .with(|list| list.len() > visible_limit.get())
+                                                || has_more_before.get())
                                     },
                                     move || {
                                         press_target()
+                                            .accessibility_label(Some(SharedString::from(
+                                                "Load earlier",
+                                            )))
                                             .w_full()
                                             .min_h(px(44.))
                                             .rounded(px(10.))
@@ -7326,10 +7365,16 @@ fn thread_view_inner(
                                             .justify_center()
                                             .active(|s| s.opacity(0.72))
                                             .child(
-                                                text("Load earlier")
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(ACCENT),
+                                                text(move || {
+                                                    if loading_older.get() {
+                                                        "Loading earlier…"
+                                                    } else {
+                                                        "Load earlier"
+                                                    }
+                                                })
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(ACCENT),
                                             )
                                             .on_press(move |_: &()| {
                                                 trigger_haptic(Haptic::Selection);
@@ -7337,7 +7382,119 @@ fn thread_view_inner(
                                                 let (prev_y, prev_h) = last_scroll_metrics.get();
                                                 pending_prepend_anchor
                                                     .replace(Some((prev_y, prev_h)));
-                                                visible_limit.update(|n| *n = n.saturating_add(20));
+                                                let current_len =
+                                                    messages.with_untracked(Vec::len);
+                                                let cur_vis = visible_limit.get_untracked();
+                                                if current_len > cur_vis {
+                                                    visible_limit
+                                                        .update(|n| *n = n.saturating_add(20));
+                                                    return;
+                                                }
+                                                if !has_more_before.get_untracked()
+                                                    || loading_older.get_untracked()
+                                                {
+                                                    return;
+                                                }
+                                                let oldest_seq = messages.with_untracked(|list| {
+                                                    list.iter()
+                                                        .filter(|m| {
+                                                            !chat_state::is_placeholder_message(m)
+                                                        })
+                                                        .map(|m| m.sequence)
+                                                        .min()
+                                                });
+                                                let Some(before_seq) = oldest_seq else {
+                                                    return;
+                                                };
+                                                let tid = model
+                                                    .with_untracked(|m| m.thread_id.clone());
+                                                let remote_host =
+                                                    remote_host_for_entity(ui, &tid);
+                                                loading_older.set(true);
+                                                ui.spawn(async move {
+                                                    let mut req_limit =
+                                                        crate::web_sync::WEB_CHAT_OLDER_PAGE_LIMIT;
+                                                    let mut req_max_bytes =
+                                                        crate::web_sync::WEB_CHAT_INITIAL_MAX_BYTES;
+                                                    let res: anyhow::Result<(
+                                                        Vec<ChatMessage>,
+                                                        bool,
+                                                    )> = loop {
+                                                        let mut req_params = json!({
+                                                            "thread_id": tid.clone(),
+                                                            "before_sequence": before_seq,
+                                                            "limit": req_limit,
+                                                            "max_bytes": req_max_bytes,
+                                                        });
+                                                        if let Some(ref h) = remote_host {
+                                                            req_params["host_id"] = json!(h);
+                                                        }
+                                                        match ui
+                                                            .call_routed_async(
+                                                                "chat.messages.list",
+                                                                req_params,
+                                                                None,
+                                                            )
+                                                            .await
+                                                        {
+                                                            Ok(val) => {
+                                                                let older: Vec<ChatMessage> = val
+                                                                    .get("messages")
+                                                                    .cloned()
+                                                                    .and_then(|v| {
+                                                                        serde_json::from_value(v)
+                                                                            .ok()
+                                                                    })
+                                                                    .unwrap_or_default();
+                                                                let more = val
+                                                                    .get("has_more_before")
+                                                                    .and_then(Value::as_bool)
+                                                                    .unwrap_or(false);
+                                                                break Ok((older, more));
+                                                            }
+                                                            Err(err) => {
+                                                                if crate::web_sync::is_timeout_error_text(
+                                                                    &err.to_string(),
+                                                                ) && let Some((
+                                                                    next_limit,
+                                                                    next_bytes,
+                                                                )) = crate::web_sync::next_shrunk_chat_page_budget(
+                                                                    req_limit,
+                                                                    req_max_bytes,
+                                                                ) {
+                                                                    req_limit = next_limit;
+                                                                    req_max_bytes = next_bytes;
+                                                                    continue;
+                                                                }
+                                                                break Err(err);
+                                                            }
+                                                        }
+                                                    };
+                                                    let _ = loading_older.try_set(false);
+                                                    if let Ok((older, more)) = res {
+                                                        let added = older.len();
+                                                        let mut merged_list = Vec::new();
+                                                        ui.chats.threads.update(|map| {
+                                                            let entry = map
+                                                                .entry(tid.clone())
+                                                                .or_default();
+                                                            chat_state::merge_chat_messages_monotonic(
+                                                                &mut entry.messages,
+                                                                older,
+                                                                false,
+                                                            );
+                                                            entry.has_more_before = more;
+                                                            merged_list = entry.messages.clone();
+                                                        });
+                                                        let _ = messages.try_set(merged_list);
+                                                        let _ = has_more_before.try_set(more);
+                                                        if let Some(cur) = visible_limit.try_get() {
+                                                            let _ = visible_limit.try_set(
+                                                                cur.saturating_add(added.max(20)),
+                                                            );
+                                                        }
+                                                    }
+                                                });
                                             })
                                     },
                                 ))

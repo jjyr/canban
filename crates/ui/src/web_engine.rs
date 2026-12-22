@@ -2131,6 +2131,11 @@ impl<H: WebHost> WebClientEngine<H> {
         method: &str,
         params: Value,
     ) -> std::result::Result<Value, WebRpcError> {
+        let timeout_ms = if crate::web_sync::is_heavy_read_rpc(method) {
+            crate::web_sync::HEAVY_READ_BASE_HTTP_TIMEOUT_MS
+        } else {
+            DEFAULT_HTTP_TIMEOUT_MS
+        };
         let resp = self
             .host
             .http_fetch(WebHttpRequest {
@@ -2140,7 +2145,7 @@ impl<H: WebHost> WebClientEngine<H> {
                     "method": method,
                     "params": params,
                 })),
-                timeout_ms: DEFAULT_HTTP_TIMEOUT_MS,
+                timeout_ms,
             })
             .await?;
         if resp.status == 401 {

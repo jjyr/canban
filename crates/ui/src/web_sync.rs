@@ -53,6 +53,59 @@ pub const WS_SILENCE_PROBE_MS: u64 = 35_000;
 pub const MIN_ADAPTIVE_PING_TIMEOUT_MS: u64 = 4_000;
 /// Maximum adaptive WebSocket ping probe timeout (`ms`).
 pub const MAX_ADAPTIVE_PING_TIMEOUT_MS: u64 = 15_000;
+/// Base HTTP RPC timeout (`ms`) for standard interactive RPCs.
+pub const MIN_ADAPTIVE_HTTP_TIMEOUT_MS: u64 = 15_000;
+/// Base HTTP RPC timeout (`ms`) for heavy read / history / remote-aggregation RPCs.
+pub const HEAVY_READ_BASE_HTTP_TIMEOUT_MS: u64 = 30_000;
+/// Upper bound (`ms`) for adaptive HTTP RPC timeouts on slow WAN links.
+pub const MAX_ADAPTIVE_HTTP_TIMEOUT_MS: u64 = 60_000;
+/// Initial message page limit for WebUI / Mobile chat thread open (fast tail-first paint).
+pub const WEB_CHAT_INITIAL_PAGE_LIMIT: u64 = 30;
+/// Message page limit when loading earlier history (`before_sequence`).
+pub const WEB_CHAT_OLDER_PAGE_LIMIT: u64 = 30;
+/// Initial byte budget (`256 KiB`) for WebUI / Mobile `chat.messages.list` pages.
+pub const WEB_CHAT_INITIAL_MAX_BYTES: u64 = 256 * 1024;
+/// Minimum message limit floor when shrinking a timed-out `chat.messages.list` request.
+pub const WEB_CHAT_MIN_ADAPTIVE_LIMIT: u64 = 5;
+/// Minimum byte budget floor (`32 KiB`) when shrinking a timed-out `chat.messages.list` request.
+pub const WEB_CHAT_MIN_ADAPTIVE_MAX_BYTES: u64 = 32 * 1024;
+
+/// Returns `true` for read-heavy RPCs that may traverse remote hosts or transfer multi-item
+/// history/diff payloads and therefore warrant a larger base HTTP timeout budget.
+pub fn is_heavy_read_rpc(method: &str) -> bool {
+    matches!(
+        method,
+        "chat.messages.list"
+            | "timeline.list"
+            | "app.state"
+            | "git.compare"
+            | "git.log"
+            | "git.commit_detail"
+            | "git.file_lines"
+            | "review.preview"
+            | "agent.run.transcript"
+            | "swarm.board.list"
+            | "project.export"
+    )
+}
+
+/// Computes the next smaller `(limit, max_bytes)` page budget after a `chat.messages.list`
+/// timeout, returning `None` once both dimensions have reached their adaptive floors.
+pub fn next_shrunk_chat_page_budget(limit: u64, max_bytes: u64) -> Option<(u64, u64)> {
+    let next_limit = (limit / 2).max(WEB_CHAT_MIN_ADAPTIVE_LIMIT);
+    let next_bytes = (max_bytes / 2).max(WEB_CHAT_MIN_ADAPTIVE_MAX_BYTES);
+    if next_limit == limit && next_bytes == max_bytes {
+        None
+    } else {
+        Some((next_limit, next_bytes))
+    }
+}
+
+/// Returns `true` when an RPC error message indicates a network/request timeout.
+pub fn is_timeout_error_text(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("timed out") || lower.contains("timeout")
+}
 
 const PERSISTED_STORAGE_VERSION: u32 = 1;
 
@@ -223,6 +276,25 @@ impl WebNetworkHealth {
             .unwrap_or(0)
             .saturating_mul(3)
             .clamp(MIN_ADAPTIVE_PING_TIMEOUT_MS, MAX_ADAPTIVE_PING_TIMEOUT_MS)
+    }
+
+    /// Adaptive HTTP RPC timeout (`ms`) scaled by RPC class (`is_heavy_read_rpc`),
+    /// observed EWMA RTT (`4 * ewma`), and recent consecutive timeouts, bounded to
+    /// `[base, MAX_ADAPTIVE_HTTP_TIMEOUT_MS]`.
+    pub fn adaptive_http_timeout_ms(&self, method: &str) -> u64 {
+        if method == "app.ping" {
+            return 10_000;
+        }
+        let base = if is_heavy_read_rpc(method) {
+            HEAVY_READ_BASE_HTTP_TIMEOUT_MS
+        } else {
+            MIN_ADAPTIVE_HTTP_TIMEOUT_MS
+        };
+        let rtt_boost = self.ewma_rtt_ms.unwrap_or(0).saturating_mul(4);
+        let timeout_boost = u64::from(self.consecutive_http_timeouts.min(3)).saturating_mul(10_000);
+        base.saturating_add(rtt_boost)
+            .saturating_add(timeout_boost)
+            .clamp(base, MAX_ADAPTIVE_HTTP_TIMEOUT_MS)
     }
 
     /// Returns `true` when at least `35_000ms` have elapsed since the last WebSocket frame.

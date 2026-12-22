@@ -2178,6 +2178,8 @@ fn DesktopChatLinksProbe(props: DesktopChatLinksProbeProps) -> impl IntoElement 
                         loading: false,
                         initialized: true,
                         highwater_sequence: highwater,
+                        has_more_before: false,
+                        loading_older: false,
                         error: String::new(),
                     },
                 );
@@ -2331,6 +2333,8 @@ fn MobileChatLinksProbe(props: MobileChatLinksProbeProps) -> impl IntoElement {
                     loading: false,
                     initialized: true,
                     highwater_sequence: highwater,
+                    has_more_before: false,
+                    loading_older: false,
                     error: String::new(),
                 },
             );

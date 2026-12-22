@@ -1123,6 +1123,8 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "multi_host_web_payload.mobile_strip_verified",
     "multi_host_web_payload.if_none_match_verified",
     "multi_host_web_payload.gzip_compression_verified",
+    "multi_host_web_payload.large_history_slow_wan_verified",
+    "multi_host_web_payload.adaptive_shrink_recovery_verified",
     "multi_host_web_payload.transport_zstd_verified",
     "multi_host_web_payload.bounce_resync_verified",
     "web_flaky.incremental_chat_delta_verified",
@@ -1483,6 +1485,8 @@ const MULTI_HOST_WEB_PAYLOAD_REQUIRED_COVERAGE: &[&str] = &[
     "multi_host_web_payload.mobile_strip_verified",
     "multi_host_web_payload.if_none_match_verified",
     "multi_host_web_payload.gzip_compression_verified",
+    "multi_host_web_payload.large_history_slow_wan_verified",
+    "multi_host_web_payload.adaptive_shrink_recovery_verified",
     "multi_host_web_payload.transport_zstd_verified",
     "multi_host_web_payload.bounce_resync_verified",
 ];
@@ -1767,6 +1771,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.ui_wan_swarm.mobile_steer_causal_order",
     "chaos.ui_wan_swarm.webui",
     "chaos.ui_wan_swarm.webui_steer_causal_order",
+    "chaos.ui_wan_swarm.webui_large_history_slow_wan",
     "chaos.wan.asymmetric_jitter_spike",
     "chaos.wire_and_app_state_budget_checked",
 ];

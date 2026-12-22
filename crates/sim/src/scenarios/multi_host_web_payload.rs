@@ -526,6 +526,196 @@ pub fn run(seed: u64) -> Result<u64> {
             chat_list["messages"].is_array(),
             "chat.messages.list must return messages array"
         );
+
+        // 4a-large. Large chat history + slow WAN bandwidth + byte-budgeted pagination +
+        // adaptive shrink-on-timeout recovery via real mounted `WebUiSimSession`.
+        {
+            use crate::webui_sim::WebUiSimSession;
+            let large_tid = WebUiSimSession::seed_large_chat_history_thread(
+                world,
+                "local-server",
+                &session_token,
+                "Large History Remote Session",
+                "LargeHistMsg",
+                60,
+                16 * 1024,
+            )?;
+            let bounded_page = world.web_rpc(
+                "local-server",
+                &session_token,
+                "chat.messages.list",
+                json!({
+                    "thread_id": &large_tid,
+                    "limit": 30,
+                    "max_bytes": 128 * 1024,
+                }),
+            )?;
+            let bounded_raw_bytes = serde_json::to_vec(&bounded_page)?.len();
+            ensure!(
+                bounded_page["has_more_before"].as_bool() == Some(true),
+                "byte-bounded chat.messages.list must report has_more_before=true: {bounded_page}"
+            );
+            ensure!(
+                bounded_page["truncated_by_bytes"].as_bool() == Some(true),
+                "byte-bounded chat.messages.list must report truncated_by_bytes=true: {bounded_page}"
+            );
+            ensure!(
+                bounded_page["oldest_sequence"].as_u64().is_some(),
+                "byte-bounded chat.messages.list must report oldest_sequence"
+            );
+            ensure!(
+                bounded_raw_bytes < 256 * 1024,
+                "byte-bounded chat.messages.list raw wire size ({bounded_raw_bytes}B) should stay well under 256 KiB",
+            );
+
+            // Mount real Mobile WebUI on a slow WAN (1500ms/2000ms latency + 40 KB/s downlink).
+            let mut slow_web = WebUiSimSession::new(world, "local-server", seed ^ 0x4A7E, 20, 20)?;
+            slow_web.refresh_server_snapshot_world(world)?;
+            slow_web.pump_until(world, 5_000, true, |sess, _| {
+                Ok(!sess.has_in_flight_or_pending())
+            })?;
+            slow_web.set_wan_latency(world, 1_500, 2_000);
+            slow_web.set_wan_bandwidth_bps(Some(40_000));
+            {
+                let tid = large_tid.clone();
+                slow_web.act(move |_, st| st.push_chat(tid))?;
+            }
+            {
+                let tid = large_tid.clone();
+                slow_web.pump_until(world, 30_000, true, move |sess, _| {
+                    let loaded = sess.read({
+                        let tid = tid.clone();
+                        move |ui, _| {
+                            ui.chats.threads.with_untracked(|m| {
+                                m.get(&tid)
+                                    .is_some_and(|st| st.initialized && !st.messages.is_empty())
+                            })
+                        }
+                    })?;
+                    Ok(loaded && sess.mounted.text("LargeHistMsg-60 assistant reply"))
+                })?;
+            }
+            ensure!(
+                slow_web.http_timeouts_triggered == 0,
+                "slow WAN large-history cold open must succeed with 0 HTTP timeouts, got {}",
+                slow_web.http_timeouts_triggered
+            );
+            let initial_loaded_count = slow_web.read({
+                let tid = large_tid.clone();
+                move |ui, _| {
+                    ui.chats.threads.with_untracked(|m| {
+                        m.get(&tid)
+                            .map(|st| (st.messages.len(), st.has_more_before))
+                    })
+                }
+            })?;
+            let (init_len, init_has_more) =
+                initial_loaded_count.context("large_tid missing from ui.chats.threads")?;
+            ensure!(
+                init_has_more && init_len < 60,
+                "initial byte-bounded page should load partial tail with has_more_before=true (len={init_len}, has_more={init_has_more})"
+            );
+            ensure!(
+                slow_web.mounted.node("Load earlier").is_some(),
+                "Load earlier button must be visible when has_more_before=true"
+            );
+
+            // Press "Load earlier" until an older `before_sequence` page is fetched over slow WAN.
+            for _ in 0..3 {
+                if slow_web.mounted.node("Load earlier").is_some() {
+                    slow_web.press("Load earlier")?;
+                    slow_web.pump_until(world, 25_000, true, |sess, _| {
+                        Ok(!sess.has_in_flight_or_pending())
+                    })?;
+                }
+            }
+            let after_older = slow_web
+                .read({
+                    let tid = large_tid.clone();
+                    move |ui, _| {
+                        ui.chats.threads.with_untracked(|m| {
+                            m.get(&tid).map(|st| {
+                                st.messages
+                                    .iter()
+                                    .map(|msg| msg.sequence)
+                                    .collect::<Vec<_>>()
+                            })
+                        })
+                    }
+                })?
+                .context("large_tid missing after Load earlier")?;
+            ensure!(
+                after_older.len() > init_len,
+                "pressing Load earlier must fetch older messages ({} -> {})",
+                init_len,
+                after_older.len()
+            );
+            ensure!(
+                after_older.windows(2).all(|w| w[0] < w[1]),
+                "loaded chat messages must remain strictly ascending with zero duplicates: {after_older:?}"
+            );
+            ensure!(
+                slow_web.http_timeouts_triggered == 0,
+                "Load earlier pagination over slow WAN must incur 0 HTTP timeouts, got {}",
+                slow_web.http_timeouts_triggered
+            );
+            world.hit("multi_host_web_payload.large_history_slow_wan_verified");
+
+            // Adaptive shrink-on-timeout proof: seed a second large thread and inject a tight
+            // 2.5s timeout on a 40 KB/s link so the initial 256 KiB page times out and the UI
+            // automatically shrinks (limit, max_bytes) to recover cleanly without an error banner.
+            slow_web.set_wan_latency(world, 20, 20);
+            slow_web.set_wan_bandwidth_bps(None);
+            let shrink_tid = WebUiSimSession::seed_large_chat_history_thread(
+                world,
+                "local-server",
+                &session_token,
+                "Large History Shrink Recovery",
+                "ShrinkMsg",
+                40,
+                24 * 1024,
+            )?;
+            slow_web.refresh_server_snapshot_world(world)?;
+            slow_web.set_wan_latency(world, 250, 250);
+            slow_web.set_wan_bandwidth_bps(Some(35_000));
+            slow_web.set_http_timeout_override_ms(Some(2_500));
+            {
+                let tid = shrink_tid.clone();
+                slow_web.act(move |_, st| {
+                    st.pop();
+                    st.push_chat(tid);
+                })?;
+            }
+            {
+                let tid = shrink_tid.clone();
+                slow_web.pump_until(world, 30_000, true, move |sess, _| {
+                    let loaded = sess.read({
+                        let tid = tid.clone();
+                        move |ui, _| {
+                            ui.chats.threads.with_untracked(|m| {
+                                m.get(&tid)
+                                    .is_some_and(|st| st.initialized && !st.messages.is_empty())
+                            })
+                        }
+                    })?;
+                    Ok(loaded && sess.mounted.text("ShrinkMsg-40 assistant reply"))
+                })?;
+            }
+            ensure!(
+                slow_web.http_timeouts_triggered >= 1,
+                "tight timeout injection should trigger >= 1 HTTP timeout before adaptive shrink recovers"
+            );
+            ensure!(
+                slow_web.mounted.node("Retry").is_none(),
+                "adaptive shrink-on-timeout recovery must open the thread cleanly without showing Retry error banner"
+            );
+            world.hit("multi_host_web_payload.adaptive_shrink_recovery_verified");
+            slow_web.set_http_timeout_override_ms(None);
+            slow_web.set_wan_bandwidth_bps(None);
+            slow_web.set_wan_latency(world, 20, 20);
+            drop(slow_web);
+        }
+
         let (timeline, _) = tracked_web_rpc(
             world,
             "local-server",

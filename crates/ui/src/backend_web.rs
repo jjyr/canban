@@ -1942,6 +1942,7 @@ async fn raw_rpc_call(method: &str, params: &Value) -> std::result::Result<Value
         },
     )));
 
+    let timeout_ms = STATE.with(|s| s.borrow().sync.health.adaptive_http_timeout_ms(method));
     let fetch_res = fetch_json(
         "POST",
         "/api/rpc",
@@ -1949,7 +1950,7 @@ async fn raw_rpc_call(method: &str, params: &Value) -> std::result::Result<Value
             "method": method,
             "params": params,
         })),
-        DEFAULT_HTTP_TIMEOUT_MS,
+        timeout_ms,
     )
     .await;
 

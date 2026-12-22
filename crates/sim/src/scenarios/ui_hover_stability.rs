@@ -349,6 +349,8 @@ fn HoverProbe(props: ProbeProps) -> impl IntoElement {
                 loading: false,
                 initialized: true,
                 highwater_sequence: 2,
+                has_more_before: false,
+                loading_older: false,
                 error: String::new(),
             },
         );
@@ -392,6 +394,8 @@ fn HoverProbe(props: ProbeProps) -> impl IntoElement {
                 loading: false,
                 initialized: true,
                 highwater_sequence: 2,
+                has_more_before: false,
+                loading_older: false,
                 error: String::new(),
             },
         );
@@ -1217,6 +1221,8 @@ fn ChatRunningCommandProbe(props: ChatRunningCommandProps) -> impl IntoElement {
                 loading: false,
                 initialized: true,
                 highwater_sequence: 4,
+                has_more_before: false,
+                loading_older: false,
                 error: String::new(),
             },
         );
@@ -1839,6 +1845,8 @@ fn verify_desktop_tool_call_zero_flicker(
                                 loading: false,
                                 initialized: true,
                                 highwater_sequence: hw,
+                                has_more_before: false,
+                                loading_older: false,
                                 error: String::new(),
                             },
                         );
@@ -2636,6 +2644,8 @@ fn ChromeBarLongTitleProbe(props: ChromeBarLongTitleProps) -> impl IntoElement {
                 loading: false,
                 initialized: true,
                 highwater_sequence: 1,
+                has_more_before: false,
+                loading_older: false,
                 error: String::new(),
             },
         );
@@ -2921,6 +2931,8 @@ fn TaskBriefOutcomeProbe(props: TaskBriefOutcomeProps) -> impl IntoElement {
                 loading: false,
                 initialized: true,
                 highwater_sequence: 2,
+                has_more_before: false,
+                loading_older: false,
                 error: String::new(),
             },
         );
@@ -3508,6 +3520,8 @@ fn ComposerQueueProbe(props: ComposerQueueProbeProps) -> impl IntoElement {
                 loading: false,
                 initialized: true,
                 highwater_sequence: 2,
+                has_more_before: false,
+                loading_older: false,
                 error: String::new(),
             },
         );
@@ -3933,6 +3947,8 @@ fn ChromeBarGitSyncProbe(props: ChromeBarGitSyncProps) -> impl IntoElement {
                     loading: false,
                     initialized: true,
                     highwater_sequence: 1,
+                    has_more_before: false,
+                    loading_older: false,
                     error: String::new(),
                 },
             );
@@ -5316,6 +5332,8 @@ fn BranchDiffSummaryProbe(props: BranchDiffSummaryProps) -> impl IntoElement {
                 loading: false,
                 initialized: true,
                 highwater_sequence: 1,
+                has_more_before: false,
+                loading_older: false,
                 error: String::new(),
             },
         );
@@ -8611,6 +8629,8 @@ fn verify_desktop_chat_ux_and_theme_invariants(
                         loading: false,
                         initialized: true,
                         highwater_sequence: 9,
+                        has_more_before: false,
+                        loading_older: false,
                         error: String::new(),
                     },
                 );

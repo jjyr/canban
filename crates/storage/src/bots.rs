@@ -146,6 +146,21 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ChatThread> {
     })
 }
 
+/// Bounded, cursor-paginated chat message page returned by [`Db::list_chat_messages_page_bounded`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChatMessagesPage {
+    pub messages: Vec<ChatMessage>,
+    pub has_more_before: bool,
+    pub oldest_sequence: Option<u64>,
+    pub truncated_by_bytes: bool,
+}
+
+fn estimate_message_row_bytes(row: &Row<'_>) -> rusqlite::Result<usize> {
+    let parts_len: i64 = row.get(12)?;
+    let ext_len: i64 = row.get(13)?;
+    Ok(parts_len.max(0) as usize + ext_len.max(0) as usize + 256)
+}
+
 fn message_from_row(row: &Row<'_>) -> rusqlite::Result<ChatMessage> {
     let sequence: i64 = row.get(2)?;
     let sender_kind: String = row.get(4)?;
@@ -987,36 +1002,138 @@ impl Db<'_> {
         after_sequence: Option<u64>,
         limit: usize,
     ) -> Result<Vec<ChatMessage>> {
-        let capped = limit.clamp(1, 500) as i64;
+        Ok(self
+            .list_chat_messages_page_bounded(
+                thread_id,
+                before_sequence,
+                after_sequence,
+                limit,
+                None,
+            )?
+            .messages)
+    }
+
+    /// Cursor- and byte-budget-paginated message listing for a thread, always returned in
+    /// ascending `sequence` order.
+    ///
+    /// When `max_bytes` is `Some(budget)`, rows are accumulated up to `budget` estimated JSON
+    /// wire bytes while always including at least one message if any exist (so a single large
+    /// message never produces an empty page). Rows beyond the byte budget are never JSON-decoded.
+    pub fn list_chat_messages_page_bounded(
+        &self,
+        thread_id: &str,
+        before_sequence: Option<u64>,
+        after_sequence: Option<u64>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> Result<ChatMessagesPage> {
+        let capped = limit.clamp(1, 500);
+        let probe_limit = (capped + 1) as i64;
+        let budget = max_bytes.map(|b| b.max(1024));
+
         if let Some(after) = after_sequence {
             let mut q = self.conn.prepare(&format!(
-                "SELECT {MESSAGE_COLS} FROM chat_messages \
+                "SELECT {MESSAGE_COLS}, LENGTH(CAST(parts_json AS BLOB)), \
+                 COALESCE(LENGTH(CAST(external_sender_json AS BLOB)), 0) \
+                 FROM chat_messages \
                  WHERE thread_id = ?1 AND sequence > ?2 \
                  ORDER BY sequence ASC LIMIT ?3"
             ))?;
-            let rows = q.query_map(params![thread_id, after as i64, capped], message_from_row)?;
-            return Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?);
+            let mut rows = q.query(params![thread_id, after as i64, probe_limit])?;
+            let mut list = Vec::new();
+            let mut acc_bytes = 0usize;
+            let mut truncated_by_bytes = false;
+            while let Some(row) = rows.next()? {
+                if list.len() >= capped {
+                    break;
+                }
+                let est = estimate_message_row_bytes(row)?;
+                if let Some(max_b) = budget
+                    && !list.is_empty()
+                    && acc_bytes.saturating_add(est) > max_b
+                {
+                    truncated_by_bytes = true;
+                    break;
+                }
+                list.push(message_from_row(row)?);
+                acc_bytes = acc_bytes.saturating_add(est);
+            }
+            let oldest_sequence = list.first().map(|m| m.sequence);
+            return Ok(ChatMessagesPage {
+                messages: list,
+                has_more_before: false,
+                oldest_sequence,
+                truncated_by_bytes,
+            });
         }
+
+        let mut list = Vec::new();
+        let mut acc_bytes = 0usize;
+        let mut has_more_before = false;
+        let mut truncated_by_bytes = false;
+
         if let Some(before) = before_sequence {
             let mut q = self.conn.prepare(&format!(
-                "SELECT {MESSAGE_COLS} FROM chat_messages \
+                "SELECT {MESSAGE_COLS}, LENGTH(CAST(parts_json AS BLOB)), \
+                 COALESCE(LENGTH(CAST(external_sender_json AS BLOB)), 0) \
+                 FROM chat_messages \
                  WHERE thread_id = ?1 AND sequence < ?2 \
                  ORDER BY sequence DESC LIMIT ?3"
             ))?;
-            let rows = q.query_map(params![thread_id, before as i64, capped], message_from_row)?;
-            let mut list = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-            list.reverse();
-            return Ok(list);
+            let mut rows = q.query(params![thread_id, before as i64, probe_limit])?;
+            while let Some(row) = rows.next()? {
+                if list.len() >= capped {
+                    has_more_before = true;
+                    break;
+                }
+                let est = estimate_message_row_bytes(row)?;
+                if let Some(max_b) = budget
+                    && !list.is_empty()
+                    && acc_bytes.saturating_add(est) > max_b
+                {
+                    truncated_by_bytes = true;
+                    has_more_before = true;
+                    break;
+                }
+                list.push(message_from_row(row)?);
+                acc_bytes = acc_bytes.saturating_add(est);
+            }
+        } else {
+            let mut q = self.conn.prepare(&format!(
+                "SELECT {MESSAGE_COLS}, LENGTH(CAST(parts_json AS BLOB)), \
+                 COALESCE(LENGTH(CAST(external_sender_json AS BLOB)), 0) \
+                 FROM chat_messages \
+                 WHERE thread_id = ?1 \
+                 ORDER BY sequence DESC LIMIT ?2"
+            ))?;
+            let mut rows = q.query(params![thread_id, probe_limit])?;
+            while let Some(row) = rows.next()? {
+                if list.len() >= capped {
+                    has_more_before = true;
+                    break;
+                }
+                let est = estimate_message_row_bytes(row)?;
+                if let Some(max_b) = budget
+                    && !list.is_empty()
+                    && acc_bytes.saturating_add(est) > max_b
+                {
+                    truncated_by_bytes = true;
+                    has_more_before = true;
+                    break;
+                }
+                list.push(message_from_row(row)?);
+                acc_bytes = acc_bytes.saturating_add(est);
+            }
         }
-        let mut q = self.conn.prepare(&format!(
-            "SELECT {MESSAGE_COLS} FROM chat_messages \
-             WHERE thread_id = ?1 \
-             ORDER BY sequence DESC LIMIT ?2"
-        ))?;
-        let rows = q.query_map(params![thread_id, capped], message_from_row)?;
-        let mut list = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+
         list.reverse();
-        Ok(list)
+        let oldest_sequence = list.first().map(|m| m.sequence);
+        Ok(ChatMessagesPage {
+            messages: list,
+            has_more_before,
+            oldest_sequence,
+            truncated_by_bytes,
+        })
     }
 
     pub fn list_recent_chat_messages(
