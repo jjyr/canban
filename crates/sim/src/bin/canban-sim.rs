@@ -3277,8 +3277,8 @@ mod tests {
         let unique: BTreeSet<&str> = all.iter().copied().collect();
         assert_eq!(
             all.len(),
-            413,
-            "full suite coverage gate must require 413 properties"
+            416,
+            "full suite coverage gate must require 416 properties"
         );
         assert_eq!(
             unique.len(),
@@ -3336,8 +3336,8 @@ mod tests {
         let chaos_unique: BTreeSet<&str> = chaos_all.iter().copied().collect();
         assert_eq!(
             chaos_all.len(),
-            120,
-            "chaos random coverage gate must require 120 properties"
+            121,
+            "chaos random coverage gate must require 121 properties"
         );
         assert_eq!(
             chaos_unique.len(),
@@ -3353,8 +3353,8 @@ mod tests {
         let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
         assert_eq!(
             chaos_24_all.len(),
-            126,
-            "chaos 24-seed coverage gate must require 126 properties"
+            127,
+            "chaos 24-seed coverage gate must require 127 properties"
         );
         assert_eq!(
             chaos_24_unique.len(),
