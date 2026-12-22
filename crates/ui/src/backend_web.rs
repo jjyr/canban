@@ -12,8 +12,8 @@ pub use crate::web_engine::{WebRpcError, WebSessionStatus, WsConnectionState};
 use crate::{
     backend::BackendEvent,
     web_engine::{
-        AUTH_HTTP_TIMEOUT_MS, DEFAULT_HTTP_TIMEOUT_MS, WEB_DEVICE_PREFS_STORAGE_KEY,
-        WEB_SESSION_PREFS_STORAGE_KEY, WebPreferences, into_anyhow_rpc_error,
+        AUTH_HTTP_TIMEOUT_MS, WEB_DEVICE_PREFS_STORAGE_KEY, WEB_SESSION_PREFS_STORAGE_KEY,
+        WebPreferences, into_anyhow_rpc_error,
     },
     web_sync::{
         DEGRADED_IN_FLIGHT_MS, MAX_CONCURRENT_OUTBOX_IN_FLIGHT, PendingReplay, QuotaEvictionStep,

@@ -8705,6 +8705,7 @@ fn thread_view_inner(
                             .on_focus(move |_: &()| composer_focused.set(true))
                             .on_blur(move |_: &()| composer_focused.set(false))
                             .multiline(true)
+                            .auto_fill(nsh_core::AutoFill::Off)
                             .submit_behavior(SubmitBehavior::Newline)
                             .placeholder(move || composer_placeholder.get())
                             .w_full()
