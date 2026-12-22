@@ -167,6 +167,23 @@ fn unquote_git_path(path: &str) -> String {
     }
 }
 
+fn parse_numstat_totals(bytes: &[u8]) -> (usize, usize) {
+    let mut add_sum = 0usize;
+    let mut del_sum = 0usize;
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let mut cols = line.split('\t');
+        if let (Some(a), Some(d)) = (cols.next(), cols.next()) {
+            if let Ok(n) = a.trim().parse::<usize>() {
+                add_sum = add_sum.saturating_add(n);
+            }
+            if let Ok(n) = d.trim().parse::<usize>() {
+                del_sum = del_sum.saturating_add(n);
+            }
+        }
+    }
+    (add_sum, del_sum)
+}
+
 fn zero_separated_names(bytes: &[u8]) -> Vec<String> {
     bytes
         .split(|b| *b == 0)
@@ -302,13 +319,6 @@ impl Ops {
         {
             return gh.to_owned();
         }
-        if let Some(t) = project
-            .and_then(|p| p.target_branch.as_deref())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return t.to_owned();
-        }
         if let Some(b) = project
             .and_then(|p| p.workflow.workspace.base_branch.as_deref())
             .map(str::trim)
@@ -376,6 +386,15 @@ impl Ops {
             .to_owned();
         let has_sync_remote = self.has_remote(dir, &sync_remote);
         let preferred_remotes = [sync_remote.as_str(), remote_name.as_str()];
+        // Never place the default `"origin"` ahead of `"upstream"` when resolving the canonical
+        // default base ref / branch: in fork repos with both `origin` and `upstream`, `upstream`
+        // must take precedence over `origin`.
+        let mut base_preferred_remotes: Vec<&str> = Vec::new();
+        for r in preferred_remotes {
+            if r != "origin" && !base_preferred_remotes.contains(&r) {
+                base_preferred_remotes.push(r);
+            }
+        }
 
         let has_head = self
             .git(dir, &["rev-parse", "--verify", "HEAD"])?
@@ -390,7 +409,7 @@ impl Ops {
                 .filter(|f| f["unstaged"] == true || f["untracked"] == true)
                 .count();
             let default_branch = self
-                .detect_repo_default_branch(dir, &preferred_remotes)
+                .detect_repo_default_branch(dir, &base_preferred_remotes)
                 .or_else(|| {
                     github_default_branch
                         .map(str::trim)
@@ -399,17 +418,21 @@ impl Ops {
                 })
                 .or_else(|| {
                     project
-                        .and_then(|p| p.target_branch.as_deref())
+                        .and_then(|p| p.workflow.workspace.base_branch.as_deref())
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                 })
                 .or_else(|| (!current_branch.is_empty()).then(|| current_branch.clone()))
                 .unwrap_or_else(|| "main".into());
+            let default_base_ref = self
+                .detect_repo_default_base_ref(dir, &base_preferred_remotes, github_default_branch)
+                .unwrap_or_else(|| default_branch.clone());
             return Ok(json!({
                 "cwd": dir_str,
                 "current_branch": current_branch,
                 "default_branch": default_branch,
+                "default_base_ref": default_base_ref,
                 "head_sha": "",
                 "upstream": "",
                 "ahead": 0,
@@ -435,9 +458,12 @@ impl Ops {
             dir,
             project,
             &current_branch,
-            &preferred_remotes,
+            &base_preferred_remotes,
             github_default_branch,
         );
+        let default_base_ref = self
+            .detect_repo_default_base_ref(dir, &base_preferred_remotes, github_default_branch)
+            .unwrap_or_else(|| default_branch.clone());
         let head_sha = self
             .checked(dir, &["rev-parse", "HEAD"])
             .unwrap_or_default();
@@ -618,6 +644,7 @@ impl Ops {
             "cwd": dir_str,
             "current_branch": current_branch,
             "default_branch": default_branch,
+            "default_base_ref": default_base_ref,
             "head_sha": head_sha,
             "upstream": upstream,
             "ahead": ahead,
@@ -938,7 +965,93 @@ impl Ops {
 
         let truncated = raw_patch.len() > MAX_PATCH_BYTES;
         let capped = String::from_utf8_lossy(&raw_patch[..raw_patch.len().min(MAX_PATCH_BYTES)]);
-        let (files, total_additions, total_deletions) = split_unified_patch(&capped);
+        let (files, mut total_additions, mut total_deletions) = split_unified_patch(&capped);
+        if truncated {
+            let numstat_res = match compare_trimmed {
+                "WORKDIR" => self.git_ro(
+                    dir,
+                    &[
+                        "diff",
+                        "--numstat",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "-M",
+                        &effective_base_sha,
+                        "--",
+                    ],
+                ),
+                "STAGED" => self.git_ro(
+                    dir,
+                    &[
+                        "diff",
+                        "--cached",
+                        "--numstat",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "-M",
+                        &effective_base_sha,
+                        "--",
+                    ],
+                ),
+                "UNSTAGED" => self.git_ro(
+                    dir,
+                    &[
+                        "diff",
+                        "--numstat",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "-M",
+                        "--",
+                    ],
+                ),
+                _ => self.git_ro(
+                    dir,
+                    &[
+                        "diff",
+                        "--numstat",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "-M",
+                        &effective_base_sha,
+                        &compare_sha,
+                        "--",
+                    ],
+                ),
+            };
+            if let Ok(numstat_out) = numstat_res
+                && numstat_out.status.success()
+            {
+                let (mut add_sum, mut del_sum) = parse_numstat_totals(&numstat_out.stdout);
+                if matches!(compare_trimmed, "WORKDIR" | "UNSTAGED")
+                    && let Ok(untracked_out) =
+                        self.git_ro(dir, &["ls-files", "--others", "--exclude-standard", "-z"])
+                    && untracked_out.status.success()
+                {
+                    for rel in zero_separated_names(&untracked_out.stdout) {
+                        if let Ok(out) = self.git_ro(
+                            dir,
+                            &[
+                                "diff",
+                                "--numstat",
+                                "--no-ext-diff",
+                                "--no-textconv",
+                                "--no-index",
+                                "--",
+                                "/dev/null",
+                                &rel,
+                            ],
+                        ) && (out.status.code() == Some(1) || out.status.success())
+                        {
+                            let (ua, ud) = parse_numstat_totals(&out.stdout);
+                            add_sum = add_sum.saturating_add(ua);
+                            del_sum = del_sum.saturating_add(ud);
+                        }
+                    }
+                }
+                total_additions = add_sum;
+                total_deletions = del_sum;
+            }
+        }
 
         let is_workdir_mode = matches!(compare_trimmed, "WORKDIR" | "STAGED" | "UNSTAGED");
         let status_files = is_workdir_mode.then(|| self.status_files(dir).unwrap_or_default());

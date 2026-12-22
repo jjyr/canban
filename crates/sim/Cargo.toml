@@ -32,6 +32,7 @@ canban-ui = { path = "../ui", default-features = false, features = ["native-clie
 canban-ui-kit.workspace = true
 canban-web.workspace = true
 canban-workflow-engine.workspace = true
+canban-workspaces.workspace = true
 clap.workspace = true
 flate2.workspace = true
 nsh-base.workspace = true

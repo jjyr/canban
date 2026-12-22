@@ -3084,6 +3084,12 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("review_events.git_client_rpcs");
 
+        // Real-git verification of upstream-first `default_base_ref` (with upstream, origin-only,
+        // local-only) ignoring stale `project.target_branch` + `--numstat` totals under >2 MiB
+        // patch truncation.
+        verify_upstream_default_base_ref_and_numstat(world)?;
+        world.hit("review_events.upstream_default_base_ref_verified");
+
         // Final global quiesce, oracle verification, and zero-OS-spawn check.
         world.heal_and_quiesce(20_000)?;
         oracle.check_quiescent_invariants(world)?;
@@ -3097,4 +3103,272 @@ pub fn run(seed: u64) -> Result<u64> {
 
         Ok(finalize_digest(world))
     })
+}
+
+fn verify_upstream_default_base_ref_and_numstat(world: &mut SimWorld) -> Result<()> {
+    use canban_exec::{CommandRunner, CommandSpec, SystemRunner};
+    use canban_types::Project;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
+    let git_ok = |dir: &Path, args: &[&str]| -> Result<String> {
+        let spec = CommandSpec::new("git")
+            .args(args.iter().copied())
+            .cwd(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "Sim")
+            .env("GIT_AUTHOR_EMAIL", "sim@canban.dev")
+            .env("GIT_AUTHOR_DATE", "2026-01-01T00:00:00Z")
+            .env("GIT_COMMITTER_NAME", "Sim")
+            .env("GIT_COMMITTER_EMAIL", "sim@canban.dev")
+            .env("GIT_COMMITTER_DATE", "2026-01-01T00:00:00Z");
+        let out = runner.run(&spec)?;
+        ensure!(
+            out.success(),
+            "git {:?} in {} failed: {}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    };
+    let make_project = |name: &str, dir: &Path, stale_target: &str| Project {
+        github: None,
+        detected_github: None,
+        github_disconnected: false,
+        delivery_mode: Default::default(),
+        agent_overrides: Default::default(),
+        tags: Vec::new(),
+        id: name.to_owned(),
+        name: name.to_owned(),
+        directory: dir.to_string_lossy().into_owned(),
+        workflow: Default::default(),
+        target_branch: Some(stale_target.to_owned()),
+        created_at: 0,
+    };
+    let ops = canban_workspaces::Ops::local_with_runner(Arc::clone(&runner));
+    let tmp = tempfile::tempdir().context("create tempdir for upstream default ref DST")?;
+
+    // 1. Fork repo WITH `upstream` remote (`origin` = stale fork, `upstream` = fresh develop,
+    //    stale `project.target_branch = "lsp-support"`, stale local `develop`).
+    {
+        let upstream_bare = tmp.path().join("fork-upstream.git");
+        let origin_bare = tmp.path().join("fork-origin.git");
+        let repo = tmp.path().join("fork-repo");
+        std::fs::create_dir_all(&upstream_bare)?;
+        std::fs::create_dir_all(&origin_bare)?;
+        std::fs::create_dir_all(&repo)?;
+        git_ok(&upstream_bare, &["init", "--bare", "-b", "develop"])?;
+        git_ok(&origin_bare, &["init", "--bare", "-b", "develop"])?;
+        git_ok(&repo, &["init", "-b", "develop"])?;
+        git_ok(
+            &repo,
+            &["remote", "add", "origin", origin_bare.to_str().unwrap()],
+        )?;
+        git_ok(
+            &repo,
+            &["remote", "add", "upstream", upstream_bare.to_str().unwrap()],
+        )?;
+
+        std::fs::write(repo.join("base.txt"), "v1\n")?;
+        git_ok(&repo, &["add", "."])?;
+        git_ok(&repo, &["commit", "-m", "initial"])?;
+        git_ok(&repo, &["push", "origin", "develop"])?;
+        git_ok(&repo, &["push", "upstream", "develop"])?;
+
+        // Divergent legacy `lsp-support` branch with unrelated 80-line change.
+        git_ok(&repo, &["checkout", "-b", "lsp-support"])?;
+        let lsp_blob = (0..80)
+            .map(|i| format!("lsp line {i}\n"))
+            .collect::<String>();
+        std::fs::write(repo.join("lsp.rs"), lsp_blob)?;
+        git_ok(&repo, &["add", "."])?;
+        git_ok(&repo, &["commit", "-m", "lsp-support work"])?;
+
+        // Advance `upstream/develop` by 50 lines while leaving local `develop` and `origin/develop` stale.
+        git_ok(&repo, &["checkout", "develop"])?;
+        let upstream_blob = (0..50)
+            .map(|i| format!("upstream line {i}\n"))
+            .collect::<String>();
+        std::fs::write(repo.join("upstream.rs"), upstream_blob)?;
+        git_ok(&repo, &["add", "."])?;
+        git_ok(&repo, &["commit", "-m", "upstream advance"])?;
+        git_ok(&repo, &["push", "upstream", "develop"])?;
+        // Reset local `develop` back to initial commit so local `develop` is stale!
+        git_ok(&repo, &["reset", "--hard", "HEAD~1"])?;
+        git_ok(&repo, &["fetch", "upstream"])?;
+        git_ok(&repo, &["remote", "set-head", "upstream", "develop"])?;
+        git_ok(&repo, &["remote", "set-head", "origin", "develop"])?;
+
+        // Create feature branch off `upstream/develop` with a tiny 3-line change.
+        git_ok(
+            &repo,
+            &["checkout", "-b", "feat/small-fix", "upstream/develop"],
+        )?;
+        std::fs::write(repo.join("fix.rs"), "a\nb\nc\n")?;
+        git_ok(&repo, &["add", "."])?;
+        git_ok(&repo, &["commit", "-m", "small fix"])?;
+
+        let project = make_project("fiber-sim", &repo, "lsp-support");
+
+        // 1a. Even when `preferred_remote = Some("origin")` (matching AppServer's fallback),
+        // `upstream/develop` must take precedence over `origin/develop`.
+        let refs = ops.git_refs_in_with_context(&project, None, Some("origin"), Some("develop"))?;
+        ensure!(
+            refs["default_branch"] == "develop",
+            "fork repo default_branch must be 'develop', got: {refs}"
+        );
+        ensure!(
+            refs["default_base_ref"] == "upstream/develop",
+            "fork repo default_base_ref must be 'upstream/develop' even with preferred_remote=origin, got: {refs}"
+        );
+
+        // 1b. Real-world fork where `origin/HEAD` exists (from `git clone`) but `upstream/HEAD`
+        // does NOT exist (from `git remote add upstream && git fetch upstream`), with no GitHub
+        // default branch hint: `upstream/develop` must STILL win over `origin/develop`.
+        git_ok(&repo, &["remote", "set-head", "upstream", "--delete"])?;
+        let refs_no_head = ops.git_refs_in_with_context(&project, None, Some("origin"), None)?;
+        ensure!(
+            refs_no_head["default_base_ref"] == "upstream/develop",
+            "fork without upstream/HEAD must still resolve default_base_ref to 'upstream/develop', got: {refs_no_head}"
+        );
+
+        let cmp = ops.git_compare_at(&repo, "upstream/develop", "feat/small-fix", true)?;
+        ensure!(
+            cmp["files"].as_array().is_some_and(|f| f.len() == 1)
+                && cmp["total_additions"] == 3
+                && cmp["total_deletions"] == 0,
+            "fork repo diff against upstream/develop must be 1 file (+3/-0), got: {cmp}"
+        );
+    }
+
+    // 2. Standard repo WITHOUT `upstream` remote (`origin` only, stale `project.target_branch`,
+    //    stale local `main`).
+    {
+        let origin_bare = tmp.path().join("origin-only.git");
+        let repo = tmp.path().join("origin-only-repo");
+        std::fs::create_dir_all(&origin_bare)?;
+        std::fs::create_dir_all(&repo)?;
+        git_ok(&origin_bare, &["init", "--bare", "-b", "main"])?;
+        git_ok(&repo, &["init", "-b", "main"])?;
+        git_ok(
+            &repo,
+            &["remote", "add", "origin", origin_bare.to_str().unwrap()],
+        )?;
+
+        std::fs::write(repo.join("base.txt"), "v1\n")?;
+        git_ok(&repo, &["add", "."])?;
+        git_ok(&repo, &["commit", "-m", "initial"])?;
+        git_ok(&repo, &["push", "origin", "main"])?;
+
+        // Advance `origin/main` while leaving local `main` stale.
+        let origin_blob = (0..40)
+            .map(|i| format!("origin main line {i}\n"))
+            .collect::<String>();
+        std::fs::write(repo.join("origin_main.rs"), origin_blob)?;
+        git_ok(&repo, &["add", "."])?;
+        git_ok(&repo, &["commit", "-m", "origin advance"])?;
+        git_ok(&repo, &["push", "origin", "main"])?;
+        git_ok(&repo, &["reset", "--hard", "HEAD~1"])?;
+        git_ok(&repo, &["fetch", "origin"])?;
+        git_ok(&repo, &["remote", "set-head", "origin", "main"])?;
+
+        git_ok(&repo, &["checkout", "-b", "feat/origin-fix", "origin/main"])?;
+        std::fs::write(repo.join("origin_fix.rs"), "x\ny\n")?;
+        git_ok(&repo, &["add", "."])?;
+        git_ok(&repo, &["commit", "-m", "origin fix"])?;
+
+        let project = make_project("origin-only-sim", &repo, "legacy-target");
+        let refs = ops.git_refs_in_with_context(&project, None, Some("origin"), None)?;
+        ensure!(
+            refs["default_branch"] == "main",
+            "origin-only repo default_branch must be 'main', got: {refs}"
+        );
+        ensure!(
+            refs["default_base_ref"] == "origin/main",
+            "origin-only repo default_base_ref must be 'origin/main', got: {refs}"
+        );
+        let cmp = ops.git_compare_at(&repo, "origin/main", "feat/origin-fix", true)?;
+        ensure!(
+            cmp["files"].as_array().is_some_and(|f| f.len() == 1)
+                && cmp["total_additions"] == 2
+                && cmp["total_deletions"] == 0,
+            "origin-only repo diff against origin/main must be 1 file (+2/-0), got: {cmp}"
+        );
+    }
+
+    // 3. Local-only repo (NO remotes at all) + >2 MiB truncated diff `--numstat` accuracy check
+    //    in both commit-to-commit and WORKDIR modes (including binary file `-\t-`).
+    {
+        let repo = tmp.path().join("local-only-repo");
+        std::fs::create_dir_all(&repo)?;
+        git_ok(&repo, &["init", "-b", "main"])?;
+        std::fs::write(repo.join("base.txt"), "v1\n")?;
+        git_ok(&repo, &["add", "."])?;
+        git_ok(&repo, &["commit", "-m", "initial"])?;
+
+        git_ok(&repo, &["checkout", "-b", "feat/local-fix"])?;
+        std::fs::write(repo.join("local_fix.rs"), "1\n2\n3\n4\n")?;
+        git_ok(&repo, &["add", "."])?;
+        git_ok(&repo, &["commit", "-m", "local fix"])?;
+
+        let project = make_project("local-only-sim", &repo, "stale-local");
+        let refs = ops.git_refs_in_with_context(&project, None, None, None)?;
+        ensure!(
+            refs["default_branch"] == "main" && refs["default_base_ref"] == "main",
+            "local-only repo must resolve default_branch & default_base_ref to 'main', got: {refs}"
+        );
+        let cmp = ops.git_compare_at(&repo, "main", "feat/local-fix", true)?;
+        ensure!(
+            cmp["files"].as_array().is_some_and(|f| f.len() == 1)
+                && cmp["total_additions"] == 4
+                && cmp["total_deletions"] == 0,
+            "local-only repo diff against main must be 1 file (+4/-0), got: {cmp}"
+        );
+
+        // Large >2 MiB patch truncation check: commit 30,000 lines (~2.4 MiB) + binary file and
+        // assert `truncated == true` while `total_additions == 30_000` in commit-to-commit AND
+        // `WORKDIR` modes (with an extra 5-line untracked file in WORKDIR -> 30,005).
+        git_ok(&repo, &["checkout", "-b", "feat/huge-diff", "main"])?;
+        let mut big = String::with_capacity(30_000 * 82);
+        for i in 0..30_000 {
+            big.push_str(&format!(
+                "line_{i:05}_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+            ));
+        }
+        std::fs::write(repo.join("huge.txt"), big)?;
+        std::fs::write(repo.join("blob.bin"), [0u8, 1, 2, 3, 255, 0, 42])?;
+        git_ok(&repo, &["add", "."])?;
+        git_ok(&repo, &["commit", "-m", "huge diff"])?;
+
+        let huge_cmp = ops.git_compare_at(&repo, "main", "feat/huge-diff", true)?;
+        ensure!(
+            huge_cmp["truncated"] == true,
+            "30k-line (>2 MiB) diff must report truncated=true"
+        );
+        ensure!(
+            huge_cmp["total_additions"] == 30_000 && huge_cmp["total_deletions"] == 0,
+            "truncated commit diff must report exact --numstat total_additions=30000, got +{} / -{}",
+            huge_cmp["total_additions"],
+            huge_cmp["total_deletions"]
+        );
+
+        std::fs::write(repo.join("untracked_extra.txt"), "u1\nu2\nu3\nu4\nu5\n")?;
+        let workdir_cmp = ops.git_compare_at(&repo, "main", "WORKDIR", true)?;
+        ensure!(
+            workdir_cmp["truncated"] == true,
+            "30k-line WORKDIR diff must report truncated=true"
+        );
+        ensure!(
+            workdir_cmp["total_additions"] == 30_005 && workdir_cmp["total_deletions"] == 0,
+            "truncated WORKDIR diff must report exact --numstat total_additions=30005, got +{} / -{}",
+            workdir_cmp["total_additions"],
+            workdir_cmp["total_deletions"]
+        );
+    }
+
+    let _ = world;
+    Ok(())
 }

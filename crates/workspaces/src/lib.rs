@@ -937,6 +937,86 @@ impl Ops {
         }
         None
     }
+    /// Detect the repository's best remote-qualified default base ref for diffs
+    /// (`upstream/<default>` -> `origin/<default>` -> local `<default>`), ignoring stale local
+    /// tracking branches and legacy `project.target_branch` settings.
+    ///
+    /// Resolves per remote in priority order so a higher-priority remote (e.g. `upstream` without
+    /// `refs/remotes/upstream/HEAD` after `git remote add upstream && git fetch upstream`) still
+    /// takes precedence over a lower-priority remote that happens to have `refs/remotes/origin/HEAD`.
+    pub fn detect_repo_default_base_ref(
+        &self,
+        dir: &Path,
+        preferred_remotes: &[&str],
+        github_default_branch: Option<&str>,
+    ) -> Option<String> {
+        if !self.host.is_dir(dir) {
+            return None;
+        }
+        let candidates = self.ordered_preferred_remotes(dir, preferred_remotes);
+        let gh = github_default_branch
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // Pre-collect any remote HEAD symbolic branch names as a hint for higher-priority remotes
+        // that lack their own `refs/remotes/<r>/HEAD` (e.g. `upstream` added via `git remote add`).
+        let mut remote_head_hints: Vec<String> = Vec::new();
+        for r in &candidates {
+            let head_ref = format!("refs/remotes/{r}/HEAD");
+            if let Ok(out) = self.git_ro(dir, &["symbolic-ref", "--quiet", &head_ref])
+                && out.status.success()
+            {
+                let sym = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if let Some(short) = sym.strip_prefix(&format!("refs/remotes/{r}/"))
+                    && !short.is_empty()
+                    && !remote_head_hints.iter().any(|h| h == short)
+                {
+                    remote_head_hints.push(short.to_owned());
+                }
+            }
+        }
+
+        for r in &candidates {
+            let head_ref = format!("refs/remotes/{r}/HEAD");
+            if let Ok(out) = self.git_ro(dir, &["symbolic-ref", "--quiet", &head_ref])
+                && out.status.success()
+            {
+                let sym = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+                if let Some(short) = sym.strip_prefix(&format!("refs/remotes/{r}/"))
+                    && !short.is_empty()
+                    && self.ref_exists(dir, &sym)
+                {
+                    return Some(format!("{r}/{short}"));
+                }
+            }
+            if let Some(gh_branch) = gh
+                && self.ref_exists(dir, &format!("refs/remotes/{r}/{gh_branch}"))
+            {
+                return Some(format!("{r}/{gh_branch}"));
+            }
+            for hint in &remote_head_hints {
+                if self.ref_exists(dir, &format!("refs/remotes/{r}/{hint}")) {
+                    return Some(format!("{r}/{hint}"));
+                }
+            }
+            for candidate in COMMON_DEFAULT_BRANCHES {
+                if self.ref_exists(dir, &format!("refs/remotes/{r}/{candidate}")) {
+                    return Some(format!("{r}/{candidate}"));
+                }
+            }
+        }
+        if let Some(gh_branch) = gh
+            && self.ref_exists(dir, &format!("refs/heads/{gh_branch}"))
+        {
+            return Some(gh_branch.to_owned());
+        }
+        for candidate in COMMON_DEFAULT_BRANCHES {
+            if self.ref_exists(dir, &format!("refs/heads/{candidate}")) {
+                return Some(candidate.to_owned());
+            }
+        }
+        None
+    }
     /// Detect the repository's default branch, falling back to the checked-out branch when needed.
     pub fn detect_default_branch(&self, dir: &Path, preferred_remotes: &[&str]) -> Option<String> {
         self.detect_repo_default_branch(dir, preferred_remotes)

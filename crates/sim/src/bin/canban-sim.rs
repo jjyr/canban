@@ -992,6 +992,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     // Phase 2A: core RPC, schedule, workflow & configuration session migrations
     "review_events.comments_notes_tags",
     "review_events.git_client_rpcs",
+    "review_events.upstream_default_base_ref_verified",
     "bundle.project_crud_and_onboarding",
     "schedules_budget.crud_and_artifact_read",
     "schedules_budget.delete_and_archive_reconcile",

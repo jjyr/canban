@@ -852,6 +852,7 @@ dependencies = [
  "canban-ui-kit",
  "canban-web",
  "canban-workflow-engine",
+ "canban-workspaces",
  "clap",
  "flate2",
  "nsh-base",

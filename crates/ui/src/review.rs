@@ -842,16 +842,21 @@ fn clear_foreign_project_selection(ui: Ui) {
     }
 }
 
-pub(crate) fn card_target_branch(card: &Card, project: Option<&canban_types::Project>) -> String {
+pub(crate) fn card_target_branch(card: &Card, _project: Option<&canban_types::Project>) -> String {
     card.workspace
         .as_ref()
         .and_then(|w| w.target_branch.clone())
-        .or_else(|| project.and_then(|p| p.target_branch.clone()))
-        .unwrap_or_else(|| "main".into())
+        .unwrap_or_default()
 }
 
 pub(crate) fn card_compare_params(card: &Card, target: &str) -> Value {
-    json!({"card_id":card.id, "cwd":card.worktree, "use_card_worktree":true, "target_branch":target, "three_dot":true})
+    let mut params =
+        json!({"card_id":card.id, "cwd":card.worktree, "use_card_worktree":true, "three_dot":true});
+    let trimmed = target.trim();
+    if !trimmed.is_empty() {
+        params["target_branch"] = json!(trimmed);
+    }
+    params
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -1104,9 +1104,14 @@ impl AppServer {
                 }));
             }
             if let Some(branch) = card.branch.as_deref().filter(|b| !b.is_empty()) {
+                let detected_base = ops.detect_repo_default_base_ref(
+                    Path::new(&project.directory),
+                    &[],
+                    self.cached_github_default_branch(project).as_deref(),
+                );
                 let base = p["target_branch"]
                     .as_str()
-                    .or(project.target_branch.as_deref())
+                    .or(detected_base.as_deref())
                     .unwrap_or("HEAD");
                 return ops.git_compare(project, base, branch, None, three_dot);
             }

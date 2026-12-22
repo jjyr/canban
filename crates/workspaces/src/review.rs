@@ -313,8 +313,10 @@ impl Ops {
         self.finalize_clean_manual_rebase_commit(cwd)?;
         let source_branch = self.current_branch(&project.directory).unwrap_or_default();
         let target = target
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .or_else(|| project.target_branch.clone())
+            .or_else(|| self.detect_repo_default_branch(source, &[]))
             .unwrap_or_else(|| source_branch.clone());
         ensure!(
             !target.is_empty(),

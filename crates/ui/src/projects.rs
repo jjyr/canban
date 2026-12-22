@@ -9,13 +9,16 @@ use canban_types::{DEFAULT_WORKFLOW_TEMPLATE_ID, DetectedGitHub, Snapshot, Workf
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
 #[cfg(not(target_arch = "wasm32"))]
-use serde_json::{Value, json};
+use serde_json::json;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 const AUTO_TARGET_BRANCH_ID: &str = "__auto_target_branch__";
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn build_target_branch_options(refs: &Value, current: &str) -> Vec<PickerOption> {
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn build_target_branch_options(
+    refs: &serde_json::Value,
+    current: &str,
+) -> Vec<PickerOption> {
     let current = current.trim();
     let default_branch = refs["default_branch"]
         .as_str()
@@ -279,138 +282,10 @@ pub fn directory_picker_for_host(
 pub fn project_location(ui: Ui) -> impl IntoElement {
     let p = ui.current_project();
     let initial = p.as_ref().map(|p| p.directory.clone()).unwrap_or_default();
-    let initial_target = p
-        .as_ref()
-        .and_then(|p| p.target_branch.clone())
-        .unwrap_or_default();
     let host_id = signal(ui.active_project_host());
     let directory = signal(initial.clone());
-    let target_branch = signal(initial_target);
     let expected = initial;
     let id = p.as_ref().map(|p| p.id.clone()).unwrap_or_default();
-    let refs_data = signal(Value::Null);
-    let refs_loading = signal(false);
-    let refs_ticket = signal(0u64);
-    let refs_id = id.clone();
-    let prev_refs_id = stored(String::new());
-    effect(move || {
-        let pid = refs_id.clone();
-        if prev_refs_id.replace(pid.clone()) == pid {
-            return;
-        }
-        if pid.is_empty() {
-            refs_data.set(Value::Null);
-            refs_loading.set(false);
-            return;
-        }
-        if !crate::backend::is_connected() {
-            refs_data.set(ui.review_state.refs_data.get_untracked());
-            refs_loading.set(false);
-            return;
-        }
-        let offline = untracked(|| {
-            ui.snapshot
-                .with(|s| s.is_host_offline(s.project_host(&pid)))
-        });
-        if offline {
-            refs_data.set(Value::Null);
-            refs_loading.set(false);
-            return;
-        }
-        let ticket = refs_ticket.get_untracked() + 1;
-        refs_ticket.set(ticket);
-        refs_loading.set(true);
-        ui.spawn(async move {
-            let result =
-                crate::review::cached_read(ui, "git.refs", json!({"project_id": pid}), pid).await;
-            if refs_ticket.try_get() != Some(ticket) {
-                return;
-            }
-            let _ = refs_loading.try_set(false);
-            if let Ok(value) = result {
-                let _ = refs_data.try_set(value.data.clone());
-            }
-        });
-    });
-
-    let target_trigger = canban_ui_kit::press_target()
-        .w_full()
-        .h(px(32.))
-        .px_2p5()
-        .rounded(px(RADIUS))
-        .border_1()
-        .border_color(BORDER)
-        .bg(INSET)
-        .hover(|s| s.bg(CARD_HOVER))
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .accessibility_label("Choose Target branch")
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .min_w(px(0.))
-                .child(icon(Icon::Branch).w(px(13.)).h(px(13.)))
-                .child(
-                    label(move || {
-                        let tb = target_branch.get();
-                        let tb = tb.trim();
-                        if !tb.is_empty() {
-                            return tb.to_owned();
-                        }
-                        refs_data.with(|refs| {
-                            refs["default_branch"]
-                                .as_str()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty() && *s != "HEAD")
-                                .map(|def| format!("Auto ({def})"))
-                                .unwrap_or_else(|| "Auto (repository default)".into())
-                        })
-                    })
-                    .font_family(MONO_FONT)
-                    .text_size(px(12.))
-                    .truncate()
-                    .min_w(px(0.)),
-                ),
-        )
-        .child(dynamic(move || {
-            if refs_loading.get() {
-                loading_spinner(12., MUTED).into_element()
-            } else {
-                icon(Icon::ChevronDown).w(px(13.)).h(px(13.)).into_element()
-            }
-        }));
-    let target_picker = search_popover(
-        target_trigger,
-        move || {
-            let cur = target_branch.get();
-            refs_data.with(|refs| build_target_branch_options(refs, &cur))
-        },
-        move |chosen| {
-            if chosen == AUTO_TARGET_BRANCH_ID {
-                target_branch.set(String::new());
-            } else {
-                target_branch.set(chosen);
-            }
-        },
-    )
-    .loading(move || refs_loading.get())
-    .placeholder("Search local branches or type name…")
-    .empty_text("No local branches found")
-    .custom_option(|q| {
-        let trimmed = q.trim();
-        (!trimmed.is_empty()).then(|| {
-            PickerOption::new(trimmed.to_owned(), format!("Use branch \"{trimmed}\""))
-                .detail("custom")
-                .icon(Icon::Branch)
-                .mono(true)
-        })
-    })
-    .width(340.)
-    .list_height(260.);
 
     view().flex_1().min_h(px(0.)).p_5().gap_4().child(
         scroll().flex_1().min_h(px(0.)).child(
@@ -422,7 +297,6 @@ pub fn project_location(ui: Ui) -> impl IntoElement {
                         "",
                         directory_picker_for_host(ui, host_id, directory),
                     ))
-                    .child(settings_field("Target branch", "", target_picker))
                     .child(
                         view()
                             .flex_row()
@@ -431,38 +305,39 @@ pub fn project_location(ui: Ui) -> impl IntoElement {
                             .child(action("Cancel", Variant::Quiet, move |_| {
                                 ui.navigate("board")
                             }))
-                            .child(
+                            .child({
+                                let expected_for_disabled = expected.clone();
                                 action("Save changes", Variant::Primary, move |_| {
                                     let id = id.clone();
                                     let dir = directory.get_untracked().trim().to_owned();
-                                    let tb = target_branch.get_untracked().trim().to_owned();
-                                    let mut payload = json!({
-                                        "project_id": id,
-                                        "target_branch": tb,
-                                    });
-                                    let dir_changed = dir != expected;
-                                    if dir_changed {
-                                        payload["expected_directory"] = json!(expected);
-                                        payload["directory"] = json!(dir);
+                                    if dir == expected {
+                                        ui.navigate("board");
+                                        return;
                                     }
+                                    let payload = json!({
+                                        "project_id": id,
+                                        "expected_directory": expected,
+                                        "directory": dir,
+                                    });
                                     let inv_id = id.clone();
                                     dispatch_then(ui, "project.update", payload, move |_| {
-                                        if dir_changed {
-                                            let host = ui.snapshot.with_untracked(|s| {
-                                                s.project_host(&inv_id).to_owned()
-                                            });
-                                            ui.review_state.read_cache.with(|c| {
-                                                c.invalidate_method(&host, &inv_id, "git.refs")
-                                            });
-                                        }
+                                        let host = ui
+                                            .snapshot
+                                            .with_untracked(|s| s.project_host(&inv_id).to_owned());
+                                        ui.review_state.read_cache.with(|c| {
+                                            c.invalidate_method(&host, &inv_id, "git.refs")
+                                        });
                                         ui.navigate("board");
                                     });
                                 })
                                 .disabled(move || {
+                                    let cur = directory.get();
+                                    let trimmed = cur.trim();
                                     ui.is_method_pending("project.update")
-                                        || directory.get().trim().is_empty()
-                                }),
-                            ),
+                                        || trimmed.is_empty()
+                                        || trimmed == expected_for_disabled
+                                })
+                            }),
                     ),
             ),
         ),

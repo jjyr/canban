@@ -853,9 +853,12 @@ fn render_ref_picker(ui: Ui, is_base: bool) -> impl IntoElement {
                                 format!("{other}~1")
                             } else {
                                 st.refs_data.with_untracked(|v| {
-                                    v["default_branch"]
+                                    v["default_base_ref"]
                                         .as_str()
                                         .filter(|s| !s.is_empty())
+                                        .or_else(|| {
+                                            v["default_branch"].as_str().filter(|s| !s.is_empty())
+                                        })
                                         .unwrap_or("main")
                                         .to_owned()
                                 })
@@ -1014,15 +1017,12 @@ pub fn repository_picker(ui: Ui) -> impl IntoElement {
     )
 }
 
-/// Returns `(base_branch, is_non_default_branch)` for compact branch diff controls.
+/// Returns `(base_ref, is_non_default_branch)` for compact branch diff controls, preferring
+/// the repository's upstream/remote default ref (`default_base_ref`, e.g. `upstream/develop`
+/// or `origin/main`) over legacy `project.target_branch`.
 pub(crate) fn compact_branch_base(ui: Ui) -> Option<(String, bool)> {
     let st = ui.review_state;
-    let project_target = ui
-        .current_project()
-        .and_then(|p| p.target_branch)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty());
-    let (current_branch, default_branch) = st.refs_data.with(|r| {
+    let (current_branch, default_branch, default_base_ref) = st.refs_data.with(|r| {
         (
             r["current_branch"]
                 .as_str()
@@ -1034,17 +1034,18 @@ pub(crate) fn compact_branch_base(ui: Ui) -> Option<(String, bool)> {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            r["default_base_ref"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         )
     });
-    let base = project_target.clone().or(default_branch)?;
-    let on_non_default = current_branch
-        .as_deref()
-        .is_some_and(|cur| cur != base.as_str());
-    if on_non_default || project_target.is_some() {
-        Some((base, on_non_default))
-    } else {
-        None
-    }
+    let base = default_base_ref.or_else(|| default_branch.clone())?;
+    let on_non_default = current_branch.as_deref().is_some_and(|cur| {
+        cur != base.as_str() && default_branch.as_deref().is_none_or(|def| cur != def)
+    });
+    on_non_default.then_some((base, true))
 }
 
 fn is_single_commit_ref(compare_ref: &str) -> bool {
