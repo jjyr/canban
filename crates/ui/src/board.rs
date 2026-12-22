@@ -247,14 +247,14 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                     .gap_2()
                                     .child(status_dot(canban_ui_kit::tokens::ATTENTION))
                                     .child(
-                                        label("ACP Runtime")
+                                        label("Agent Runtime")
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_size(px(12.5)),
                                     )
                                     .child(muted("None detected").text_size(px(12.))),
                             )
                             .child(compact_action(
-                                "ACP Runtimes",
+                                "Agent Runtimes",
                                 Variant::Secondary,
                                 move |_| ui.open_settings_section("agents"),
                             ))

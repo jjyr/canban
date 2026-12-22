@@ -2062,7 +2062,7 @@ impl AppServer {
         let session = self
             .acp_runtime
             .live_session_handle(&thread_id)
-            .context("No active live ACP session for thread")?;
+            .context("No active live agent session for thread")?;
         Ok(ControlPrep::Execute {
             thread_id,
             run_id,
@@ -2202,7 +2202,7 @@ impl AppServer {
             // Tokio runtime: the live ACP session's reader/writer tasks run on this thread and
             // blocking it would deadlock permanently.
             bail!(
-                "Live ACP session RPC cannot block synchronously on a CurrentThread Tokio runtime; use async dispatch"
+                "Live agent session RPC cannot block synchronously on a CurrentThread Tokio runtime; use async dispatch"
             );
         }
         if let Some(handle) = self.runtime_handle.lock().unwrap().clone() {
@@ -2210,7 +2210,7 @@ impl AppServer {
                 return handle.block_on(fut);
             }
             bail!(
-                "Live ACP session RPC cannot block synchronously when AppServer runs on a CurrentThread Tokio runtime; use async dispatch"
+                "Live agent session RPC cannot block synchronously when AppServer runs on a CurrentThread Tokio runtime; use async dispatch"
             );
         }
         let rt = tokio::runtime::Builder::new_current_thread()

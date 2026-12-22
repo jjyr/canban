@@ -872,9 +872,9 @@ impl Drop for ActiveTurnGuard {
             };
             if let Some(mut old) = evicted_live {
                 let reason = if graceful_stop {
-                    "ACP turn interrupted by server shutdown".to_owned()
+                    "Agent turn interrupted by server shutdown".to_owned()
                 } else {
-                    "ACP turn terminated unexpectedly".to_owned()
+                    "Agent turn terminated unexpectedly".to_owned()
                 };
                 let effects = old.phase.transition(AgentEvent::TurnGuardDropped {
                     graceful_stop,
@@ -924,13 +924,13 @@ impl Drop for ActiveTurnGuard {
                     (
                         ChatMessageStatus::Interrupted,
                         AcpSessionState::Interrupted,
-                        "ACP turn interrupted by server shutdown",
+                        "Agent turn interrupted by server shutdown",
                     )
                 } else {
                     (
                         ChatMessageStatus::Failed,
                         AcpSessionState::Failed,
-                        "ACP turn terminated unexpectedly",
+                        "Agent turn terminated unexpectedly",
                     )
                 };
                 let mut store_guard = if unwinding {
@@ -1238,7 +1238,7 @@ impl AcpRuntime {
             .get(thread_id)
             .is_some_and(|s| s.phase.is_busy_uninterrupted());
         if active.contains_key(thread_id) || live_busy {
-            anyhow::bail!("Thread '{thread_id}' is busy (already has an active ACP turn)");
+            anyhow::bail!("Thread '{thread_id}' is busy (already has an active agent turn)");
         }
         let cancel = TurnCancelToken::new();
         active.insert(
@@ -3353,7 +3353,7 @@ impl AppServer {
             .map(map_profile_backend)
             .with_context(|| {
                 format!(
-                    "Runtime '{}' is not backed by a supported ACP engine",
+                    "Runtime '{}' is not backed by a supported agent backend",
                     profile.id
                 )
             })?;
@@ -4058,7 +4058,7 @@ impl AppServer {
         store
             .db()
             .get_chat_message(&final_msg_id)?
-            .context("assistant chat message missing after ACP turn")
+            .context("assistant chat message missing after agent turn")
     }
 
     pub(crate) fn ensure_card_worktree_for_thread(
@@ -4192,7 +4192,7 @@ impl AppServer {
             .map(map_profile_backend)
             .with_context(|| {
                 format!(
-                    "Runtime '{}' is not backed by a supported ACP engine",
+                    "Runtime '{}' is not backed by a supported agent backend",
                     profile.id
                 )
             })?;
@@ -4755,7 +4755,7 @@ impl AppServer {
                 } else {
                     (
                         ChatMessageStatus::Failed,
-                        Some("ACP session closed before next turn".to_owned()),
+                        Some("Agent session closed before next turn".to_owned()),
                     )
                 };
                 self.finalize_async_acp_message(
@@ -5115,7 +5115,7 @@ impl AppServer {
                         ev = sess.next_event() => {
                             if matches!(ev, Some(AcpEvent::Closed { .. }) | None) {
                                 break Err(anyhow::anyhow!(
-                                    "ACP session closed during session/load"
+                                    "Agent session closed during session/load"
                                 ));
                             }
                             // Capture `available_commands_update` if advertised during load;
@@ -5145,7 +5145,7 @@ impl AppServer {
                                     anyhow::bail!(
                                         "{}",
                                         reason.unwrap_or_else(|| {
-                                            "ACP session closed after session/load".to_owned()
+                                            "Agent session closed after session/load".to_owned()
                                         })
                                     );
                                 }
@@ -5435,7 +5435,7 @@ impl AppServer {
                 );
             } else {
                 let reason =
-                    "ACP session state changed unexpectedly before turn started".to_owned();
+                    "Agent session state changed unexpectedly before turn started".to_owned();
                 let removed = {
                     let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
                     if live_map
@@ -5539,7 +5539,7 @@ impl AppServer {
                 };
                 if let Some(mut old) = removed {
                     let effects = old.phase.transition(AgentEvent::StreamClosed {
-                        reason: "ACP session closed before session/prompt".to_owned(),
+                        reason: "Agent session closed before session/prompt".to_owned(),
                     });
                     self.execute_agent_effects(
                         &thread.id,
@@ -5611,13 +5611,13 @@ impl AppServer {
                 }
             } => {
                 Err(anyhow::anyhow!(
-                    "ACP turn aborted after cancel timeout or session eviction"
+                    "Agent turn aborted after cancel timeout or session eviction"
                 ))
             }
             closed = &mut turn_closed_rx => {
                 match closed {
                     Ok(reason) => Err(anyhow::anyhow!(reason)),
-                    Err(_) => Err(anyhow::anyhow!("ACP event stream closed mid-turn")),
+                    Err(_) => Err(anyhow::anyhow!("Agent event stream closed mid-turn")),
                 }
             }
         };
@@ -6004,7 +6004,7 @@ impl AppServer {
                                     match ev {
                                         AcpEvent::Closed { reason } => {
                                             closed_err = Some(reason.unwrap_or_else(|| {
-                                                "ACP session closed after turn".to_owned()
+                                                "Agent session closed after turn".to_owned()
                                             }));
                                             break;
                                         }
@@ -6127,7 +6127,7 @@ impl AppServer {
                                     &mut mode,
                                     &idle_thread.id,
                                     &idle_acp_session_id,
-                                    "ACP event stream closed mid-turn".to_owned(),
+                                    "Agent event stream closed mid-turn".to_owned(),
                                 );
                                 break;
                             }
@@ -6158,7 +6158,7 @@ impl AppServer {
         match mode {
             PumpMode::Parked => match ev {
                 AcpEvent::Closed { reason } => {
-                    Some(reason.unwrap_or_else(|| "ACP session closed".to_owned()))
+                    Some(reason.unwrap_or_else(|| "Agent session closed".to_owned()))
                 }
                 _ => None,
             },
@@ -6241,7 +6241,7 @@ impl AppServer {
                         None
                     }
                     AcpEvent::Closed { reason } => {
-                        Some(reason.unwrap_or_else(|| "ACP session closed mid-turn".to_owned()))
+                        Some(reason.unwrap_or_else(|| "Agent session closed mid-turn".to_owned()))
                     }
                     AcpEvent::Notification { .. } => None,
                 }
@@ -6362,7 +6362,7 @@ impl AppServer {
                     None
                 }
                 AcpEvent::Closed { reason } => {
-                    Some(reason.unwrap_or_else(|| "ACP session closed".to_owned()))
+                    Some(reason.unwrap_or_else(|| "Agent session closed".to_owned()))
                 }
                 AcpEvent::Notification { .. } | AcpEvent::SteerBoundary => None,
             },
@@ -6732,7 +6732,7 @@ impl AppServer {
                     }
                 }
                 AcpEvent::Closed { reason } => {
-                    let reason = reason.unwrap_or_else(|| "ACP session closed".to_owned());
+                    let reason = reason.unwrap_or_else(|| "Agent session closed".to_owned());
                     let mut mode = PumpMode::Idle;
                     self.handle_pump_closed(&mut mode, canonical_tid, &acp_session_id, reason);
                     break;
@@ -7525,7 +7525,8 @@ impl AppServer {
                                 now_ms,
                             )?
                         } else if target_sess_state.is_some() {
-                            let reason = error.as_deref().unwrap_or("Async ACP wakeup interrupted");
+                            let reason =
+                                error.as_deref().unwrap_or("Async agent wakeup interrupted");
                             db.reconcile_orchestration_for_thread(
                                 thread_id,
                                 Some(acp_session_id),
@@ -9983,8 +9984,8 @@ impl AppServer {
                             (0, Vec::new())
                         } else if sess_state != AcpSessionState::Idle {
                             let reason = match sess_state {
-                                AcpSessionState::Failed => "ACP turn failed",
-                                _ => "ACP turn interrupted",
+                                AcpSessionState::Failed => "Agent turn failed",
+                                _ => "Agent turn interrupted",
                             };
                             db.reconcile_orchestration_for_thread(
                                 thread_id,

@@ -1249,7 +1249,7 @@ impl AppServer {
             .filter(|s| !s.is_empty())
             .context("agent is required")?;
         let kind = canban_runtimes::AcpBackendKind::parse(raw).with_context(|| {
-            format!("Unsupported ACP runtime '{raw}'; expected agy, codex, or pi")
+            format!("Unsupported agent runtime '{raw}'; expected agy, codex, or pi")
         })?;
         let agent = kind.as_str().to_owned();
         self.persist_default_acp_agent(agent.clone())?;

@@ -1347,7 +1347,7 @@ impl AppServer {
             }
             Err(err) => {
                 let err_msg = err.to_string();
-                let is_busy = err_msg.contains("already has an active ACP turn")
+                let is_busy = err_msg.contains("already has an active agent turn")
                     || err_msg.contains("Agent concurrency budget reached");
                 let fail_now = self.now_ms();
                 if is_busy {
@@ -1503,7 +1503,7 @@ impl AppServer {
             batch.started_at = None;
             batch.queued_at = Some(now_ms);
             batch.error = Some(format!(
-                "Transient {display_label} ACP crash (retry {}/{}): {reason}",
+                "Transient {display_label} agent runtime crash (retry {}/{}): {reason}",
                 batch.crash_retry_count,
                 Self::MAX_MERGE_BATCH_CRASH_RETRIES
             ));

@@ -838,8 +838,8 @@ impl AgentSessionPhase {
                         effects,
                     )
                 } else if !pump_alive || close_reason.is_some() {
-                    let reason =
-                        close_reason.unwrap_or_else(|| "ACP session closed after turn".to_owned());
+                    let reason = close_reason
+                        .unwrap_or_else(|| "Agent session closed after turn".to_owned());
                     effects.push(AgentEffect::SignalProcessEvicted);
                     effects.push(AgentEffect::RevokeSessionAuth {
                         live_process_id: live_process_id.clone(),
@@ -950,7 +950,7 @@ impl AgentSessionPhase {
                     session_id,
                     ..
                 } => {
-                    let reason = "ACP turn aborted after cancel settle timeout".to_owned();
+                    let reason = "Agent turn aborted after cancel settle timeout".to_owned();
                     let effects = vec![
                         AgentEffect::SignalProcessEvicted,
                         AgentEffect::RevokeSessionAuth {
@@ -1273,7 +1273,7 @@ impl AgentSessionPhase {
                         session_id: session_id.clone(),
                         msg_status: ChatMessageStatus::Interrupted,
                         session_state: AcpSessionState::Interrupted,
-                        error: Some("ACP turn interrupted by server shutdown".to_owned()),
+                        error: Some("Agent turn interrupted by server shutdown".to_owned()),
                         unexpected_exit: false,
                         preserve_merge_batch_running: true,
                     });

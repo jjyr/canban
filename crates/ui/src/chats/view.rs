@@ -1001,7 +1001,7 @@ fn acp_runtime_popover_body(
                             open.set(false);
                             ui.open_settings_section("agents");
                         })
-                        .child(muted("ACP Runtimes…").text_size(px(12.)))
+                        .child(muted("Agent Runtimes…").text_size(px(12.)))
                         .child(muted("›").text_size(px(13.))),
                 ),
         )
@@ -2530,13 +2530,13 @@ fn onboarding_checklist(ui: Ui, f: &FeedModel) -> impl IntoElement {
             )
             .child(checklist_row(
                 acp_ok,
-                "ACP Runtime",
+                "Agent Runtime",
                 if acp_ok {
                     format!("{} installed", f.installed_runtime_count.max(1))
                 } else {
                     "None detected".to_owned()
                 },
-                "ACP Runtimes",
+                "Agent Runtimes",
                 if acp_ok {
                     Variant::Quiet
                 } else {
@@ -5988,7 +5988,7 @@ fn composer(ui: Ui) -> impl IntoElement {
                 return "Bot disabled".to_owned();
             }
             if !has_acp_runtime {
-                return "No ACP runtime configured".to_owned();
+                return "No agent runtime configured".to_owned();
             }
             if state::is_host_offline(snap, &hosts, &thread_host) {
                 if let Some(card) = state::card_for_thread(snap, &tid).filter(|c| c.number > 0) {
@@ -6512,7 +6512,7 @@ fn composer(ui: Ui) -> impl IntoElement {
                                     ));
                             } else if !fm.has_acp_runtime {
                                 right = right.child(compact_action(
-                                    "Setup ACP",
+                                    "Setup Agent Runtime",
                                     Variant::Primary,
                                     move |_| ui.open_settings_section("agents"),
                                 ));
@@ -6681,9 +6681,9 @@ pub(super) fn acp_agent_selector_list(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(muted("ACP Agent").text_size(px(11.5)))
+                .child(muted("Agent Runtime").text_size(px(11.5)))
                 .child(compact_action(
-                    "ACP Runtimes…",
+                    "Agent Runtimes…",
                     Variant::Quiet,
                     move |_| {
                         ui.open_settings_section("agents");

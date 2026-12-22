@@ -3328,7 +3328,7 @@ fn verify_mobile_settings_layout_and_push_status(
 
     for required in [
         "HOSTS",
-        "ACP RUNTIMES",
+        "AGENT RUNTIMES",
         "Antigravity (agy)",
         "Ready · 7 models · 2 modes · images",
         "Codex (codex)",
@@ -3373,7 +3373,7 @@ fn verify_mobile_settings_layout_and_push_status(
     type LabeledRect = (&'static str, (f32, f32, f32, f32));
 
     // Primary section headers must be strictly ordered vertically without overlap.
-    let section_rects: Vec<LabeledRect> = ["HOSTS", "ACP RUNTIMES", "PREFERENCES", "SYNC"]
+    let section_rects: Vec<LabeledRect> = ["HOSTS", "AGENT RUNTIMES", "PREFERENCES", "SYNC"]
         .into_iter()
         .map(|label| {
             let id = mounted
@@ -4343,8 +4343,8 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
         .node("Chat composer")
         .context("offline empty acp_runtimes must keep 'Chat composer' mounted")?;
     ensure!(
-        !mounted.contains_text("No ACP Runtime detected"),
-        "offline empty acp_runtimes must keep Chat composer usable instead of showing 'No ACP Runtime detected'"
+        !mounted.contains_text("No Agent Runtime detected"),
+        "offline empty acp_runtimes must keep Chat composer usable instead of showing 'No Agent Runtime detected'"
     );
     let composer_input = mounted
         .input_configs()
@@ -4406,7 +4406,7 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
     )?;
     ensure!(
         mounted.node("Chat composer").is_some()
-            && !mounted.contains_text("No ACP Runtime detected"),
+            && !mounted.contains_text("No Agent Runtime detected"),
         "cold-boot unloaded acp_runtimes (loaded=false) must keep Chat composer usable"
     );
 
@@ -4427,8 +4427,9 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
         }),
     )?;
     ensure!(
-        mounted.contains_text("No ACP Runtime detected") && mounted.node("Chat composer").is_none(),
-        "online host with loaded=true and genuinely empty acp_runtimes must show 'No ACP Runtime detected'"
+        mounted.contains_text("No Agent Runtime detected")
+            && mounted.node("Chat composer").is_none(),
+        "online host with loaded=true and genuinely empty acp_runtimes must show 'No Agent Runtime detected'"
     );
 
     record_coverage_hit("mobile_ui.offline_empty_acp_runtimes_composer_usable");

@@ -1173,7 +1173,7 @@ fn acp_runtimes_section(ui: Ui) -> impl IntoElement {
     });
     let is_loading = computed(move || state.with(|s| s.loading) || ui.agent_catalog_loading.get());
 
-    settings_section("ACP Runtimes", "")
+    settings_section("Agent Runtimes", "")
         .trailing(
             compact_action_with_icon(
                 Icon::Refresh,
@@ -1201,7 +1201,7 @@ fn acp_runtimes_section(ui: Ui) -> impl IntoElement {
             }
             if st.loading && st.runtimes.is_empty() {
                 return col
-                    .child(view().py_3().child(muted("Detecting ACP runtimes…")))
+                    .child(view().py_3().child(muted("Detecting agent runtimes…")))
                     .into_element();
             }
             let entries = if st.runtimes.is_empty() {

@@ -3952,7 +3952,7 @@ pub fn set_default_acp_runtime_for_host(ui: Ui, host_id: &str, agent: String) {
                 }
             });
         }
-        ui.notify("Default ACP runtime updated");
+        ui.notify("Default agent runtime updated");
         return;
     }
     let mut params = json!({ "agent": agent });
@@ -3966,7 +3966,7 @@ pub fn set_default_acp_runtime_for_host(ui: Ui, host_id: &str, agent: String) {
         params,
         move |res| match res {
             Ok(_) => {
-                ui.notify("Default ACP runtime updated");
+                ui.notify("Default agent runtime updated");
                 refresh_acp_runtimes_for_host(ui, &refresh_host);
             }
             Err(err) => {

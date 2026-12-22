@@ -181,7 +181,7 @@ pub(crate) fn check_bots_invariants_cached(
         for sess in &snap.acp_sessions {
             ensure!(
                 !sess.last_error.as_deref().is_some_and(|e| {
-                    e.contains("ACP session state changed unexpectedly before turn started")
+                    e.contains("Agent session state changed unexpectedly before turn started")
                 }),
                 "[{host_name}] ACP STARTING-CLOBBER INVARIANT VIOLATION: session '{}' failed with unexpected state change error: {:?}",
                 sess.id,

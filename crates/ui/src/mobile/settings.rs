@@ -904,7 +904,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                         .child(
                             view()
                                 .px_4()
-                                .child(section_header("ACP RUNTIMES", Some(refresh_btn))),
+                                .child(section_header("AGENT RUNTIMES", Some(refresh_btn))),
                         )
                         .children(err_notice)
                         .child(hairline_list(vec![placeholder_row]));
@@ -1009,7 +1009,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                 .child(
                     view()
                         .px_4()
-                        .child(section_header("ACP RUNTIMES", Some(refresh_btn))),
+                        .child(section_header("AGENT RUNTIMES", Some(refresh_btn))),
                 )
                 .children(err_notice)
                 .child(hairline_list_inset(rt_rows, ICON_ROW_DIVIDER_INSET))

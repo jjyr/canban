@@ -542,7 +542,8 @@ fn is_transient_storage_error(err: &anyhow::Error) -> bool {
 /// against a thread that momentarily has an active turn settling.
 fn is_transient_busy_error(err: &anyhow::Error) -> bool {
     let lower = format!("{err:#}").to_ascii_lowercase();
-    lower.contains("already has an active acp turn")
+    lower.contains("already has an active agent turn")
+        || lower.contains("already has an active acp turn")
         || lower.contains("concurrent turn stole steer slot")
 }
 

@@ -1513,12 +1513,12 @@ impl AppServer {
                 {
                     self.batch_bind(p)
                 } else {
-                    anyhow::bail!("Legacy PTY agent session binding has been removed; use ACP sessions")
+                    anyhow::bail!("Legacy PTY agent session binding has been removed; use agent sessions")
                 }
             }
             "profile.presets" => Ok(serde_json::to_value(canban_runtimes::presets(&self.home)?)?),
             "agent.interrupt" => {
-                anyhow::bail!("Legacy PTY agent control has been removed; use ACP chat or terminal.interrupt / terminal.end")
+                anyhow::bail!("Legacy PTY agent control has been removed; use agent chat or terminal.interrupt / terminal.end")
             }
             "batch.bind" => self.batch_bind(p),
             "batch.report" => self.batch_report(p),
@@ -1528,7 +1528,7 @@ impl AppServer {
                 if entry.id.starts_with("merge-queue:") {
                     return self.retry_merge_batch_runs(db, &p, &entry);
                 }
-                anyhow::bail!("Legacy PTY agent retry has been removed; retry via workflow or ACP chat")
+                anyhow::bail!("Legacy PTY agent retry has been removed; retry via workflow or agent chat")
             }),
             "execution.output" | "terminal.output" => self.output(strp(&p, "terminal_id")?),
             "resource.read" => self.read_resource(strp(&p, "card_id")?, strp(&p, "path")?),

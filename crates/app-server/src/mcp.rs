@@ -2451,7 +2451,7 @@ impl AppServer {
                     assistant_message_id = Some(aid);
                 }
                 Ok(None) => {
-                    let msg = "ACP runtime unavailable".to_owned();
+                    let msg = "Agent runtime unavailable".to_owned();
                     wakeup_error = Some(msg.clone());
                     if let Some(hook) = delegation_hook {
                         self.apply_delegation_writeback(&hook, "failed", None, Some(msg));
@@ -2466,7 +2466,7 @@ impl AppServer {
                 }
             }
         } else {
-            let msg = "ACP server handle unavailable".to_owned();
+            let msg = "Agent runtime server handle unavailable".to_owned();
             wakeup_error = Some(msg.clone());
             if let Some(hook) = delegation_hook {
                 self.apply_delegation_writeback(&hook, "failed", None, Some(msg));

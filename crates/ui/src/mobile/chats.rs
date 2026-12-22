@@ -1015,12 +1015,12 @@ fn onboarding_checklist(
                                 .rounded_full()
                                 .bg(if has_acp_runtime { SUCCESS } else { ATTENTION }),
                         )
-                        .child(mobile_title("ACP Runtime").truncate()),
+                        .child(mobile_title("Agent Runtime").truncate()),
                 )
                 .child(mobile_footnote(acp_status).truncate()),
         )
         .child(mobile_inline_button(
-            "ACP Runtimes",
+            "Agent Runtimes",
             if has_acp_runtime {
                 Variant::Quiet
             } else {
@@ -1631,7 +1631,7 @@ fn acp_runtime_picker_list(
             .justify_between()
             .active(|s| s.opacity(0.72))
             .child(
-                text("ACP Runtimes…")
+                text("Agent Runtimes…")
                     .text_size(px(13.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ACCENT),
@@ -8498,9 +8498,9 @@ fn thread_view_inner(
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(mobile_footnote("No ACP Runtime detected"))
+                        .child(mobile_footnote("No Agent Runtime detected"))
                         .child(mobile_inline_button(
-                            "ACP Runtimes",
+                            "Agent Runtimes",
                             Variant::Primary,
                             move |_| {
                                 trigger_haptic(Haptic::Selection);

@@ -734,7 +734,7 @@ impl AppServer {
         let explicit_profile = p["profile_id"].as_str().filter(|s| !s.is_empty());
         ensure!(
             p["agent"] != true && explicit_profile.is_none(),
-            "Legacy PTY agent terminals have been removed; use ACP chat or agent.open"
+            "Legacy PTY agent terminals have been removed; use agent chat or agent.open"
         );
         let explicit_project_arg = p["project_id"]
             .as_str()
@@ -1200,7 +1200,7 @@ impl AppServer {
             .get(strp(&p, "terminal_id")?)?;
         ensure!(
             item_check.agent.is_none(),
-            "Legacy PTY agent control has been removed; use ACP chat"
+            "Legacy PTY agent control has been removed; use agent chat"
         );
         let _gate = self.terminal_gate.lock().unwrap();
         let item = item_check;
