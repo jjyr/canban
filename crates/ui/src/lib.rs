@@ -30,6 +30,7 @@ pub mod files;
 pub mod frame;
 pub mod github;
 pub mod hosts;
+pub mod image_preview;
 pub mod index;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod insights;

@@ -157,6 +157,7 @@ pub enum MobileSheet {
         run_id: String,
         role: String,
     },
+    ImagePreview(crate::image_preview::ImagePreview),
 }
 
 impl MobileSheet {
@@ -1319,6 +1320,40 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
                 orchestration::agent_run_sheet_body(ui, state, thread_id, run_id, role)
                     .into_element(),
             )
+        }
+        MobileSheet::ImagePreview(preview) => {
+            let header = preview.display_name();
+            let uri = crate::image_preview::data_uri(&preview.mime_type, &preview.data_base64);
+            let dims = preview.resolved_dimensions();
+            let meta = match dims {
+                Some((w, h)) => format!("{w}×{h} · {}", preview.approx_size_label()),
+                None => format!("{} · {}", preview.mime_type, preview.approx_size_label()),
+            };
+            let (box_w, box_h) =
+                crate::image_preview::fit_image_box(dims, 340.0, 480.0, 320.0, 240.0);
+            let body = view()
+                .w_full()
+                .items_center()
+                .gap_3()
+                .py_2()
+                .child(
+                    view()
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(8.))
+                        .overflow_hidden()
+                        .bg(INSET)
+                        .p_2()
+                        .child(
+                            image(uri)
+                                .w(px(box_w))
+                                .h(px(box_h))
+                                .object_fit(nsh_core::ResizeMode::Contain),
+                        ),
+                )
+                .child(chrome::mobile_footnote(meta));
+            (header, body.into_element())
         }
     };
     chrome::mobile_sheet(title, medium_default, close_cb, body).into_element()

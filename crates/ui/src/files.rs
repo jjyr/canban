@@ -94,6 +94,7 @@ pub struct Scope {
 pub(crate) struct UneditableFile {
     pub(crate) reason: String,
     pub(crate) path: String,
+    pub(crate) image: Option<crate::image_preview::ImagePreview>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -990,6 +991,7 @@ fn create_uneditable_document(
     scope: Scope,
     path: String,
     reason: &'static str,
+    image: Option<crate::image_preview::ImagePreview>,
 ) -> Document {
     ui.owner.run(|| Document {
         editor: component_ref(),
@@ -1013,8 +1015,77 @@ fn create_uneditable_document(
         uneditable: signal(Some(UneditableFile {
             reason: reason.to_owned(),
             path,
+            image,
         })),
         disk_status: signal(None),
+    })
+}
+
+async fn load_workspace_image_preview(
+    ui: Ui,
+    scope: &Scope,
+    path: &str,
+    mime_type: &str,
+) -> anyhow::Result<crate::image_preview::ImagePreview> {
+    use base64::Engine as _;
+
+    let mut offset = 0u64;
+    let mut all_bytes: Vec<u8> = Vec::new();
+    let mut single_chunk_b64: Option<String> = None;
+    let mut resolved_path = path.to_owned();
+
+    loop {
+        let value = ui
+            .call_pane_rpc(
+                "workspace.file.read_chunk",
+                json!({
+                    "host_id": scope.host,
+                    "directory": scope.directory,
+                    "path": path,
+                    "offset": offset,
+                    "max_bytes": 1024 * 1024,
+                }),
+            )
+            .await?;
+        let chunk: canban_types::WorkspaceFileChunk = serde_json::from_value(value)?;
+        if chunk.total_size > crate::image_preview::MAX_PREVIEW_IMAGE_BYTES {
+            anyhow::bail!("Image exceeds 10 MiB preview limit");
+        }
+        if !chunk.path.is_empty() {
+            resolved_path = chunk.path;
+        }
+        if offset == 0 && chunk.eof {
+            single_chunk_b64 = Some(chunk.data_base64);
+            break;
+        }
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(chunk.data_base64.as_bytes())
+            .map_err(|e| anyhow::anyhow!("Invalid image chunk: {e}"))?;
+        all_bytes.extend_from_slice(&decoded);
+        if chunk.eof || chunk.next_offset <= offset {
+            break;
+        }
+        offset = chunk.next_offset;
+    }
+
+    let (data_base64, dims) = match single_chunk_b64 {
+        Some(b64) => {
+            let dims = crate::image_preview::infer_dimensions_from_base64(mime_type, &b64);
+            (b64, dims)
+        }
+        None => {
+            let dims = crate::image_preview::infer_dimensions_from_bytes(&all_bytes);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&all_bytes);
+            (b64, dims)
+        }
+    };
+    let name = filename(&resolved_path).to_owned();
+    Ok(crate::image_preview::ImagePreview {
+        name,
+        mime_type: mime_type.to_owned(),
+        data_base64,
+        width: dims.map(|(w, _)| w),
+        height: dims.map(|(_, h)| h),
     })
 }
 
@@ -1052,6 +1123,17 @@ pub fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
                 let msg = error.to_string();
                 if let Some(reason) = classify_uneditable_error(&msg) {
                     let resolved = resolve_display_path(&scope.directory, &path);
+                    let image = if let Some(mime) = crate::image_preview::image_mime_for_path(&path)
+                    {
+                        load_workspace_image_preview(ui, &scope, &path, mime)
+                            .await
+                            .ok()
+                    } else {
+                        None
+                    };
+                    if ui.files.open_epoch.try_get() != Some(epoch) || ui.location() != location {
+                        return;
+                    }
                     let key = Key::file(scope.host.clone(), resolved.clone());
                     let existing = ui.files.docs.with_untracked(|docs| docs.get(&key).cloned());
                     if let Some(document) = existing {
@@ -1059,9 +1141,11 @@ pub fn open(ui: Ui, scope: Scope, path: String, jump: Option<(u32, u32)>) {
                         document.uneditable.set(Some(UneditableFile {
                             reason: reason.to_owned(),
                             path: resolved,
+                            image,
                         }));
                     } else {
-                        let document = create_uneditable_document(ui, scope, resolved, reason);
+                        let document =
+                            create_uneditable_document(ui, scope, resolved, reason, image);
                         ui.files.docs.update(|docs| {
                             docs.insert(key.clone(), document);
                         });
@@ -2377,6 +2461,60 @@ fn uneditable_placeholder(
             })
             .accessibility_label("Copy Path"),
         );
+    }
+
+    if let Some(img) = info.image {
+        let uri = crate::image_preview::data_uri(&img.mime_type, &img.data_base64);
+        let dims = img.resolved_dimensions();
+        let meta = match dims {
+            Some((w, h)) => format!("{w}×{h} · {}", img.approx_size_label()),
+            None => format!("{} · {}", img.mime_type, img.approx_size_label()),
+        };
+        let (box_w, box_h) = crate::image_preview::fit_image_box(dims, 640.0, 440.0, 360.0, 240.0);
+        let img_for_lightbox = img;
+        return view()
+            .flex_1()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .items_center()
+            .justify_center()
+            .p_6()
+            .gap_3()
+            .child(
+                press_target()
+                    .accessibility_label(Some(SharedString::from(format!("Preview {name}"))))
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .bg(INSET)
+                    .p_2()
+                    .cursor(Cursor::Pointer)
+                    .active(|s| s.opacity(0.85))
+                    .on_press(move |_: &()| {
+                        let _ = ui.image_preview.try_set(Some(img_for_lightbox.clone()));
+                    })
+                    .child(
+                        image(uri)
+                            .w(px(box_w))
+                            .h(px(box_h))
+                            .object_fit(nsh_core::ResizeMode::Contain),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .child(label(name).font_weight(FontWeight::SEMIBOLD))
+                    .child(muted(meta).text_size(px(12.))),
+            )
+            .child(
+                muted(info.path)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.))
+                    .max_w(Percentage(0.9))
+                    .truncate(),
+            )
+            .child(view().pt_1().child(actions));
     }
 
     view()

@@ -753,6 +753,10 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 .child(terminals::rename_dialog(target))
                 .child(terminals::close_confirm_dialog(target))
                 .child(crate::review::git_ops::render_discard_modal(target))
+                .child(when(
+                    move || target.image_preview.with(Option::is_some),
+                    move || crate::image_preview::desktop_lightbox_dialog(target.image_preview),
+                ))
         }))
         .child(crate::terminals::worktrees::modals(ui))
         .child(crate::projects::archive_confirm_modal(ui))

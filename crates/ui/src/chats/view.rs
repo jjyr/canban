@@ -4428,23 +4428,48 @@ fn render_single_tool_row(
         .into_element()
 }
 
-pub(crate) fn render_image_preview(name: &str, mime_type: &str, data_base64: &str) -> View {
-    let uri = format!("data:{mime_type};base64,{data_base64}");
-    let caption = if name.trim().is_empty() {
-        "Image".to_owned()
-    } else {
-        name.to_owned()
+pub(crate) fn render_image_preview(
+    ui: Ui,
+    name: &str,
+    mime_type: &str,
+    data_base64: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> View {
+    let preview = crate::image_preview::ImagePreview {
+        name: name.to_owned(),
+        mime_type: mime_type.to_owned(),
+        data_base64: data_base64.to_owned(),
+        width,
+        height,
     };
+    let uri = crate::image_preview::data_uri(&preview.mime_type, &preview.data_base64);
+    let caption = preview.display_name();
+    let dims = preview.resolved_dimensions();
+    let (box_w, box_h) = crate::image_preview::fit_image_box(dims, 360.0, 240.0, 240.0, 160.0);
+    let preview_for_open = preview;
     view()
         .self_start()
         .gap_1()
         .py_1()
         .child(
-            image(uri)
-                .max_w(px(360.))
-                .max_h(px(240.))
+            press_target()
+                .self_start()
+                .accessibility_label(Some(SharedString::from(format!("Preview {caption}"))))
                 .rounded(px(6.))
-                .overflow_hidden(),
+                .overflow_hidden()
+                .bg(INSET)
+                .cursor(Cursor::Pointer)
+                .active(|s| s.opacity(0.85))
+                .on_press(move |_: &()| {
+                    let _ = ui.image_preview.try_set(Some(preview_for_open.clone()));
+                })
+                .child(
+                    image(uri)
+                        .w(px(box_w))
+                        .h(px(box_h))
+                        .object_fit(nsh_core::ResizeMode::Contain),
+                ),
         )
         .child(muted(caption).text_size(px(11.)))
 }
@@ -4728,8 +4753,9 @@ fn render_part(
             name,
             mime_type,
             data_base64,
-            ..
-        } => render_image_preview(name, mime_type, data_base64).into_element(),
+            width,
+            height,
+        } => render_image_preview(ui, name, mime_type, data_base64, *width, *height).into_element(),
         ChatContentPart::Thinking { text } => {
             if text.trim().is_empty() {
                 return view().into_element();
@@ -4912,7 +4938,7 @@ fn render_part(
                 let name = embed.payload["name"]
                     .as_str()
                     .unwrap_or(embed.title.as_str());
-                return render_image_preview(name, mime, data).into_element();
+                return render_image_preview(ui, name, mime, data, None, None).into_element();
             }
             render_rich_embed(ui, embed).into_element()
         }

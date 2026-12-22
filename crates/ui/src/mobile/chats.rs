@@ -446,48 +446,69 @@ fn render_mobile_markdown(ui: Ui, source: &str) -> View {
     container
 }
 
-/// Clean flat preview block ready to be wired directly into `ChatContentPart::Image`.
-pub(crate) fn render_image_preview(name: &str, mime_type: &str, data_base64: &str) -> View {
-    let display_name = if name.trim().is_empty() {
-        "image".to_owned()
-    } else {
-        name.trim().to_owned()
+/// Clean inline image preview for Mobile WebUI / iOS chat messages with explicit
+/// aspect-ratio-fitted dimensions (preventing 0x0 collapse) and tap-to-enlarge sheet preview.
+pub(crate) fn render_image_preview(
+    state: MobileState,
+    name: &str,
+    mime_type: &str,
+    data_base64: &str,
+    width: Option<u32>,
+    height: Option<u32>,
+) -> View {
+    let preview = crate::image_preview::ImagePreview {
+        name: name.to_owned(),
+        mime_type: mime_type.to_owned(),
+        data_base64: data_base64.to_owned(),
+        width,
+        height,
     };
-    let approx_kb = (data_base64.len() * 3 / 4).div_ceil(1024);
-    let meta = if approx_kb > 0 {
-        format!("{mime_type} · {approx_kb} KB")
-    } else {
-        mime_type.to_owned()
+    let display_name = preview.display_name();
+    let uri = crate::image_preview::data_uri(&preview.mime_type, &preview.data_base64);
+    let dims = preview.resolved_dimensions();
+    let (box_w, box_h) = crate::image_preview::fit_image_box(dims, 280.0, 220.0, 220.0, 150.0);
+    let meta = match dims {
+        Some((w, h)) => format!("{w}×{h} · {}", preview.approx_size_label()),
+        None => format!("{} · {}", preview.mime_type, preview.approx_size_label()),
     };
+    let preview_for_sheet = preview;
     view()
-        .w_full()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .pl_2p5()
-        .py_1p5()
-        .border_l(px(2.))
-        .border_color(ACCENT)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
+        .self_start()
+        .max_w_full()
+        .gap_1()
+        .py_1()
+        .child(
+            press_target()
+                .self_start()
+                .accessibility_label(Some(SharedString::from(format!("Preview {display_name}"))))
+                .rounded(px(8.))
+                .overflow_hidden()
+                .bg(INSET)
+                .active(|s| s.opacity(0.8))
+                .on_press(move |_: &()| {
+                    trigger_haptic(Haptic::Selection);
+                    state.open_sheet(MobileSheet::ImagePreview(preview_for_sheet.clone()));
+                })
+                .child(
+                    image(uri)
+                        .w(px(box_w))
+                        .h(px(box_h))
+                        .object_fit(nsh_core::ResizeMode::Contain),
+                ),
+        )
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .flex_1()
-                .min_w(px(0.))
-                .child(icon_tinted(Icon::Paperclip, ACCENT).w(px(14.)).h(px(14.)))
+                .gap_1p5()
                 .child(
                     text(display_name)
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(TEXT)
+                        .text_size(px(11.5))
+                        .text_color(MUTED)
                         .truncate(),
-                ),
+                )
+                .child(mobile_footnote(meta)),
         )
-        .child(mobile_footnote(meta))
 }
 
 fn normalize_inline_text(input: &str) -> String {
@@ -10301,9 +10322,17 @@ fn render_mobile_message(
                 name,
                 mime_type,
                 data_base64,
-                ..
+                width,
+                height,
             } => {
-                row = row.child(render_image_preview(name, mime_type, data_base64));
+                row = row.child(render_image_preview(
+                    state,
+                    name,
+                    mime_type,
+                    data_base64,
+                    *width,
+                    *height,
+                ));
             }
             // Handled above by `is_mobile_activity_part` grouping, except outcome reports.
             ChatContentPart::Thinking { .. } => {}
@@ -10452,7 +10481,14 @@ fn render_mobile_message(
                         .get("data_base64")
                         .and_then(Value::as_str)
                         .unwrap_or("");
-                    row = row.child(render_image_preview(&embed.title, mime, data_b64));
+                    row = row.child(render_image_preview(
+                        state,
+                        &embed.title,
+                        mime,
+                        data_b64,
+                        None,
+                        None,
+                    ));
                 } else if embed.kind == "worktree" {
                     let branch = embed.payload["branch"]
                         .as_str()
