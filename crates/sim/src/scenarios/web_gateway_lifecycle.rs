@@ -950,8 +950,9 @@ fn verify_web_hashed_assets_and_chat_rpc(
     ensure!(
         sw_js.contains("redirect: \"manual\"")
             && sw_js.contains("opaqueredirect")
-            && sw_js.contains("canban:auth:proxy_redirect"),
-        "GET /sw.js must detect reverse-proxy auth redirects without poisoning the shell cache"
+            && sw_js.contains("canban:auth:proxy_redirect")
+            && !sw_js.contains("req.mode === \"navigate\" ||"),
+        "GET /sw.js must detect reverse-proxy auth redirects and never hijack non-root SSO callback paths"
     );
 
     // 2b. GET /api/auth/reauth bounces to `/` with `303 See Other` and `Cache-Control: no-store`

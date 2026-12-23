@@ -86,9 +86,11 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith("/api/")) return;
 
-  // Stale-while-revalidate for the root app shell so reloads under 3s-30s WAN or
-  // offline paint immediately from cache while refreshing in the background.
-  if (req.mode === "navigate" || url.pathname === "/" || url.pathname === "/index.html") {
+  // Stale-while-revalidate ONLY for the root app shell (`/` or `/index.html`).
+  // Never intercept other navigation paths (e.g. `/cdn-cgi/access/authorized`,
+  // `/oauth2/callback`, `/.pomerium/...`) so reverse-proxy SSO callbacks always
+  // reach the network to complete login and set session cookies.
+  if (url.pathname === "/" || url.pathname === "/index.html") {
     event.respondWith(
       caches.open(SHELL_CACHE).then((cache) =>
         cache.match("/").then((cached) => {
