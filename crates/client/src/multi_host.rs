@@ -6485,20 +6485,31 @@ async fn host_supervisor_task(
         let hb_timeout_ms = stream.read_timeout().as_millis() as u64;
         if let Some(rc) = weak_client.upgrade() {
             let now_ms = rc.now_ms();
-            let mut guard = rc.hosts.write().unwrap();
-            if let Some(slot) = guard.get_mut(&host_id)
-                && slot.conn_gen == conn_gen
-            {
-                slot.push_stream_active = true;
-                slot.last_heartbeat_at = Some(now_ms);
-                slot.subscribe_heartbeat_timeout_ms = hb_timeout_ms;
-                if !handshake.changed
-                    && slot.last_marker["revision"].is_null()
-                    && !handshake.marker["revision"].is_null()
+            let reads_on_reconnect = {
+                let mut guard = rc.hosts.write().unwrap();
+                if let Some(slot) = guard.get_mut(&host_id)
+                    && slot.conn_gen == conn_gen
                 {
-                    slot.last_marker = handshake.marker.clone();
-                    slot.last_runtime_marker = handshake.marker.clone();
+                    slot.push_stream_active = true;
+                    slot.last_heartbeat_at = Some(now_ms);
+                    slot.subscribe_heartbeat_timeout_ms = hb_timeout_ms;
+                    if !handshake.changed
+                        && slot.last_marker["revision"].is_null()
+                        && !handshake.marker["revision"].is_null()
+                    {
+                        slot.last_marker = handshake.marker.clone();
+                        slot.last_runtime_marker = handshake.marker.clone();
+                    }
+                    Some(Arc::clone(&slot.reads))
+                } else {
+                    None
                 }
+            };
+            if let Some(reads) = reads_on_reconnect {
+                let _ = reads
+                    .lock()
+                    .unwrap()
+                    .invalidate_active_orchestration_chat_threads();
             }
         } else {
             return;

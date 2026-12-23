@@ -1202,6 +1202,68 @@ impl ReadCache {
         Ok(())
     }
 
+    /// Evicts cached `chat.messages.list` entries that contain non-terminal inline orchestration
+    /// projections (`SwarmAnchor` or `Subagent` in active/running/queued states). Called on host
+    /// reconnect/resync so server-side crash recovery or off-stream swarm completion/cancellation
+    /// never leaves stale `"active"` anchors stranded in `ReadCache`.
+    pub fn invalidate_active_orchestration_chat_threads(&mut self) -> Result<usize> {
+        fn is_terminal_orch_status(status: &str) -> bool {
+            matches!(
+                status.trim().to_ascii_lowercase().as_str(),
+                "completed" | "failed" | "cancelled" | "interrupted" | "stopped"
+            )
+        }
+
+        let candidates: Vec<String> = self
+            .index
+            .entries
+            .iter()
+            .filter(|(_, e)| e.method == "chat.messages.list")
+            .map(|(k, _)| k.clone())
+            .collect();
+
+        let mut keys_to_remove: Vec<String> = Vec::new();
+        for key in candidates {
+            let Some(val) = self.load_entry_value(&key) else {
+                continue;
+            };
+            let Some(msgs) = val
+                .get("messages")
+                .and_then(|v| serde_json::from_value::<Vec<ChatMessage>>(v.clone()).ok())
+            else {
+                continue;
+            };
+            let has_active_orch = msgs.iter().any(|m| {
+                m.parts.iter().any(|p| match p {
+                    ChatContentPart::SwarmAnchor { status, .. }
+                    | ChatContentPart::Subagent { status, .. } => !is_terminal_orch_status(status),
+                    _ => false,
+                })
+            });
+            if has_active_orch {
+                keys_to_remove.push(key);
+            }
+        }
+
+        let removed = keys_to_remove.len();
+        if removed == 0 {
+            return Ok(0);
+        }
+        for key in keys_to_remove {
+            self.mem.remove(&key);
+            self.dirty_keys.remove(&key);
+            self.last_disk_flush_ms.remove(&key);
+            if self.index.entries.remove(&key).is_some() && !self.in_memory {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let _ = std::fs::remove_file(self.entry_path(&key));
+                }
+            }
+        }
+        self.save_index()?;
+        Ok(removed)
+    }
+
     pub fn clear(&mut self) {
         self.remove_all();
     }
