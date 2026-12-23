@@ -300,6 +300,8 @@ struct WebState {
     ws_state_value: WsConnectionState,
     ws_banner_visible: Option<Signal<bool>>,
     ws_banner_visible_value: bool,
+    proxy_auth_required: Option<Signal<bool>>,
+    proxy_auth_required_value: bool,
     reconnect_epoch: Option<Signal<u64>>,
     reconnect_epoch_value: u64,
     cache_hydrated_epoch: Option<Signal<u64>>,
@@ -383,6 +385,8 @@ impl Default for WebState {
             ws_state_value: WsConnectionState::Disconnected,
             ws_banner_visible: None,
             ws_banner_visible_value: false,
+            proxy_auth_required: None,
+            proxy_auth_required_value: false,
             reconnect_epoch: None,
             reconnect_epoch_value: 0,
             cache_hydrated_epoch: None,
@@ -1314,6 +1318,7 @@ pub fn set_authenticated(status: &WebSessionStatus) {
         old_timers
     });
     drop(old_timer);
+    set_proxy_auth_required(false);
     if status.authenticated {
         if let Some(sid) = status.session_id.as_deref() {
             save_cached_session(sid, status.host_name.as_deref(), now_ms());
@@ -1542,6 +1547,13 @@ fn local_ws_connection_state(st: &WebState, now: u64) -> (HostConnectionState, O
                 cached_at,
             },
             outbox_retry_at,
+        )
+    } else if st.proxy_auth_required_value {
+        (
+            HostConnectionState::AuthFailed {
+                error: "Gateway sign-in required".into(),
+            },
+            None,
         )
     } else if st.ws_connected {
         (
@@ -2081,12 +2093,16 @@ pub async fn preload_preferences() -> Value {
     STATE.with(|s| s.borrow().prefs.utilities_state_json())
 }
 
-/// Consumes the early prefetched `/api/auth/session` response from `index.html`, if available.
-pub async fn consume_prefetched_auth_session()
--> Option<std::result::Result<WebSessionStatus, WebRpcError>> {
-    let val = host_call("canban:auth:prefetched", json!({})).await.ok()?;
+fn parse_auth_probe_payload(
+    val: Value,
+) -> Option<std::result::Result<WebSessionStatus, WebRpcError>> {
     if val.get("missing").and_then(Value::as_bool) == Some(true) {
         return None;
+    }
+    if val.get("auth_redirect").and_then(Value::as_bool) == Some(true) {
+        return Some(Err(WebRpcError::ProxyAuthRequired(
+            "Gateway sign-in required".to_owned(),
+        )));
     }
     if val.get("ok").and_then(Value::as_bool) != Some(true) {
         if let Some(err_msg) = val
@@ -2116,7 +2132,26 @@ pub async fn consume_prefetched_auth_session()
     }))
 }
 
+/// Consumes the early prefetched `/api/auth/session` response from `index.html`, if available.
+pub async fn consume_prefetched_auth_session()
+-> Option<std::result::Result<WebSessionStatus, WebRpcError>> {
+    let val = host_call("canban:auth:prefetched", json!({})).await.ok()?;
+    parse_auth_probe_payload(val)
+}
+
 async fn probe_auth_session_typed() -> std::result::Result<WebSessionStatus, WebRpcError> {
+    if !ONLINE.with(Cell::get) {
+        return Err(WebRpcError::Offline("Network offline".to_owned()));
+    }
+    if let Ok(val) = host_call(
+        "canban:auth:probe",
+        json!({ "timeout_ms": AUTH_HTTP_TIMEOUT_MS }),
+    )
+    .await
+        && let Some(parsed) = parse_auth_probe_payload(val)
+    {
+        return parsed;
+    }
     let (status, val) = fetch_json("GET", "/api/auth/session", None, AUTH_HTTP_TIMEOUT_MS).await?;
     if !(200..300).contains(&status) {
         if status == 401 {
@@ -2127,12 +2162,6 @@ async fn probe_auth_session_typed() -> std::result::Result<WebSessionStatus, Web
     }
     serde_json::from_value(val)
         .map_err(|err| WebRpcError::RpcDomain(format!("decode /api/auth/session: {err}")))
-}
-
-async fn probe_auth_session() -> Result<WebSessionStatus> {
-    probe_auth_session_typed()
-        .await
-        .map_err(into_anyhow_rpc_error)
 }
 
 pub async fn auth_session_typed() -> std::result::Result<WebSessionStatus, WebRpcError> {
@@ -2760,11 +2789,109 @@ fn ensure_cache_hydrated_epoch_signal() -> Signal<u64> {
     }
 }
 
+fn ensure_proxy_auth_required_signal() -> Signal<bool> {
+    let existing = STATE.with(|s| {
+        let st = s.borrow();
+        if let Some(sig) = st.proxy_auth_required
+            && untracked(|| sig.try_get()).is_some()
+        {
+            Ok(sig)
+        } else {
+            Err(st.proxy_auth_required_value)
+        }
+    });
+    match existing {
+        Ok(sig) => sig,
+        Err(initial) => {
+            let sig = run_in_root_owner(|| signal(initial));
+            STATE.with(|s| {
+                s.borrow_mut().proxy_auth_required = Some(sig);
+            });
+            sig
+        }
+    }
+}
+
+fn set_proxy_auth_required(required: bool) {
+    let sig = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.proxy_auth_required_value = required;
+        st.proxy_auth_required
+    });
+    if let Some(sig) = sig {
+        let _ = sig.try_set(required);
+    }
+}
+
+pub fn proxy_auth_required() -> bool {
+    ensure_proxy_auth_required_signal().get()
+}
+
+pub fn mark_proxy_auth_required() {
+    let (prev_gen, show_banner, old_timer) = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        let (_, old_timer) = cancel_ping_probe(&mut st);
+        let prev_gen = st.ws_socket_gen;
+        st.ws_socket_gen = st.ws_socket_gen.wrapping_add(1);
+        st.ws_connected = false;
+        st.auth_checking = false;
+        st.reconnect_scheduled = false;
+        st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
+        st.next_retry_at = None;
+        st.ws_banner_timer_gen = st.ws_banner_timer_gen.wrapping_add(1);
+        let show_banner = st.authenticated && st.ws_wanted;
+        (prev_gen, show_banner, old_timer)
+    });
+    drop(old_timer);
+    set_proxy_auth_required(true);
+    set_ws_state(WsConnectionState::Disconnected);
+    set_ws_banner_visible(show_banner);
+    host_post("canban:ws:close", json!({ "gen": prev_gen }));
+    broadcast_event(BackendEvent::HostStatusChanged);
+}
+
+pub fn trigger_proxy_reauth() {
+    host_post("canban:auth:reauth", json!({}));
+}
+
+fn spawn_proxy_auth_recovery_probe(captured_session_gen: u64) {
+    spawn_root(async move {
+        let res = probe_auth_session_typed().await;
+        let still_same = STATE.with(|s| {
+            let mut st = s.borrow_mut();
+            if st.session_gen != captured_session_gen {
+                return false;
+            }
+            st.auth_checking = false;
+            true
+        });
+        if !still_same {
+            return;
+        }
+        match res {
+            Ok(session) if !session.authenticated => {
+                set_proxy_auth_required(false);
+                notify_unauthorized();
+            }
+            Ok(session) => {
+                set_proxy_auth_required(false);
+                set_authenticated(&session);
+                reconnect_now();
+            }
+            Err(WebRpcError::ProxyAuthRequired(_)) => {
+                mark_proxy_auth_required();
+            }
+            Err(_) => {}
+        }
+    });
+}
+
 /// Eagerly initializes WebSocket status signals in the root reactive scope so child `dynamic`
 /// view switches can never dispose the cached signals.
 pub fn init_ws_signals() {
     let _ = ensure_ws_state_signal();
     let _ = ensure_ws_banner_signal();
+    let _ = ensure_proxy_auth_required_signal();
     let _ = ensure_reconnect_epoch_signal();
     let _ = ensure_cache_hydrated_epoch_signal();
 }
@@ -2973,6 +3100,7 @@ fn handle_network_state_change(online: bool, was_online: bool) {
     enum OnlineAction {
         Connect(u64),
         Probe,
+        ProxyAuthProbe(u64),
         FlushOnly,
         None,
     }
@@ -2988,6 +3116,13 @@ fn handle_network_state_change(online: bool, was_online: bool) {
         st.reconnect_scheduled = false;
         st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
         st.next_retry_at = None;
+        if st.proxy_auth_required_value {
+            if !st.auth_checking {
+                st.auth_checking = true;
+                return (OnlineAction::ProxyAuthProbe(st.session_gen), None);
+            }
+            return (OnlineAction::None, None);
+        }
         if !st.ws_connected {
             let (sock_gen, old_timer) = open_ws_socket(&mut st);
             (OnlineAction::Connect(sock_gen), old_timer)
@@ -3012,6 +3147,9 @@ fn handle_network_state_change(online: bool, was_online: bool) {
             start_ping_probe();
             outbox_on_reconnect(now);
         }
+        OnlineAction::ProxyAuthProbe(session_gen) => {
+            spawn_proxy_auth_recovery_probe(session_gen);
+        }
         OnlineAction::FlushOnly => {
             outbox_on_reconnect(now);
         }
@@ -3021,6 +3159,10 @@ fn handle_network_state_change(online: bool, was_online: bool) {
 
 pub fn reconnect_now() {
     install_ws_bridge();
+    if STATE.with(|s| s.borrow().proxy_auth_required_value) {
+        trigger_proxy_reauth();
+        return;
+    }
     let (connect_gen, already_connected, old_timer) = STATE.with(|s| {
         let mut st = s.borrow_mut();
         if !st.authenticated {
@@ -3071,6 +3213,7 @@ fn schedule_reconnect() {
             || !ONLINE.with(Cell::get)
             || st.ws_connected
             || st.reconnect_scheduled
+            || st.proxy_auth_required_value
         {
             return None;
         }
@@ -3093,7 +3236,12 @@ fn schedule_reconnect() {
                 }
                 st.reconnect_scheduled = false;
                 st.next_retry_at = None;
-                if st.ws_wanted && st.authenticated && ONLINE.with(Cell::get) && !st.ws_connected {
+                if st.ws_wanted
+                    && st.authenticated
+                    && ONLINE.with(Cell::get)
+                    && !st.ws_connected
+                    && !st.proxy_auth_required_value
+                {
                     let (sock_gen, old_timer) = open_ws_socket(&mut st);
                     (Some(sock_gen), old_timer)
                 } else {
@@ -3117,6 +3265,7 @@ pub fn install_ws_bridge() {
     install_root_owner();
     let _ = ensure_ws_state_signal();
     let _ = ensure_ws_banner_signal();
+    let _ = ensure_proxy_auth_required_signal();
     let _ = ensure_reconnect_epoch_signal();
     let already = STATE.with(|s| {
         let mut st = s.borrow_mut();
@@ -3241,6 +3390,7 @@ pub fn install_ws_bridge() {
                 if !matched {
                     return;
                 }
+                set_proxy_auth_required(false);
                 set_ws_state(WsConnectionState::Connected);
                 set_ws_banner_visible(false);
                 if is_reconnect {
@@ -3402,7 +3552,7 @@ pub fn install_ws_bridge() {
                     1 => {
                         // Explicit auth close code (4401/4001/1008): verify session before reconnecting.
                         spawn_root(async move {
-                            let res = probe_auth_session().await;
+                            let res = probe_auth_session_typed().await;
                             let still_same_session = STATE.with(|s| {
                                 let mut st = s.borrow_mut();
                                 if st.session_gen != captured_session_gen {
@@ -3422,6 +3572,9 @@ pub fn install_ws_bridge() {
                                     set_authenticated(&session);
                                     schedule_reconnect();
                                 }
+                                Err(WebRpcError::ProxyAuthRequired(_)) => {
+                                    mark_proxy_auth_required();
+                                }
                                 Err(_) => {
                                     schedule_reconnect();
                                 }
@@ -3429,12 +3582,13 @@ pub fn install_ws_bridge() {
                         });
                     }
                     2 => {
-                        // Repeated failures (>= 2, e.g. HTTP 401 upgrade -> browser close code 1006):
+                        // Repeated failures (>= 2, e.g. HTTP 401 or reverse-proxy 302 -> 1006):
                         // schedule reconnect non-blockingly AND probe auth session in background so
-                        // revoked/expired sessions still cleanly log out and clear localStorage.
+                        // revoked sessions cleanly log out and expired reverse-proxy auth halts
+                        // futile WS retries and surfaces the gateway sign-in prompt.
                         schedule_reconnect();
                         spawn_root(async move {
-                            let res = probe_auth_session().await;
+                            let res = probe_auth_session_typed().await;
                             let still_same_session = STATE.with(|s| {
                                 let mut st = s.borrow_mut();
                                 if st.session_gen != captured_session_gen {
@@ -3446,12 +3600,17 @@ pub fn install_ws_bridge() {
                             if !still_same_session {
                                 return;
                             }
-                            if let Ok(session) = res {
-                                if !session.authenticated {
+                            match res {
+                                Ok(session) if !session.authenticated => {
                                     notify_unauthorized();
-                                } else {
+                                }
+                                Ok(session) => {
                                     set_authenticated(&session);
                                 }
+                                Err(WebRpcError::ProxyAuthRequired(_)) => {
+                                    mark_proxy_auth_required();
+                                }
+                                Err(_) => {}
                             }
                         });
                     }
@@ -3462,6 +3621,10 @@ pub fn install_ws_bridge() {
             }
             _ => {}
         }
+    });
+
+    on_host_event("canban:auth:proxy_redirect", |_| {
+        mark_proxy_auth_required();
     });
 
     on_host_event("canban:net:state", |payload| {
@@ -3569,6 +3732,7 @@ pub fn disconnect_events() {
         (prev_gen, old_timer)
     });
     drop(old_timer);
+    set_proxy_auth_required(false);
     set_ws_state(WsConnectionState::Disconnected);
     set_ws_banner_visible(false);
     host_post("canban:ws:close", json!({ "gen": prev_gen }));
@@ -3599,6 +3763,7 @@ pub fn on_foreground() {
     enum ForegroundAction {
         Reconnect(u64),
         PingProbe,
+        ProxyAuthProbe(u64),
         None,
     }
     let (action, old_timer) = STATE.with(|s| {
@@ -3611,6 +3776,13 @@ pub fn on_foreground() {
         st.reconnect_timer_gen = st.reconnect_timer_gen.wrapping_add(1);
         st.next_retry_at = None;
         if !ONLINE.with(Cell::get) {
+            return (ForegroundAction::None, None);
+        }
+        if st.proxy_auth_required_value {
+            if !st.auth_checking {
+                st.auth_checking = true;
+                return (ForegroundAction::ProxyAuthProbe(st.session_gen), None);
+            }
             return (ForegroundAction::None, None);
         }
         if !st.ws_connected {
@@ -3634,6 +3806,9 @@ pub fn on_foreground() {
             send_presence(true);
             start_ping_probe();
             outbox_on_reconnect(now_ms());
+        }
+        ForegroundAction::ProxyAuthProbe(session_gen) => {
+            spawn_proxy_auth_recovery_probe(session_gen);
         }
         ForegroundAction::None => {}
     }

@@ -78,6 +78,9 @@ pub enum WebRpcError {
     Offline(String),
     TransientHttp(u16, String),
     Unauthorized(String),
+    /// Upstream reverse-proxy / SSO gateway (e.g. Cloudflare Access, Authelia, oauth2-proxy)
+    /// intercepted an API request with an auth redirect or HTML login wall.
+    ProxyAuthRequired(String),
     PermanentHttp(u16, String),
     RpcDomain(String),
 }
@@ -94,10 +97,14 @@ impl WebRpcError {
         matches!(self, Self::Unauthorized(_))
     }
 
+    pub fn is_proxy_auth_required(&self) -> bool {
+        matches!(self, Self::ProxyAuthRequired(_))
+    }
+
     /// Returns `true` if a chat send receiving this error should be permanently dropped
     /// rather than retried in the outbox.
     pub fn is_permanent_chat_send(&self) -> bool {
-        !self.is_transient() && !self.is_unauthorized()
+        !self.is_transient() && !self.is_unauthorized() && !self.is_proxy_auth_required()
     }
 
     pub fn from_http_status(status: u16, message: impl Into<String>) -> Self {
@@ -141,6 +148,13 @@ impl fmt::Display for WebRpcError {
             Self::Unauthorized(msg) => {
                 if msg.trim().is_empty() {
                     write!(f, "Session expired")
+                } else {
+                    write!(f, "{msg}")
+                }
+            }
+            Self::ProxyAuthRequired(msg) => {
+                if msg.trim().is_empty() {
+                    write!(f, "Gateway sign-in required")
                 } else {
                     write!(f, "{msg}")
                 }
@@ -482,6 +496,7 @@ pub enum WsAction {
     ScheduleReconnect { timer_gen: u64, delay_ms: u64 },
     ScheduleBannerGrace { timer_gen: u64, delay_ms: u64 },
     CheckAuthSession,
+    TriggerProxyReauth,
     SessionRevoked,
     SendPresence,
     SetOutboxOffline(bool),
@@ -507,6 +522,7 @@ pub struct WsConnectionMachine {
     banner_timer_gen: u64,
     banner_visible: bool,
     auth_checking: bool,
+    proxy_auth_required: bool,
     coalescer: ReconnectCoalescer,
     last_ws_seq: Option<u64>,
     seq_at_disconnect: Option<u64>,
@@ -539,6 +555,7 @@ impl WsConnectionMachine {
             banner_timer_gen: 0,
             banner_visible: false,
             auth_checking: false,
+            proxy_auth_required: false,
             coalescer: ReconnectCoalescer::default(),
             last_ws_seq: None,
             seq_at_disconnect: None,
@@ -555,6 +572,7 @@ impl WsConnectionMachine {
             self.connected = false;
             self.pending_ping_probe = None;
             self.auth_checking = false;
+            self.proxy_auth_required = false;
             self.banner_visible = false;
             self.reconnect_scheduled = false;
             self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
@@ -581,11 +599,30 @@ impl WsConnectionMachine {
     pub fn state(&self) -> WsConnectionState {
         if self.connected {
             WsConnectionState::Connected
-        } else if self.authenticated && self.wanted {
+        } else if self.authenticated && self.wanted && !self.proxy_auth_required {
             WsConnectionState::Reconnecting
         } else {
             WsConnectionState::Disconnected
         }
+    }
+
+    pub fn proxy_auth_required(&self) -> bool {
+        self.proxy_auth_required
+    }
+
+    pub fn on_proxy_auth_required(&mut self) -> Vec<WsAction> {
+        self.proxy_auth_required = true;
+        self.connected = false;
+        self.pending_ping_probe = None;
+        self.auth_checking = false;
+        self.reconnect_scheduled = false;
+        self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
+        self.next_retry_at_ms = None;
+        self.banner_timer_gen = self.banner_timer_gen.wrapping_add(1);
+        if self.authenticated && self.wanted {
+            self.banner_visible = true;
+        }
+        Vec::new()
     }
 
     pub fn banner_visible(&self) -> bool {
@@ -670,6 +707,7 @@ impl WsConnectionMachine {
         self.banner_timer_gen = self.banner_timer_gen.wrapping_add(1);
         self.banner_visible = false;
         self.auth_checking = false;
+        self.proxy_auth_required = false;
         self.pending_ping_probe = None;
         self.coalescer = ReconnectCoalescer::default();
         self.seq_at_disconnect = None;
@@ -682,6 +720,9 @@ impl WsConnectionMachine {
     pub fn reconnect_now(&mut self) -> Vec<WsAction> {
         if !self.authenticated {
             return Vec::new();
+        }
+        if self.proxy_auth_required {
+            return vec![WsAction::TriggerProxyReauth];
         }
         self.wanted = true;
         self.reconnect_ms = WS_INITIAL_RECONNECT_MS;
@@ -702,6 +743,7 @@ impl WsConnectionMachine {
             return Vec::new();
         }
         self.connected = true;
+        self.proxy_auth_required = false;
         self.attempt_failed_gen = None;
         self.reconnect_ms = WS_INITIAL_RECONNECT_MS;
         self.reconnect_scheduled = false;
@@ -837,8 +879,28 @@ impl WsConnectionMachine {
                 self.set_authenticated(false);
                 vec![WsAction::SessionRevoked]
             }
+            Err(WebRpcError::ProxyAuthRequired(_)) => self.on_proxy_auth_required(),
+            Ok(_) => {
+                let was_proxy_blocked = self.proxy_auth_required;
+                self.proxy_auth_required = false;
+                if was_proxy_blocked && self.wanted && self.online && !self.connected {
+                    self.reconnect_ms = WS_INITIAL_RECONNECT_MS;
+                    self.reconnect_scheduled = false;
+                    self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
+                    self.next_retry_at_ms = None;
+                    return vec![self.spawn_connect()];
+                }
+                if let Some(act) = self.schedule_reconnect_action(now_ms) {
+                    vec![act]
+                } else {
+                    Vec::new()
+                }
+            }
             _ => {
-                // Authenticated or transient backend/network failure -> schedule reconnect.
+                if self.proxy_auth_required {
+                    return Vec::new();
+                }
+                // Transient backend/network failure -> schedule reconnect.
                 if let Some(act) = self.schedule_reconnect_action(now_ms) {
                     vec![act]
                 } else {
@@ -854,6 +916,7 @@ impl WsConnectionMachine {
             || !self.online
             || self.connected
             || self.reconnect_scheduled
+            || self.proxy_auth_required
         {
             return None;
         }
@@ -875,7 +938,12 @@ impl WsConnectionMachine {
         }
         self.reconnect_scheduled = false;
         self.next_retry_at_ms = None;
-        if self.wanted && self.authenticated && self.online && !self.connected {
+        if self.wanted
+            && self.authenticated
+            && self.online
+            && !self.connected
+            && !self.proxy_auth_required
+        {
             vec![self.spawn_connect()]
         } else {
             Vec::new()
@@ -909,6 +977,14 @@ impl WsConnectionMachine {
         self.next_retry_at_ms = None;
 
         if !self.online {
+            return Vec::new();
+        }
+
+        if self.proxy_auth_required {
+            if !self.auth_checking {
+                self.auth_checking = true;
+                return vec![WsAction::CheckAuthSession];
+            }
             return Vec::new();
         }
 
@@ -1008,6 +1084,14 @@ impl WsConnectionMachine {
         self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
         self.next_retry_at_ms = None;
 
+        if self.proxy_auth_required {
+            if !self.auth_checking {
+                self.auth_checking = true;
+                actions.push(WsAction::CheckAuthSession);
+            }
+            return actions;
+        }
+
         if !self.connected {
             actions.push(self.spawn_connect());
         } else if !prev {
@@ -1028,6 +1112,7 @@ pub enum StartupAuthDecision {
     Authenticated(WebSessionStatus),
     Unauthenticated,
     UnauthenticatedWithError(String),
+    ProxyAuthRequired(String),
     RetryAfter { delay_ms: u64, show_hint: bool },
 }
 
@@ -1070,6 +1155,9 @@ impl StartupAuthMachine {
                 StartupAuthDecision::Authenticated(session.clone())
             }
             Ok(_) | Err(WebRpcError::Unauthorized(_)) => StartupAuthDecision::Unauthenticated,
+            Err(WebRpcError::ProxyAuthRequired(msg)) => {
+                StartupAuthDecision::ProxyAuthRequired(msg.clone())
+            }
             Err(err) if err.is_transient() => {
                 let delay_ms = self.backoff_ms;
                 self.backoff_ms = delay_ms.saturating_mul(2).min(STARTUP_AUTH_MAX_BACKOFF_MS);
@@ -1397,6 +1485,14 @@ impl<H: WebHost> WebClientEngine<H> {
 
     pub fn ws_banner_visible(&self) -> bool {
         self.inner.borrow().ws.banner_visible()
+    }
+
+    pub fn proxy_auth_required(&self) -> bool {
+        self.inner.borrow().ws.proxy_auth_required()
+    }
+
+    pub fn on_proxy_auth_required(&self) -> Vec<WsAction> {
+        self.inner.borrow_mut().ws.on_proxy_auth_required()
     }
 
     pub fn reconnect_epoch(&self) -> u64 {
@@ -2538,6 +2634,7 @@ impl<H: WebHost> WebClientEngine<H> {
                 | WsAction::ScheduleReconnect { .. }
                 | WsAction::ScheduleBannerGrace { .. }
                 | WsAction::CheckAuthSession
+                | WsAction::TriggerProxyReauth
                 | WsAction::SessionRevoked
                 | WsAction::FlushOutbox => {}
             }

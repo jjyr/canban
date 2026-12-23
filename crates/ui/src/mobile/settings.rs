@@ -2243,13 +2243,20 @@ pub(crate) fn network_sync_sheet_body(ui: Ui) -> impl IntoElement {
                 rows.push(sheet_key_value_row("Latency", format!("{rtt}ms")));
             }
 
-            let needs_reconnect = matches!(
-                st.kind,
-                MobileAmbientKind::Offline
-                    | MobileAmbientKind::Reconnecting
-                    | MobileAmbientKind::Conflict
-            );
-            let btn_label = if needs_reconnect {
+            #[cfg(target_arch = "wasm32")]
+            let proxy_reauth = crate::backend_web::proxy_auth_required();
+            #[cfg(not(target_arch = "wasm32"))]
+            let proxy_reauth = false;
+            let needs_reconnect = proxy_reauth
+                || matches!(
+                    st.kind,
+                    MobileAmbientKind::Offline
+                        | MobileAmbientKind::Reconnecting
+                        | MobileAmbientKind::Conflict
+                );
+            let btn_label = if proxy_reauth {
+                "Sign In"
+            } else if needs_reconnect {
                 "Reconnect"
             } else {
                 "Sync Now"
@@ -2266,7 +2273,9 @@ pub(crate) fn network_sync_sheet_body(ui: Ui) -> impl IntoElement {
                     #[cfg(not(target_arch = "wasm32"))]
                     crate::hosts::reconnect_host(ui, None);
                 }
-                refresh(ui);
+                if !proxy_reauth {
+                    refresh(ui);
+                }
             });
 
             view()

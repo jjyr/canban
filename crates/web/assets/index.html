@@ -785,6 +785,10 @@
         } else {
           pendingNavigateUrl = url;
         }
+      } else if (msg && msg.type === "canban:auth:proxy_redirect") {
+        if (activePlayer) {
+          activePlayer.hostEvent("canban:auth:proxy_redirect", {});
+        }
       }
     });
   }
@@ -1409,25 +1413,31 @@
     return !res.fallback ? res.result : { ok: true };
   }
 
-  function startAuthPrefetch() {
-    if (prefetchedAuthPromise) return;
-    try {
-      if (window.localStorage.getItem(WEB_LOGGED_OUT_STORAGE_KEY)) return;
-    } catch {}
+  function probeAuthSessionFetch(timeoutMs) {
+    const ms = typeof timeoutMs === "number" && timeoutMs > 0 ? timeoutMs : AUTH_PREFETCH_TIMEOUT_MS;
     const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
       if (ctrl) ctrl.abort();
-    }, AUTH_PREFETCH_TIMEOUT_MS);
-    prefetchedAuthPromise = fetch("/api/auth/session", {
+    }, ms);
+    return fetch("/api/auth/session", {
       method: "GET",
       credentials: "same-origin",
+      redirect: "manual",
+      cache: "no-store",
       headers: { Accept: "application/json" },
       signal: ctrl ? ctrl.signal : undefined,
     })
       .then(async (resp) => {
         clearTimeout(timer);
+        if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {
+          return { ok: false, auth_redirect: true };
+        }
+        const ct = (resp.headers.get("content-type") || "").toLowerCase();
+        if (ct.includes("text/html")) {
+          return { ok: false, auth_redirect: true };
+        }
         try {
           const body = await resp.json();
           if (body && typeof body === "object") {
@@ -1442,10 +1452,18 @@
       .catch((err) => {
         clearTimeout(timer);
         const msg = timedOut
-          ? `auth prefetch timed out after ${AUTH_PREFETCH_TIMEOUT_MS}ms`
+          ? `auth probe timed out after ${ms}ms`
           : String(err?.message ?? err ?? "network error");
         return { ok: false, transport_error: msg };
       });
+  }
+
+  function startAuthPrefetch() {
+    if (prefetchedAuthPromise) return;
+    try {
+      if (window.localStorage.getItem(WEB_LOGGED_OUT_STORAGE_KEY)) return;
+    } catch {}
+    prefetchedAuthPromise = probeAuthSessionFetch(AUTH_PREFETCH_TIMEOUT_MS);
   }
 
   async function consumeAuthPrefetch() {
@@ -1454,7 +1472,7 @@
     prefetchedAuthPromise = null;
     try {
       const res = await pending;
-      if (res && (res.ok || res.transport_error)) return res;
+      if (res && (res.ok || res.auth_redirect || res.transport_error)) return res;
       return { ok: false, transport_error: "auth prefetch failed" };
     } catch (err) {
       return { ok: false, transport_error: String(err?.message ?? err ?? "auth prefetch error") };
@@ -1547,6 +1565,12 @@
         return { ok: true };
       }
       closeSocket();
+      return { ok: true };
+    }
+    if (name === "canban:auth:reauth") {
+      try {
+        window.location.assign("/api/auth/reauth");
+      } catch {}
       return { ok: true };
     }
     if (name === "canban:auth:logout") {
@@ -1709,6 +1733,10 @@
   function call(name, args) {
     if (name === "canban:auth:prefetched") {
       return consumeAuthPrefetch();
+    }
+    if (name === "canban:auth:probe") {
+      const timeoutMs = args && typeof args.timeout_ms === "number" ? args.timeout_ms : AUTH_PREFETCH_TIMEOUT_MS;
+      return probeAuthSessionFetch(timeoutMs);
     }
     if (name === "canban:file:pick_image") {
       return pickWebImages();

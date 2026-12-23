@@ -97,7 +97,23 @@ self.addEventListener("fetch", (event) => {
             return fetch("/", {
               headers: etag ? { "If-None-Match": etag } : undefined,
               cache: "no-cache",
+              redirect: "manual",
             }).then((resp) => {
+              if (
+                resp &&
+                (resp.type === "opaqueredirect" ||
+                  (resp.status >= 300 && resp.status < 400))
+              ) {
+                self.clients
+                  .matchAll({ type: "window", includeUncontrolled: true })
+                  .then((clients) => {
+                    for (const client of clients) {
+                      client.postMessage({ type: "canban:auth:proxy_redirect" });
+                    }
+                  })
+                  .catch(() => {});
+                return resp;
+              }
               if (resp && resp.status === 200) {
                 return resp
                   .clone()

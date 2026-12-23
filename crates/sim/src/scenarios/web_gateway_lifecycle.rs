@@ -947,6 +947,31 @@ fn verify_web_hashed_assets_and_chat_rpc(
             && !sw_js.contains(&format!("{asset_base}/manifest.webmanifest")),
         "GET /sw.js must reference canban-shell-{hash}, {asset_base}, and root /manifest.webmanifest"
     );
+    ensure!(
+        sw_js.contains("redirect: \"manual\"")
+            && sw_js.contains("opaqueredirect")
+            && sw_js.contains("canban:auth:proxy_redirect"),
+        "GET /sw.js must detect reverse-proxy auth redirects without poisoning the shell cache"
+    );
+
+    // 2b. GET /api/auth/reauth bounces to `/` with `303 See Other` and `Cache-Control: no-store`
+    //     under `/api/` (bypassed by `sw.js`) so reverse-proxy auth gateways can re-authenticate.
+    let resp_reauth = world.web_http_request(HOST, SimHttpRequest::get("/api/auth/reauth"))?;
+    ensure!(
+        resp_reauth.status == 303,
+        "GET /api/auth/reauth expected 303 See Other, got {}",
+        resp_reauth.status
+    );
+    ensure!(
+        resp_reauth.header("location") == Some("/"),
+        "GET /api/auth/reauth must redirect to `/`, got {:?}",
+        resp_reauth.header("location")
+    );
+    ensure!(
+        resp_reauth.header("cache-control") == Some("no-store"),
+        "GET /api/auth/reauth must send Cache-Control: no-store, got {:?}",
+        resp_reauth.header("cache-control")
+    );
 
     // 3. Manifest at root /manifest.webmanifest (no-cache), /manifest.json (no-cache),
     //    and /assets/<hash>/manifest.webmanifest (immutable).
@@ -1129,6 +1154,8 @@ fn verify_web_hashed_assets_and_chat_rpc(
         granted: None,
     };
     for host_fn in [
+        "canban:auth:probe",
+        "canban:auth:reauth",
         "canban:push:status",
         "canban:push:subscribe",
         "canban:push:unsubscribe",
@@ -1158,6 +1185,9 @@ fn verify_web_hashed_assets_and_chat_rpc(
     ensure!(
         index_html.contains("height: 100dvh")
             && index_html.contains("canban:viewport:keyboard")
+            && index_html.contains("canban:auth:probe")
+            && index_html.contains("canban:auth:reauth")
+            && index_html.contains("opaqueredirect")
             && index_html.contains("appEl.style.height = `calc(${bottomEdge}px - ${topExpr})`")
             && index_html.contains("dialogs: \"container\"")
             && !index_html.contains("canban-mobile-bottom-safe")

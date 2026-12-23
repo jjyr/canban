@@ -4052,6 +4052,62 @@ fn verify_full_stack_web_engine_resilience(
         );
         let z_gen3 = z_eng.active_socket_gen();
         z_eng.on_ws_open(z_gen3);
+
+        // Case D: Reverse-proxy / SSO auth expiration (e.g. Cloudflare Access 302 -> opaqueredirect):
+        // - `StartupAuthMachine` emits `ProxyAuthRequired` (never wipes cached Canban session).
+        // - `WebRpcError::ProxyAuthRequired` never drops queued outbox chat sends.
+        // - `WsConnectionEngine` halts futile WS reconnect loops, keeps banner visible,
+        //   turns `reconnect_now()` into `WsAction::TriggerProxyReauth`, and auto-recovers
+        //   on `on_foreground()` once the proxy session is restored!
+        let proxy_err = WebRpcError::ProxyAuthRequired("Gateway sign-in required".into());
+        ensure!(
+            !proxy_err.is_transient() && !proxy_err.is_permanent_chat_send(),
+            "ProxyAuthRequired must be non-transient without permanently dropping outbox chat sends"
+        );
+        let mut startup_proxy = StartupAuthMachine::new(z_host.now_ms());
+        ensure!(
+            matches!(
+                startup_proxy.on_result(&Err(proxy_err.clone()), z_host.now_ms()),
+                StartupAuthDecision::ProxyAuthRequired(_)
+            ),
+            "StartupAuthMachine must emit ProxyAuthRequired on proxy auth redirect"
+        );
+        let _ = z_eng.on_ws_closed(z_gen3, Some(1006)).await;
+        let proxy_acts = z_eng.on_auth_check_complete(&Err(proxy_err)).await;
+        ensure!(
+            proxy_acts.is_empty()
+                && z_eng.proxy_auth_required()
+                && z_eng.ws_state() == WsConnectionState::Disconnected
+                && z_eng.ws_banner_visible()
+                && z_eng.is_authenticated(),
+            "ProxyAuthRequired must halt WS retry loop, show banner, and preserve local auth: acts={proxy_acts:?}"
+        );
+        let reauth_acts = z_eng.reconnect_now();
+        ensure!(
+            reauth_acts == vec![WsAction::TriggerProxyReauth],
+            "reconnect_now while proxy_auth_required must emit TriggerProxyReauth: {reauth_acts:?}"
+        );
+        let fg_probe_proxy = z_eng.on_foreground();
+        ensure!(
+            fg_probe_proxy == vec![WsAction::CheckAuthSession],
+            "on_foreground while proxy_auth_required must re-probe auth session: {fg_probe_proxy:?}"
+        );
+        let recovered_session = z_eng.auth_session().await?;
+        let recover_acts = z_eng.on_auth_check_complete(&Ok(recovered_session)).await;
+        ensure!(
+            !z_eng.proxy_auth_required()
+                && recover_acts
+                    .iter()
+                    .any(|a| matches!(a, WsAction::Connect { .. })),
+            "valid auth probe after proxy re-auth must clear flag and reconnect WS: {recover_acts:?}"
+        );
+        let z_gen4 = z_eng.active_socket_gen();
+        z_eng.on_ws_open(z_gen4);
+        ensure!(
+            z_eng.ws_state() == WsConnectionState::Connected && !z_eng.proxy_auth_required(),
+            "WS must return to Connected after proxy re-auth recovery"
+        );
+
         hits.push("web_flaky.ws_zombie_ping_and_network_wakeup_verified");
 
         // ---------------------------------------------------------------------

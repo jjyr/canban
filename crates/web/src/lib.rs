@@ -368,6 +368,7 @@ pub fn router_with_ws_keepalive(
         .route("/api/auth/pair", post(auth_pair))
         .route("/api/auth/session", get(auth_session))
         .route("/api/auth/logout", post(auth_logout))
+        .route("/api/auth/reauth", get(auth_reauth))
         .route("/api/rpc", post(rpc_handler))
         .route("/api/events", get(events_ws_handler))
         .route("/assets/{hash}/{name}", get(serve_versioned_asset))
@@ -718,6 +719,20 @@ async fn auth_pair(
             }
         }
     }
+}
+
+/// Top-level navigation bounce endpoint under `/api/` (bypassed by `sw.js`) so
+/// reverse-proxy auth gateways (Cloudflare Access, Authelia, oauth2-proxy, etc.)
+/// can intercept expired sessions and redirect back to `/` once re-authenticated.
+async fn auth_reauth() -> Response {
+    (
+        StatusCode::SEE_OTHER,
+        [
+            (header::LOCATION, HeaderValue::from_static("/")),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+    )
+        .into_response()
 }
 
 async fn auth_session(State(state): State<Arc<GatewayState>>, headers: HeaderMap) -> Response {

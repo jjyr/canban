@@ -536,6 +536,10 @@ pub fn CanbanWeb() -> impl IntoElement {
                         backend_web::revoke_local_session();
                         break;
                     }
+                    StartupAuthDecision::ProxyAuthRequired(_) => {
+                        backend_web::mark_proxy_auth_required();
+                        return;
+                    }
                     StartupAuthDecision::RetryAfter { delay_ms, .. } => {
                         // Stay in `AuthPhase::Authenticated` working offline on cached data
                         // while retrying session verification silently in the background.
@@ -580,6 +584,12 @@ pub fn CanbanWeb() -> impl IntoElement {
                     }
                     StartupAuthDecision::UnauthenticatedWithError(msg) => {
                         drop(hint_timer);
+                        let _ = error.try_set(msg);
+                        break;
+                    }
+                    StartupAuthDecision::ProxyAuthRequired(msg) => {
+                        drop(hint_timer);
+                        backend_web::mark_proxy_auth_required();
                         let _ = error.try_set(msg);
                         break;
                     }
