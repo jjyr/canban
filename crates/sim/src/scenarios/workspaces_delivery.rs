@@ -2499,11 +2499,17 @@ fn verify_workspace_file_download(
     // failpoints, temp-file hygiene, host isolation, and real atomic local staging.
     let policy = canban_types::RpcPolicy::for_method("workspace.file.read_chunk");
     ensure!(
-        policy.read_only
-            && !policy.local_only
-            && !policy.cacheable_read
-            && !policy.is_web_allowed(),
+        policy.read_only && !policy.local_only && !policy.cacheable_read && policy.is_web_allowed(),
         "unexpected RpcPolicy for workspace.file.read_chunk: {policy:?}"
+    );
+    let read_policy = canban_types::RpcPolicy::for_method("workspace.file.read");
+    ensure!(
+        read_policy.read_only && !read_policy.local_only && read_policy.is_web_allowed(),
+        "unexpected RpcPolicy for workspace.file.read: {read_policy:?}"
+    );
+    ensure!(
+        !canban_types::RpcPolicy::for_method("workspace.file.save").is_web_allowed(),
+        "workspace.file.save must remain blocked over WebUI"
     );
     let remote_bin_path = remote.join("src/payload.bin");
     let local_bin_path = local.join("src/payload.bin");

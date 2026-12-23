@@ -1172,6 +1172,7 @@ const FULL_SUITE_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_ui.tool_error_output_desktop_mobile_parity_verified",
     "multihost_ui.empty_plan_header_desktop_mobile_parity_verified",
     "multihost_ui.pending_placeholder_full_page_merge_order_preserved",
+    "multihost_ui.desktop_sleep_resume_webui_sync_verified",
     "workflow_bot_acp.completed_verified",
     "workflow_bot_acp.retry_verified",
     "workflow_bot_acp.cancel_verified",
@@ -1313,6 +1314,7 @@ const MULTIHOST_UI_INTERACTION_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_ui.tool_error_output_desktop_mobile_parity_verified",
     "multihost_ui.empty_plan_header_desktop_mobile_parity_verified",
     "multihost_ui.pending_placeholder_full_page_merge_order_preserved",
+    "multihost_ui.desktop_sleep_resume_webui_sync_verified",
 ];
 
 fn full_suite_required_coverage() -> Vec<&'static str> {
@@ -1768,6 +1770,7 @@ const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
     "chaos.natural_quiesce_recovered",
     "chaos.ui_wan_swarm.desktop",
     "chaos.ui_wan_swarm.desktop_steer_causal_order",
+    "chaos.ui_wan_swarm.desktop_sleep_resume_webui_sync",
     "chaos.ui_wan_swarm.mobile",
     "chaos.ui_wan_swarm.mobile_steer_causal_order",
     "chaos.ui_wan_swarm.webui",

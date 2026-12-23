@@ -358,6 +358,8 @@ pub fn init(ui: Ui) {
     if !crate::backend::is_connected() {
         return;
     }
+    let last_wake = stored(wake_count());
+    let last_lifecycle = stored(lifecycle());
     effect(move || {
         let page = ui.page.get();
         let card = ui.card.get();
@@ -365,6 +367,16 @@ pub fn init(ui: Ui) {
         let project = ui.project.get();
         let lc = lifecycle();
         let wake = wake_count();
+        let woke_from_sleep = last_wake.replace(wake) < wake;
+        let resumed_from_background =
+            last_lifecycle.replace(lc) == Lifecycle::Background && lc == Lifecycle::Active;
+        if woke_from_sleep || resumed_from_background {
+            ui.on_foreground();
+            let _ = ui.chats.pending_resync_hosts.try_with(|set| {
+                set.insert("*".to_owned());
+            });
+            crate::refresh(ui);
+        }
         let key = (lc == Lifecycle::Active)
             .then(|| current_dwell_key(ui, &page, &card, &terminal, &project))
             .flatten();

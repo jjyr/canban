@@ -250,18 +250,32 @@ fn split_card_body_segments(source: &str) -> Vec<CardBodySegment> {
     segments
 }
 
-fn render_mobile_card_body(ui: Ui, source: &str) -> View {
+fn render_mobile_card_body(ui: Ui, state: MobileState, card_id: String, source: &str) -> View {
     let segments = split_card_body_segments(source);
     let mut col = view().w_full().min_w(px(0.)).gap_2p5();
     for seg in segments {
         match seg {
             CardBodySegment::Prose(prose) => {
+                let cid = card_id.clone();
                 col = col.child(
                     canban_ui_kit::markdown::reader(move || prose.clone())
                         .text_size(px(MOBILE_BODY))
                         .line_height(px(24.))
                         .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| {
-                            crate::links::open(ui, &e.url);
+                            if matches!(
+                                crate::links::parse_chat_link(&e.url),
+                                crate::links::ChatLinkTarget::File { .. }
+                            ) {
+                                super::file_preview::open_mobile_file_link(
+                                    ui,
+                                    state,
+                                    None,
+                                    Some(&cid),
+                                    &e.url,
+                                );
+                            } else {
+                                crate::links::open(ui, &e.url);
+                            }
                         }),
                 );
             }
@@ -832,10 +846,12 @@ fn conversation_view(
                 })),
         );
         if has_body {
+            let cid_body = m.id.clone();
             ctx = ctx.child(when(
                 move || details_open.get(),
                 move || {
                     let body_md = context_body.clone();
+                    let cid = cid_body.clone();
                     view()
                         .w_full()
                         .min_w(px(0.))
@@ -843,7 +859,7 @@ fn conversation_view(
                         .p_3p5()
                         .rounded(px(10.))
                         .bg(SURFACE)
-                        .child(render_mobile_card_body(ui, &body_md))
+                        .child(render_mobile_card_body(ui, state, cid, &body_md))
                 },
             ));
         }

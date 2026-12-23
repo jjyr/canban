@@ -5703,6 +5703,14 @@ pub fn run(seed: u64) -> Result<u64> {
             Ok(!sess.has_in_flight_or_pending())
         })?;
         world.heal_and_quiesce(5_000)?;
+        for _ in 0..4 {
+            s.step_world(world, true)?;
+            ms.step_world(world, true)?;
+            web.step_world(world, true)?;
+        }
+        s.pump_until(world, 5_000, true, |sess, _| {
+            Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+        })?;
         let local_as_idle_before = world.server("local-server").unwrap().app_state_call_count();
         let devpc_as_idle_before = world.server("devpc").unwrap().app_state_call_count();
         let remoteb_as_idle_before = world.server("remote-b").unwrap().app_state_call_count();
@@ -9771,7 +9779,357 @@ fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
         phase11_failures.join("\n  - ")
     );
     world.hit("multihost_ui.all_4_acp_backends_wire_to_dom_parity_verified");
+    // Phase 12: Desktop OS Sleep -> WebUI Concurrent Writes -> Desktop Wakeup Auto-Catchup.
+    // Reproduces and locks down the exact production bug where a sleeping Desktop client missed
+    // intermediate WebUI messages on wake, only syncing subsequent post-wake messages.
+    {
+        let mut desk_sleep = DesktopSimSession::new(world, seed ^ 0x51EE_0001)?;
+        assert_desktop_sleep_resume_webui_sync(
+            world,
+            &mut desk_sleep,
+            "local-server",
+            "local",
+            seed ^ 0x51EE_0002,
+            "Phase 12 (Desktop Sleep-Resume)",
+        )?;
+        world.hit("multihost_ui.desktop_sleep_resume_webui_sync_verified");
+    }
     world.heal_and_quiesce(8_000)?;
+    Ok(())
+}
+
+/// Deterministic verifier for Issue #2 (Desktop sleep/suspend -> WebUI writes during sleep ->
+/// Desktop wake/reconnect auto-catches up ALL intermediate messages BEFORE any post-wake op,
+/// plus post-wake op arrives with zero gaps or duplicates).
+///
+/// Called both from `multihost_ui_interaction` (Phase 12) and from `run_ui_wan_swarm_chaos_slice`
+/// (random `chaos` swarm seeds) with randomized sleep duration and intermediate message count.
+fn assert_desktop_sleep_resume_webui_sync(
+    world: &mut SimWorld,
+    desk: &mut DesktopSimSession,
+    server_key: &str,
+    client_host: &str,
+    seed: u64,
+    label: &str,
+) -> Result<()> {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    let mut rng = StdRng::seed_from_u64(seed ^ 0x51EE_CAFE_1234_5678);
+    let sleep_ms: u64 = rng.random_range(45_000..=180_000);
+    let missed_count: usize = rng.random_range(2..=4);
+
+    // Pair a real authenticated WebUI session against `server_key`.
+    let web_sess = WebUiSimSession::new(world, server_key, seed ^ 0x77EB, 15, 15)
+        .with_context(|| format!("{label}: WebUiSimSession::new({server_key}) failed"))?;
+    let web_token = web_sess.session_token().to_owned();
+
+    // Create a dedicated thread via WebUI so both Desktop and WebUI share the exact same thread.
+    let created = world.web_rpc(
+        server_key,
+        &web_token,
+        "chat.thread.create",
+        json!({
+            "scope_id": canban_types::GLOBAL_PROJECT_ID,
+            "title": format!("Sleep Sync Thread {seed}"),
+        }),
+    )?;
+    let raw_tid = created["thread"]["id"]
+        .as_str()
+        .context("chat.thread.create missing thread.id")?
+        .to_owned();
+
+    // Seed an initial pre-sleep message M0 via WebUI and settle Desktop on `ui_tid`.
+    let m0_marker = format!("PRE-SLEEP-M0-{seed}");
+    let _ = world.web_rpc(
+        server_key,
+        &web_token,
+        "chat.send",
+        json!({
+            "thread_id": raw_tid,
+            "text": m0_marker,
+            "client_request_key": format!("sleep-m0-{seed}"),
+        }),
+    )?;
+    world.heal_and_quiesce(15_000)?;
+    let ui_tid = world
+        .client_merged_snapshot()?
+        .chat_threads
+        .iter()
+        .find(|t| unqualified_entity_id(&t.id) == raw_tid)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| {
+            if client_host == "local" {
+                raw_tid.clone()
+            } else {
+                canban_types::qualify_host_id(client_host, &raw_tid)
+            }
+        });
+    // Refresh Desktop snapshot first so the newly created thread exists in `ui.snapshot`,
+    // then open it and settle pre-sleep baseline M0.
+    let init_host = client_host.to_owned();
+    desk.act(move |ui| {
+        canban_ui::handle_backend_events(
+            ui,
+            vec![canban_ui::backend::BackendEvent::Host {
+                host_id: init_host,
+                event: canban_types::AppEvent::Changed {
+                    topic: "resync",
+                    card_id: None,
+                },
+            }],
+        );
+    })?;
+    desk.wait_refresh_settled()?;
+    {
+        let tid = ui_tid.clone();
+        desk.act(move |ui| chats_state::open_thread(ui, tid))?;
+    }
+    desk.pump_until(world, 25_000, true, |sess, _| {
+        let tid = ui_tid.clone();
+        let needle = m0_marker.clone();
+        let in_state = sess.read(move |ui| {
+            ui.chats.threads.with_untracked(|m| {
+                m.get(&tid).is_some_and(|st| {
+                    st.initialized
+                        && st.messages.iter().any(|msg| {
+                            msg.parts.iter().any(|p| match p {
+                                canban_types::ChatContentPart::Text { text } => {
+                                    text.contains(&needle)
+                                }
+                                _ => false,
+                            })
+                        })
+                })
+            })
+        })?;
+        Ok(in_state && sess.mounted.text(&m0_marker))
+    })
+    .with_context(|| format!("{label}: Desktop failed to sync pre-sleep baseline M0"))?;
+
+    // =========================================================================
+    // DESKTOP ENTERS OS SLEEP:
+    //   - Desktop event loop is suspended (no pumping, no live ChatDelta delivery).
+    //   - Clock jumps forward by `sleep_ms`.
+    //   - User operates via WebUI, sending `missed_count` distinct messages M1..MK.
+    // =========================================================================
+    let mut missed_markers = Vec::with_capacity(missed_count);
+    for idx in 1..=missed_count {
+        world.advance(Duration::from_millis(sleep_ms / (missed_count as u64 + 1)))?;
+        let marker = format!("DURING-SLEEP-M{idx}-{seed}");
+        let _ = world.web_rpc(
+            server_key,
+            &web_token,
+            "chat.send",
+            json!({
+                "thread_id": raw_tid,
+                "text": marker,
+                "client_request_key": format!("sleep-m{idx}-{seed}"),
+            }),
+        )?;
+        missed_markers.push(marker);
+    }
+    world.advance(Duration::from_millis(sleep_ms / (missed_count as u64 + 1)))?;
+    world.heal_and_quiesce(15_000)?;
+
+    // Drop any queued live push events that occurred while the computer was asleep.
+    let _dropped = desk.drop_backend_events();
+
+    // =========================================================================
+    // DESKTOP WAKES UP FROM OS SLEEP:
+    //   - Clock syncs to post-sleep `world.now_ms()`.
+    //   - Push stream reconnects and delivers a reconnect `resync` event (the exact race
+    //     where `handle_backend_events` bumps `chats.epoch` BEFORE async `refresh(ui)` updates
+    //     `ui.snapshot`!).
+    //   - NO post-wake WebUI message has been sent yet!
+    // =========================================================================
+    desk.sync_clock_to(world.now_ms());
+    let wakeup_host = client_host.to_owned();
+    desk.act(move |ui| {
+        ui.on_foreground();
+        canban_ui::handle_backend_events(
+            ui,
+            vec![canban_ui::backend::BackendEvent::Host {
+                host_id: wakeup_host,
+                event: canban_types::AppEvent::Changed {
+                    topic: "resync",
+                    card_id: None,
+                },
+            }],
+        );
+    })?;
+    desk.wait_refresh_settled()?;
+    desk.pump_until(world, 25_000, true, |sess, _| {
+        Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+    })?;
+
+    // STRICT ASSERTION #1: ALL intermediate WebUI messages M1..MK MUST ALREADY BE SYNCED
+    // to Desktop state AND rendered Desktop DOM upon wakeup — BEFORE any new post-wake op!
+    let db_after_wake = world.server_call(
+        server_key,
+        "chat.messages.list",
+        json!({ "thread_id": raw_tid, "limit": 200 }),
+    )?;
+    let db_wake_texts: Vec<String> = db_after_wake["messages"]
+        .as_array()
+        .context("chat.messages.list missing messages")?
+        .iter()
+        .filter_map(|m| {
+            m["parts"].as_array().and_then(|parts| {
+                parts
+                    .iter()
+                    .find_map(|p| p["text"].as_str().map(str::to_owned))
+            })
+        })
+        .collect();
+    let desk_wake_texts: Vec<String> = {
+        let tid = ui_tid.clone();
+        desk.read(move |ui| {
+            ui.chats.threads.with_untracked(|m| {
+                m.get(&tid)
+                    .map(|st| {
+                        st.messages
+                            .iter()
+                            .filter_map(|msg| {
+                                msg.parts.iter().find_map(|p| match p {
+                                    canban_types::ChatContentPart::Text { text } => {
+                                        Some(text.clone())
+                                    }
+                                    _ => None,
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+        })?
+    };
+    for marker in &missed_markers {
+        ensure!(
+            db_wake_texts.iter().any(|t| t.contains(marker)),
+            "{label}: server DB missing expected WebUI sleep message {marker:?}"
+        );
+        ensure!(
+            desk_wake_texts.iter().any(|t| t.contains(marker)),
+            "{label}: DESKTOP SLEEP-RESUME SYNC GAP! After wakeup (before any new op), Desktop \
+             ui.chats.threads is MISSING intermediate WebUI message {marker:?}!\n  \
+             desktop_msgs={desk_wake_texts:?}\n  server_db_msgs={db_wake_texts:?}"
+        );
+        ensure!(
+            desk.mounted.text(marker),
+            "{label}: DESKTOP SLEEP-RESUME DOM GAP! After wakeup, Desktop rendered DOM is \
+             MISSING intermediate WebUI message {marker:?}!"
+        );
+    }
+
+    // =========================================================================
+    // POST-WAKE NEW WEBUI OPERATION:
+    //   - Let the woken client's push stream finish re-subscribing, then send a
+    //     brand-new message M_after via WebUI after Desktop resumed.
+    //   - Assert M0, ALL M1..MK, and M_after are ALL present in exact causal order with
+    //     zero missing intermediate entries and zero duplicates.
+    // =========================================================================
+    world.heal_and_quiesce(5_000)?;
+    desk.step_world(world, true)?;
+    let after_marker = format!("POST-WAKE-M-AFTER-{seed}");
+    let after_resp = world.web_rpc(
+        server_key,
+        &web_token,
+        "chat.send",
+        json!({
+            "thread_id": raw_tid,
+            "text": after_marker,
+            "client_request_key": format!("sleep-after-{seed}"),
+        }),
+    )?;
+    if let Err(err) = desk.pump_until(world, 25_000, true, |sess, _| {
+        Ok(sess.mounted.text(&after_marker))
+    }) {
+        let db_now = world.server_call(
+            server_key,
+            "chat.messages.list",
+            json!({ "thread_id": raw_tid, "limit": 200 }),
+        )?;
+        let db_len = db_now["messages"].as_array().map_or(0, Vec::len);
+        let diag = {
+            let tid = ui_tid.clone();
+            desk.read(move |ui| {
+                let snap_seq = ui.snapshot.with_untracked(|s| {
+                    s.chat_threads
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| (t.last_sequence, t.unread_count))
+                });
+                let st = ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid)
+                        .map(|e| (e.initialized, e.highwater_sequence, e.messages.len()))
+                });
+                (snap_seq, st)
+            })
+            .ok()
+        };
+        bail!(
+            "{label}: Desktop did not receive post-wake WebUI message ({err}); \
+             after_resp={after_resp}, db_len={db_len}, diag={diag:?}"
+        );
+    }
+
+    let final_desk_seqs_and_texts: Vec<(u64, String)> = {
+        let tid = ui_tid.clone();
+        desk.read(move |ui| {
+            ui.chats.threads.with_untracked(|m| {
+                m.get(&tid)
+                    .map(|st| {
+                        st.messages
+                            .iter()
+                            .map(|msg| {
+                                let txt = msg
+                                    .parts
+                                    .iter()
+                                    .find_map(|p| match p {
+                                        canban_types::ChatContentPart::Text { text } => {
+                                            Some(text.clone())
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default();
+                                (msg.sequence, txt)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+        })?
+    };
+    let mut expected_order = Vec::with_capacity(missed_markers.len() + 2);
+    expected_order.push(m0_marker);
+    expected_order.extend(missed_markers);
+    expected_order.push(after_marker);
+
+    let mut prev_pos: Option<usize> = None;
+    for needle in &expected_order {
+        let matches: Vec<usize> = final_desk_seqs_and_texts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, t))| t.contains(needle).then_some(i))
+            .collect();
+        ensure!(
+            matches.len() == 1,
+            "{label}: expected exactly 1 occurrence of {needle:?} in Desktop thread after post-wake op, got {}: {final_desk_seqs_and_texts:?}",
+            matches.len()
+        );
+        let pos = matches[0];
+        if let Some(p) = prev_pos {
+            ensure!(
+                pos > p,
+                "{label}: causal order violated for {needle:?} (pos={pos} <= prev={p}): {final_desk_seqs_and_texts:?}"
+            );
+        }
+        prev_pos = Some(pos);
+        ensure!(
+            desk.mounted.text(needle),
+            "{label}: Desktop rendered DOM missing {needle:?} after post-wake op"
+        );
+    }
     Ok(())
 }
 
@@ -10873,6 +11231,15 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
         }
         desk_acp.state().lock().unwrap().scripted_turns.clear();
         world.hit("chaos.ui_wan_swarm.desktop_steer_causal_order");
+        assert_desktop_sleep_resume_webui_sync(
+            world,
+            &mut desk,
+            acp_server_key,
+            &client_host,
+            seed ^ 0x51EE_C4A0,
+            "CHAOS UI SWARM (Desktop Sleep-Resume)",
+        )?;
+        world.hit("chaos.ui_wan_swarm.desktop_sleep_resume_webui_sync");
         world.hit("chaos.ui_wan_swarm.desktop");
     } else {
         let mut mob = MobileSimSession::new(world, seed ^ 0xA0B1)?;

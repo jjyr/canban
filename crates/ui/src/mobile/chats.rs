@@ -418,7 +418,12 @@ fn split_markdown_fences(source: &str) -> Vec<MarkdownSegment> {
     segments
 }
 
-fn render_mobile_markdown(ui: Ui, source: &str) -> View {
+fn render_mobile_markdown(
+    ui: Ui,
+    state: MobileState,
+    thread_id: Option<String>,
+    source: &str,
+) -> View {
     let mut container = view()
         .w_full()
         .min_w(px(0.))
@@ -429,12 +434,19 @@ fn render_mobile_markdown(ui: Ui, source: &str) -> View {
         match segment {
             MarkdownSegment::Prose(prose) => {
                 let doc = ui.parse_markdown_cached(&prose);
+                let tid = thread_id.clone();
                 container = container.child(
                     canban_ui_kit::markdown::reader_doc(doc)
                         .text_size(px(MOBILE_BODY))
                         .line_height(px(24.))
                         .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| {
-                            crate::links::open_mobile_chat_link(ui, &e.url)
+                            super::file_preview::open_mobile_file_link(
+                                ui,
+                                state,
+                                tid.as_deref(),
+                                None,
+                                &e.url,
+                            );
                         }),
                 );
             }
@@ -447,7 +459,8 @@ fn render_mobile_markdown(ui: Ui, source: &str) -> View {
 }
 
 /// Clean inline image preview for Mobile WebUI / iOS chat messages with explicit
-/// aspect-ratio-fitted dimensions (preventing 0x0 collapse) and tap-to-enlarge sheet preview.
+/// aspect-ratio-fitted dimensions (preventing 0x0 collapse) and tap-to-enlarge sheet preview
+/// on both the image thumbnail and its filename caption.
 pub(crate) fn render_image_preview(
     state: MobileState,
     name: &str,
@@ -472,43 +485,44 @@ pub(crate) fn render_image_preview(
         None => format!("{} · {}", preview.mime_type, preview.approx_size_label()),
     };
     let preview_for_sheet = preview;
-    view()
-        .self_start()
-        .max_w_full()
-        .gap_1()
-        .py_1()
-        .child(
-            press_target()
-                .self_start()
-                .accessibility_label(Some(SharedString::from(format!("Preview {display_name}"))))
-                .rounded(px(8.))
-                .overflow_hidden()
-                .bg(INSET)
-                .active(|s| s.opacity(0.8))
-                .on_press(move |_: &()| {
-                    trigger_haptic(Haptic::Selection);
-                    state.open_sheet(MobileSheet::ImagePreview(preview_for_sheet.clone()));
-                })
-                .child(
-                    image(uri)
-                        .w(px(box_w))
-                        .h(px(box_h))
-                        .object_fit(nsh_core::ResizeMode::Contain),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    text(display_name)
-                        .text_size(px(11.5))
-                        .text_color(MUTED)
-                        .truncate(),
-                )
-                .child(mobile_footnote(meta)),
-        )
+    view().self_start().max_w_full().py_1().child(
+        press_target()
+            .self_start()
+            .max_w_full()
+            .gap_1()
+            .accessibility_label(Some(SharedString::from(format!("Preview {display_name}"))))
+            .active(|s| s.opacity(0.8))
+            .on_press(move |_: &()| {
+                trigger_haptic(Haptic::Selection);
+                state.open_sheet(MobileSheet::ImagePreview(preview_for_sheet.clone()));
+            })
+            .child(
+                view()
+                    .self_start()
+                    .rounded(px(8.))
+                    .overflow_hidden()
+                    .bg(INSET)
+                    .child(
+                        image(uri)
+                            .w(px(box_w))
+                            .h(px(box_h))
+                            .object_fit(nsh_core::ResizeMode::Contain),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        text(display_name)
+                            .text_size(px(11.5))
+                            .text_color(MUTED)
+                            .truncate(),
+                    )
+                    .child(mobile_footnote(meta)),
+            ),
+    )
 }
 
 fn normalize_inline_text(input: &str) -> String {
@@ -8099,24 +8113,49 @@ fn thread_view_inner(
                 let chip_name = if img.name.trim().is_empty() {
                     "image".to_owned()
                 } else {
-                    img.name
+                    img.name.clone()
+                };
+                let preview = crate::image_preview::ImagePreview {
+                    name: chip_name.clone(),
+                    mime_type: img.mime_type,
+                    data_base64: img.data_base64,
+                    width: None,
+                    height: None,
                 };
                 row = row.child(
                     view()
+                        .max_w_full()
                         .min_h(px(44.))
-                        .pl_3()
-                        .pr_0()
                         .rounded_full()
                         .bg(SURFACE)
                         .flex_row()
                         .items_center()
-                        .gap_1()
-                        .child(icon_tinted(Icon::Paperclip, ACCENT).w(px(13.)).h(px(13.)))
                         .child(
-                            text(chip_name)
-                                .text_size(px(12.5))
-                                .text_color(TEXT)
-                                .truncate(),
+                            press_target()
+                                .min_w(px(0.))
+                                .flex_shrink(1.)
+                                .min_h(px(44.))
+                                .pl_3()
+                                .pr_1()
+                                .rounded_full()
+                                .flex_row()
+                                .items_center()
+                                .gap_1()
+                                .active(|s| s.opacity(0.72))
+                                .accessibility_label(Some(SharedString::from(format!(
+                                    "Preview {chip_name}"
+                                ))))
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    state.open_sheet(MobileSheet::ImagePreview(preview.clone()));
+                                })
+                                .child(icon_tinted(Icon::Paperclip, ACCENT).w(px(13.)).h(px(13.)))
+                                .child(
+                                    text(chip_name)
+                                        .text_size(px(12.5))
+                                        .text_color(TEXT)
+                                        .truncate(),
+                                ),
                         )
                         .child(
                             press_target()
@@ -10315,7 +10354,12 @@ fn render_mobile_message(
         match part {
             ChatContentPart::Text { text } => {
                 if !text.trim().is_empty() {
-                    row = row.child(render_mobile_markdown(ui, text));
+                    row = row.child(render_mobile_markdown(
+                        ui,
+                        state,
+                        Some(msg.thread_id.clone()),
+                        text,
+                    ));
                 }
             }
             ChatContentPart::Image {
@@ -10355,6 +10399,7 @@ fn render_mobile_message(
                     row = row.child(render_mobile_outcome_report(
                         ui,
                         state,
+                        &msg.thread_id,
                         data,
                         &msg_timestamp,
                     ));
@@ -10413,6 +10458,9 @@ fn render_mobile_message(
             } => {
                 let diff_key = format!("{}:diff:{idx}", msg.id);
                 row = row.child(render_mobile_diff_summary(
+                    ui,
+                    state,
+                    &msg.thread_id,
                     &diff_key,
                     summary,
                     *files_changed,
@@ -10428,6 +10476,7 @@ fn render_mobile_message(
                     row = row.child(render_mobile_outcome_report(
                         ui,
                         state,
+                        &msg.thread_id,
                         data,
                         &msg_timestamp,
                     ));
@@ -10954,7 +11003,11 @@ fn toggle_mobile_key(keys: Signal<BTreeSet<String>>, key: String) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_mobile_diff_summary(
+    ui: Ui,
+    state: MobileState,
+    thread_id: &str,
     diff_key: &str,
     summary: &str,
     files_changed: u32,
@@ -11083,6 +11136,7 @@ fn render_mobile_diff_summary(
     };
 
     let files_owned = files.to_vec();
+    let tid_owned = thread_id.to_owned();
     let mut container = view()
         .w_full()
         .min_w(px(0.))
@@ -11148,8 +11202,10 @@ fn render_mobile_diff_summary(
                         );
                 }
 
+                let file_path = file.path.clone();
+                let tid_click = tid_owned.clone();
                 list = list.child(
-                    view()
+                    press_target()
                         .w_full()
                         .min_w(px(0.))
                         .min_h(px(36.))
@@ -11159,6 +11215,21 @@ fn render_mobile_diff_summary(
                         .gap_2()
                         .px_3()
                         .py_1p5()
+                        .active(|s| s.bg(INSET).opacity(0.8))
+                        .accessibility_label(Some(SharedString::from(format!(
+                            "Preview {}",
+                            file.path
+                        ))))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            super::file_preview::open_mobile_workspace_path(
+                                ui,
+                                state,
+                                Some(&tid_click),
+                                None,
+                                &file_path,
+                            );
+                        })
                         .child(
                             text(badge)
                                 .font_family(MONO_FONT)
@@ -12120,6 +12191,7 @@ fn mobile_outcome_visual_style(outcome: &str) -> (Icon, String, ThemeColor) {
 fn render_mobile_outcome_report(
     ui: Ui,
     state: MobileState,
+    thread_id: &str,
     data: MobileOutcomeReportData,
     timestamp: &str,
 ) -> View {
@@ -12180,7 +12252,12 @@ fn render_mobile_outcome_report(
         .child(header_row);
 
     if !data.summary.trim().is_empty() {
-        block = block.child(render_mobile_markdown(ui, &data.summary));
+        block = block.child(render_mobile_markdown(
+            ui,
+            state,
+            Some(thread_id.to_owned()),
+            &data.summary,
+        ));
     }
 
     if data.commit_or_diff.is_some() || data.card_id.is_some() {

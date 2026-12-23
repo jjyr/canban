@@ -2687,6 +2687,19 @@ pub fn refresh(ui: Ui) {
                 if !summaries.is_empty() {
                     ui.apply_hosts(summaries);
                 }
+                let pending_resync = ui
+                    .chats
+                    .pending_resync_hosts
+                    .try_with(std::mem::take)
+                    .unwrap_or_default();
+                if !pending_resync.is_empty() {
+                    ui.chats.resync_epochs.update(|map| {
+                        for hid in pending_resync {
+                            let entry = map.entry(hid).or_insert(0);
+                            *entry = entry.wrapping_add(1);
+                        }
+                    });
+                }
             }
             Ok(Ok(Some((mut snapshot, config, summaries, saved_project)))) => {
                 crate::backend::commit_snapshot_hash(snapshot.state_hash.clone());
@@ -2761,6 +2774,19 @@ pub fn refresh(ui: Ui) {
                         ui.snapshot.set(snapshot);
                     }
                     ui.snapshot_ready.set(true);
+                    let pending_resync = ui
+                        .chats
+                        .pending_resync_hosts
+                        .try_with(std::mem::take)
+                        .unwrap_or_default();
+                    if !pending_resync.is_empty() {
+                        ui.chats.resync_epochs.update(|map| {
+                            for hid in pending_resync {
+                                let entry = map.entry(hid).or_insert(0);
+                                *entry = entry.wrapping_add(1);
+                            }
+                        });
+                    }
                     on_refresh_recovered(ui);
                 });
                 if different {
@@ -2768,6 +2794,13 @@ pub fn refresh(ui: Ui) {
                     let open_card = ui.card.get_untracked();
                     if !open_card.is_empty() {
                         ui.ensure_card_timeline(open_card);
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if let Some(other) = ui.other_visible_pane() {
+                        let other_card = other.card.get_untracked();
+                        if !other_card.is_empty() {
+                            other.ensure_card_timeline(other_card);
+                        }
                     }
                 }
             }

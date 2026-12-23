@@ -620,6 +620,8 @@ pub struct State {
     pub drawer_tab: Signal<DrawerTab>,
     pub bot_settings: Signal<BotSettingsDraft>,
     pub epoch: Signal<u64>,
+    pub resync_epochs: Signal<BTreeMap<String, u64>>,
+    pub pending_resync_hosts: Stored<BTreeSet<String>>,
     pub delta_seq: Signal<u64>,
     pub delta_log: Stored<VecDeque<(u64, String, ChatDeltaPatch)>>,
     /// Monotonic `(seq, thread_id)` notification bumped exclusively by non-`ChatDelta`
@@ -684,6 +686,8 @@ impl State {
             drawer_tab: signal(DrawerTab::General),
             bot_settings: signal(BotSettingsDraft::default()),
             epoch: signal(0),
+            resync_epochs: signal(BTreeMap::new()),
+            pending_resync_hosts: stored(BTreeSet::new()),
             delta_seq: signal(0),
             delta_log: stored(VecDeque::new()),
             thread_messages_sync: signal((0, String::new())),
@@ -5779,13 +5783,61 @@ pub fn init(ui: Ui) {
         let tid = ui.chats.selected_thread.get();
         let epoch = ui.chats.epoch.get();
         let ready = ui.snapshot_ready.get();
-        (on_chats, tid, epoch, ready)
+        let (snapshot_catchup_seq, tid_host) = if on_chats && ready && !tid.is_empty() {
+            ui.snapshot.with(|s| {
+                let host = s.host_of(&tid);
+                let host = if host.is_empty() {
+                    "local".to_owned()
+                } else {
+                    host.to_owned()
+                };
+                let pending_local = ui
+                    .chats
+                    .pending_turns
+                    .with_untracked(|m| m.contains_key(&tid));
+                let catchup_seq = if pending_local || s.is_host_offline(&host) {
+                    None
+                } else {
+                    s.chat_threads
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| t.last_sequence)
+                        .filter(|&seq| {
+                            ui.chats.threads.with_untracked(|m| {
+                                m.get(&tid)
+                                    .is_some_and(|st| st.initialized && seq > st.highwater_sequence)
+                            })
+                        })
+                };
+                (catchup_seq, host)
+            })
+        } else {
+            (None, String::new())
+        };
+        let resync_epoch = if on_chats && ready && !tid_host.is_empty() {
+            ui.chats.resync_epochs.with(|map| {
+                map.get(&tid_host)
+                    .copied()
+                    .unwrap_or(0)
+                    .wrapping_add(map.get("*").copied().unwrap_or(0))
+            })
+        } else {
+            0
+        };
+        (
+            on_chats,
+            tid,
+            epoch,
+            resync_epoch,
+            ready,
+            snapshot_catchup_seq,
+        )
     });
     let last_actions_by_thread: Stored<BTreeMap<String, Vec<(String, PendingActionStatus)>>> =
         stored(BTreeMap::new());
     let last_selected_tid = stored(String::new());
     effect(move || {
-        let (on_chats, tid, _epoch, ready) = selected.get();
+        let (on_chats, tid, _epoch, _resync_epoch, ready, _snapshot_last_seq) = selected.get();
         if !on_chats || !ready {
             return;
         }
@@ -5865,10 +5917,56 @@ pub fn init(ui: Ui) {
                 let tid = pane.chats.selected_thread.get();
                 (on_chats && !tid.is_empty()).then_some(tid)
             });
-            (ready, epoch, other)
+            let (snapshot_catchup_seq, tid_host) = other
+                .as_deref()
+                .filter(|_| ready)
+                .map(|tid| {
+                    ui.snapshot.with(|s| {
+                        let host = s.host_of(tid);
+                        let host = if host.is_empty() {
+                            "local".to_owned()
+                        } else {
+                            host.to_owned()
+                        };
+                        let pending_local = ui
+                            .chats
+                            .pending_turns
+                            .with_untracked(|m| m.contains_key(tid));
+                        let catchup_seq = if pending_local || s.is_host_offline(&host) {
+                            None
+                        } else {
+                            s.chat_threads
+                                .iter()
+                                .find(|t| t.id == tid)
+                                .map(|t| t.last_sequence)
+                                .filter(|&seq| {
+                                    ui.chats.threads.with_untracked(|m| {
+                                        m.get(tid).is_some_and(|st| {
+                                            st.initialized && seq > st.highwater_sequence
+                                        })
+                                    })
+                                })
+                        };
+                        (catchup_seq, host)
+                    })
+                })
+                .unwrap_or_else(|| (None, String::new()));
+            let resync_epoch = if ready && !tid_host.is_empty() {
+                ui.chats.resync_epochs.with(|map| {
+                    map.get(&tid_host)
+                        .copied()
+                        .unwrap_or(0)
+                        .wrapping_add(map.get("*").copied().unwrap_or(0))
+                })
+            } else {
+                0
+            };
+            (ready, epoch, resync_epoch, other, snapshot_catchup_seq)
         });
         effect(move || {
-            let (ready, _epoch, Some(other_tid)) = right_selected.get() else {
+            let (ready, _epoch, _resync_epoch, Some(other_tid), _snapshot_last_seq) =
+                right_selected.get()
+            else {
                 return;
             };
             if !ready {
@@ -6459,6 +6557,7 @@ pub fn apply_chat_delta_event(
             let prev_highwater = entry.highwater_sequence;
             let prev_settled = settled_highwater_sequence(&entry.messages);
             let mut has_sequence_gap = false;
+            let mut gap_anchor_highwater = prev_highwater;
             let applied = if let ChatDeltaPatch::FullMessage { ref message } = delta_patch {
                 if let Some(key) = message.client_request_key.as_deref() {
                     confirmed_request_keys.push(key.to_owned());
@@ -6472,9 +6571,30 @@ pub fn apply_chat_delta_event(
                         clear_stop_intent = true;
                     }
                 }
-                if prev_highwater > 0 && message.sequence > prev_highwater.saturating_add(1) {
+                if (prev_highwater > 0 && message.sequence > prev_highwater.saturating_add(1))
+                    || (prev_highwater == 0 && entry.initialized && message.sequence > 1)
+                {
                     has_sequence_gap = true;
                     needs_fallback = true;
+                }
+                // If an earlier message is still stuck in `Streaming` when a newer sequence arrives
+                // (e.g., it completed while the client was asleep), trigger an incremental catch-up
+                // anchored at that earlier sequence so its final content is backfilled.
+                if let Some(stale_streaming_seq) = entry
+                    .messages
+                    .iter()
+                    .filter(|m| {
+                        !is_placeholder_message(m)
+                            && m.status == ChatMessageStatus::Streaming
+                            && m.sequence < message.sequence
+                            && m.id != message.id
+                    })
+                    .map(|m| m.sequence)
+                    .min()
+                {
+                    has_sequence_gap = true;
+                    needs_fallback = true;
+                    gap_anchor_highwater = gap_anchor_highwater.min(stale_streaming_seq);
                 }
                 if let Some(existing) = entry.messages.iter_mut().find(|m| m.id == message.id) {
                     *existing = canban_sync::merge_chat_message_monotonic(existing, message);
@@ -6497,16 +6617,16 @@ pub fn apply_chat_delta_event(
             };
             if applied {
                 if has_sequence_gap {
-                    // Preserve `prev_highwater` so incremental reload fetches
-                    // `after_sequence = prev_highwater.saturating_sub(1)` and recovers
-                    // all missed messages `[prev_highwater + 1 .. message.sequence - 1]`.
-                    entry.highwater_sequence = prev_highwater;
+                    // Preserve `gap_anchor_highwater` so incremental reload fetches
+                    // `after_sequence = gap_anchor_highwater.saturating_sub(1)` and recovers
+                    // all missed messages and any stale streaming completions.
+                    entry.highwater_sequence = gap_anchor_highwater;
                     if !is_selected {
                         // Drop the partial tail past the gap and mark uninitialized so
                         // opening this cached thread later fetches the missing gap cleanly.
-                        entry
-                            .messages
-                            .retain(|m| is_placeholder_message(m) || m.sequence <= prev_highwater);
+                        entry.messages.retain(|m| {
+                            is_placeholder_message(m) || m.sequence <= gap_anchor_highwater
+                        });
                         entry.initialized = false;
                     }
                 } else {
@@ -7335,11 +7455,21 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                 let incoming: Vec<ChatMessage> =
                     serde_json::from_value(val["messages"].clone()).unwrap_or_default();
                 let incoming_has_more = val.get("has_more_before").and_then(Value::as_bool);
+                let truncated_by_bytes = val
+                    .get("truncated_by_bytes")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let response_last_seq = val
+                    .get("thread")
+                    .and_then(|t| t.get("last_sequence"))
+                    .and_then(Value::as_u64);
                 let incoming_session_usage: Option<canban_types::SessionTokenUsage> = val
                     .get("session_usage")
                     .and_then(|v| serde_json::from_value(v.clone()).ok());
                 let has_session_usage_field = val.get("session_usage").is_some();
                 let mut latest_seq = 0u64;
+                let mut prev_hw_before_merge = 0u64;
+                let mut new_hw_after_merge = 0u64;
                 let mut confirmed_keys: Vec<String> = Vec::new();
                 let mut saw_real_assistant = false;
                 let mut newly_settled: Option<(ChatMessage, Vec<ChatMessage>)> = None;
@@ -7364,6 +7494,7 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                     ui.chats.threads.update(|map| {
                         let entry = map.entry(tid_cb.clone()).or_default();
                         let prev_highwater = entry.highwater_sequence;
+                        prev_hw_before_merge = prev_highwater;
                         let prev_streaming_ids: Vec<String> = entry
                             .messages
                             .iter()
@@ -7412,6 +7543,7 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                             .map(|m| m.sequence)
                             .max()
                             .unwrap_or(entry.highwater_sequence);
+                        new_hw_after_merge = entry.highwater_sequence;
                         trim_thread_messages(entry);
                         latest_seq = settled_highwater_sequence(&entry.messages);
                         let has_streaming_after = entry
@@ -7495,6 +7627,24 @@ fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, forc
                     notify_thread_messages_synced(ui, &tid_cb);
                     touch_thread_lru(ui, &tid_cb);
                     evict_chat_thread_cache_lru(ui);
+                    // If an incremental catch-up (e.g. after long sleep) returned a partial page
+                    // (`>100` messages or `>1 MiB` `truncated_by_bytes`) and made monotonic progress,
+                    // queue a follow-up incremental fetch so the newest messages are never stranded.
+                    if after_seq.is_some() && new_hw_after_merge > prev_hw_before_merge {
+                        let target_last_seq = response_last_seq.unwrap_or_else(|| {
+                            ui.snapshot.with_untracked(|snap| {
+                                snap.chat_threads
+                                    .iter()
+                                    .find(|t| t.id == tid_cb)
+                                    .map_or(0, |t| t.last_sequence)
+                            })
+                        });
+                        if truncated_by_bytes || target_last_seq > new_hw_after_merge {
+                            ui.chats.pending_thread_reloads.with(|set| {
+                                set.insert(tid_cb.clone());
+                            });
+                        }
+                    }
                     true
                 } else {
                     false

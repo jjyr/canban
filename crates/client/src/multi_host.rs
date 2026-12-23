@@ -359,6 +359,7 @@ pub struct MultiHostClient {
     entity_hosts: RwLock<BTreeMap<String, String>>,
     acknowledged_owners: Mutex<BTreeMap<String, String>>,
     events: broadcast::Sender<ClientEvent>,
+    local_wake_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
     runtime_handle: tokio::runtime::Handle,
     owned_runtime: Option<tokio::runtime::Runtime>,
@@ -1259,6 +1260,7 @@ impl MultiHostClient {
             entity_hosts: RwLock::new(initial_entity_hosts),
             acknowledged_owners: Mutex::new(BTreeMap::new()),
             events,
+            local_wake_notify: Arc::new(Notify::new()),
             shutdown_tx,
             runtime_handle,
             owned_runtime,
@@ -1269,8 +1271,9 @@ impl MultiHostClient {
         if let Some(local) = client.local_host.clone() {
             let weak = Arc::downgrade(&client);
             let shutdown_rx = client.shutdown_tx.subscribe();
+            let local_wake = Arc::clone(&client.local_wake_notify);
             client.runtime_handle.spawn(async move {
-                local_push_supervisor(weak, local, shutdown_rx).await;
+                local_push_supervisor(weak, local, local_wake, shutdown_rx).await;
             });
         }
 
@@ -1723,6 +1726,7 @@ impl MultiHostClient {
                 },
             );
         }
+        self.local_wake_notify.notify_one();
         for notify in notifies {
             notify.notify_one();
         }
@@ -1762,6 +1766,9 @@ impl MultiHostClient {
                     card_id: None,
                 },
             );
+        }
+        if host_id.is_none() || host_id == Some("local") {
+            self.local_wake_notify.notify_one();
         }
         for notify in notifies {
             notify.notify_one();
@@ -5921,9 +5928,11 @@ impl MultiHostClient {
 async fn local_push_supervisor(
     weak_client: Weak<MultiHostClient>,
     local_host: Arc<dyn LocalHostDriver>,
+    wake_notify: Arc<Notify>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut last = Value::Null;
+    let mut woken_by_foreground = false;
     loop {
         if *shutdown_rx.borrow() || weak_client.strong_count() == 0 {
             return;
@@ -5939,6 +5948,10 @@ async fn local_push_supervisor(
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.changed() => return,
+                    _ = wake_notify.notified() => {
+                        woken_by_foreground = true;
+                        continue;
+                    }
                     _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
                 }
             }
@@ -5954,32 +5967,40 @@ async fn local_push_supervisor(
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.changed() => return,
+                    _ = wake_notify.notified() => {
+                        woken_by_foreground = true;
+                        continue;
+                    }
                     _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
                 }
             }
         };
-        if handshake.changed {
-            let topic = change_topic(!last.is_null(), &last, &handshake.marker);
+        let force_resync = std::mem::take(&mut woken_by_foreground);
+        if !handshake.marker["revision"].is_null() {
             last = handshake.marker;
+        }
+        if handshake.changed || force_resync {
             if let Some(rc) = weak_client.upgrade() {
                 rc.emit_host(
                     "local",
                     AppEvent::Changed {
-                        topic,
+                        topic: "resync",
                         card_id: None,
                     },
                 );
             } else {
                 return;
             }
-        } else if last.is_null() && !handshake.marker["revision"].is_null() {
-            last = handshake.marker;
         }
 
         loop {
             let next = tokio::select! {
                 biased;
                 _ = shutdown_rx.changed() => return,
+                _ = wake_notify.notified() => {
+                    woken_by_foreground = true;
+                    break;
+                }
                 res = stream.next_frame() => res,
             };
             let Some(rc) = weak_client.upgrade() else {

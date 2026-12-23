@@ -28,3 +28,4 @@ chaos 7599761012363072768 40 # Native in-turn steer causal message-ordering inve
 chaos 3151474748737189373 40 # In-flight pre-steer chunk leaking across SteerBoundary into post-steer message
 chaos 12686899135957838703 40 # Post-cancel trailing session/update spawning ghost message after chat.cancel
 chaos 12969724964439153979 50 # Extreme-RTT Desktop do_stop slice needs 60s virtual budget for first chunk under lossy WAN
+multihost_ui_interaction 2026 # Desktop OS sleep-resume auto-catchup of WebUI messages before post-wake ops

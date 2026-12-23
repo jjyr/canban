@@ -320,6 +320,7 @@ pub struct BackendEventPlan {
     pub acp_runtimes_hosts: Vec<String>,
     pub bump_github_epoch: bool,
     pub bump_chat_epoch: bool,
+    pub chat_resync_hosts: Vec<String>,
     pub bump_env_sync_epoch: bool,
     pub refresh_action: BackendRefreshAction,
 }
@@ -470,6 +471,21 @@ pub fn plan_backend_events(
             })
         )
     });
+    for e in &plan.host_events {
+        if matches!(
+            e.app_event(),
+            Some(canban_types::AppEvent::Changed {
+                topic: "resync",
+                ..
+            })
+        ) {
+            let hid = e.host_id();
+            let target = if hid.is_empty() { "local" } else { hid };
+            if !plan.chat_resync_hosts.iter().any(|h| h == target) {
+                plan.chat_resync_hosts.push(target.to_owned());
+            }
+        }
+    }
     plan.bump_env_sync_epoch = plan.host_events.iter().any(|e| {
         matches!(
             e.app_event(),
@@ -580,6 +596,23 @@ pub fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
     }
     if plan.bump_chat_epoch {
         ui.chats.epoch.update(|v| *v = v.wrapping_add(1));
+    }
+    if !plan.chat_resync_hosts.is_empty() {
+        let hosts = plan.chat_resync_hosts;
+        if matches!(plan.refresh_action, BackendRefreshAction::Full) {
+            let _ = ui.chats.pending_resync_hosts.try_with(|set| {
+                for hid in hosts {
+                    set.insert(hid);
+                }
+            });
+        } else {
+            ui.chats.resync_epochs.update(|map| {
+                for hid in hosts {
+                    let entry = map.entry(hid).or_insert(0);
+                    *entry = entry.wrapping_add(1);
+                }
+            });
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     review::handle_host_events(ui, &plan.host_events);

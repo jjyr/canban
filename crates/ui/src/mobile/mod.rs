@@ -13,6 +13,7 @@ pub use chrome::{
     compute_mobile_header_reconnect_status,
 };
 pub mod diff;
+pub(crate) mod file_preview;
 pub mod orchestration;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pairing;
@@ -158,6 +159,7 @@ pub enum MobileSheet {
         role: String,
     },
     ImagePreview(crate::image_preview::ImagePreview),
+    FilePreview(file_preview::MobileFilePreview),
 }
 
 impl MobileSheet {
@@ -1354,6 +1356,13 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
                 )
                 .child(chrome::mobile_footnote(meta));
             (header, body.into_element())
+        }
+        MobileSheet::FilePreview(req) => {
+            let header = req.header_title();
+            (
+                header,
+                file_preview::file_preview_sheet_body(ui, req).into_element(),
+            )
         }
     };
     chrome::mobile_sheet(title, medium_default, close_cb, body).into_element()

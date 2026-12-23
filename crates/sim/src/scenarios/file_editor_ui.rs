@@ -3516,8 +3516,14 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
     {
         let d = mobile_driver.0.lock().unwrap();
         ensure!(
-            d.opened_urls == ["https://example.com/mobile"] && d.file_reads.is_empty(),
-            "mobile chat markdown must open https:// in browser and never pass file:// or unsafe schemes: urls={:?}, reads={:?}",
+            d.opened_urls == ["https://example.com/mobile"]
+                && d.file_reads
+                    == [(
+                        "remote-a".to_owned(),
+                        "/srv/repo".to_owned(),
+                        "/srv/remote/host.rs".to_owned()
+                    )],
+            "mobile chat markdown must open https:// in browser, preview file:// via workspace.file.read on thread host, and never pass file:// or unsafe schemes to browser opener: urls={:?}, reads={:?}",
             d.opened_urls,
             d.file_reads
         );

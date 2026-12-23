@@ -131,6 +131,7 @@ function createTestGateway({ indexHtml, nshJs, wasmBytes }) {
           id: "global",
           name: "General",
           path: "/tmp/canban-webui-test",
+          directory: "/tmp/canban-webui-test",
           scope: "global",
           created_at: nowBase,
           updated_at: now,
@@ -230,6 +231,7 @@ function createTestGateway({ indexHtml, nshJs, wasmBytes }) {
     senderKind,
     senderId,
     text,
+    parts = undefined,
     status = "completed",
     clientRequestKey = undefined,
     sequence = undefined,
@@ -242,7 +244,7 @@ function createTestGateway({ indexHtml, nshJs, wasmBytes }) {
       sequence: seq,
       sender_kind: senderKind,
       sender_id: senderId,
-      parts: [{ type: "text", text }],
+      parts: parts ?? [{ type: "text", text }],
       status,
       created_at: now,
       updated_at: now,
@@ -332,6 +334,56 @@ function createTestGateway({ indexHtml, nshJs, wasmBytes }) {
         } else if (method === "chat.cancel") {
           result = { ok: true };
           if (onChatCancel) onChatCancel(params);
+        } else if (method === "workspace.file.read") {
+          const reqPath = String(params.path || "");
+          if (reqPath.endsWith("src/lib.rs")) {
+            result = {
+              path: "/tmp/canban-webui-test/src/lib.rs",
+              text: "pub fn init() {}\npub fn canban_preview_marker() -> &'static str { \"ok\" }\n",
+              revision: "rev-lib-1",
+            };
+          } else if (reqPath.endsWith("src/preview_diff.rs")) {
+            result = {
+              path: "/tmp/canban-webui-test/src/preview_diff.rs",
+              text: "pub const DIFF_PREVIEW_OK: bool = true;\n",
+              revision: "rev-diff-1",
+            };
+          } else {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error: { message: `Cannot open ${reqPath}` },
+              })
+            );
+            return;
+          }
+        } else if (method === "workspace.file.read_chunk") {
+          const reqPath = String(params.path || "");
+          // Valid 1x1 red PNG
+          const samplePngB64 =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+          const rawLen = Buffer.from(samplePngB64, "base64").length;
+          if (reqPath.endsWith("diagram.png")) {
+            result = {
+              path: "/tmp/canban-webui-test/diagram.png",
+              offset: 0,
+              next_offset: rawLen,
+              total_size: rawLen,
+              version: "v-diagram-1",
+              data_base64: samplePngB64,
+              eof: true,
+            };
+          } else {
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                ok: false,
+                error: { message: `Cannot open ${reqPath}` },
+              })
+            );
+            return;
+          }
         }
 
         res.writeHead(200, { "content-type": "application/json" });
@@ -849,6 +901,190 @@ async function main() {
       { timeout: 10000 }
     );
     step("Desktop viewport click, focus, typing, send, and reply succeeded");
+
+    // -------------------------------------------------------------------------
+    // Test 6: Clicking filenames (Markdown links & Diff Summary rows) and
+    // images (thumbnail, filename caption, and Markdown image link) opens
+    // preview sheets with loaded content/images and closes cleanly.
+    // -------------------------------------------------------------------------
+    const SAMPLE_PNG_B64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    const previewMsg = gw.makeMessage({
+      senderKind: "bot",
+      senderId: gw.BOT_ID,
+      status: "completed",
+      parts: [
+        {
+          type: "text",
+          text: "Inspect [src/lib.rs:2](src/lib.rs:2) and [diagram.png](diagram.png) below.",
+        },
+        {
+          type: "image",
+          name: "architecture-shot.png",
+          mime_type: "image/png",
+          data_base64: SAMPLE_PNG_B64,
+          width: 1,
+          height: 1,
+        },
+        {
+          type: "diff_summary",
+          summary: "Preview diff",
+          files_changed: 1,
+          insertions: 1,
+          deletions: 0,
+          files: [{ path: "src/preview_diff.rs", insertions: 1, deletions: 0 }],
+        },
+      ],
+    });
+    gw.pushChatMessage(previewMsg, { emitStateChanged: true });
+
+    await dPage.waitForFunction(
+      () =>
+        document.body.innerText.includes("src/lib.rs:2") &&
+        document.body.innerText.includes("architecture-shot.png") &&
+        document.body.innerText.includes("Preview diff"),
+      { timeout: 10000 }
+    );
+
+    const closePreviewSheet = async (p) => {
+      const sheet = p.locator('[aria-label="Mobile sheet"]').last();
+      await sheet.waitFor({ state: "visible", timeout: 5000 });
+      const doneBtn = sheet.getByText("Done", { exact: true }).first();
+      await doneBtn.waitFor({ state: "visible", timeout: 5000 });
+      await doneBtn.click({ timeout: 5000 });
+      await sheet.waitFor({ state: "hidden", timeout: 5000 });
+      await p.waitForTimeout(150);
+    };
+
+    const clickTextNode = async (p, exactText) => {
+      const box = await p.evaluate((needle) => {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        while (walker.nextNode()) {
+          const t = walker.currentNode.textContent?.trim();
+          if (t === needle) {
+            const range = document.createRange();
+            range.selectNodeContents(walker.currentNode);
+            const rect = range.getBoundingClientRect();
+            if (rect.width > 0 && rect.height > 0) {
+              return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+            }
+          }
+        }
+        return null;
+      }, exactText);
+      assert.ok(box, `Expected visible text node "${exactText}"`);
+      await p.mouse.click(box.x, box.y);
+    };
+
+    // 6a. Click Markdown text filename link -> workspace.file.read + text preview sheet
+    await clickTextNode(dPage, "src/lib.rs:2");
+    await dPage.waitForFunction(
+      () => document.body.innerText.includes("canban_preview_marker"),
+      { timeout: 10000 }
+    );
+    assert.ok(
+      gw.rpcLog.some((r) => r.method === "workspace.file.read" && String(r.params.path).endsWith("src/lib.rs")),
+      "Expected workspace.file.read RPC when clicking Markdown filename link"
+    );
+    await closePreviewSheet(dPage);
+    step("Clicked Markdown filename link and verified file preview sheet loaded text");
+
+    // 6b. Click Markdown image filename link -> workspace.file.read_chunk + loaded <img>
+    await clickTextNode(dPage, "diagram.png");
+    const diagramSheet = dPage.locator('[aria-label="Mobile sheet"]').last();
+    await diagramSheet.waitFor({ state: "visible", timeout: 10000 });
+    try {
+      await dPage.waitForFunction(
+        () => {
+          const sheets = document.querySelectorAll('[aria-label="Mobile sheet"]');
+          const sheet = sheets[sheets.length - 1];
+          if (!sheet) return false;
+          const imgs = Array.from(sheet.querySelectorAll("img"));
+          return imgs.some((img) => img.complete && img.naturalWidth > 0);
+        },
+        { timeout: 10000 }
+      );
+    } catch (e) {
+      const diag = await dPage.evaluate(() => {
+        const sheets = document.querySelectorAll('[aria-label="Mobile sheet"]');
+        const sheet = sheets[sheets.length - 1];
+        return {
+          sheetText: sheet ? sheet.innerText : null,
+          imgs: sheet
+            ? Array.from(sheet.querySelectorAll("img")).map((i) => ({
+                src: i.src?.slice(0, 60),
+                complete: i.complete,
+                naturalWidth: i.naturalWidth,
+              }))
+            : [],
+        };
+      });
+      console.error("6b diag:", JSON.stringify({ diag, rpcs: gw.rpcLog.slice(-6) }, null, 2));
+      throw e;
+    }
+    assert.ok(
+      gw.rpcLog.some((r) => r.method === "workspace.file.read_chunk" && String(r.params.path).endsWith("diagram.png")),
+      "Expected workspace.file.read_chunk RPC when clicking Markdown image filename link"
+    );
+    await closePreviewSheet(dPage);
+    step("Clicked Markdown image filename link and verified image preview sheet loaded");
+
+    // 6c. Click inline image thumbnail -> ImagePreview sheet opens with loaded <img>
+    const inlinePreviewBtn = dPage.locator('[aria-label="Preview architecture-shot.png"]').first();
+    await inlinePreviewBtn.waitFor({ state: "visible", timeout: 10000 });
+    const inlineThumbImg = inlinePreviewBtn.locator("img").first();
+    const thumbBox = await inlineThumbImg.boundingBox();
+    assert.ok(thumbBox && thumbBox.width > 0 && thumbBox.height > 0, "Expected visible inline image thumbnail");
+    await dPage.mouse.click(thumbBox.x + thumbBox.width / 2, thumbBox.y + thumbBox.height / 2);
+    await dPage.waitForFunction(
+      () => {
+        const sheets = document.querySelectorAll('[aria-label="Mobile sheet"]');
+        const sheet = sheets[sheets.length - 1];
+        if (!sheet) return false;
+        const imgs = Array.from(sheet.querySelectorAll("img"));
+        return imgs.some((img) => img.complete && img.naturalWidth > 0);
+      },
+      { timeout: 10000 }
+    );
+    await closePreviewSheet(dPage);
+    step("Clicked inline image thumbnail and verified full image preview sheet");
+
+    // 6d. Click inline image filename caption -> ImagePreview sheet opens with loaded <img>
+    await clickTextNode(dPage, "architecture-shot.png");
+    await dPage.waitForFunction(
+      () => {
+        const sheets = document.querySelectorAll('[aria-label="Mobile sheet"]');
+        const sheet = sheets[sheets.length - 1];
+        if (!sheet) return false;
+        const imgs = Array.from(sheet.querySelectorAll("img"));
+        return imgs.some((img) => img.complete && img.naturalWidth > 0);
+      },
+      { timeout: 10000 }
+    );
+    await closePreviewSheet(dPage);
+    step("Clicked inline image filename caption and verified full image preview sheet");
+
+    // 6e. Expand Diff Summary and click filename row -> workspace.file.read + file preview sheet
+    await clickTextNode(dPage, "Preview diff");
+    await dPage.waitForFunction(
+      () => document.body.innerText.includes("preview_diff.rs"),
+      { timeout: 10000 }
+    );
+    const diffFileBtn = dPage.locator('[aria-label="Preview src/preview_diff.rs"]').first();
+    await diffFileBtn.waitFor({ state: "visible", timeout: 10000 });
+    await diffFileBtn.click({ timeout: 5000 });
+    await dPage.waitForFunction(
+      () => document.body.innerText.includes("DIFF_PREVIEW_OK"),
+      { timeout: 10000 }
+    );
+    assert.ok(
+      gw.rpcLog.some((r) => r.method === "workspace.file.read" && String(r.params.path).endsWith("src/preview_diff.rs")),
+      "Expected workspace.file.read RPC when clicking Diff Summary filename row"
+    );
+    await closePreviewSheet(dPage);
+    step("Clicked Diff Summary filename row and verified file preview sheet loaded text");
+
     await desktopCtx.close();
 
     assert.deepEqual(pageErrors, [], `Unexpected browser page errors: ${pageErrors.join("; ")}`);
