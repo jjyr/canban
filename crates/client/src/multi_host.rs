@@ -182,6 +182,8 @@ struct RemoteHostSlot {
     cached: CachedHostData,
     cache_gen: u64,
     local_cache_gen: u64,
+    remote_write_gen: u64,
+    full_snapshot_covered_write_gen: u64,
     home: String,
     notice: Option<String>,
     reconnect_count: u32,
@@ -251,6 +253,8 @@ impl RemoteHostSlot {
             cached,
             cache_gen: 0,
             local_cache_gen: 0,
+            remote_write_gen: 0,
+            full_snapshot_covered_write_gen: 0,
             home: String::new(),
             notice: None,
             reconnect_count: 0,
@@ -874,6 +878,7 @@ struct ApplyStateOutcome {
     emitted_topic: Option<&'static str>,
     stale_rejected: bool,
     needs_resync: bool,
+    applied_full_snapshot: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -924,6 +929,7 @@ fn apply_state_to_slot(
         slot.home = home.to_owned();
     }
     let prev_notice = slot.notice.clone();
+    let mut applied_snapshot = false;
     if !stale {
         if let Some(notice) = state_val["notice"].as_str() {
             slot.notice = (!notice.trim().is_empty()).then(|| notice.to_owned());
@@ -932,6 +938,7 @@ fn apply_state_to_slot(
         }
 
         if unchanged {
+            applied_snapshot = true;
             if let Some(hash) = extract_state_hash(state_val)
                 && slot.cached.state_hash.as_deref() != Some(hash.as_str())
             {
@@ -941,6 +948,7 @@ fn apply_state_to_slot(
         } else if changed {
             if let Some(snap) = incoming_snap {
                 slot.cached.snapshot = snap;
+                applied_snapshot = true;
             }
             if let Ok(cfg) = serde_json::from_value::<Config>(state_val["config"].clone()) {
                 slot.cached.config = cfg;
@@ -1008,6 +1016,7 @@ fn apply_state_to_slot(
         emitted_topic,
         stale_rejected: stale,
         needs_resync,
+        applied_full_snapshot: !stale && applied_snapshot,
     }
 }
 
@@ -2534,6 +2543,20 @@ impl MultiHostClient {
         out
     }
 
+    /// Returns the monotonic completed-mutation generation for a remote host slot,
+    /// used by `CommittedWrites` to stamp remote receipts against exact per-host
+    /// full-snapshot causality watermarks (`Snapshot::host_snapshot_watermarks`).
+    pub fn remote_write_gen(&self, host_id: &str) -> Option<u64> {
+        if host_id.is_empty() || host_id == "local" {
+            return None;
+        }
+        self.hosts
+            .read()
+            .unwrap()
+            .get(host_id)
+            .map(|slot| slot.remote_write_gen)
+    }
+
     pub fn config_for_host(&self, host_id: &str) -> Config {
         if (host_id.is_empty() || host_id == "local")
             && let Some(local) = &self.local_host
@@ -2615,7 +2638,7 @@ impl MultiHostClient {
             Snapshot::default()
         };
 
-        let remote_snapshots: Vec<(Option<Snapshot>, HostSummary)> = {
+        let remote_snapshots: Vec<(Option<Snapshot>, HostSummary, u64)> = {
             let guard = self.hosts.read().unwrap();
             guard
                 .values()
@@ -2650,16 +2673,27 @@ impl MultiHostClient {
                     } else {
                         None
                     };
-                    (snap, slot.summary(now_ms))
+                    (
+                        snap,
+                        slot.summary(now_ms),
+                        slot.full_snapshot_covered_write_gen,
+                    )
                 })
                 .collect()
         };
 
-        for (snap_opt, summary) in remote_snapshots {
+        for (snap_opt, summary, covered_write_gen) in remote_snapshots {
+            let host_id = summary.id.clone();
+            let connected = !summary.is_local && summary.connection.is_connected();
             if let Some(remote_snap) = snap_opt {
                 merged.merge_remote_snapshot(remote_snap, summary);
             } else {
-                merged.host_summaries.insert(summary.id.clone(), summary);
+                merged.host_summaries.insert(host_id.clone(), summary);
+            }
+            if connected {
+                merged
+                    .host_snapshot_watermarks
+                    .insert(host_id, covered_write_gen);
             }
         }
 
@@ -3465,6 +3499,18 @@ impl MultiHostClient {
         if canban_types::RpcPolicy::for_method(method).read_only {
             self.qualify_remote_response(host_id, res);
             return;
+        }
+        // Advance this remote host's monotonic write generation BEFORE any inline
+        // `refresh_host_now_async` so:
+        // - Any full `app.state` refresh that was ALREADY in flight captured an older
+        //   `started_write_gen` and cannot advance `full_snapshot_covered_write_gen` past it.
+        // - Any inline or subsequent full `app.state` refresh started after this point
+        //   captures `>= remote_write_gen` and advances the watermark upon clean commit.
+        {
+            let mut guard = self.hosts.write().unwrap();
+            if let Some(slot) = guard.get_mut(host_id) {
+                slot.remote_write_gen = slot.remote_write_gen.saturating_add(1);
+            }
         }
         let mut emitted_application = false;
         if matches!(
@@ -4841,12 +4887,13 @@ impl MultiHostClient {
             tokio::time::sleep(Duration::from_millis(350)).await;
             let mut connected = false;
             while tokio::time::Instant::now() < mono_deadline && self.now_ms() < deadline_ms {
-                let still_enabled = self
-                    .hosts
-                    .read()
-                    .unwrap()
-                    .get(host_id)
-                    .is_some_and(|s| s.saved.enabled);
+                let (still_enabled, started_write_gen) = {
+                    let guard = self.hosts.read().unwrap();
+                    guard
+                        .get(host_id)
+                        .map(|s| (s.saved.enabled, s.remote_write_gen))
+                        .unwrap_or((false, 0))
+                };
                 if !still_enabled {
                     break;
                 }
@@ -4905,7 +4952,7 @@ impl MultiHostClient {
                             )));
                             slot.lease = lease;
                             slot.client = Some(Arc::clone(&transport));
-                            apply_state_to_slot(
+                            let outcome = apply_state_to_slot(
                                 slot,
                                 &self.config.data_dir,
                                 &hs.state,
@@ -4916,6 +4963,10 @@ impl MultiHostClient {
                                 self.now_ms(),
                                 self.fs_durability,
                             );
+                            if outcome.applied_full_snapshot {
+                                slot.full_snapshot_covered_write_gen =
+                                    slot.full_snapshot_covered_write_gen.max(started_write_gen);
+                            }
                             let entities = slot.cached.snapshot.entity_hosts.clone();
                             if persist_needed {
                                 let _ = self.persist_locked(&hguard);
@@ -5000,6 +5051,7 @@ impl MultiHostClient {
             saved_at,
             cached_state_hash,
             last_marker,
+            started_write_gen,
         ) = {
             let guard = self.hosts.read().unwrap();
             let slot = guard
@@ -5039,6 +5091,7 @@ impl MultiHostClient {
                 slot.cached.saved_at,
                 slot.cached.state_hash.clone(),
                 slot.last_marker.clone(),
+                slot.remote_write_gen,
             )
         };
         let is_current = |slot: &RemoteHostSlot| {
@@ -5232,7 +5285,7 @@ impl MultiHostClient {
             )));
             slot.lease = lease;
             slot.client = Some(Arc::clone(&transport));
-            apply_state_to_slot(
+            let outcome = apply_state_to_slot(
                 slot,
                 &self.config.data_dir,
                 &hs.state,
@@ -5243,6 +5296,10 @@ impl MultiHostClient {
                 self.now_ms(),
                 self.fs_durability,
             );
+            if outcome.applied_full_snapshot {
+                slot.full_snapshot_covered_write_gen =
+                    slot.full_snapshot_covered_write_gen.max(started_write_gen);
+            }
             let conn_gen = slot.conn_gen;
             let entities = slot.cached.snapshot.entity_hosts.clone();
             if persist_needed {
@@ -5295,7 +5352,12 @@ impl MultiHostClient {
         card_id: Option<String>,
         fallback_marker: Option<&Value>,
     ) -> Result<(bool, bool)> {
-        let (after, saved_at, cached_state_hash, before_gen, before_local_gen) = {
+        if let Some(fp) = self.failpoints()
+            && let Err(msg) = fp.check("client.refresh_host_now.before_rpc")
+        {
+            return Err(anyhow!(msg));
+        }
+        let (after, saved_at, cached_state_hash, before_gen, before_local_gen, started_write_gen) = {
             let guard = self.hosts.read().unwrap();
             let slot = guard
                 .get(host_id)
@@ -5306,6 +5368,7 @@ impl MultiHostClient {
                 slot.cached.state_hash.clone(),
                 slot.cache_gen,
                 slot.local_cache_gen,
+                slot.remote_write_gen,
             )
         };
         let req_after = if saved_at == 0 {
@@ -5325,6 +5388,12 @@ impl MultiHostClient {
                 &json!({"after": req_after, "if_none_match": if_none_match}),
             )
             .await?;
+        if let Some(fp) = self.failpoints()
+            && let Err(delay_ms) = fp.check("client.refresh_host_now.delay_before_commit")
+            && let Ok(ms) = delay_ms.parse::<u64>()
+        {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+        }
         let finished_ms = self.now_ms();
         let rtt_ms = finished_ms.saturating_sub(started_ms);
 
@@ -5364,6 +5433,10 @@ impl MultiHostClient {
                     finished_ms,
                     self.fs_durability,
                 );
+                if outcome.applied_full_snapshot {
+                    slot.full_snapshot_covered_write_gen =
+                        slot.full_snapshot_covered_write_gen.max(started_write_gen);
+                }
                 let entities = (!outcome.stale_rejected && outcome.emitted_topic.is_some())
                     .then(|| slot.cached.snapshot.entity_hosts.clone());
                 (outcome.emitted_topic, entities, outcome.needs_resync)

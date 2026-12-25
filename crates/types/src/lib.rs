@@ -1353,6 +1353,12 @@ pub struct Snapshot {
     /// Client-side host connection summaries (`host_id -> HostSummary`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub host_summaries: BTreeMap<String, HostSummary>,
+    /// Client-side per-host full-snapshot causal watermarks (`host_id -> covered_write_gen`),
+    /// populated by `MultiHostClient::merged_snapshot()` for connected remote hosts (never
+    /// emitted by `AppServer`). Tracks the highest per-host remote mutation generation
+    /// causally guaranteed to be included in that host's cached full `app.state` snapshot.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub host_snapshot_watermarks: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_runs: Vec<WorkflowRun>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

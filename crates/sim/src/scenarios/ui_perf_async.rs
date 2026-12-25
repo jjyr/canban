@@ -7123,6 +7123,461 @@ fn committed_writes_and_settled_turns_reconcile_regressions(
     );
 
     // -------------------------------------------------------------------------
+    // 1d. Exact Remote-Host Full-Snapshot Causality Watermark against REAL
+    //     `SimWorld` + `MultiHostClient` + `remote-a` `AppServer`:
+    //     (a) Real `PushFrame::Heartbeat` AND real `refresh_host_runtime_async`
+    //         do NOT drop a freshly committed remote write.
+    //     (b) Real in-flight pre-write `refresh_host_now_async` (which applies a
+    //         newer pre-write snapshot to `slot.cached.snapshot`) does NOT drop
+    //         a freshly committed remote write.
+    //     (c) Real post-write `refresh_host_now_async` DOES reconcile
+    //         `CommittedWrites` cleanly to 0 even when Client B concurrently
+    //         renamed the remote thread (and also works end-to-end through
+    //         `PerfSession` + `ClientBackend(world.client())`).
+    //     (d) Fail-closed when `HostSummary` is missing/offline, watermark is
+    //         missing, or `reconcile_runtime_at` runs.
+    // -------------------------------------------------------------------------
+    {
+        use crate::world::PRIMARY_CLIENT;
+        use canban_types::FailpointAction;
+        use canban_ui::backend::ClientBackend;
+
+        let remote_repo_dir = world.project_dir("remote-wm-repo")?;
+        std::fs::create_dir_all(format!("{remote_repo_dir}/.git"))?;
+        if let Some(exec) = world.exec_runner("remote-a") {
+            exec.register_git_repo(&remote_repo_dir, SimGitRepo::default());
+        }
+        let remote_proj: Project = serde_json::from_value(world.server_call(
+            "remote-a",
+            "project.create",
+            json!({
+                "directory": remote_repo_dir,
+                "name": "Remote Watermark Project",
+                "target_branch": "main"
+            }),
+        )?)?;
+        let created_wm_thread = world.server_call(
+            "remote-a",
+            "chat.thread.create",
+            json!({
+                "scope_id": remote_proj.id,
+                "title": "Remote Orig",
+            }),
+        )?;
+        let raw_wm_thread_id = created_wm_thread["thread"]["id"]
+            .as_str()
+            .context("remote-a chat.thread.create missing thread.id")?
+            .to_owned();
+        let created_remote_term = world.server_call(
+            "remote-a",
+            "terminal.create",
+            json!({
+                "project_id": remote_proj.id,
+                "name": "Runtime Refresh Probe",
+            }),
+        )?;
+        let raw_term_id = created_remote_term["id"]
+            .as_str()
+            .context("remote-a terminal.create missing id")?
+            .to_owned();
+        let raw_pty_addr = created_remote_term["runtime"]["terminal"]
+            .as_str()
+            .context("remote-a terminal.create missing runtime.terminal")?
+            .to_owned();
+        world.heal_and_quiesce(5_000)?;
+
+        let client = world.client();
+        let initial_remote_snap = world.client_merged_snapshot()?;
+        let merged_wm_thread_id = initial_remote_snap
+            .chat_threads
+            .iter()
+            .find(|t| {
+                canban_types::unqualified_entity_id(&t.id) == raw_wm_thread_id
+                    && initial_remote_snap.host_of(&t.id) == "remote-a"
+            })
+            .map(|t| t.id.clone())
+            .context("remote-a initial merged snapshot missing created thread")?;
+        let w0 = client
+            .remote_write_gen("remote-a")
+            .context("expected remote-a remote_write_gen")?;
+        let covered0 = initial_remote_snap
+            .host_snapshot_watermarks
+            .get("remote-a")
+            .copied()
+            .context("connected remote-a must expose host_snapshot_watermarks")?;
+        ensure!(
+            covered0 == w0,
+            "quiescent remote-a watermark must equal remote_write_gen: covered0={covered0} w0={w0}"
+        );
+
+        let client_fp = world.client_failpoints(PRIMARY_CLIENT);
+
+        // (b) Trigger a REAL pre-write `refresh_host_now_async` on `remote-a` by creating an
+        //     unrelated thread on `remote-a` server directly, and hold its commit in flight via
+        //     `client.refresh_host_now.delay_before_commit` (500ms virtual time) while Client A
+        //     commits `chat.thread.update` ("Remote A") on `remote-a`!
+        client_fp.arm(
+            "client.refresh_host_now.delay_before_commit",
+            FailpointAction::FailOnce("500".into()),
+        );
+        let benign_other = world.server_call(
+            "remote-a",
+            "chat.thread.create",
+            json!({
+                "scope_id": remote_proj.id,
+                "title": "Pre-Write Benign Sibling",
+            }),
+        )?;
+        let raw_other_id = benign_other["thread"]["id"]
+            .as_str()
+            .context("benign sibling missing thread.id")?
+            .to_owned();
+
+        // Advance 100ms so push debounce (30ms) fires Refresh #1, `app.state` returns the
+        // pre-write snapshot (containing `raw_other_id` and `Remote Orig`), and Refresh #1 is
+        // now parked inside `delay_before_commit` before committing to `slot.cached.snapshot`.
+        world.advance(Duration::from_millis(100))?;
+
+        // Client A commits `chat.thread.update` ("Remote A") via REAL `MultiHostClient` while
+        // Refresh #1 is in flight!
+        let update_receipt = world.client_call(
+            "chat.thread.update",
+            json!({
+                "host_id": "remote-a",
+                "thread_id": merged_wm_thread_id,
+                "title": "Remote A",
+            }),
+            Some(&remote_proj.id),
+        )?;
+        let w1 = client
+            .remote_write_gen("remote-a")
+            .context("missing remote_write_gen after remote chat.thread.update")?;
+        ensure!(
+            w1 > w0,
+            "online remote mutation must advance remote_write_gen: w0={w0} w1={w1}"
+        );
+
+        // Pause any NEW full `app.state` RPCs (post-write Refresh #2) while we verify (b) the
+        // completing in-flight pre-write Refresh #1 and (a) real Heartbeat + runtime refresh.
+        client_fp.arm(
+            "client.refresh_host_now.before_rpc",
+            FailpointAction::FailAlways("pause-post-write-full-refresh".into()),
+        );
+
+        // Record Client A's receipt in BOTH a direct `CommittedWrites` AND a headless
+        // `PerfSession` wired to real `ClientBackend(world.client())`.
+        let mut real_remote_cw = CommittedWrites::default();
+        real_remote_cw.record_with_remote_gen(
+            "chat.thread.update",
+            &update_receipt,
+            "remote-a",
+            Some(w1),
+        );
+        let post_remote_write_epoch = real_remote_cw.write_epoch();
+
+        let mut remote_ui = PerfSession::new(
+            now_ms,
+            seed ^ 0xC0AA_0002,
+            initial_remote_snap.clone(),
+            "board",
+            true,
+        )?;
+        let _ = remote_ui.requests();
+        let backend_for_ui = Arc::new(ClientBackend::new(Arc::clone(&client)));
+        let receipt_for_ui = update_receipt.clone();
+        remote_ui.act(move |ui| {
+            ui.set_backend(backend_for_ui);
+            ui.record_committed_write("chat.thread.update", &receipt_for_ui, "remote-a");
+        })?;
+
+        // Advance 600ms virtual time so in-flight pre-write Refresh #1 wakes up and APPLIES
+        // its pre-write snapshot (`raw_other_id` present, `raw_wm_thread_id` still `"Remote Orig"`).
+        world.advance(Duration::from_millis(600))?;
+
+        let mut snap_after_inflight = world.client_merged_snapshot()?;
+        ensure!(
+            snap_after_inflight
+                .chat_threads
+                .iter()
+                .any(|t| canban_types::unqualified_entity_id(&t.id) == raw_other_id),
+            "in-flight pre-write Refresh #1 must have actually applied to remote-a cached snapshot"
+        );
+        ensure!(
+            snap_after_inflight
+                .chat_threads
+                .iter()
+                .find(|t| t.id == merged_wm_thread_id)
+                .is_some_and(|t| t.title == "Remote Orig"),
+            "raw cached snapshot after pre-write Refresh #1 must still hold 'Remote Orig'"
+        );
+        let covered_after_inflight = snap_after_inflight
+            .host_snapshot_watermarks
+            .get("remote-a")
+            .copied()
+            .unwrap_or(u64::MAX);
+        ensure!(
+            covered_after_inflight < w1,
+            "in-flight pre-write Refresh #1 must NOT advance full_snapshot_covered_write_gen to w1: covered={covered_after_inflight} w1={w1}"
+        );
+
+        let snap_for_ui_inflight = snap_after_inflight.clone();
+        real_remote_cw.reconcile_at(&mut snap_after_inflight, Some(post_remote_write_epoch));
+        ensure!(
+            snap_after_inflight
+                .chat_threads
+                .iter()
+                .find(|t| t.id == merged_wm_thread_id)
+                .is_some_and(|t| t.title == "Remote A")
+                && real_remote_cw.pending_chat_thread_count() == 1,
+            "REMOTE WATERMARK VIOLATION (b): in-flight pre-write full refresh must NOT drop committed remote write 'Remote A'"
+        );
+        remote_ui.act(move |ui| {
+            ui.accept_snapshot_at(snap_for_ui_inflight, Some(post_remote_write_epoch));
+        })?;
+        let ui_title_inflight = remote_ui.read({
+            let tid = merged_wm_thread_id.clone();
+            move |ui| {
+                ui.snapshot.with_untracked(|s| {
+                    s.chat_threads
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| t.title.clone())
+                })
+            }
+        })?;
+        ensure!(
+            ui_title_inflight.as_deref() == Some("Remote A"),
+            "PerfSession+ClientBackend must preserve 'Remote A' across in-flight pre-write refresh, got {ui_title_inflight:?}"
+        );
+
+        // (a) Real `PushFrame::Heartbeat` AND real `refresh_host_runtime_async`:
+        //     Advance 16s virtual time so:
+        //     - any queued full-refresh retries exhaust while `before_rpc` is armed (without
+        //       disconnecting `remote-a`), AND
+        //     - remote-a sends a real `PushFrame::Heartbeat` (15s interval), advancing
+        //       `HostSummary.last_synced_at`.
+        let last_synced_before_hb = snap_after_inflight
+            .host_summaries
+            .get("remote-a")
+            .and_then(|h| h.last_synced_at)
+            .unwrap_or(0);
+        world.advance(Duration::from_millis(16_000))?;
+        let mut snap_after_hb = world.client_merged_snapshot()?;
+        let last_synced_after_hb = snap_after_hb
+            .host_summaries
+            .get("remote-a")
+            .and_then(|h| h.last_synced_at)
+            .unwrap_or(0);
+        ensure!(
+            snap_after_hb
+                .host_summaries
+                .get("remote-a")
+                .is_some_and(|h| h.connection.is_connected())
+                && last_synced_after_hb > last_synced_before_hb,
+            "real PushFrame::Heartbeat must advance remote-a last_synced_at while connected: before={last_synced_before_hb} after={last_synced_after_hb}"
+        );
+        ensure!(
+            snap_after_hb
+                .host_snapshot_watermarks
+                .get("remote-a")
+                .copied()
+                .unwrap_or(u64::MAX)
+                < w1,
+            "real PushFrame::Heartbeat must NOT advance host_snapshot_watermarks"
+        );
+        real_remote_cw.reconcile_at(&mut snap_after_hb, Some(post_remote_write_epoch));
+        ensure!(
+            snap_after_hb
+                .chat_threads
+                .iter()
+                .find(|t| t.id == merged_wm_thread_id)
+                .is_some_and(|t| t.title == "Remote A")
+                && real_remote_cw.pending_chat_thread_count() == 1,
+            "REMOTE WATERMARK VIOLATION (a-heartbeat): real PushFrame::Heartbeat must NOT drop committed remote write 'Remote A'"
+        );
+
+        // Now trigger a REAL `refresh_host_runtime_async` on `remote-a` via a pure `"terminals"`
+        // push (Herdr terminal exit on `remote-a` -> `AppServer` emits ONLY topic `"terminals"`)
+        // while `before_rpc` still blocks full `app.state`!
+        world
+            .herdr("remote-a")
+            .context("missing SimHerdr for remote-a")?
+            .finish_terminal(&raw_pty_addr, 0, "exited");
+        world.advance(Duration::from_millis(600))?;
+        let mut snap_after_runtime = world.client_merged_snapshot()?;
+        let last_synced_after_rt = snap_after_runtime
+            .host_summaries
+            .get("remote-a")
+            .and_then(|h| h.last_synced_at)
+            .unwrap_or(0);
+        ensure!(
+            snap_after_runtime.terminals.iter().any(|t| {
+                canban_types::unqualified_entity_id(&t.id) == raw_term_id
+                    && t.runtime.as_ref().is_some_and(|r| r.state == "finished")
+            }) && last_synced_after_rt > last_synced_after_hb,
+            "real refresh_host_runtime_async must have synced remote-a terminal {raw_term_id} state='finished' and bumped last_synced_at without running full app.state (hb={last_synced_after_hb} rt={last_synced_after_rt})"
+        );
+        ensure!(
+            snap_after_runtime
+                .host_snapshot_watermarks
+                .get("remote-a")
+                .copied()
+                .unwrap_or(u64::MAX)
+                < w1,
+            "real refresh_host_runtime_async must NOT advance host_snapshot_watermarks"
+        );
+        real_remote_cw.reconcile_at(&mut snap_after_runtime, Some(post_remote_write_epoch));
+        ensure!(
+            snap_after_runtime
+                .chat_threads
+                .iter()
+                .find(|t| t.id == merged_wm_thread_id)
+                .is_some_and(|t| t.title == "Remote A")
+                && real_remote_cw.pending_chat_thread_count() == 1,
+            "REMOTE WATERMARK VIOLATION (a-runtime): real refresh_host_runtime_async must NOT drop committed remote write 'Remote A'"
+        );
+
+        // (c) Concurrent Client B rename on `remote-a` ("Remote B") followed by a REAL post-write
+        //     full `app.state` refresh -> watermark advances to >= w1 and `CommittedWrites` MUST
+        //     reconcile cleanly to 0 with `"Remote B"` winning!
+        world.server_call(
+            "remote-a",
+            "chat.thread.update",
+            json!({
+                "thread_id": raw_wm_thread_id,
+                "title": "Remote B",
+            }),
+        )?;
+        client_fp.disarm("client.refresh_host_now.before_rpc");
+        world.heal_and_quiesce(5_000)?;
+
+        let post_write_snap = world.client_merged_snapshot()?;
+        let covered_after_post = post_write_snap
+            .host_snapshot_watermarks
+            .get("remote-a")
+            .copied()
+            .unwrap_or(0);
+        ensure!(
+            covered_after_post >= w1,
+            "post-write full app.state refresh must advance remote-a watermark to >= w1: covered={covered_after_post} w1={w1}"
+        );
+
+        // (d) Fail-closed checks BEFORE running the real post-write reconcile:
+        //     - Offline remote `HostSummary` (even with covered watermark) MUST NOT drop write.
+        //     - Missing remote `HostSummary` MUST NOT drop write.
+        //     - Missing `host_snapshot_watermarks["remote-a"]` MUST NOT drop write.
+        let mut offline_remote_snap = post_write_snap.clone();
+        offline_remote_snap
+            .host_summaries
+            .get_mut("remote-a")
+            .unwrap()
+            .connection = HostConnectionState::Offline {
+            error: "disconnected".into(),
+            cached_at: Some(now_ms),
+        };
+        real_remote_cw.reconcile_at(&mut offline_remote_snap, Some(post_remote_write_epoch));
+        ensure!(
+            offline_remote_snap
+                .chat_threads
+                .iter()
+                .find(|t| t.id == merged_wm_thread_id)
+                .is_some_and(|t| t.title == "Remote A")
+                && real_remote_cw.pending_chat_thread_count() == 1,
+            "offline remote-a HostSummary must fail closed even when watermark >= w1"
+        );
+
+        let mut missing_summary_snap = post_write_snap.clone();
+        missing_summary_snap.host_summaries.remove("remote-a");
+        real_remote_cw.reconcile_at(&mut missing_summary_snap, Some(post_remote_write_epoch));
+        ensure!(
+            missing_summary_snap
+                .chat_threads
+                .iter()
+                .find(|t| t.id == merged_wm_thread_id)
+                .is_some_and(|t| t.title == "Remote A")
+                && real_remote_cw.pending_chat_thread_count() == 1,
+            "missing remote-a HostSummary must fail closed even when watermark >= w1"
+        );
+
+        let mut missing_wm_snap = post_write_snap.clone();
+        missing_wm_snap.host_snapshot_watermarks.remove("remote-a");
+        real_remote_cw.reconcile_at(&mut missing_wm_snap, Some(post_remote_write_epoch));
+        ensure!(
+            missing_wm_snap
+                .chat_threads
+                .iter()
+                .find(|t| t.id == merged_wm_thread_id)
+                .is_some_and(|t| t.title == "Remote A")
+                && real_remote_cw.pending_chat_thread_count() == 1,
+            "missing host_snapshot_watermarks entry for remote-a must fail closed"
+        );
+
+        // Runtime-only reconcile (`reconcile_runtime_at`) must NEVER drop a remote terminal rename
+        // via full-snapshot watermark!
+        let mut rt_rename_cw = CommittedWrites::default();
+        let mut renamed_remote_term: TerminalEntry =
+            serde_json::from_value(created_remote_term.clone())?;
+        renamed_remote_term.id = post_write_snap
+            .terminals
+            .iter()
+            .find(|t| canban_types::unqualified_entity_id(&t.id) == raw_term_id)
+            .map(|t| t.id.clone())
+            .unwrap_or_else(|| raw_term_id.clone());
+        renamed_remote_term.name = Some("Remote Shell A".into());
+        rt_rename_cw.record_with_remote_gen(
+            "terminal.rename",
+            &json!(renamed_remote_term),
+            "remote-a",
+            Some(w1),
+        );
+        let rt_epoch = rt_rename_cw.write_epoch();
+        let mut rt_only_snap = post_write_snap.clone();
+        rt_rename_cw.reconcile_runtime_at(&mut rt_only_snap, Some(rt_epoch));
+        ensure!(
+            rt_rename_cw.pending_terminal_rename_count() == 1,
+            "reconcile_runtime_at must NOT drop remote terminal.rename via full-snapshot watermark"
+        );
+
+        // Now run the REAL connected post-write reconcile (both direct & `PerfSession+ClientBackend`)!
+        let mut reconciled_post = post_write_snap.clone();
+        real_remote_cw.reconcile_at(&mut reconciled_post, Some(post_remote_write_epoch));
+        ensure!(
+            reconciled_post
+                .chat_threads
+                .iter()
+                .find(|t| t.id == merged_wm_thread_id)
+                .is_some_and(|t| t.title == "Remote B")
+                && real_remote_cw.pending_chat_thread_count() == 0,
+            "REMOTE WATERMARK VIOLATION (c): post-write remote full refresh must reconcile CommittedWrites cleanly to 0 with Client B's 'Remote B' winning (pending={}, title={:?})",
+            real_remote_cw.pending_chat_thread_count(),
+            reconciled_post
+                .chat_threads
+                .iter()
+                .find(|t| t.id == merged_wm_thread_id)
+                .map(|t| t.title.as_str())
+        );
+
+        remote_ui.act(move |ui| {
+            ui.accept_snapshot_at(post_write_snap, Some(post_remote_write_epoch));
+        })?;
+        let ui_title_post = remote_ui.read({
+            let tid = merged_wm_thread_id.clone();
+            move |ui| {
+                ui.snapshot.with_untracked(|s| {
+                    s.chat_threads
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| t.title.clone())
+                })
+            }
+        })?;
+        ensure!(
+            ui_title_post.as_deref() == Some("Remote B"),
+            "REMOTE WATERMARK VIOLATION (c-ui): PerfSession+ClientBackend must reconcile remote write to Client B's 'Remote B', got {ui_title_post:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
     // 2. End-to-end headless `PerfSession` (`presenter::refresh` + mid-RTT race)
     //    verifying stale pre-write refresh preserves write and post-write refresh
     //    quiesces cleanly under concurrent Client B rename/delete.

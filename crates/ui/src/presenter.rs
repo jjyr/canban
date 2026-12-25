@@ -696,9 +696,10 @@ impl Ui {
     }
 
     pub fn record_committed_write(self, method: &'static str, reply: &Value, host: &str) {
-        let _ = self
-            .committed_writes
-            .try_with(|writes| writes.record(method, reply, host));
+        let remote_write_gen = self.remote_write_gen(host);
+        let _ = self.committed_writes.try_with(|writes| {
+            writes.record_with_remote_gen(method, reply, host, remote_write_gen)
+        });
         let has_base = self
             .base_snapshot
             .try_with(|b| b.is_some())
@@ -1243,6 +1244,16 @@ impl Ui {
         self.backend()
             .map(|b| b.host_summaries())
             .unwrap_or_else(crate::backend::host_summaries)
+    }
+
+    pub fn remote_write_gen(self, host_id: &str) -> Option<u64> {
+        if host_id.is_empty() || host_id == "local" {
+            return None;
+        }
+        match self.backend() {
+            Some(b) => b.remote_write_gen(host_id),
+            None => crate::backend::remote_write_gen(host_id),
+        }
     }
 
     pub fn resolve_target_host(
@@ -3120,13 +3131,21 @@ fn dispatch_complete_inner(
     ui.spawn(async move {
         let mut lock_guard = lock_guard;
         type DispatchOutcome = Result<
-            anyhow::Result<(Value, Option<(Snapshot, Config)>, bool, bool, Option<u64>)>,
+            anyhow::Result<(
+                Value,
+                Option<u64>,
+                Option<(Snapshot, Config)>,
+                bool,
+                bool,
+                Option<u64>,
+            )>,
             &'static str,
         >;
         let result: DispatchOutcome = if let Some(rpc) = rpc_dispatcher {
             let params = crate::with_ui_projection(method, params);
             Ok(async {
                 let value = (rpc.dispatch)(method, params, active_project).await?;
+                let remote_write_gen = ui.remote_write_gen(&target_host);
                 let (refreshed, refresh_failed, refresh_transient, fetch_write_epoch) =
                     if skip_snapshot || !has_snapshot_fetcher {
                         (None, false, false, None)
@@ -3148,6 +3167,7 @@ fn dispatch_complete_inner(
                     };
                 Ok::<_, anyhow::Error>((
                     value,
+                    remote_write_gen,
                     refreshed,
                     refresh_failed,
                     refresh_transient,
@@ -3160,6 +3180,7 @@ fn dispatch_complete_inner(
                 let value = ui
                     .call_routed_async(method, params, Some(active_project.as_str()))
                     .await?;
+                let remote_write_gen = ui.remote_write_gen(&target_host);
                 let optimistic_online = value["optimistic_online"] == true;
                 let (refreshed, refresh_failed, refresh_transient, fetch_write_epoch) =
                     if skip_snapshot {
@@ -3189,6 +3210,7 @@ fn dispatch_complete_inner(
                     };
                 Ok::<_, anyhow::Error>((
                     value,
+                    remote_write_gen,
                     refreshed,
                     refresh_failed,
                     refresh_transient,
@@ -3199,7 +3221,14 @@ fn dispatch_complete_inner(
         };
         lock_guard.release();
         match result {
-            Ok(Ok((value, refreshed, refresh_failed, refresh_transient, fetch_write_epoch))) => {
+            Ok(Ok((
+                value,
+                remote_write_gen,
+                refreshed,
+                refresh_failed,
+                refresh_transient,
+                fetch_write_epoch,
+            ))) => {
                 if refresh_transient {
                     let _ = ui.refresh_needs_recovery.try_with(|slot| *slot = true);
                 }
@@ -3210,8 +3239,14 @@ fn dispatch_complete_inner(
                 batch(|| {
                     if !config_only {
                         ui.snapshot_epoch.update(|v| *v += 1);
-                        ui.committed_writes
-                            .with(|writes| writes.record(method, &value, &target_host));
+                        ui.committed_writes.with(|writes| {
+                            writes.record_with_remote_gen(
+                                method,
+                                &value,
+                                &target_host,
+                                remote_write_gen,
+                            )
+                        });
                     }
                     #[cfg(not(target_arch = "wasm32"))]
                     if let Some(params) = terminal_launch.as_ref()

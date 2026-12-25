@@ -321,6 +321,12 @@ pub trait UiBackend: Send + Sync + 'static {
     /// Return summaries for all known hosts.
     fn host_summaries(&self) -> Vec<HostSummary>;
 
+    /// Return the monotonic completed-mutation generation for a remote host slot,
+    /// used by `CommittedWrites` to enforce exact remote full-snapshot causality.
+    fn remote_write_gen(&self, _host_id: &str) -> Option<u64> {
+        None
+    }
+
     /// Return the effective configuration for `host_id`.
     fn config_for_host(&self, host_id: &str) -> Config;
 
@@ -879,6 +885,18 @@ pub fn host_summaries() -> Vec<HostSummary> {
     }
 }
 
+pub fn remote_write_gen(host_id: &str) -> Option<u64> {
+    #[cfg(feature = "native-client")]
+    {
+        BACKEND.get().and_then(|b| b.remote_write_gen(host_id))
+    }
+    #[cfg(not(feature = "native-client"))]
+    {
+        let _ = host_id;
+        None
+    }
+}
+
 pub fn config_for_host(host_id: &str) -> Config {
     #[cfg(feature = "native-client")]
     {
@@ -1321,6 +1339,10 @@ impl UiBackend for ClientBackend {
 
     fn host_summaries(&self) -> Vec<HostSummary> {
         self.client.host_summaries()
+    }
+
+    fn remote_write_gen(&self, host_id: &str) -> Option<u64> {
+        self.client.remote_write_gen(host_id)
     }
 
     fn config_for_host(&self, host_id: &str) -> Config {

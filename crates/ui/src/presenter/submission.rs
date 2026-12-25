@@ -119,6 +119,7 @@ fn chat_thread_matches(
 struct WriteStamp {
     host: String,
     epoch: u64,
+    remote_write_gen: Option<u64>,
 }
 
 #[derive(Default, Debug)]
@@ -199,12 +200,18 @@ impl CommittedWrites {
         self.write_epoch
     }
 
-    fn alloc_write_stamp(&mut self, host: &str) -> WriteStamp {
+    fn alloc_write_stamp(&mut self, host: &str, remote_write_gen: Option<u64>) -> WriteStamp {
         let epoch = self.write_epoch;
         self.write_epoch = self.write_epoch.saturating_add(1);
+        let effective_remote_gen = if host.is_empty() || host == "local" {
+            None
+        } else {
+            remote_write_gen.filter(|&g| g > 0)
+        };
         WriteStamp {
             host: host.to_owned(),
             epoch,
+            remote_write_gen: effective_remote_gen,
         }
     }
 
@@ -212,24 +219,41 @@ impl CommittedWrites {
         stamp: &WriteStamp,
         snapshot: &Snapshot,
         fetch_started_write_epoch: Option<u64>,
+        full_snapshot: bool,
     ) -> bool {
-        let Some(fetch_epoch) = fetch_started_write_epoch else {
-            return false;
-        };
-        if stamp.epoch >= fetch_epoch {
-            return false;
-        }
         let effective_host = if stamp.host.is_empty() {
             "local"
         } else {
             stamp.host.as_str()
         };
-        // `fetch_started_write_epoch` guarantees causal inclusion only for the local
-        // authoritative fetch (Desktop local host and WebUI single-host `/api/state`).
-        // Remote host slices come from `MultiHostClient`'s asynchronous cache (where
-        // `HostSummary.last_synced_at` is also bumped by heartbeats and runtime-only
-        // refreshes), so fail closed for any non-local host.
         if effective_host != "local" {
+            // Remote host slices come from `MultiHostClient`'s asynchronous cache.
+            // Never drop remote writes during lightweight runtime-only reconciles,
+            // and require BOTH a connected remote `HostSummary` AND an exact per-host
+            // full-snapshot watermark `covered_write_gen >= stamp.remote_write_gen`
+            // (failing closed whenever either is missing or `remote_write_gen` is absent).
+            if !full_snapshot {
+                return false;
+            }
+            let Some(write_gen) = stamp.remote_write_gen.filter(|&g| g > 0) else {
+                return false;
+            };
+            let connected_remote = snapshot
+                .host_summaries
+                .get(effective_host)
+                .is_some_and(|summary| !summary.is_local && summary.connection.is_connected());
+            if !connected_remote {
+                return false;
+            }
+            return snapshot
+                .host_snapshot_watermarks
+                .get(effective_host)
+                .is_some_and(|&covered_gen| covered_gen >= write_gen);
+        }
+        let Some(fetch_epoch) = fetch_started_write_epoch else {
+            return false;
+        };
+        if stamp.epoch >= fetch_epoch {
             return false;
         }
         match snapshot.host_summaries.get("local") {
@@ -418,9 +442,14 @@ impl CommittedWrites {
         }
     }
 
-    fn record_chat_thread(&mut self, thread: ChatThreadSummary, host: &str) {
+    fn record_chat_thread(
+        &mut self,
+        thread: ChatThreadSummary,
+        host: &str,
+        remote_write_gen: Option<u64>,
+    ) {
         self.deleted_chat_threads.remove(&thread.id);
-        let stamp = self.alloc_write_stamp(host);
+        let stamp = self.alloc_write_stamp(host, remote_write_gen);
         self.chat_threads.insert(thread.id.clone(), (thread, stamp));
     }
 
@@ -512,6 +541,20 @@ impl CommittedWrites {
     }
 
     pub fn record(&mut self, method: &str, reply: &Value, host: &str) {
+        self.record_with_remote_gen(method, reply, host, None);
+    }
+
+    /// Records a server-confirmed write receipt along with an optional per-remote-host
+    /// monotonic mutation generation from `MultiHostClient::remote_write_gen(host)` so
+    /// remote equality-reconciled receipts reconcile cleanly against
+    /// `Snapshot::host_snapshot_watermarks` while failing closed when `None`.
+    pub fn record_with_remote_gen(
+        &mut self,
+        method: &str,
+        reply: &Value,
+        host: &str,
+        remote_write_gen: Option<u64>,
+    ) {
         if reply.get("offline_queued").and_then(Value::as_bool) == Some(true) {
             return;
         }
@@ -536,7 +579,7 @@ impl CommittedWrites {
             }
             "terminal.rename" => {
                 if let Ok(terminal) = serde_json::from_value::<TerminalEntry>(reply.clone()) {
-                    let stamp = self.alloc_write_stamp(host);
+                    let stamp = self.alloc_write_stamp(host, remote_write_gen);
                     self.terminal_renames
                         .insert(terminal.id, (terminal.name, stamp));
                 }
@@ -705,7 +748,7 @@ impl CommittedWrites {
                 if let Ok(thread) =
                     serde_json::from_value::<ChatThreadSummary>(reply["thread"].clone())
                 {
-                    self.record_chat_thread(thread, host);
+                    self.record_chat_thread(thread, host, remote_write_gen);
                 }
             }
             "chat.thread.delete" => {
@@ -742,7 +785,7 @@ impl CommittedWrites {
                 if let Ok(thread) =
                     serde_json::from_value::<ChatThreadSummary>(reply["thread"].clone())
                 {
-                    self.record_chat_thread(thread, host);
+                    self.record_chat_thread(thread, host, remote_write_gen);
                 }
             }
             "bot.update" => {
@@ -779,7 +822,7 @@ impl CommittedWrites {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let stamp = self.alloc_write_stamp(host);
+                    let stamp = self.alloc_write_stamp(host, remote_write_gen);
                     self.default_acp_agent = Some((agent.to_owned(), stamp));
                 }
             }
@@ -886,14 +929,14 @@ impl CommittedWrites {
                         snap_key.to_owned()
                     };
                     if !key.is_empty() {
-                        let stamp = self.alloc_write_stamp(host);
+                        let stamp = self.alloc_write_stamp(host, remote_write_gen);
                         self.env_updates.insert(key, (meta, stamp));
                     }
                 }
             }
             "project.agents" => {
                 if let Ok(project) = serde_json::from_value::<Project>(reply.clone()) {
-                    let stamp = self.alloc_write_stamp(host);
+                    let stamp = self.alloc_write_stamp(host, remote_write_gen);
                     self.projects.insert(project.id.clone(), (project, stamp));
                 }
             }
@@ -1292,7 +1335,7 @@ impl CommittedWrites {
             }
         });
         self.terminal_renames.retain(|id, (name, stamp)| {
-            !Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch)
+            !Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch, false)
                 && snapshot
                     .terminals
                     .iter()
@@ -1366,7 +1409,7 @@ impl CommittedWrites {
             }
         });
         self.terminal_renames.retain(|id, (name, stamp)| {
-            !Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch)
+            !Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch, true)
                 && snapshot
                     .terminals
                     .iter()
@@ -1431,11 +1474,11 @@ impl CommittedWrites {
                 .any(|s| &s.id == id && s.generation >= session.generation)
         });
         self.projects.retain(|id, (proj, stamp)| {
-            !Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch)
+            !Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch, true)
                 && snapshot.projects.iter().any(|p| &p.id == id && p != proj)
         });
         self.env_updates.retain(|key, (meta, stamp)| {
-            if Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch) {
+            if Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch, true) {
                 return false;
             }
             if key == "global" {
@@ -1447,7 +1490,7 @@ impl CommittedWrites {
             }
         });
         self.chat_threads.retain(|id, (saved, stamp)| {
-            !Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch)
+            !Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch, true)
                 && !snapshot.chat_threads.iter().any(|t| {
                     &t.id == id
                         && t.title == saved.title
@@ -1550,7 +1593,7 @@ impl CommittedWrites {
                 .any(|p| &p.id == id && p.status == PairingStatus::Pending)
         });
         if let Some((agent, stamp)) = &self.default_acp_agent
-            && (Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch)
+            && (Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch, true)
                 || snapshot.default_acp_agent.as_deref() == Some(agent.as_str()))
         {
             self.default_acp_agent = None;
