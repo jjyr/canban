@@ -27,6 +27,11 @@ const AUTO_SHRINK_MAX_ATTEMPTS: usize = 32;
 const AUTO_SHRINK_TIME_BUDGET: Duration = Duration::from_secs(30);
 const COLD_PROPERTIES_TOP_N: usize = 10;
 const NEVER_COVERAGE_PROPERTIES: &[&str] = &["exec.blocked_command"];
+/// Worker thread stack size for parallel simulation runners (`--jobs > 1`).
+/// Rust defaults worker threads to 2 MiB (versus 8 MiB on the main thread),
+/// which debug-mode async futures in deep multi-host/workspace scenarios can
+/// overflow; 16 MiB keeps `--jobs 4` behavior identical to `--jobs 1`.
+const SIM_WORKER_STACK_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Parser)]
 #[command(
@@ -1975,90 +1980,94 @@ fn run_corpus(
             let total_wire = Arc::clone(&total_wire);
             let watchdog = Arc::clone(&watchdog);
             let trace_dir = trace_dir.clone();
-            scope.spawn(move || {
-                loop {
-                    let idx = next_idx.fetch_add(1, Ordering::SeqCst);
-                    let Some((n, entry)) = entries.get(idx) else {
-                        break;
-                    };
-                    let n = *n;
-                    println!(
-                        "[{n}/{total} w{worker_id}] START {:<15} seed={} ops={}",
-                        entry.scenario.name(),
-                        entry.seed,
-                        entry.ops,
-                    );
-                    let _ = io::stdout().flush();
+            std::thread::Builder::new()
+                .name(format!("sim-corpus-w{worker_id}"))
+                .stack_size(SIM_WORKER_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::SeqCst);
+                        let Some((n, entry)) = entries.get(idx) else {
+                            break;
+                        };
+                        let n = *n;
+                        println!(
+                            "[{n}/{total} w{worker_id}] START {:<15} seed={} ops={}",
+                            entry.scenario.name(),
+                            entry.seed,
+                            entry.ops,
+                        );
+                        let _ = io::stdout().flush();
 
-                    watchdog.begin_seed(worker_id, entry.scenario, entry.seed, entry.ops);
-                    let t0 = Instant::now();
-                    let (res, cov, wire) =
-                        execute_seed_caught(entry.scenario, entry.seed, entry.ops);
-                    watchdog.end_seed(worker_id);
-                    let seed_vacuous = cov.vacuous_armed_faults();
-                    vacuous_seeds.record(entry.scenario, entry.seed, entry.ops, &seed_vacuous);
-                    total_coverage.lock().unwrap().merge(&cov);
-                    total_wire.lock().unwrap().merge(&wire);
+                        watchdog.begin_seed(worker_id, entry.scenario, entry.seed, entry.ops);
+                        let t0 = Instant::now();
+                        let (res, cov, wire) =
+                            execute_seed_caught(entry.scenario, entry.seed, entry.ops);
+                        watchdog.end_seed(worker_id);
+                        let seed_vacuous = cov.vacuous_armed_faults();
+                        vacuous_seeds.record(entry.scenario, entry.seed, entry.ops, &seed_vacuous);
+                        total_coverage.lock().unwrap().merge(&cov);
+                        total_wire.lock().unwrap().merge(&wire);
 
-                    match res {
-                        Ok(digest) => {
-                            let elapsed_secs = t0.elapsed().as_secs_f64();
-                            digests.record(
-                                entry.scenario,
-                                entry.seed,
-                                entry.ops,
-                                digest,
-                                elapsed_secs,
-                                seed_vacuous,
-                            );
-                            passed_count.fetch_add(1, Ordering::Relaxed);
-                            println!(
-                                "[{n}/{total} w{worker_id}] PASS  {:<15} seed={:<20} ops={:<4} digest={:#018x} ({:.2}s)",
-                                entry.scenario.name(),
-                                entry.seed,
-                                entry.ops,
-                                digest,
-                                elapsed_secs,
-                            );
-                        }
-                        Err(e) => {
-                            failed_count.fetch_add(1, Ordering::Relaxed);
-                            let saved = write_failure_log(
-                                &trace_dir,
-                                entry.seed,
-                                entry.scenario.name(),
-                                entry.ops,
-                                &e,
-                            );
-                            let replay =
-                                replay_cmd(entry.seed, entry.scenario.name(), entry.ops);
-                            eprintln!(
-                                "[{n}/{total} w{worker_id}] FAIL  {:<15} seed={} ops={}\n  Replay: {replay}\n{}  Error:  {e:#}",
-                                entry.scenario.name(),
-                                entry.seed,
-                                entry.ops,
-                                saved
-                                    .map(|p| format!("  Log:    {}\n", p.display()))
-                                    .unwrap_or_default(),
-                            );
-                            let fail_report = build_failure_report(
-                                entry.scenario.name(),
-                                entry.seed,
-                                entry.ops,
-                                format!("{e:#}"),
-                                false,
-                                None,
-                            );
-                            failures.lock().unwrap().push(CorpusFailure {
-                                index: n,
-                                entry: entry.clone(),
-                                replay,
-                                report: fail_report,
-                            });
+                        match res {
+                            Ok(digest) => {
+                                let elapsed_secs = t0.elapsed().as_secs_f64();
+                                digests.record(
+                                    entry.scenario,
+                                    entry.seed,
+                                    entry.ops,
+                                    digest,
+                                    elapsed_secs,
+                                    seed_vacuous,
+                                );
+                                passed_count.fetch_add(1, Ordering::Relaxed);
+                                println!(
+                                    "[{n}/{total} w{worker_id}] PASS  {:<15} seed={:<20} ops={:<4} digest={:#018x} ({:.2}s)",
+                                    entry.scenario.name(),
+                                    entry.seed,
+                                    entry.ops,
+                                    digest,
+                                    elapsed_secs,
+                                );
+                            }
+                            Err(e) => {
+                                failed_count.fetch_add(1, Ordering::Relaxed);
+                                let saved = write_failure_log(
+                                    &trace_dir,
+                                    entry.seed,
+                                    entry.scenario.name(),
+                                    entry.ops,
+                                    &e,
+                                );
+                                let replay =
+                                    replay_cmd(entry.seed, entry.scenario.name(), entry.ops);
+                                eprintln!(
+                                    "[{n}/{total} w{worker_id}] FAIL  {:<15} seed={} ops={}\n  Replay: {replay}\n{}  Error:  {e:#}",
+                                    entry.scenario.name(),
+                                    entry.seed,
+                                    entry.ops,
+                                    saved
+                                        .map(|p| format!("  Log:    {}\n", p.display()))
+                                        .unwrap_or_default(),
+                                );
+                                let fail_report = build_failure_report(
+                                    entry.scenario.name(),
+                                    entry.seed,
+                                    entry.ops,
+                                    format!("{e:#}"),
+                                    false,
+                                    None,
+                                );
+                                failures.lock().unwrap().push(CorpusFailure {
+                                    index: n,
+                                    entry: entry.clone(),
+                                    replay,
+                                    report: fail_report,
+                                });
+                            }
                         }
                     }
-                }
-            });
+                })
+                .expect("spawn sim corpus worker thread");
         }
     });
 
@@ -2312,130 +2321,135 @@ fn run_suite(
             let shrink_lock = Arc::clone(&shrink_lock);
             let early_err = Arc::clone(&early_err);
             let trace_dir = trace_dir.clone();
-            scope.spawn(move || {
-                loop {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let idx = next_idx.fetch_add(1, Ordering::SeqCst);
-                    let Some(entry) = plan.get(idx) else {
-                        break;
-                    };
-                    if workers > 1 {
-                        println!(
-                            "[{}/{total} w{worker_id}] START {:<20} seed={:<12} ops={}",
-                            idx + 1,
-                            entry.scenario.name(),
-                            entry.seed,
-                            entry.ops,
-                        );
-                    } else {
-                        println!(
-                            "START {:<20} seed={:<12} ops={}",
-                            entry.scenario.name(),
-                            entry.seed,
-                            entry.ops,
-                        );
-                    }
-                    let _ = io::stdout().flush();
-
-                    watchdog.begin_seed(worker_id, entry.scenario, entry.seed, entry.ops);
-                    let t0 = Instant::now();
-                    let (res, cov, wire) =
-                        execute_seed_caught(entry.scenario, entry.seed, entry.ops);
-                    watchdog.end_seed(worker_id);
-                    let seed_vacuous = cov.vacuous_armed_faults();
-                    vacuous_seeds.record(entry.scenario, entry.seed, entry.ops, &seed_vacuous);
-                    total_coverage.lock().unwrap().merge(&cov);
-                    total_wire.lock().unwrap().merge(&wire);
-
-                    match res {
-                        Ok(digest) => {
-                            let elapsed_secs = t0.elapsed().as_secs_f64();
-                            digests.record(
-                                entry.scenario,
-                                entry.seed,
-                                entry.ops,
-                                digest,
-                                elapsed_secs,
-                                seed_vacuous,
-                            );
-                            passed_count.fetch_add(1, Ordering::Relaxed);
-                            if workers > 1 {
-                                println!(
-                                    "[{}/{total} w{worker_id}] PASS  {:<20} seed={:<12} digest={:#018x} ({:.2}s)",
-                                    idx + 1,
-                                    entry.scenario.name(),
-                                    entry.seed,
-                                    digest,
-                                    elapsed_secs
-                                );
-                            } else {
-                                println!(
-                                    "PASS  {:<20} seed={:<12} digest={:#018x} ({:.2}s)",
-                                    entry.scenario.name(),
-                                    entry.seed,
-                                    digest,
-                                    elapsed_secs
-                                );
-                            }
+            std::thread::Builder::new()
+                .name(format!("sim-suite-w{worker_id}"))
+                .stack_size(SIM_WORKER_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
                         }
-                        Err(e) => {
-                            let saved = write_failure_log(
-                                &trace_dir,
-                                entry.seed,
-                                entry.scenario.name(),
-                                entry.ops,
-                                &e,
-                            );
-                            let replay = replay_cmd(entry.seed, entry.scenario.name(), entry.ops);
-                            eprintln!(
-                                "FAIL  {:<20} seed={} ops={}\nReplay: {replay}\n{}Error:  {e:#}",
+                        let idx = next_idx.fetch_add(1, Ordering::SeqCst);
+                        let Some(entry) = plan.get(idx) else {
+                            break;
+                        };
+                        if workers > 1 {
+                            println!(
+                                "[{}/{total} w{worker_id}] START {:<20} seed={:<12} ops={}",
+                                idx + 1,
                                 entry.scenario.name(),
                                 entry.seed,
                                 entry.ops,
-                                saved
-                                    .map(|p| format!("Log:    {}\n", p.display()))
-                                    .unwrap_or_default(),
                             );
-                            let mut shrunk = None;
-                            if shrink_on_fail && entry.scenario == Scenario::Chaos {
-                                let _shrink_guard = shrink_lock.lock().unwrap();
-                                if let Ok(Some(report)) =
-                                    scenarios::chaos::shrink(entry.seed, entry.ops)
-                                {
-                                    print_shrink_report(&report);
-                                    shrunk = Some(build_shrunk_report(&report));
+                        } else {
+                            println!(
+                                "START {:<20} seed={:<12} ops={}",
+                                entry.scenario.name(),
+                                entry.seed,
+                                entry.ops,
+                            );
+                        }
+                        let _ = io::stdout().flush();
+
+                        watchdog.begin_seed(worker_id, entry.scenario, entry.seed, entry.ops);
+                        let t0 = Instant::now();
+                        let (res, cov, wire) =
+                            execute_seed_caught(entry.scenario, entry.seed, entry.ops);
+                        watchdog.end_seed(worker_id);
+                        let seed_vacuous = cov.vacuous_armed_faults();
+                        vacuous_seeds.record(entry.scenario, entry.seed, entry.ops, &seed_vacuous);
+                        total_coverage.lock().unwrap().merge(&cov);
+                        total_wire.lock().unwrap().merge(&wire);
+
+                        match res {
+                            Ok(digest) => {
+                                let elapsed_secs = t0.elapsed().as_secs_f64();
+                                digests.record(
+                                    entry.scenario,
+                                    entry.seed,
+                                    entry.ops,
+                                    digest,
+                                    elapsed_secs,
+                                    seed_vacuous,
+                                );
+                                passed_count.fetch_add(1, Ordering::Relaxed);
+                                if workers > 1 {
+                                    println!(
+                                        "[{}/{total} w{worker_id}] PASS  {:<20} seed={:<12} digest={:#018x} ({:.2}s)",
+                                        idx + 1,
+                                        entry.scenario.name(),
+                                        entry.seed,
+                                        digest,
+                                        elapsed_secs
+                                    );
+                                } else {
+                                    println!(
+                                        "PASS  {:<20} seed={:<12} digest={:#018x} ({:.2}s)",
+                                        entry.scenario.name(),
+                                        entry.seed,
+                                        digest,
+                                        elapsed_secs
+                                    );
                                 }
                             }
-                            let fail_report = build_failure_report(
-                                entry.scenario.name(),
-                                entry.seed,
-                                entry.ops,
-                                format!("{e:#}"),
-                                false,
-                                shrunk,
-                            );
-                            failures.lock().unwrap().push(SuiteFailure {
-                                index: idx,
-                                seed: entry.seed,
-                                scenario: entry.scenario.name(),
-                                ops: entry.ops,
-                                replay,
-                                report: fail_report,
-                            });
-                            if !continue_on_error {
-                                stop.store(true, Ordering::SeqCst);
-                                let mut slot = early_err.lock().unwrap();
-                                if slot.as_ref().is_none_or(|(prev_idx, _)| idx < *prev_idx) {
-                                    *slot = Some((idx, e));
+                            Err(e) => {
+                                let saved = write_failure_log(
+                                    &trace_dir,
+                                    entry.seed,
+                                    entry.scenario.name(),
+                                    entry.ops,
+                                    &e,
+                                );
+                                let replay =
+                                    replay_cmd(entry.seed, entry.scenario.name(), entry.ops);
+                                eprintln!(
+                                    "FAIL  {:<20} seed={} ops={}\nReplay: {replay}\n{}Error:  {e:#}",
+                                    entry.scenario.name(),
+                                    entry.seed,
+                                    entry.ops,
+                                    saved
+                                        .map(|p| format!("Log:    {}\n", p.display()))
+                                        .unwrap_or_default(),
+                                );
+                                let mut shrunk = None;
+                                if shrink_on_fail && entry.scenario == Scenario::Chaos {
+                                    let _shrink_guard = shrink_lock.lock().unwrap();
+                                    if let Ok(Some(report)) =
+                                        scenarios::chaos::shrink(entry.seed, entry.ops)
+                                    {
+                                        print_shrink_report(&report);
+                                        shrunk = Some(build_shrunk_report(&report));
+                                    }
                                 }
-                                break;
+                                let fail_report = build_failure_report(
+                                    entry.scenario.name(),
+                                    entry.seed,
+                                    entry.ops,
+                                    format!("{e:#}"),
+                                    false,
+                                    shrunk,
+                                );
+                                failures.lock().unwrap().push(SuiteFailure {
+                                    index: idx,
+                                    seed: entry.seed,
+                                    scenario: entry.scenario.name(),
+                                    ops: entry.ops,
+                                    replay,
+                                    report: fail_report,
+                                });
+                                if !continue_on_error {
+                                    stop.store(true, Ordering::SeqCst);
+                                    let mut slot = early_err.lock().unwrap();
+                                    if slot.as_ref().is_none_or(|(prev_idx, _)| idx < *prev_idx) {
+                                        *slot = Some((idx, e));
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-            });
+                })
+                .expect("spawn sim suite worker thread");
         }
     });
 
@@ -2796,124 +2810,130 @@ fn run_random(
             let shrink_lock = Arc::clone(&shrink_lock);
             let watchdog = Arc::clone(&watchdog);
             let trace_dir = trace_dir.clone();
-            scope.spawn(move || {
-                loop {
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    if let Some(dl) = deadline
-                        && Instant::now() >= dl
-                    {
-                        break;
-                    }
-                    let slot = claimed.fetch_add(1, Ordering::SeqCst);
-                    if let Some(limit) = max_seeds
-                        && slot >= limit
-                    {
-                        claimed.fetch_sub(1, Ordering::SeqCst);
-                        break;
-                    }
-                    let (seed, sc) = {
-                        let mut rng = generator.lock().unwrap();
-                        let seed: u64 = rng.random();
-                        let sc = target.pick(&mut *rng);
-                        (seed, sc)
-                    };
-                    let n = slot + 1;
-                    println!(
-                        "[w{worker_id} #{n:<5}] RUN  {:<15} seed={seed} ops={ops}",
-                        sc.name(),
-                    );
-                    let _ = io::stdout().flush();
-
-                    watchdog.begin_seed(worker_id, sc, seed, ops);
-                    let t0 = Instant::now();
-                    let (res, cov, wire) = execute_seed_caught(sc, seed, ops);
-                    watchdog.end_seed(worker_id);
-                    let seed_vacuous = cov.vacuous_armed_faults();
-                    vacuous_seeds.record(sc, seed, ops, &seed_vacuous);
-                    total_coverage.lock().unwrap().merge(&cov);
-                    total_wire.lock().unwrap().merge(&wire);
-
-                    match res {
-                        Ok(digest) => {
-                            let elapsed_secs = t0.elapsed().as_secs_f64();
-                            digests.record(sc, seed, ops, digest, elapsed_secs, seed_vacuous);
-                            passed_count.fetch_add(1, Ordering::Relaxed);
-                            println!(
-                                "[w{worker_id} #{n:<5}] PASS {:<15} seed={:<20} digest={:#018x} ({:.2}s)",
-                                sc.name(),
-                                seed,
-                                digest,
-                                elapsed_secs,
-                            );
+            std::thread::Builder::new()
+                .name(format!("sim-rand-w{worker_id}"))
+                .stack_size(SIM_WORKER_STACK_BYTES)
+                .spawn_scoped(scope, move || {
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
                         }
-                        Err(e) => {
-                            failed_count.fetch_add(1, Ordering::Relaxed);
-                            let saved = write_failure_log(&trace_dir, seed, sc.name(), ops, &e);
-                            let replay = replay_cmd(seed, sc.name(), ops);
-                            eprintln!(
-                                "\n[w{worker_id} #{n:<5}] FAIL {:<15} seed={seed} ops={ops}\n  Replay: {replay}\n{}  Error:  {e:#}\n",
-                                sc.name(),
-                                saved
-                                    .as_ref()
-                                    .map(|p| format!("  Log:    {}\n", p.display()))
-                                    .unwrap_or_default()
-                            );
-                            let err_str = format!("{e:#}");
-                            let fail_report = build_failure_report(
-                                sc.name(),
-                                seed,
-                                ops,
-                                err_str.clone(),
-                                false,
-                                None,
-                            );
-                            let fail_idx = {
-                                let mut guard = failures.lock().unwrap();
-                                guard.push(RandomFailure {
+                        if let Some(dl) = deadline
+                            && Instant::now() >= dl
+                        {
+                            break;
+                        }
+                        let slot = claimed.fetch_add(1, Ordering::SeqCst);
+                        if let Some(limit) = max_seeds
+                            && slot >= limit
+                        {
+                            claimed.fetch_sub(1, Ordering::SeqCst);
+                            break;
+                        }
+                        let (seed, sc) = {
+                            let mut rng = generator.lock().unwrap();
+                            let seed: u64 = rng.random();
+                            let sc = target.pick(&mut *rng);
+                            (seed, sc)
+                        };
+                        let n = slot + 1;
+                        println!(
+                            "[w{worker_id} #{n:<5}] RUN  {:<15} seed={seed} ops={ops}",
+                            sc.name(),
+                        );
+                        let _ = io::stdout().flush();
+
+                        watchdog.begin_seed(worker_id, sc, seed, ops);
+                        let t0 = Instant::now();
+                        let (res, cov, wire) = execute_seed_caught(sc, seed, ops);
+                        watchdog.end_seed(worker_id);
+                        let seed_vacuous = cov.vacuous_armed_faults();
+                        vacuous_seeds.record(sc, seed, ops, &seed_vacuous);
+                        total_coverage.lock().unwrap().merge(&cov);
+                        total_wire.lock().unwrap().merge(&wire);
+
+                        match res {
+                            Ok(digest) => {
+                                let elapsed_secs = t0.elapsed().as_secs_f64();
+                                digests.record(sc, seed, ops, digest, elapsed_secs, seed_vacuous);
+                                passed_count.fetch_add(1, Ordering::Relaxed);
+                                println!(
+                                    "[w{worker_id} #{n:<5}] PASS {:<15} seed={:<20} digest={:#018x} ({:.2}s)",
+                                    sc.name(),
                                     seed,
-                                    scenario: sc.name().to_owned(),
-                                    replay,
-                                    report: fail_report,
-                                });
-                                guard.len() - 1
-                            };
-                            if fail_fast {
-                                stop.store(true, Ordering::SeqCst);
-                            }
-                            if auto_shrink && sc == Scenario::Chaos {
-                                let _shrink_guard = shrink_lock.lock().unwrap();
-                                eprintln!(
-                                    "[w{worker_id} #{n:<5}] AUTO-SHRINK chaos seed={seed} ops={ops} (max_attempts={AUTO_SHRINK_MAX_ATTEMPTS}, budget={}s)...",
-                                    AUTO_SHRINK_TIME_BUDGET.as_secs()
+                                    digest,
+                                    elapsed_secs,
                                 );
-                                let (report, timed_out) = auto_shrink_chaos_bounded(
+                            }
+                            Err(e) => {
+                                failed_count.fetch_add(1, Ordering::Relaxed);
+                                let saved =
+                                    write_failure_log(&trace_dir, seed, sc.name(), ops, &e);
+                                let replay = replay_cmd(seed, sc.name(), ops);
+                                eprintln!(
+                                    "\n[w{worker_id} #{n:<5}] FAIL {:<15} seed={seed} ops={ops}\n  Replay: {replay}\n{}  Error:  {e:#}\n",
+                                    sc.name(),
+                                    saved
+                                        .as_ref()
+                                        .map(|p| format!("  Log:    {}\n", p.display()))
+                                        .unwrap_or_default()
+                                );
+                                let err_str = format!("{e:#}");
+                                let fail_report = build_failure_report(
+                                    sc.name(),
                                     seed,
                                     ops,
-                                    err_str,
-                                    AUTO_SHRINK_MAX_ATTEMPTS,
-                                    AUTO_SHRINK_TIME_BUDGET,
+                                    err_str.clone(),
+                                    false,
+                                    None,
                                 );
-                                let shrunk = build_shrunk_report(&report);
-                                if let Some(entry) = failures.lock().unwrap().get_mut(fail_idx) {
-                                    entry.report.shrunk = Some(shrunk);
+                                let fail_idx = {
+                                    let mut guard = failures.lock().unwrap();
+                                    guard.push(RandomFailure {
+                                        seed,
+                                        scenario: sc.name().to_owned(),
+                                        replay,
+                                        report: fail_report,
+                                    });
+                                    guard.len() - 1
+                                };
+                                if fail_fast {
+                                    stop.store(true, Ordering::SeqCst);
                                 }
-                                let formatted = format_shrink_report(&report, ops, timed_out);
-                                eprint!("{formatted}");
-                                if let Some(ref log_path) = saved
-                                    && let Ok(mut f) = OpenOptions::new().append(true).open(log_path)
-                                {
-                                    let _ = f.write_all(formatted.as_bytes());
+                                if auto_shrink && sc == Scenario::Chaos {
+                                    let _shrink_guard = shrink_lock.lock().unwrap();
+                                    eprintln!(
+                                        "[w{worker_id} #{n:<5}] AUTO-SHRINK chaos seed={seed} ops={ops} (max_attempts={AUTO_SHRINK_MAX_ATTEMPTS}, budget={}s)...",
+                                        AUTO_SHRINK_TIME_BUDGET.as_secs()
+                                    );
+                                    let (report, timed_out) = auto_shrink_chaos_bounded(
+                                        seed,
+                                        ops,
+                                        err_str,
+                                        AUTO_SHRINK_MAX_ATTEMPTS,
+                                        AUTO_SHRINK_TIME_BUDGET,
+                                    );
+                                    let shrunk = build_shrunk_report(&report);
+                                    if let Some(entry) = failures.lock().unwrap().get_mut(fail_idx) {
+                                        entry.report.shrunk = Some(shrunk);
+                                    }
+                                    let formatted = format_shrink_report(&report, ops, timed_out);
+                                    eprint!("{formatted}");
+                                    if let Some(ref log_path) = saved
+                                        && let Ok(mut f) =
+                                            OpenOptions::new().append(true).open(log_path)
+                                    {
+                                        let _ = f.write_all(formatted.as_bytes());
+                                    }
                                 }
-                            }
-                            if fail_fast {
-                                break;
+                                if fail_fast {
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-            });
+                })
+                .expect("spawn sim random worker thread");
         }
     });
 
