@@ -34,3 +34,4 @@ chaos 13947811701158746835 50 # Outbox drain must retry transient agent concurre
 chaos 14430570650942758631 50 # Post-bounce recovery oracle must distinguish live warm Idle persistent swarm sessions from dead/missing ACP sessions
 chaos 14322244997025178917 50 # Heal stale half-open remote stream before chaos UI swarm setup RPCs (chat.thread.create + bot.create)
 chaos 17441131338566973082 50 # Guard GitHub chaos fault arming against active net/stream faults and paused/archived projects (zero vacuous faults)
+chaos 3916877923910640221 50 # Guard offline AcpFaultChaos EOF arms, resolve open permission PendingActions pre-quiescence, and skip redundant app.state polls on deferred outbox retries

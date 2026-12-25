@@ -6756,6 +6756,122 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
             world.hit("chaos.project_archive_restore");
         }
 
+        // 5. Resolve any still-open permission `PendingAction`s via real `MultiHostClient`
+        //    `action.resolve` RPCs (zero `server_call` bypasses). In DST there is no autonomous
+        //    human operator to click Approve/Deny during `quiesce_natural`, so a thread left in
+        //    `WaitingPermission` would otherwise stay busy forever and keep any queued follow-up
+        //    `chat.send`/`chat.steer` retrying `is_transient_busy_error` until timeout.
+        let perm_hosts: Vec<(String, String)> = {
+            let mut hs = Vec::new();
+            if profile.desktop_local && world.server("local-server").is_some() {
+                hs.push(("local".to_owned(), "local-server".to_owned()));
+            }
+            for remote in &remotes {
+                if world.server(remote).is_some() {
+                    hs.push((remote.clone(), remote.clone()));
+                }
+            }
+            hs
+        };
+        let mut resolved_perm_ids: BTreeSet<String> = BTreeSet::new();
+        for round in 0..8usize {
+            let mut open_perms: Vec<(String, String, u64)> = Vec::new();
+            let mut has_active_acp = false;
+            for (client_hid, srv_name) in &perm_hosts {
+                // [B-ORACLE] Read-only snapshot inspection to locate open human permission prompts.
+                if let Some(srv) = world.server(srv_name)
+                    && let Ok(snap) = srv.snapshot()
+                {
+                    if snap
+                        .chat_threads
+                        .iter()
+                        .any(|t| t.active_acp_state.is_some_and(|s| s.is_active()))
+                    {
+                        has_active_acp = true;
+                    }
+                    for act in snap.pending_actions {
+                        if act.status.is_open()
+                            && act.kind == "permission"
+                            && !resolved_perm_ids.contains(&act.id)
+                        {
+                            open_perms.push((client_hid.clone(), act.id, act.created_at));
+                        }
+                    }
+                }
+            }
+            open_perms.sort_by(|a, b| {
+                (a.0.as_str(), a.2, a.1.as_str()).cmp(&(b.0.as_str(), b.2, b.1.as_str()))
+            });
+            let mut resolved_any = false;
+            for (idx, (client_hid, action_id, _)) in open_perms.into_iter().enumerate() {
+                let params = json!({
+                    "host_id": client_hid,
+                    "action_id": action_id,
+                    "resolution_request_key": format!("chaos-quiesce-perm-{seed}-{round}-{idx}"),
+                    "decision": "approve",
+                    "option_id": "allow_once",
+                    "choice": "approve",
+                });
+                let res = match world.client_call("action.resolve", params.clone(), None) {
+                    Ok(v) => Ok(v),
+                    Err(_) if client_hid != "local" => {
+                        let _ = world.wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
+                            Ok(host_is_connected(w, PRIMARY_CLIENT, &client_hid))
+                        });
+                        world.client_call("action.resolve", params, None)
+                    }
+                    Err(e) => Err(e),
+                };
+                if res.as_ref().is_ok_and(|v| v["offline_queued"] != true) {
+                    resolved_perm_ids.insert(action_id);
+                    resolved_any = true;
+                }
+            }
+            let has_queued_chat = world.client_names().into_iter().any(|cname| {
+                world.client_sync_items_on(&cname).iter().any(|item| {
+                    matches!(item.state, SyncItemState::Queued | SyncItemState::InFlight)
+                        && matches!(item.kind.as_str(), "Send Chat Message" | "Steer Chat Turn")
+                })
+            });
+            if !resolved_any && !has_queued_chat && !has_active_acp {
+                break;
+            }
+            // Allow resumed turns and any deferred outbox `chat.send`/`chat.steer` retries
+            // (backoff <= 2000ms) to either open a follow-up permission or settle cleanly.
+            let _ = world.wait_until(2_500, |w| {
+                let new_open_perm = perm_hosts.iter().any(|(_, srv_name)| {
+                    w.server(srv_name)
+                        .and_then(|s| s.snapshot().ok())
+                        .is_some_and(|snap| {
+                            snap.pending_actions.iter().any(|a| {
+                                a.status.is_open()
+                                    && a.kind == "permission"
+                                    && !resolved_perm_ids.contains(&a.id)
+                            })
+                        })
+                });
+                if new_open_perm {
+                    return Ok(true);
+                }
+                let still_queued_chat = w.client_names().into_iter().any(|cname| {
+                    w.client_sync_items_on(&cname).iter().any(|item| {
+                        matches!(item.state, SyncItemState::Queued | SyncItemState::InFlight)
+                            && matches!(item.kind.as_str(), "Send Chat Message" | "Steer Chat Turn")
+                    })
+                });
+                let still_active_acp = perm_hosts.iter().any(|(_, srv_name)| {
+                    w.server(srv_name)
+                        .and_then(|s| s.snapshot().ok())
+                        .is_some_and(|snap| {
+                            snap.chat_threads
+                                .iter()
+                                .any(|t| t.active_acp_state.is_some_and(|s| s.is_active()))
+                        })
+                });
+                Ok(!still_queued_chat && !still_active_acp)
+            });
+        }
+
         // Observe recovery before any forced polling or conflict resolution. The exact archive
         // race can require user action, just like a Conflict, and is handled separately below.
         world.hit("chaos.natural_quiesce_checked");

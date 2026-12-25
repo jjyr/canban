@@ -59,6 +59,7 @@ pub struct DrainReport {
     pub applied: usize,
     pub conflicts: usize,
     pub failed: usize,
+    pub deferred: usize,
     pub aborted_by_connection: bool,
 }
 
@@ -773,6 +774,7 @@ pub fn finish_step(
                             outbox.ops[pos].state = MutationState::Queued;
                             let _ = outbox.save();
                             blocked.insert(block_key);
+                            report.deferred += 1;
                             return FinishOutcome::Deferred;
                         }
                     }
@@ -821,6 +823,7 @@ pub fn finish_step(
                 outbox.ops[pos].retry_same_params = true;
                 let _ = outbox.save();
                 blocked.insert(block_key);
+                report.deferred += 1;
                 return FinishOutcome::Deferred;
             }
             outbox.ops[pos].state = MutationState::Failed { message: msg };

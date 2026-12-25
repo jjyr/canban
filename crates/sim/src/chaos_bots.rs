@@ -4041,6 +4041,18 @@ pub fn execute_bot_chaos_op(
                 }
                 2 => {
                     // Mid-stream EOF crash under chaos.
+                    // Guard against offline/unhealthy remote links or thread-blocked outboxes so we
+                    // never enqueue an orphaned scripted EOF turn + offline-queued `chat.send`.
+                    let thread_blocked_in_outbox = is_remote
+                        && world.client_sync_items().iter().any(|i| {
+                            i.host_id == host
+                                && canban_types::unqualified_entity_id(&i.card_id) == raw_tid
+                        });
+                    if is_remote
+                        && (!host_healthy_for_latency(world, &host) || thread_blocked_in_outbox)
+                    {
+                        return Ok(());
+                    }
                     acp.enqueue_turn(SimAcpScriptedTurn {
                         updates: vec![json!({
                             "sessionUpdate": "agent_message_chunk",
@@ -4066,6 +4078,16 @@ pub fn execute_bot_chaos_op(
                 }
                 3 => {
                     // Handshake EOF (`connect` or `initialize`) after context reset.
+                    let thread_blocked_in_outbox = is_remote
+                        && world.client_sync_items().iter().any(|i| {
+                            i.host_id == host
+                                && canban_types::unqualified_entity_id(&i.card_id) == raw_tid
+                        });
+                    if is_remote
+                        && (!host_healthy_for_latency(world, &host) || thread_blocked_in_outbox)
+                    {
+                        return Ok(());
+                    }
                     let fp_name = if tag.is_multiple_of(2) {
                         FP_ACP_EOF_ON_CONNECT
                     } else {
@@ -4106,6 +4128,19 @@ pub fn execute_bot_chaos_op(
                 }
                 _ => {
                     // EOF while waiting for permission approval under chaos.
+                    // Guard against offline/unhealthy remote links or thread-blocked outboxes so
+                    // `chat.send` does not queue offline while disarming `FP_ACP_EOF_WAITING_PERMISSION`
+                    // and leaving an orphaned `permission_request` turn in `SimAcpRuntime`.
+                    let thread_blocked_in_outbox = is_remote
+                        && world.client_sync_items().iter().any(|i| {
+                            i.host_id == host
+                                && canban_types::unqualified_entity_id(&i.card_id) == raw_tid
+                        });
+                    if is_remote
+                        && (!host_healthy_for_latency(world, &host) || thread_blocked_in_outbox)
+                    {
+                        return Ok(());
+                    }
                     // Arm BEFORE `chat.send` so fast local/remote turns never race past the check;
                     // disarm immediately if `chat.send` fails or queues offline.
                     acp.enqueue_turn(SimAcpScriptedTurn {

@@ -5746,6 +5746,7 @@ impl MultiHostClient {
                         let attempts = outbox.ops[pos].attempts;
                         let _ = outbox.save();
                         blocked.insert(block_key);
+                        report.deferred += 1;
                         DrainStepOutcome::DeferredTransient {
                             delay_ms: transient_storage_retry_delay_ms(attempts),
                             stop_pass: is_transient_storage,
@@ -6935,6 +6936,17 @@ async fn host_supervisor_task(
                                 pending = None;
                             }
                             continue;
+                        }
+                        if rep.deferred > 0 {
+                            let push_active = {
+                                let guard = rc.hosts.read().unwrap();
+                                guard.get(&host_id).is_some_and(|s| {
+                                    s.conn_gen == conn_gen && s.push_stream_active
+                                })
+                            };
+                            if push_active {
+                                continue;
+                            }
                         }
                     }
                     match rc
