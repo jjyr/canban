@@ -67,8 +67,14 @@ pub fn apply_composer_completion(
     prefix: char,
     value: &str,
 ) -> String {
-    let start = trigger.start_byte.min(text.len());
-    let end = trigger.end_byte.clamp(start, text.len());
+    let mut start = trigger.start_byte.min(text.len());
+    while start > 0 && !text.is_char_boundary(start) {
+        start -= 1;
+    }
+    let mut end = trigger.end_byte.clamp(start, text.len());
+    while end < text.len() && !text.is_char_boundary(end) {
+        end += 1;
+    }
     let after = &text[end..];
     let mut out = String::with_capacity(text.len() + value.len() + 2);
     out.push_str(&text[..start]);
