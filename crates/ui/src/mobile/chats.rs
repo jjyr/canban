@@ -5387,6 +5387,7 @@ fn thread_view_inner(
             };
             let list_before = rolled_over.then(|| list.clone());
             let mut needs_fallback = false;
+            let mut merged_from_cache = false;
             if rolled_over {
                 // `delta_log` evicted entries between `prev_seq + 1` and `log.front()`; merge
                 // monotonically from `ui.chats.threads[tid]` (updated inline by
@@ -5399,6 +5400,7 @@ fn thread_view_inner(
                 if let Some((initialized, cached_msgs)) = cached_entry {
                     if !cached_msgs.is_empty() {
                         chat_state::merge_chat_messages_monotonic(&mut list, cached_msgs, false);
+                        merged_from_cache = true;
                     }
                     if !initialized {
                         needs_fallback = true;
@@ -5407,31 +5409,39 @@ fn thread_view_inner(
                     needs_fallback = true;
                 }
             }
-            for patch in patches {
-                if matches!(
-                    patch,
-                    canban_types::ChatDeltaPatch::SessionTokenUsage { .. }
-                ) {
-                    continue;
-                }
-                if let canban_types::ChatDeltaPatch::FullMessage { message } = patch {
-                    if let Some(key) = message.client_request_key.as_deref() {
-                        list.retain(|m| {
-                            !(chat_state::is_placeholder_message(m)
-                                && m.client_request_key.as_deref() == Some(key))
-                        });
+            // When `rolled_over` already merged `ui.chats.threads[tid]`, skip replaying
+            // `patches`: `apply_chat_delta_event` already applied every delta up to
+            // `delta_seq` inline to `ui.chats.threads[tid]`, so re-applying surviving
+            // `AppendText`/`AppendThinking` patches would double-append chunks on an
+            // active `Streaming` message.
+            if !merged_from_cache {
+                for patch in patches {
+                    if matches!(
+                        patch,
+                        canban_types::ChatDeltaPatch::SessionTokenUsage { .. }
+                    ) {
+                        continue;
                     }
-                    if let Some(existing) = list.iter_mut().find(|m| m.id == message.id) {
-                        *existing = canban_sync::merge_chat_message_monotonic(existing, &message);
+                    if let canban_types::ChatDeltaPatch::FullMessage { message } = patch {
+                        if let Some(key) = message.client_request_key.as_deref() {
+                            list.retain(|m| {
+                                !(chat_state::is_placeholder_message(m)
+                                    && m.client_request_key.as_deref() == Some(key))
+                            });
+                        }
+                        if let Some(existing) = list.iter_mut().find(|m| m.id == message.id) {
+                            *existing =
+                                canban_sync::merge_chat_message_monotonic(existing, &message);
+                        } else {
+                            list.push(message);
+                        }
+                        chat_state::sort_chat_messages_preserving_order(&mut list);
                     } else {
-                        list.push(message);
-                    }
-                    chat_state::sort_chat_messages_preserving_order(&mut list);
-                } else {
-                    let (ok, _) =
-                        chat_state::apply_incremental_delta_to_messages(&mut list, &patch);
-                    if !ok {
-                        needs_fallback = true;
+                        let (ok, _) =
+                            chat_state::apply_incremental_delta_to_messages(&mut list, &patch);
+                        if !ok {
+                            needs_fallback = true;
+                        }
                     }
                 }
             }

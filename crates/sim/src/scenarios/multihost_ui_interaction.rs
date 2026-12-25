@@ -7351,6 +7351,73 @@ fn run_phase_10_stuck_writing_regressions(
     ms.pump_until(world, 10_000, true, |sess, _| {
         Ok(sess.mounted.text(&p10d_part1) && sess.mounted.text("Writing…"))
     })?;
+
+    // Test 10d-streaming (P0-2): `delta_log` 256-entry rollover DURING an active `Streaming` turn
+    // with surviving `AppendText` patches for the active thread MUST NOT double-append chunks.
+    let streaming_msg_id_10d = {
+        let tid = q_t10d.clone();
+        ms.read(move |ui, _| {
+            ui.chats.threads.with_untracked(|m| {
+                m.get(&tid).and_then(|st| {
+                    st.messages
+                        .iter()
+                        .find(|msg| msg.status == ChatMessageStatus::Streaming)
+                        .map(|msg| msg.id.clone())
+                })
+            })
+        })?
+        .context("Test 10d-streaming: active Streaming assistant message missing on Mobile")?
+    };
+    {
+        let noise_tid_stream = q_t10d_noise.clone();
+        let active_tid_stream = q_t10d.clone();
+        let active_msg_id = streaming_msg_id_10d.clone();
+        ms.act(move |ui, _| {
+            let mut batch_events = Vec::with_capacity(270);
+            for i in 0..250u64 {
+                let patch = serde_json::to_value(canban_types::ChatDeltaPatch::AppendText {
+                    message_id: format!("noise-stream-msg-{seed}"),
+                    part_index: 0,
+                    delta: format!("ns{i}"),
+                })
+                .expect("serialize streaming noise ChatDeltaPatch");
+                batch_events.push(BackendEvent::ChatDelta {
+                    host_id: "devpc".into(),
+                    thread_id: noise_tid_stream.clone(),
+                    patch: Some(patch),
+                    message: None,
+                });
+            }
+            for i in 0..20u64 {
+                let patch = serde_json::to_value(canban_types::ChatDeltaPatch::AppendText {
+                    message_id: active_msg_id.clone(),
+                    part_index: 0,
+                    delta: format!(" ROLLCHUNK-{i:02}-{seed}"),
+                })
+                .expect("serialize active streaming ChatDeltaPatch");
+                batch_events.push(BackendEvent::ChatDelta {
+                    host_id: "devpc".into(),
+                    thread_id: active_tid_stream.clone(),
+                    patch: Some(patch),
+                    message: None,
+                });
+            }
+            canban_ui::handle_backend_events(ui, batch_events);
+        })?;
+    }
+    let visible_texts_10d = ms.mounted.all_visible_texts();
+    for i in 0..20u64 {
+        let marker = format!("ROLLCHUNK-{i:02}-{seed}");
+        let occurrences: usize = visible_texts_10d
+            .iter()
+            .map(|t| t.matches(&marker).count())
+            .sum();
+        ensure!(
+            occurrences == 1,
+            "Test 10d-streaming P0-2 VIOLATION: Mobile delta_log rollover during active Streaming rendered marker '{marker}' {occurrences} times (expected exactly 1; double-append regression!)"
+        );
+    }
+
     world.wait_until(12_000, |w| {
         let list = w.server("devpc").unwrap().call(
             "chat.messages.list",
