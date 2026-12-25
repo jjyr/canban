@@ -109,16 +109,18 @@ fn mcp_trust_to_bot(trust: McpSourceTrust) -> SourceTrust {
 /// RPC parameters while keeping backward compatibility if a caller passes `card_id` / `card`.
 fn normalize_task_id_params(mut params: Value, map_task_number: bool) -> Value {
     if let Some(obj) = params.as_object_mut() {
-        if !obj.contains_key("card_id")
-            && let Some(task_id) = obj.remove("task_id")
-        {
+        let has_card_id = obj
+            .get("card_id")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !has_card_id && let Some(task_id) = obj.remove("task_id") {
             obj.insert("card_id".to_owned(), task_id);
         }
-        if map_task_number
-            && !obj.contains_key("card")
-            && let Some(task_num) = obj.remove("task")
-        {
-            obj.insert("card".to_owned(), task_num);
+        if map_task_number {
+            let has_card_num = obj.get("card").is_some_and(|v| !v.is_null());
+            if !has_card_num && let Some(task_num) = obj.remove("task") {
+                obj.insert("card".to_owned(), task_num);
+            }
         }
     }
     params
@@ -367,7 +369,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 },
                 "required": ["outcome"]
             }),
-            high_risk_write: false,
+            high_risk_write: true,
             annotations: non_readonly_safe_annotations.clone(),
         },
         // --- kanban ---
@@ -462,7 +464,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 },
                 "required": ["outcome"]
             }),
-            high_risk_write: false,
+            high_risk_write: true,
             annotations: non_readonly_safe_annotations.clone(),
         },
         // --- git ---
@@ -2212,6 +2214,14 @@ impl AppServer {
             .get("tool")
             .and_then(Value::as_str)
             .context("mcp_approval action missing tool name")?;
+        // Normalize legacy pre-upgrade tool names persisted in in-flight PendingActions.
+        let normalized_tool_name = match tool_name {
+            "canban_dispatch_card" => "canban_create_task",
+            "canban_update_card" => "canban_update_task",
+            "canban_get_card" => "canban_get_task",
+            "canban_list_cards" => "canban_list_tasks",
+            other => other,
+        };
         let arguments = action
             .payload
             .get("arguments")
@@ -2225,7 +2235,7 @@ impl AppServer {
                 .context("mcp_approval action missing claims")?,
         )?;
         let executor = AppMcpExecutor { server: self };
-        let res = executor.execute_tool_inner(tool_name, arguments, &claims, true)?;
+        let res = executor.execute_tool_inner(normalized_tool_name, arguments, &claims, true)?;
         Ok(Some(serde_json::to_value(res)?))
     }
 

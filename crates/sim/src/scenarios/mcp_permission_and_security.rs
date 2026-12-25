@@ -665,6 +665,16 @@ pub fn run(seed: u64) -> Result<u64> {
                 "canban_workflow_apply",
                 json!({ "yaml": "schema: 14\nid: evil\n" }),
             ),
+            (
+                13,
+                "canban_report_outcome",
+                json!({ "task_id": "nonexistent-card", "outcome": "completed" }),
+            ),
+            (
+                14,
+                "canban_batch_report",
+                json!({ "batch_id": "nonexistent-batch", "outcome": "completed" }),
+            ),
         ] {
             let resp = srv
                 .mcp_call_in_process(&untrusted_token, tool_call_req(req_id, tool_name, args))
