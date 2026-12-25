@@ -115,8 +115,17 @@ fn chat_thread_matches(
         && candidate_id == canban_types::qualify_host_id(host, thread_id)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WriteStamp {
+    host: String,
+    epoch: u64,
+    host_synced_at: Option<u64>,
+}
+
 #[derive(Default, Debug)]
 pub struct CommittedWrites {
+    write_epoch: u64,
+    last_observed_host_sync: BTreeMap<String, u64>,
     cards: BTreeMap<String, Card>,
     card_revisions: BTreeMap<String, u64>,
     removed_cards: BTreeSet<String>,
@@ -126,17 +135,16 @@ pub struct CommittedWrites {
     schedule_states: BTreeMap<String, ScheduleState>,
     deleted_schedules: BTreeSet<(String, String, String)>,
     terminals: BTreeMap<String, (TerminalEntry, String)>,
-    terminal_renames: BTreeMap<String, Option<String>>,
+    terminal_renames: BTreeMap<String, (Option<String>, WriteStamp)>,
     terminal_hints: BTreeMap<String, TerminalContext>,
     last_terminal_contexts: BTreeMap<String, TerminalContext>,
     review_drafts: BTreeMap<String, (Option<ReviewDraft>, u64)>,
     worktrees: BTreeMap<String, (ManagedWorktree, String)>,
     removed_worktrees: BTreeSet<String>,
     configuration_sessions: BTreeMap<String, ConfigurationSession>,
-    projects: BTreeMap<String, Project>,
-    env_updates: BTreeMap<String, (BTreeMap<String, EnvEntryMeta>, u64)>,
-    env_gen: u64,
-    chat_threads: BTreeMap<String, (ChatThreadSummary, String)>,
+    projects: BTreeMap<String, (Project, WriteStamp)>,
+    env_updates: BTreeMap<String, (BTreeMap<String, EnvEntryMeta>, WriteStamp)>,
+    chat_threads: BTreeMap<String, (ChatThreadSummary, WriteStamp)>,
     deleted_chat_threads: BTreeSet<String>,
     chat_read_cursors: BTreeMap<String, u64>,
     chat_activity: BTreeMap<(String, String), ChatActivityReceipt>,
@@ -151,7 +159,7 @@ pub struct CommittedWrites {
     channel_bindings: BTreeMap<String, (ChannelBinding, String)>,
     deleted_channel_bindings: BTreeSet<String>,
     channel_pairings: BTreeMap<String, PairingRequest>,
-    default_acp_agent: Option<String>,
+    default_acp_agent: Option<(String, WriteStamp)>,
 }
 
 fn event_revision(event: &Event) -> u64 {
@@ -185,6 +193,67 @@ fn live_terminal_binding(t: &TerminalEntry) -> Option<(&str, &str)> {
 }
 
 impl CommittedWrites {
+    /// Monotonic counter incremented whenever an equality-reconciled receipt is recorded.
+    /// Callers starting an authoritative snapshot fetch capture `write_epoch()` beforehand
+    /// and pass it into [`Self::reconcile_at`] so receipts causally preceding the fetch
+    /// reconcile cleanly even under concurrent multi-client edits or deletions.
+    pub fn write_epoch(&self) -> u64 {
+        self.write_epoch
+    }
+
+    fn alloc_write_stamp(&mut self, host: &str) -> WriteStamp {
+        let epoch = self.write_epoch;
+        self.write_epoch = self.write_epoch.saturating_add(1);
+        let effective_host = if host.is_empty() { "local" } else { host };
+        let host_synced_at = self.last_observed_host_sync.get(effective_host).copied();
+        WriteStamp {
+            host: host.to_owned(),
+            epoch,
+            host_synced_at,
+        }
+    }
+
+    fn record_observed_host_syncs(&mut self, snapshot: &Snapshot) {
+        for (hid, summary) in &snapshot.host_summaries {
+            if let Some(ts) = summary.last_synced_at {
+                self.last_observed_host_sync
+                    .entry(hid.clone())
+                    .and_modify(|cur| *cur = (*cur).max(ts))
+                    .or_insert(ts);
+            }
+        }
+    }
+
+    fn stamp_causally_covered(
+        stamp: &WriteStamp,
+        snapshot: &Snapshot,
+        fetch_started_write_epoch: Option<u64>,
+    ) -> bool {
+        let Some(fetch_epoch) = fetch_started_write_epoch else {
+            return false;
+        };
+        if stamp.epoch >= fetch_epoch {
+            return false;
+        }
+        let effective_host = if stamp.host.is_empty() {
+            "local"
+        } else {
+            stamp.host.as_str()
+        };
+        if let Some(summary) = snapshot.host_summaries.get(effective_host) {
+            if !summary.connection.is_connected() {
+                return false;
+            }
+            if !summary.is_local
+                && let Some(prev_sync) = stamp.host_synced_at
+                && summary.last_synced_at.is_some_and(|cur| cur <= prev_sync)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn record_terminal_hint(&mut self, hint: TerminalContext) {
         self.terminal_hints.insert(hint.terminal_id.clone(), hint);
     }
@@ -215,6 +284,14 @@ impl CommittedWrites {
 
     pub fn pending_terminal_count(&self) -> usize {
         self.terminals.len()
+    }
+
+    pub fn pending_terminal_rename_count(&self) -> usize {
+        self.terminal_renames.len()
+    }
+
+    pub fn pending_default_acp_agent(&self) -> Option<&str> {
+        self.default_acp_agent.as_ref().map(|(a, _)| a.as_str())
     }
 
     pub fn pending_terminal_hint_count(&self) -> usize {
@@ -359,8 +436,8 @@ impl CommittedWrites {
 
     fn record_chat_thread(&mut self, thread: ChatThreadSummary, host: &str) {
         self.deleted_chat_threads.remove(&thread.id);
-        self.chat_threads
-            .insert(thread.id.clone(), (thread, host.to_owned()));
+        let stamp = self.alloc_write_stamp(host);
+        self.chat_threads.insert(thread.id.clone(), (thread, stamp));
     }
 
     fn record_bot(&mut self, bot: Bot, host: &str) {
@@ -475,7 +552,9 @@ impl CommittedWrites {
             }
             "terminal.rename" => {
                 if let Ok(terminal) = serde_json::from_value::<TerminalEntry>(reply.clone()) {
-                    self.terminal_renames.insert(terminal.id, terminal.name);
+                    let stamp = self.alloc_write_stamp(host);
+                    self.terminal_renames
+                        .insert(terminal.id, (terminal.name, stamp));
                 }
             }
             "agent.open" => {
@@ -716,7 +795,8 @@ impl CommittedWrites {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    self.default_acp_agent = Some(agent.to_owned());
+                    let stamp = self.alloc_write_stamp(host);
+                    self.default_acp_agent = Some((agent.to_owned(), stamp));
                 }
             }
             "channel.account.create" | "channel.account.update" | "channel.account.test" => {
@@ -822,14 +902,15 @@ impl CommittedWrites {
                         snap_key.to_owned()
                     };
                     if !key.is_empty() {
-                        self.env_gen = self.env_gen.saturating_add(1);
-                        self.env_updates.insert(key, (meta, self.env_gen));
+                        let stamp = self.alloc_write_stamp(host);
+                        self.env_updates.insert(key, (meta, stamp));
                     }
                 }
             }
             "project.agents" => {
                 if let Ok(project) = serde_json::from_value::<Project>(reply.clone()) {
-                    self.projects.insert(project.id.clone(), project);
+                    let stamp = self.alloc_write_stamp(host);
+                    self.projects.insert(project.id.clone(), (project, stamp));
                 }
             }
             "notifications.read_all" => {}
@@ -867,7 +948,7 @@ impl CommittedWrites {
                 .entity_hosts
                 .insert(terminal.id.clone(), host.clone());
         }
-        for (tid, name) in &self.terminal_renames {
+        for (tid, (name, _)) in &self.terminal_renames {
             if let Some(existing) = snapshot.terminals.iter_mut().find(|t| &t.id == tid) {
                 existing.name = name.clone();
             }
@@ -981,7 +1062,7 @@ impl CommittedWrites {
                 snapshot.configuration_sessions.push(session.clone());
             }
         }
-        for project in self.projects.values() {
+        for (project, _) in self.projects.values() {
             if let Some(existing) = snapshot.projects.iter_mut().find(|p| p.id == project.id) {
                 *existing = project.clone();
             }
@@ -1009,7 +1090,7 @@ impl CommittedWrites {
                 .chat_threads
                 .retain(|t| !self.deleted_chat_threads.contains(&t.id));
         }
-        for (thread, host) in self.chat_threads.values() {
+        for (thread, stamp) in self.chat_threads.values() {
             if let Some(existing) = snapshot.chat_threads.iter_mut().find(|t| t.id == thread.id) {
                 existing.title = thread.title.clone();
                 existing.archived = thread.archived;
@@ -1027,10 +1108,10 @@ impl CommittedWrites {
             } else {
                 snapshot.chat_threads.push(thread.clone());
             }
-            if !host.is_empty() {
+            if !stamp.host.is_empty() {
                 snapshot
                     .entity_hosts
-                    .insert(thread.id.clone(), host.clone());
+                    .insert(thread.id.clone(), stamp.host.clone());
             }
         }
         for (tid, &seq) in &self.chat_read_cursors {
@@ -1195,7 +1276,7 @@ impl CommittedWrites {
                 *existing = pairing.clone();
             }
         }
-        if let Some(agent) = &self.default_acp_agent {
+        if let Some((agent, _)) = &self.default_acp_agent {
             snapshot.default_acp_agent = Some(agent.clone());
         }
     }
@@ -1203,6 +1284,16 @@ impl CommittedWrites {
     /// Reconcile only terminal and terminal-context receipts for a lightweight
     /// `runtime.state` refresh, leaving durable card/draft/project receipts intact.
     pub fn reconcile_runtime(&mut self, snapshot: &mut Snapshot) {
+        self.reconcile_runtime_at(snapshot, None);
+    }
+
+    /// Causality-aware variant of [`Self::reconcile_runtime`].
+    pub fn reconcile_runtime_at(
+        &mut self,
+        snapshot: &mut Snapshot,
+        fetch_started_write_epoch: Option<u64>,
+    ) {
+        self.record_observed_host_syncs(snapshot);
         self.record_observed_terminal_contexts(snapshot);
         self.terminal_hints.retain(|id, hint| {
             (hint_applies(snapshot, hint) || self.terminals.contains_key(id))
@@ -1217,11 +1308,12 @@ impl CommittedWrites {
                 Some(snap) => terminal_is_newer(terminal, snap),
             }
         });
-        self.terminal_renames.retain(|id, name| {
-            snapshot
-                .terminals
-                .iter()
-                .any(|t| &t.id == id && &t.name != name)
+        self.terminal_renames.retain(|id, (name, stamp)| {
+            !Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch)
+                && snapshot
+                    .terminals
+                    .iter()
+                    .any(|t| &t.id == id && &t.name != name)
         });
         for (terminal, host) in self.terminals.values() {
             if let Some(existing) = snapshot.terminals.iter_mut().find(|t| t.id == terminal.id) {
@@ -1235,7 +1327,7 @@ impl CommittedWrites {
                 .entity_hosts
                 .insert(terminal.id.clone(), host.clone());
         }
-        for (tid, name) in &self.terminal_renames {
+        for (tid, (name, _)) in &self.terminal_renames {
             if let Some(existing) = snapshot.terminals.iter_mut().find(|t| &t.id == tid) {
                 existing.name = name.clone();
             }
@@ -1262,6 +1354,21 @@ impl CommittedWrites {
     /// Drop a receipt only after the authoritative snapshot includes it. A
     /// newer Card revision or edited/deleted comment must always win.
     pub fn reconcile(&mut self, snapshot: &mut Snapshot) {
+        self.reconcile_at(snapshot, None);
+    }
+
+    /// Causality-aware reconciliation: when `fetch_started_write_epoch` is `Some(epoch)`
+    /// (captured before the authoritative snapshot fetch began), equality-reconciled
+    /// receipts with `stamp.epoch < epoch` are causally guaranteed to be included in the
+    /// server snapshot and are dropped even if another client concurrently modified or
+    /// deleted the entity. Receipts recorded at or after `epoch` are retained to preserve
+    /// mid-RTT read-your-writes.
+    pub fn reconcile_at(
+        &mut self,
+        snapshot: &mut Snapshot,
+        fetch_started_write_epoch: Option<u64>,
+    ) {
+        self.record_observed_host_syncs(snapshot);
         self.record_observed_terminal_contexts(snapshot);
         self.terminal_hints.retain(|id, hint| {
             (hint_applies(snapshot, hint) || self.terminals.contains_key(id))
@@ -1276,11 +1383,12 @@ impl CommittedWrites {
                 Some(snap) => terminal_is_newer(terminal, snap),
             }
         });
-        self.terminal_renames.retain(|id, name| {
-            snapshot
-                .terminals
-                .iter()
-                .any(|t| &t.id == id && &t.name != name)
+        self.terminal_renames.retain(|id, (name, stamp)| {
+            !Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch)
+                && snapshot
+                    .terminals
+                    .iter()
+                    .any(|t| &t.id == id && &t.name != name)
         });
         self.cards.retain(|id, card| {
             !snapshot
@@ -1340,9 +1448,14 @@ impl CommittedWrites {
                 .iter()
                 .any(|s| &s.id == id && s.generation >= session.generation)
         });
-        self.projects
-            .retain(|id, proj| snapshot.projects.iter().any(|p| &p.id == id && p != proj));
-        self.env_updates.retain(|key, (meta, _)| {
+        self.projects.retain(|id, (proj, stamp)| {
+            !Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch)
+                && snapshot.projects.iter().any(|p| &p.id == id && p != proj)
+        });
+        self.env_updates.retain(|key, (meta, stamp)| {
+            if Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch) {
+                return false;
+            }
             if key == "global" {
                 snapshot.global_env != *meta
             } else if meta.is_empty() {
@@ -1351,17 +1464,18 @@ impl CommittedWrites {
                 snapshot.scoped_env.get(key) != Some(meta)
             }
         });
-        self.chat_threads.retain(|id, (saved, _)| {
-            !snapshot.chat_threads.iter().any(|t| {
-                &t.id == id
-                    && t.title == saved.title
-                    && t.pinned == saved.pinned
-                    && t.archived == saved.archived
-                    && t.acp_agent == saved.acp_agent
-                    && t.acp_model == saved.acp_model
-                    && t.reasoning_effort == saved.reasoning_effort
-                    && t.orchestrator == saved.orchestrator
-            })
+        self.chat_threads.retain(|id, (saved, stamp)| {
+            !Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch)
+                && !snapshot.chat_threads.iter().any(|t| {
+                    &t.id == id
+                        && t.title == saved.title
+                        && t.pinned == saved.pinned
+                        && t.archived == saved.archived
+                        && t.acp_agent == saved.acp_agent
+                        && t.acp_model == saved.acp_model
+                        && t.reasoning_effort == saved.reasoning_effort
+                        && t.orchestrator == saved.orchestrator
+                })
         });
         self.deleted_chat_threads
             .retain(|id| snapshot.chat_threads.iter().any(|t| &t.id == id));
@@ -1372,10 +1486,27 @@ impl CommittedWrites {
                 .any(|t| &t.id == id && t.last_read_sequence < *seq)
         });
         self.chat_activity.retain(|(tid, host), receipt| {
-            snapshot.chat_threads.iter().any(|t| {
-                chat_thread_matches(snapshot, tid, host, &t.id)
-                    && t.last_sequence < receipt.last_sequence
-            })
+            if let Some(snap_thread) = snapshot
+                .chat_threads
+                .iter()
+                .find(|t| chat_thread_matches(snapshot, tid, host, &t.id))
+            {
+                snap_thread.last_sequence < receipt.last_sequence
+            } else {
+                self.chat_threads.iter().any(|(cand_id, (saved, stamp))| {
+                    let matched = if cand_id == tid {
+                        host.is_empty()
+                            || stamp.host == *host
+                            || (stamp.host.is_empty() && snapshot.host_of(cand_id) == host)
+                    } else {
+                        !host.is_empty()
+                            && host != "local"
+                            && canban_types::split_qualified_host_id(tid).is_none()
+                            && *cand_id == canban_types::qualify_host_id(host, tid)
+                    };
+                    matched && saved.last_sequence < receipt.last_sequence
+                })
+            }
         });
         self.chat_cancelled_turns.retain(|(tid, host)| {
             let matched_ids: Vec<&str> = snapshot
@@ -1436,8 +1567,9 @@ impl CommittedWrites {
                 .iter()
                 .any(|p| &p.id == id && p.status == PairingStatus::Pending)
         });
-        if let Some(agent) = &self.default_acp_agent
-            && snapshot.default_acp_agent.as_deref() == Some(agent.as_str())
+        if let Some((agent, stamp)) = &self.default_acp_agent
+            && (Self::stamp_causally_covered(stamp, snapshot, fetch_started_write_epoch)
+                || snapshot.default_acp_agent.as_deref() == Some(agent.as_str()))
         {
             self.default_acp_agent = None;
         }

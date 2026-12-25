@@ -542,15 +542,31 @@ impl Ui {
     /// Apply a server snapshot without losing writes acknowledged since it was
     /// read (including remote hosts whose cached state has not caught up yet),
     /// while preserving any active t=0ms in-flight optimistic projections.
-    pub fn accept_snapshot(self, mut snapshot: Snapshot) {
+    pub fn accept_snapshot(self, snapshot: Snapshot) {
+        self.accept_snapshot_at(snapshot, None);
+    }
+
+    /// Causality-aware variant of [`Self::accept_snapshot`] taking the
+    /// `CommittedWrites::write_epoch` captured before the snapshot fetch started.
+    pub fn accept_snapshot_at(
+        self,
+        mut snapshot: Snapshot,
+        fetch_started_write_epoch: Option<u64>,
+    ) {
         if self
             .committed_writes
-            .try_with(|writes| writes.reconcile(&mut snapshot))
+            .try_with(|writes| writes.reconcile_at(&mut snapshot, fetch_started_write_epoch))
             .is_some()
         {
             let projected = self.commit_base_and_overlay(snapshot);
             self.snapshot.try_set(projected);
         }
+    }
+
+    pub fn committed_write_epoch(self) -> u64 {
+        self.committed_writes
+            .try_with(|writes| writes.write_epoch())
+            .unwrap_or(0)
     }
 
     pub(crate) fn commit_base_and_overlay(self, mut snapshot: Snapshot) -> Snapshot {
@@ -703,7 +719,11 @@ impl Ui {
         }
     }
 
-    pub(crate) fn accept_runtime_state(self, runtime: RuntimeState) -> bool {
+    pub(crate) fn accept_runtime_state_at(
+        self,
+        runtime: RuntimeState,
+        fetch_started_write_epoch: Option<u64>,
+    ) -> bool {
         let current = self
             .base_snapshot
             .try_with(|b| b.clone())
@@ -713,7 +733,13 @@ impl Ui {
         let Some(next_base) = self
             .committed_writes
             .try_with(|writes| {
-                apply_runtime_state_to_snapshot_at(&current, runtime, writes, now_ms)
+                apply_runtime_state_to_snapshot_with_epoch(
+                    &current,
+                    runtime,
+                    writes,
+                    now_ms,
+                    fetch_started_write_epoch,
+                )
             })
             .flatten()
         else {
@@ -2520,13 +2546,23 @@ pub fn apply_runtime_state_to_snapshot_at(
     writes: &mut submission::CommittedWrites,
     now_ms: u64,
 ) -> Option<Snapshot> {
+    apply_runtime_state_to_snapshot_with_epoch(current, runtime, writes, now_ms, None)
+}
+
+fn apply_runtime_state_to_snapshot_with_epoch(
+    current: &Snapshot,
+    runtime: RuntimeState,
+    writes: &mut submission::CommittedWrites,
+    now_ms: u64,
+    fetch_started_write_epoch: Option<u64>,
+) -> Option<Snapshot> {
     let mut next = current.clone();
     if runtime_references_unknown_entity(&next, &runtime) {
         return None;
     }
     next.apply_runtime_state(runtime);
     canban_notifications::reconcile_runtime_reminders_at(&mut next, now_ms);
-    writes.reconcile_runtime(&mut next);
+    writes.reconcile_runtime_at(&mut next, fetch_started_write_epoch);
     Some(next)
 }
 
@@ -2644,6 +2680,7 @@ pub fn refresh(ui: Ui) {
     ui.refreshing.set(true);
     ui.refresh_pending.set(RefreshPending::None);
     let epoch = ui.snapshot_epoch.get_untracked();
+    let fetch_write_epoch = ui.committed_write_epoch();
     let restore_project = ui.project.get_untracked().is_empty();
     let cfg_host = ui.effective_config_host();
     ui.spawn(async move {
@@ -2705,7 +2742,7 @@ pub fn refresh(ui: Ui) {
                 crate::backend::commit_snapshot_hash(snapshot.state_hash.clone());
                 let _span = canban_profiler::Span::new("ui.apply");
                 ui.committed_writes
-                    .with(|writes| writes.reconcile(&mut snapshot));
+                    .with(|writes| writes.reconcile_at(&mut snapshot, Some(fetch_write_epoch)));
                 let snapshot = ui.commit_base_and_overlay(snapshot);
                 if ui.notification_resync.replace(false) {
                     ui.notification_delivery
@@ -2845,6 +2882,7 @@ pub fn refresh_runtime(ui: Ui) {
     ui.refreshing.set(true);
     ui.refresh_pending.set(RefreshPending::None);
     let epoch = ui.snapshot_epoch.get_untracked();
+    let fetch_write_epoch = ui.committed_write_epoch();
     ui.spawn(async move {
         let result: Result<anyhow::Result<Option<RuntimeState>>, &'static str> =
             Ok(ui.merged_runtime_state_async().await);
@@ -2860,7 +2898,7 @@ pub fn refresh_runtime(ui: Ui) {
         match result {
             Ok(Ok(Some(runtime))) => {
                 on_refresh_recovered(ui);
-                if !ui.accept_runtime_state(runtime) {
+                if !ui.accept_runtime_state_at(runtime, Some(fetch_write_epoch)) {
                     ui.refresh_pending.set(RefreshPending::Full);
                 }
             }
@@ -3081,30 +3119,40 @@ fn dispatch_complete_inner(
     let has_snapshot_fetcher = ui.has_snapshot_fetcher();
     ui.spawn(async move {
         let mut lock_guard = lock_guard;
-        type DispatchOutcome =
-            Result<anyhow::Result<(Value, Option<(Snapshot, Config)>, bool, bool)>, &'static str>;
+        type DispatchOutcome = Result<
+            anyhow::Result<(Value, Option<(Snapshot, Config)>, bool, bool, Option<u64>)>,
+            &'static str,
+        >;
         let result: DispatchOutcome = if let Some(rpc) = rpc_dispatcher {
             let params = crate::with_ui_projection(method, params);
             Ok(async {
                 let value = (rpc.dispatch)(method, params, active_project).await?;
-                let (refreshed, refresh_failed, refresh_transient) =
+                let (refreshed, refresh_failed, refresh_transient, fetch_write_epoch) =
                     if skip_snapshot || !has_snapshot_fetcher {
-                        (None, false, false)
+                        (None, false, false, None)
                     } else {
+                        let fetch_write_epoch = ui.committed_write_epoch();
                         match ui.fetch_merged_snapshot_if_changed().await {
                             Ok(Some(snapshot)) => (
                                 Some((snapshot, ui.config_for_host(&cfg_host))),
                                 false,
                                 false,
+                                Some(fetch_write_epoch),
                             ),
-                            Ok(None) => (None, false, false),
+                            Ok(None) => (None, false, false, None),
                             Err(e) => {
                                 let msg = format!("{e:#}");
-                                (None, true, is_transient_connectivity_error(&msg))
+                                (None, true, is_transient_connectivity_error(&msg), None)
                             }
                         }
                     };
-                Ok::<_, anyhow::Error>((value, refreshed, refresh_failed, refresh_transient))
+                Ok::<_, anyhow::Error>((
+                    value,
+                    refreshed,
+                    refresh_failed,
+                    refresh_transient,
+                    fetch_write_epoch,
+                ))
             }
             .await)
         } else {
@@ -3113,36 +3161,45 @@ fn dispatch_complete_inner(
                     .call_routed_async(method, params, Some(active_project.as_str()))
                     .await?;
                 let optimistic_online = value["optimistic_online"] == true;
-                let (refreshed, refresh_failed, refresh_transient) = if skip_snapshot {
-                    (None, false, false)
-                } else if optimistic_online {
-                    #[cfg(target_arch = "wasm32")]
-                    let projected = crate::backend_web::projected_snapshot()
-                        .map(|snapshot| (snapshot, ui.config_for_host(&cfg_host)));
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let projected = None;
-                    (projected, false, false)
-                } else {
-                    match ui.fetch_merged_snapshot_if_changed().await {
-                        Ok(Some(snapshot)) => (
-                            Some((snapshot, ui.config_for_host(&cfg_host))),
-                            false,
-                            false,
-                        ),
-                        Ok(None) => (None, false, false),
-                        Err(e) => {
-                            let msg = format!("{e:#}");
-                            (None, true, is_transient_connectivity_error(&msg))
+                let (refreshed, refresh_failed, refresh_transient, fetch_write_epoch) =
+                    if skip_snapshot {
+                        (None, false, false, None)
+                    } else if optimistic_online {
+                        #[cfg(target_arch = "wasm32")]
+                        let projected = crate::backend_web::projected_snapshot()
+                            .map(|snapshot| (snapshot, ui.config_for_host(&cfg_host)));
+                        #[cfg(not(target_arch = "wasm32"))]
+                        let projected = None;
+                        (projected, false, false, None)
+                    } else {
+                        let fetch_write_epoch = ui.committed_write_epoch();
+                        match ui.fetch_merged_snapshot_if_changed().await {
+                            Ok(Some(snapshot)) => (
+                                Some((snapshot, ui.config_for_host(&cfg_host))),
+                                false,
+                                false,
+                                Some(fetch_write_epoch),
+                            ),
+                            Ok(None) => (None, false, false, None),
+                            Err(e) => {
+                                let msg = format!("{e:#}");
+                                (None, true, is_transient_connectivity_error(&msg), None)
+                            }
                         }
-                    }
-                };
-                Ok::<_, anyhow::Error>((value, refreshed, refresh_failed, refresh_transient))
+                    };
+                Ok::<_, anyhow::Error>((
+                    value,
+                    refreshed,
+                    refresh_failed,
+                    refresh_transient,
+                    fetch_write_epoch,
+                ))
             }
             .await)
         };
         lock_guard.release();
         match result {
-            Ok(Ok((value, refreshed, refresh_failed, refresh_transient))) => {
+            Ok(Ok((value, refreshed, refresh_failed, refresh_transient, fetch_write_epoch))) => {
                 if refresh_transient {
                     let _ = ui.refresh_needs_recovery.try_with(|slot| *slot = true);
                 }
@@ -3198,7 +3255,7 @@ fn dispatch_complete_inner(
                     } else if let Some((mut snapshot, config)) = refreshed.filter(|_| !stale) {
                         crate::backend::commit_snapshot_hash(snapshot.state_hash.clone());
                         ui.committed_writes
-                            .with(|writes| writes.reconcile(&mut snapshot));
+                            .with(|writes| writes.reconcile_at(&mut snapshot, fetch_write_epoch));
                         let snapshot = ui.commit_base_and_overlay(snapshot);
                         let summaries = ui.resolved_host_summaries(&snapshot);
                         if !summaries.is_empty() {

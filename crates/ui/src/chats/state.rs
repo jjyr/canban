@@ -7246,7 +7246,8 @@ pub fn snapshot_active_suppressed_by_settled(
 }
 
 /// Clears `ui.chats.settled_turns` entries once `snapshot` has caught up (either no longer active
-/// or advanced past the settled turn's sequence into a newer turn).
+/// or advanced past the settled turn's sequence into a newer turn), or when the thread has been
+/// deleted from `snapshot.chat_threads` and is no longer active.
 pub(crate) fn reconcile_settled_turns_with_snapshot(ui: Ui, snapshot: &Snapshot) {
     let Some(mut map) = ui.chats.settled_turns.try_get() else {
         return;
@@ -7256,12 +7257,11 @@ pub(crate) fn reconcile_settled_turns_with_snapshot(ui: Ui, snapshot: &Snapshot)
     }
     let before = map.len();
     map.retain(|tid, marker| {
-        let snap_last_seq = snapshot
-            .chat_threads
-            .iter()
-            .find(|t| t.id == *tid)
-            .map_or(0, |t| t.last_sequence);
         let snap_active = thread_is_streaming(snapshot, tid, &[]);
+        let Some(thread) = snapshot.chat_threads.iter().find(|t| t.id == *tid) else {
+            return snap_active;
+        };
+        let snap_last_seq = thread.last_sequence;
         if marker.sequence == 0 {
             snap_active
         } else if snap_last_seq < marker.sequence {

@@ -6392,6 +6392,7 @@ pub fn run(seed: u64) -> Result<u64> {
         conversation_create_multihost_feedback_and_concurrency(world, now_ms, seed)?;
         mobile_conversation_create_feedback_and_concurrency(world, now_ms, seed)?;
         transient_refresh_and_mutation_decoupling_regressions(world, now_ms, seed)?;
+        committed_writes_and_settled_turns_reconcile_regressions(world, now_ms, seed)?;
         InvariantOracle::default().check_quiescent_invariants(world)?;
         Ok(super::finalize_digest(world))
     })
@@ -6702,5 +6703,554 @@ fn transient_refresh_and_mutation_decoupling_regressions(
     );
 
     world.hit("ui_perf_async.transient_refresh_and_mutation_decoupled");
+    Ok(())
+}
+
+fn committed_writes_and_settled_turns_reconcile_regressions(
+    world: &mut SimWorld,
+    now_ms: u64,
+    seed: u64,
+) -> Result<()> {
+    use canban_types::{AcpSessionRecord, AcpSessionState, EnvEntryMeta, ProjectAgentOverride};
+    use canban_ui::{chats::state::SettledTurnMarker, presenter};
+    use std::collections::BTreeMap;
+
+    let make_thread = |id: &str, title: &str, last_seq: u64| ChatThreadSummary {
+        id: id.into(),
+        owner: ThreadOwner::Resource(ResourceRef::new(
+            "conversation",
+            format!("conv-{id}"),
+            Some("proj-1".into()),
+        )),
+        scope_id: Some("proj-1".into()),
+        bot_id: None,
+        title: title.into(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: now_ms,
+        last_sequence: last_seq,
+        last_read_sequence: last_seq,
+        unread_count: 0,
+        has_unread_error: false,
+        last_error: None,
+        last_preview: None,
+        archived: false,
+        active_acp_state: None,
+        active_orchestration: None,
+        external_channel: None,
+        created_at: now_ms,
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. Direct `CommittedWrites::reconcile_at` across all 5 equality-reconciled
+    //    maps + `chat_activity` on brand-new threads + remote-host cache safety.
+    // -------------------------------------------------------------------------
+    let mut base_snap = build_fixture(1, now_ms);
+    base_snap.default_acp_agent = Some("default-orig".into());
+    base_snap.chat_threads = vec![
+        make_thread("t-rename", "Original Title", 2),
+        make_thread("t-delete", "Original Delete", 2),
+    ];
+
+    let mut cw = CommittedWrites::default();
+    let pre_epoch = cw.write_epoch();
+
+    // Client A records updates across all 5 equality-reconciled maps + brand-new thread & message.
+    let mut thread_a = make_thread("t-rename", "Title A", 2);
+    thread_a.pinned = true;
+    cw.record(
+        "chat.thread.update",
+        &json!({ "thread": thread_a }),
+        "local",
+    );
+
+    let thread_del_a = make_thread("t-delete", "ToDelete A", 2);
+    cw.record(
+        "chat.thread.update",
+        &json!({ "thread": thread_del_a }),
+        "local",
+    );
+
+    let thread_new = make_thread("t-brand-new", "Brand New Thread", 0);
+    cw.record(
+        "chat.thread.create",
+        &json!({ "thread": thread_new }),
+        "local",
+    );
+    let first_msg = ChatMessage {
+        id: "msg-brand-new-1".into(),
+        thread_id: "t-brand-new".into(),
+        sequence: 1,
+        client_request_key: Some("rk-new-1".into()),
+        sender_kind: ChatSenderKind::User,
+        sender_id: "user".into(),
+        profile_id: None,
+        external_sender: None,
+        status: ChatMessageStatus::Completed,
+        parts: vec![ChatContentPart::Text {
+            text: "First message".into(),
+        }],
+        created_at: now_ms + 10,
+        updated_at: now_ms + 10,
+    };
+    cw.record(
+        "chat.send",
+        &json!({
+            "message": first_msg,
+            "assistant_message_id": "msg-brand-new-2"
+        }),
+        "local",
+    );
+
+    let mut proj_a = base_snap.projects[0].clone();
+    proj_a.agent_overrides.insert(
+        "default".into(),
+        ProjectAgentOverride {
+            agent: Some("codex".into()),
+            model: Some("model-a".into()),
+            ..Default::default()
+        },
+    );
+    cw.record("project.agents", &json!(proj_a), "local");
+
+    let mut env_a: BTreeMap<String, EnvEntryMeta> = BTreeMap::new();
+    env_a.insert(
+        "API_KEY".into(),
+        EnvEntryMeta::Plain {
+            value: "val-a".into(),
+        },
+    );
+    cw.record(
+        "env.save",
+        &json!({ "scope": "global", "target_id": "", "snapshot_key": "global", "env": env_a }),
+        "local",
+    );
+
+    let mut term_a = base_snap.terminals[0].clone();
+    term_a.name = Some("Shell A".into());
+    cw.record("terminal.rename", &json!(term_a), "local");
+
+    cw.record(
+        "acp.runtimes.set_default",
+        &json!({ "default_acp_agent": "codex" }),
+        "local",
+    );
+
+    let post_epoch = cw.write_epoch();
+    ensure!(
+        post_epoch > pre_epoch,
+        "CommittedWrites::write_epoch must advance on equality-reconciled writes"
+    );
+
+    // 1a. Stale pre-write snapshot (`Some(pre_epoch)`) MUST preserve all committed overlays,
+    //     including `chat_activity` on `t-brand-new` even though `stale_snap` omits `t-brand-new`!
+    let mut stale_snap = base_snap.clone();
+    cw.reconcile_at(&mut stale_snap, Some(pre_epoch));
+    ensure!(
+        stale_snap
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "t-rename")
+            .is_some_and(|t| t.title == "Title A" && t.pinned),
+        "stale pre-write snapshot must preserve committed chat_thread overlay 'Title A'"
+    );
+    ensure!(
+        stale_snap
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "t-delete")
+            .is_some_and(|t| t.title == "ToDelete A"),
+        "stale pre-write snapshot must preserve committed chat_thread overlay 'ToDelete A'"
+    );
+    let stale_new = stale_snap
+        .chat_threads
+        .iter()
+        .find(|t| t.id == "t-brand-new")
+        .context("stale pre-write snapshot must overlay newly created t-brand-new")?;
+    ensure!(
+        stale_new.last_sequence == 1
+            && stale_new.last_preview.as_deref() == Some("First message")
+            && stale_new.active_acp_state == Some(AcpSessionState::Starting),
+        "stale pre-write snapshot must NOT prematurely drop chat_activity for brand-new thread: got seq={} preview={:?} state={:?}",
+        stale_new.last_sequence,
+        stale_new.last_preview,
+        stale_new.active_acp_state
+    );
+    ensure!(
+        stale_snap.projects[0]
+            .agent_overrides
+            .get("default")
+            .and_then(|o| o.model.as_deref())
+            == Some("model-a"),
+        "stale pre-write snapshot must preserve committed project.agents overlay"
+    );
+    ensure!(
+        stale_snap.global_env.contains_key("API_KEY"),
+        "stale pre-write snapshot must preserve committed env.save overlay"
+    );
+    ensure!(
+        stale_snap.terminals[0].name.as_deref() == Some("Shell A"),
+        "stale pre-write snapshot must preserve committed terminal.rename overlay"
+    );
+    ensure!(
+        stale_snap.default_acp_agent.as_deref() == Some("codex"),
+        "stale pre-write snapshot must preserve committed default_acp_agent overlay"
+    );
+    ensure!(
+        cw.pending_chat_thread_count() >= 4
+            && cw.pending_project_count() == 1
+            && cw.pending_env_update_count() == 1
+            && cw.pending_terminal_rename_count() == 1
+            && cw.pending_default_acp_agent() == Some("codex"),
+        "stale pre-write snapshot must retain pending receipts until a post-write snapshot arrives"
+    );
+
+    // 1b. Authoritative post-write snapshot (`Some(post_epoch)`) where Client B concurrently
+    //     edited/deleted every entity MUST reconcile CommittedWrites cleanly to 0 with zero
+    //     clobbering and zero resurrection!
+    let mut fresh_snap = base_snap.clone();
+    fresh_snap.chat_threads = vec![
+        make_thread("t-rename", "Title B", 3),
+        make_thread("t-brand-new", "Brand New Thread", 1),
+    ]; // t-delete was concurrently deleted by Client B!
+    fresh_snap.projects[0].agent_overrides.insert(
+        "default".into(),
+        ProjectAgentOverride {
+            agent: Some("claude".into()),
+            model: Some("model-b".into()),
+            ..Default::default()
+        },
+    );
+    fresh_snap.global_env.insert(
+        "OTHER_KEY".into(),
+        EnvEntryMeta::Plain {
+            value: "val-b".into(),
+        },
+    );
+    fresh_snap.terminals[0].name = Some("Shell B".into());
+    fresh_snap.default_acp_agent = Some("claude".into());
+
+    cw.reconcile_at(&mut fresh_snap, Some(post_epoch));
+    ensure!(
+        fresh_snap
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "t-rename")
+            .is_some_and(|t| t.title == "Title B" && !t.pinned),
+        "post-write snapshot must NOT clobber Client B's concurrent rename 'Title B' back to 'Title A'"
+    );
+    ensure!(
+        !fresh_snap.chat_threads.iter().any(|t| t.id == "t-delete"),
+        "post-write snapshot must NOT resurrect concurrently deleted thread 't-delete'"
+    );
+    ensure!(
+        fresh_snap.projects[0]
+            .agent_overrides
+            .get("default")
+            .and_then(|o| o.model.as_deref())
+            == Some("model-b"),
+        "post-write snapshot must NOT clobber Client B's project.agents override 'model-b'"
+    );
+    ensure!(
+        fresh_snap.global_env.contains_key("OTHER_KEY")
+            && !fresh_snap.global_env.contains_key("API_KEY"),
+        "post-write snapshot must NOT clobber Client B's global_env back to 'API_KEY'"
+    );
+    ensure!(
+        fresh_snap.terminals[0].name.as_deref() == Some("Shell B"),
+        "post-write snapshot must NOT clobber Client B's terminal rename 'Shell B'"
+    );
+    ensure!(
+        fresh_snap.default_acp_agent.as_deref() == Some("claude"),
+        "post-write snapshot must NOT clobber Client B's default_acp_agent 'claude'"
+    );
+    ensure!(
+        cw.pending_chat_thread_count() == 0
+            && cw.pending_project_count() == 0
+            && cw.pending_env_update_count() == 0
+            && cw.pending_terminal_rename_count() == 0
+            && cw.pending_default_acp_agent().is_none(),
+        "CommittedWrites must drain cleanly to 0 after post-write snapshot: threads={} projects={} env={} term_renames={} default_agent={:?}",
+        cw.pending_chat_thread_count(),
+        cw.pending_project_count(),
+        cw.pending_env_update_count(),
+        cw.pending_terminal_rename_count(),
+        cw.pending_default_acp_agent()
+    );
+
+    // 1c. Remote host (`is_local: false`) cached snapshot safety: a local refresh merging an
+    //     unchanged remote cache (`last_synced_at` unchanged) must preserve the remote write;
+    //     once `last_synced_at` advances, Client B's remote edit wins cleanly.
+    let mut remote_snap = base_snap.clone();
+    let mut devpc_host = remote_snap
+        .host_summaries
+        .get("local")
+        .cloned()
+        .context("missing local host")?;
+    devpc_host.id = "devpc".into();
+    devpc_host.name = "devpc".into();
+    devpc_host.is_local = false;
+    devpc_host.last_synced_at = Some(now_ms);
+    remote_snap
+        .host_summaries
+        .insert("devpc".into(), devpc_host.clone());
+    remote_snap
+        .chat_threads
+        .push(make_thread("t-remote", "Remote Orig", 1));
+    remote_snap
+        .entity_hosts
+        .insert("t-remote".into(), "devpc".into());
+
+    let mut remote_cw = CommittedWrites::default();
+    remote_cw.reconcile_at(&mut remote_snap.clone(), Some(remote_cw.write_epoch()));
+    remote_cw.record(
+        "chat.thread.update",
+        &json!({ "thread": make_thread("t-remote", "Remote A", 1) }),
+        "devpc",
+    );
+    let after_remote_epoch = remote_cw.write_epoch();
+    // Local refresh fires before devpc cache updates (`last_synced_at` still `now_ms`).
+    let mut remote_cached_stale = remote_snap.clone();
+    remote_cw.reconcile_at(&mut remote_cached_stale, Some(after_remote_epoch));
+    ensure!(
+        remote_cached_stale
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "t-remote")
+            .is_some_and(|t| t.title == "Remote A"),
+        "remote host write must survive local refresh merging unchanged remote cached snapshot"
+    );
+    // Remote host finishes syncing (`last_synced_at` advances) with Client B's rename.
+    let mut remote_fresh = remote_snap.clone();
+    remote_fresh
+        .host_summaries
+        .get_mut("devpc")
+        .unwrap()
+        .last_synced_at = Some(now_ms + 500);
+    remote_fresh
+        .chat_threads
+        .iter_mut()
+        .find(|t| t.id == "t-remote")
+        .unwrap()
+        .title = "Remote B".into();
+    remote_cw.reconcile_at(&mut remote_fresh, Some(after_remote_epoch));
+    ensure!(
+        remote_fresh
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "t-remote")
+            .is_some_and(|t| t.title == "Remote B")
+            && remote_cw.pending_chat_thread_count() == 0,
+        "remote host write must reconcile cleanly once devpc last_synced_at advances"
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. End-to-end headless `PerfSession` (`presenter::refresh` + mid-RTT race)
+    //    verifying stale pre-write refresh preserves write and post-write refresh
+    //    quiesces cleanly under concurrent Client B rename/delete.
+    // -------------------------------------------------------------------------
+    let mut s = PerfSession::new(now_ms, seed ^ 0xC0AA_0001, base_snap.clone(), "board", true)?;
+    let _ = s.requests();
+
+    type FetchReply = oneshot::Sender<Result<Option<Snapshot>>>;
+    let pending_fetches: Arc<Mutex<VecDeque<FetchReply>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let fetches_for_ui = pending_fetches.clone();
+    s.act(move |ui| {
+        ui.set_snapshot_fetcher(move || {
+            let (tx, rx) = oneshot::channel();
+            fetches_for_ui.lock().unwrap().push_back(tx);
+            async move { rx.await? }
+        });
+    })?;
+
+    // Start Refresh 1 BEFORE Client A's writes complete (captures pre-write epoch).
+    s.act(presenter::refresh)?;
+    let refresh1_tx = pending_fetches
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("expected in-flight refresh 1")?;
+
+    // While Refresh 1 is in flight, Client A commits two thread updates directly.
+    let ta_ui = make_thread("t-rename", "Title A", 2);
+    let td_ui = make_thread("t-delete", "ToDelete A", 2);
+    s.act(move |ui| {
+        ui.record_committed_write("chat.thread.update", &json!({ "thread": ta_ui }), "local");
+        ui.record_committed_write("chat.thread.update", &json!({ "thread": td_ui }), "local");
+    })?;
+
+    // Resolve Refresh 1 with the stale pre-write snapshot -> Client A's writes MUST survive!
+    let _ = refresh1_tx.send(Ok(Some(base_snap.clone())));
+    s.pump()?;
+    let (after_stale_rename, after_stale_del) = s.read(|ui| {
+        let snap = ui.snapshot.get_untracked();
+        (
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == "t-rename")
+                .map(|t| t.title.clone()),
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == "t-delete")
+                .map(|t| t.title.clone()),
+        )
+    })?;
+    ensure!(
+        after_stale_rename.as_deref() == Some("Title A")
+            && after_stale_del.as_deref() == Some("ToDelete A"),
+        "presenter::refresh started before write must preserve committed overlays: rename={after_stale_rename:?} del={after_stale_del:?}"
+    );
+
+    // Start Refresh 2 AFTER Client A's writes -> resolves with Client B's rename & delete.
+    s.act(presenter::refresh)?;
+    let refresh2_tx = pending_fetches
+        .lock()
+        .unwrap()
+        .pop_front()
+        .context("expected in-flight refresh 2")?;
+    let mut client_b_snap = base_snap.clone();
+    client_b_snap.state_hash = Some("hash-client-b".into());
+    client_b_snap.chat_threads = vec![make_thread("t-rename", "Title B", 3)];
+    let _ = refresh2_tx.send(Ok(Some(client_b_snap)));
+    s.pump()?;
+    let (after_fresh_rename, after_fresh_has_del) = s.read(|ui| {
+        let snap = ui.snapshot.get_untracked();
+        (
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == "t-rename")
+                .map(|t| t.title.clone()),
+            snap.chat_threads.iter().any(|t| t.id == "t-delete"),
+        )
+    })?;
+    ensure!(
+        after_fresh_rename.as_deref() == Some("Title B") && !after_fresh_has_del,
+        "post-write presenter::refresh must let Client B rename/delete win cleanly: rename={after_fresh_rename:?} has_del={after_fresh_has_del}"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. P1-3: `reconcile_settled_turns_with_snapshot` must prune deleted thread
+    //    IDs from `ui.chats.settled_turns` while keeping catching-up live threads
+    //    and strictly preserving `schedule:`/`System` non-suppression.
+    // -------------------------------------------------------------------------
+    let mut settled_base = base_snap.clone();
+    settled_base.chat_threads = vec![
+        make_thread("t-settled-del", "Soon Deleted", 5),
+        make_thread("t-settled-live", "Catching Up", 4),
+        make_thread("t-settled-sched", "Scheduled Thread", 5),
+    ];
+    s.apply_snapshot(settled_base.clone())?;
+    s.act(|ui| {
+        ui.chats.settled_turns.update(|m| {
+            m.insert(
+                "t-settled-del".into(),
+                SettledTurnMarker {
+                    message_id: "m-del-5".into(),
+                    sequence: 5,
+                },
+            );
+            m.insert(
+                "t-settled-live".into(),
+                SettledTurnMarker {
+                    message_id: "m-live-5".into(),
+                    sequence: 5,
+                },
+            );
+            m.insert(
+                "t-settled-sched".into(),
+                SettledTurnMarker {
+                    message_id: "m-sched-5".into(),
+                    sequence: 5,
+                },
+            );
+            m.insert(
+                "t-settled-del-active".into(),
+                SettledTurnMarker {
+                    message_id: "m-del-act-5".into(),
+                    sequence: 5,
+                },
+            );
+        });
+    })?;
+
+    // Apply snapshot where:
+    // - `t-settled-del` is DELETED (absent from `chat_threads` & `acp_sessions`) -> MUST be pruned!
+    // - `t-settled-live` is present with `last_sequence = 4 < 5` -> MUST stay retained!
+    // - `t-settled-sched` advanced to `last_sequence = 6 > 5` with active schedule turn -> MUST
+    //   clear marker and report `thread_is_streaming_reactive == true`!
+    // - `t-settled-del-active` is absent from `chat_threads` yet still has an active `acp_sessions`
+    //   entry -> MUST stay retained until `acp_sessions` settles, then prune!
+    let mut after_delete_snap = settled_base.clone();
+    let mut sched_running = make_thread("t-settled-sched", "Scheduled Thread", 6);
+    sched_running.active_acp_state = Some(AcpSessionState::Running);
+    after_delete_snap.chat_threads = vec![
+        make_thread("t-settled-live", "Catching Up", 4),
+        sched_running,
+    ];
+    after_delete_snap.acp_sessions = vec![AcpSessionRecord {
+        id: "sess-del-active".into(),
+        thread_id: "t-settled-del-active".into(),
+        profile_id: "codex".into(),
+        backend_kind: "acp".into(),
+        provider_session_id: None,
+        cwd: "/tmp/sim-repo-a".into(),
+        state: AcpSessionState::Running,
+        owner: ThreadOwner::Resource(ResourceRef::new(
+            "conversation",
+            "conv-t-settled-del-active",
+            Some("proj-1".into()),
+        )),
+        generation: 1,
+        last_error: None,
+        created_at: now_ms,
+        updated_at: now_ms,
+    }];
+    s.apply_snapshot(after_delete_snap.clone())?;
+
+    let (has_del, has_live, has_sched, sched_streaming, has_del_active) = s.read(|ui| {
+        ui.chats.settled_turns.with_untracked(|m| {
+            (
+                m.contains_key("t-settled-del"),
+                m.contains_key("t-settled-live"),
+                m.contains_key("t-settled-sched"),
+                chats_state::thread_is_streaming_reactive(ui, "t-settled-sched"),
+                m.contains_key("t-settled-del-active"),
+            )
+        })
+    })?;
+    ensure!(
+        !has_del,
+        "P1-3 VIOLATION: deleted thread 't-settled-del' leaked in ui.chats.settled_turns after reconcile_settled_turns_with_snapshot"
+    );
+    ensure!(
+        has_live,
+        "live catching-up thread 't-settled-live' (snap_seq=4 < marker=5) must stay in settled_turns"
+    );
+    ensure!(
+        !has_sched && sched_streaming,
+        "schedule/System post-settlement turn on 't-settled-sched' must clear marker and remain streaming (has_sched={has_sched}, streaming={sched_streaming})"
+    );
+    ensure!(
+        has_del_active,
+        "deleted thread with stale active acp_sessions must stay suppressed until session clears"
+    );
+
+    // Once `acp_sessions` clears for `t-settled-del-active`, it must be pruned too.
+    after_delete_snap.acp_sessions.clear();
+    s.apply_snapshot(after_delete_snap)?;
+    let has_del_active_after = s.read(|ui| {
+        ui.chats
+            .settled_turns
+            .with_untracked(|m| m.contains_key("t-settled-del-active"))
+    })?;
+    ensure!(
+        !has_del_active_after,
+        "P1-3 VIOLATION: 't-settled-del-active' must be pruned once stale acp_sessions entry clears"
+    );
+
+    world.hit("ui_perf_async.committed_writes_and_settled_turns_reconcile");
     Ok(())
 }
