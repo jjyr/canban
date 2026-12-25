@@ -1,3 +1,0 @@
-New Canban assignment on task (Card #{{card_number}}):
-
-{{prompt}}

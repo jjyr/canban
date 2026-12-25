@@ -390,7 +390,7 @@ class WebsiteTest(unittest.TestCase):
 
         workflows_doc_md = (self.output / "docs/workflows.md").read_text()
         for term in (
-            "schema: 14", "development.yaml", "default_agent", "admit", "script", "deliver",
+            "schema: 15", "development.yaml", "admit", "script", "deliver",
             "condition", "approval", "card.move", "notify", "complete",
             "external_pr", "on_changes_requested", "on_failure", "_merge_queue",
             "cardless", "exclude_self", "secrets.", "vars.", "XChaCha20-Poly1305",
@@ -456,7 +456,7 @@ class WebsiteTest(unittest.TestCase):
 
         gc_md = (self.output / "guides/scheduled-worktree-cleanup.md").read_text()
         for term in (
-            "schema: 14", "scope: global", "worktree gc", "merge-base",
+            "schema: 15", "scope: global", "worktree gc", "merge-base",
             "_merge_queue", "DRY_RUN", "project.list", "card.create",
             "card resolve", "create_worktree: false",
             "workflow sources --global", "--revision", "Settings → Environment & Secrets",
@@ -467,7 +467,7 @@ class WebsiteTest(unittest.TestCase):
         self.assertIn('class="code-block code-block-prompt"', gc_html)
         self.assertIn('<details class="doc-details">', gc_html)
         self.assertIn('<span class="tok-key">schema</span>', gc_html)
-        self.assertIn('<span class="tok-num">14</span>', gc_html)
+        self.assertIn('<span class="tok-num">15</span>', gc_html)
         for lang in website.LANGUAGE_CODES:
             localized_gc_md = (self.output / website.md_route(lang, "guides/scheduled-worktree-cleanup").lstrip("/")).read_text()
             self.assertNotIn("canban snapshot", localized_gc_md, lang)
@@ -514,7 +514,7 @@ class WebsiteTest(unittest.TestCase):
         self.assertIn("canban pairing approve", llms_full)
         self.assertIn("im.message.receive_v1", llms_full)
         self.assertIn("Message Content Intent", llms_full)
-        self.assertIn("schema: 14", llms_full)
+        self.assertIn("schema: 15", llms_full)
         self.assertNotIn("Obtainium", llms_full)
         self.assertIn("canban --human snapshot", llms_full)
         self.assertIn("batch report", llms_full)

@@ -17,7 +17,7 @@ This is the canonical product and engineering contract for Canban's Workflow Eng
    - **Backlog (quiet intake):** Entering Backlog does not automatically run an Agent by default. Optional **Backlog Auto-Analyze** and **Backlog Auto-Start Develop** (Immediate or When Agent Free via `uses: admit`) can be enabled in Studio or YAML.
    - **Develop (automated implementation):** Entering Develop runs an ACP implementation step in an isolated managed worktree and moves the Task to `Review`.
    - **Review (Queue Merge & upstream sync):** By default Review enters **Queue Merge (`deliver:review`, `sync_upstream: true`)**, integrating clean worktrees onto the target branch and syncing upstream. Teams can switch to **Manual Review** (`approval:review`) or **Merge Only (Local)** (`sync_upstream: false`). Untrusted external PRs (`card.source_trust == "external_pr"`) route to human approval by default.
-6. **100% ACP AI execution & embedded PTY scripts:** All AI agents (including Task agents and Merge Batch conflict resolution) execute over **100% ACP** (`canban-acp`). Legacy built-in role identities (`developer`, `reviewer`, `planner`, `merger`) and `Card.assignee` are removed; `uses: agent` and `uses: deliver` accept optional mutually exclusive `bot` or `runtime` fields, defaulting to the host's `default_acp_agent`. `uses: script` steps and manual `>_ Shell` sessions run on embedded `canban-pty` (`libghostty-vt`).
+6. **100% ACP AI execution & embedded PTY scripts:** All AI agents (including Task agents and Merge Batch conflict resolution) execute over **100% ACP** (`canban-acp`). `uses: agent` and `uses: deliver` accept optional mutually exclusive `bot` or `runtime` fields, defaulting to the host's `default_acp_agent`. `uses: script` steps and manual `>_ Shell` sessions run on embedded `canban-pty` (`libghostty-vt`).
 7. **Explicit completion & frozen revisions:** Only an Agent's bound CLI `completed` report (or structured turn outcome) advances its owning step. Each `WorkflowRun` and queued `EventDelivery` captures the published definition revision at creation so publishing new YAML never mutates in-flight runs.
 
 ## Project, Board, and Worktree Lifecycle
@@ -38,7 +38,7 @@ workspace:
 
 ## YAML Language (`schema: 15`)
 
-YAML 1.2 parsing uses `serde_yaml_ng` with `deny_unknown_fields`. Duplicate keys, unknown fields, legacy `default_agent`/`override`/`profile` keys, specifying both `bot` and `runtime` together, missing step targets, undeclared columns, and automatic cycles fail validation before publication.
+YAML 1.2 parsing uses `serde_yaml_ng` with `deny_unknown_fields`. Duplicate keys, unknown fields, specifying both `bot` and `runtime` together, missing step targets, undeclared columns, and automatic cycles fail validation before publication.
 
 ```yaml
 schema: 15
@@ -196,6 +196,6 @@ Trust-scoped host environment policy:
 
 ## Migrations and Verification
 
-Linear YAML schema migrations live in `crates/workflow-engine/src/migrations.rs` (`BASELINE = 1`, `CURRENT = 15`). `source::parse`, `workflow.apply`, and `AppServer` startup automatically upgrade older supported YAML revisions to `CURRENT` while keeping historical revisions immutable and in-flight runs pinned to their captured revision. Schema 15 removes `default_agent`, `override`, and `profile` on `uses: agent` and `uses: deliver` — stripping legacy role identities (`developer`, `reviewer`, `planner`, `merger`) to default runtime, mapping known runtimes to `with.runtime`, and mapping custom Bot slugs to `with.bot`.
+Linear YAML schema migrations live in `crates/workflow-engine/src/migrations.rs` (`BASELINE = 1`, `CURRENT = 15`). `source::parse`, `workflow.apply`, and `AppServer` startup automatically upgrade older supported YAML revisions to `CURRENT` while keeping historical revisions immutable and in-flight runs pinned to their captured revision.
 
 Verification is driven by `canban-sim` (`workflow_faults`, `review_and_events`, `merge_queue`, `chaos`) and retained `mise run test` suites.

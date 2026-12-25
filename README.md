@@ -29,7 +29,7 @@
 Chat with built-in or custom bots across all your machines and projects from one sidebar, or message them from **Telegram, Discord, Slack, and Feishu** without exposing any public webhooks. Every task runs in its own conversation with a collapsible brief and a structured outcome report. [Channel Setup Docs →](https://canban.dev/docs/bots-and-channels/)
 
 <p align="center">
-  <img src="docs/assets/daily-briefing.webp" alt="Canban Bot Chats with project sidebar, Task Outcome Report, and Right Workbench" width="100%" />
+  <img src="website/screenshots/daily-briefing.webp" alt="Canban Bot Chats with project sidebar, Task Outcome Report, and Right Workbench" width="100%" />
 </p>
 
 ### Kanban Board &amp; Isolated Worktrees
@@ -37,7 +37,7 @@ Chat with built-in or custom bots across all your machines and projects from one
 Turn any idea, chat, or GitHub issue into a tracked `Backlog → Develop → Review` task. Each task gets its own isolated Git worktree so multiple coding agents (`agy`, `codex`, `pi`, and custom engines) can work in parallel without stepping on each other.
 
 <p align="center">
-  <img src="docs/assets/board.webp" alt="Canban Kanban board organizing Backlog, Develop, and Review tasks across projects" width="100%" />
+  <img src="website/screenshots/board.webp" alt="Canban Kanban board organizing Backlog, Develop, and Review tasks across projects" width="100%" />
 </p>
 
 ### Built-in Diff Review, File Editor &amp; Shell
@@ -45,11 +45,11 @@ Turn any idea, chat, or GitHub issue into a tracked `Backlog → Develop → Rev
 Review branch diffs, leave inline comments for your agent, edit files, or open a native terminal (`>_`) inside any task's worktree—right beside your conversation without switching apps.
 
 <p align="center">
-  <img src="docs/assets/git-review.webp" alt="Canban built-in Git Review showing commit history, changed files, and inline diff review" width="100%" />
+  <img src="website/screenshots/git-review.webp" alt="Canban built-in Git Review showing commit history, changed files, and inline diff review" width="100%" />
 </p>
 
 <p align="center">
-  <img src="docs/assets/terminals.webp" alt="Canban built-in native Shell inside the Right Workbench" width="100%" />
+  <img src="website/screenshots/terminals.webp" alt="Canban built-in native Shell inside the Right Workbench" width="100%" />
 </p>
 
 ### Workflows, Schedules &amp; Merge Queue
@@ -57,7 +57,7 @@ Review branch diffs, leave inline comments for your agent, edit files, or open a
 Automate repeatable delivery with local YAML workflows—edited visually or as code—combining coding agents, shell checks, cron schedules, and an automated merge queue. [Workflow Docs →](https://canban.dev/docs/workflows/)
 
 <p align="center">
-  <img src="docs/assets/workflows.webp" alt="Canban Workflows Visual Studio showing Backlog, Develop, and Review automation stages" width="100%" />
+  <img src="website/screenshots/workflows.webp" alt="Canban Workflows Visual Studio showing Backlog, Develop, and Review automation stages" width="100%" />
 </p>
 
 ### Multi-Machine &amp; Mobile Web App
@@ -65,11 +65,11 @@ Automate repeatable delivery with local YAML workflows—edited visually or as c
 Connect remote Linux development machines directly over end-to-end encrypted links (works seamlessly with **Tailscale** or **SSH**) and browse all your machines in one workspace. On your phone, open the self-hosted **Mobile Web App** from **iOS Safari** or **Android Chrome**—no app store required. [Remote Hosts Docs →](https://canban.dev/docs/remote-hosts/)
 
 <p align="center">
-  <img src="docs/assets/mobile-inbox.webp" alt="Canban Mobile Web App Bot Chats and Task updates" width="31%" />
+  <img src="website/screenshots/mobile-inbox.webp" alt="Canban Mobile Web App Bot Chats and Task updates" width="31%" />
   &nbsp;
-  <img src="docs/assets/mobile-board.webp" alt="Canban Mobile Web App Kanban Board" width="31%" />
+  <img src="website/screenshots/mobile-board.webp" alt="Canban Mobile Web App Kanban Board" width="31%" />
   &nbsp;
-  <img src="docs/assets/mobile-terminal.webp" alt="Canban Mobile Web App Diff and Shell view" width="31%" />
+  <img src="website/screenshots/mobile-terminal.webp" alt="Canban Mobile Web App Diff and Shell view" width="31%" />
 </p>
 
 ## Privacy &amp; Security
@@ -97,7 +97,7 @@ curl -fsSL https://canban.dev/install.sh | bash -s -- --headless
 
 ### Mobile Web App (iOS Safari &amp; Android Chrome)
 
-Start the built-in web gateway and scan the QR code from your phone (works locally, over **Tailscale Serve**, or via an optional **Cloudflare Named Tunnel** HTTPS hostname—both can run simultaneously—and supports **Add to Home Screen**; see [Cloudflare Tunnel Guide](docs/cloudflare-tunnel.md)):
+Start the built-in web gateway and scan the QR code from your phone (works locally, over **Tailscale Serve**, or via an optional **Cloudflare Named Tunnel** HTTPS hostname—both can run simultaneously—and supports **Add to Home Screen**; see [Cloudflare Tunnel Guide](docs/mobile-web.md#3-cloudflare-named-tunnel-mobile-webui)):
 
 ```bash
 canban web start

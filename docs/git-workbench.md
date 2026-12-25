@@ -1,7 +1,5 @@
 # Git workbench
 
-Current contract, updated 2026-11-19 (Cards #100, #106, #108 and #138).
-
 Git is a checkout-oriented workbench with **Commits / Files / Changes** columns.
 The top Worktree picker selects the Project checkout, a managed worktree, or a
 Card worktree. Each physical directory appears once, including canonical path
@@ -72,7 +70,7 @@ automatically appends the next 40-commit page when more history exists, with
 
 ## Direct change navigation
 
-Card #104 extends branch labels into direct Compare entry points. A Card's branch
+Branch labels act as direct Compare entry points. A Card's branch
 opens its bound workspace, while a Terminal's branch follows the observed
 checkout, including after the Agent changes directory. Neither opens a workspace
 switching dropdown. Local Card and managed-worktree entries default to Uncommitted. Explicit

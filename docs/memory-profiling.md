@@ -34,11 +34,7 @@ parsing. Active Workflow revisions are selected in SQL. Delivery and remote
 health workers use admission inputs instead of full history. UI global event
 indexes contain positions and latest sequences; only the selected Card's Timeline
 materializes event bodies. Pair indexes with their source Snapshot generation.
-
-Full state still contains history needed by reminders, unread positions, Overview,
-report deduplication and archival navigation. Moving this to compact summaries
-and lazy history requires preserving those contracts; it is a separate next
-step. No history is truncated. The observed footprint is not proof of a leak.
+Observed RSS alone is not proof of a leak; compare live allocations and plateaus.
 
 ## Build and capture
 

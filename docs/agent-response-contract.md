@@ -3,8 +3,7 @@
 The RPC and CLI are Agent-first. Return the smallest useful response by default;
 request task text and complete business objects explicitly. AppServer owns field
 selection, filtering, pagination and receipts. CLI formatting must not implement a
-second set of domain projections. This is a breaking response-contract change,
-introduced with desktop API 65; upgrade owned clients together.
+second set of domain projections.
 
 ## Content and formatting
 
@@ -36,7 +35,7 @@ delete keys named `body` or `message` from arbitrary results.
 | --- | --- | --- |
 | `card.list` | `{items,next_cursor}`; each item has `id,number,title,stage,revision` | `fields`, `view: "full"`; always paginated |
 | `card.get`, `card.show` | `id,number,title,stage,revision` | `fields`, `view: "full"` |
-| `card.create`, `card.update`, `card.move`, `card.restore`, `card.context.update`, `card.hold_auto_merge` | `accepted,id,number,stage,revision` and request key when supplied (optional `assignee` and `stage` supported on `card.create`; `card.update` binds `assignee` without waking) | `fields` adds selected business data; `view: "full"` returns the business object |
+| `card.create`, `card.update`, `card.move`, `card.restore`, `card.context.update`, `card.hold_auto_merge` | `accepted,id,number,stage,revision` and request key when supplied (optional `stage` supported on `card.create`) | `fields` adds selected business data; `view: "full"` returns the business object |
 | `comment.add`, `comment.update` | `accepted,id,card_id,sequence,card_revision` and request key | `fields`, `view: "full"`; text only in `body` |
 | `timeline.list` | `{events,next_cursor,last_sequence,highwater}`; event identity, sequence, kind, actor, timestamp and comment body | `fields`, `view: "full"`; non-comment payloads are opt-in |
 | `report`, `reply`, `batch report`, scheduled reports | Existing small, method-specific acknowledgement plus request key | Preserve distinct accepted/queued/recorded-state semantics |
@@ -91,7 +90,7 @@ explicitly request full views to populate their committed-write overlay.
 selector filtering. An empty page is not completion; continue its global cursor
 to highwater. Do not apply Timeline's termination rule to it.
 
-## Receipts, skills and migration
+## Receipts and skills
 
 An accepted write receipt confirms the write. It does not establish workflow
 execution, provider completion or human acceptance. A handoff `queued` receipt
@@ -105,16 +104,14 @@ recipients, stable request keys for retries and incremental Timeline positions.
 Do not routinely read back entire objects after acknowledged writes. Business
 acceptance and ambiguous outcomes still require targeted verification.
 
-The canonical skill is `skills/canban/SKILL.md`, embedded by canban-context and
+The canonical skill is `skills/canban/SKILL.md`, embedded by `canban-context` and
 materialized under the selected application home. `canban skill` prints that
-build's skill. Installed skill copies must be refreshed through their installation
-path; a stale global copy is not evidence of the new contract.
+build's skill.
 
-Migrate clients that deserialize Cards/Events to explicit full/field requests;
-`card.list` consumers must use the new envelope and traverse all pages. Do not
-claim default-wire compatibility for old clients. Advance `DESKTOP_API` with
-contract changes so installed desktop/backend activation follows the project
-upgrade path. Remote clients/daemons must also be upgraded together.
+Clients that deserialize Cards/Events must request explicit `fields` or `view: "full"`,
+and `card.list` consumers must traverse `items`/`next_cursor` pages. Advance `DESKTOP_API`
+in `crates/updater/src/lib.rs` with contract changes so installed desktop/backend
+activation upgrades clients and daemons together.
 
 Measure RPC response bytes, CLI stdout bytes and content actually submitted to
 the model separately. Repeat the same operation set before comparing strategies

@@ -1,3 +1,0 @@
-Canban question {{question_id}} (additional input; keep your original task and completion callback):
-{{question_body}}
-Publish the answer using "$CANBAN_CLI" reply --to {{question_id_quoted}} --file /absolute/path/to/answer.md. A reply does not complete your original task.

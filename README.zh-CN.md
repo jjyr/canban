@@ -29,7 +29,7 @@
 在一个侧边栏里和内置或自定义 Bot 对话、管理多台机器和项目，也可以直接从 **Telegram、Discord、Slack、飞书** 远程派活（无需配置公网 Webhook）。每个任务都有独立会话，自动展示启动摘要和结构化结果汇报。[Channel 配置文档 →](https://canban.dev/zh/docs/bots-and-channels/)
 
 <p align="center">
-  <img src="docs/assets/daily-briefing.webp" alt="Canban Bot 对话、任务结果汇报与右侧工作台" width="100%" />
+  <img src="website/screenshots/daily-briefing.webp" alt="Canban Bot 对话、任务结果汇报与右侧工作台" width="100%" />
 </p>
 
 ### 看板任务与隔离 Worktree
@@ -37,7 +37,7 @@
 把想法、对话或 GitHub Issue 转成清晰的 `Backlog → Develop → Review` 任务。每个任务自动分配独立的 Git worktree，多个编程 Agent（`agy`、`codex`、`pi` 及自定义引擎）可并行开发，互不干扰。
 
 <p align="center">
-  <img src="docs/assets/board.webp" alt="Canban 看板跨项目组织 Backlog、Develop 与 Review 任务" width="100%" />
+  <img src="website/screenshots/board.webp" alt="Canban 看板跨项目组织 Backlog、Develop 与 Review 任务" width="100%" />
 </p>
 
 ### 内置 Diff 评审、文件编辑与原生终端
@@ -45,11 +45,11 @@
 在任务右侧直接查看分支 Diff、写行内评审意见发回给 Agent、编辑文件，或随时打开内置原生终端（`>_`）进入对应 worktree 手动操作，无需来回切换应用。
 
 <p align="center">
-  <img src="docs/assets/git-review.webp" alt="Canban 内置 Git Review 提交记录与行内 Diff 评审" width="100%" />
+  <img src="website/screenshots/git-review.webp" alt="Canban 内置 Git Review 提交记录与行内 Diff 评审" width="100%" />
 </p>
 
 <p align="center">
-  <img src="docs/assets/terminals.webp" alt="Canban 右侧工作台内置原生终端 Shell" width="100%" />
+  <img src="website/screenshots/terminals.webp" alt="Canban 右侧工作台内置原生终端 Shell" width="100%" />
 </p>
 
 ### 工作流、定时任务与自动合并队列
@@ -57,7 +57,7 @@
 通过可视化界面或本地 YAML 编排可复用的交付流程，串联编程 Agent、脚本检查、定时调度以及自动合并队列。[工作流文档 →](https://canban.dev/zh/docs/workflows/)
 
 <p align="center">
-  <img src="docs/assets/workflows.webp" alt="Canban 工作流可视化编辑器展示自动化交付阶段" width="100%" />
+  <img src="website/screenshots/workflows.webp" alt="Canban 工作流可视化编辑器展示自动化交付阶段" width="100%" />
 </p>
 
 ### 跨机器直连与移动端 Web App
@@ -65,11 +65,11 @@
 端到端加密直连远程 Linux 开发机（原生配合 **Tailscale** 或 **SSH**），在一个界面里统筹所有机器上的项目。手机端无需应用商店，直接用 **iOS Safari** 或 **Android Chrome** 打开自托管的 **Mobile Web App** 即可随时处理对话、看板与 Diff。[远程主机文档 →](https://canban.dev/zh/docs/remote-hosts/)
 
 <p align="center">
-  <img src="docs/assets/mobile-inbox.webp" alt="Canban Mobile Web App Bot 对话与任务动态" width="31%" />
+  <img src="website/screenshots/mobile-inbox.webp" alt="Canban Mobile Web App Bot 对话与任务动态" width="31%" />
   &nbsp;
-  <img src="docs/assets/mobile-board.webp" alt="Canban Mobile Web App 看板视图" width="31%" />
+  <img src="website/screenshots/mobile-board.webp" alt="Canban Mobile Web App 看板视图" width="31%" />
   &nbsp;
-  <img src="docs/assets/mobile-terminal.webp" alt="Canban Mobile Web App Diff 与终端视图" width="31%" />
+  <img src="website/screenshots/mobile-terminal.webp" alt="Canban Mobile Web App Diff 与终端视图" width="31%" />
 </p>
 
 ## 隐私与安全
@@ -97,7 +97,7 @@ curl -fsSL https://canban.dev/install.sh | bash -s -- --headless
 
 ### 移动端 Web App（iOS Safari &amp; Android Chrome）
 
-启动内置 Web 网关并在手机扫码配对（支持局域网、**Tailscale Serve** 或可选的 **Cloudflare Named Tunnel** HTTPS 域名——两者可同时运行——并支持「添加到主屏幕」；详见 [Cloudflare Tunnel 配置文档](docs/cloudflare-tunnel.md)）：
+启动内置 Web 网关并在手机扫码配对（支持局域网、**Tailscale Serve** 或可选的 **Cloudflare Named Tunnel** HTTPS 域名——两者可同时运行——并支持「添加到主屏幕」；详见 [Cloudflare Tunnel 配置文档](docs/mobile-web.md#3-cloudflare-named-tunnel-mobile-webui)）：
 
 ```bash
 canban web start
