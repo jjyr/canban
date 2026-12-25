@@ -2791,9 +2791,9 @@ impl<H: WebHost> WebClientEngine<H> {
                     self.inner.borrow_mut().storage.outbox.on_reconnect(*now_ms);
                 }
                 WsAction::Resync => {
-                    self.inner
-                        .borrow_mut()
-                        .emitted_events
+                    let mut st = self.inner.borrow_mut();
+                    st.last_delta_seq = None;
+                    st.emitted_events
                         .push(BackendEvent::local(AppEvent::Changed {
                             topic: "resync",
                             card_id: None,
@@ -2817,14 +2817,25 @@ impl<H: WebHost> WebClientEngine<H> {
     }
 
     pub fn disconnect_ws(&self) -> Vec<WsAction> {
-        let actions = self.inner.borrow_mut().ws.disconnect();
+        let actions = {
+            let mut st = self.inner.borrow_mut();
+            st.last_delta_seq = None;
+            st.ws.disconnect()
+        };
         self.apply_ws_host_actions(&actions);
         actions
     }
 
     pub fn on_ws_open(&self, socket_gen: u64) -> Vec<WsAction> {
         let now = self.host.now_ms();
-        let actions = self.inner.borrow_mut().ws.on_ws_open(socket_gen, now);
+        let actions = {
+            let mut st = self.inner.borrow_mut();
+            let actions = st.ws.on_ws_open(socket_gen, now);
+            if !actions.is_empty() {
+                st.last_delta_seq = None;
+            }
+            actions
+        };
         self.apply_ws_host_actions(&actions);
         actions
     }

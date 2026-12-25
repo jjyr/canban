@@ -1161,12 +1161,19 @@ pub fn execute_bot_chaos_op(
             } else {
                 McpSourceTrust::TrustedOwner
             };
+            // Exercise bot-less (`bot_id: None`) UntrustedExternal MCP task mutations alongside
+            // bot-scoped MCP calls so strict fail-closed gating is verified without a bot record.
+            let botless_untrusted_task = *untrusted && (tool_pick % 4 == 3);
             let session_id = format!("chaos-mcp-sess-{tag}");
             let Ok(token) = srv.mcp_registry().issue_token(
                 &session_id,
                 McpTokenClaims {
                     actor_kind: McpActorKind::Bot,
-                    bot_id: Some(CHIEF_BOT_ID.to_owned()),
+                    bot_id: if botless_untrusted_task {
+                        None
+                    } else {
+                        Some(CHIEF_BOT_ID.to_owned())
+                    },
                     scope_id: None,
                     resource_ref: None,
                     source_trust: trust,
@@ -1196,13 +1203,26 @@ pub fn execute_bot_chaos_op(
                         "timeout_seconds": 15,
                     }),
                 ),
-                _ => (
-                    "canban_create_task",
-                    json!({
-                        "title": format!("Chaos MCP Card {tag}"),
-                        "body": format!("Chaos MCP dispatch {tag}"),
-                    }),
-                ),
+                _ => {
+                    if botless_untrusted_task && tag % 2 == 1 && !snap.cards.is_empty() {
+                        let card = &snap.cards[(*tag as usize) % snap.cards.len()];
+                        (
+                            "canban_update_task",
+                            json!({
+                                "task_id": card.id,
+                                "title": format!("Chaos Untrusted Update {tag}"),
+                            }),
+                        )
+                    } else {
+                        (
+                            "canban_create_task",
+                            json!({
+                                "title": format!("Chaos MCP Card {tag}"),
+                                "body": format!("Chaos MCP dispatch {tag}"),
+                            }),
+                        )
+                    }
+                }
             };
             let req = JsonRpcRequest {
                 jsonrpc: JSONRPC_VERSION.to_owned(),
@@ -1228,6 +1248,18 @@ pub fn execute_bot_chaos_op(
                             || resp.result.as_ref().and_then(|r| r["isError"].as_bool())
                                 == Some(true),
                         "CHAOS SECURITY VIOLATION: UntrustedExternal canban_bot_schedule_create auto-executed! resp={resp:?}"
+                    );
+                    world.hit("chaos.bots.mcp_untrusted_gated");
+                } else if botless_untrusted_task {
+                    let text = resp
+                        .result
+                        .as_ref()
+                        .and_then(|r| r["content"][0]["text"].as_str())
+                        .unwrap_or("");
+                    let parsed: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+                    ensure!(
+                        parsed["status"].as_str() == Some("pending_approval"),
+                        "CHAOS SECURITY VIOLATION: bot-less UntrustedExternal {tool_name} must fail-closed with pending_approval! resp={resp:?}"
                     );
                     world.hit("chaos.bots.mcp_untrusted_gated");
                 }

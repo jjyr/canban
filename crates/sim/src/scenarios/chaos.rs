@@ -1054,6 +1054,7 @@ pub enum WebChaosOp {
     WsFlapAndStaleClose { zombie_ping: bool },
     StorageQuotaAndReload { tag: u32 },
     SessionRevokeAndRepair { use_ws_4401: bool, tag: u32 },
+    SessionSwitchPair { tag: u32 },
 }
 
 /// Result of deterministic shrinking for a failing Chaos seed.
@@ -1331,7 +1332,7 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
         let reply = ui_rng.random_bool(0.25).then_some(tag);
         let web = web_rng
             .random_bool(0.22)
-            .then(|| match web_rng.random_range(0..6u8) {
+            .then(|| match web_rng.random_range(0..7u8) {
                 0 => WebChaosOp::SwitchProject {
                     project_pick: web_rng.random_range(0..16),
                 },
@@ -1346,10 +1347,11 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
                     zombie_ping: web_rng.random_bool(0.55),
                 },
                 4 => WebChaosOp::StorageQuotaAndReload { tag },
-                _ => WebChaosOp::SessionRevokeAndRepair {
+                5 => WebChaosOp::SessionRevokeAndRepair {
                     use_ws_4401: web_rng.random_bool(0.50),
                     tag,
                 },
+                _ => WebChaosOp::SessionSwitchPair { tag },
             });
         ops.push(ChaosStep {
             backend: op,
@@ -7217,6 +7219,12 @@ impl ChaosWebClient {
                         engine.ws_is_connected(),
                         "expected WS connected after open(gen1)"
                     );
+                    ensure!(
+                        !engine.is_duplicate_chat_delta_seq(42)
+                            && engine.is_duplicate_chat_delta_seq(42)
+                            && engine.is_duplicate_chat_delta_seq(1),
+                        "same-connection chat delta dedup failed on gen1"
+                    );
 
                     // Transient error on `gen1` + duplicate same-gen `closed` MUST dedup,
                     // then reconnect advances socket generation to `gen2`,
@@ -7232,6 +7240,11 @@ impl ChaosWebClient {
                     let gen2 = engine.active_socket_gen();
                     ensure!(gen2 > gen1, "reconnect_now must advance socket gen");
                     let _ = engine.on_ws_open(gen2);
+                    ensure!(
+                        !engine.is_duplicate_chat_delta_seq(1)
+                            && engine.is_duplicate_chat_delta_seq(1),
+                        "WS reconnect on_ws_open(gen2) must clear last_delta_seq so server-restart seq=1 is accepted"
+                    );
                     let stale_close = engine.on_ws_closed(gen1, Some(1006)).await;
                     let stale_4401 = engine
                         .on_ws_closed(gen1, Some(WS_CLOSE_SESSION_REVOKED))
@@ -7284,9 +7297,52 @@ impl ChaosWebClient {
                             "WS failed to recover after zombie ping timeout"
                         );
                     }
+
+                    // Exercise `proxy_auth_required` halt and recovery via real `WebClientEngine`
+                    // methods (`mark_proxy_auth_required` -> `TriggerProxyReauth` ->
+                    // `clear_proxy_auth_required` -> `reconnect_now` -> `on_ws_open`).
+                    let cur_gen = engine.active_socket_gen();
+                    let proxy_acts = engine.mark_proxy_auth_required();
+                    ensure!(
+                        proxy_acts == vec![WsAction::CloseSocket { socket_gen: cur_gen }]
+                            && engine.proxy_auth_required()
+                            && !engine.ws_is_connected()
+                            && engine.ws_banner_visible()
+                            && engine.is_authenticated(),
+                        "mark_proxy_auth_required must close active socket, halt retries, and preserve auth: {proxy_acts:?}"
+                    );
+                    let halted_rec = engine.reconnect_now();
+                    ensure!(
+                        halted_rec == vec![WsAction::TriggerProxyReauth]
+                            && !engine.ws_is_connected(),
+                        "reconnect_now while proxy_auth_required must emit TriggerProxyReauth: {halted_rec:?}"
+                    );
+                    engine.clear_proxy_auth_required();
+                    ensure!(
+                        !engine.proxy_auth_required(),
+                        "clear_proxy_auth_required must clear proxy_auth_required gate"
+                    );
+                    let rec_after_proxy = engine.reconnect_now();
+                    let gen_rec = engine.active_socket_gen();
+                    ensure!(
+                        gen_rec > cur_gen
+                            && rec_after_proxy.iter().any(|a| matches!(
+                                a,
+                                WsAction::Connect { socket_gen, .. } if *socket_gen == gen_rec
+                            )),
+                        "reconnect_now after clear_proxy_auth_required must open fresh socket: {rec_after_proxy:?}"
+                    );
+                    let _ = engine.on_ws_open(gen_rec);
+                    ensure!(
+                        engine.ws_is_connected()
+                            && !engine.ws_banner_visible()
+                            && !engine.proxy_auth_required(),
+                        "WS failed to recover after clearing proxy_auth_required"
+                    );
                     Ok(())
                 })?;
                 world.hit("chaos.web.ws_flap_and_stale_close");
+                world.hit("chaos.web.proxy_auth_halt_and_recover");
             }
             WebChaosOp::StorageQuotaAndReload { tag } => {
                 // Ensure both device (`theme`) and session (`last_project`) prefs exist in storage
@@ -7566,6 +7622,85 @@ impl ChaosWebClient {
                 let _ = self.pair_fresh_session(world, "Sim Chaos Post-Revoke")?;
                 self.session_isolation_tested = true;
                 world.hit("chaos.web.session_revoke_and_repair");
+            }
+            WebChaosOp::SessionSwitchPair { tag } => {
+                if !self.desktop_can_reach(world) {
+                    return Ok(());
+                }
+                let client_host_id = world.client_host_id_for_server(self.server_key).to_owned();
+                let Some(created) = check_expected_chaos_err(
+                    "web.pair.create",
+                    world.client_call(
+                        "web.pair.create",
+                        json!({
+                            "host_id": client_host_id,
+                            "ttl_secs": 3600,
+                        }),
+                        None,
+                    ),
+                )?
+                else {
+                    return Ok(());
+                };
+                let pair_code = created["code"]
+                    .as_str()
+                    .context("web.pair.create missing code")?
+                    .to_owned();
+                let cur_theme = if self.storage.get_raw(WEB_DEVICE_PREFS_STORAGE_KEY).is_none()
+                    && self.expected_theme == WEB_CHAOS_THEMES[0]
+                {
+                    WEB_CHAOS_THEMES[1].to_owned()
+                } else {
+                    self.expected_theme.clone()
+                };
+                let theme_req = cur_theme.clone();
+                let label = format!("Sim Chaos Switch {tag}");
+                self.host.set_online(true);
+                self.actor.run(world, 20_000, move |engine| async move {
+                    let old_sid = engine.session_id();
+                    ensure!(old_sid.is_some(), "expected active session before switch");
+                    let _ = engine
+                        .call_routed(
+                            "utilities.configure",
+                            json!({ "theme": theme_req, "last_project": GLOBAL_PROJECT_ID }),
+                        )
+                        .await
+                        .map_err(|e| anyhow::anyhow!("seed prefs before session switch: {e}"))?;
+                    ensure!(
+                        !engine.is_duplicate_chat_delta_seq(77)
+                            && engine.is_duplicate_chat_delta_seq(77),
+                        "expected last_delta_seq recorded before session switch"
+                    );
+                    let switched = engine
+                        .request_auth_pair(&pair_code, &label)
+                        .await
+                        .map_err(|e| anyhow::anyhow!("chaos web request_auth_pair failed: {e}"))?;
+                    ensure!(
+                        switched.authenticated
+                            && switched.session_id.is_some()
+                            && switched.session_id != old_sid
+                            && engine.session_id() == old_sid
+                            && engine.preferences().session.last_project.as_deref()
+                                == Some(GLOBAL_PROJECT_ID),
+                        "request_auth_pair must not prematurely mutate local session/prefs: switched={switched:?} cur={:?}",
+                        engine.session_id()
+                    );
+                    engine.set_authenticated(&switched).await;
+                    ensure!(
+                        engine.session_id() == switched.session_id
+                            && engine.preferences().session.session_id == switched.session_id
+                            && engine.preferences().session.last_project.is_none()
+                            && engine.preferences().device.theme == theme_req
+                            && !engine.is_duplicate_chat_delta_seq(1),
+                        "session switch via set_authenticated must clear stale session prefs/delta seq and preserve device theme: {:?}",
+                        engine.preferences()
+                    );
+                    Ok(())
+                })?;
+                self.expected_theme = cur_theme;
+                self.expected_last_project = None;
+                self.session_isolation_tested = true;
+                world.hit("chaos.web.session_switch_request_auth_pair");
             }
         }
         Ok(())

@@ -3847,8 +3847,17 @@ fn verify_full_stack_web_engine_resilience(
             ws_eng.ws_state() == WsConnectionState::Connected && !ws_eng.ws_banner_visible(),
             "expected gen=1 connected"
         );
+        // Record chat delta seqs on gen=1: same-connection duplicates & lower seqs are dropped.
+        ensure!(
+            !ws_eng.is_duplicate_chat_delta_seq(1)
+                && !ws_eng.is_duplicate_chat_delta_seq(50)
+                && ws_eng.is_duplicate_chat_delta_seq(50)
+                && ws_eng.is_duplicate_chat_delta_seq(1),
+            "same-connection chat delta dedup failed on gen=1"
+        );
 
-        // Foreground/reconnect spawns gen=2 and opens it.
+        // Foreground/reconnect spawns gen=2 and opens it (simulating server restart where
+        // server delta seq restarts at 1).
         ws_eng.on_ws_error(gen1); // transient disconnect on gen=1
         ws_host.advance_ms(600);
         let fg_actions = ws_eng.on_foreground();
@@ -3864,6 +3873,28 @@ fn verify_full_stack_web_engine_resilience(
                 && !ws_eng.ws_banner_visible()
                 && epoch_after_gen2 >= 1,
             "expected gen=2 connected with bumped reconnect_epoch={epoch_after_gen2}"
+        );
+        ensure!(
+            !ws_eng.is_duplicate_chat_delta_seq(1),
+            "POST-RESTART DELTA BLACKOUT: WS reconnect on_ws_open(gen=2) must clear last_delta_seq so seq=1 is accepted"
+        );
+        ensure!(
+            ws_eng.is_duplicate_chat_delta_seq(1),
+            "chat delta dedup must remain active after gen=2 reconnect"
+        );
+        // Stale `on_ws_open(gen=1)` must NOT clear `last_delta_seq`.
+        let stale_open = ws_eng.on_ws_open(gen1);
+        ensure!(
+            stale_open.is_empty() && ws_eng.is_duplicate_chat_delta_seq(1),
+            "stale on_ws_open(gen=1) must not clear last_delta_seq: {stale_open:?}"
+        );
+        // `WsAction::Resync` on an already-connected socket via `reconnect_now()` must also
+        // clear `last_delta_seq`.
+        ensure!(!ws_eng.is_duplicate_chat_delta_seq(12));
+        let resync_acts = ws_eng.reconnect_now();
+        ensure!(
+            resync_acts == vec![WsAction::Resync] && !ws_eng.is_duplicate_chat_delta_seq(1),
+            "WsAction::Resync must clear last_delta_seq: {resync_acts:?}"
         );
 
         // Late `onclose(gen=1)` and `onerror(gen=1)` arrive AFTER `gen=2` opened -> MUST BE IGNORED!
@@ -4237,7 +4268,15 @@ fn verify_full_stack_web_engine_resilience(
             "request_auth_pair must return new session without prematurely mutating engine state: switched={switched_sess:?} current={:?}",
             pair_eng.session_id()
         );
+        ensure!(
+            !pair_eng.is_duplicate_chat_delta_seq(77) && pair_eng.is_duplicate_chat_delta_seq(77),
+            "expected last_delta_seq recorded before session switch"
+        );
         pair_eng.set_authenticated(&switched_sess).await;
+        ensure!(
+            !pair_eng.is_duplicate_chat_delta_seq(1),
+            "session switch via set_authenticated must clear last_delta_seq"
+        );
         ensure!(
             pair_eng.session_id() == switched_sess.session_id
                 && pair_eng.preferences().session.session_id == switched_sess.session_id

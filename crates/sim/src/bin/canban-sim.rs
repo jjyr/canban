@@ -236,12 +236,13 @@ struct FailureReport {
     shrunk: Option<ShrunkReport>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq)]
 struct SeedDigest {
     scenario: &'static str,
     seed: u64,
     ops: usize,
     digest: u64,
+    elapsed_secs: f64,
 }
 
 // Collect only for requested, bounded reports. Sort by replay identity so
@@ -254,13 +255,14 @@ impl SeedDigests {
         Self(enabled.then(|| Arc::new(Mutex::new(Vec::new()))))
     }
 
-    fn record(&self, scenario: Scenario, seed: u64, ops: usize, digest: u64) {
+    fn record(&self, scenario: Scenario, seed: u64, ops: usize, digest: u64, elapsed_secs: f64) {
         if let Some(rows) = &self.0 {
             rows.lock().unwrap().push(SeedDigest {
                 scenario: scenario.name(),
                 seed,
                 ops,
                 digest,
+                elapsed_secs,
             });
         }
     }
@@ -272,7 +274,7 @@ impl SeedDigests {
             .as_ref()
             .and_then(|rows| rows.try_lock().ok().map(|rows| rows.clone()))
             .unwrap_or_default();
-        rows.sort_unstable();
+        rows.sort_unstable_by_key(|row| (row.scenario, row.seed, row.ops, row.digest));
         rows
     }
 }
@@ -381,6 +383,7 @@ impl SimReport {
                 "seed": run.seed,
                 "ops": run.ops,
                 "digest": format!("{:#018x}", run.digest),
+                "elapsed_secs": (run.elapsed_secs * 1000.0).round() / 1000.0,
             })).collect::<Vec<_>>(),
             "failures": failures,
         })
@@ -1919,7 +1922,14 @@ fn run_corpus(
 
                     match res {
                         Ok(digest) => {
-                            digests.record(entry.scenario, entry.seed, entry.ops, digest);
+                            let elapsed_secs = t0.elapsed().as_secs_f64();
+                            digests.record(
+                                entry.scenario,
+                                entry.seed,
+                                entry.ops,
+                                digest,
+                                elapsed_secs,
+                            );
                             passed_count.fetch_add(1, Ordering::Relaxed);
                             println!(
                                 "[{n}/{total} w{worker_id}] PASS  {:<15} seed={:<20} ops={:<4} digest={:#018x} ({:.2}s)",
@@ -1927,7 +1937,7 @@ fn run_corpus(
                                 entry.seed,
                                 entry.ops,
                                 digest,
-                                t0.elapsed().as_secs_f64(),
+                                elapsed_secs,
                             );
                         }
                         Err(e) => {
@@ -2248,7 +2258,14 @@ fn run_suite(
 
                     match res {
                         Ok(digest) => {
-                            digests.record(entry.scenario, entry.seed, entry.ops, digest);
+                            let elapsed_secs = t0.elapsed().as_secs_f64();
+                            digests.record(
+                                entry.scenario,
+                                entry.seed,
+                                entry.ops,
+                                digest,
+                                elapsed_secs,
+                            );
                             passed_count.fetch_add(1, Ordering::Relaxed);
                             if workers > 1 {
                                 println!(
@@ -2257,7 +2274,7 @@ fn run_suite(
                                     entry.scenario.name(),
                                     entry.seed,
                                     digest,
-                                    t0.elapsed().as_secs_f64()
+                                    elapsed_secs
                                 );
                             } else {
                                 println!(
@@ -2265,7 +2282,7 @@ fn run_suite(
                                     entry.scenario.name(),
                                     entry.seed,
                                     digest,
-                                    t0.elapsed().as_secs_f64()
+                                    elapsed_secs
                                 );
                             }
                         }
@@ -2696,14 +2713,15 @@ fn run_random(
 
                     match res {
                         Ok(digest) => {
-                            digests.record(sc, seed, ops, digest);
+                            let elapsed_secs = t0.elapsed().as_secs_f64();
+                            digests.record(sc, seed, ops, digest, elapsed_secs);
                             passed_count.fetch_add(1, Ordering::Relaxed);
                             println!(
                                 "[w{worker_id} #{n:<5}] PASS {:<15} seed={:<20} digest={:#018x} ({:.2}s)",
                                 sc.name(),
                                 seed,
                                 digest,
-                                t0.elapsed().as_secs_f64(),
+                                elapsed_secs,
                             );
                         }
                         Err(e) => {
@@ -3333,6 +3351,7 @@ mod tests {
                 seed: 7,
                 ops: 60,
                 digest: 0x99,
+                elapsed_secs: 1.2345,
             }],
             failures: vec![fail_rep],
         };
@@ -3391,6 +3410,7 @@ mod tests {
             parsed["successful_seeds"][0]["digest"],
             "0x0000000000000099"
         );
+        assert_eq!(parsed["successful_seeds"][0]["elapsed_secs"], 1.235);
         assert_eq!(f0["digest"], "0x0011223344556677");
         assert_eq!(f0["shrunk"]["orig_ops"], 60);
         assert_eq!(f0["shrunk"]["shrunk_ops"], 2);
