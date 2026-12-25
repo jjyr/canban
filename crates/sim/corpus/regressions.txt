@@ -32,3 +32,5 @@ multihost_ui_interaction 2026 # Desktop OS sleep-resume auto-catchup of WebUI me
 chaos 14217807142652299713 40 # Reconnect must evict stale active SwarmAnchor/Subagent entries from ReadCache after remote crash
 chaos 13947811701158746835 50 # Outbox drain must retry transient agent concurrency budget exhaustion instead of marking Failed
 chaos 14430570650942758631 50 # Post-bounce recovery oracle must distinguish live warm Idle persistent swarm sessions from dead/missing ACP sessions
+chaos 14322244997025178917 50 # Heal stale half-open remote stream before chaos UI swarm setup RPCs (chat.thread.create + bot.create)
+chaos 17441131338566973082 50 # Guard GitHub chaos fault arming against active net/stream faults and paused/archived projects (zero vacuous faults)

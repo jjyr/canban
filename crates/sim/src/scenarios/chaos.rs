@@ -2686,12 +2686,25 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                         let gh_rate_limited = world.server(&gh_host).is_some_and(|s| {
                             s.github_rate_limit_blocked_until(s.now_ms()).is_some()
                         });
+                        let gh_project_active = world
+                            .server(&gh_host)
+                            .and_then(|s| s.snapshot().ok())
+                            .is_some_and(|snap| {
+                                snap.projects.iter().any(|p| {
+                                    p.id == gh_pid && p.github.as_ref().is_some_and(|g| !g.paused)
+                                })
+                            });
+                        let gh_stream_cfg =
+                            world.stream_fault_policy().effective_config(Some(&gh_host));
                         let can_drive_sync = world.server(&gh_host).is_some()
                             && !partitioned_remotes.contains(&gh_host)
+                            && !world.link_has_active_net_fault(PRIMARY_CLIENT, &gh_host)
+                            && !gh_stream_cfg.is_half_open_blackhole()
                             && !(auth_revoked && gh_host == auth_host)
                             && host_is_connected(world, PRIMARY_CLIENT, &gh_host)
                             && gh_clock_ready
-                            && !gh_rate_limited;
+                            && !gh_rate_limited
+                            && gh_project_active;
 
                         let mut armed_fault: Option<(&'static str, bool)> = None;
                         // (fault_name, expects_error_or_stat_err)

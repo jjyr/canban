@@ -10865,6 +10865,12 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
         return Ok(());
     };
     let ui_thread_title = format!("Chaos UI Swarm Thread {seed}");
+    // Ensure any stale half-open remote stream from earlier chaos packet-loss ops is
+    // healed and connected before setup RPCs (`chat.thread.create` + non-outbox `bot.create`).
+    // Natural recovery without forced reconnect was already verified in `quiesce_natural_with`.
+    if client_host != "local" {
+        world.heal_and_quiesce(10_000)?;
+    }
     let created_tid = match world.client_call(
         "chat.thread.create",
         json!({
@@ -10880,6 +10886,16 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
     let Some(created_tid) = created_tid else {
         return Ok(());
     };
+    if client_host != "local" {
+        let connected = world
+            .client_host_summaries_on(PRIMARY_CLIENT)
+            .iter()
+            .find(|s| s.id == client_host)
+            .is_some_and(|s| s.is_connected());
+        if !connected {
+            world.heal_and_quiesce(10_000)?;
+        }
+    }
     // Create a deterministic Agy steer bot on `client_host` BEFORE injecting WAN latency so
     // Desktop & Mobile steer checks NEVER silently skip due to missing `other_tid` or
     // non-native-steer default agent mutations in chaos!
