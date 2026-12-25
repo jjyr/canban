@@ -463,7 +463,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "canban_report_outcome must not require approval under conservative policy, got: {report_outcome_resp:?}"
         );
 
-        // 4c. Bot-less session (`bot_id: None`) uses `balanced_default()`:
+        // 4c. Bot-less `TrustedOwner` session (`bot_id: None`) uses `PermissionPolicy::balanced()`:
         //     auto-approves `canban_create_task`, `canban_list_tasks`, `canban_get_task`,
         //     and `canban_update_task` (with `task_id`), while still requiring approval for
         //     `Decision` (`canban_approve_gate`) and `Config` (`canban_bot_schedule_create`).
@@ -586,6 +586,65 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(
             botless_config_val["status"].as_str() == Some("pending_approval"),
             "bot-less Config tool must still require approval, got: {botless_config_val}"
+        );
+
+        // 4d. Bot-less `UntrustedExternal` session (`bot_id: None`) MUST fail-closed to
+        //     `PermissionPolicy::strict()`, requiring approval for Dispatch tools
+        //     (`canban_create_task`, `canban_update_task`) instead of auto-approving them.
+        let botless_untrusted_token = srv.mcp_registry().issue_token(
+            "sess-botless-untrusted",
+            McpTokenClaims {
+                actor_kind: McpActorKind::CardAgent,
+                bot_id: None,
+                scope_id: None,
+                resource_ref: None,
+                source_trust: McpSourceTrust::UntrustedExternal,
+                enabled_toolsets: vec![
+                    "core".into(),
+                    "schedule".into(),
+                    "workflow".into(),
+                    "kanban".into(),
+                ],
+                issued_at: srv.now_ms() as i64,
+                expires_at: srv.now_ms() as i64 + 60_000,
+            },
+        )?;
+        let untrusted_create_task_resp = srv
+            .mcp_call_in_process(
+                &botless_untrusted_token,
+                tool_call_req(
+                    36,
+                    "canban_create_task",
+                    json!({
+                        "title": "Untrusted Botless Task",
+                        "body": "Must require approval under strict fallback.",
+                    }),
+                ),
+            )
+            .context("expected response for bot-less untrusted canban_create_task")?;
+        let untrusted_create_task_val = parse_tool_json(&untrusted_create_task_resp)?;
+        ensure!(
+            untrusted_create_task_val["status"].as_str() == Some("pending_approval"),
+            "bot-less UntrustedExternal canban_create_task must require approval, got: {untrusted_create_task_val}"
+        );
+
+        let untrusted_update_task_resp = srv
+            .mcp_call_in_process(
+                &botless_untrusted_token,
+                tool_call_req(
+                    37,
+                    "canban_update_task",
+                    json!({
+                        "task_id": created_task_id,
+                        "title": "Untrusted Botless Update Attempt",
+                    }),
+                ),
+            )
+            .context("expected response for bot-less untrusted canban_update_task")?;
+        let untrusted_update_task_val = parse_tool_json(&untrusted_update_task_resp)?;
+        ensure!(
+            untrusted_update_task_val["status"].as_str() == Some("pending_approval"),
+            "bot-less UntrustedExternal canban_update_task must require approval, got: {untrusted_update_task_val}"
         );
 
         // Approve the pending post and verify it executes cleanly.

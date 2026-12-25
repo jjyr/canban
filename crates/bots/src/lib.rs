@@ -283,39 +283,6 @@ impl PermissionPolicy {
         }
     }
 
-    /// Safe default policy: `Read` is auto-approved; all mutating/decision domains require approval.
-    pub fn conservative_default() -> Self {
-        Self {
-            read: PermissionMode::AutoApprove,
-            memory: PermissionMode::RequireApproval,
-            dispatch: PermissionMode::RequireApproval,
-            decision: PermissionMode::RequireApproval,
-            config: PermissionMode::RequireApproval,
-        }
-    }
-
-    /// Balanced default policy: `Read`, `Memory`, and `Dispatch` are auto-approved;
-    /// `Decision` and `Config` require approval.
-    pub fn balanced_default() -> Self {
-        Self::balanced()
-    }
-
-    /// Fully autonomous policy (still subject to the `UntrustedExternal` hard wall).
-    pub fn all_auto_approve() -> Self {
-        Self::auto()
-    }
-
-    /// Strict policy requiring approval for every domain, including `Read`.
-    pub fn all_require_approval() -> Self {
-        Self {
-            read: PermissionMode::RequireApproval,
-            memory: PermissionMode::RequireApproval,
-            dispatch: PermissionMode::RequireApproval,
-            decision: PermissionMode::RequireApproval,
-            config: PermissionMode::RequireApproval,
-        }
-    }
-
     pub fn from_tier(tier: PermissionTier) -> Self {
         match tier {
             PermissionTier::Strict => Self::strict(),
@@ -361,14 +328,22 @@ impl PermissionPolicy {
         }
     }
 
-    pub fn set_mode(&mut self, domain: CapabilityDomain, mode: PermissionMode) {
-        match domain {
-            CapabilityDomain::Read => self.read = mode,
-            CapabilityDomain::Memory => self.memory = mode,
-            CapabilityDomain::Dispatch => self.dispatch = mode,
-            CapabilityDomain::Decision => self.decision = mode,
-            CapabilityDomain::Config => self.config = mode,
-        }
+    /// Returns `true` when the Untrusted Source Hard Wall forces approval regardless of
+    /// Bot policy settings (`SourceTrust::UntrustedExternal` with `Memory`, `Decision`,
+    /// `Config`, or any `high_risk_write` tool).
+    pub fn is_untrusted_hard_walled(
+        domain: CapabilityDomain,
+        source_trust: SourceTrust,
+        high_risk_write: bool,
+    ) -> bool {
+        source_trust.is_untrusted()
+            && (high_risk_write
+                || matches!(
+                    domain,
+                    CapabilityDomain::Memory
+                        | CapabilityDomain::Decision
+                        | CapabilityDomain::Config
+                ))
     }
 
     /// Evaluate the effective permission mode enforcing the Untrusted Source Hard Wall:
@@ -380,15 +355,7 @@ impl PermissionPolicy {
         source_trust: SourceTrust,
         high_risk_write: bool,
     ) -> PermissionMode {
-        if source_trust.is_untrusted()
-            && (high_risk_write
-                || matches!(
-                    domain,
-                    CapabilityDomain::Memory
-                        | CapabilityDomain::Decision
-                        | CapabilityDomain::Config
-                ))
-        {
+        if Self::is_untrusted_hard_walled(domain, source_trust, high_risk_write) {
             return PermissionMode::RequireApproval;
         }
         self.mode_for(domain)

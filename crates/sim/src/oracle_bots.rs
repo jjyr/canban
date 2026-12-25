@@ -1957,7 +1957,7 @@ fn check_global_acp_zero_duplicate_delivery(world: &SimWorld) -> Result<()> {
 /// Verifies the `UntrustedExternal` hard wall invariant against a maximally permissive policy:
 /// `Memory`, `Decision`, and `Config` must NEVER be auto-approved for `UntrustedExternal`.
 fn check_untrusted_hard_wall_policy() -> Result<()> {
-    let permissive = McpPermissionPolicy::all_auto_approve();
+    let permissive = McpPermissionPolicy::auto();
     let untrusted_claims = McpTokenClaims {
         actor_kind: McpActorKind::Bot,
         bot_id: Some("oracle-probe".into()),
@@ -1987,7 +1987,7 @@ fn check_untrusted_hard_wall_policy() -> Result<()> {
                 PermissionEvaluator::evaluate(&untrusted_claims, &permissive, &spec, 1_000);
             ensure!(
                 matches!(decision, PermissionDecision::RequireApproval { .. }),
-                "UNTRUSTED HARD WALL VIOLATION: domain={domain:?} high_risk={high_risk} was not RequireApproval under all_auto_approve policy (got {decision:?})"
+                "UNTRUSTED HARD WALL VIOLATION: domain={domain:?} high_risk={high_risk} was not RequireApproval under auto policy (got {decision:?})"
             );
         }
     }

@@ -72,32 +72,28 @@ impl PermissionEvaluator {
             };
         }
 
-        if claims.source_trust == McpSourceTrust::UntrustedExternal
-            && (matches!(
-                tool.domain,
-                McpCapabilityDomain::Memory
-                    | McpCapabilityDomain::Decision
-                    | McpCapabilityDomain::Config
-            ) || tool.high_risk_write)
-        {
-            return PermissionDecision::RequireApproval {
-                reason: format!(
-                    "untrusted external source cannot auto-approve '{}' (domain={}, high_risk_write={})",
-                    tool.name,
-                    tool.domain.as_str(),
-                    tool.high_risk_write
-                ),
-            };
-        }
-
-        match policy.mode_for(tool.domain) {
+        match policy.effective_mode(tool.domain, claims.source_trust, tool.high_risk_write) {
             McpPermissionMode::AutoApprove => PermissionDecision::Allow,
-            McpPermissionMode::RequireApproval => PermissionDecision::RequireApproval {
-                reason: format!(
-                    "policy requires approval for capability domain '{}'",
-                    tool.domain.as_str()
-                ),
-            },
+            McpPermissionMode::RequireApproval => {
+                let reason = if McpPermissionPolicy::is_untrusted_hard_walled(
+                    tool.domain,
+                    claims.source_trust,
+                    tool.high_risk_write,
+                ) {
+                    format!(
+                        "untrusted external source cannot auto-approve '{}' (domain={}, high_risk_write={})",
+                        tool.name,
+                        tool.domain.as_str(),
+                        tool.high_risk_write
+                    )
+                } else {
+                    format!(
+                        "policy requires approval for capability domain '{}'",
+                        tool.domain.as_str()
+                    )
+                };
+                PermissionDecision::RequireApproval { reason }
+            }
         }
     }
 }

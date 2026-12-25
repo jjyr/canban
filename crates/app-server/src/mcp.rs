@@ -1926,7 +1926,10 @@ impl AppServer {
         let policy = bot_opt
             .as_ref()
             .map(|bot| bot.permission_policy.clone())
-            .unwrap_or_else(McpPermissionPolicy::balanced_default);
+            .unwrap_or_else(|| match claims.source_trust {
+                SourceTrust::UntrustedExternal => McpPermissionPolicy::strict(),
+                SourceTrust::TrustedOwner => McpPermissionPolicy::balanced(),
+            });
 
         let now_ms = self.now_ms() as i64;
         let mut executor = AppMcpExecutor { server: self };
