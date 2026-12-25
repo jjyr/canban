@@ -6656,6 +6656,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                     &sr.project_id,
                     &sr.rule_id,
                 );
+                // [B-WORKER] Local agent worker reports pre-quiesce cardless schedule completion to its host AppServer.
                 let _ = world.server_call(
                     server_key(&wf_host),
                     "execution.report",
