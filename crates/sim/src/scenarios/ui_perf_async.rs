@@ -6393,6 +6393,7 @@ pub fn run(seed: u64) -> Result<u64> {
         mobile_conversation_create_feedback_and_concurrency(world, now_ms, seed)?;
         transient_refresh_and_mutation_decoupling_regressions(world, now_ms, seed)?;
         committed_writes_and_settled_turns_reconcile_regressions(world, now_ms, seed)?;
+        deferred_outbox_wakeup_isolation_regressions(world, seed)?;
         InvariantOracle::default().check_quiescent_invariants(world)?;
         Ok(super::finalize_digest(world))
     })
@@ -7782,5 +7783,401 @@ fn committed_writes_and_settled_turns_reconcile_regressions(
     );
 
     world.hit("ui_perf_async.committed_writes_and_settled_turns_reconcile");
+    Ok(())
+}
+
+/// Real-Turmoil DST contract for `DrainReport.deferred`, `RemoteHostSlot.refresh_requested`,
+/// and `wake_host_for_outbox_drain` on a connected remote host with an active push stream:
+///
+/// 1. Deferred busy `chat.send` outbox retries (`100 -> 200 -> 400 -> 800 -> 1600 -> 2000ms`)
+///    execute multiple retry attempts via `wake_host_for_outbox_drain` while triggering ZERO
+///    redundant `app.state` RPCs on `remote-a`.
+/// 2. An explicit `MultiHostClient::wake_host("remote-a")` while the outbox item is STILL
+///    deferred (`Queued`) is NEVER swallowed and executes an `app.state` refresh.
+/// 3. Resolving the blocking ACP permission allows Turn 1 to finish and Turn 2's deferred
+///    outbox `chat.send` to drain automatically (`outbox` count == 0), with both turns
+///    present on both client and server and `WireDedupAudit::assert_all_clean()` passing.
+fn deferred_outbox_wakeup_isolation_regressions(world: &mut SimWorld, seed: u64) -> Result<()> {
+    use crate::{
+        acp_fake::{SimAcpPermissionSpec, SimAcpScriptedTurn},
+        world::PRIMARY_CLIENT,
+    };
+    use canban_sync::outbox::{MutationKind, MutationState, Outbox};
+    use canban_types::{AcpSessionState, SyncItemState, unqualified_entity_id};
+
+    const TARGET_HOST: &str = "remote-a";
+
+    world.heal_and_quiesce(10_000)?;
+
+    let repo_dir = world.project_dir("remote-outbox-wakeup-repo")?;
+    std::fs::create_dir_all(format!("{repo_dir}/.git"))?;
+    if let Some(exec) = world.exec_runner(TARGET_HOST) {
+        exec.register_git_repo(&repo_dir, SimGitRepo::default());
+    }
+
+    // Create project & chat thread on `remote-a` through the real `MultiHostClient` over Turmoil TCP.
+    let remote_proj: Project = serde_json::from_value(world.client_call(
+        "project.create",
+        json!({
+            "host_id": TARGET_HOST,
+            "directory": repo_dir,
+            "name": "Deferred Outbox Wakeup Project",
+            "target_branch": "main",
+        }),
+        None,
+    )?)?;
+    let created_thread = world.client_call(
+        "chat.thread.create",
+        json!({
+            "host_id": TARGET_HOST,
+            "project_id": remote_proj.id,
+            "title": "Deferred Outbox Wakeup Thread",
+        }),
+        Some(&remote_proj.id),
+    )?;
+    let merged_thread_id = created_thread["thread"]["id"]
+        .as_str()
+        .context("remote-a chat.thread.create missing thread.id")?
+        .to_owned();
+    let raw_thread_id = unqualified_entity_id(&merged_thread_id).to_owned();
+
+    // Script Turn 1 to pause in `WaitingPermission` (keeping the thread legitimately busy),
+    // and Turn 2 to complete cleanly once the deferred outbox `chat.send` drains.
+    let acp = world
+        .acp(TARGET_HOST)
+        .context("remote-a SimAcpTransport missing")?;
+    acp.enqueue_turn(SimAcpScriptedTurn {
+        updates: vec![
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Turn 1 waiting on permission. " }
+            }),
+            json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "Turn 1 completed after approval." }
+            }),
+        ],
+        permission_request: Some(SimAcpPermissionSpec {
+            tool_call: json!({
+                "toolCallId": format!("tc-outbox-wakeup-{seed}"),
+                "title": "Hold remote-a turn in WaitingPermission",
+                "kind": "execute",
+            }),
+            ..SimAcpPermissionSpec::default()
+        }),
+        stop_reason: "end_turn".to_owned(),
+        inter_chunk_delay_ms: 40,
+        ..SimAcpScriptedTurn::default()
+    });
+    acp.enqueue_turn(SimAcpScriptedTurn {
+        updates: vec![json!({
+            "sessionUpdate": "agent_message_chunk",
+            "content": { "type": "text", "text": "Turn 2 deferred outbox reply completed." }
+        })],
+        stop_reason: "end_turn".to_owned(),
+        ..SimAcpScriptedTurn::default()
+    });
+
+    // Start Turn 1 via real `MultiHostClient` and wait until `WaitingPermission` + open PendingAction.
+    let send1_text = format!("Turn 1 permission gate {seed}");
+    let _ = world.client_call(
+        "chat.send",
+        json!({
+            "host_id": TARGET_HOST,
+            "thread_id": merged_thread_id,
+            "text": send1_text,
+            "client_request_key": format!("outbox-wakeup-send1-{seed}"),
+        }),
+        Some(&remote_proj.id),
+    )?;
+    world.wait_until(10_000, |w| {
+        let snap = w.client_merged_snapshot()?;
+        let waiting = snap.chat_threads.iter().any(|t| {
+            t.id == merged_thread_id
+                && t.active_acp_state == Some(AcpSessionState::WaitingPermission)
+        });
+        let has_open_perm = snap.pending_actions.iter().any(|a| {
+            a.status == PendingActionStatus::Open
+                && snap.host_of(&a.id) == TARGET_HOST
+                && unqualified_entity_id(&a.thread_id) == raw_thread_id
+        });
+        Ok(waiting && has_open_perm)
+    })?;
+    let open_perm_id = world
+        .client_merged_snapshot()?
+        .pending_actions
+        .into_iter()
+        .find(|a| {
+            a.status == PendingActionStatus::Open
+                && unqualified_entity_id(&a.thread_id) == raw_thread_id
+        })
+        .map(|a| a.id)
+        .context("expected open permission PendingAction on remote-a")?;
+
+    // Partition `remote-a` briefly so the second `chat.send` enters the client outbox cleanly.
+    world.partition(PRIMARY_CLIENT, TARGET_HOST);
+    world.client_reconnect(Some(TARGET_HOST))?;
+    world.wait_until(10_000, |w| {
+        Ok(w.client_host_summaries()
+            .into_iter()
+            .any(|h| h.id == TARGET_HOST && !h.is_connected()))
+    })?;
+
+    let send2_text = format!("Turn 2 queued while offline {seed}");
+    let send2_key = format!("outbox-wakeup-send2-{seed}");
+    let send2_receipt = world.client_call(
+        "chat.send",
+        json!({
+            "host_id": TARGET_HOST,
+            "thread_id": merged_thread_id,
+            "text": send2_text,
+            "client_request_key": send2_key,
+        }),
+        Some(&remote_proj.id),
+    )?;
+    ensure!(
+        send2_receipt.get("offline_queued").and_then(Value::as_bool) == Some(true),
+        "chat.send while remote-a is partitioned must return offline_queued=true: {send2_receipt}"
+    );
+
+    // Repair the link and wait for natural reconnect (push stream active, refresh_requested=false)
+    // and for the initial deferred replay attempt to settle back to `Queued`.
+    world.repair(PRIMARY_CLIENT, TARGET_HOST);
+    world.wait_until(10_000, |w| {
+        Ok(w.client_host_summaries()
+            .into_iter()
+            .any(|h| h.id == TARGET_HOST && h.is_connected()))
+    })?;
+
+    let read_send2_outbox_entry = |w: &SimWorld| -> Result<(MutationState, u32)> {
+        let data_dir = w
+            .client_data_dir_named(PRIMARY_CLIENT)
+            .context("missing primary client data_dir")?;
+        let outbox = Outbox::load(
+            data_dir
+                .join("cache/hosts")
+                .join(format!("{TARGET_HOST}.outbox.json")),
+        );
+        let op = outbox
+            .ops
+            .iter()
+            .find(|op| {
+                op.kind == MutationKind::ChatSend
+                    && op.params.get("client_request_key").and_then(Value::as_str)
+                        == Some(send2_key.as_str())
+            })
+            .context("expected deferred chat.send mutation in remote-a outbox")?;
+        Ok((op.state.clone(), op.attempts))
+    };
+
+    // Wait until initial connect/handshake sync AND at least one deferred busy retry settle
+    // cleanly back to `Queued` (past the 100ms + 200ms initial retries so connect sync is quiet).
+    world.advance(Duration::from_millis(350))?;
+    world.wait_until(2_000, |w| {
+        let queued_in_view = w.client_sync_items().iter().any(|it| {
+            it.host_id == TARGET_HOST
+                && it.mutation_id == send2_key
+                && it.state == SyncItemState::Queued
+        });
+        if !queued_in_view {
+            return Ok(false);
+        }
+        let (state, attempts) = read_send2_outbox_entry(w)?;
+        Ok(matches!(state, MutationState::Queued) && attempts >= 1)
+    })?;
+    let (state_before, attempts_before) = read_send2_outbox_entry(world)?;
+    ensure!(
+        matches!(state_before, MutationState::Queued) && attempts_before >= 1,
+        "expected queued deferred chat.send with attempts >= 1 before window, got state={state_before:?} attempts={attempts_before}"
+    );
+
+    // [B-ORACLE] Read server RPC counters to verify live push stream and zero poll storm.
+    let srv = world
+        .server(TARGET_HOST)
+        .context("missing remote-a server handle")?;
+    ensure!(
+        srv.subscribe_rejection_count() == 0,
+        "expected active push stream on remote-a (subscribe_rejections={})",
+        srv.subscribe_rejection_count()
+    );
+    let app_state_before = srv.app_state_call_count();
+
+    // -------------------------------------------------------------------------
+    // Invariant 1: Zero redundant `app.state` poll storm across multiple deferred
+    //              outbox retry cycles (covering 100/200/400/800/1600/2000ms backoff).
+    // -------------------------------------------------------------------------
+    world.advance(Duration::from_millis(6_000))?;
+    // If a deferred retry RPC happened to be mid-flight at the exact 6_000ms tick, wait briefly
+    // for that RPC to return to `Queued` without failing or conflicting.
+    world.wait_until(1_000, |w| {
+        Ok(w.client_sync_items().iter().any(|it| {
+            it.host_id == TARGET_HOST
+                && it.mutation_id == send2_key
+                && it.state == SyncItemState::Queued
+        }))
+    })?;
+
+    ensure!(
+        world
+            .client_host_summaries()
+            .into_iter()
+            .any(|h| h.id == TARGET_HOST && h.is_connected()),
+        "remote-a must remain Connected during deferred busy outbox retries"
+    );
+    let (state_after, attempts_after) = read_send2_outbox_entry(world)?;
+    ensure!(
+        matches!(state_after, MutationState::Queued),
+        "deferred chat.send must remain Queued while Turn 1 holds WaitingPermission, got {state_after:?}"
+    );
+    ensure!(
+        attempts_after >= attempts_before + 3,
+        "expected >= 3 additional deferred retry cycles via wake_host_for_outbox_drain over 6000ms (before={attempts_before}, after={attempts_after})"
+    );
+    let app_state_after_deferred = srv.app_state_call_count();
+    ensure!(
+        app_state_after_deferred == app_state_before,
+        "DEFERRED OUTBOX POLL STORM VIOLATION: deferred busy chat.send retries ({attempts_before} -> {attempts_after} attempts over 6000ms) triggered redundant app.state polls while push stream is live (before={app_state_before}, after={app_state_after_deferred})"
+    );
+
+    // -------------------------------------------------------------------------
+    // Invariant 2: Explicit `wake_host("remote-a")` refresh is NEVER swallowed
+    //              while an outbox mutation is deferred (`rep.deferred > 0`).
+    // -------------------------------------------------------------------------
+    world.client().wake_host(TARGET_HOST);
+    world.advance(Duration::from_millis(1_000))?;
+    world.wait_until(1_000, |w| {
+        Ok(w.client_sync_items().iter().any(|it| {
+            it.host_id == TARGET_HOST
+                && it.mutation_id == send2_key
+                && it.state == SyncItemState::Queued
+        }))
+    })?;
+    let app_state_after_explicit_wake = srv.app_state_call_count();
+    ensure!(
+        app_state_after_explicit_wake > app_state_before,
+        "EXPLICIT REFRESH SWALLOWED VIOLATION: wake_host(\"{TARGET_HOST}\") while outbox op is deferred must execute an app.state refresh (before={app_state_before}, after={app_state_after_explicit_wake})"
+    );
+
+    // -------------------------------------------------------------------------
+    // Invariant 3: Resolve blocking permission -> automatic outbox drain ->
+    //              both turns converge on client & server + WireDedupAudit clean.
+    // -------------------------------------------------------------------------
+    let _ = world.client_call(
+        "action.resolve",
+        json!({
+            "host_id": TARGET_HOST,
+            "action_id": open_perm_id,
+            "resolution": { "option_id": "allow_once", "approved": true },
+            "request_key": format!("outbox-wakeup-resolve-perm-{seed}"),
+        }),
+        Some(&remote_proj.id),
+    )?;
+
+    world.wait_until(15_000, |w| {
+        let outbox_empty = !w
+            .client_sync_items()
+            .iter()
+            .any(|it| it.host_id == TARGET_HOST);
+        if !outbox_empty {
+            return Ok(false);
+        }
+        let snap = w.client_merged_snapshot()?;
+        let thread_settled = snap.chat_threads.iter().any(|t| {
+            t.id == merged_thread_id
+                && t.last_sequence >= 4
+                && !t.active_acp_state.is_some_and(|s| s.is_active())
+        });
+        let perm_closed = !snap.pending_actions.iter().any(|a| {
+            a.status == PendingActionStatus::Open
+                && snap.host_of(&a.id) == TARGET_HOST
+                && unqualified_entity_id(&a.thread_id) == raw_thread_id
+        });
+        Ok(thread_settled && perm_closed)
+    })?;
+
+    world.heal_and_quiesce(10_000)?;
+    ensure!(
+        world.client_sync_items().is_empty(),
+        "expected client outbox empty after deferred chat.send drained, got {:?}",
+        world.client_sync_items()
+    );
+
+    let msg_text = |m: &ChatMessage| -> String {
+        m.parts
+            .iter()
+            .filter_map(|p| match p {
+                ChatContentPart::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>()
+    };
+    let assert_both_turns_present = |label: &str, msgs: &[ChatMessage]| -> Result<()> {
+        ensure!(
+            msgs.iter()
+                .any(|m| m.sender_kind == ChatSenderKind::User && msg_text(m).contains(&send1_text)),
+            "{label} missing Turn 1 user message"
+        );
+        ensure!(
+            msgs.iter()
+                .any(|m| m.sender_kind == ChatSenderKind::User && msg_text(m).contains(&send2_text)),
+            "{label} missing Turn 2 deferred user message"
+        );
+        ensure!(
+            msgs.iter().any(|m| {
+                m.status == ChatMessageStatus::Completed
+                    && msg_text(m).contains("Turn 1 completed after approval.")
+            }),
+            "{label} missing completed Turn 1 assistant reply"
+        );
+        ensure!(
+            msgs.iter().any(|m| {
+                m.status == ChatMessageStatus::Completed
+                    && msg_text(m).contains("Turn 2 deferred outbox reply completed.")
+            }),
+            "{label} missing completed Turn 2 assistant reply"
+        );
+        Ok(())
+    };
+
+    let client_msgs_val = world.client_call(
+        "chat.messages.list",
+        json!({
+            "host_id": TARGET_HOST,
+            "thread_id": merged_thread_id,
+            "limit": 50,
+        }),
+        Some(&remote_proj.id),
+    )?;
+    let client_msgs: Vec<ChatMessage> = serde_json::from_value(
+        client_msgs_val
+            .get("messages")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    )?;
+    assert_both_turns_present("client", &client_msgs)?;
+
+    // [B-ORACLE] Cross-check authoritative server transcript on `remote-a`.
+    let server_msgs_val = world.server_call(
+        TARGET_HOST,
+        "chat.messages.list",
+        json!({
+            "thread_id": raw_thread_id,
+            "limit": 50,
+        }),
+    )?;
+    let server_msgs: Vec<ChatMessage> = serde_json::from_value(
+        server_msgs_val
+            .get("messages")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    )?;
+    assert_both_turns_present("server", &server_msgs)?;
+
+    world
+        .wire_dedup_audit()
+        .assert_all_clean()
+        .map_err(|msg| anyhow!("deferred outbox wakeup WireDedupAudit violation: {msg}"))?;
+
+    world.hit("ui_perf_async.deferred_outbox_wakeup_isolation_verified");
     Ok(())
 }
