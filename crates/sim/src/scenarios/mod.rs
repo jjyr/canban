@@ -97,6 +97,8 @@ pub enum Scenario {
     MultihostChiefAggregation,
     MultihostChatFastpath,
     MultihostUiInteraction,
+    UiStuckWritingRecovery,
+    UiWireToDomParity,
     MultiHostWebPayload,
     WebFlakyReconnectAndStream,
     WebGatewayLifecycle,
@@ -145,6 +147,8 @@ impl Scenario {
         Scenario::MultihostChiefAggregation,
         Scenario::MultihostChatFastpath,
         Scenario::MultihostUiInteraction,
+        Scenario::UiStuckWritingRecovery,
+        Scenario::UiWireToDomParity,
         Scenario::MultiHostWebPayload,
         Scenario::WebFlakyReconnectAndStream,
         Scenario::WebGatewayLifecycle,
@@ -192,6 +196,8 @@ impl Scenario {
             Scenario::MultihostChiefAggregation => "multihost_chief_aggregation",
             Scenario::MultihostChatFastpath => "multihost_chat_fastpath",
             Scenario::MultihostUiInteraction => "multihost_ui_interaction",
+            Scenario::UiStuckWritingRecovery => "ui_stuck_writing_recovery",
+            Scenario::UiWireToDomParity => "ui_wire_to_dom_parity",
             Scenario::MultiHostWebPayload => "multi_host_web_payload",
             Scenario::WebFlakyReconnectAndStream => "web_flaky_reconnect_and_stream",
             Scenario::WebGatewayLifecycle => "web_gateway_lifecycle",
@@ -259,6 +265,8 @@ impl Scenario {
             "multihost_ui_interaction" | "multihost_ui" | "ui_interaction" => {
                 Ok(Scenario::MultihostUiInteraction)
             }
+            "ui_stuck_writing_recovery" | "stuck_writing" => Ok(Scenario::UiStuckWritingRecovery),
+            "ui_wire_to_dom_parity" | "wire_to_dom" => Ok(Scenario::UiWireToDomParity),
             "multi_host_web_payload" | "web_payload" | "payload" => {
                 Ok(Scenario::MultiHostWebPayload)
             }
@@ -331,6 +339,10 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::MultihostChiefAggregation => multihost_chief_aggregation::run(seed),
         Scenario::MultihostChatFastpath => multihost_chat_fastpath::run(seed),
         Scenario::MultihostUiInteraction => multihost_ui_interaction::run(seed),
+        Scenario::UiStuckWritingRecovery => {
+            multihost_ui_interaction::run_stuck_writing_recovery(seed)
+        }
+        Scenario::UiWireToDomParity => multihost_ui_interaction::run_wire_to_dom_parity(seed),
         Scenario::MultiHostWebPayload => multi_host_web_payload::run(seed),
         Scenario::WebFlakyReconnectAndStream => web_flaky_reconnect_and_stream::run(seed),
         Scenario::WebGatewayLifecycle => web_gateway_lifecycle::run(seed),

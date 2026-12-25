@@ -1111,14 +1111,30 @@ const MULTIHOST_UI_INTERACTION_REQUIRED_COVERAGE: &[&str] = &[
     "multihost_ui.item6_wan_jitter_and_monotonic_sync",
     "multihost_ui.item7_idle_zero_rpc_and_streaming_efficiency",
     "multihost_ui.item8_strict_virtual_clock_bounds",
+    "wire_dedup.zero_duplicate_streaming_and_lists_verified",
+    "content_parity.extreme_network_task_conv_bot_verified",
+    "multihost_ui.desktop_sleep_resume_webui_sync_verified",
+];
+
+const UI_STUCK_WRITING_RECOVERY_REQUIRED_COVERAGE: &[&str] = &[
+    "oracle.bots_invariants_checked",
+    "oracle.acp_zero_duplicate_delivery_checked",
+    "stuck_writing.mobile_resync_recovered",
+    "stuck_writing.non_tail_cursor_rewound",
+    "stuck_writing.delta_log_rollover_recovered",
+    "stuck_writing.settled_turns_and_split_pane_verified",
     "multihost_ui.steer_switch_thread_causal_order_verified",
     "multihost_ui.steer_background_unread_count_verified",
     "multihost_ui.mobile_steer_switch_thread_causal_order_verified",
+];
+
+const UI_WIRE_TO_DOM_PARITY_REQUIRED_COVERAGE: &[&str] = &[
+    "oracle.bots_invariants_checked",
+    "oracle.acp_zero_duplicate_delivery_checked",
     "multihost_ui.all_4_acp_backends_wire_to_dom_parity_verified",
     "multihost_ui.tool_error_output_desktop_mobile_parity_verified",
     "multihost_ui.empty_plan_header_desktop_mobile_parity_verified",
     "multihost_ui.pending_placeholder_full_page_merge_order_preserved",
-    "multihost_ui.desktop_sleep_resume_webui_sync_verified",
 ];
 
 fn full_suite_required_coverage() -> Vec<&'static str> {
@@ -1443,6 +1459,8 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::MultihostChiefAggregation => MULTIHOST_CHIEF_REQUIRED_COVERAGE,
         Scenario::MultihostChatFastpath => MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE,
         Scenario::MultihostUiInteraction => MULTIHOST_UI_INTERACTION_REQUIRED_COVERAGE,
+        Scenario::UiStuckWritingRecovery => UI_STUCK_WRITING_RECOVERY_REQUIRED_COVERAGE,
+        Scenario::UiWireToDomParity => UI_WIRE_TO_DOM_PARITY_REQUIRED_COVERAGE,
         Scenario::MultiHostWebPayload => MULTI_HOST_WEB_PAYLOAD_REQUIRED_COVERAGE,
         Scenario::WebFlakyReconnectAndStream => WEB_FLAKY_RECONNECT_AND_STREAM_REQUIRED_COVERAGE,
         Scenario::WebGatewayLifecycle => WEB_GATEWAY_LIFECYCLE_REQUIRED_COVERAGE,
@@ -1840,8 +1858,10 @@ fn scenario_cost_rank(sc: Scenario) -> u16 {
         Scenario::ProjectImportExport => 720,
         Scenario::AcpStateMachineAndSteer => 680,
         Scenario::UiPerfAsync => 650,
+        Scenario::UiStuckWritingRecovery => 640,
         Scenario::ReviewAndEvents => 620,
         Scenario::BotRedesignLifecycle => 610,
+        Scenario::UiWireToDomParity => 590,
         Scenario::ChannelMultiplatformAndAcpMode => 580,
         Scenario::RemoteHostReboot => 500,
         Scenario::UiHoverStability => 450,
@@ -3222,6 +3242,8 @@ mod tests {
             Scenario::UiPerfAsync,
             Scenario::MultihostChatFastpath,
             Scenario::MultihostUiInteraction,
+            Scenario::UiStuckWritingRecovery,
+            Scenario::UiWireToDomParity,
             Scenario::MultiHostWebPayload,
             Scenario::WebFlakyReconnectAndStream,
             Scenario::WebGatewayLifecycle,

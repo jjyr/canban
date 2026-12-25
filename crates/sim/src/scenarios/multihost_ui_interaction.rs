@@ -91,6 +91,24 @@ struct SimUiBackend {
     local_dispatcher: Option<SimClientLocalDispatcher>,
     reconnect_calls: Arc<Mutex<Vec<Option<String>>>>,
     blocking_done: Arc<(Mutex<u64>, Condvar)>,
+    blocking_gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+struct BlockingGateGuard {
+    backend: Arc<SimUiBackend>,
+}
+
+impl BlockingGateGuard {
+    fn close(backend: Arc<SimUiBackend>) -> Self {
+        backend.set_blocking_gate(false);
+        Self { backend }
+    }
+}
+
+impl Drop for BlockingGateGuard {
+    fn drop(&mut self) {
+        self.backend.set_blocking_gate(true);
+    }
 }
 
 impl SimUiBackend {
@@ -103,6 +121,22 @@ impl SimUiBackend {
             local_dispatcher,
             reconnect_calls: Arc::new(Mutex::new(Vec::new())),
             blocking_done: Arc::new((Mutex::new(0), Condvar::new())),
+            blocking_gate: Arc::new((Mutex::new(true), Condvar::new())),
+        }
+    }
+
+    fn set_blocking_gate(&self, open: bool) {
+        let mut guard = self.blocking_gate.0.lock().unwrap();
+        *guard = open;
+        if open {
+            self.blocking_gate.1.notify_all();
+        }
+    }
+
+    fn wait_blocking_gate(&self) {
+        let mut guard = self.blocking_gate.0.lock().unwrap();
+        while !*guard {
+            guard = self.blocking_gate.1.wait(guard).unwrap();
         }
     }
 
@@ -164,12 +198,14 @@ impl UiBackend for SimUiBackend {
     }
 
     fn merged_snapshot(&self) -> Result<Snapshot> {
+        self.wait_blocking_gate();
         let res = self.inner.merged_snapshot();
         self.notify_blocking_done();
         res
     }
 
     fn merged_runtime_state(&self) -> Result<Option<canban_types::RuntimeState>> {
+        self.wait_blocking_gate();
         let res = self.inner.merged_runtime_state();
         self.notify_blocking_done();
         res
@@ -700,13 +736,31 @@ impl DesktopSimSession {
         }
         let count = drained.len();
         if !drained.is_empty() {
-            self.act(move |ui| {
-                canban_ui::handle_backend_events(ui, drained);
-            })?;
-            // Deterministically settle any `spawn_blocking` refresh triggered by `Host` events
-            // BEFORE returning to `SimWorld::step_once()`.
             if include_host_events {
-                self.wait_refresh_settled()?;
+                let backend = self
+                    .driver
+                    .lock()
+                    .backend
+                    .clone()
+                    .context("Desktop backend missing")?;
+                let mut seen = backend.blocking_epoch();
+                let refreshing_after = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let refreshing_flag = refreshing_after.clone();
+                {
+                    let _gate = BlockingGateGuard::close(backend.clone());
+                    self.act(move |ui| {
+                        canban_ui::handle_backend_events(ui, drained);
+                        refreshing_flag.store(ui.refreshing.get_untracked(), Ordering::SeqCst);
+                    })?;
+                }
+                if refreshing_after.load(Ordering::SeqCst) {
+                    backend.wait_blocking_tick(&mut seen, Duration::from_secs(5));
+                    self.wait_refresh_settled()?;
+                }
+            } else {
+                self.act(move |ui| {
+                    canban_ui::handle_backend_events(ui, drained);
+                })?;
             }
         }
         Ok(count)
@@ -1189,11 +1243,31 @@ impl MobileSimSession {
         }
         let count = drained.len();
         if !drained.is_empty() {
-            self.act(move |ui, _| {
-                canban_ui::handle_backend_events(ui, drained);
-            })?;
             if include_host_events {
-                self.wait_refresh_settled()?;
+                let backend = self
+                    .driver
+                    .lock()
+                    .backend
+                    .clone()
+                    .context("Mobile backend missing")?;
+                let mut seen = backend.blocking_epoch();
+                let refreshing_after = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let refreshing_flag = refreshing_after.clone();
+                {
+                    let _gate = BlockingGateGuard::close(backend.clone());
+                    self.act(move |ui, _| {
+                        canban_ui::handle_backend_events(ui, drained);
+                        refreshing_flag.store(ui.refreshing.get_untracked(), Ordering::SeqCst);
+                    })?;
+                }
+                if refreshing_after.load(Ordering::SeqCst) {
+                    backend.wait_blocking_tick(&mut seen, Duration::from_secs(5));
+                    self.wait_refresh_settled()?;
+                }
+            } else {
+                self.act(move |ui, _| {
+                    canban_ui::handle_backend_events(ui, drained);
+                })?;
             }
         }
         Ok(count)
@@ -1317,6 +1391,116 @@ fn wait_reconnect_recorded(
         backend.wait_blocking_tick(&mut seen, Duration::from_millis(10));
     }
     bail!("reconnect_host task did not settle deterministically within 5s (recorded={recorded:?})")
+}
+
+struct DevpcMountedUiHarness {
+    desktop: DesktopSimSession,
+    mobile: MobileSimSession,
+    devpc_proj: String,
+}
+
+/// Minimal `SimWorld` + mounted Desktop/Mobile UI bootstrap for `devpc`-focused
+/// UI regression scenarios (`ui_stuck_writing_recovery`, `ui_wire_to_dom_parity`).
+fn bootstrap_devpc_mounted_ui(world: &mut SimWorld, seed: u64) -> Result<DevpcMountedUiHarness> {
+    // Register simulated ACP binaries on both hosts so host-scoped `acp.runtimes.list`
+    // (triggered when selecting remote `devpc` threads) reports installed runtimes matching
+    // the attached `SimAcpTransport`.
+    for host_name in ["local-server", "devpc"] {
+        if let Some(exec) = world.exec_runner(host_name) {
+            for bin in ["agy", "codex", "claude", "pi", "pi-acp"] {
+                exec.register_executable(bin, format!("/sim/bin/{bin}"));
+            }
+        }
+    }
+
+    world.heal_and_quiesce(15_000)?;
+
+    let devpc_dir = world.project_dir("ui-int-devpc")?;
+    let devpc_proj = world.client_call(
+        "project.create",
+        json!({
+            "host_id": "devpc",
+            "name": "DevPCRemote",
+            "directory": devpc_dir,
+        }),
+        None,
+    )?["id"]
+        .as_str()
+        .context("devpc project.create missing id")?
+        .to_owned();
+
+    world.heal_and_quiesce(15_000)?;
+
+    let desktop = DesktopSimSession::new(world, seed ^ 0x207_D357)?;
+    ensure!(
+        canban_ui::backend::get().is_none(),
+        "DST must NEVER populate global OnceLock backend::BACKEND"
+    );
+    let mobile = MobileSimSession::new(world, seed ^ 0x207_A0B1)?;
+
+    Ok(DevpcMountedUiHarness {
+        desktop,
+        mobile,
+        devpc_proj,
+    })
+}
+
+/// Dedicated DST scenario for Phase 10: Stuck `"Writing…"` Recovery Regression Suite
+/// (RC1–RC5, RC6a/6c/6d/6e, steer/switch causal order, background unread count).
+pub fn run_stuck_writing_recovery(seed: u64) -> Result<u64> {
+    let mut cfg = SimWorldConfig::desktop_default(seed, "ui_stuck_writing_recovery");
+    cfg.remote_hosts = vec!["devpc".into()];
+    cfg.min_latency_ms = 2;
+    cfg.max_latency_ms = 10;
+
+    run_with_world(cfg, |world| {
+        let mut oracle = InvariantOracle::default();
+        // Test 10c exercises `MultiHostClient::subscribe_mapped` lag recovery on a secondary
+        // `"mobile-client"` connected to `"devpc"`.
+        world.add_client("mobile-client", false)?;
+        let mut ui = bootstrap_devpc_mounted_ui(world, seed)?;
+        let mut web_devpc = WebUiSimSession::new(world, "devpc", seed ^ 0x9E7D, 120, 180)?;
+
+        run_phase_10_stuck_writing_regressions(
+            world,
+            &mut ui.desktop,
+            &mut ui.mobile,
+            &mut web_devpc,
+            &ui.devpc_proj,
+            seed,
+        )?;
+
+        oracle.check_final_invariants(world)?;
+        check_bots_invariants(world)?;
+        Ok(finalize_digest(world))
+    })
+}
+
+/// Dedicated DST scenario for Phase 11: Bug #3 Pending Placeholder Chronological Merge Order +
+/// All-4-ACP-Backend (`Agy`, `Codex`, `Claude`, `Pi`) Wire->DB->Desktop/Mobile Rendered DOM
+/// Exact Content & Order Parity + BUG-P5 Failed-Tool Error+Output Rendering Parity.
+pub fn run_wire_to_dom_parity(seed: u64) -> Result<u64> {
+    let mut cfg = SimWorldConfig::desktop_default(seed, "ui_wire_to_dom_parity");
+    cfg.remote_hosts = vec!["devpc".into()];
+    cfg.min_latency_ms = 2;
+    cfg.max_latency_ms = 10;
+
+    run_with_world(cfg, |world| {
+        let mut oracle = InvariantOracle::default();
+        let mut ui = bootstrap_devpc_mounted_ui(world, seed)?;
+
+        run_phase_11_wire_to_dom_parity_and_placeholder_order(
+            world,
+            &mut ui.desktop,
+            &mut ui.mobile,
+            &ui.devpc_proj,
+            seed,
+        )?;
+
+        oracle.check_final_invariants(world)?;
+        check_bots_invariants(world)?;
+        Ok(finalize_digest(world))
+    })
 }
 
 pub fn run(seed: u64) -> Result<u64> {
@@ -6599,28 +6783,24 @@ pub fn run(seed: u64) -> Result<u64> {
             );
             world.hit("wire_dedup.zero_duplicate_streaming_and_lists_verified");
             world.hit("content_parity.extreme_network_task_conv_bot_verified");
-
-            // Phase 10: Stuck `"Writing…"` Recovery Regression Suite (RC1–RC5, RC6a/6c/6d/6e).
-            run_phase_10_stuck_writing_regressions(
-                world,
-                &mut s,
-                &mut ms,
-                &mut web_devpc,
-                &devpc_proj,
-                seed,
-            )?;
-
-            // Phase 11: Bug #3 Pending Placeholder Chronological Merge Order +
-            //           All-4-ACP-Backend (Agy/Codex/Claude/Pi) Wire->DB->Desktop/Mobile
-            //           Rendered DOM Exact Content & Order Parity + BUG-P5 Tool Details Parity.
-            run_phase_11_wire_to_dom_parity_and_placeholder_order(
-                world,
-                &mut s,
-                &mut ms,
-                &devpc_proj,
-                seed,
-            )?;
         }
+
+        // Phase 12: Desktop OS Sleep -> WebUI Concurrent Writes -> Desktop Wakeup Auto-Catchup.
+        // Reproduces and locks down the exact production bug where a sleeping Desktop client missed
+        // intermediate WebUI messages on wake, only syncing subsequent post-wake messages.
+        {
+            let mut desk_sleep = DesktopSimSession::new(world, seed ^ 0x51EE_0001)?;
+            assert_desktop_sleep_resume_webui_sync(
+                world,
+                &mut desk_sleep,
+                "local-server",
+                "local",
+                seed ^ 0x51EE_0002,
+                "Phase 12 (Desktop Sleep-Resume)",
+            )?;
+            world.hit("multihost_ui.desktop_sleep_resume_webui_sync_verified");
+        }
+        world.heal_and_quiesce(8_000)?;
 
         // Final full quiescence & universal invariants check!
         oracle.check_final_invariants(world)?;
@@ -9846,21 +10026,6 @@ fn run_phase_11_wire_to_dom_parity_and_placeholder_order(
         phase11_failures.join("\n  - ")
     );
     world.hit("multihost_ui.all_4_acp_backends_wire_to_dom_parity_verified");
-    // Phase 12: Desktop OS Sleep -> WebUI Concurrent Writes -> Desktop Wakeup Auto-Catchup.
-    // Reproduces and locks down the exact production bug where a sleeping Desktop client missed
-    // intermediate WebUI messages on wake, only syncing subsequent post-wake messages.
-    {
-        let mut desk_sleep = DesktopSimSession::new(world, seed ^ 0x51EE_0001)?;
-        assert_desktop_sleep_resume_webui_sync(
-            world,
-            &mut desk_sleep,
-            "local-server",
-            "local",
-            seed ^ 0x51EE_0002,
-            "Phase 12 (Desktop Sleep-Resume)",
-        )?;
-        world.hit("multihost_ui.desktop_sleep_resume_webui_sync_verified");
-    }
     world.heal_and_quiesce(8_000)?;
     Ok(())
 }
