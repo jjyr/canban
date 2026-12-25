@@ -20,9 +20,9 @@ use canban_bots::{
     AcpSessionRecord, AcpSessionState, ActionCard, ActionCardOption, Bot, BotCommandInfo,
     ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread,
     ContextCompactionBuilder, DiffFileStat, PendingAction, PendingActionStatus, PlanStep,
-    ResourceRef, SourceTrust, SubagentStep,
+    SourceTrust, SubagentStep,
 };
-use canban_mcp::{McpActorKind, McpResourceRef, McpSourceTrust, McpTokenClaims};
+use canban_mcp::{McpActorKind, McpTokenClaims};
 use std::collections::BTreeMap;
 
 /// Default TTL (2 hours) for short-lived per-session MCP bearer tokens.
@@ -1653,21 +1653,6 @@ fn map_profile_backend(kind: canban_runtimes::AcpBackendKind) -> AcpBackendKind 
         canban_runtimes::AcpBackendKind::Agy => AcpBackendKind::Agy,
         canban_runtimes::AcpBackendKind::Codex => AcpBackendKind::Codex,
         canban_runtimes::AcpBackendKind::Pi => AcpBackendKind::Pi,
-    }
-}
-
-fn map_source_trust_to_mcp(trust: SourceTrust) -> McpSourceTrust {
-    match trust {
-        SourceTrust::TrustedOwner => McpSourceTrust::TrustedOwner,
-        SourceTrust::UntrustedExternal => McpSourceTrust::UntrustedExternal,
-    }
-}
-
-fn map_resource_ref_to_mcp(r: &ResourceRef) -> McpResourceRef {
-    McpResourceRef {
-        kind: r.kind.clone(),
-        id: r.id.clone(),
-        scope_id: r.scope_id.clone(),
     }
 }
 
@@ -5007,14 +4992,14 @@ impl AppServer {
             };
             let resource_ref = match &thread.owner {
                 canban_bots::ThreadOwner::Bot { .. } => None,
-                canban_bots::ThreadOwner::Resource(r) => Some(map_resource_ref_to_mcp(r)),
+                canban_bots::ThreadOwner::Resource(r) => Some(r.clone()),
             };
             let claims = McpTokenClaims {
                 actor_kind,
                 bot_id: bot_opt.as_ref().map(|b| b.id.clone()),
                 scope_id: thread.scope_id.clone(),
                 resource_ref,
-                source_trust: map_source_trust_to_mcp(req.source_trust),
+                source_trust: req.source_trust,
                 enabled_toolsets,
                 issued_at: now_ms as i64,
                 expires_at: (now_ms as i64).saturating_add(DEFAULT_MCP_TOKEN_TTL_MS),

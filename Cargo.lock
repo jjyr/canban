@@ -769,6 +769,7 @@ name = "canban-mcp"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "canban-bots",
  "serde",
  "serde_json",
 ]

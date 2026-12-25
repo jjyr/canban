@@ -12,5 +12,6 @@ categories.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+canban-bots.workspace = true
 serde.workspace = true
 serde_json.workspace = true

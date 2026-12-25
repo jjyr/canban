@@ -120,6 +120,7 @@ impl Scenario {
         Scenario::ClientPages,
         Scenario::EnvSync,
         Scenario::HerdrLifecycle,
+        Scenario::Reclaim,
         Scenario::Notifications,
         Scenario::SchedulesAndBudget,
         Scenario::WorkflowFaults,
@@ -284,9 +285,14 @@ impl Scenario {
             "token_usage" | "tokens" | "cache_usage" => Ok(Scenario::TokenUsage),
             "workbench_annotations" | "annotations" => Ok(Scenario::WorkbenchAnnotations),
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
-            other => bail!(
-                "Unknown scenario '{other}'. Expected one of: card_automation, remote_faults, github_sync, client_pages, env_sync, herdr_lifecycle, reclaim, notifications, schedules_and_budget, workflow_faults, multi_client_sync, transport_auth, workspaces_delivery, project_import_export, sessions_and_adoption, review_and_events, scheduler_cross_contention, ui_hover_stability, ui_perf_async, acp_lifecycle_recovery, mcp_permission_and_security, bot_kanban_decoupling, chat_to_kanban_delivery, multihost_chief_aggregation, multi_host_web_payload, web_flaky_reconnect_and_stream, web_gateway_lifecycle, workflow_bot_acp_execution, channel_telegram_lifecycle, channel_security_and_formatting, chaos"
-            ),
+            other => {
+                let mut expected: Vec<&str> = Self::ALL_NAMED.iter().map(Scenario::name).collect();
+                expected.push(Scenario::Chaos.name());
+                bail!(
+                    "Unknown scenario '{other}'. Expected one of: {}",
+                    expected.join(", ")
+                );
+            }
         }
     }
 }

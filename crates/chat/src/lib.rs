@@ -61,7 +61,7 @@ pub fn resource_thread_id(kind: &str, id: &str) -> String {
 }
 
 /// Generic reference to an external domain resource without coupling `canban-chat` to Kanban types.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ResourceRef {
     pub kind: String,
     pub id: String,

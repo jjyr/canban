@@ -68,7 +68,9 @@ fn default_acp_agent() -> String {
 }
 
 /// Trust classification of the event or caller initiating a bot turn, tool call, or workflow run.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceTrust {
     #[default]
@@ -145,6 +147,14 @@ pub enum CapabilityDomain {
 }
 
 impl CapabilityDomain {
+    pub const ALL: [Self; 5] = [
+        Self::Read,
+        Self::Memory,
+        Self::Dispatch,
+        Self::Decision,
+        Self::Config,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Read => "read",
@@ -157,7 +167,9 @@ impl CapabilityDomain {
 }
 
 /// Approval policy for a capability domain.
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[derive(
+    Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord, Hash,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionMode {
     AutoApprove,
@@ -271,6 +283,39 @@ impl PermissionPolicy {
         }
     }
 
+    /// Safe default policy: `Read` is auto-approved; all mutating/decision domains require approval.
+    pub fn conservative_default() -> Self {
+        Self {
+            read: PermissionMode::AutoApprove,
+            memory: PermissionMode::RequireApproval,
+            dispatch: PermissionMode::RequireApproval,
+            decision: PermissionMode::RequireApproval,
+            config: PermissionMode::RequireApproval,
+        }
+    }
+
+    /// Balanced default policy: `Read`, `Memory`, and `Dispatch` are auto-approved;
+    /// `Decision` and `Config` require approval.
+    pub fn balanced_default() -> Self {
+        Self::balanced()
+    }
+
+    /// Fully autonomous policy (still subject to the `UntrustedExternal` hard wall).
+    pub fn all_auto_approve() -> Self {
+        Self::auto()
+    }
+
+    /// Strict policy requiring approval for every domain, including `Read`.
+    pub fn all_require_approval() -> Self {
+        Self {
+            read: PermissionMode::RequireApproval,
+            memory: PermissionMode::RequireApproval,
+            dispatch: PermissionMode::RequireApproval,
+            decision: PermissionMode::RequireApproval,
+            config: PermissionMode::RequireApproval,
+        }
+    }
+
     pub fn from_tier(tier: PermissionTier) -> Self {
         match tier {
             PermissionTier::Strict => Self::strict(),
@@ -313,6 +358,16 @@ impl PermissionPolicy {
             CapabilityDomain::Dispatch => self.dispatch,
             CapabilityDomain::Decision => self.decision,
             CapabilityDomain::Config => self.config,
+        }
+    }
+
+    pub fn set_mode(&mut self, domain: CapabilityDomain, mode: PermissionMode) {
+        match domain {
+            CapabilityDomain::Read => self.read = mode,
+            CapabilityDomain::Memory => self.memory = mode,
+            CapabilityDomain::Dispatch => self.dispatch = mode,
+            CapabilityDomain::Decision => self.decision = mode,
+            CapabilityDomain::Config => self.config = mode,
         }
     }
 

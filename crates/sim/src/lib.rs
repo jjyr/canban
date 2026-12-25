@@ -6,7 +6,6 @@ pub mod clock;
 pub mod exec;
 pub mod github;
 pub mod herdr;
-pub mod mcp_fake;
 pub mod net;
 pub mod oracle;
 pub mod oracle_bots;

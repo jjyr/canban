@@ -97,34 +97,6 @@ run = "python3 scripts/acceptance-dev.py"
 depends = ["build"]
 run = "python3 scripts/acceptance.py"
 
-[tasks.acceptance-real]
-depends = ["build"]
-run = "python3 scripts/acceptance-real.py"
-
-[tasks.acceptance-real-interactive]
-depends = ["build"]
-run = "python3 scripts/acceptance-real-interactive.py"
-
-[tasks.acceptance-real-claude]
-depends = ["build"]
-run = "python3 scripts/acceptance-real-claude.py"
-
-[tasks.acceptance-real-workflows]
-depends = ["build"]
-run = "python3 scripts/acceptance-real-workflows.py"
-
-[tasks.acceptance-native]
-depends = ["build"]
-run = "python3 scripts/acceptance-native.py"
-
-[tasks.acceptance-terminals]
-depends = ["build"]
-run = "python3 scripts/acceptance-terminals.py"
-
-[tasks.acceptance-terminal-context]
-depends = ["build"]
-run = "python3 scripts/acceptance-terminal-context.py"
-
 [tasks.acceptance-events]
 depends = ["build"]
 run = "python3 scripts/acceptance-events.py"
@@ -184,10 +156,6 @@ run = "python3 scripts/test-release-upgrade.py"
 [tasks.test-integration]
 depends = ["build"]
 run = "python3 scripts/run-acceptance.py --suite integration"
-
-[tasks.acceptance-editor]
-depends = ["build"]
-run = "python3 scripts/acceptance-editor.py"
 
 [tasks.acceptance-agent-launch]
 depends = ["terminal-deps"]

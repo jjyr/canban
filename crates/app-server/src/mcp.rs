@@ -4,15 +4,14 @@
 use super::*;
 use canban_bots::{
     ActionCard, ActionCardOption, ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind,
-    PendingAction, PendingActionStatus, PermissionMode, PermissionPolicy, ResourceRef, RichEmbed,
-    RoutingRules, SourceTrust, ThreadOwner, bot_thread_id,
+    PendingAction, PendingActionStatus, ResourceRef, RichEmbed, SourceTrust, ThreadOwner,
+    bot_thread_id,
 };
 use canban_mcp::{
     ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_PARSE_ERROR, ERR_UNAUTHORIZED, JsonRpcId,
     JsonRpcRequest, JsonRpcResponse, McpCapabilityDomain, McpDispatcher, McpImplementationInfo,
-    McpPermissionMode, McpPermissionPolicy, McpSourceTrust, McpTokenClaims, McpTokenStore,
-    McpToolCallResult, McpToolExecutor, McpToolSpec, TokenVerifyError, ToolAnnotations,
-    ToolsetRegistry, humanize_mcp_tool_name,
+    McpPermissionPolicy, McpTokenClaims, McpTokenStore, McpToolCallResult, McpToolExecutor,
+    McpToolSpec, TokenVerifyError, ToolAnnotations, ToolsetRegistry, humanize_mcp_tool_name,
 };
 use canban_transport::{MAX_FRAME_BYTES, read_bounded_line, write_json_line_async};
 
@@ -78,30 +77,6 @@ impl McpSessionRegistry {
 
     pub fn active_token_count(&self) -> usize {
         self.store.lock().unwrap().len()
-    }
-}
-
-fn convert_mode(mode: PermissionMode) -> McpPermissionMode {
-    match mode {
-        PermissionMode::AutoApprove => McpPermissionMode::AutoApprove,
-        PermissionMode::RequireApproval => McpPermissionMode::RequireApproval,
-    }
-}
-
-pub(crate) fn convert_policy(policy: &PermissionPolicy) -> McpPermissionPolicy {
-    McpPermissionPolicy {
-        read: convert_mode(policy.read),
-        memory: convert_mode(policy.memory),
-        dispatch: convert_mode(policy.dispatch),
-        decision: convert_mode(policy.decision),
-        config: convert_mode(policy.config),
-    }
-}
-
-fn mcp_trust_to_bot(trust: McpSourceTrust) -> SourceTrust {
-    match trust {
-        McpSourceTrust::TrustedOwner => SourceTrust::TrustedOwner,
-        McpSourceTrust::UntrustedExternal => SourceTrust::UntrustedExternal,
     }
 }
 
@@ -1171,52 +1146,11 @@ impl AppMcpExecutor<'_> {
         tool_name: &str,
         arguments: Value,
         claims: &McpTokenClaims,
-        already_approved: bool,
     ) -> Result<McpToolCallResult> {
         let now_ms = self.server.now_ms();
-        let caller_trust = mcp_trust_to_bot(claims.source_trust);
+        let caller_trust = claims.source_trust;
 
         match tool_name {
-            "canban_read_memory" => {
-                let bot_id = arguments
-                    .get("bot_id")
-                    .and_then(Value::as_str)
-                    .or(claims.bot_id.as_deref())
-                    .context("bot_id is required to read memory")?;
-                let store = self.server.store.lock().unwrap();
-                let mem = store.db().get_bot_memory(bot_id)?;
-                Ok(McpToolCallResult::json(json!({
-                    "bot_id": bot_id,
-                    "memory": mem,
-                })))
-            }
-            "canban_update_memory" => {
-                let bot_id = arguments
-                    .get("bot_id")
-                    .and_then(Value::as_str)
-                    .or(claims.bot_id.as_deref())
-                    .context("bot_id is required to update memory")?;
-                if claims.actor_kind != canban_mcp::McpActorKind::System
-                    && let Some(caller) = claims.bot_id.as_deref()
-                    && caller != canban_bots::CHIEF_BOT_ID
-                    && bot_id != caller
-                {
-                    bail!(
-                        "Bot '{caller}' is not permitted to update memory for another bot ('{bot_id}')"
-                    );
-                }
-                let content = arguments
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .context("content is required to update memory")?;
-                let updated = self
-                    .server
-                    .store
-                    .lock()
-                    .unwrap()
-                    .write_topic("chat", |db| db.upsert_bot_memory(bot_id, content, now_ms))?;
-                Ok(McpToolCallResult::json(serde_json::to_value(updated)?))
-            }
             "canban_post_message" => {
                 let thread_id = self.resolve_thread_for_claims(&arguments, claims);
                 let text = arguments
@@ -1299,11 +1233,7 @@ impl AppMcpExecutor<'_> {
                     .and_then(Value::as_u64)
                     .map(|secs| now_ms.saturating_add(secs.saturating_mul(1000)));
                 let action_id = format!("act-{}", self.server.next_id());
-                let resource_ref = claims.resource_ref.as_ref().map(|r| ResourceRef {
-                    kind: r.kind.clone(),
-                    id: r.id.clone(),
-                    scope_id: r.scope_id.clone(),
-                });
+                let resource_ref = claims.resource_ref.clone();
                 let action = PendingAction {
                     id: action_id.clone(),
                     host_id: "local".into(),
@@ -1396,87 +1326,6 @@ impl AppMcpExecutor<'_> {
                     actions.retain(|a| a.scope_id.as_deref() == Some(scope));
                 }
                 Ok(McpToolCallResult::json(json!({ "actions": actions })))
-            }
-            "canban_route_to_bot" => {
-                let target = arguments
-                    .get("target")
-                    .and_then(Value::as_str)
-                    .context("target bot slug or id is required")?;
-                let message_text = arguments
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .context("message is required")?;
-                let bots = self.server.store.lock().unwrap().db().list_bots()?;
-                let decision = RoutingRules::strict()
-                    .evaluate_route(&bots, target, caller_trust)
-                    .with_context(|| format!("Target bot not found or disabled: {target}"))?;
-
-                let sender_id = claims.bot_id.as_deref().unwrap_or("system");
-                self.server
-                    .validate_delegation_chain(sender_id, &decision.target_bot_id)?;
-
-                // Untrusted callers routing to another bot require explicit human approval
-                // to prevent prompt-injection laundering into privileged bots like `* Chief`.
-                // When re-executing after `mcp_approval` CAS succeeds (`already_approved`),
-                // deliver directly while preserving `decision.propagated_trust`.
-                if decision.require_approval && !already_approved {
-                    let thread_id = self.resolve_thread_for_claims(&arguments, claims);
-                    let action_id = format!("act-{}", self.server.next_id());
-                    let pending = PendingAction {
-                        id: action_id.clone(),
-                        host_id: "local".into(),
-                        kind: "bot_route".into(),
-                        status: PendingActionStatus::Open,
-                        thread_id: thread_id.clone(),
-                        message_id: None,
-                        bot_id: claims.bot_id.clone(),
-                        scope_id: claims.scope_id.clone(),
-                        resource_ref: None,
-                        acp_session_id: None,
-                        source_trust: decision.propagated_trust,
-                        title: format!("Approve routing to @{}", decision.target_slug),
-                        payload: json!({
-                            "target_bot_id": decision.target_bot_id,
-                            "target_slug": decision.target_slug,
-                            "message": message_text,
-                            "propagated_trust": decision.propagated_trust,
-                        }),
-                        expires_at: None,
-                        created_at: now_ms,
-                        resolved_at: None,
-                        resolved_by: None,
-                        resolution_request_key: None,
-                        resolution: None,
-                        host_offline: false,
-                    };
-                    self.server
-                        .store
-                        .lock()
-                        .unwrap()
-                        .write_topic("chat", |db| db.save_pending_action(&pending))?;
-                    self.server.dispatch_web_push(WebPushMessage {
-                        title: "Approval required".to_owned(),
-                        body: pending.title.clone(),
-                        url: crate::web_push::build_deep_link(&[
-                            ("thread", &thread_id),
-                            ("action", &action_id),
-                        ]),
-                        tag: Some(format!("action:{action_id}")),
-                    });
-                    return Ok(McpToolCallResult::json(json!({
-                        "status": "pending_approval",
-                        "action_id": action_id,
-                        "propagated_trust": decision.propagated_trust,
-                    })));
-                }
-
-                let delivered = self.server.deliver_routed_bot_message(
-                    &decision.target_bot_id,
-                    claims.bot_id.as_deref().unwrap_or("system"),
-                    message_text,
-                    decision.propagated_trust,
-                )?;
-                Ok(McpToolCallResult::json(delivered))
             }
             "canban_retry_schedule" => {
                 let res = self.server.call("schedule.run", arguments)?;
@@ -1660,121 +1509,6 @@ impl AppMcpExecutor<'_> {
                 }
                 let res = self.server.call("card.get", params)?;
                 Ok(McpToolCallResult::json(res))
-            }
-            "canban_propose_card" => {
-                let thread_id = self.resolve_thread_for_claims(&arguments, claims);
-                let title = arguments
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .context("title is required")?
-                    .to_owned();
-                let body = arguments
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let project_id = arguments
-                    .get("project_id")
-                    .and_then(Value::as_str)
-                    .or(claims.scope_id.as_deref())
-                    .map(str::to_owned);
-                let stage = arguments
-                    .get("stage")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let action_id = format!("act-{}", self.server.next_id());
-                let payload = json!({
-                    "project_id": project_id,
-                    "title": title,
-                    "body": body,
-                    "stage": stage,
-                });
-                let options = vec![
-                    ActionCardOption {
-                        id: "dispatch".into(),
-                        label: "Dispatch".into(),
-                        style: Some("primary".into()),
-                    },
-                    ActionCardOption {
-                        id: "dismiss".into(),
-                        label: "Dismiss".into(),
-                        style: Some("secondary".into()),
-                    },
-                ];
-                let action = PendingAction {
-                    id: action_id.clone(),
-                    host_id: "local".into(),
-                    kind: "card_proposal".into(),
-                    status: PendingActionStatus::Open,
-                    thread_id: thread_id.clone(),
-                    message_id: None,
-                    bot_id: claims.bot_id.clone(),
-                    scope_id: project_id.clone(),
-                    resource_ref: None,
-                    acp_session_id: None,
-                    source_trust: caller_trust,
-                    title: title.clone(),
-                    payload: payload.clone(),
-                    expires_at: None,
-                    created_at: now_ms,
-                    resolved_at: None,
-                    resolved_by: None,
-                    resolution_request_key: None,
-                    resolution: None,
-                    host_offline: false,
-                };
-                let (saved_msg, saved_action) =
-                    self.server
-                        .store
-                        .lock()
-                        .unwrap()
-                        .write_topic("chat", |db| {
-                            let msg = ChatMessage {
-                                id: format!("msg-{}", self.server.next_id()),
-                                thread_id: thread_id.clone(),
-                                sequence: 0,
-                                client_request_key: None,
-                                sender_kind: ChatSenderKind::Bot,
-                                sender_id: claims
-                                    .bot_id
-                                    .clone()
-                                    .unwrap_or_else(|| "system".to_owned()),
-                                profile_id: None,
-                                external_sender: None,
-                                parts: vec![ChatContentPart::ActionCard(ActionCard {
-                                    action_id: action_id.clone(),
-                                    kind: "card_proposal".into(),
-                                    title,
-                                    body,
-                                    status: "open".into(),
-                                    options,
-                                    resource_ref: None,
-                                    payload,
-                                })],
-                                status: ChatMessageStatus::Completed,
-                                created_at: now_ms,
-                                updated_at: now_ms,
-                            };
-                            let (inserted, _) = db.append_chat_message(&msg)?;
-                            let mut act = action;
-                            act.message_id = Some(inserted.id.clone());
-                            db.save_pending_action(&act)?;
-                            Ok((inserted, act))
-                        })?;
-                self.server.emit_chat_delta(&thread_id, &saved_msg);
-                self.server.dispatch_web_push(WebPushMessage {
-                    title: "Proposal awaiting review".to_owned(),
-                    body: saved_action.title.clone(),
-                    url: crate::web_push::build_deep_link(&[
-                        ("thread", &thread_id),
-                        ("action", &saved_action.id),
-                    ]),
-                    tag: Some(format!("action:{}", saved_action.id)),
-                });
-                Ok(McpToolCallResult::json(json!({
-                    "action": saved_action,
-                    "message_id": saved_msg.id,
-                })))
             }
             "canban_create_task" => {
                 let mut params = arguments;
@@ -2027,7 +1761,7 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
         arguments: Value,
         claims: &McpTokenClaims,
     ) -> Result<McpToolCallResult> {
-        self.execute_tool_inner(&tool.name, arguments, claims, false)
+        self.execute_tool_inner(&tool.name, arguments, claims)
     }
 
     fn on_approval_required(
@@ -2040,12 +1774,8 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
         let now_ms = self.server.now_ms();
         let thread_id = self.resolve_thread_for_claims(&arguments, claims);
         let action_id = format!("act-{}", self.server.next_id());
-        let source_trust = mcp_trust_to_bot(claims.source_trust);
-        let resource_ref = claims.resource_ref.as_ref().map(|r| ResourceRef {
-            kind: r.kind.clone(),
-            id: r.id.clone(),
-            scope_id: r.scope_id.clone(),
-        });
+        let source_trust = claims.source_trust;
+        let resource_ref = claims.resource_ref.clone();
         let human_title = humanize_mcp_tool_name(&tool.name);
         let payload = json!({
             "tool": tool.name,
@@ -2195,7 +1925,7 @@ impl AppServer {
         }
         let policy = bot_opt
             .as_ref()
-            .map(|bot| convert_policy(&bot.permission_policy))
+            .map(|bot| bot.permission_policy.clone())
             .unwrap_or_else(McpPermissionPolicy::balanced_default);
 
         let now_ms = self.now_ms() as i64;
@@ -2235,7 +1965,7 @@ impl AppServer {
                 .context("mcp_approval action missing claims")?,
         )?;
         let executor = AppMcpExecutor { server: self };
-        let res = executor.execute_tool_inner(normalized_tool_name, arguments, &claims, true)?;
+        let res = executor.execute_tool_inner(normalized_tool_name, arguments, &claims)?;
         Ok(Some(serde_json::to_value(res)?))
     }
 
