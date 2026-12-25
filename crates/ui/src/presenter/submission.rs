@@ -119,13 +119,11 @@ fn chat_thread_matches(
 struct WriteStamp {
     host: String,
     epoch: u64,
-    host_synced_at: Option<u64>,
 }
 
 #[derive(Default, Debug)]
 pub struct CommittedWrites {
     write_epoch: u64,
-    last_observed_host_sync: BTreeMap<String, u64>,
     cards: BTreeMap<String, Card>,
     card_revisions: BTreeMap<String, u64>,
     removed_cards: BTreeSet<String>,
@@ -204,23 +202,9 @@ impl CommittedWrites {
     fn alloc_write_stamp(&mut self, host: &str) -> WriteStamp {
         let epoch = self.write_epoch;
         self.write_epoch = self.write_epoch.saturating_add(1);
-        let effective_host = if host.is_empty() { "local" } else { host };
-        let host_synced_at = self.last_observed_host_sync.get(effective_host).copied();
         WriteStamp {
             host: host.to_owned(),
             epoch,
-            host_synced_at,
-        }
-    }
-
-    fn record_observed_host_syncs(&mut self, snapshot: &Snapshot) {
-        for (hid, summary) in &snapshot.host_summaries {
-            if let Some(ts) = summary.last_synced_at {
-                self.last_observed_host_sync
-                    .entry(hid.clone())
-                    .and_modify(|cur| *cur = (*cur).max(ts))
-                    .or_insert(ts);
-            }
         }
     }
 
@@ -240,18 +224,18 @@ impl CommittedWrites {
         } else {
             stamp.host.as_str()
         };
-        if let Some(summary) = snapshot.host_summaries.get(effective_host) {
-            if !summary.connection.is_connected() {
-                return false;
-            }
-            if !summary.is_local
-                && let Some(prev_sync) = stamp.host_synced_at
-                && summary.last_synced_at.is_some_and(|cur| cur <= prev_sync)
-            {
-                return false;
-            }
+        // `fetch_started_write_epoch` guarantees causal inclusion only for the local
+        // authoritative fetch (Desktop local host and WebUI single-host `/api/state`).
+        // Remote host slices come from `MultiHostClient`'s asynchronous cache (where
+        // `HostSummary.last_synced_at` is also bumped by heartbeats and runtime-only
+        // refreshes), so fail closed for any non-local host.
+        if effective_host != "local" {
+            return false;
         }
-        true
+        match snapshot.host_summaries.get("local") {
+            Some(summary) => summary.is_local && summary.connection.is_connected(),
+            None => snapshot.host_summaries.is_empty(),
+        }
     }
 
     pub fn record_terminal_hint(&mut self, hint: TerminalContext) {
@@ -1293,7 +1277,6 @@ impl CommittedWrites {
         snapshot: &mut Snapshot,
         fetch_started_write_epoch: Option<u64>,
     ) {
-        self.record_observed_host_syncs(snapshot);
         self.record_observed_terminal_contexts(snapshot);
         self.terminal_hints.retain(|id, hint| {
             (hint_applies(snapshot, hint) || self.terminals.contains_key(id))
@@ -1368,7 +1351,6 @@ impl CommittedWrites {
         snapshot: &mut Snapshot,
         fetch_started_write_epoch: Option<u64>,
     ) {
-        self.record_observed_host_syncs(snapshot);
         self.record_observed_terminal_contexts(snapshot);
         self.terminal_hints.retain(|id, hint| {
             (hint_applies(snapshot, hint) || self.terminals.contains_key(id))

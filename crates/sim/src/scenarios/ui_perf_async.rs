@@ -6981,70 +6981,145 @@ fn committed_writes_and_settled_turns_reconcile_regressions(
         cw.pending_default_acp_agent()
     );
 
-    // 1c. Remote host (`is_local: false`) cached snapshot safety: a local refresh merging an
-    //     unchanged remote cache (`last_synced_at` unchanged) must preserve the remote write;
-    //     once `last_synced_at` advances, Client B's remote edit wins cleanly.
-    let mut remote_snap = base_snap.clone();
-    let mut devpc_host = remote_snap
-        .host_summaries
-        .get("local")
-        .cloned()
-        .context("missing local host")?;
-    devpc_host.id = "devpc".into();
-    devpc_host.name = "devpc".into();
-    devpc_host.is_local = false;
-    devpc_host.last_synced_at = Some(now_ms);
-    remote_snap
-        .host_summaries
-        .insert("devpc".into(), devpc_host.clone());
-    remote_snap
+    // 1c. Fail-closed RYW safety across real `MultiHostClient` remote hosts, heartbeat-bumped
+    //     `last_synced_at`, `None` `last_synced_at`, missing `host_summaries`, and offline local
+    //     snapshots: non-local hosts and disconnected/missing local hosts MUST NEVER drop a
+    //     committed receipt via epoch causality!
+    let mut live_merged = world.client_merged_snapshot()?;
+    ensure!(
+        live_merged
+            .host_summaries
+            .get("local")
+            .is_some_and(|h| h.is_local && h.connection.is_connected())
+            && live_merged
+                .host_summaries
+                .get("remote-a")
+                .is_some_and(|h| !h.is_local && h.connection.is_connected()),
+        "expected real SimWorld MultiHostClient snapshot with connected local + remote-a hosts"
+    );
+    live_merged
         .chat_threads
         .push(make_thread("t-remote", "Remote Orig", 1));
-    remote_snap
+    live_merged
         .entity_hosts
-        .insert("t-remote".into(), "devpc".into());
+        .insert("t-remote".into(), "remote-a".into());
 
     let mut remote_cw = CommittedWrites::default();
-    remote_cw.reconcile_at(&mut remote_snap.clone(), Some(remote_cw.write_epoch()));
     remote_cw.record(
         "chat.thread.update",
         &json!({ "thread": make_thread("t-remote", "Remote A", 1) }),
-        "devpc",
+        "remote-a",
     );
     let after_remote_epoch = remote_cw.write_epoch();
-    // Local refresh fires before devpc cache updates (`last_synced_at` still `now_ms`).
-    let mut remote_cached_stale = remote_snap.clone();
-    remote_cw.reconcile_at(&mut remote_cached_stale, Some(after_remote_epoch));
+
+    // Case i: Real MultiHostClient snapshot where `remote-a.last_synced_at` advanced (e.g. from
+    // `PushFrame::Heartbeat` or `refresh_host_runtime_now_async`), while `slot.cached.snapshot`
+    // is still stale ("Remote Orig") -> MUST preserve "Remote A"!
+    let mut remote_heartbeat_snap = live_merged.clone();
+    remote_heartbeat_snap
+        .host_summaries
+        .get_mut("remote-a")
+        .unwrap()
+        .last_synced_at = Some(now_ms + 500);
+    remote_cw.reconcile_at(&mut remote_heartbeat_snap, Some(after_remote_epoch));
     ensure!(
-        remote_cached_stale
+        remote_heartbeat_snap
             .chat_threads
             .iter()
             .find(|t| t.id == "t-remote")
-            .is_some_and(|t| t.title == "Remote A"),
-        "remote host write must survive local refresh merging unchanged remote cached snapshot"
+            .is_some_and(|t| t.title == "Remote A")
+            && remote_cw.pending_chat_thread_count() == 1,
+        "remote-a write must fail closed and survive heartbeat/runtime last_synced_at bump"
     );
-    // Remote host finishes syncing (`last_synced_at` advances) with Client B's rename.
-    let mut remote_fresh = remote_snap.clone();
-    remote_fresh
+
+    // Case ii: `remote-a.last_synced_at == None` -> MUST preserve "Remote A"!
+    let mut remote_none_sync = live_merged.clone();
+    remote_none_sync
         .host_summaries
-        .get_mut("devpc")
+        .get_mut("remote-a")
         .unwrap()
-        .last_synced_at = Some(now_ms + 500);
-    remote_fresh
+        .last_synced_at = None;
+    remote_cw.reconcile_at(&mut remote_none_sync, Some(after_remote_epoch));
+    ensure!(
+        remote_none_sync
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "t-remote")
+            .is_some_and(|t| t.title == "Remote A")
+            && remote_cw.pending_chat_thread_count() == 1,
+        "remote-a write must fail closed when last_synced_at is None"
+    );
+
+    // Case iii: `remote-a` absent from `host_summaries` -> MUST preserve "Remote A"!
+    let mut remote_missing_summary = live_merged.clone();
+    remote_missing_summary.host_summaries.remove("remote-a");
+    remote_cw.reconcile_at(&mut remote_missing_summary, Some(after_remote_epoch));
+    ensure!(
+        remote_missing_summary
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "t-remote")
+            .is_some_and(|t| t.title == "Remote A")
+            && remote_cw.pending_chat_thread_count() == 1,
+        "remote-a write must fail closed when host_summaries omits remote-a"
+    );
+
+    // Case iv: Remote-host receipt still drains cleanly once remote snapshot actually converges.
+    let mut remote_converged = live_merged.clone();
+    remote_converged
         .chat_threads
         .iter_mut()
         .find(|t| t.id == "t-remote")
         .unwrap()
-        .title = "Remote B".into();
-    remote_cw.reconcile_at(&mut remote_fresh, Some(after_remote_epoch));
+        .title = "Remote A".into();
+    remote_cw.reconcile_at(&mut remote_converged, Some(after_remote_epoch));
     ensure!(
-        remote_fresh
+        remote_cw.pending_chat_thread_count() == 0,
+        "remote-a write must drain cleanly via field convergence once remote snapshot catches up"
+    );
+
+    // Case v: Local host offline or remote-only client (no "local" in non-empty `host_summaries`)
+    // MUST fail closed and preserve committed local writes!
+    let mut offline_cw = CommittedWrites::default();
+    offline_cw.record(
+        "chat.thread.update",
+        &json!({ "thread": make_thread("t-rename", "Offline Local A", 2) }),
+        "local",
+    );
+    let after_offline_epoch = offline_cw.write_epoch();
+    let mut offline_local_snap = base_snap.clone();
+    offline_local_snap
+        .host_summaries
+        .get_mut("local")
+        .unwrap()
+        .connection = HostConnectionState::Offline {
+        error: "ws closed".into(),
+        cached_at: Some(now_ms),
+    };
+    offline_cw.reconcile_at(&mut offline_local_snap, Some(after_offline_epoch));
+    ensure!(
+        offline_local_snap
             .chat_threads
             .iter()
-            .find(|t| t.id == "t-remote")
-            .is_some_and(|t| t.title == "Remote B")
-            && remote_cw.pending_chat_thread_count() == 0,
-        "remote host write must reconcile cleanly once devpc last_synced_at advances"
+            .find(|t| t.id == "t-rename")
+            .is_some_and(|t| t.title == "Offline Local A")
+            && offline_cw.pending_chat_thread_count() == 1,
+        "offline local snapshot must fail closed and preserve committed write"
+    );
+    let mut remote_only_snap = live_merged.clone();
+    remote_only_snap.host_summaries.remove("local");
+    remote_only_snap
+        .chat_threads
+        .push(make_thread("t-rename", "Original Title", 2));
+    offline_cw.reconcile_at(&mut remote_only_snap, Some(after_offline_epoch));
+    ensure!(
+        remote_only_snap
+            .chat_threads
+            .iter()
+            .find(|t| t.id == "t-rename")
+            .is_some_and(|t| t.title == "Offline Local A")
+            && offline_cw.pending_chat_thread_count() == 1,
+        "remote-only snapshot (non-empty host_summaries without local) must fail closed"
     );
 
     // -------------------------------------------------------------------------
