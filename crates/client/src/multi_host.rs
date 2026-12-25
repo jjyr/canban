@@ -195,6 +195,7 @@ struct RemoteHostSlot {
     conn_gen: u64,
     supervisor_epoch: u64,
     supervisor_notify: Arc<Notify>,
+    refresh_requested: AtomicBool,
     draining: Arc<tokio::sync::Mutex<()>>,
     draining_active: Arc<AtomicBool>,
     push_stream_active: bool,
@@ -266,6 +267,7 @@ impl RemoteHostSlot {
             conn_gen: 0,
             supervisor_epoch: 0,
             supervisor_notify: Arc::new(Notify::new()),
+            refresh_requested: AtomicBool::new(false),
             draining: Arc::new(tokio::sync::Mutex::new(())),
             draining_active: Arc::new(AtomicBool::new(false)),
             push_stream_active: false,
@@ -334,6 +336,7 @@ impl RemoteHostSlot {
         self.push_stream_active = false;
         self.last_heartbeat_at = None;
         self.consecutive_rpc_timeouts.store(0, Ordering::SeqCst);
+        self.refresh_requested.store(false, Ordering::SeqCst);
         if is_halted_connection_state(&next_state) || !self.saved.enabled {
             self.next_retry_at = 0;
         }
@@ -1720,6 +1723,7 @@ impl MultiHostClient {
                 if had_retry || state_changed {
                     changed.push(id.clone());
                 }
+                slot.refresh_requested.store(true, Ordering::SeqCst);
                 list.push(Arc::clone(&slot.supervisor_notify));
             }
             (list, changed)
@@ -1761,6 +1765,7 @@ impl MultiHostClient {
                     slot.connection = HostConnectionState::Connecting;
                     changed.push(id.clone());
                 }
+                slot.refresh_requested.store(true, Ordering::SeqCst);
                 list.push(Arc::clone(&slot.supervisor_notify));
             }
             (list, changed)
@@ -1790,6 +1795,24 @@ impl MultiHostClient {
             .unwrap()
             .get(host_id)
             .filter(|s| !is_halted_connection_state(&s.connection))
+            .map(|s| {
+                s.refresh_requested.store(true, Ordering::SeqCst);
+                Arc::clone(&s.supervisor_notify)
+            })
+        {
+            notify.notify_one();
+        }
+    }
+
+    /// Wakes a host supervisor to retry deferred outbox mutations without requesting a
+    /// redundant full `app.state` refresh when an active push stream is already live.
+    fn wake_host_for_outbox_drain(&self, host_id: &str) {
+        if let Some(notify) = self
+            .hosts
+            .read()
+            .unwrap()
+            .get(host_id)
+            .filter(|s| !is_halted_connection_state(&s.connection))
             .map(|s| Arc::clone(&s.supervisor_notify))
         {
             notify.notify_one();
@@ -1804,7 +1827,10 @@ impl MultiHostClient {
             .unwrap()
             .values()
             .filter(|s| !is_halted_connection_state(&s.connection))
-            .map(|s| Arc::clone(&s.supervisor_notify))
+            .map(|s| {
+                s.refresh_requested.store(true, Ordering::SeqCst);
+                Arc::clone(&s.supervisor_notify)
+            })
             .collect();
         for n in notifies {
             n.notify_one();
@@ -5934,7 +5960,7 @@ impl MultiHostClient {
                     biased;
                     _ = shutdown_rx.changed() => {}
                     _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {
-                        this.wake_host(&hid);
+                        this.wake_host_for_outbox_drain(&hid);
                     }
                 }
             });
@@ -6908,15 +6934,24 @@ async fn host_supervisor_task(
                     let Some(rc) = weak_client.upgrade() else {
                         return;
                     };
-                    let still_valid = {
+                    let (still_valid, explicit_refresh) = {
                         let guard = rc.hosts.read().unwrap();
-                        guard.get(&host_id).is_some_and(|s| {
-                            s.saved.enabled
-                                && !s.updating
-                                && s.supervisor_epoch == epoch
-                                && s.conn_gen == conn_gen
-                                && s.client.is_some()
-                        })
+                        guard
+                            .get(&host_id)
+                            .map(|s| {
+                                let valid = s.saved.enabled
+                                    && !s.updating
+                                    && s.supervisor_epoch == epoch
+                                    && s.conn_gen == conn_gen
+                                    && s.client.is_some();
+                                let refresh = if valid {
+                                    s.refresh_requested.swap(false, Ordering::SeqCst)
+                                } else {
+                                    false
+                                };
+                                (valid, refresh)
+                            })
+                            .unwrap_or((false, false))
                     };
                     if !still_valid {
                         break;
@@ -6937,14 +6972,16 @@ async fn host_supervisor_task(
                             }
                             continue;
                         }
-                        if rep.deferred > 0 {
-                            let push_active = {
+                        if !explicit_refresh && rep.deferred > 0 {
+                            let skip_refresh = {
                                 let guard = rc.hosts.read().unwrap();
                                 guard.get(&host_id).is_some_and(|s| {
-                                    s.conn_gen == conn_gen && s.push_stream_active
+                                    s.conn_gen == conn_gen
+                                        && s.push_stream_active
+                                        && !s.refresh_requested.swap(false, Ordering::SeqCst)
                                 })
                             };
-                            if push_active {
+                            if skip_refresh {
                                 continue;
                             }
                         }
