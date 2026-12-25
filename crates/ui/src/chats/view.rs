@@ -1891,9 +1891,10 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
     }
 
     let is_pairing = act.kind == "channel_pairing";
+    let clean_title = clean_action_card_title(&act.title);
     let display_title = match super::orchestration::pending_action_source_tag(&act) {
-        Some(tag) => format!("{tag} · {}", act.title),
-        None => act.title,
+        Some(tag) => format!("{tag} · {clean_title}"),
+        None => clean_title,
     };
     view()
         .w_full()
@@ -1971,7 +1972,7 @@ fn render_resolved_action_line(
                         .flex_shrink_0(),
                 )
                 .child(
-                    muted(title.to_owned())
+                    muted(clean_action_card_title(title))
                         .text_size(px(12.))
                         .flex_1()
                         .min_w(px(0.))
@@ -4218,7 +4219,7 @@ fn render_single_tool_details(part: &ChatContentPart, msg_is_streaming: bool) ->
     let display_name = if tool_name.is_empty() {
         "tool".to_owned()
     } else {
-        tool_name
+        crate::tool_display::format_tool_display_name(&tool_name)
     };
     let inline_summary =
         extract_tool_inline_summary(arguments).filter(|s| !display_name.contains(s.as_str()));
@@ -4336,7 +4337,12 @@ fn render_single_tool_row(
         .unwrap_or_default();
     let err_text = error.clone().unwrap_or_default();
     let (status_label, _) = format_tool_status(effective_status);
-    let tool_name = normalize_inline_text(name);
+    let raw_tool_name = normalize_inline_text(name);
+    let tool_name = if raw_tool_name.is_empty() {
+        "tool".to_owned()
+    } else {
+        crate::tool_display::format_tool_display_name(&raw_tool_name)
+    };
     let inline_summary =
         extract_tool_inline_summary(arguments).filter(|s| !tool_name.contains(s.as_str()));
     let tooltip_text = match &inline_summary {
@@ -5489,18 +5495,39 @@ pub(super) fn action_terminal_presentation(status: &str) -> (ThemeColor, &'stati
 }
 
 pub(super) fn clean_action_card_title(raw: &str) -> String {
-    let trimmed = raw.trim();
-    for prefix in ["Permission required:", "Proposal:"] {
-        if let Some(rest) = trimmed
-            .get(..prefix.len())
-            .filter(|head| head.eq_ignore_ascii_case(prefix))
-            .map(|_| trimmed[prefix.len()..].trim())
-            .filter(|rest| !rest.is_empty())
-        {
-            return rest.to_owned();
+    crate::tool_display::clean_action_card_title(raw)
+}
+
+pub(super) fn render_approval_fields_rows(fields: &[(String, String)]) -> View {
+    let mut rows = view().w_full().min_w(px(0.)).gap_1();
+    for (field_label, field_value) in fields {
+        let mut val_el = label(field_value.clone())
+            .text_size(px(12.))
+            .text_color(TEXT)
+            .truncate()
+            .min_w(px(0.))
+            .flex_1()
+            .select_text();
+        if crate::tool_display::field_uses_mono(field_label) {
+            val_el = val_el.font_family(MONO_FONT).text_size(px(11.5));
         }
+        rows = rows.child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    muted(field_label.clone())
+                        .text_size(px(11.5))
+                        .w(px(64.))
+                        .flex_shrink_0(),
+                )
+                .child(val_el),
+        );
     }
-    trimmed.to_owned()
+    rows
 }
 
 pub(super) fn extract_action_card_preview(
@@ -5595,9 +5622,16 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
         }
     });
     let display_title = clean_action_card_title(&card.title);
+    let preview_payload = live.map(|a| &a.payload).unwrap_or(&card.payload);
     let is_open = effective_status == "open";
     if !is_open {
         let (rail_color, glyph, status_label) = action_terminal_presentation(effective_status);
+        let target_hint = crate::tool_display::extract_approval_target_hint(preview_payload)
+            .filter(|h| !display_title.contains(h.as_str()));
+        let collapsed_label = match target_hint {
+            Some(hint) => format!("{display_title} · {hint}"),
+            None => display_title,
+        };
         return view()
             .w_full()
             .pl_2p5()
@@ -5623,7 +5657,7 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
                             .flex_shrink_0(),
                     )
                     .child(
-                        muted(display_title)
+                        muted(collapsed_label)
                             .text_size(px(12.))
                             .truncate()
                             .min_w(px(0.)),
@@ -5638,7 +5672,10 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
     }
     // Keep Card review/merge gates calm in Chats: status + entry only, opening the Card page.
     let card_only_entry = card.resource_ref.as_ref().is_some_and(|r| r.kind == "card")
-        && !matches!(card.kind.as_str(), "permission" | "card_proposal");
+        && !matches!(
+            card.kind.as_str(),
+            "permission" | "mcp_approval" | "card_proposal"
+        );
     if card_only_entry {
         let res_open = card.resource_ref.clone();
         return view()
@@ -5681,7 +5718,7 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
     }
 
     let action_id = card.action_id.clone();
-    let open_badge_label = if card.kind == "permission" {
+    let open_badge_label = if matches!(card.kind.as_str(), "permission" | "mcp_approval") {
         "Approval"
     } else {
         "Open"
@@ -5726,19 +5763,21 @@ fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -
         .gap_2()
         .child(header);
 
-    if !card.body.trim().is_empty() {
+    let approval_fields = crate::tool_display::extract_approval_fields(preview_payload);
+    if !approval_fields.is_empty() {
+        box_view = box_view.child(render_approval_fields_rows(&approval_fields));
+    } else if !card.body.trim().is_empty()
+        && !crate::tool_display::is_internal_policy_reason(&card.body)
+    {
         box_view = box_view.child(read_text(card.body.clone()));
-    } else {
-        let preview_payload = live.map(|a| &a.payload).unwrap_or(&card.payload);
-        if let Some(preview) = extract_action_card_preview(&card.body, preview_payload) {
-            box_view = box_view.child(
-                label(preview)
-                    .font_family(MONO_FONT)
-                    .text_size(px(11.5))
-                    .text_color(TEXT)
-                    .select_text(),
-            );
-        }
+    } else if let Some(preview) = extract_action_card_preview("", preview_payload) {
+        box_view = box_view.child(
+            label(preview)
+                .font_family(MONO_FONT)
+                .text_size(px(11.5))
+                .text_color(TEXT)
+                .select_text(),
+        );
     }
 
     if is_open {

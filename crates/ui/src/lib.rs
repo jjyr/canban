@@ -80,6 +80,7 @@ pub mod startup;
 pub mod tags;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod terminals;
+pub mod tool_display;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod workflows;
 #[cfg(not(target_arch = "wasm32"))]

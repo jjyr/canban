@@ -179,7 +179,7 @@ fn render_inline_approval_block(
     pending_action: Option<PendingAction>,
 ) -> View {
     let raw_title = approval_title_or_default(pending_action.as_ref());
-    let title = crate::chats::view::clean_action_card_title(&raw_title);
+    let title = crate::tool_display::clean_action_card_title(&raw_title);
     let effective_status = pending_action
         .as_ref()
         .map(|a| a.status.as_str())
@@ -188,6 +188,14 @@ fn render_inline_approval_block(
     if effective_status != "open" {
         let (rail_color, glyph, status_label) =
             crate::chats::view::action_terminal_presentation(effective_status);
+        let target_hint = pending_action
+            .as_ref()
+            .and_then(|a| crate::tool_display::extract_approval_target_hint(&a.payload))
+            .filter(|h| !title.contains(h.as_str()));
+        let collapsed_label = match target_hint {
+            Some(hint) => format!("{title} · {hint}"),
+            None => title,
+        };
         return view()
             .w_full()
             .min_w(px(0.))
@@ -212,7 +220,7 @@ fn render_inline_approval_block(
                             .flex_shrink_0(),
                     )
                     .child(
-                        muted(title)
+                        muted(collapsed_label)
                             .text_size(px(11.5))
                             .truncate()
                             .min_w(px(0.))
@@ -223,9 +231,17 @@ fn render_inline_approval_block(
     }
 
     let host_offline = pending_action.as_ref().is_some_and(|a| a.host_offline);
-    let preview: Option<String> = pending_action
+    let approval_fields = pending_action
         .as_ref()
-        .and_then(|a| crate::chats::view::extract_action_card_preview("", &a.payload));
+        .map(|a| crate::tool_display::extract_approval_fields(&a.payload))
+        .unwrap_or_default();
+    let preview: Option<String> = if approval_fields.is_empty() {
+        pending_action
+            .as_ref()
+            .and_then(|a| crate::chats::view::extract_action_card_preview("", &a.payload))
+    } else {
+        None
+    };
 
     let mut header = view()
         .flex_row()
@@ -253,7 +269,11 @@ fn render_inline_approval_block(
         .gap_1p5()
         .child(hairline_sep())
         .child(header);
-    if let Some(p) = preview {
+    if !approval_fields.is_empty() {
+        block = block.child(crate::chats::view::render_approval_fields_rows(
+            &approval_fields,
+        ));
+    } else if let Some(p) = preview {
         block = block.child(
             muted(truncate_inline(&p, 180))
                 .font_family(MONO_FONT)

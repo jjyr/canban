@@ -9485,9 +9485,10 @@ fn render_sticky_needs_you_row(ui: Ui, state: MobileState, act: &PendingAction) 
     }
 
     let is_channel_pairing = act.kind == "channel_pairing";
+    let clean_title = crate::tool_display::clean_action_card_title(&act.title);
     let display_title = match crate::chats::orchestration::pending_action_source_tag(act) {
-        Some(src) => format!("{src} · {}", act.title),
-        None => act.title.clone(),
+        Some(src) => format!("{src} · {clean_title}"),
+        None => clean_title,
     };
     view()
         .w_full()
@@ -11413,6 +11414,38 @@ fn mobile_action_terminal_display(
     ("✓", "Approved", SUCCESS, Tone::Success)
 }
 
+pub(crate) fn render_mobile_approval_fields(fields: &[(String, String)]) -> View {
+    let mut rows = view().w_full().min_w(px(0.)).gap_1();
+    for (field_label, field_value) in fields {
+        let mut val_el = text(field_value.clone())
+            .text_size(px(12.5))
+            .text_color(TEXT)
+            .truncate()
+            .flex_1()
+            .min_w(px(0.));
+        if crate::tool_display::field_uses_mono(field_label) {
+            val_el = val_el.font_family(MONO_FONT).text_size(px(12.));
+        }
+        rows = rows.child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    text(field_label.clone())
+                        .text_size(px(11.5))
+                        .text_color(MUTED)
+                        .w(px(64.))
+                        .flex_shrink_0(),
+                )
+                .child(val_el),
+        );
+    }
+    rows
+}
+
 pub(crate) fn render_mobile_action_card(
     ui: Ui,
     state: MobileState,
@@ -11430,19 +11463,30 @@ pub(crate) fn render_mobile_action_card(
     });
     let host_offline = live_action.is_some_and(|a| a.host_offline);
     let is_open = effective_status.is_open();
+    let display_title = crate::tool_display::clean_action_card_title(&card.title);
+    let preview_payload = live_action.map(|a| &a.payload).unwrap_or(&card.payload);
     let resource_ref = card
         .resource_ref
         .clone()
         .or_else(|| live_action.and_then(|a| a.resource_ref.clone()));
 
     if !is_open {
-        let (glyph, label_str, color, tone) =
+        let (glyph, label_str, color, _tone) =
             mobile_action_terminal_display(&card.status, live_action);
+        let target_hint = crate::tool_display::extract_approval_target_hint(preview_payload)
+            .filter(|h| !display_title.contains(h.as_str()));
+        let collapsed_label = match target_hint {
+            Some(hint) => format!("{display_title} · {hint}"),
+            None => display_title,
+        };
         let mut closed_row = view()
             .w_full()
             .min_w(px(0.))
             .overflow_hidden()
+            .pl_2p5()
             .py_1()
+            .border_l(px(2.))
+            .border_color(color)
             .flex_row()
             .items_center()
             .justify_between()
@@ -11462,13 +11506,13 @@ pub(crate) fn render_mobile_action_card(
                             .flex_shrink_0(),
                     )
                     .child(
-                        mobile_footnote(card.title.clone())
+                        mobile_footnote(collapsed_label)
                             .truncate()
                             .flex_1()
                             .min_w(px(0.)),
-                    ),
-            )
-            .child(status_pill(label_str, tone));
+                    )
+                    .child(mobile_footnote(label_str).flex_shrink_0()),
+            );
         if let Some(res) = resource_ref {
             closed_row = closed_row.child(
                 mobile_inline_button("Open ↗", Variant::Quiet, move |_| {
@@ -11481,30 +11525,51 @@ pub(crate) fn render_mobile_action_card(
         return closed_row;
     }
 
-    let mut inner = view().flex_1().min_w(px(0.)).pl_3().py_2p5().gap_2().child(
-        view()
-            .w_full()
-            .min_w(px(0.))
-            .flex_row()
-            .items_start()
-            .justify_between()
-            .gap_2()
-            .child(
-                text(card.title.clone())
-                    .text_size(px(14.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(TEXT)
-                    .flex_1()
-                    .min_w(px(0.)),
-            )
-            .child(if host_offline {
-                status_pill("Offline", Tone::Neutral)
-            } else {
-                status_pill("Needs You", Tone::Attention)
-            }),
-    );
+    let open_badge_label = if matches!(card.kind.as_str(), "permission" | "mcp_approval") {
+        "Approval"
+    } else {
+        "Needs You"
+    };
 
-    if !card.body.trim().is_empty() {
+    let mut inner = view()
+        .w_full()
+        .min_w(px(0.))
+        .pl_3()
+        .pr_3()
+        .py_2p5()
+        .bg(INSET)
+        .border_l(px(2.))
+        .border_color(if host_offline { MUTED } else { ATTENTION })
+        .gap_2()
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_start()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(display_title)
+                        .text_size(px(14.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(TEXT)
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
+                .child(if host_offline {
+                    status_pill("Offline", Tone::Neutral)
+                } else {
+                    status_pill(open_badge_label, Tone::Attention)
+                }),
+        );
+
+    let approval_fields = crate::tool_display::extract_approval_fields(preview_payload);
+    if !approval_fields.is_empty() {
+        inner = inner.child(render_mobile_approval_fields(&approval_fields));
+    } else if !card.body.trim().is_empty()
+        && !crate::tool_display::is_internal_policy_reason(&card.body)
+    {
         inner = inner.child(mobile_footnote(card.body.clone()).w_full().min_w(px(0.)));
     } else if let Some(tool_ctx) = live_action
         .and_then(|a| mobile_action_tool_preview(&a.payload))
@@ -11569,24 +11634,7 @@ pub(crate) fn render_mobile_action_card(
             .min_h(px(44.)),
         );
     }
-    inner = inner.child(btn_row);
-
-    view()
-        .w_full()
-        .min_w(px(0.))
-        .border_t_1()
-        .border_b_1()
-        .border_color(BORDER)
-        .flex_row()
-        .items_stretch()
-        .child(
-            view()
-                .w(px(3.))
-                .self_stretch()
-                .bg(if host_offline { MUTED } else { ATTENTION })
-                .flex_shrink_0(),
-        )
-        .child(inner)
+    inner.child(btn_row)
 }
 
 fn is_mobile_outcome_report_tool(name: &str) -> bool {
@@ -12474,7 +12522,7 @@ fn render_mobile_tool_group(
         let display_name = if item_name.is_empty() {
             "tool".to_owned()
         } else {
-            item_name
+            crate::tool_display::format_tool_display_name(&item_name)
         };
         let mut detail = view()
             .w_full()
@@ -12646,7 +12694,12 @@ fn render_mobile_tool_group(
                         computed(move || expanded_tools.with(|set| set.contains(&i_check)));
                     let toggle_item = item_key.clone();
                     let status_indicator = render_tool_status_indicator(status);
-                    let item_name = normalize_inline_text(name);
+                    let raw_item_name = normalize_inline_text(name);
+                    let item_name = if raw_item_name.is_empty() {
+                        "tool".to_owned()
+                    } else {
+                        crate::tool_display::format_tool_display_name(&raw_item_name)
+                    };
                     let mut item_detail = view()
                         .w_full()
                         .min_w(px(0.))

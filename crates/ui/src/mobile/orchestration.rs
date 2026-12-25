@@ -301,22 +301,35 @@ fn render_mobile_inline_approval(
     pending_action: Option<PendingAction>,
     show_top_divider: bool,
 ) -> View {
-    let title = pending_action
+    let raw_title = pending_action
         .as_ref()
         .map(|a| a.title.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Approval required".to_owned());
-    let body: Option<String> = pending_action.as_ref().and_then(|a| {
-        a.payload
-            .get("body")
-            .or_else(|| a.payload.get("command"))
-            .or_else(|| a.payload.get("summary"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    });
-    let tool_preview: Option<String> = if body.is_none() {
+    let title = crate::tool_display::clean_action_card_title(&raw_title);
+    let approval_fields = pending_action
+        .as_ref()
+        .map(|a| crate::tool_display::extract_approval_fields(&a.payload))
+        .unwrap_or_default();
+    let target_hint = pending_action
+        .as_ref()
+        .and_then(|a| crate::tool_display::extract_approval_target_hint(&a.payload))
+        .filter(|h| !title.contains(h.as_str()));
+    let body: Option<String> = if approval_fields.is_empty() {
+        pending_action.as_ref().and_then(|a| {
+            a.payload
+                .get("body")
+                .or_else(|| a.payload.get("command"))
+                .or_else(|| a.payload.get("summary"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !crate::tool_display::is_internal_policy_reason(s))
+                .map(str::to_owned)
+        })
+    } else {
+        None
+    };
+    let tool_preview: Option<String> = if approval_fields.is_empty() && body.is_none() {
         pending_action
             .as_ref()
             .and_then(|a| inline_approval_tool_preview(&a.payload))
@@ -399,18 +412,39 @@ fn render_mobile_inline_approval(
                 Some(InlineApprovalOutcome::Expired) => ("—", "Expired", MUTED),
                 Some(InlineApprovalOutcome::Approved) | None => ("✓", "Approved", SUCCESS),
             };
+            let collapsed_label = match &target_hint {
+                Some(hint) => format!("{title} · {hint}"),
+                None => title.clone(),
+            };
             let mut resolved = view().w_full().min_w(px(0.)).gap_1p5();
             if show_top_divider {
                 resolved = resolved.pt_1().child(hairline_divider());
             }
             return resolved
                 .child(
-                    view().flex_row().items_center().gap_1p5().child(
-                        text(format!("{glyph} {label_text}"))
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color),
-                    ),
+                    view()
+                        .w_full()
+                        .pl_2()
+                        .border_l(px(2.))
+                        .border_color(color)
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .min_w(px(0.))
+                        .child(
+                            text(glyph)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color)
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            mobile_footnote(collapsed_label)
+                                .truncate()
+                                .flex_1()
+                                .min_w(px(0.)),
+                        )
+                        .child(mobile_footnote(label_text).flex_shrink_0()),
                 )
                 .into_element();
         }
@@ -437,7 +471,11 @@ fn render_mobile_inline_approval(
             block = block.pt_1().child(hairline_divider());
         }
         block = block.child(header);
-        if let Some(ref b) = body {
+        if !approval_fields.is_empty() {
+            block = block.child(super::chats::render_mobile_approval_fields(
+                &approval_fields,
+            ));
+        } else if let Some(ref b) = body {
             block = block.child(mobile_footnote(truncate_inline(b, 140)));
         } else if let Some(ref preview) = tool_preview {
             block = block.child(
