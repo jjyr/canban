@@ -2298,17 +2298,15 @@ fn run_suite(
     ));
     let total = plan.len();
     let workers = jobs.max(1).min(total.max(1));
-    let mut plan = plan;
+    let mut indexed_plan: Vec<(usize, ReplayEntry)> = plan.into_iter().enumerate().collect();
     if workers > 1 {
-        let mut indexed: Vec<(usize, ReplayEntry)> = plan.into_iter().enumerate().collect();
-        indexed.sort_by(|a, b| {
+        indexed_plan.sort_by(|a, b| {
             lpt_schedule_key(&b.1)
                 .cmp(&lpt_schedule_key(&a.1))
                 .then_with(|| a.0.cmp(&b.0))
         });
-        plan = indexed.into_iter().map(|(_, entry)| entry).collect();
     }
-    let plan_ref = Arc::new(plan);
+    let plan_ref = Arc::new(indexed_plan);
     let next_idx = Arc::new(AtomicUsize::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let shrink_lock: Arc<Mutex<()>> = Arc::new(Mutex::new(()));
@@ -2338,9 +2336,10 @@ fn run_suite(
                             break;
                         }
                         let idx = next_idx.fetch_add(1, Ordering::SeqCst);
-                        let Some(entry) = plan.get(idx) else {
+                        let Some((orig_idx, entry)) = plan.get(idx) else {
                             break;
                         };
+                        let orig_idx = *orig_idx;
                         if workers > 1 {
                             println!(
                                 "[{}/{total} w{worker_id}] START {:<20} seed={:<12} ops={}",
@@ -2438,7 +2437,7 @@ fn run_suite(
                                     shrunk,
                                 );
                                 failures.lock().unwrap().push(SuiteFailure {
-                                    index: idx,
+                                    index: orig_idx,
                                     seed: entry.seed,
                                     scenario: entry.scenario.name(),
                                     ops: entry.ops,
@@ -2448,8 +2447,11 @@ fn run_suite(
                                 if !continue_on_error {
                                     stop.store(true, Ordering::SeqCst);
                                     let mut slot = early_err.lock().unwrap();
-                                    if slot.as_ref().is_none_or(|(prev_idx, _)| idx < *prev_idx) {
-                                        *slot = Some((idx, e));
+                                    if slot
+                                        .as_ref()
+                                        .is_none_or(|(prev_idx, _)| orig_idx < *prev_idx)
+                                    {
+                                        *slot = Some((orig_idx, e));
                                     }
                                     break;
                                 }
