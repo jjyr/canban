@@ -11,7 +11,8 @@ use canban_mcp::{
     ERR_INVALID_PARAMS, ERR_METHOD_NOT_FOUND, ERR_PARSE_ERROR, ERR_UNAUTHORIZED, JsonRpcId,
     JsonRpcRequest, JsonRpcResponse, McpCapabilityDomain, McpDispatcher, McpImplementationInfo,
     McpPermissionMode, McpPermissionPolicy, McpSourceTrust, McpTokenClaims, McpTokenStore,
-    McpToolCallResult, McpToolExecutor, McpToolSpec, TokenVerifyError, ToolsetRegistry,
+    McpToolCallResult, McpToolExecutor, McpToolSpec, TokenVerifyError, ToolAnnotations,
+    ToolsetRegistry, humanize_mcp_tool_name,
 };
 use canban_transport::{MAX_FRAME_BYTES, read_bounded_line, write_json_line_async};
 
@@ -104,9 +105,32 @@ fn mcp_trust_to_bot(trust: McpSourceTrust) -> SourceTrust {
     }
 }
 
+/// Normalizes public MCP `task_id` / `task` arguments to internal `card_id` / `card`
+/// RPC parameters while keeping backward compatibility if a caller passes `card_id` / `card`.
+fn normalize_task_id_params(mut params: Value, map_task_number: bool) -> Value {
+    if let Some(obj) = params.as_object_mut() {
+        if !obj.contains_key("card_id")
+            && let Some(task_id) = obj.remove("task_id")
+        {
+            obj.insert("card_id".to_owned(), task_id);
+        }
+        if map_task_number
+            && !obj.contains_key("card")
+            && let Some(task_num) = obj.remove("task")
+        {
+            obj.insert("card".to_owned(), task_num);
+        }
+    }
+    params
+}
+
 /// Registers all built-in pluggable MCP toolsets for `AppServer`.
 pub fn build_toolset_registry() -> ToolsetRegistry {
     let mut reg = ToolsetRegistry::new();
+    let non_readonly_safe_annotations = Some(ToolAnnotations {
+        read_only_hint: Some(false),
+        destructive_hint: Some(false),
+    });
     let specs = vec![
         // --- core ---
         McpToolSpec {
@@ -124,11 +148,12 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["thread_id", "text"]
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_ask_user".into(),
             toolset: "core".into(),
-            domain: McpCapabilityDomain::Decision,
+            domain: McpCapabilityDomain::Read,
             description: "Ask the user an actionable question and create a PendingAction.".into(),
             input_schema: json!({
                 "type": "object",
@@ -142,6 +167,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["title"]
             }),
             high_risk_write: false,
+            annotations: non_readonly_safe_annotations.clone(),
         },
         McpToolSpec {
             name: "canban_list_needs_you".into(),
@@ -156,6 +182,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 }
             }),
             high_risk_write: false,
+            annotations: None,
         },
         // --- schedule ---
         McpToolSpec {
@@ -172,6 +199,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["schedule_id"]
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_bot_schedule_list".into(),
@@ -185,6 +213,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 }
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_bot_schedule_create".into(),
@@ -204,6 +233,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["name", "cron", "prompt"]
             }),
             high_risk_write: true,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_bot_schedule_update".into(),
@@ -223,6 +253,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["id"]
             }),
             high_risk_write: true,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_bot_schedule_delete".into(),
@@ -237,6 +268,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["id"]
             }),
             high_risk_write: true,
+            annotations: None,
         },
         // --- workflow ---
         McpToolSpec {
@@ -249,40 +281,43 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "properties": {
                     "project_id": { "type": "string" },
                     "workflow_id": { "type": "string" },
-                    "card_id": { "type": "string" }
+                    "task_id": { "type": "string" }
                 }
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_approve_gate".into(),
             toolset: "workflow".into(),
             domain: McpCapabilityDomain::Decision,
-            description: "Approve a pending review or workflow gate on a task (Kanban card).".into(),
+            description: "Approve a pending review or workflow gate on a task.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "card_id": { "type": "string" },
+                    "task_id": { "type": "string" },
                     "feedback": { "type": "string" }
                 },
-                "required": ["card_id"]
+                "required": ["task_id"]
             }),
             high_risk_write: true,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_rework_gate".into(),
             toolset: "workflow".into(),
             domain: McpCapabilityDomain::Decision,
-            description: "Request rework on a task (Kanban card) review gate with feedback.".into(),
+            description: "Request rework on a task review gate with feedback.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "card_id": { "type": "string" },
+                    "task_id": { "type": "string" },
                     "feedback": { "type": "string" }
                 },
-                "required": ["card_id"]
+                "required": ["task_id"]
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_workflow_check".into(),
@@ -299,6 +334,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["source"]
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_workflow_apply".into(),
@@ -315,22 +351,24 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["source"]
             }),
             high_risk_write: true,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_report_outcome".into(),
             toolset: "workflow".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Report an agent execution outcome for a task (Kanban card) or workflow step.".into(),
+            domain: McpCapabilityDomain::Read,
+            description: "Report an agent execution outcome for a task or workflow step.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "card_id": { "type": "string" },
+                    "task_id": { "type": "string" },
                     "outcome": { "type": "string" },
                     "summary": { "type": "string" }
                 },
                 "required": ["outcome"]
             }),
             high_risk_write: false,
+            annotations: non_readonly_safe_annotations.clone(),
         },
         // --- kanban ---
         McpToolSpec {
@@ -340,12 +378,13 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             description: "List all active Canban projects.".into(),
             input_schema: json!({ "type": "object", "properties": {} }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
-            name: "canban_list_cards".into(),
+            name: "canban_list_tasks".into(),
             toolset: "kanban".into(),
             domain: McpCapabilityDomain::Read,
-            description: "List tasks (Kanban cards) in a project or stage.".into(),
+            description: "List tasks in a project or stage.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -355,27 +394,29 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 }
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
-            name: "canban_get_card".into(),
+            name: "canban_get_task".into(),
             toolset: "kanban".into(),
             domain: McpCapabilityDomain::Read,
-            description: "Get full details for a single task (Kanban card).".into(),
+            description: "Get full details for a single task.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "card_id": { "type": "string" },
+                    "task_id": { "type": "string" },
                     "project_id": { "type": "string" },
-                    "card": { "type": "integer" }
+                    "task": { "type": "integer" }
                 }
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
-            name: "canban_dispatch_card".into(),
+            name: "canban_create_task".into(),
             toolset: "kanban".into(),
             domain: McpCapabilityDomain::Dispatch,
-            description: "Create and optionally start a task on the board (stored as a Kanban card). Omit project_id for a general (repo-less) task.".into(),
+            description: "Create and optionally start a task on the board. Omit project_id for a general (repo-less) task.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -387,43 +428,31 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["title"]
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
-            name: "canban_update_card".into(),
+            name: "canban_update_task".into(),
             toolset: "kanban".into(),
             domain: McpCapabilityDomain::Dispatch,
-            description: "Update a task's (Kanban card's) title, body, or stage.".into(),
+            description: "Update a task's title, body, or stage.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "card_id": { "type": "string" },
+                    "task_id": { "type": "string" },
                     "title": { "type": "string" },
                     "body": { "type": "string" },
                     "stage": { "type": "string" }
                 },
-                "required": ["card_id"]
+                "required": ["task_id"]
             }),
             high_risk_write: false,
-        },
-        McpToolSpec {
-            name: "canban_deliver_card".into(),
-            toolset: "kanban".into(),
-            domain: McpCapabilityDomain::Decision,
-            description: "Trigger delivery/merge for an approved task (Kanban card).".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "card_id": { "type": "string" }
-                },
-                "required": ["card_id"]
-            }),
-            high_risk_write: true,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_batch_report".into(),
             toolset: "kanban".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Report merge-batch outcome for a task (Kanban card) merge queue run.".into(),
+            domain: McpCapabilityDomain::Read,
+            description: "Report merge-batch outcome for a task merge queue run.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -434,21 +463,23 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["outcome"]
             }),
             high_risk_write: false,
+            annotations: non_readonly_safe_annotations.clone(),
         },
         // --- git ---
         McpToolSpec {
             name: "canban_get_diff".into(),
             toolset: "git".into(),
             domain: McpCapabilityDomain::Read,
-            description: "Inspect the Git diff summary for a task (Kanban card) worktree.".into(),
+            description: "Inspect the Git diff summary for a task worktree.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "card_id": { "type": "string" }
+                    "task_id": { "type": "string" }
                 },
-                "required": ["card_id"]
+                "required": ["task_id"]
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_worktree_list".into(),
@@ -462,6 +493,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 }
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_worktree_create".into(),
@@ -479,6 +511,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["branch"]
             }),
             high_risk_write: true,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_worktree_status".into(),
@@ -495,6 +528,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 }
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_worktree_remove".into(),
@@ -512,6 +546,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 }
             }),
             high_risk_write: true,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_pr_create".into(),
@@ -532,6 +567,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["title"]
             }),
             high_risk_write: true,
+            annotations: None,
         },
         // --- permission ---
         McpToolSpec {
@@ -550,6 +586,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["action_id"]
             }),
             high_risk_write: true,
+            annotations: None,
         },
         // --- cross_host ---
         McpToolSpec {
@@ -559,6 +596,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             description: "List configured peer hosts and primary host designation.".into(),
             input_schema: json!({ "type": "object", "properties": {} }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "canban_remote_call".into(),
@@ -576,6 +614,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "required": ["host_id", "method"]
             }),
             high_risk_write: false,
+            annotations: non_readonly_safe_annotations,
         },
     ];
     reg.register_many(specs)
@@ -1576,15 +1615,18 @@ impl AppMcpExecutor<'_> {
                 Ok(McpToolCallResult::json(res))
             }
             "canban_trigger_workflow" => {
-                let res = self.server.call("workflow.trigger", arguments)?;
+                let params = normalize_task_id_params(arguments, false);
+                let res = self.server.call("workflow.trigger", params)?;
                 Ok(McpToolCallResult::json(res))
             }
             "canban_approve_gate" => {
-                let res = self.server.call("review.approve", arguments)?;
+                let params = normalize_task_id_params(arguments, false);
+                let res = self.server.call("review.approve", params)?;
                 Ok(McpToolCallResult::json(res))
             }
             "canban_rework_gate" => {
-                let res = self.server.call("review.rework", arguments)?;
+                let params = normalize_task_id_params(arguments, false);
+                let res = self.server.call("review.rework", params)?;
                 Ok(McpToolCallResult::json(res))
             }
             "canban_workflow_check" => {
@@ -1596,19 +1638,20 @@ impl AppMcpExecutor<'_> {
                 Ok(McpToolCallResult::json(res))
             }
             "canban_report_outcome" => {
-                let res = self.server.call("execution.report", arguments)?;
+                let params = normalize_task_id_params(arguments, false);
+                let res = self.server.call("execution.report", params)?;
                 Ok(McpToolCallResult::json(res))
             }
             "canban_list_projects" => {
                 let projects = self.server.store.lock().unwrap().db().list::<Project>()?;
                 Ok(McpToolCallResult::json(json!({ "projects": projects })))
             }
-            "canban_list_cards" => {
+            "canban_list_tasks" => {
                 let res = self.server.call("card.list", arguments)?;
                 Ok(McpToolCallResult::json(res))
             }
-            "canban_get_card" => {
-                let mut params = arguments;
+            "canban_get_task" => {
+                let mut params = normalize_task_id_params(arguments, true);
                 if let Some(obj) = params.as_object_mut() {
                     obj.entry("view".to_owned())
                         .or_insert_with(|| json!("full"));
@@ -1731,7 +1774,7 @@ impl AppMcpExecutor<'_> {
                     "message_id": saved_msg.id,
                 })))
             }
-            "canban_dispatch_card" => {
+            "canban_create_task" => {
                 let mut params = arguments;
                 let resolved_project_id = params
                     .get("project_id")
@@ -1831,12 +1874,9 @@ impl AppMcpExecutor<'_> {
                 }
                 Ok(McpToolCallResult::json(res))
             }
-            "canban_update_card" => {
-                let res = self.server.call("card.update", arguments)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_deliver_card" => {
-                let res = self.server.call("review.deliver", arguments)?;
+            "canban_update_task" => {
+                let params = normalize_task_id_params(arguments, false);
+                let res = self.server.call("card.update", params)?;
                 Ok(McpToolCallResult::json(res))
             }
             "canban_batch_report" => {
@@ -1844,7 +1884,8 @@ impl AppMcpExecutor<'_> {
                 Ok(McpToolCallResult::json(res))
             }
             "canban_get_diff" => {
-                let res = self.server.call("git.diff", arguments)?;
+                let params = normalize_task_id_params(arguments, false);
+                let res = self.server.call("git.diff", params)?;
                 Ok(McpToolCallResult::json(res))
             }
             "canban_worktree_list" => self.execute_worktree_list(&arguments, claims),
@@ -2003,6 +2044,7 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
             id: r.id.clone(),
             scope_id: r.scope_id.clone(),
         });
+        let human_title = humanize_mcp_tool_name(&tool.name);
         let payload = json!({
             "tool": tool.name,
             "toolset": tool.toolset,
@@ -2023,7 +2065,7 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
             resource_ref: resource_ref.clone(),
             acp_session_id: None,
             source_trust,
-            title: tool.name.clone(),
+            title: human_title.clone(),
             payload: payload.clone(),
             expires_at: None,
             created_at: now_ms,
@@ -2051,8 +2093,8 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
                         parts: vec![ChatContentPart::ActionCard(ActionCard {
                             action_id: action_id.clone(),
                             kind: "mcp_approval".into(),
-                            title: tool.name.clone(),
-                            body: reason.to_owned(),
+                            title: human_title.clone(),
+                            body: String::new(),
                             status: "open".into(),
                             options: vec![
                                 ActionCardOption {
@@ -2082,10 +2124,9 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
                 }
                 Ok(())
             })?;
-        let push_title = tool.name.clone();
         self.server.dispatch_web_push(WebPushMessage {
             title: "Approval required".to_owned(),
-            body: push_title,
+            body: human_title,
             url: crate::web_push::build_deep_link(&[
                 ("thread", &thread_id),
                 ("action", &action_id),
@@ -2153,7 +2194,7 @@ impl AppServer {
         let policy = bot_opt
             .as_ref()
             .map(|bot| convert_policy(&bot.permission_policy))
-            .unwrap_or_else(McpPermissionPolicy::conservative_default);
+            .unwrap_or_else(McpPermissionPolicy::balanced_default);
 
         let now_ms = self.now_ms() as i64;
         let mut executor = AppMcpExecutor { server: self };

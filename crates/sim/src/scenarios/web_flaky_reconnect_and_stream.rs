@@ -1407,7 +1407,7 @@ pub fn run(seed: u64) -> Result<u64> {
                         id: Some(JsonRpcId::Number(1)),
                         method: "tools/call".to_owned(),
                         params: json!({
-                            "name": "canban_dispatch_card",
+                            "name": "canban_create_task",
                             "arguments": {
                                 "title": format!("Idle Thread Card Embed {seed}"),
                                 "body": "Card dispatched for idle-thread RichEmbed push check.",
@@ -1415,13 +1415,13 @@ pub fn run(seed: u64) -> Result<u64> {
                         }),
                     },
                 )
-                .context("canban_dispatch_card response missing")?;
+                .context("canban_create_task response missing")?;
             let dispatch_json: Value = serde_json::from_str(
                 dispatch_resp
                     .result
                     .as_ref()
                     .and_then(|r| r["content"][0]["text"].as_str())
-                    .context("canban_dispatch_card text missing")?,
+                    .context("canban_create_task text missing")?,
             )?;
             let idle_card_id = dispatch_json["id"]
                 .as_str()

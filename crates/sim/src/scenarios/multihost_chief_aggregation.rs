@@ -2115,7 +2115,7 @@ pub fn run(seed: u64) -> Result<u64> {
         })?;
         world.hit("multihost_chief.host_routed_acp_runtimes_and_bot_ops");
 
-        // 3. Cross-host direct `canban_dispatch_card` on `remote-a` via `MAIN_BOT_ID`.
+        // 3. Cross-host direct `canban_create_task` on `remote-a` via `MAIN_BOT_ID`.
         world.client_call(
             "bot.update",
             json!({
@@ -2139,7 +2139,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 expires_at: srv_a.now_ms() as i64 + 600_000,
             },
         )?;
-        // [B-INTERNAL] Server-internal MCP tool invocation for `canban_dispatch_card`.
+        // [B-INTERNAL] Server-internal MCP tool invocation for `canban_create_task`.
         let disp_a_resp = srv_a
             .mcp_call_in_process(
                 &tok_a,
@@ -2148,7 +2148,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     id: Some(JsonRpcId::Number(1)),
                     method: "tools/call".to_owned(),
                     params: json!({
-                        "name": "canban_dispatch_card",
+                        "name": "canban_create_task",
                         "arguments": {
                             "project_id": pid_a_raw,
                             "title": "Cross-Host Dispatched Card",
@@ -2157,10 +2157,10 @@ pub fn run(seed: u64) -> Result<u64> {
                     }),
                 },
             )
-            .context("canban_dispatch_card on remote-a")?;
+            .context("canban_create_task on remote-a")?;
         ensure!(
             disp_a_resp.error.is_none(),
-            "canban_dispatch_card on remote-a failed: {disp_a_resp:?}"
+            "canban_create_task on remote-a failed: {disp_a_resp:?}"
         );
         let snap_a = world.server("remote-a").unwrap().snapshot()?;
         ensure!(

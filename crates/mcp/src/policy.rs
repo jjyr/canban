@@ -116,6 +116,18 @@ impl McpPermissionPolicy {
         }
     }
 
+    /// Balanced default policy: `Read`, `Memory`, and `Dispatch` are auto-approved;
+    /// `Decision` and `Config` require approval.
+    pub fn balanced_default() -> Self {
+        Self {
+            read: McpPermissionMode::AutoApprove,
+            memory: McpPermissionMode::AutoApprove,
+            dispatch: McpPermissionMode::AutoApprove,
+            decision: McpPermissionMode::RequireApproval,
+            config: McpPermissionMode::RequireApproval,
+        }
+    }
+
     /// Fully autonomous policy (still subject to the `UntrustedExternal` hard wall).
     pub fn all_auto_approve() -> Self {
         Self {

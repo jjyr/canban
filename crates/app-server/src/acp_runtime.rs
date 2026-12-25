@@ -4262,7 +4262,7 @@ impl AppServer {
             let bot_workspace_guidance = format!(
                 "Workspace Policy:\n\
                  - Your working directory is your dedicated bot directory (`{cwd}`), not a project repository worktree.\n\
-                 - Never edit project repository files directly from this Bot thread. Any project repository code change MUST be performed by creating a task via `canban_dispatch_card`: start it in `develop` for automated workflow delivery, or keep it in `backlog` for interactive work in its isolated worktree.\n\
+                 - Never edit project repository files directly from this Bot thread. Any project repository code change MUST be performed by creating a task via `canban_create_task`: start it in `develop` for automated workflow delivery, or keep it in `backlog` for interactive work in its isolated worktree.\n\
                  - When speaking to the user, refer to work items as tasks (not \"cards\")."
             );
             if !compacted.is_empty() {

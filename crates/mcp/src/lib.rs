@@ -4,11 +4,13 @@
 //! This is a pure leaf crate with zero dependency on `canban-types`, `canban-kanban`,
 //! or `canban-workspaces`.
 
+pub mod display;
 pub mod policy;
 pub mod protocol;
 pub mod registry;
 pub mod token;
 
+pub use display::humanize_mcp_tool_name;
 pub use policy::{
     McpCapabilityDomain, McpPermissionMode, McpPermissionPolicy, McpResourceRef, McpSourceTrust,
     PermissionDecision, PermissionEvaluator, propagate_source_trust,
@@ -20,7 +22,7 @@ pub use protocol::{
     MCP_PROTOCOL_VERSION, McpContentItem, McpDispatcher, McpImplementationInfo,
     McpInitializeParams, McpInitializeResult, McpServerCapabilities, McpToolCallParams,
     McpToolCallResult, McpToolDescriptor, McpToolExecutor, McpToolsCapability, McpToolsListResult,
-    parse_request, serialize_response,
+    ToolAnnotations, parse_request, serialize_response,
 };
 pub use registry::{McpToolSpec, ToolsetRegistry};
 pub use token::{

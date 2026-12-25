@@ -1981,6 +1981,7 @@ fn check_untrusted_hard_wall_policy() -> Result<()> {
                 description: "oracle hard-wall probe".into(),
                 input_schema: json!({ "type": "object" }),
                 high_risk_write: high_risk,
+                annotations: None,
             };
             let decision =
                 PermissionEvaluator::evaluate(&untrusted_claims, &permissive, &spec, 1_000);

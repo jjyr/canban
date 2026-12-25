@@ -144,6 +144,7 @@ pub fn default_canban_toolset_registry() -> ToolsetRegistry {
             description: "Read the current Bot's persistent memory.".to_owned(),
             input_schema: json!({ "type": "object", "properties": {} }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "update_memory".to_owned(),
@@ -156,6 +157,7 @@ pub fn default_canban_toolset_registry() -> ToolsetRegistry {
                 "required": ["content"]
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "post_message".to_owned(),
@@ -168,6 +170,7 @@ pub fn default_canban_toolset_registry() -> ToolsetRegistry {
                 "required": ["thread_id", "body"]
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "ask_user".to_owned(),
@@ -180,6 +183,7 @@ pub fn default_canban_toolset_registry() -> ToolsetRegistry {
                 "required": ["title", "message"]
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "list_needs_you".to_owned(),
@@ -188,6 +192,7 @@ pub fn default_canban_toolset_registry() -> ToolsetRegistry {
             description: "List open PendingActions awaiting user attention.".to_owned(),
             input_schema: json!({ "type": "object", "properties": {} }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "route_to_bot".to_owned(),
@@ -201,6 +206,7 @@ pub fn default_canban_toolset_registry() -> ToolsetRegistry {
                 "required": ["bot_slug", "message"]
             }),
             high_risk_write: true,
+            annotations: None,
         },
         McpToolSpec {
             name: "list_projects".to_owned(),
@@ -209,6 +215,7 @@ pub fn default_canban_toolset_registry() -> ToolsetRegistry {
             description: "List projects visible to this Bot.".to_owned(),
             input_schema: json!({ "type": "object", "properties": {} }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "list_cards".to_owned(),
@@ -220,6 +227,7 @@ pub fn default_canban_toolset_registry() -> ToolsetRegistry {
                 "properties": { "project_id": { "type": "string" } }
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "propose_card".to_owned(),
@@ -235,6 +243,7 @@ pub fn default_canban_toolset_registry() -> ToolsetRegistry {
                 "required": ["project_id", "title"]
             }),
             high_risk_write: false,
+            annotations: None,
         },
         McpToolSpec {
             name: "dispatch_card".to_owned(),
@@ -250,6 +259,7 @@ pub fn default_canban_toolset_registry() -> ToolsetRegistry {
                 "required": ["project_id", "title"]
             }),
             high_risk_write: true,
+            annotations: None,
         },
         McpToolSpec {
             name: "approve_gate".to_owned(),
@@ -262,6 +272,7 @@ pub fn default_canban_toolset_registry() -> ToolsetRegistry {
                 "required": ["card_id"]
             }),
             high_risk_write: true,
+            annotations: None,
         },
         McpToolSpec {
             name: "workflow_apply".to_owned(),
@@ -274,6 +285,7 @@ pub fn default_canban_toolset_registry() -> ToolsetRegistry {
                 "required": ["yaml"]
             }),
             high_risk_write: true,
+            annotations: None,
         },
         McpToolSpec {
             name: "cross_host_call".to_owned(),
@@ -291,6 +303,7 @@ pub fn default_canban_toolset_registry() -> ToolsetRegistry {
                 "required": ["host_id", "method", "request_key"]
             }),
             high_risk_write: true,
+            annotations: None,
         },
     ];
     let _ = registry.register_many(specs);

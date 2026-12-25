@@ -4,7 +4,10 @@ use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{policy::McpCapabilityDomain, protocol::McpToolDescriptor};
+use crate::{
+    policy::McpCapabilityDomain,
+    protocol::{McpToolDescriptor, ToolAnnotations},
+};
 
 /// Declarative specification of a single MCP tool registered in [`ToolsetRegistry`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,14 +19,21 @@ pub struct McpToolSpec {
     pub input_schema: Value,
     #[serde(default)]
     pub high_risk_write: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotations: Option<ToolAnnotations>,
 }
 
 impl McpToolSpec {
     pub fn to_descriptor(&self) -> McpToolDescriptor {
+        let annotations = self.annotations.clone().unwrap_or_else(|| ToolAnnotations {
+            read_only_hint: Some(self.domain == McpCapabilityDomain::Read && !self.high_risk_write),
+            destructive_hint: Some(self.high_risk_write),
+        });
         McpToolDescriptor {
             name: self.name.clone(),
             description: self.description.clone(),
             input_schema: self.input_schema.clone(),
+            annotations: Some(annotations),
         }
     }
 }

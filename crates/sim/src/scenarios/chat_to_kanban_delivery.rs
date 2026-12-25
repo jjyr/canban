@@ -612,10 +612,10 @@ pub fn run(seed: u64) -> Result<u64> {
             }),
         )?;
 
-        // 2. Direct `canban_dispatch_card` + Live `RichEmbed(kind: "card")` Push:
+        // 2. Direct `canban_create_task` + Live `RichEmbed(kind: "card")` Push:
         //    Start an active streaming ACP turn on `proj_thread_id` (paused on a permission prompt),
         //    observe real `ClientEvent::ChatDelta` frames delivered via `MultiHostClient` over
-        //    `turmoil` Noise_XX + yamux, and invoke `canban_dispatch_card` with:
+        //    `turmoil` Noise_XX + yamux, and invoke `canban_create_task` with:
         //    (a) explicit `project_id`,
         //    (b) inherited conversation `scope_id`, and
         //    (c) `GLOBAL_PROJECT_ID` (`"__global__"`) from `MAIN_BOT_ID`.
@@ -707,7 +707,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     id: Some(JsonRpcId::Number(1)),
                     method: "tools/call".to_owned(),
                     params: json!({
-                        "name": "canban_dispatch_card",
+                        "name": "canban_create_task",
                         "arguments": {
                             "project_id": raw_pid,
                             "title": "Implement Chat-First Delivery",
@@ -726,7 +726,7 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         ensure!(
             disp_explicit_json.get("status").and_then(Value::as_str) != Some("pending_approval"),
-            "canban_dispatch_card must create Card directly without approval gate: {disp_explicit_json}"
+            "canban_create_task must create Card directly without approval gate: {disp_explicit_json}"
         );
         let card_id = disp_explicit_json["id"]
             .as_str()
@@ -750,7 +750,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     id: Some(JsonRpcId::Number(2)),
                     method: "tools/call".to_owned(),
                     params: json!({
-                        "name": "canban_dispatch_card",
+                        "name": "canban_create_task",
                         "arguments": {
                             "title": "Inherited Scope Task",
                             "body": "Dispatched with inherited conversation scope_id.",
@@ -791,7 +791,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     id: Some(JsonRpcId::Number(3)),
                     method: "tools/call".to_owned(),
                     params: json!({
-                        "name": "canban_dispatch_card",
+                        "name": "canban_create_task",
                         "arguments": {
                             "project_id": GLOBAL_PROJECT_ID,
                             "title": "General Repo-Less Task",
@@ -841,7 +841,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     id: Some(JsonRpcId::Number(4)),
                     method: "tools/call".to_owned(),
                     params: json!({
-                        "name": "canban_dispatch_card",
+                        "name": "canban_create_task",
                         "arguments": {
                             "title": "Default Global Fallback Task",
                             "body": "Dispatched from MAIN_BOT_ID with omitted project_id.",

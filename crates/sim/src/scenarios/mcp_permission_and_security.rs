@@ -227,7 +227,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 "mcp.sock must reject missing token, got: {reply_no_tok}"
             );
 
-            // 2c. Valid token on mcp.call succeeds over mcp.sock.
+            // 2c. Valid token on mcp.call succeeds over mcp.sock and returns ToolAnnotations.
             let valid_req = json!({
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -242,12 +242,43 @@ pub fn run(seed: u64) -> Result<u64> {
             line.clear();
             reader.read_line(&mut line).await?;
             let reply_ok: Value = serde_json::from_str(&line)?;
+            let listed_tools = reply_ok["result"]["result"]["tools"]
+                .as_array()
+                .context("expected valid tools/list response over mcp.sock")?;
             ensure!(
-                reply_ok["result"]["result"]["tools"]
-                    .as_array()
-                    .is_some_and(|t| !t.is_empty()),
-                "expected valid tools/list response over mcp.sock, got: {reply_ok}"
+                !listed_tools.is_empty(),
+                "expected non-empty tools/list response over mcp.sock, got: {reply_ok}"
             );
+            let find_tool = |name: &str| {
+                listed_tools
+                    .iter()
+                    .find(|t| t["name"].as_str() == Some(name))
+                    .cloned()
+            };
+            ensure!(
+                find_tool("canban_deliver_card").is_none(),
+                "retired canban_deliver_card must not appear in tools/list"
+            );
+            for (tool_name, expected_ro, expected_destructive) in [
+                ("canban_list_tasks", true, false),
+                ("canban_get_task", true, false),
+                ("canban_ask_user", false, false),
+                ("canban_report_outcome", false, false),
+                ("canban_batch_report", false, false),
+                ("canban_create_task", false, false),
+                ("canban_update_task", false, false),
+                ("canban_bot_schedule_create", false, true),
+            ] {
+                let desc = find_tool(tool_name)
+                    .with_context(|| format!("expected tool '{tool_name}' in tools/list"))?;
+                ensure!(
+                    desc["annotations"]["readOnlyHint"].as_bool() == Some(expected_ro)
+                        && desc["annotations"]["destructiveHint"].as_bool()
+                            == Some(expected_destructive),
+                    "unexpected annotations on {tool_name}: {}",
+                    desc["annotations"]
+                );
+            }
 
             let _ = stop_tx.send(true);
             drop(w);
@@ -384,6 +415,179 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("missing action_id")?
             .to_owned();
 
+        // 4b. Under conservative policy (`Dispatch`/`Decision`/`Config` = RequireApproval),
+        //     `canban_ask_user` and `canban_report_outcome` MUST NOT require meta-approval.
+        let ask_user_resp = srv
+            .mcp_call_in_process(
+                &trusted_token,
+                tool_call_req(
+                    6,
+                    "canban_ask_user",
+                    json!({
+                        "thread_id": MAIN_THREAD_ID,
+                        "title": "Confirm deployment window",
+                        "body": "Proceed now?",
+                    }),
+                ),
+            )
+            .context("expected response for conservative canban_ask_user")?;
+        let ask_user_val = parse_tool_json(&ask_user_resp)?;
+        ensure!(
+            ask_user_val.get("status").and_then(Value::as_str) != Some("pending_approval")
+                && ask_user_val["action"]["kind"].as_str() == Some("bot_ask"),
+            "canban_ask_user must execute directly without meta-approval under conservative policy, got: {ask_user_val}"
+        );
+
+        let report_outcome_resp = srv
+            .mcp_call_in_process(
+                &trusted_token,
+                tool_call_req(
+                    7,
+                    "canban_report_outcome",
+                    json!({
+                        "task_id": "nonexistent-task",
+                        "outcome": "completed",
+                        "summary": "Verified no approval gate on report_outcome",
+                    }),
+                ),
+            )
+            .context("expected response for conservative canban_report_outcome")?;
+        let report_is_pending_approval = report_outcome_resp
+            .result
+            .as_ref()
+            .and_then(|r| r["content"][0]["text"].as_str())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .is_some_and(|v| v.get("status").and_then(Value::as_str) == Some("pending_approval"));
+        ensure!(
+            !report_is_pending_approval,
+            "canban_report_outcome must not require approval under conservative policy, got: {report_outcome_resp:?}"
+        );
+
+        // 4c. Bot-less session (`bot_id: None`) uses `balanced_default()`:
+        //     auto-approves `canban_create_task`, `canban_list_tasks`, `canban_get_task`,
+        //     and `canban_update_task` (with `task_id`), while still requiring approval for
+        //     `Decision` (`canban_approve_gate`) and `Config` (`canban_bot_schedule_create`).
+        let botless_token = srv.mcp_registry().issue_token(
+            "sess-botless-balanced",
+            McpTokenClaims {
+                actor_kind: McpActorKind::CardAgent,
+                bot_id: None,
+                scope_id: None,
+                resource_ref: None,
+                source_trust: McpSourceTrust::TrustedOwner,
+                enabled_toolsets: vec![
+                    "core".into(),
+                    "schedule".into(),
+                    "workflow".into(),
+                    "kanban".into(),
+                ],
+                issued_at: srv.now_ms() as i64,
+                expires_at: srv.now_ms() as i64 + 60_000,
+            },
+        )?;
+        let create_task_resp = srv
+            .mcp_call_in_process(
+                &botless_token,
+                tool_call_req(
+                    30,
+                    "canban_create_task",
+                    json!({
+                        "title": "Botless Balanced Task",
+                        "body": "Created without approval gate under balanced_default.",
+                    }),
+                ),
+            )
+            .context("expected response for bot-less canban_create_task")?;
+        let create_task_val = parse_tool_json(&create_task_resp)?;
+        ensure!(
+            create_task_val.get("status").and_then(Value::as_str) != Some("pending_approval"),
+            "bot-less canban_create_task must auto-approve, got: {create_task_val}"
+        );
+        let created_task_id = create_task_val["id"]
+            .as_str()
+            .context("created task id missing")?
+            .to_owned();
+
+        let list_tasks_resp = srv
+            .mcp_call_in_process(
+                &botless_token,
+                tool_call_req(31, "canban_list_tasks", json!({})),
+            )
+            .context("expected response for canban_list_tasks")?;
+        let list_tasks_val = parse_tool_json(&list_tasks_resp)?;
+        ensure!(
+            serde_json::to_string(&list_tasks_val)?.contains(&created_task_id),
+            "canban_list_tasks must return created task {created_task_id}, got: {list_tasks_val}"
+        );
+
+        let get_task_resp = srv
+            .mcp_call_in_process(
+                &botless_token,
+                tool_call_req(32, "canban_get_task", json!({ "task_id": created_task_id })),
+            )
+            .context("expected response for canban_get_task")?;
+        let get_task_val = parse_tool_json(&get_task_resp)?;
+        ensure!(
+            get_task_val["card"]["id"].as_str() == Some(created_task_id.as_str())
+                || get_task_val["id"].as_str() == Some(created_task_id.as_str()),
+            "canban_get_task with task_id must return task {created_task_id}, got: {get_task_val}"
+        );
+
+        let update_task_resp = srv
+            .mcp_call_in_process(
+                &botless_token,
+                tool_call_req(
+                    33,
+                    "canban_update_task",
+                    json!({
+                        "task_id": created_task_id,
+                        "title": "Botless Balanced Task Updated",
+                    }),
+                ),
+            )
+            .context("expected response for bot-less canban_update_task")?;
+        let update_task_val = parse_tool_json(&update_task_resp)?;
+        ensure!(
+            update_task_val.get("status").and_then(Value::as_str) != Some("pending_approval"),
+            "bot-less canban_update_task must auto-approve, got: {update_task_val}"
+        );
+
+        let botless_decision_resp = srv
+            .mcp_call_in_process(
+                &botless_token,
+                tool_call_req(
+                    34,
+                    "canban_approve_gate",
+                    json!({ "task_id": created_task_id }),
+                ),
+            )
+            .context("expected response for bot-less canban_approve_gate")?;
+        let botless_decision_val = parse_tool_json(&botless_decision_resp)?;
+        ensure!(
+            botless_decision_val["status"].as_str() == Some("pending_approval"),
+            "bot-less Decision tool must still require approval, got: {botless_decision_val}"
+        );
+
+        let botless_config_resp = srv
+            .mcp_call_in_process(
+                &botless_token,
+                tool_call_req(
+                    35,
+                    "canban_bot_schedule_create",
+                    json!({
+                        "name": "Botless Schedule Attempt",
+                        "cron": "0 10 * * *",
+                        "prompt": "Should require approval",
+                    }),
+                ),
+            )
+            .context("expected response for bot-less canban_bot_schedule_create")?;
+        let botless_config_val = parse_tool_json(&botless_config_resp)?;
+        ensure!(
+            botless_config_val["status"].as_str() == Some("pending_approval"),
+            "bot-less Config tool must still require approval, got: {botless_config_val}"
+        );
+
         // Approve the pending post and verify it executes cleanly.
         let resolved_post = world.client_call(
             "action.resolve",
@@ -454,7 +658,7 @@ pub fn run(seed: u64) -> Result<u64> {
             (
                 11,
                 "canban_approve_gate",
-                json!({ "card_id": "nonexistent-card" }),
+                json!({ "task_id": "nonexistent-card" }),
             ),
             (
                 12,
@@ -486,12 +690,13 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("mcp.untrusted_hard_wall_verified");
 
         // 6. Retired MCP tools (`canban_read_memory`, `canban_update_memory`,
-        //    `canban_route_to_bot`, `canban_propose_card`) must be rejected.
+        //    `canban_route_to_bot`, `canban_propose_card`, `canban_deliver_card`) must be rejected.
         for (req_id, retired_tool) in [
             (20, "canban_read_memory"),
             (21, "canban_update_memory"),
             (22, "canban_route_to_bot"),
             (23, "canban_propose_card"),
+            (26, "canban_deliver_card"),
         ] {
             let resp = srv
                 .mcp_call_in_process(
@@ -573,6 +778,36 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(
             sched_act.source_trust == SourceTrust::UntrustedExternal,
             "untrusted approval action must carry UntrustedExternal trust"
+        );
+        ensure!(
+            sched_act.title == "Create schedule",
+            "on_approval_required must set human-readable PendingAction.title ('Create schedule'), got: {:?}",
+            sched_act.title
+        );
+        let main_msgs_for_card = world.client_call(
+            "chat.messages.list",
+            json!({ "host_id": TARGET_HOST, "thread_id": MAIN_THREAD_ID, "limit": 50 }),
+            None,
+        )?;
+        let sched_card = main_msgs_for_card["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|m| m["parts"].as_array().into_iter().flatten())
+            .find(|part| {
+                part["type"].as_str() == Some("action_card")
+                    && part["action_id"].as_str().map(unqualified_entity_id)
+                        == Some(unqualified_entity_id(&sched_action_id))
+            })
+            .context("missing ActionCard for untrusted schedule approval")?;
+        ensure!(
+            sched_card["title"].as_str() == Some("Create schedule"),
+            "ActionCard.title must be 'Create schedule', got: {sched_card}"
+        );
+        let sched_card_body = sched_card["body"].as_str().unwrap_or("");
+        ensure!(
+            sched_card_body.is_empty() && !sched_card_body.contains("policy requires approval"),
+            "ActionCard.body must be empty and never leak internal policy text, got: {sched_card_body:?}"
         );
         let open_count_before = open_before.len();
 

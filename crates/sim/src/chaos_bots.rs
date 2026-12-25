@@ -1062,7 +1062,7 @@ pub fn execute_bot_chaos_op(
                 return Ok(());
             }
             // Ensure MAIN_BOT_ID is not left in "strict" mode by an earlier chaos op
-            // so direct `canban_dispatch_card` executes without pending_approval gating.
+            // so direct `canban_create_task` executes without pending_approval gating.
             if snap
                 .bots
                 .iter()
@@ -1118,7 +1118,7 @@ pub fn execute_bot_chaos_op(
                 id: Some(JsonRpcId::Number(i64::from(*tag) + 10)),
                 method: "tools/call".to_owned(),
                 params: json!({
-                    "name": "canban_dispatch_card",
+                    "name": "canban_create_task",
                     "arguments": args,
                 }),
             };
@@ -1197,7 +1197,7 @@ pub fn execute_bot_chaos_op(
                     }),
                 ),
                 _ => (
-                    "canban_dispatch_card",
+                    "canban_create_task",
                     json!({
                         "title": format!("Chaos MCP Card {tag}"),
                         "body": format!("Chaos MCP dispatch {tag}"),
