@@ -3276,24 +3276,26 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                             .find(|(h, _)| h == &target)
                             .map(|(_, p)| p.clone())
                             .unwrap();
-                        let target_card = cards
+                        let blocked_cards_on_target: BTreeSet<String> = world
+                            .client_sync_items()
+                            .into_iter()
+                            .filter(|item| item.host_id == target)
+                            .map(|item| strip_host_id(&item.card_id))
+                            .collect();
+                        let unblocked_cards: Vec<_> = cards
                             .iter()
                             .filter(|c| {
-                                c.shared && c.host == target && !archived_cards.contains(&c.cid)
+                                c.shared
+                                    && c.host == target
+                                    && !archived_cards.contains(&c.cid)
+                                    && !blocked_cards_on_target.contains(&strip_host_id(&c.cid))
                             })
-                            .nth(
-                                *card_pick
-                                    % cards
-                                        .iter()
-                                        .filter(|c| {
-                                            c.shared
-                                                && c.host == target
-                                                && !archived_cards.contains(&c.cid)
-                                        })
-                                        .count()
-                                        .max(1),
-                            )
-                            .map(|c| c.cid.clone());
+                            .collect();
+                        let target_card = (!unblocked_cards.is_empty()).then(|| {
+                            unblocked_cards[*card_pick % unblocked_cards.len()]
+                                .cid
+                                .clone()
+                        });
                         // Strictly gate stream faults & coverage hits on a live connected stream!
                         let can_drive_live = live_target.is_some();
 
@@ -3436,6 +3438,14 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                         },
                                     );
                                     let h = spawn_probe(world)?;
+                                    // Wait until the probe's inbound read actually hits the
+                                    // blackhole (covering variable RTT or packet-loss retransmits),
+                                    // then hold the stall for 240ms before clearing to resume.
+                                    let _ = world.wait_until(5_000, |_| {
+                                        Ok(crate::trace::coverage_hit_count(
+                                            "net.fault.read_blackhole",
+                                        ) > before)
+                                    });
                                     world.advance(Duration::from_millis(240))?;
                                     world.stream_fault_policy().clear_for_host(&target);
                                     check_expected_chaos_err(
@@ -3463,6 +3473,11 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                         },
                                     );
                                     let h = spawn_probe(world)?;
+                                    let _ = world.wait_until(5_000, |_| {
+                                        Ok(crate::trace::coverage_hit_count(
+                                            "net.fault.write_blackhole",
+                                        ) > before)
+                                    });
                                     world.advance(Duration::from_millis(240))?;
                                     world.stream_fault_policy().clear_for_host(&target);
                                     check_expected_chaos_err(

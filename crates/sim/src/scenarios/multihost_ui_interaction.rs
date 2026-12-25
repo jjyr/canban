@@ -10031,6 +10031,7 @@ fn assert_desktop_sleep_resume_webui_sync(
 
     // STRICT ASSERTION #1: ALL intermediate WebUI messages M1..MK MUST ALREADY BE SYNCED
     // to Desktop state AND rendered Desktop DOM upon wakeup — BEFORE any new post-wake op!
+    // [B-ORACLE] Read authoritative server DB messages after wakeup for parity assertion.
     let db_after_wake = world.server_call(
         server_key,
         "chat.messages.list",
@@ -10111,6 +10112,7 @@ fn assert_desktop_sleep_resume_webui_sync(
     if let Err(err) = desk.pump_until(world, 25_000, true, |sess, _| {
         Ok(sess.mounted.text(&after_marker))
     }) {
+        // [B-ORACLE] Read authoritative server DB messages for failure diagnostics.
         let db_now = world.server_call(
             server_key,
             "chat.messages.list",

@@ -512,8 +512,9 @@ impl AgentTransport for AgyEffortVariantsTransport {
         &self,
         config: &AcpLaunchConfig,
     ) -> BoxFuture<'_, Result<Arc<dyn StructuredSession>>> {
-        let (client_rx, mut agent_tx) = tokio::io::duplex(4096);
-        let (agent_rx, client_tx) = tokio::io::duplex(4096);
+        // [B-INTERNAL] Simulated local ACP child-process stdio pipes for deterministic fake transport.
+        let (client_rx, mut agent_tx) = tokio::io::duplex(4096); // [B-INTERNAL]
+        let (agent_rx, client_tx) = tokio::io::duplex(4096); // [B-INTERNAL]
         let recorded = Arc::clone(&self.set_model_calls);
         let backend = config.backend;
         self.launched_configs.lock().unwrap().push(config.clone());

@@ -180,6 +180,8 @@ pub fn run(seed: u64) -> Result<u64> {
         let srv_for_io = Arc::clone(&srv);
         let tok_for_io = trusted_token.clone();
         let io_check = world.client_exec(10_000, move |_| async move {
+            // [B-INTERNAL] Simulated local `mcp.sock` byte stream driving real
+            // `AppServer::serve_mcp_stream_io` isolation.
             let (client_io, server_io) = tokio::io::duplex(8192);
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
             let server_task = tokio::spawn(srv_for_io.serve_mcp_stream_io(server_io, stop_rx));

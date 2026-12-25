@@ -3430,6 +3430,8 @@ impl SimWorld {
                 }
             }
         } else {
+            // [B-SETUP] Standalone/headless host fallback when no Desktop client is connected to
+            // mint the pairing code before exchanging it over real Turmoil HTTP.
             self.server_call(&target_host, "web.pair.create", json!({ "ttl_secs": 300 }))?
         };
         let code = pair_res["code"]

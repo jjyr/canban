@@ -1375,6 +1375,8 @@ impl WebUiSimSession {
                     },
                 ]
             };
+            // [B-SETUP] Bulk-seed synthetic large-history fixture messages directly on the server
+            // before exercising WebUI pagination and slow-WAN bandwidth throttling.
             world.server_call(
                 host_name,
                 "chat.send",
