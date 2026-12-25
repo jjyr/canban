@@ -1629,10 +1629,6 @@ impl<H: WebHost> WebClientEngine<H> {
         self.inner.borrow().ws.is_wanted()
     }
 
-    pub fn ws_is_online(&self) -> bool {
-        self.inner.borrow().ws.is_online()
-    }
-
     pub fn ws_had_disconnect(&self) -> bool {
         self.inner.borrow().ws.had_disconnect()
     }
@@ -2232,39 +2228,7 @@ impl<H: WebHost> WebClientEngine<H> {
     /// Updates authentication state, clearing session-scoped caches/outbox/last_project
     /// on logout or session switch while preserving device `theme`.
     pub async fn set_authenticated(&self, status: &WebSessionStatus) {
-        let clear_storage = {
-            let mut st = self.inner.borrow_mut();
-            let next_session = if status.authenticated {
-                status.session_id.clone()
-            } else {
-                None
-            };
-            let session_switched = st.session_id.is_some() && st.session_id != next_session;
-            let auth_changed = !status.authenticated
-                || st.authenticated != status.authenticated
-                || st.session_id != next_session;
-            st.authenticated = status.authenticated;
-            st.session_id = next_session.clone();
-            st.ws.set_authenticated(status.authenticated);
-            if auth_changed {
-                st.clear_runtime_caches();
-            }
-            if let Some(name) = status.host_name.clone().filter(|n| !n.trim().is_empty()) {
-                st.host_name = Some(name);
-            }
-            if !status.authenticated || session_switched {
-                st.storage.clear_session_scoped(next_session);
-                true
-            } else {
-                if st.storage.chat_cache.session_id != st.session_id {
-                    st.storage.chat_cache.session_id = st.session_id.clone();
-                }
-                if st.storage.prefs.session.session_id.is_none() && st.session_id.is_some() {
-                    st.storage.prefs.session.session_id = st.session_id.clone();
-                }
-                false
-            }
-        };
+        let (clear_storage, _, _) = self.set_authenticated_sync(status);
         if clear_storage {
             self.clear_session_storage().await;
         }
@@ -2274,17 +2238,8 @@ impl<H: WebHost> WebClientEngine<H> {
     }
 
     pub async fn handle_unauthorized(&self) {
-        let ws_actions = {
-            let mut st = self.inner.borrow_mut();
-            st.authenticated = false;
-            st.session_id = None;
-            st.clear_runtime_caches();
-            st.storage.clear_session_scoped(None);
-            st.ws.set_authenticated(false);
-            st.ws.disconnect()
-        };
+        let _ = self.handle_unauthorized_sync();
         self.clear_session_storage().await;
-        self.apply_ws_host_actions(&ws_actions);
     }
 
     pub async fn auth_session(&self) -> std::result::Result<WebSessionStatus, WebRpcError> {
@@ -2312,7 +2267,8 @@ impl<H: WebHost> WebClientEngine<H> {
         Ok(session)
     }
 
-    pub async fn auth_pair(
+    /// Exchanges a pairing code via `POST /api/auth/pair` without mutating local auth/storage state.
+    pub async fn request_auth_pair(
         &self,
         code: &str,
         device_label: &str,
@@ -2333,8 +2289,16 @@ impl<H: WebHost> WebClientEngine<H> {
             let msg = extract_http_error_message(&resp.body, resp.status);
             return Err(WebRpcError::from_http_status(resp.status, msg));
         }
-        let session: WebSessionStatus = serde_json::from_value(resp.body)
-            .map_err(|e| WebRpcError::RpcDomain(format!("decode /api/auth/pair: {e}")))?;
+        serde_json::from_value(resp.body)
+            .map_err(|e| WebRpcError::RpcDomain(format!("decode /api/auth/pair: {e}")))
+    }
+
+    pub async fn auth_pair(
+        &self,
+        code: &str,
+        device_label: &str,
+    ) -> std::result::Result<WebSessionStatus, WebRpcError> {
+        let session = self.request_auth_pair(code, device_label).await?;
         self.set_authenticated(&session).await;
         Ok(session)
     }

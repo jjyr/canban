@@ -3346,6 +3346,14 @@ fn verify_full_stack_web_engine_resilience(
         .as_str()
         .context("pair_code_1")?
         .to_owned();
+    let pair_code_2 = world.client_call(
+        "web.pair.create",
+        json!({ "host_id": "local", "ttl_secs": 300 }),
+        None,
+    )?["code"]
+        .as_str()
+        .context("pair_code_2")?
+        .to_owned();
 
     let storage = SimWebStorage::new();
     let host = SimWebHost::for_turmoil(world, "local-server", storage.clone(), initial_now);
@@ -4125,6 +4133,7 @@ fn verify_full_stack_web_engine_resilience(
                 && z_eng.ws_is_connected(),
             "on_ws_frame_activity must clear pending ping probe on active socket: {activity_acts:?}"
         );
+        z_host.set_online(false);
         let offline_connected = z_eng.on_network_change(false);
         ensure!(
             offline_connected.contains(&WsAction::CloseSocket { socket_gen: z_gen4 })
@@ -4156,6 +4165,91 @@ fn verify_full_stack_web_engine_resilience(
         ensure!(
             !z_eng.proxy_auth_required(),
             "clear_proxy_auth_required must reset proxy auth gate"
+        );
+
+        // Case F: Duplicate same-gen `error` + `closed` dedup, `CheckAuthSession` -> `ProxyAuthRequired`
+        // transition + `clear_proxy_auth_required`, and `request_auth_pair` / session switch hygiene.
+        let _ = z_eng.reconnect_now();
+        let z_gen6 = z_eng.active_socket_gen();
+        z_eng.on_ws_open(z_gen6);
+        let err_acts = z_eng.on_ws_error(z_gen6);
+        ensure!(
+            err_acts.contains(&WsAction::CheckAuthSession)
+                && z_eng.ws_attempt_failed()
+                && !z_eng.ws_is_connected(),
+            "first same-gen on_ws_error must mark attempt failed and emit CheckAuthSession: {err_acts:?}"
+        );
+        let retry_after_err = z_eng.ws_next_retry_at_ms();
+        let dup_close_acts = z_eng.on_ws_closed_sync(z_gen6, Some(1006));
+        ensure!(
+            dup_close_acts.is_empty() && z_eng.ws_next_retry_at_ms() == retry_after_err,
+            "duplicate same-gen on_ws_closed_sync after on_ws_error must return empty actions without double-incrementing reconnect failures: {dup_close_acts:?}"
+        );
+        let proxy_check_acts = z_eng
+            .on_auth_check_complete(&Err(WebRpcError::ProxyAuthRequired(
+                "SSO redirect on CheckAuthSession".into(),
+            )))
+            .await;
+        ensure!(
+            proxy_check_acts.is_empty()
+                && z_eng.proxy_auth_required()
+                && z_eng.ws_state() == WsConnectionState::Disconnected
+                && z_eng.ws_banner_visible()
+                && z_eng.is_authenticated(),
+            "CheckAuthSession -> ProxyAuthRequired must halt WS retries and preserve local auth: {proxy_check_acts:?}"
+        );
+        z_eng.clear_proxy_auth_required();
+        ensure!(
+            !z_eng.proxy_auth_required(),
+            "clear_proxy_auth_required must clear proxy_auth_required after CheckAuthSession transition"
+        );
+
+        // Session switch via `request_auth_pair` + `set_authenticated`: no premature state/storage
+        // mutation before `set_authenticated`, stale session prefs cleared, device theme preserved.
+        let pair_host = host.spawn_tab();
+        let pair_eng = WebClientEngine::new(pair_host.clone());
+        let old_sess = pair_eng
+            .auth_session()
+            .await
+            .map_err(|e| anyhow::anyhow!("pair_eng auth_session: {e}"))?;
+        ensure!(old_sess.authenticated && old_sess.session_id.is_some());
+        let _ = pair_eng
+            .call_routed(
+                "utilities.configure",
+                json!({ "theme": "dracula", "last_project": pid_b }),
+            )
+            .await
+            .map_err(|e| anyhow::anyhow!("pair_eng utilities.configure: {e}"))?;
+        ensure!(
+            pair_eng.preferences().session.last_project.as_deref() == Some(pid_b.as_str())
+                && pair_eng.preferences().device.theme == "dracula",
+            "expected old session prefs before switch"
+        );
+        let switched_sess = pair_eng
+            .request_auth_pair(&pair_code_2, "Sim Session Switch")
+            .await
+            .map_err(|e| anyhow::anyhow!("request_auth_pair failed: {e}"))?;
+        ensure!(
+            switched_sess.authenticated
+                && switched_sess.session_id.is_some()
+                && switched_sess.session_id != old_sess.session_id
+                && pair_eng.session_id() == old_sess.session_id,
+            "request_auth_pair must return new session without prematurely mutating engine state: switched={switched_sess:?} current={:?}",
+            pair_eng.session_id()
+        );
+        pair_eng.set_authenticated(&switched_sess).await;
+        ensure!(
+            pair_eng.session_id() == switched_sess.session_id
+                && pair_eng.preferences().session.session_id == switched_sess.session_id
+                && pair_eng.preferences().session.last_project.is_none()
+                && pair_eng.preferences().device.theme == "dracula",
+            "session switch must update session_id, clear stale session prefs, and preserve device theme: {:?}",
+            pair_eng.preferences()
+        );
+        let repeat_sync = pair_eng.set_authenticated_sync(&switched_sess);
+        ensure!(
+            repeat_sync == (false, false, false),
+            "repeated set_authenticated_sync for same session must be a no-op: {repeat_sync:?}"
         );
 
         hits.push("web_flaky.ws_zombie_ping_and_network_wakeup_verified");

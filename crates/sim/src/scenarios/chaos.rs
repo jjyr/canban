@@ -7218,9 +7218,15 @@ impl ChaosWebClient {
                         "expected WS connected after open(gen1)"
                     );
 
-                    // Transient error on `gen1` + reconnect advances socket generation to `gen2`,
-                    // then late stale `onclose(gen1, 1006)` and `onclose(gen1, 4401)` MUST be ignored!
+                    // Transient error on `gen1` + duplicate same-gen `closed` MUST dedup,
+                    // then reconnect advances socket generation to `gen2`,
+                    // and late stale `onclose(gen1, 1006)` / `onclose(gen1, 4401)` MUST be ignored!
                     let _ = engine.on_ws_error(gen1);
+                    let dup_close = engine.on_ws_closed_sync(gen1, Some(1006));
+                    ensure!(
+                        dup_close.is_empty() && engine.ws_attempt_failed(),
+                        "duplicate same-gen on_ws_closed_sync after on_ws_error must dedup: {dup_close:?}"
+                    );
                     host.advance_ms(600);
                     let _ = engine.reconnect_now();
                     let gen2 = engine.active_socket_gen();

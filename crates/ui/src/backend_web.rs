@@ -992,6 +992,7 @@ pub async fn bootstrap_cached_session() -> Option<(CachedWebSession, Option<Snap
         device_label: None,
         host_name: cached.host_name.clone(),
     });
+    sync_ws_signals();
     let captured_session_gen = STATE.with(|s| {
         let mut st = s.borrow_mut();
         st.sync.session_id = expected_session.clone();
@@ -1741,14 +1742,14 @@ pub async fn auth_session() -> Result<WebSessionStatus> {
 
 pub async fn auth_pair(code: &str, device_label: &str) -> Result<WebSessionStatus> {
     let session = engine()
-        .auth_pair(code, device_label)
+        .request_auth_pair(code, device_label)
         .await
         .map_err(into_anyhow_rpc_error)?;
     if session.authenticated {
-        host_post(
-            "canban:storage:set",
-            json!({ "key": WEB_LOGGED_OUT_STORAGE_KEY, "value": Value::Null }),
-        );
+        let _ = engine()
+            .host()
+            .storage_set(WEB_LOGGED_OUT_STORAGE_KEY, None)
+            .await;
     }
     set_authenticated(&session);
     Ok(session)
@@ -2311,7 +2312,13 @@ pub fn trigger_proxy_reauth() {
 }
 
 pub fn mark_proxy_auth_required() {
-    let old_timer = STATE.with(|s| s.borrow_mut().ws_ping_probe_timer.take());
+    let now = now_ms();
+    let old_timer = STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        st.ws_deferred_resync_timer_gen = st.ws_deferred_resync_timer_gen.wrapping_add(1);
+        st.sync.on_ws_disconnect(now);
+        st.ws_ping_probe_timer.take()
+    });
     drop(old_timer);
     let _ = engine().mark_proxy_auth_required();
     sync_ws_signals();
@@ -2400,6 +2407,9 @@ fn apply_ws_actions(actions: Vec<WsAction>) {
                         set_authenticated(session);
                     }
                     apply_ws_actions(actions);
+                    if matches!(res, Err(WebRpcError::ProxyAuthRequired(_))) {
+                        broadcast_event(BackendEvent::HostStatusChanged);
+                    }
                 });
             }
             WsAction::TriggerProxyReauth => {
@@ -2555,6 +2565,7 @@ pub fn install_ws_bridge() {
                     return;
                 }
                 let is_reconnect = eng.reconnect_epoch() > prev_epoch;
+                let has_engine_resync = actions.contains(&WsAction::Resync);
                 let (plan, deferred_timer, old_timer) = STATE.with(|s| {
                     let mut st = s.borrow_mut();
                     let old_timer = st.ws_ping_probe_timer.take();
@@ -2562,18 +2573,21 @@ pub fn install_ws_bridge() {
                     st.ws_deferred_resync_timer_gen =
                         st.ws_deferred_resync_timer_gen.wrapping_add(1);
                     let plan = st.sync.on_ws_open_plan(is_reconnect, now);
+                    if has_engine_resync {
+                        st.sync.awaiting_post_reconnect_frame = false;
+                        st.sync.seq_at_disconnect = None;
+                    }
                     let timer = match plan {
-                        WsReconnectPlan::DeferredResync(delay_ms) => Some((
+                        WsReconnectPlan::DeferredResync(delay_ms) if !has_engine_resync => Some((
                             st.ws_deferred_resync_timer_gen,
                             st.session_gen,
                             delay_ms.max(1),
                         )),
-                        WsReconnectPlan::ImmediateResync | WsReconnectPlan::NoResync => None,
+                        _ => None,
                     };
                     (plan, timer, old_timer)
                 });
                 drop(old_timer);
-                let has_engine_resync = actions.contains(&WsAction::Resync);
                 apply_ws_actions(actions);
                 broadcast_event(BackendEvent::HostStatusChanged);
                 match plan {
@@ -2583,7 +2597,7 @@ pub fn install_ws_bridge() {
                             card_id: None,
                         }));
                     }
-                    WsReconnectPlan::DeferredResync(_) => {
+                    WsReconnectPlan::DeferredResync(_) if !has_engine_resync => {
                         if let Some((timer_gen, captured_session_gen, delay_ms)) = deferred_timer {
                             set_timeout_root(Duration::from_millis(delay_ms), move || {
                                 let should_fire = STATE.with(|s| {
@@ -2617,12 +2631,13 @@ pub fn install_ws_bridge() {
                     .get("code")
                     .and_then(Value::as_u64)
                     .map(|c| c as u16);
+                let already_failed = ev_gen == active_gen && eng.ws_attempt_failed();
                 let actions = if state == "closed" {
                     eng.on_ws_closed_sync(ev_gen, close_code)
                 } else {
                     eng.on_ws_error(ev_gen)
                 };
-                if actions.is_empty() && ev_gen != active_gen {
+                if actions.is_empty() && (ev_gen != active_gen || already_failed) {
                     return;
                 }
                 let old_timer = STATE.with(|s| {
