@@ -61,6 +61,8 @@ mod screens;
 pub mod updates;
 pub mod utilities;
 pub mod web_engine;
+#[cfg(target_arch = "wasm32")]
+pub mod web_host_wasm;
 pub mod web_sync;
 #[cfg(not(target_arch = "wasm32"))]
 pub use rail::sidebar;

@@ -41,7 +41,7 @@ use canban_types::{
 use canban_ui::web_engine::{
     WEB_CHAT_CACHE_STORAGE_KEY, WEB_CHAT_OUTBOX_STORAGE_KEY, WEB_DEVICE_PREFS_STORAGE_KEY,
     WEB_SESSION_PREFS_STORAGE_KEY, WS_CLOSE_SESSION_REVOKED, WS_PING_PROBE_TIMEOUT_MS,
-    WebHost as _, restore_project_from_prefs,
+    WebHost as _, WsAction, restore_project_from_prefs,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde_json::{Value, json};
@@ -7240,6 +7240,24 @@ impl ChaosWebClient {
                     );
 
                     if do_zombie_ping {
+                        // Adaptive ping probe (used by production WASM silence/slow-RPC watchdog):
+                        // any valid WS frame cancels the pending probe without tearing down the socket.
+                        let adaptive_acts = engine.start_ping_probe_with_timeout(4_000, false);
+                        ensure!(
+                            adaptive_acts.iter().any(|a| matches!(
+                                a,
+                                WsAction::SchedulePingTimeout { delay_ms: 4_000, .. }
+                            )) && engine.ws_ping_probe_pending(),
+                            "adaptive ping probe must arm pending probe with 4000ms timeout: {adaptive_acts:?}"
+                        );
+                        let frame_acts = engine.on_ws_frame_activity(gen2);
+                        ensure!(
+                            frame_acts.contains(&WsAction::FlushOutbox)
+                                && !engine.ws_ping_probe_pending()
+                                && engine.ws_is_connected(),
+                            "WS frame activity must cancel adaptive ping probe cleanly: {frame_acts:?}"
+                        );
+
                         // Foreground resume sends ping probe; silence past `WS_PING_PROBE_TIMEOUT_MS`
                         // must tear down zombie socket and schedule reconnect.
                         let _ = engine.on_foreground();

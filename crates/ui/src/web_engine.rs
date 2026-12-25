@@ -596,6 +596,18 @@ impl WsConnectionMachine {
         self.online
     }
 
+    pub fn had_disconnect(&self) -> bool {
+        self.had_disconnect
+    }
+
+    pub fn has_attempt_failed(&self) -> bool {
+        self.attempt_failed_gen.is_some()
+    }
+
+    pub fn is_ping_probe_pending(&self) -> bool {
+        self.pending_ping_probe.is_some()
+    }
+
     pub fn state(&self) -> WsConnectionState {
         if self.connected {
             WsConnectionState::Connected
@@ -608,6 +620,10 @@ impl WsConnectionMachine {
 
     pub fn proxy_auth_required(&self) -> bool {
         self.proxy_auth_required
+    }
+
+    pub fn clear_proxy_auth_required(&mut self) {
+        self.proxy_auth_required = false;
     }
 
     pub fn on_proxy_auth_required(&mut self) -> Vec<WsAction> {
@@ -623,6 +639,15 @@ impl WsConnectionMachine {
             self.banner_visible = true;
         }
         Vec::new()
+    }
+
+    pub fn force_close_for_proxy_auth(&mut self) -> Vec<WsAction> {
+        let prev_gen = self.active_socket_gen;
+        let _ = self.on_proxy_auth_required();
+        self.active_socket_gen = self.active_socket_gen.wrapping_add(1);
+        vec![WsAction::CloseSocket {
+            socket_gen: prev_gen,
+        }]
     }
 
     pub fn banner_visible(&self) -> bool {
@@ -996,26 +1021,44 @@ impl WsConnectionMachine {
     }
 
     fn start_ping_probe(&mut self, now_ms: u64) -> Vec<WsAction> {
+        self.start_ping_probe_with_timeout(now_ms, WS_PING_PROBE_TIMEOUT_MS, true)
+    }
+
+    /// Initiates a liveness ping probe on the active connected socket with an explicit timeout.
+    pub fn start_ping_probe_with_timeout(
+        &mut self,
+        now_ms: u64,
+        timeout_ms: u64,
+        include_presence: bool,
+    ) -> Vec<WsAction> {
+        if !self.authenticated || !self.wanted || !self.connected || !self.online {
+            return Vec::new();
+        }
         self.ping_probe_gen = self.ping_probe_gen.wrapping_add(1).max(1);
         let probe_gen = self.ping_probe_gen;
         let socket_gen = self.active_socket_gen;
-        self.pending_ping_probe = Some((
+        let delay_ms = timeout_ms.max(1);
+        self.pending_ping_probe = Some((probe_gen, socket_gen, now_ms.saturating_add(delay_ms)));
+        let mut actions = Vec::with_capacity(3);
+        if include_presence {
+            actions.push(WsAction::SendPresence);
+        }
+        actions.push(WsAction::SendPing { socket_gen });
+        actions.push(WsAction::SchedulePingTimeout {
             probe_gen,
-            socket_gen,
-            now_ms.saturating_add(WS_PING_PROBE_TIMEOUT_MS),
-        ));
-        vec![
-            WsAction::SendPresence,
-            WsAction::SendPing { socket_gen },
-            WsAction::SchedulePingTimeout {
-                probe_gen,
-                delay_ms: WS_PING_PROBE_TIMEOUT_MS,
-            },
-        ]
+            delay_ms,
+        });
+        actions
     }
 
     /// Handles an incoming `{"type":"pong"}` frame for `socket_gen`.
     pub fn on_ws_pong(&mut self, socket_gen: u64, now_ms: u64) -> Vec<WsAction> {
+        self.on_ws_frame_activity(socket_gen, now_ms)
+    }
+
+    /// Confirms liveness on receipt of any valid WebSocket frame (`pong` or event) on `socket_gen`,
+    /// cancelling any pending ping probe and emitting outbox flush / resync actions if a probe was active.
+    pub fn on_ws_frame_activity(&mut self, socket_gen: u64, now_ms: u64) -> Vec<WsAction> {
         if socket_gen != self.active_socket_gen {
             return Vec::new();
         }
@@ -1069,10 +1112,28 @@ impl WsConnectionMachine {
         self.online = online;
         if !online {
             // Cancel pending backoff timers and pause outbox so offline time burns zero attempts.
+            let mut actions = Vec::new();
+            self.pending_ping_probe = None;
+            if self.connected {
+                let prev_gen = self.active_socket_gen;
+                self.connected = false;
+                self.had_disconnect = true;
+                if self.seq_at_disconnect.is_none() {
+                    self.seq_at_disconnect = self.last_ws_seq;
+                }
+                self.coalescer.on_disconnect(now_ms);
+                self.active_socket_gen = self.active_socket_gen.wrapping_add(1);
+                actions.push(WsAction::CloseSocket {
+                    socket_gen: prev_gen,
+                });
+            }
             self.reconnect_scheduled = false;
             self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
             self.next_retry_at_ms = None;
-            return vec![WsAction::SetOutboxOffline(true)];
+            self.banner_timer_gen = self.banner_timer_gen.wrapping_add(1);
+            self.banner_visible = self.authenticated && self.wanted;
+            actions.push(WsAction::SetOutboxOffline(true));
+            return actions;
         }
 
         let mut actions = vec![WsAction::SetOutboxOffline(false)];
@@ -1566,6 +1627,162 @@ impl<H: WebHost> WebClientEngine<H> {
 
     pub fn ws_is_wanted(&self) -> bool {
         self.inner.borrow().ws.is_wanted()
+    }
+
+    pub fn ws_is_online(&self) -> bool {
+        self.inner.borrow().ws.is_online()
+    }
+
+    pub fn ws_had_disconnect(&self) -> bool {
+        self.inner.borrow().ws.had_disconnect()
+    }
+
+    pub fn ws_attempt_failed(&self) -> bool {
+        self.inner.borrow().ws.has_attempt_failed()
+    }
+
+    pub fn ws_ping_probe_pending(&self) -> bool {
+        self.inner.borrow().ws.is_ping_probe_pending()
+    }
+
+    pub fn last_state_hash(&self) -> Option<String> {
+        self.inner.borrow().last_state_hash.clone()
+    }
+
+    pub fn set_cached_config(&self, config: Config) {
+        self.inner.borrow_mut().cached_config = config;
+    }
+
+    pub fn set_cached_hosts(&self, hosts: Vec<HostSummary>) {
+        self.inner.borrow_mut().cached_hosts = hosts;
+    }
+
+    pub fn mark_ws_resynced(&self) {
+        let now = self.host.now_ms();
+        self.inner.borrow_mut().ws.mark_resynced(now);
+    }
+
+    pub fn clear_proxy_auth_required(&self) {
+        self.inner.borrow_mut().ws.clear_proxy_auth_required();
+    }
+
+    pub fn mark_proxy_auth_required(&self) -> Vec<WsAction> {
+        let actions = self.inner.borrow_mut().ws.force_close_for_proxy_auth();
+        self.apply_ws_host_actions(&actions);
+        actions
+    }
+
+    pub fn send_presence(&self, foreground: bool) {
+        let sock_gen = {
+            let st = self.inner.borrow();
+            st.ws.is_connected().then(|| st.ws.active_socket_gen())
+        };
+        if let Some(sock_gen) = sock_gen {
+            let _ = self.host.ws_send(
+                sock_gen,
+                json!({
+                    "type": "presence",
+                    "foreground": foreground,
+                }),
+            );
+        }
+    }
+
+    pub fn start_ping_probe_with_timeout(
+        &self,
+        timeout_ms: u64,
+        include_presence: bool,
+    ) -> Vec<WsAction> {
+        let now = self.host.now_ms();
+        let actions = self.inner.borrow_mut().ws.start_ping_probe_with_timeout(
+            now,
+            timeout_ms,
+            include_presence,
+        );
+        self.apply_ws_host_actions(&actions);
+        actions
+    }
+
+    pub fn on_ws_frame_activity(&self, socket_gen: u64) -> Vec<WsAction> {
+        let now = self.host.now_ms();
+        let actions = self
+            .inner
+            .borrow_mut()
+            .ws
+            .on_ws_frame_activity(socket_gen, now);
+        self.apply_ws_host_actions(&actions);
+        actions
+    }
+
+    /// Synchronously updates authentication state and returns `(clear_storage, auth_changed, session_switched)`
+    /// so synchronous callers (e.g. WASM event handlers) can spawn async storage cleanup without blocking.
+    pub fn set_authenticated_sync(&self, status: &WebSessionStatus) -> (bool, bool, bool) {
+        let mut st = self.inner.borrow_mut();
+        let next_session = if status.authenticated {
+            status.session_id.clone()
+        } else {
+            None
+        };
+        let session_switched = st.session_id.is_some() && st.session_id != next_session;
+        let auth_changed = !status.authenticated
+            || st.authenticated != status.authenticated
+            || st.session_id != next_session;
+        st.authenticated = status.authenticated;
+        st.session_id = next_session.clone();
+        st.ws.set_authenticated(status.authenticated);
+        if auth_changed {
+            st.clear_runtime_caches();
+        }
+        if let Some(name) = status.host_name.clone().filter(|n| !n.trim().is_empty()) {
+            st.host_name = Some(name);
+        }
+        let clear_storage = if !status.authenticated || session_switched {
+            st.storage.clear_session_scoped(next_session);
+            true
+        } else {
+            if st.storage.chat_cache.session_id != st.session_id {
+                st.storage.chat_cache.session_id = st.session_id.clone();
+            }
+            if st.storage.prefs.session.session_id.is_none() && st.session_id.is_some() {
+                st.storage.prefs.session.session_id = st.session_id.clone();
+            }
+            false
+        };
+        (clear_storage, auth_changed, session_switched)
+    }
+
+    /// Synchronously revokes local authentication and disconnects the WebSocket.
+    pub fn handle_unauthorized_sync(&self) -> Vec<WsAction> {
+        let ws_actions = {
+            let mut st = self.inner.borrow_mut();
+            st.authenticated = false;
+            st.session_id = None;
+            st.clear_runtime_caches();
+            st.storage.clear_session_scoped(None);
+            st.ws.set_authenticated(false);
+            st.ws.disconnect()
+        };
+        self.apply_ws_host_actions(&ws_actions);
+        ws_actions
+    }
+
+    pub fn decode_snapshot_envelope(
+        val: Value,
+    ) -> std::result::Result<(Option<Config>, Snapshot), WebRpcError> {
+        let config = val
+            .get("config")
+            .and_then(|c| serde_json::from_value::<Config>(c.clone()).ok());
+        let envelope_hash = val
+            .get("state_hash")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let snap_val = val.get("snapshot").cloned().unwrap_or(val);
+        let mut snapshot: Snapshot = serde_json::from_value(snap_val)
+            .map_err(|e| WebRpcError::RpcDomain(format!("decode app.state snapshot: {e}")))?;
+        if snapshot.state_hash.is_none() {
+            snapshot.state_hash = envelope_hash;
+        }
+        Ok((config, snapshot))
     }
 
     pub fn is_storage_loaded(&self) -> bool {
@@ -2281,19 +2498,7 @@ impl<H: WebHost> WebClientEngine<H> {
             st.ws.mark_resynced(now);
             return Ok(None);
         }
-        let config = val
-            .get("config")
-            .and_then(|c| serde_json::from_value::<Config>(c.clone()).ok());
-        let envelope_hash = val
-            .get("state_hash")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        let snap_val = val.get("snapshot").cloned().unwrap_or(val);
-        let mut snapshot: Snapshot = serde_json::from_value(snap_val)
-            .map_err(|e| WebRpcError::RpcDomain(format!("decode app.state snapshot: {e}")))?;
-        if snapshot.state_hash.is_none() {
-            snapshot.state_hash = envelope_hash;
-        }
+        let (config, snapshot) = Self::decode_snapshot_envelope(val)?;
         let should_persist_cache = {
             let mut st = self.inner.borrow_mut();
             if let Some(cfg) = config {
@@ -2660,7 +2865,7 @@ impl<H: WebHost> WebClientEngine<H> {
         actions
     }
 
-    pub async fn on_ws_closed(&self, socket_gen: u64, close_code: Option<u16>) -> Vec<WsAction> {
+    pub fn on_ws_closed_sync(&self, socket_gen: u64, close_code: Option<u16>) -> Vec<WsAction> {
         let now = self.host.now_ms();
         let actions = self
             .inner
@@ -2668,6 +2873,11 @@ impl<H: WebHost> WebClientEngine<H> {
             .ws
             .on_ws_closed(socket_gen, close_code, now);
         self.apply_ws_host_actions(&actions);
+        actions
+    }
+
+    pub async fn on_ws_closed(&self, socket_gen: u64, close_code: Option<u16>) -> Vec<WsAction> {
+        let actions = self.on_ws_closed_sync(socket_gen, close_code);
         if actions.contains(&WsAction::SessionRevoked) {
             self.handle_unauthorized().await;
         }

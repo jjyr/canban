@@ -4108,6 +4108,56 @@ fn verify_full_stack_web_engine_resilience(
             "WS must return to Connected after proxy re-auth recovery"
         );
 
+        // Case E: Production WASM unified helpers (`start_ping_probe_with_timeout`,
+        // `on_ws_frame_activity`, `mark_proxy_auth_required`, and connected `on_network_change(false)`).
+        let adaptive_probe = z_eng.start_ping_probe_with_timeout(4_500, false);
+        ensure!(
+            adaptive_probe.iter().any(|a| matches!(
+                a,
+                WsAction::SchedulePingTimeout { delay_ms: 4_500, .. }
+            )) && z_eng.ws_ping_probe_pending(),
+            "start_ping_probe_with_timeout must arm 4500ms probe: {adaptive_probe:?}"
+        );
+        let activity_acts = z_eng.on_ws_frame_activity(z_gen4);
+        ensure!(
+            activity_acts.contains(&WsAction::FlushOutbox)
+                && !z_eng.ws_ping_probe_pending()
+                && z_eng.ws_is_connected(),
+            "on_ws_frame_activity must clear pending ping probe on active socket: {activity_acts:?}"
+        );
+        let offline_connected = z_eng.on_network_change(false);
+        ensure!(
+            offline_connected.contains(&WsAction::CloseSocket { socket_gen: z_gen4 })
+                && offline_connected.contains(&WsAction::SetOutboxOffline(true))
+                && !z_eng.ws_is_connected()
+                && z_eng.ws_banner_visible(),
+            "offline transition while connected must close active socket and show banner: {offline_connected:?}"
+        );
+        z_host.set_online(true);
+        let online_rec = z_eng.on_network_change(true);
+        let z_gen5 = z_eng.active_socket_gen();
+        ensure!(
+            z_gen5 > z_gen4
+                && online_rec
+                    .iter()
+                    .any(|a| matches!(a, WsAction::Connect { socket_gen, .. } if *socket_gen == z_gen5)),
+            "online recovery after connected offline must open fresh socket gen: {online_rec:?}"
+        );
+        z_eng.on_ws_open(z_gen5);
+        let forced_proxy = z_eng.mark_proxy_auth_required();
+        ensure!(
+            forced_proxy == vec![WsAction::CloseSocket { socket_gen: z_gen5 }]
+                && z_eng.proxy_auth_required()
+                && !z_eng.ws_is_connected()
+                && z_eng.ws_banner_visible(),
+            "mark_proxy_auth_required must close active socket and halt reconnect: {forced_proxy:?}"
+        );
+        z_eng.clear_proxy_auth_required();
+        ensure!(
+            !z_eng.proxy_auth_required(),
+            "clear_proxy_auth_required must reset proxy auth gate"
+        );
+
         hits.push("web_flaky.ws_zombie_ping_and_network_wakeup_verified");
 
         // ---------------------------------------------------------------------
