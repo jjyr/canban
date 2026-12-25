@@ -38,7 +38,7 @@ Rank every finding, workstream, and trade-off strictly in this order:
 - `optimize_dst_perf`: default **`true`**.
 - `enable_process_observer`: default **`true`**.
 - `auto_push`: default **`false`** (commit verified rounds locally on the target branch; push only when explicitly requested).
-- `tmp_root` & `CARGO_TARGET_DIR`: pick the non-tmpfs candidate among `/var/tmp` and `"$HOME/.cache"` with **maximum `avail_gb`** (`>= 20 GiB`, fallback `${TMPDIR:-/tmp}`); isolate per-worker `CARGO_TARGET_DIR` when `avail_gb >= 80` and unset via `env -u CARGO_TARGET_DIR` for repo-local `target/` commands ([§1](references/gates-and-budgets.md#1-external-state-max-free-space-tmpdir-build-caches--checkpoint-continuity)). Never store artifacts or build caches inside the repo.
+- `tmp_root` & `CARGO_TARGET_DIR`: pick the non-tmpfs candidate among `/var/tmp` and `"$HOME/.cache"` with **maximum `avail_gb`** (`>= 20 GiB`, fallback `${TMPDIR:-/tmp}`); assign reusable persistent worker slots `canban-dst-target-slot-{1,2}` across rounds when `avail_gb >= 80` (cleaned at final loop exit; enable `RUSTC_WRAPPER=sccache` if installed) and unset via `env -u CARGO_TARGET_DIR` for repo-local `target/` commands ([§1](references/gates-and-budgets.md#1-external-state-max-free-space-tmpdir-build-caches--checkpoint-continuity)). Never store artifacts or build caches inside the repo.
 
 ---
 
@@ -83,7 +83,7 @@ Synthesize a deduplicated **P0 / P1 / P2** roadmap and kill all read-only discov
 
 ### Step 3: Isolated Execution & Production Sabotage Proof
 
-- **Multi-track**: Spawn each editing worker with `workspace: "share"`. When `avail_gb >= 80`, assign each parallel `share` worker an isolated `CARGO_TARGET_DIR="${BASE_TMP}/canban-dst-target-${WORKER}"` (cleaned on worker kill) to eliminate `.cargo-lock` contention and `debug/canban-sim` overwrite races, reserving shared `${BASE_TMP}/canban-dst-target` for coordinator Step 0 / Phase 2 builds (see [§1](references/gates-and-budgets.md#1-external-state-max-free-space-tmpdir-build-caches--checkpoint-continuity)). **Never kill a `share` worker before its branch is merged.**
+- **Multi-track**: Spawn each editing worker with `workspace: "share"`. When `avail_gb >= 80`, assign each concurrent `share` worker a reusable persistent slot `CARGO_TARGET_DIR="${BASE_TMP}/canban-dst-target-slot-<K>"` (e.g., `slot-1`, `slot-2`, kept warm across rounds and cleaned only at final loop exit) to eliminate `.cargo-lock` contention and `debug/canban-sim` overwrite races, reserving shared `${BASE_TMP}/canban-dst-target` for coordinator Step 0 / Phase 2 builds (enable `RUSTC_WRAPPER=sccache` when available; see [§1](references/gates-and-budgets.md#1-external-state-max-free-space-tmpdir-build-caches--checkpoint-continuity)). **Never kill a `share` worker before its branch is merged.**
 - **Single-track fast-path**: When only 1 coherent track (or a Red-Team remediation fix) is needed, execute on an isolated integration branch `integration-r<N>` (never directly on the target branch).
 
 Before posting `[done]`, every implementation worker MUST:
@@ -103,6 +103,7 @@ Before posting `[done]`, every implementation worker MUST:
    - If any blocking finding exists, return **only** the deduplicated blockers to that track immediately.
 2. **Phase 1.5 — Lightweight Integration Red-Team Audit (Multi-Track Merges)**:
    - Whenever `>= 2` parallel tracks merge onto `integration-r<N>`, run a fast read-only integration diff audit **before** launching slow Phase 2 WASM/Holdout sweeps to catch merge-resolution bugs, cross-track contract drift, or duplicate chaos op weights.
+   - **Zero-Conflict Disjoint Waiver**: Skip Phase 1.5 and proceed directly to Phase 2 when every merged track already passed Phase 1 (`@red-team-impl` + `@red-team-dst`), all track allowlists are strictly file-disjoint with zero merge conflicts, and any integration glue commit is at most a `<= 5`-line append-only coverage-registry / `regressions.txt` update (no logic or chaos-weight edits).
 3. **Phase 2 — Single Combined Heavy Verification on `integration-r<N>`**:
    - Merge all Phase-1-passing tracks onto isolated candidate `integration-r<N>` (keeping worker branches intact until Phase 2 passes).
    - Run **one upfront build** of `canban-sim` (and `mise run build-web-wasm` only if Mobile/Web files changed), then execute **in parallel** with distinct output paths under `$TMP_ROOT/round-<N>/verify/`:
@@ -117,8 +118,8 @@ Before posting `[done]`, every implementation worker MUST:
 
 ### Step 5: Comparison, Clean Promotion, Observer Wake & Convergence
 
-1. **Before/After Comparison**: Confirm the Cross-Report JSON Gate ([§5](references/gates-and-budgets.md#5-coverage-fidelity-protocol-memory--perf-redlines)) passes across all `verify/*.json` reports (`0` failures/vacuous faults/`never!` violations, excluding Step 4.4 Watchlist-logged pre-existing Holdout `PROD_BUG`s under `allow_prod_fixes: false`), `0` Hard Cap violations, non-regressed metrics/wall time, and only **fixed** bug seeds locked in `crates/sim/corpus/regressions.txt`.
-2. **Promote ONLY the exact verified tree**: Fast-forward/promote the verified `integration-r<N>` tree to the target branch (rebase & re-verify if the target moved), commit locally (push only if `auto_push: true`), and only then clean up finished round workers, worktrees, and per-worker `canban-dst-target-${WORKER}` caches (keeping any swarm `monitor` alive).
+1. **Before/After Comparison & Concise Headless-Linux Scoring**: Confirm the Cross-Report JSON Gate ([§5](references/gates-and-budgets.md#5-coverage-fidelity-protocol-memory--perf-redlines)) passes across all `verify/*.json` reports (`0` failures/`missing_required`/vacuous faults/`never!` violations, excluding Step 4.4 Watchlist-logged pre-existing Holdout `PROD_BUG`s under `allow_prod_fixes: false`), `0` Hard Cap violations, non-regressed metrics/wall time, and only **fixed** bug seeds locked in `crates/sim/corpus/regressions.txt`. On headless Linux where live Desktop/Mobile harnesses are recorded as `N/A (headless Linux)` per Step 0.1, score only the active **Product Flows, Async/WAN Resilience, Channels & DST** 5-dimension rubric (arithmetic mean `>= 9.0 / 10`), reporting Desktop/Mobile UI rows concisely as `N/A (headless Linux — verified via mounted-UI DST + WASM Clippy + canban-ui retained tests)` without extrapolating unmeasured browser/visual sub-scores.
+2. **Promote ONLY the exact verified tree**: Fast-forward/promote the verified `integration-r<N>` tree to the target branch (rebase & re-verify if the target moved), commit locally (push only if `auto_push: true`), and only then clean up finished round workers and worktrees (keep persistent `canban-dst-target-slot-{1,2}` caches warm across intermediate rounds and delete them at final loop exit; keep any swarm `monitor` alive).
 3. **Wake `@r<N>-process-observer`** (if enabled) to audit the round and record process/skill refinements.
 4. **Converge or Loop**: Stop when **2 consecutive rounds** meet convergence (`>= 9.0 / 10` on active tracks, `0` Hard Caps, `0` P0 gaps, `0` Holdout/vacuous failures) or `max_rounds` is reached. Deliver a **5-section Final Report**:
    1. Added/Hardened Coverage, Fidelity & Adversarial Scenarios

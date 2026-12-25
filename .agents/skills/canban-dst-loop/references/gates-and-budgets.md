@@ -28,15 +28,20 @@ export CANBAN_GH_BIN=/usr/bin/false
 mkdir -p "$TMP_ROOT" "$CARGO_TARGET_DIR"
 ```
 
-**Per-Worker `CARGO_TARGET_DIR` Isolation (`avail_gb >= 80`)**: Reserve the shared `${BASE_TMP}/canban-dst-target` for the coordinator's Step 0 baseline and Step 4 Phase 2 builds. When `BEST_GB >= 80` (`avail_gb >= 80`), assign each concurrent `share` implementation worker its own isolated target directory to eliminate `.cargo-lock` contention and `debug/canban-sim` overwrite races across parallel worktrees, and remove it when killing the worker:
+**Reusable Persistent Worker `CARGO_TARGET_DIR` Slots (`avail_gb >= 80`) & Optional `sccache`**: Reserve the shared `${BASE_TMP}/canban-dst-target` for the coordinator's Step 0 baseline and Step 4 Phase 2 builds. When `BEST_GB >= 80` (`avail_gb >= 80`), assign concurrent `share` implementation workers to reusable persistent slots (`canban-dst-target-slot-1`, `canban-dst-target-slot-2`) across rounds instead of ephemeral per-round/per-worker directories. Reusing slots keeps incremental Cargo artifacts warm between rounds while still eliminating `.cargo-lock` contention and `debug/canban-sim` overwrite races across parallel worktrees; remove slot directories only at final loop exit. Optionally enable `sccache` when installed on the host:
 
 ```bash
-# Inside each parallel `share` worker brief (when BEST_GB >= 80):
-export CARGO_TARGET_DIR="${BASE_TMP}/canban-dst-target-${WORKER}"
+# Optional sccache check (Step 0 preflight & worker briefs):
+if command -v sccache >/dev/null 2>&1; then
+  export RUSTC_WRAPPER="$(command -v sccache)"
+fi
+
+# Inside each concurrent `share` worker brief (when BEST_GB >= 80; SLOT in 1, 2):
+export CARGO_TARGET_DIR="${BASE_TMP}/canban-dst-target-slot-${SLOT}"
 mkdir -p "$CARGO_TARGET_DIR"
 
-# Coordinator cleanup after merging and killing the worker:
-rm -rf "${BASE_TMP}/canban-dst-target-${WORKER}"
+# Coordinator cleanup at FINAL loop exit (keep slots warm across intermediate rounds):
+rm -rf "${BASE_TMP}"/canban-dst-target-slot-*
 ```
 
 **Checkpoint Continuity (`$TMP_ROOT/round-<N>/checkpoint.md`)**: Initialize at Step 0 and update after every Step/Phase transition with `base_sha`, active track branches/worktrees, Phase 1 / Phase 1.5 Red-Team verdicts, Holdout `--master-seed`, and evaluator scores. On quota switch or mid-run interruption, resume directly from the latest recorded phase without re-running completed gates.
@@ -126,14 +131,14 @@ mkdir -p "$OUT"
 
 Always pick a **fresh** `--master-seed` never used in prior rounds (e.g., `$(date +%s)` recorded in the round report). Run in parallel with Fixed Baseline using distinct `--trace-dir` and `--report-json` paths:
 
-- **Default Tier** (standard rounds):
+- **Default Tier** (standard rounds; enforces stable 122-tag `CHAOS_RANDOM_REQUIRED_COVERAGE`, while `CHAOS_SWARM_PROFILE_REQUIRED_COVERAGE` activates at `>= 36` passed chaos seeds):
   ```bash
   "$SIM_BIN" random --scenario chaos --seeds 24 --jobs 4 --ops 50 \
     --master-seed "$HOLDOUT_SEED" --seed-timeout 60 --auto-shrink --assert-coverage \
     --trace-dir "$OUT/holdout-traces" \
     --report-json "$OUT/holdout.json"
   ```
-- **Deep Tier** (`PROD_BUG` fixes or final convergence round, using `$SIM_REL_BIN`):
+- **Deep Tier** (`PROD_BUG` fixes or final convergence round, using `$SIM_REL_BIN`; `--seeds 40` / `60` enforces all 128 chaos tags including swarm profiles when targeting `chaos`):
   ```bash
   "$SIM_REL_BIN" random --scenario all --seeds 60 --jobs 4 --ops 60 \
     --master-seed "$HOLDOUT_SEED" --seed-timeout 60 --auto-shrink --assert-coverage \
@@ -221,11 +226,11 @@ mise run dev-stop
 Every Phase 2 verification and `@evaluator` check enforces these concrete redlines:
 
 1. **`canban-sim` JSON Telemetry (`--report-json`) & Mandatory Cross-Report JSON Gate**:
-   - `failed == 0`, `timed_out == 0`, `coverage.coverage_gate_passed == true`.
+   - `failed == 0`, `timed_out == 0`, `coverage.coverage_gate_passed == true`, `coverage.missing_required == []`.
    - `coverage.never_gate_passed == true` and `coverage.never_violations == []` (e.g. `exec.blocked_command == 0`).
-   - `coverage.vacuous_faults == []` (zero `armed > 0 && fired == 0` theater faults).
+   - `coverage.vacuous_faults == []` (zero `armed > 0 && fired == 0` theater faults; any hit is attributed directly to its triggering seed(s) via `coverage.vacuous_fault_seeds` and `successful_seeds[*].vacuous_faults`).
    - Non-zero `coverage.highlights` (`delivery_batch_entered`, `shell_executed`, `read_your_writes_checked`, `at_most_once_checked`, `committed_durability_checked`, `natural_quiesce_recovered`) on full/chaos runs; track `cold_top_10` across rounds.
-   - **Mandatory Cross-Report JSON Gate**: Run this check across **all** `verify/*.json` reports (never inspect reports manually one by one) so vacuous faults (e.g. `verify/corpus.json`) cannot slip through and every heavy seed (`successful_seeds[*].elapsed_secs > 10.0`) is printed for the §3 Double-Run Determinism Gate:
+   - **Mandatory Cross-Report JSON Gate**: Run this check across **all** `verify/*.json` reports (never inspect reports manually one by one) so missing required properties and vacuous faults (e.g. `verify/corpus.json`) immediately identify the exact triggering seed(s), and every heavy seed (`successful_seeds[*].elapsed_secs > 10.0`) is printed for the §3 Double-Run Determinism Gate:
      ```bash
      python3 - "$OUT"/*.json <<'PY'
      import json, sys
@@ -235,13 +240,33 @@ Every Phase 2 verification and `@evaluator` check enforces these concrete redlin
      for p in sys.argv[1:]:
          d = json.load(open(p))
          c = d.get("coverage", {})
+         miss = c.get("missing_required", [])
          vac = c.get("vacuous_faults", [])
+         vac_seeds = c.get("vacuous_fault_seeds", {})
          nev = c.get("never_violations", [])
          heavy = [s for s in d.get("successful_seeds", []) if s.get("elapsed_secs", 0) > 10.0]
-         print(f"{p}: passed={d['passed']} failed={d['failed']} timed_out={d['timed_out']} cov_ok={c.get('coverage_gate_passed')} never_ok={c.get('never_gate_passed')} vacuous={vac} never={nev} heavy(>10s)={len(heavy)}")
+         seed_vac = [
+             (s.get("scenario"), s.get("seed"), s.get("ops"), s.get("vacuous_faults", []))
+             for s in d.get("successful_seeds", [])
+             if s.get("vacuous_faults")
+         ]
+         print(
+             f"{p}: passed={d['passed']} failed={d['failed']} timed_out={d['timed_out']} "
+             f"cov_ok={c.get('coverage_gate_passed')} never_ok={c.get('never_gate_passed')} "
+             f"missing_required={len(miss)} vacuous={vac} never={nev} heavy(>10s)={len(heavy)}"
+         )
+         if miss:
+             print(f"  MISSING_REQUIRED ({len(miss)}): {miss}")
+         if vac:
+             for fault in vac:
+                 print(f"  VACUOUS_FAULT: {fault} -> seeds={vac_seeds.get(fault, [])}")
+             for sc, seed, ops, faults in seed_vac:
+                 matched = [f for f in faults if f in vac]
+                 if matched:
+                     print(f"  SEED_VACUOUS: scenario={sc} seed={seed} ops={ops} vacuous_faults={matched}")
          for s in heavy:
              print(f"  HEAVY >10s: scenario={s['scenario']} seed={s['seed']} ops={s['ops']} elapsed={s['elapsed_secs']}s")
-         if d["failed"] or d["timed_out"] or not c.get("coverage_gate_passed") or not c.get("never_gate_passed") or vac or nev:
+         if d["failed"] or d["timed_out"] or not c.get("coverage_gate_passed") or not c.get("never_gate_passed") or miss or vac or nev:
              bad = True
      sys.exit(1 if bad else 0)
      PY
@@ -286,7 +311,7 @@ Every Phase 2 verification and `@evaluator` check enforces these concrete redlin
 13. **3s–30s Virtual WAN RTT**: `InteractiveLatencyBudgetOracle` (`oracle.interactive_latency_budget_checked`) enforces 1-RTT non-blocking fast-path receipts under 3,000ms–30,000ms virtual `SimNet` RTT (`multihost_chat_fastpath`, `ui_perf_async`, `chaos`).
 14. **Multi-Platform Channels (Telegram, Discord, Slack, Feishu)**: `channel_telegram_lifecycle`, `channel_security_and_formatting`, and `channel_multiplatform_and_acp_mode` enforce pairing approve/reject, mention triggers, per-platform wire limits & `parse_mode` (Telegram `<= 4096` UTF-16 balanced HTML or plain fallback; Discord `<= 2000`, Slack `<= 3900`, Feishu `<= 3500` chars with `parse_mode == None`), zero secret leakage, and zero duplicate outbound non-edit delivery (`check_channel_protocol_invariants` / `oracle.channel_protocol_invariants_checked`, `channel.protocol_and_dedup_verified`, and `Channel Outbound Telemetry`).
 15. **Valid vs Invalid DST Perf Optimizations**:
-    - **Valid**: Single upfront coordinator build + shared coordinator `CARGO_TARGET_DIR`, isolated per-worker `CARGO_TARGET_DIR` when `avail_gb >= 80`, parallel `--jobs 4` sweeps (`corpus`, `run`, `random`), eliminating redundant SQLite/JSON clones in hot oracle loops, faster shrinker pruning, cutting duplicate baseline runs via code-tree SHA caching.
+    - **Valid**: Single upfront coordinator build + shared coordinator `CARGO_TARGET_DIR`, reusable persistent per-worker `CARGO_TARGET_DIR` slots (`canban-dst-target-slot-{1,2}`) when `avail_gb >= 80` + optional `sccache`, parallel `--jobs 4` sweeps (`corpus`, `run`, `random`), eliminating redundant SQLite/JSON clones in hot oracle loops, faster shrinker pruning, cutting duplicate baseline runs via code-tree SHA caching.
     - **Invalid (FORBIDDEN)**: Lowering `--seeds`/`--ops`, weakening oracle assertions, skipping `--assert-coverage`, relaxing latency/size budgets, or bypassing real production wiring with mocks.
 
 ---

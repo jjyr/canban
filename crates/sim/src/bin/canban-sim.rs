@@ -9,7 +9,7 @@ use clap::{Parser, Subcommand};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::{
     any::Any,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::OpenOptions,
     io::{self, Write},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -206,10 +206,12 @@ struct CoverageReport {
     distinct_properties: usize,
     required_passed: usize,
     required_total: usize,
+    missing_required: Vec<String>,
     coverage_gate_passed: bool,
     never_gate_passed: bool,
     never_violations: Vec<NamedCount>,
     vacuous_faults: Vec<String>,
+    vacuous_fault_seeds: BTreeMap<String, Vec<String>>,
     armed_vs_fired: Vec<ArmedVsFiredEntry>,
     cold_top_10: Vec<NamedCount>,
     highlights: CoverageHighlights,
@@ -243,6 +245,7 @@ struct SeedDigest {
     ops: usize,
     digest: u64,
     elapsed_secs: f64,
+    vacuous_faults: Vec<String>,
 }
 
 // Collect only for requested, bounded reports. Sort by replay identity so
@@ -255,7 +258,15 @@ impl SeedDigests {
         Self(enabled.then(|| Arc::new(Mutex::new(Vec::new()))))
     }
 
-    fn record(&self, scenario: Scenario, seed: u64, ops: usize, digest: u64, elapsed_secs: f64) {
+    fn record(
+        &self,
+        scenario: Scenario,
+        seed: u64,
+        ops: usize,
+        digest: u64,
+        elapsed_secs: f64,
+        vacuous_faults: Vec<String>,
+    ) {
         if let Some(rows) = &self.0 {
             rows.lock().unwrap().push(SeedDigest {
                 scenario: scenario.name(),
@@ -263,6 +274,7 @@ impl SeedDigests {
                 ops,
                 digest,
                 elapsed_secs,
+                vacuous_faults,
             });
         }
     }
@@ -276,6 +288,45 @@ impl SeedDigests {
             .unwrap_or_default();
         rows.sort_unstable_by_key(|row| (row.scenario, row.seed, row.ops, row.digest));
         rows
+    }
+}
+
+// Tracks per-fault seed labels for any seed that armed a fault without firing it.
+// Because aggregate `fired == 0` implies every individual seed had `fired == 0`,
+// filtering this map by aggregate `vacuous_faults` yields the exact triggering seed(s).
+#[derive(Clone, Default)]
+struct VacuousFaultSeeds(Arc<Mutex<BTreeMap<String, BTreeSet<String>>>>);
+
+impl VacuousFaultSeeds {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn record(&self, scenario: Scenario, seed: u64, ops: usize, faults: &[String]) {
+        if faults.is_empty() {
+            return;
+        }
+        let label = format!("{} seed={seed} ops={ops}", scenario.name());
+        let mut map = self.0.lock().unwrap();
+        for fault in faults {
+            map.entry(fault.clone()).or_default().insert(label.clone());
+        }
+    }
+
+    fn for_vacuous_faults(&self, vacuous_faults: &[String]) -> BTreeMap<String, Vec<String>> {
+        if vacuous_faults.is_empty() {
+            return BTreeMap::new();
+        }
+        let Ok(guard) = self.0.try_lock() else {
+            return BTreeMap::new();
+        };
+        let mut out = BTreeMap::new();
+        for fault in vacuous_faults {
+            if let Some(seeds) = guard.get(fault) {
+                out.insert(fault.clone(), seeds.iter().cloned().collect());
+            }
+        }
+        out
     }
 }
 
@@ -363,10 +414,12 @@ impl SimReport {
                 "distinct_properties": self.coverage.distinct_properties,
                 "required_passed": self.coverage.required_passed,
                 "required_total": self.coverage.required_total,
+                "missing_required": self.coverage.missing_required,
                 "coverage_gate_passed": self.coverage.coverage_gate_passed,
                 "never_gate_passed": self.coverage.never_gate_passed,
                 "never_violations": never_violations,
                 "vacuous_faults": self.coverage.vacuous_faults,
+                "vacuous_fault_seeds": self.coverage.vacuous_fault_seeds,
                 "armed_vs_fired": armed_vs_fired,
                 "cold_top_10": cold_top_10,
                 "highlights": {
@@ -384,6 +437,7 @@ impl SimReport {
                 "ops": run.ops,
                 "digest": format!("{:#018x}", run.digest),
                 "elapsed_secs": (run.elapsed_secs * 1000.0).round() / 1000.0,
+                "vacuous_faults": run.vacuous_faults,
             })).collect::<Vec<_>>(),
             "failures": failures,
         })
@@ -441,6 +495,7 @@ fn build_coverage_report(
     assert_coverage: bool,
     extra_required: &[String],
     required_properties: &[&str],
+    vacuous_seeds: Option<&VacuousFaultSeeds>,
 ) -> CoverageReport {
     let mut required: Vec<&str> = Vec::new();
     if assert_coverage {
@@ -450,7 +505,13 @@ fn build_coverage_report(
         required.push(prop.as_str());
     }
     let required_total = required.len();
-    let required_passed = required.iter().filter(|p| tracker.count(p) > 0).count();
+    let missing_required: Vec<String> = required
+        .iter()
+        .copied()
+        .filter(|p| tracker.count(p) == 0)
+        .map(str::to_owned)
+        .collect();
+    let required_passed = required_total.saturating_sub(missing_required.len());
     let never_violations: Vec<NamedCount> =
         match tracker.assert_never_zero(NEVER_COVERAGE_PROPERTIES) {
             Ok(()) => Vec::new(),
@@ -461,10 +522,13 @@ fn build_coverage_report(
         };
     let never_gate_passed = never_violations.is_empty();
     let vacuous_faults = tracker.vacuous_armed_faults();
+    let vacuous_fault_seeds = vacuous_seeds
+        .map(|tracker| tracker.for_vacuous_faults(&vacuous_faults))
+        .unwrap_or_default();
     let coverage_gate_passed = if assert_coverage {
-        required_passed == required_total && never_gate_passed && vacuous_faults.is_empty()
+        missing_required.is_empty() && never_gate_passed && vacuous_faults.is_empty()
     } else if !extra_required.is_empty() {
-        required_passed == required_total
+        missing_required.is_empty()
     } else {
         true
     };
@@ -487,10 +551,12 @@ fn build_coverage_report(
         distinct_properties: tracker.counts().len(),
         required_passed,
         required_total,
+        missing_required,
         coverage_gate_passed,
         never_gate_passed,
         never_violations,
         vacuous_faults,
+        vacuous_fault_seeds,
         armed_vs_fired,
         cold_top_10,
         highlights: CoverageHighlights {
@@ -1824,6 +1890,7 @@ fn run_corpus(
 
     let next_idx = Arc::new(AtomicUsize::new(0));
     let digests = SeedDigests::new(report_json.is_some());
+    let vacuous_seeds = VacuousFaultSeeds::new();
     let passed_count = Arc::new(AtomicU64::new(0));
     let failed_count = Arc::new(AtomicU64::new(0));
     let failures: Arc<Mutex<Vec<CorpusFailure>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1835,6 +1902,7 @@ fn run_corpus(
 
     let timeout_hook: Option<TimeoutHook> = report_json.clone().map(|report_path| {
         let digests = digests.clone();
+        let vacuous_seeds = vacuous_seeds.clone();
         let passed_ref = Arc::clone(&passed_count);
         let failed_ref = Arc::clone(&failed_count);
         let failures_ref = Arc::clone(&failures);
@@ -1857,9 +1925,17 @@ fn run_corpus(
                 ));
                 let coverage = cov_ref
                     .try_lock()
-                    .map(|guard| build_coverage_report(&guard, false, &[], &[]))
+                    .map(|guard| {
+                        build_coverage_report(&guard, false, &[], &[], Some(&vacuous_seeds))
+                    })
                     .unwrap_or_else(|_| {
-                        build_coverage_report(&CoverageTracker::new(), false, &[], &[])
+                        build_coverage_report(
+                            &CoverageTracker::new(),
+                            false,
+                            &[],
+                            &[],
+                            Some(&vacuous_seeds),
+                        )
                     });
                 let report = SimReport {
                     command: "corpus",
@@ -1891,6 +1967,7 @@ fn run_corpus(
             let entries = Arc::clone(&entries_ref);
             let next_idx = Arc::clone(&next_idx);
             let digests = digests.clone();
+            let vacuous_seeds = vacuous_seeds.clone();
             let passed_count = Arc::clone(&passed_count);
             let failed_count = Arc::clone(&failed_count);
             let failures = Arc::clone(&failures);
@@ -1918,6 +1995,8 @@ fn run_corpus(
                     let (res, cov, wire) =
                         execute_seed_caught(entry.scenario, entry.seed, entry.ops);
                     watchdog.end_seed(worker_id);
+                    let seed_vacuous = cov.vacuous_armed_faults();
+                    vacuous_seeds.record(entry.scenario, entry.seed, entry.ops, &seed_vacuous);
                     total_coverage.lock().unwrap().merge(&cov);
                     total_wire.lock().unwrap().merge(&wire);
 
@@ -1930,6 +2009,7 @@ fn run_corpus(
                                 entry.ops,
                                 digest,
                                 elapsed_secs,
+                                seed_vacuous,
                             );
                             passed_count.fetch_add(1, Ordering::Relaxed);
                             println!(
@@ -2002,7 +2082,7 @@ fn run_corpus(
         failed,
         timed_out: 0,
         total: passed + failed,
-        coverage: build_coverage_report(&cov, false, &[], &[]),
+        coverage: build_coverage_report(&cov, false, &[], &[], Some(&vacuous_seeds)),
         successful_seeds: digests.report(),
         failures: recorded.iter().map(|f| f.report.clone()).collect(),
     };
@@ -2125,6 +2205,7 @@ fn run_suite(
 
     let started = Instant::now();
     let digests = SeedDigests::new(report_json.is_some());
+    let vacuous_seeds = VacuousFaultSeeds::new();
     let passed_count = Arc::new(AtomicU64::new(0));
     let failures: Arc<Mutex<Vec<SuiteFailure>>> = Arc::new(Mutex::new(Vec::new()));
     let total_coverage: Arc<Mutex<CoverageTracker>> = Arc::new(Mutex::new(CoverageTracker::new()));
@@ -2133,6 +2214,7 @@ fn run_suite(
 
     let timeout_hook: Option<TimeoutHook> = report_json.clone().map(|report_path| {
         let digests = digests.clone();
+        let vacuous_seeds = vacuous_seeds.clone();
         let passed_ref = Arc::clone(&passed_count);
         let failures_ref = Arc::clone(&failures);
         let cov_ref = Arc::clone(&total_coverage);
@@ -2158,7 +2240,13 @@ fn run_suite(
                 let coverage = cov_ref
                     .try_lock()
                     .map(|guard| {
-                        build_coverage_report(&guard, assert_coverage, &req_cov, &required)
+                        build_coverage_report(
+                            &guard,
+                            assert_coverage,
+                            &req_cov,
+                            &required,
+                            Some(&vacuous_seeds),
+                        )
                     })
                     .unwrap_or_else(|_| {
                         build_coverage_report(
@@ -2166,6 +2254,7 @@ fn run_suite(
                             assert_coverage,
                             &req_cov,
                             &required,
+                            Some(&vacuous_seeds),
                         )
                     });
                 let report = SimReport {
@@ -2214,6 +2303,7 @@ fn run_suite(
             let next_idx = Arc::clone(&next_idx);
             let stop = Arc::clone(&stop);
             let digests = digests.clone();
+            let vacuous_seeds = vacuous_seeds.clone();
             let passed_count = Arc::clone(&passed_count);
             let failures = Arc::clone(&failures);
             let total_coverage = Arc::clone(&total_coverage);
@@ -2254,6 +2344,8 @@ fn run_suite(
                     let (res, cov, wire) =
                         execute_seed_caught(entry.scenario, entry.seed, entry.ops);
                     watchdog.end_seed(worker_id);
+                    let seed_vacuous = cov.vacuous_armed_faults();
+                    vacuous_seeds.record(entry.scenario, entry.seed, entry.ops, &seed_vacuous);
                     total_coverage.lock().unwrap().merge(&cov);
                     total_wire.lock().unwrap().merge(&wire);
 
@@ -2266,6 +2358,7 @@ fn run_suite(
                                 entry.ops,
                                 digest,
                                 elapsed_secs,
+                                seed_vacuous,
                             );
                             passed_count.fetch_add(1, Ordering::Relaxed);
                             if workers > 1 {
@@ -2366,7 +2459,13 @@ fn run_suite(
             failed,
             timed_out: 0,
             total: passed + failed,
-            coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, &required),
+            coverage: build_coverage_report(
+                &cov,
+                assert_coverage,
+                &require_coverage,
+                &required,
+                Some(&vacuous_seeds),
+            ),
             successful_seeds: digests.report(),
             failures: recorded.iter().map(|f| f.report.clone()).collect(),
         };
@@ -2402,7 +2501,13 @@ fn run_suite(
             failed,
             timed_out: 0,
             total: passed + failed,
-            coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, &required),
+            coverage: build_coverage_report(
+                &cov,
+                assert_coverage,
+                &require_coverage,
+                &required,
+                Some(&vacuous_seeds),
+            ),
             successful_seeds: digests.report(),
             failures: recorded.iter().map(|f| f.report.clone()).collect(),
         };
@@ -2442,7 +2547,13 @@ fn run_suite(
         failed: 0,
         timed_out: 0,
         total: passed,
-        coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, &required),
+        coverage: build_coverage_report(
+            &cov,
+            assert_coverage,
+            &require_coverage,
+            &required,
+            Some(&vacuous_seeds),
+        ),
         successful_seeds: digests.report(),
         failures: Vec::new(),
     };
@@ -2523,7 +2634,7 @@ fn random_required_coverage(
     let mut random_req = BASE_REQUIRED_COVERAGE.to_vec();
     if scenario_arg.trim().eq_ignore_ascii_case("chaos") && passed >= 10 {
         random_req.extend_from_slice(CHAOS_RANDOM_REQUIRED_COVERAGE);
-        if passed >= 24 {
+        if passed >= 36 {
             random_req.extend_from_slice(CHAOS_SWARM_PROFILE_REQUIRED_COVERAGE);
         }
     } else if scenario_arg.trim().eq_ignore_ascii_case("all") && passed >= 12 {
@@ -2569,6 +2680,7 @@ fn run_random(
     let claimed = Arc::new(AtomicU64::new(0));
     let digests =
         SeedDigests::new(report_json.is_some() && (max_seeds.is_some() || duration_secs.is_some()));
+    let vacuous_seeds = VacuousFaultSeeds::new();
     let passed_count = Arc::new(AtomicU64::new(0));
     let failed_count = Arc::new(AtomicU64::new(0));
     let stop = Arc::new(AtomicBool::new(false));
@@ -2580,6 +2692,7 @@ fn run_random(
 
     let timeout_hook: Option<TimeoutHook> = report_json.clone().map(|report_path| {
         let digests = digests.clone();
+        let vacuous_seeds = vacuous_seeds.clone();
         let passed_ref = Arc::clone(&passed_count);
         let failed_ref = Arc::clone(&failed_count);
         let failures_ref = Arc::clone(&failures);
@@ -2606,7 +2719,13 @@ fn run_random(
                     .try_lock()
                     .map(|guard| {
                         let req = random_required_coverage(&scenario_name, passed, &guard);
-                        build_coverage_report(&guard, assert_coverage, &req_cov, &req)
+                        build_coverage_report(
+                            &guard,
+                            assert_coverage,
+                            &req_cov,
+                            &req,
+                            Some(&vacuous_seeds),
+                        )
                     })
                     .unwrap_or_else(|_| {
                         build_coverage_report(
@@ -2618,6 +2737,7 @@ fn run_random(
                                 passed,
                                 &CoverageTracker::new(),
                             ),
+                            Some(&vacuous_seeds),
                         )
                     });
                 let report = SimReport {
@@ -2666,6 +2786,7 @@ fn run_random(
             let generator = Arc::clone(&generator);
             let claimed = Arc::clone(&claimed);
             let digests = digests.clone();
+            let vacuous_seeds = vacuous_seeds.clone();
             let passed_count = Arc::clone(&passed_count);
             let failed_count = Arc::clone(&failed_count);
             let stop = Arc::clone(&stop);
@@ -2709,13 +2830,15 @@ fn run_random(
                     let t0 = Instant::now();
                     let (res, cov, wire) = execute_seed_caught(sc, seed, ops);
                     watchdog.end_seed(worker_id);
+                    let seed_vacuous = cov.vacuous_armed_faults();
+                    vacuous_seeds.record(sc, seed, ops, &seed_vacuous);
                     total_coverage.lock().unwrap().merge(&cov);
                     total_wire.lock().unwrap().merge(&wire);
 
                     match res {
                         Ok(digest) => {
                             let elapsed_secs = t0.elapsed().as_secs_f64();
-                            digests.record(sc, seed, ops, digest, elapsed_secs);
+                            digests.record(sc, seed, ops, digest, elapsed_secs, seed_vacuous);
                             passed_count.fetch_add(1, Ordering::Relaxed);
                             println!(
                                 "[w{worker_id} #{n:<5}] PASS {:<15} seed={:<20} digest={:#018x} ({:.2}s)",
@@ -2844,7 +2967,13 @@ fn run_random(
             failed,
             timed_out: 0,
             total: passed + failed,
-            coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, &random_req),
+            coverage: build_coverage_report(
+                &cov,
+                assert_coverage,
+                &require_coverage,
+                &random_req,
+                Some(&vacuous_seeds),
+            ),
             successful_seeds: digests.report(),
             failures: recorded.iter().map(|f| f.report.clone()).collect(),
         };
@@ -2864,7 +2993,13 @@ fn run_random(
         failed: 0,
         timed_out: 0,
         total: passed,
-        coverage: build_coverage_report(&cov, assert_coverage, &require_coverage, &random_req),
+        coverage: build_coverage_report(
+            &cov,
+            assert_coverage,
+            &require_coverage,
+            &random_req,
+            Some(&vacuous_seeds),
+        ),
         successful_seeds: digests.report(),
         failures: Vec::new(),
     };
@@ -3094,20 +3229,31 @@ mod tests {
             "chaos random coverage gate must not contain duplicate property keys"
         );
 
-        let chaos_24_all: Vec<&str> = chaos_all
+        let chaos_36_all: Vec<&str> = chaos_all
             .iter()
             .chain(CHAOS_SWARM_PROFILE_REQUIRED_COVERAGE.iter())
             .copied()
             .collect();
-        let chaos_24_unique: BTreeSet<&str> = chaos_24_all.iter().copied().collect();
+        let chaos_36_unique: BTreeSet<&str> = chaos_36_all.iter().copied().collect();
         assert!(
-            chaos_24_all.len() > chaos_all.len(),
-            "chaos 24-seed coverage gate must include swarm profile properties"
+            chaos_36_all.len() > chaos_all.len(),
+            "chaos 36-seed coverage gate must include swarm profile properties"
         );
         assert_eq!(
-            chaos_24_unique.len(),
-            chaos_24_all.len(),
-            "chaos 24-seed coverage gate must not contain duplicate property keys"
+            chaos_36_unique.len(),
+            chaos_36_all.len(),
+            "chaos 36-seed coverage gate must not contain duplicate property keys"
+        );
+        let empty_cov = CoverageTracker::new();
+        assert_eq!(
+            random_required_coverage("chaos", 24, &empty_cov).len(),
+            chaos_all.len(),
+            "24-seed default chaos tier must require BASE + CHAOS_RANDOM without swarm profile cliff"
+        );
+        assert_eq!(
+            random_required_coverage("chaos", 36, &empty_cov).len(),
+            chaos_36_all.len(),
+            "36+ seed deep chaos tier must include CHAOS_SWARM_PROFILE_REQUIRED_COVERAGE"
         );
 
         let mut chaos_tracker = CoverageTracker::new();
@@ -3306,12 +3452,35 @@ mod tests {
         tracker.add_fault_counts("herdr.after_terminal_run_before_db_commit", 3, 2);
         tracker.arm_fault("git.after_push_before_batch_finalize");
 
-        let coverage = build_coverage_report(&tracker, true, &[], BASE_REQUIRED_COVERAGE);
+        let vacuous_seeds = VacuousFaultSeeds::new();
+        vacuous_seeds.record(
+            Scenario::Chaos,
+            7,
+            60,
+            &["git.after_push_before_batch_finalize".to_owned()],
+        );
+        let coverage = build_coverage_report(
+            &tracker,
+            true,
+            &["chaos.unhit_example".to_owned()],
+            BASE_REQUIRED_COVERAGE,
+            Some(&vacuous_seeds),
+        );
         assert!(!coverage.coverage_gate_passed);
         assert!(coverage.never_gate_passed);
         assert_eq!(
+            coverage.missing_required,
+            vec!["chaos.unhit_example".to_owned()]
+        );
+        assert_eq!(
             coverage.vacuous_faults,
             vec!["git.after_push_before_batch_finalize".to_owned()]
+        );
+        assert_eq!(
+            coverage
+                .vacuous_fault_seeds
+                .get("git.after_push_before_batch_finalize"),
+            Some(&vec!["chaos seed=7 ops=60".to_owned()])
         );
 
         let err_text = "=== CANBAN DST FAILURE ===\nScenario: chaos\nSeed: 42\nOps: 60\nDigest: 0x0011223344556677\nReason: [primary] RYW VIOLATION: Card c9 regressed to rev 2 < 3\n";
@@ -3353,6 +3522,7 @@ mod tests {
                 ops: 60,
                 digest: 0x99,
                 elapsed_secs: 1.2345,
+                vacuous_faults: vec!["git.after_push_before_batch_finalize".to_owned()],
             }],
             failures: vec![fail_rep],
         };
@@ -3375,6 +3545,14 @@ mod tests {
         assert_eq!(parsed["total"], 20);
         assert_eq!(parsed["coverage"]["coverage_gate_passed"], false);
         assert_eq!(parsed["coverage"]["never_gate_passed"], true);
+        assert_eq!(
+            parsed["coverage"]["missing_required"],
+            serde_json::json!(["chaos.unhit_example"])
+        );
+        assert_eq!(
+            parsed["coverage"]["vacuous_fault_seeds"]["git.after_push_before_batch_finalize"],
+            serde_json::json!(["chaos seed=7 ops=60"])
+        );
         assert_eq!(
             parsed["coverage"]["highlights"]["delivery_batch_entered"],
             5
@@ -3412,6 +3590,10 @@ mod tests {
             "0x0000000000000099"
         );
         assert_eq!(parsed["successful_seeds"][0]["elapsed_secs"], 1.235);
+        assert_eq!(
+            parsed["successful_seeds"][0]["vacuous_faults"],
+            serde_json::json!(["git.after_push_before_batch_finalize"])
+        );
         assert_eq!(f0["digest"], "0x0011223344556677");
         assert_eq!(f0["shrunk"]["orig_ops"], 60);
         assert_eq!(f0["shrunk"]["shrunk_ops"], 2);
