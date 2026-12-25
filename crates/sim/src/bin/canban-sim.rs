@@ -1078,6 +1078,7 @@ const UI_PERF_ASYNC_REQUIRED_COVERAGE: &[&str] = &[
     "ui_perf_async.mobile_conv_create_feedback_and_concurrency",
     "ui_perf_async.transient_refresh_and_mutation_decoupled",
     "ui_perf_async.committed_writes_and_settled_turns_reconcile",
+    "ui_perf_async.deferred_outbox_wakeup_isolation_verified",
 ];
 
 const MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE: &[&str] = &[
