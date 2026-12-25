@@ -4251,8 +4251,8 @@ fn verify_transcript_chat_parity_projection_and_dom(trace: &mut EventTrace) -> R
     mounted.press_text_exact(&mut core, &clock, "Ran 2 tools (1 failed)")?;
     let expanded_vis = mounted.all_visible_texts();
     ensure!(
-        expanded_vis.iter().any(|t| t == "read_file")
-            && expanded_vis.iter().any(|t| t == "run_command")
+        expanded_vis.iter().any(|t| t == "Read file")
+            && expanded_vis.iter().any(|t| t == "Run command")
             && expanded_vis
                 .iter()
                 .any(|t| t.contains("crates/ui/src/chats/orchestration/inspector_roster.rs"))
