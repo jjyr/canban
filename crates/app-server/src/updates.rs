@@ -336,12 +336,13 @@ async fn update_checks_loop(
         && canban_updater::Build::current().allows_automatic_update_checks();
     while !*stop_rx.borrow() {
         let step_weak = weak.clone();
+        let inline = weak.upgrade().is_some_and(|s| s.inline_workers);
         let step_home = home.clone();
         let step_github = github.clone();
         let prev_payload = last_active_payload.clone();
         // A dead service cannot keep checking. The socket probe does not
         // acquire database state or retain an AppServer Arc during I/O.
-        let step = tokio::task::spawn_blocking(move || {
+        let work = move || {
             update_check_step(
                 &step_weak,
                 &step_home,
@@ -351,8 +352,14 @@ async fn update_checks_loop(
                 prev_payload,
                 next_ms,
             )
-        })
-        .await;
+        };
+        let step = if inline {
+            let res = work();
+            tokio::task::yield_now().await;
+            Ok(res)
+        } else {
+            tokio::task::spawn_blocking(work).await
+        };
         let Ok(Some((next_payload, next_at, sleep_dur))) = step else {
             break;
         };

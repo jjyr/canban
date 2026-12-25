@@ -1401,78 +1401,147 @@ enum PtyWriteCmd {
     Facts(canban_pty::stream::DisplayFacts),
 }
 
-async fn stream_pty_attachment(
-    attachment: canban_pty::stream::Attachment,
+fn apply_pty_write_cmd(input_writer: &canban_pty::stream::InputWriter, cmd: PtyWriteCmd) {
+    match cmd {
+        PtyWriteCmd::Input(data) => {
+            let _ = input_writer.input(&data);
+        }
+        PtyWriteCmd::AutoInput(data) => {
+            let _ = input_writer.automatic_input(&data);
+        }
+        PtyWriteCmd::Resize(cols, rows) => {
+            let _ = input_writer.resize(cols, rows);
+        }
+        PtyWriteCmd::Focus(on) => {
+            let _ = input_writer.focus(on);
+        }
+        PtyWriteCmd::Facts(facts) => {
+            let _ = input_writer.facts(&facts);
+        }
+    }
+}
+
+struct PtyStreamOptions {
     channel: u32,
-    mut reader: tokio::io::BufReader<tokio::io::ReadHalf<TransportStream>>,
-    mut writer: tokio::io::WriteHalf<TransportStream>,
     want_zstd: bool,
     target: Option<(String, String)>,
+    inline_workers: bool,
+}
+
+async fn stream_pty_attachment(
+    attachment: canban_pty::stream::Attachment,
+    mut reader: tokio::io::BufReader<tokio::io::ReadHalf<TransportStream>>,
+    mut writer: tokio::io::WriteHalf<TransportStream>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
+    opts: PtyStreamOptions,
 ) -> Result<()> {
+    let PtyStreamOptions {
+        channel,
+        want_zstd,
+        target,
+        inline_workers,
+    } = opts;
     let input_writer = attachment.input_writer();
     let stop_flag = Arc::new(AtomicBool::new(false));
     let reader_stop = Arc::clone(&stop_flag);
     let (out_tx, mut out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
     let (write_tx, mut write_rx) = tokio::sync::mpsc::channel::<PtyWriteCmd>(64);
+    let (reader_stop_tx, mut reader_stop_rx) = tokio::sync::watch::channel(false);
 
-    let pty_writer = tokio::task::spawn_blocking(move || {
-        while let Some(cmd) = write_rx.blocking_recv() {
-            match cmd {
-                PtyWriteCmd::Input(data) => {
-                    let _ = input_writer.input(&data);
-                }
-                PtyWriteCmd::AutoInput(data) => {
-                    let _ = input_writer.automatic_input(&data);
-                }
-                PtyWriteCmd::Resize(cols, rows) => {
-                    let _ = input_writer.resize(cols, rows);
-                }
-                PtyWriteCmd::Focus(on) => {
-                    let _ = input_writer.focus(on);
-                }
-                PtyWriteCmd::Facts(facts) => {
-                    let _ = input_writer.facts(&facts);
-                }
+    let pty_writer = if inline_workers {
+        tokio::spawn(async move {
+            while let Some(cmd) = write_rx.recv().await {
+                apply_pty_write_cmd(&input_writer, cmd);
+                tokio::task::yield_now().await;
             }
-        }
-    });
+        })
+    } else {
+        tokio::task::spawn_blocking(move || {
+            while let Some(cmd) = write_rx.blocking_recv() {
+                apply_pty_write_cmd(&input_writer, cmd);
+            }
+        })
+    };
 
-    let pty_reader = tokio::task::spawn_blocking(move || {
-        use canban_pty::stream::Event;
-        while !reader_stop.load(Ordering::SeqCst) {
-            match attachment.recv(Duration::from_millis(50)) {
-                Ok(Some(Event::Data(data))) => {
-                    let mut frame = Vec::with_capacity(9 + data.len());
-                    if encode_herdr_frame_into(&mut frame, channel, 0, &data).is_err()
-                        || out_tx.blocking_send(frame).is_err()
-                    {
+    let pty_reader = if inline_workers {
+        tokio::spawn(async move {
+            use canban_pty::stream::Event;
+            while !reader_stop.load(Ordering::SeqCst) {
+                match attachment.recv(Duration::ZERO) {
+                    Ok(Some(Event::Data(data))) => {
+                        let mut frame = Vec::with_capacity(9 + data.len());
+                        if encode_herdr_frame_into(&mut frame, channel, 0, &data).is_err()
+                            || out_tx.send(frame).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Some(Event::Resize(cols, rows))) => {
+                        let payload = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
+                        let mut frame = Vec::with_capacity(13);
+                        if encode_herdr_frame_into(&mut frame, channel, 3, &payload).is_err()
+                            || out_tx.send(frame).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Some(Event::Closed(payload))) => {
+                        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+                        let mut frame = Vec::with_capacity(9 + bytes.len());
+                        if encode_herdr_frame_into(&mut frame, channel, 2, &bytes).is_ok() {
+                            let _ = out_tx.send(frame).await;
+                        }
                         break;
                     }
+                    Ok(Some(Event::Lost(_))) | Err(_) => break,
+                    Ok(None) => {
+                        tokio::select! {
+                            biased;
+                            _ = reader_stop_rx.changed() => break,
+                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                        }
+                    }
                 }
-                Ok(Some(Event::Resize(cols, rows))) => {
-                    let payload = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
-                    let mut frame = Vec::with_capacity(13);
-                    if encode_herdr_frame_into(&mut frame, channel, 3, &payload).is_err()
-                        || out_tx.blocking_send(frame).is_err()
-                    {
+            }
+            attachment.abort();
+        })
+    } else {
+        tokio::task::spawn_blocking(move || {
+            use canban_pty::stream::Event;
+            while !reader_stop.load(Ordering::SeqCst) {
+                match attachment.recv(Duration::from_millis(50)) {
+                    Ok(Some(Event::Data(data))) => {
+                        let mut frame = Vec::with_capacity(9 + data.len());
+                        if encode_herdr_frame_into(&mut frame, channel, 0, &data).is_err()
+                            || out_tx.blocking_send(frame).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Some(Event::Resize(cols, rows))) => {
+                        let payload = [cols.to_le_bytes(), rows.to_le_bytes()].concat();
+                        let mut frame = Vec::with_capacity(13);
+                        if encode_herdr_frame_into(&mut frame, channel, 3, &payload).is_err()
+                            || out_tx.blocking_send(frame).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Some(Event::Closed(payload))) => {
+                        let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+                        let mut frame = Vec::with_capacity(9 + bytes.len());
+                        if encode_herdr_frame_into(&mut frame, channel, 2, &bytes).is_ok() {
+                            let _ = out_tx.blocking_send(frame);
+                        }
                         break;
                     }
+                    Ok(Some(Event::Lost(_))) | Err(_) => break,
+                    Ok(None) => {}
                 }
-                Ok(Some(Event::Closed(payload))) => {
-                    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
-                    let mut frame = Vec::with_capacity(9 + bytes.len());
-                    if encode_herdr_frame_into(&mut frame, channel, 2, &bytes).is_ok() {
-                        let _ = out_tx.blocking_send(frame);
-                    }
-                    break;
-                }
-                Ok(Some(Event::Lost(_))) | Err(_) => break,
-                Ok(None) => {}
             }
-        }
-        attachment.abort();
-    });
+            attachment.abort();
+        })
+    };
 
     let mut to_pty = tokio::spawn(async move {
         loop {
@@ -1585,6 +1654,7 @@ async fn stream_pty_attachment(
         _ = &mut to_pty => {
             to_pty_done = true;
             stop_flag.store(true, Ordering::SeqCst);
+            let _ = reader_stop_tx.send(true);
             tokio::select! {
                 biased;
                 _ = stop_rx.changed() => {}
@@ -1600,6 +1670,7 @@ async fn stream_pty_attachment(
     }
 
     stop_flag.store(true, Ordering::SeqCst);
+    let _ = reader_stop_tx.send(true);
     if !to_pty_done {
         to_pty.abort();
         let _ = to_pty.await;
@@ -1714,8 +1785,19 @@ async fn handle_pty_connect(
         }
         write_json_line_async(&mut writer, &json!({"result": reply_result})).await?;
         let reader = tokio::io::BufReader::new(read_half);
-        let res =
-            stream_pty_attachment(attachment, 1, reader, writer, want_zstd, target, stop_rx).await;
+        let res = stream_pty_attachment(
+            attachment,
+            reader,
+            writer,
+            stop_rx,
+            PtyStreamOptions {
+                channel: 1,
+                want_zstd,
+                target,
+                inline_workers: server.inline_workers,
+            },
+        )
+        .await;
         drop(_viewer);
         return res;
     }
@@ -1851,7 +1933,19 @@ async fn handle_pty_connect(
         }
     };
 
-    let res = stream_pty_attachment(attachment, 1, reader, writer, false, target, stop_rx).await;
+    let res = stream_pty_attachment(
+        attachment,
+        reader,
+        writer,
+        stop_rx,
+        PtyStreamOptions {
+            channel: 1,
+            want_zstd: false,
+            target,
+            inline_workers: server.inline_workers,
+        },
+    )
+    .await;
     drop(_viewer);
     res
 }

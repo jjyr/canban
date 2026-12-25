@@ -2095,11 +2095,17 @@ impl AppServer {
                     }
                     continue;
                 }
-                let server_for_poll = server.clone();
-                let poll_res = tokio::task::spawn_blocking(move || {
-                    server_for_poll.poll_channels_with_timeout(20)
-                })
-                .await;
+                let poll_res = if server.inline_workers {
+                    let res = server.poll_channels_with_timeout(20);
+                    tokio::task::yield_now().await;
+                    Ok(res)
+                } else {
+                    let server_for_poll = server.clone();
+                    tokio::task::spawn_blocking(move || {
+                        server_for_poll.poll_channels_with_timeout(20)
+                    })
+                    .await
+                };
                 let backoff_ms = match poll_res {
                     Ok(Ok(_)) => 250,
                     Ok(Err(_)) | Err(_) => 3_000,
