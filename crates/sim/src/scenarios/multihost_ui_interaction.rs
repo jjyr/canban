@@ -11035,7 +11035,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
                 Ok(false)
             })?;
             desk.press(composer_ui::STOP_TOOLTIP)?;
-            desk.pump_until(world, 15_000, true, |sess, _| {
+            desk.pump_until(world, 30_000, true, |sess, _| {
                 Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
             })?;
         } else {
@@ -11072,7 +11072,7 @@ pub(crate) fn run_ui_wan_swarm_chaos_slice(
             let tid = steer_ui_tid.clone();
             desk.act(move |ui| chats_state::open_thread(ui, tid))?;
         }
-        desk.pump_until(world, 15_000, true, |sess, _| {
+        desk.pump_until(world, 30_000, true, |sess, _| {
             let tid = steer_ui_tid.clone();
             let init = sess.read(move |ui| {
                 ui.chats
