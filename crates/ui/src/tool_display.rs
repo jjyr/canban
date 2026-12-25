@@ -221,32 +221,31 @@ fn extract_tool_and_args(payload: &Value) -> Option<(String, Map<String, Value>,
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let args = payload
-            .get("arguments")
-            .or_else(|| payload.get("input"))
-            .and_then(parse_args_object)
+        let args = ["arguments", "input"]
+            .iter()
+            .find_map(|key| payload.get(*key).and_then(parse_args_object))
             .unwrap_or_default();
         return Some((tool.to_owned(), args, true));
     }
 
     // 2. ACP `permission` payload: `{ "tool_call": { "name"|"title": "...", "rawInput"|"input"|"arguments": { ... } } }`
     if let Some(tc) = payload.get("tool_call").and_then(Value::as_object) {
-        let tool = tc
-            .get("name")
-            .or_else(|| tc.get("title"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
+        let tool = ["name", "title"]
+            .iter()
+            .find_map(|key| {
+                tc.get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
             .unwrap_or_default();
         let is_canban = is_canban_or_mcp_tool(tool);
         if !is_canban {
             return None;
         }
-        let args = tc
-            .get("rawInput")
-            .or_else(|| tc.get("input"))
-            .or_else(|| tc.get("arguments"))
-            .and_then(parse_args_object)
+        let args = ["rawInput", "input", "arguments"]
+            .iter()
+            .find_map(|key| tc.get(*key).and_then(parse_args_object))
             .unwrap_or_default();
         return Some((tool.to_owned(), args, false));
     }
