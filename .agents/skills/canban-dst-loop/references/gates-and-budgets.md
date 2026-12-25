@@ -4,19 +4,20 @@ Concrete commands, budgets, telemetry redlines, and file-ownership rules for `ca
 
 ---
 
-## 1. External State, Smart `TMPDIR`, Shared Build Cache & Checkpoint Continuity
+## 1. External State, Max-Free-Space `TMPDIR`, Build Caches & Checkpoint Continuity
 
-Keep all temporary artifacts and Cargo/DST build caches outside the repository on a **non-tmpfs** filesystem with `>= 20 GiB` free space (dynamically checking `/var/tmp` then `"$HOME/.cache"` before falling back to `${TMPDIR:-/tmp}`, avoiding both `/tmp` tmpfs `os error 122` and `ENOSPC` on constrained root `/` partitions):
+Keep all temporary artifacts and Cargo/DST build caches outside the repository on a **non-tmpfs** filesystem with `>= 20 GiB` free space. Select the non-tmpfs candidate among `/var/tmp` and `"$HOME/.cache"` with the **maximum `avail_gb`** (still requiring `>= 20 GiB`, falling back to `${TMPDIR:-/tmp}`), avoiding both `/tmp` tmpfs `os error 122` and `ENOSPC` on constrained root `/` partitions (e.g., `26 GiB` on `/` vs `387 GiB` on `/home`):
 
 ```bash
-# Pick the first non-tmpfs directory among /var/tmp and $HOME/.cache with >= 20 GiB free
+# Pick the non-tmpfs candidate among $HOME/.cache and /var/tmp with maximum avail_gb (>= 20 GiB)
 BASE_TMP=""
-for cand in /var/tmp "$HOME/.cache"; do
+BEST_GB=0
+for cand in "$HOME/.cache" /var/tmp; do
   mkdir -p "$cand" 2>/dev/null || continue
   read -r fstype avail_gb < <(df -T -BG "$cand" | awk 'NR==2 { gsub(/G$/, "", $5); print $2, $5 }')
-  if [ "$fstype" != "tmpfs" ] && [ "${avail_gb:-0}" -ge 20 ]; then
+  if [ "$fstype" != "tmpfs" ] && [ "${avail_gb:-0}" -ge 20 ] && [ "${avail_gb:-0}" -gt "$BEST_GB" ]; then
     BASE_TMP="$cand"
-    break
+    BEST_GB="$avail_gb"
   fi
 done
 BASE_TMP="${BASE_TMP:-${TMPDIR:-/tmp}}"
@@ -25,6 +26,17 @@ export CARGO_TARGET_DIR="${BASE_TMP}/canban-dst-target"
 export CANBAN_UPDATES_DISABLED=1
 export CANBAN_GH_BIN=/usr/bin/false
 mkdir -p "$TMP_ROOT" "$CARGO_TARGET_DIR"
+```
+
+**Per-Worker `CARGO_TARGET_DIR` Isolation (`avail_gb >= 80`)**: Reserve the shared `${BASE_TMP}/canban-dst-target` for the coordinator's Step 0 baseline and Step 4 Phase 2 builds. When `BEST_GB >= 80` (`avail_gb >= 80`), assign each concurrent `share` implementation worker its own isolated target directory to eliminate `.cargo-lock` contention and `debug/canban-sim` overwrite races across parallel worktrees, and remove it when killing the worker:
+
+```bash
+# Inside each parallel `share` worker brief (when BEST_GB >= 80):
+export CARGO_TARGET_DIR="${BASE_TMP}/canban-dst-target-${WORKER}"
+mkdir -p "$CARGO_TARGET_DIR"
+
+# Coordinator cleanup after merging and killing the worker:
+rm -rf "${BASE_TMP}/canban-dst-target-${WORKER}"
 ```
 
 **Checkpoint Continuity (`$TMP_ROOT/round-<N>/checkpoint.md`)**: Initialize at Step 0 and update after every Step/Phase transition with `base_sha`, active track branches/worktrees, Phase 1 / Phase 1.5 Red-Team verdicts, Holdout `--master-seed`, and evaluator scores. On quota switch or mid-run interruption, resume directly from the latest recorded phase without re-running completed gates.
@@ -100,7 +112,8 @@ mkdir -p "$OUT"
   --trace-dir "$OUT/traces" \
   --report-json "$OUT/corpus.json"
 
-"$SIM_BIN" run --seeds 1 --assert-coverage \
+# --jobs 4 parallelizes all scenarios (~60s vs ~215s serial)
+"$SIM_BIN" run --seeds 1 --jobs 4 --assert-coverage \
   --trace-dir "$OUT/traces" \
   --report-json "$OUT/run.json"
 
@@ -130,7 +143,7 @@ Always pick a **fresh** `--master-seed` never used in prior rounds (e.g., `$(dat
 
 ### Heavy-Seed (`> 10s` Wall-Clock) Double-Run Determinism Gate (Phase 2)
 
-Any scenario or chaos seed whose wall-clock runtime exceeds `10s` (where third-party wall-clock timers such as `yamux`-style 10s timeouts or `spawn_blocking` thread-pool jitter can surface) MUST be executed twice with identical arguments and verified for identical pass/fail + coverage telemetry:
+Identify every seed with `successful_seeds[*].elapsed_secs > 10.0` in `--report-json` (automatically printed by the Cross-Report JSON Gate script in §5). Any scenario or chaos seed exceeding `10s` wall-clock (where third-party wall-clock timers such as `yamux`-style 10s timeouts or `spawn_blocking` thread-pool jitter can surface) MUST be executed twice with identical arguments and verified for identical pass/fail + coverage telemetry:
 
 ```bash
 "$SIM_BIN" run --scenario <heavy_scenario> --seed <SEED> --ops <OPS> --report-json "$OUT/det-run1.json"
@@ -158,10 +171,26 @@ mise run sim -- --seed <SEED> --scenario chaos --ops <OPS>
 <scenario> <seed> [ops]  # <concise bug/invariant description>
 ```
 Example: `chaos 9629898903262644374 60 # Conflict resolution must become visible to other clients before strict convergence`
+Only append **fixed** bug seeds to `crates/sim/corpus/regressions.txt` — never append an unfixed failing seed (which permanently breaks `canban-sim corpus`).
 
 ---
 
-## 4. Isolated UI Evaluation Harnesses
+## 4. Isolated UI Evaluation Harnesses & Linux/Headless Preflight
+
+### Step 0 Host Capability Preflight
+
+Before launching live UI harnesses in Step 0 or Step 4, detect host OS and live UI tooling:
+
+```bash
+HOST_OS="$(uname -s)"
+HAS_CUA="$(command -v cua-driver >/dev/null 2>&1 && echo yes || echo no)"
+HAS_PW="$(node -e "const p=process.env.PLAYWRIGHT_PATH||'playwright';try{require.resolve(p);console.log('yes')}catch{console.log('no')}" 2>/dev/null || echo no)"
+echo "host_os=$HOST_OS cua_driver=$HAS_CUA playwright=$HAS_PW"
+```
+
+- **Headless Linux fallback**: When `cua-driver` or `playwright` is absent on headless Linux, record the unavailable live UI harness(es) as `N/A (headless Linux)` in `$TMP_ROOT/round-<N>/checkpoint.md` (this is **not** a Hard Cap failure) and enforce Desktop/Mobile UI parity via mounted-UI DST scenarios (`multihost_ui_interaction`, `ui_hover_stability`, `subagent_swarm_ui`, `web_flaky_reconnect_and_stream`) + Dual-Target WASM Clippy `-D warnings` + `mise run test -- -E 'package(canban-ui)'`.
+
+### Live UI Evaluation Commands (When Host Tooling Is Present)
 
 Always strip inherited `HC_*` and `CANBAN_*` env vars before launching isolated dev or eval runs (never touch `~/.canban` or live Herdr core):
 
@@ -191,11 +220,32 @@ mise run dev-stop
 
 Every Phase 2 verification and `@evaluator` check enforces these concrete redlines:
 
-1. **`canban-sim` JSON Telemetry (`--report-json`)**:
+1. **`canban-sim` JSON Telemetry (`--report-json`) & Mandatory Cross-Report JSON Gate**:
    - `failed == 0`, `timed_out == 0`, `coverage.coverage_gate_passed == true`.
    - `coverage.never_gate_passed == true` and `coverage.never_violations == []` (e.g. `exec.blocked_command == 0`).
    - `coverage.vacuous_faults == []` (zero `armed > 0 && fired == 0` theater faults).
    - Non-zero `coverage.highlights` (`delivery_batch_entered`, `shell_executed`, `read_your_writes_checked`, `at_most_once_checked`, `committed_durability_checked`, `natural_quiesce_recovered`) on full/chaos runs; track `cold_top_10` across rounds.
+   - **Mandatory Cross-Report JSON Gate**: Run this check across **all** `verify/*.json` reports (never inspect reports manually one by one) so vacuous faults (e.g. `verify/corpus.json`) cannot slip through and every heavy seed (`successful_seeds[*].elapsed_secs > 10.0`) is printed for the §3 Double-Run Determinism Gate:
+     ```bash
+     python3 - "$OUT"/*.json <<'PY'
+     import json, sys
+     if len(sys.argv) < 2:
+         sys.exit("pass one or more verify/*.json report paths")
+     bad = False
+     for p in sys.argv[1:]:
+         d = json.load(open(p))
+         c = d.get("coverage", {})
+         vac = c.get("vacuous_faults", [])
+         nev = c.get("never_violations", [])
+         heavy = [s for s in d.get("successful_seeds", []) if s.get("elapsed_secs", 0) > 10.0]
+         print(f"{p}: passed={d['passed']} failed={d['failed']} timed_out={d['timed_out']} cov_ok={c.get('coverage_gate_passed')} never_ok={c.get('never_gate_passed')} vacuous={vac} never={nev} heavy(>10s)={len(heavy)}")
+         for s in heavy:
+             print(f"  HEAVY >10s: scenario={s['scenario']} seed={s['seed']} ops={s['ops']} elapsed={s['elapsed_secs']}s")
+         if d["failed"] or d["timed_out"] or not c.get("coverage_gate_passed") or not c.get("never_gate_passed") or vac or nev:
+             bad = True
+     sys.exit(1 if bad else 0)
+     PY
+     ```
 2. **Zero Network-Bypass & Real Turmoil Wire Fidelity**:
    - Mechanical Step 1 & `@red-team-dst` audit over `crates/sim/src/`:
      ```bash
@@ -236,7 +286,7 @@ Every Phase 2 verification and `@evaluator` check enforces these concrete redlin
 13. **3s–30s Virtual WAN RTT**: `InteractiveLatencyBudgetOracle` (`oracle.interactive_latency_budget_checked`) enforces 1-RTT non-blocking fast-path receipts under 3,000ms–30,000ms virtual `SimNet` RTT (`multihost_chat_fastpath`, `ui_perf_async`, `chaos`).
 14. **Multi-Platform Channels (Telegram, Discord, Slack, Feishu)**: `channel_telegram_lifecycle`, `channel_security_and_formatting`, and `channel_multiplatform_and_acp_mode` enforce pairing approve/reject, mention triggers, per-platform wire limits & `parse_mode` (Telegram `<= 4096` UTF-16 balanced HTML or plain fallback; Discord `<= 2000`, Slack `<= 3900`, Feishu `<= 3500` chars with `parse_mode == None`), zero secret leakage, and zero duplicate outbound non-edit delivery (`check_channel_protocol_invariants` / `oracle.channel_protocol_invariants_checked`, `channel.protocol_and_dedup_verified`, and `Channel Outbound Telemetry`).
 15. **Valid vs Invalid DST Perf Optimizations**:
-    - **Valid**: Single upfront build + shared `CARGO_TARGET_DIR`, parallel `--jobs` sweeps, eliminating redundant SQLite/JSON clones in hot oracle loops, faster shrinker pruning, cutting duplicate baseline runs via code-tree SHA caching.
+    - **Valid**: Single upfront coordinator build + shared coordinator `CARGO_TARGET_DIR`, isolated per-worker `CARGO_TARGET_DIR` when `avail_gb >= 80`, parallel `--jobs 4` sweeps (`corpus`, `run`, `random`), eliminating redundant SQLite/JSON clones in hot oracle loops, faster shrinker pruning, cutting duplicate baseline runs via code-tree SHA caching.
     - **Invalid (FORBIDDEN)**: Lowering `--seeds`/`--ops`, weakening oracle assertions, skipping `--assert-coverage`, relaxing latency/size budgets, or bypassing real production wiring with mocks.
 
 ---
@@ -251,6 +301,8 @@ Never assign two parallel `share` tracks to edit the same file below. Serialize 
 | `crates/ui/src/presenter/submission.rs` | `InFlightMutations` & `CommittedWrites` | Pair with `presenter.rs` owner |
 | `crates/ui/src/chats/state.rs` | Desktop chat cache, LRU eviction & streaming | Max 1 track per round |
 | `crates/ui/src/mobile/chats.rs` | Mobile chat reactive state, `delta_log` & streaming | Max 1 track per round |
+| `crates/ui/src/web_engine.rs` | `WebSyncEngine` reactive stream, WS reconnect & delta sync | Max 1 track per round |
+| `crates/ui/src/backend_web.rs` | WebUI backend bridge, RPC transport & hydration | Max 1 track per round |
 | `crates/ui/src/rail.rs` | Sidebar layout, per-item signals & hover state | Max 1 track per round |
 | `crates/app-server/src/acp_runtime.rs` | ACP live session lifecycle, warm continuity & eviction | Max 1 track per round |
 | `crates/client/src/multi_host.rs` | Multi-host routing, push fan-out & reconnect | Max 1 track per round |
