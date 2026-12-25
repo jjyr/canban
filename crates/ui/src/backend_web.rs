@@ -921,7 +921,8 @@ fn notify_unauthorized() {
 
 pub fn set_authenticated(status: &WebSessionStatus) {
     let eng = engine();
-    let (_clear_storage, auth_changed, session_switched) = eng.set_authenticated_sync(status);
+    let (_clear_storage, eng_auth_changed, eng_session_switched) =
+        eng.set_authenticated_sync(status);
     let next_session = if status.authenticated {
         status.session_id.clone()
     } else {
@@ -929,6 +930,11 @@ pub fn set_authenticated(status: &WebSessionStatus) {
     };
     let old_timers = STATE.with(|s| {
         let mut st = s.borrow_mut();
+        let sync_session_switched =
+            st.sync.session_id.is_some() && st.sync.session_id != next_session;
+        let session_switched = eng_session_switched || sync_session_switched;
+        let auth_changed =
+            eng_auth_changed || !status.authenticated || st.sync.session_id != next_session;
         if auth_changed {
             clear_sync_runtime_caches(&mut st);
         }
@@ -3476,13 +3482,14 @@ pub fn install_push_bridge() {
             .get("ready")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        STATE.with(|s| {
+        let sig = STATE.with(|s| {
             let mut st = s.borrow_mut();
             st.sw_update_ready_value = ready;
-            if let Some(sig) = st.sw_update_ready {
-                let _ = sig.try_set(ready);
-            }
+            st.sw_update_ready
         });
+        if let Some(sig) = sig {
+            let _ = sig.try_set(ready);
+        }
     });
 
     on_host_event("canban:pwa:installable", |payload| {
@@ -3490,13 +3497,14 @@ pub fn install_push_bridge() {
             .get("available")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        STATE.with(|s| {
+        let sig = STATE.with(|s| {
             let mut st = s.borrow_mut();
             st.pwa_installable_value = available;
-            if let Some(sig) = st.pwa_installable {
-                let _ = sig.try_set(available);
-            }
+            st.pwa_installable
         });
+        if let Some(sig) = sig {
+            let _ = sig.try_set(available);
+        }
     });
 }
 
@@ -3520,13 +3528,14 @@ pub fn prompt_pwa_install() {
     install_push_bridge();
     spawn_root(async move {
         let _ = host_call("canban:pwa:prompt_install", json!({})).await;
-        STATE.with(|s| {
+        let sig = STATE.with(|s| {
             let mut st = s.borrow_mut();
             st.pwa_installable_value = false;
-            if let Some(sig) = st.pwa_installable {
-                let _ = sig.try_set(false);
-            }
+            st.pwa_installable
         });
+        if let Some(sig) = sig {
+            let _ = sig.try_set(false);
+        }
     });
 }
 

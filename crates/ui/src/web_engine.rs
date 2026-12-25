@@ -567,11 +567,11 @@ impl WsConnectionMachine {
 
     pub fn set_authenticated(&mut self, authenticated: bool) {
         self.authenticated = authenticated;
+        self.auth_checking = false;
         if !authenticated {
             self.wanted = false;
             self.connected = false;
             self.pending_ping_probe = None;
-            self.auth_checking = false;
             self.proxy_auth_required = false;
             self.banner_visible = false;
             self.reconnect_scheduled = false;
