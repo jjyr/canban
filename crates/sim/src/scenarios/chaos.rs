@@ -6628,6 +6628,46 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                 let _ = world.client_call("schedule.toggle", toggle_params, Some(&wf_pid))?;
             }
         }
+        // Complete any still-active simulated cardless scheduled runs on `wf_host` (in DST,
+        // SimHerdr PTYs have no autonomous LLM worker to emit `execution.report`), releasing
+        // their `scheduler.max_agents` slots so outbox-queued `chat.send`/`chat.steer` turns
+        // retrying after transient concurrency budget exhaustion can converge naturally.
+        if profile.enable_schedules
+            && let Some(srv) = world.server(server_key(&wf_host))
+            && let Ok(snap) = srv.snapshot()
+        {
+            let mut pending_cardless: Vec<_> = snap
+                .scheduled_runs
+                .into_iter()
+                .filter(|r| !r.creates_card && r.active())
+                .collect();
+            pending_cardless.sort_by(|a, b| {
+                (a.state != "queued", a.scheduled_at, a.number, a.id.as_str()).cmp(&(
+                    b.state != "queued",
+                    b.scheduled_at,
+                    b.number,
+                    b.id.as_str(),
+                ))
+            });
+            for (idx, sr) in pending_cardless.into_iter().enumerate() {
+                oracle.record_committed_scheduled_run(
+                    server_key(&wf_host),
+                    &sr.id,
+                    &sr.project_id,
+                    &sr.rule_id,
+                );
+                let _ = world.server_call(
+                    server_key(&wf_host),
+                    "execution.report",
+                    json!({
+                        "schedule_run_id": sr.id,
+                        "state": "completed",
+                        "message": format!("chaos pre-quiesce schedule finish {idx}"),
+                        "request_key": format!("chaos-quiesce-srep-{seed}-{idx}"),
+                    }),
+                );
+            }
+        }
         if (profile.enable_github_faults || profile.enable_review_pr)
             && world.server(server_key(&gh_host)).is_some()
         {
@@ -7876,14 +7916,6 @@ fn archived_edit_race(world: &SimWorld, item: &canban_types::SyncItemView) -> bo
             .into_iter()
             .find(|card| card.id == raw_card)
             .is_some_and(|card| card.resolution.is_some());
-    }
-    if message.contains("agent concurrency budget reached") {
-        // Offline-queued `chat.send`/`chat.steer` (`trigger_turn: true`) replayed while a live
-        // workflow/agent run occupied the host's configured `scheduler.max_agents` budget (the
-        // competing agent terminal may already have finished or idle-reclaimed by quiescence).
-        let has_agent_activity = snapshot.terminals.iter().any(|t| t.agent.is_some())
-            || !snapshot.acp_sessions.is_empty();
-        return has_agent_activity;
     }
     if message.contains("chat thread")
         && (message.contains("is archived") || message.contains("not found"))

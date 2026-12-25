@@ -539,13 +539,11 @@ fn is_transient_storage_error(err: &anyhow::Error) -> bool {
         || lower.contains("disk i/o error")
 }
 
-/// Identifies transient server-side per-thread turn overlap when replaying a queued `chat.send`
-/// against a thread that momentarily has an active turn settling.
+/// Identifies transient server-side per-thread turn overlap or host agent concurrency budget
+/// exhaustion when replaying a queued `chat.send` / `chat.steer` against a host/thread that
+/// momentarily has an active turn settling or running.
 fn is_transient_busy_error(err: &anyhow::Error) -> bool {
-    let lower = format!("{err:#}").to_ascii_lowercase();
-    lower.contains("already has an active agent turn")
-        || lower.contains("already has an active acp turn")
-        || lower.contains("concurrent turn stole steer slot")
+    canban_sync::replay::is_transient_busy_error(&format!("{err:#}"))
 }
 
 /// Pure bounded exponential backoff (100ms..=2000ms) for deferred outbox retries after
@@ -5576,15 +5574,18 @@ impl MultiHostClient {
                 },
             }
 
-            let (is_conn_err, is_transient_storage, refreshed) = match &result {
-                Ok(_) => (false, false, None),
+            let (is_conn_err, is_transient_storage, is_transient_busy, refreshed) = match &result {
+                Ok(_) => (false, false, false, None),
                 Err(err) => {
                     let mut conn = is_connection_error(err);
-                    let mut transient_storage =
-                        !conn && (is_transient_storage_error(err) || is_transient_busy_error(err));
+                    let mut transient_storage = !conn && is_transient_storage_error(err);
+                    let transient_busy =
+                        !conn && !transient_storage && is_transient_busy_error(err);
                     let msg = format!("{err:#}");
-                    let need_refresh =
-                        !conn && !transient_storage && needs_snapshot_refresh_on_error(&msg);
+                    let need_refresh = !conn
+                        && !transient_storage
+                        && !transient_busy
+                        && needs_snapshot_refresh_on_error(&msg);
                     let snap = if need_refresh {
                         let cached_hash = {
                             let guard = self.hosts.read().unwrap();
@@ -5642,13 +5643,13 @@ impl MultiHostClient {
                     } else {
                         None
                     };
-                    (conn, transient_storage, snap)
+                    (conn, transient_storage, transient_busy, snap)
                 }
             };
 
             enum DrainStepOutcome {
                 Finish(FinishOutcome),
-                DeferredTransient { delay_ms: u64 },
+                DeferredTransient { delay_ms: u64, stop_pass: bool },
             }
 
             let outcome = {
@@ -5657,7 +5658,7 @@ impl MultiHostClient {
                     break;
                 };
                 let mut outbox = slot.outbox.lock().unwrap();
-                if is_transient_storage && !is_conn_err {
+                if (is_transient_storage || is_transient_busy) && !is_conn_err {
                     let err_msg = result
                         .as_ref()
                         .err()
@@ -5674,6 +5675,7 @@ impl MultiHostClient {
                         blocked.insert(block_key);
                         DrainStepOutcome::DeferredTransient {
                             delay_ms: transient_storage_retry_delay_ms(attempts),
+                            stop_pass: is_transient_storage,
                         }
                     } else {
                         DrainStepOutcome::Finish(FinishOutcome::Continue)
@@ -5804,10 +5806,15 @@ impl MultiHostClient {
                 DrainStepOutcome::Finish(FinishOutcome::Deferred) => {
                     deferred_retry_ms = Some(deferred_retry_ms.map_or(100, |prev| prev.max(100)));
                 }
-                DrainStepOutcome::DeferredTransient { delay_ms } => {
+                DrainStepOutcome::DeferredTransient {
+                    delay_ms,
+                    stop_pass,
+                } => {
                     deferred_retry_ms =
                         Some(deferred_retry_ms.map_or(delay_ms, |prev| prev.max(delay_ms)));
-                    break;
+                    if stop_pass {
+                        break;
+                    }
                 }
                 DrainStepOutcome::Finish(FinishOutcome::StopConnection) => {
                     self.mark_slot_disconnected(

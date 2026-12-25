@@ -30,3 +30,4 @@ chaos 12686899135957838703 40 # Post-cancel trailing session/update spawning gho
 chaos 12969724964439153979 50 # Extreme-RTT Desktop do_stop slice needs 60s virtual budget for first chunk under lossy WAN
 multihost_ui_interaction 2026 # Desktop OS sleep-resume auto-catchup of WebUI messages before post-wake ops
 chaos 14217807142652299713 40 # Reconnect must evict stale active SwarmAnchor/Subagent entries from ReadCache after remote crash
+chaos 13947811701158746835 50 # Outbox drain must retry transient agent concurrency budget exhaustion instead of marking Failed

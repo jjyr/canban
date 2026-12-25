@@ -11,7 +11,8 @@ use canban_sync::{
     Mutation, MutationKind, MutationState, Outbox, QueueDecision, ReadCache, UpdateBase,
     replay::{
         DrainReport, FinishOutcome, MAX_REVISION_REBUILDS_PER_DRAIN, StepAction, finish_step,
-        is_drop_target_changed_error, needs_snapshot_refresh_on_error, prepare_next_step,
+        is_drop_target_changed_error, is_transient_busy_error, needs_snapshot_refresh_on_error,
+        prepare_next_step,
     },
 };
 use canban_types::{
@@ -2031,6 +2032,7 @@ fn is_retryable_replay_error(err: &str) -> bool {
         || lower.contains("unavailable")
         || lower.contains("database is locked")
         || lower.contains("sqlite_busy")
+        || is_transient_busy_error(err)
 }
 
 fn merge_read_cache_snapshots(mut stored: Value, in_mem: Value) -> Value {

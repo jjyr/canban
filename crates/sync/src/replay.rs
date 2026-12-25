@@ -18,6 +18,17 @@ pub fn is_drop_target_changed_error(msg: &str) -> bool {
     msg.contains("Drop target changed")
 }
 
+/// Returns true when a server rejection indicates transient agent turn overlap or
+/// host agent concurrency budget exhaustion that should stay `Queued` and retry with
+/// backoff rather than permanently failing the FIFO outbox.
+pub fn is_transient_busy_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("already has an active agent turn")
+        || lower.contains("already has an active acp turn")
+        || lower.contains("concurrent turn stole steer slot")
+        || lower.contains("agent concurrency budget reached")
+}
+
 /// Returns true when a server rejection indicates a `409 Conflict` on `action.resolve`
 /// (the pending action was already resolved concurrently by another client or request key).
 pub fn is_action_conflict_error(msg: &str) -> bool {
@@ -804,6 +815,13 @@ pub fn finish_step(
                 blocked.insert(block_key);
                 report.conflicts += 1;
                 return FinishOutcome::Continue;
+            }
+            if is_transient_busy_error(&msg) {
+                outbox.ops[pos].state = MutationState::Queued;
+                outbox.ops[pos].retry_same_params = true;
+                let _ = outbox.save();
+                blocked.insert(block_key);
+                return FinishOutcome::Deferred;
             }
             outbox.ops[pos].state = MutationState::Failed { message: msg };
             let _ = outbox.save();
