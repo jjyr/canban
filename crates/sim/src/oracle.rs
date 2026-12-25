@@ -3127,74 +3127,22 @@ impl InvariantOracle {
             bail!("Server '{host_name}' is not running for post-bounce recovery check");
         };
         let snap = server.snapshot()?;
-        for t in &snap.terminals {
-            if let Some(agent) = t.agent.as_ref() {
-                ensure!(
-                    agent.state != "starting",
-                    "[{host_name}] post-bounce recovery failed: AgentRun {} stuck in state=\"starting\"",
-                    t.id
-                );
-            }
-        }
-        for q in &snap.questions {
-            ensure!(
-                q.state != "delivering",
-                "[{host_name}] post-bounce recovery failed: Question {} stuck in state=\"delivering\"",
-                q.id
-            );
-        }
-        // Post-bounce recovery: 0 active `agent_runs` on dead/missing ACP sessions + clean FK check.
         let db_path = handle.home.join("canban.sqlite");
-        if db_path.exists() {
-            let conn = rusqlite::Connection::open_with_flags(
+        let conn = if db_path.exists() {
+            Some(rusqlite::Connection::open_with_flags(
                 &db_path,
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?;
-            let mut fk_stmt = conn.prepare("PRAGMA foreign_key_check")?;
-            let fk_rows: Vec<(String, i64, String, i64)> = fk_stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            ensure!(
-                fk_rows.is_empty(),
-                "[{host_name}] post-bounce PRAGMA foreign_key_check failed: {fk_rows:?}"
-            );
-            let orphan_active_runs: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM agent_runs r
-                 LEFT JOIN acp_sessions s ON s.id = r.acp_session_id
-                 WHERE r.status IN ('pending_init', 'running', 'waiting', 'waiting_permission', 'delegated')
-                   AND (r.acp_session_id IS NULL
-                        OR s.id IS NULL
-                        OR s.state NOT IN ('starting', 'running', 'waiting_permission'))",
-                [],
-                |r| r.get(0),
-            )?;
-            ensure!(
-                orphan_active_runs == 0,
-                "[{host_name}] post-bounce recovery failed: {orphan_active_runs} active agent_runs remain on dead/missing ACP sessions"
-            );
-            let orphan_active_swarms: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM swarm_groups g
-                 WHERE g.status IN ('active', 'waiting')
-                   AND NOT EXISTS (
-                       SELECT 1 FROM acp_sessions s
-                       WHERE s.thread_id = g.thread_id
-                         AND s.state IN ('starting', 'running', 'waiting_permission')
-                   )",
-                [],
-                |r| r.get(0),
-            )?;
-            ensure!(
-                orphan_active_swarms == 0,
-                "[{host_name}] post-bounce recovery failed: {orphan_active_swarms} active swarm_groups remain on threads without active ACP sessions"
-            );
-        }
-        world.hit("oracle.post_bounce_recovery_checked");
-        Ok(())
+            )?)
+        } else {
+            None
+        };
+        Self::check_post_bounce_recovery_inner(world, host_name, &server, &snap, conn.as_ref())
     }
 
     fn check_post_bounce_recovery_inner(
         world: &SimWorld,
         host_name: &str,
+        server: &canban_app_server::AppServer,
         snap: &Snapshot,
         conn: Option<&Connection>,
     ) -> Result<()> {
@@ -3215,6 +3163,12 @@ impl InvariantOracle {
             );
         }
         // Post-bounce recovery: 0 active `agent_runs` on dead/missing ACP sessions + clean FK check.
+        // Live warm persistent `Idle` ACP sessions (present and non-dead in
+        // `server.live_acp_session_snapshots()`) legitimately host multi-turn async orchestration
+        // (`swarm_worker`, `child_session`, `bot_delegation`, and active `swarm_groups`) after a
+        // host has recovered from an earlier bounce. Immediately post-bounce/reboot
+        // `live_acp_session_snapshots()` is empty, and synchronous turn-scoped `subagent_tool`
+        // runs (`swarm_id IS NULL`) must still settle whenever their ACP session goes `Idle`.
         if let Some(conn) = conn {
             let mut fk_stmt = conn.prepare_cached("PRAGMA foreign_key_check")?;
             let fk_rows: Vec<(String, i64, String, i64)> = fk_stmt
@@ -3224,31 +3178,85 @@ impl InvariantOracle {
                 fk_rows.is_empty(),
                 "[{host_name}] post-bounce PRAGMA foreign_key_check failed: {fk_rows:?}"
             );
-            let orphan_active_runs: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM agent_runs r
+
+            let live_sessions = server.live_acp_session_snapshots();
+            let live_thread_sessions: BTreeSet<(&str, &str)> = live_sessions
+                .iter()
+                .filter(|(_, _, _, phase)| !phase.is_dead())
+                .map(|(tid, _, sid, _)| (tid.as_str(), sid.as_str()))
+                .collect();
+
+            struct ActiveRunCandidate {
+                thread_id: String,
+                swarm_id: Option<String>,
+                origin: String,
+                sess_id: Option<String>,
+                sess_state: Option<String>,
+            }
+            let mut run_stmt = conn.prepare_cached(
+                "SELECT r.thread_id, r.swarm_id, r.origin, s.id, s.state
+                 FROM agent_runs r
                  LEFT JOIN acp_sessions s ON s.id = r.acp_session_id
                  WHERE r.status IN ('pending_init', 'running', 'waiting', 'waiting_permission', 'delegated')
                    AND (r.acp_session_id IS NULL
                         OR s.id IS NULL
                         OR s.state NOT IN ('starting', 'running', 'waiting_permission'))",
-                [],
-                |r| r.get(0),
             )?;
+            let run_candidates: Vec<ActiveRunCandidate> = run_stmt
+                .query_map([], |r| {
+                    Ok(ActiveRunCandidate {
+                        thread_id: r.get(0)?,
+                        swarm_id: r.get(1)?,
+                        origin: r.get(2)?,
+                        sess_id: r.get(3)?,
+                        sess_state: r.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut orphan_active_runs: i64 = 0;
+            for cand in run_candidates {
+                let live_warm_async_run = cand.sess_state.as_deref() == Some("idle")
+                    && cand.sess_id.as_deref().is_some_and(|sid| {
+                        live_thread_sessions.contains(&(cand.thread_id.as_str(), sid))
+                    })
+                    && !(cand.origin == "subagent_tool" && cand.swarm_id.is_none());
+                if !live_warm_async_run {
+                    orphan_active_runs += 1;
+                }
+            }
             ensure!(
                 orphan_active_runs == 0,
                 "[{host_name}] post-bounce recovery failed: {orphan_active_runs} active agent_runs remain on dead/missing ACP sessions"
             );
-            let orphan_active_swarms: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM swarm_groups g
+
+            let mut swarm_stmt = conn.prepare_cached(
+                "SELECT g.thread_id
+                 FROM swarm_groups g
                  WHERE g.status IN ('active', 'waiting')
                    AND NOT EXISTS (
                        SELECT 1 FROM acp_sessions s
                        WHERE s.thread_id = g.thread_id
                          AND s.state IN ('starting', 'running', 'waiting_permission')
                    )",
-                [],
-                |r| r.get(0),
             )?;
+            let swarm_threads: Vec<String> = swarm_stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut idle_sess_stmt = conn.prepare_cached(
+                "SELECT id FROM acp_sessions WHERE thread_id = ?1 AND state = 'idle'",
+            )?;
+            let mut orphan_active_swarms: i64 = 0;
+            for thread_id in swarm_threads {
+                let idle_sids: Vec<String> = idle_sess_stmt
+                    .query_map([thread_id.as_str()], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let has_live_warm_idle = idle_sids
+                    .iter()
+                    .any(|sid| live_thread_sessions.contains(&(thread_id.as_str(), sid.as_str())));
+                if !has_live_warm_idle {
+                    orphan_active_swarms += 1;
+                }
+            }
             ensure!(
                 orphan_active_swarms == 0,
                 "[{host_name}] post-bounce recovery failed: {orphan_active_swarms} active swarm_groups remain on threads without active ACP sessions"
@@ -3260,17 +3268,23 @@ impl InvariantOracle {
 
     fn check_post_bounce_recovery_all(world: &SimWorld, cache: &StepSnapshotCache) -> Result<()> {
         for (host_name, handle) in &world.servers {
-            if handle.server().is_some()
+            if let Some(server) = handle.server()
                 && handle.ever_bounced.load(Ordering::SeqCst)
                 && let Some(snap) = cache.server(host_name)
             {
                 let mut ran = false;
                 cache.with_server_ro_conn(host_name, |conn| {
                     ran = true;
-                    Self::check_post_bounce_recovery_inner(world, host_name, snap, Some(conn))
+                    Self::check_post_bounce_recovery_inner(
+                        world,
+                        host_name,
+                        &server,
+                        snap,
+                        Some(conn),
+                    )
                 })?;
                 if !ran {
-                    Self::check_post_bounce_recovery_inner(world, host_name, snap, None)?;
+                    Self::check_post_bounce_recovery_inner(world, host_name, &server, snap, None)?;
                 }
             }
         }
