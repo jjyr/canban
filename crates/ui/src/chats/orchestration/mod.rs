@@ -19,6 +19,7 @@ mod inspector_roster;
 mod inspector_transcript;
 mod model;
 mod rpc;
+pub mod shared_ui;
 
 pub use model::*;
 pub use rpc::*;

@@ -3166,209 +3166,11 @@ fn is_outcome_report_tool(name: &str) -> bool {
 }
 
 fn is_collapsible_system_brief(msg: &ChatMessage) -> bool {
-    if msg.sender_kind == ChatSenderKind::System {
-        let sender = state::strip_host_prefix(msg.sender_id.trim());
-        let is_brief_sender = sender.starts_with("workflow:")
-            || sender.starts_with("schedule:")
-            || sender.starts_with("merge_batch:");
-        let is_brief_key = msg
-            .client_request_key
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|k| {
-                k.starts_with("wf:")
-                    || k.starts_with("schedule:")
-                    || k.starts_with("sched:")
-                    || k.starts_with("merge_batch:")
-            });
-        if is_brief_sender || is_brief_key {
-            return true;
-        }
-    }
-    msg.parts.iter().any(|part| {
-        matches!(
-            part,
-            ChatContentPart::RichEmbed(embed) if embed.kind.eq_ignore_ascii_case("task_step_start")
-        )
-    })
-}
-
-fn extract_workflow_step_label(client_request_key: Option<&str>) -> Option<String> {
-    let key = client_request_key?.trim();
-    let rest = key.strip_prefix("wf:")?;
-    let mut parts = rest.split(':');
-    let _run = parts.next()?;
-    let _kind = parts.next()?;
-    let step = parts.next()?.trim();
-    if step.is_empty() {
-        None
-    } else {
-        Some(step.to_owned())
-    }
-}
-
-fn strip_markdown_prefix(line: &str) -> &str {
-    let mut s = line.trim();
-    loop {
-        let mut next = s;
-        let hashes = next.bytes().take_while(|&b| b == b'#').count();
-        if hashes > 0 {
-            let after = &next[hashes..];
-            if after.is_empty() || after.starts_with(char::is_whitespace) {
-                next = after.trim_start();
-            }
-        }
-        if let Some(after) = next.strip_prefix('>') {
-            next = after.trim_start();
-        }
-        let next = next
-            .strip_prefix("- ")
-            .or_else(|| next.strip_prefix("* "))
-            .or_else(|| next.strip_prefix("+ "))
-            .unwrap_or(next);
-        if next.len() == s.len() {
-            break;
-        }
-        s = next.trim_start();
-    }
-    s
-}
-
-fn is_horizontal_rule_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.len() >= 3
-        && (trimmed.bytes().all(|b| b == b'-')
-            || trimmed.bytes().all(|b| b == b'*')
-            || trimmed.bytes().all(|b| b == b'_')
-            || trimmed.bytes().all(|b| b == b'='))
+    super::parts::is_workflow_task_start_message(msg)
 }
 
 fn extract_workflow_brief_summary(raw: &str) -> String {
-    let mut in_fence = false;
-    let mut after_task_heading = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence || trimmed.is_empty() || is_horizontal_rule_line(trimmed) {
-            continue;
-        }
-        let stripped = strip_markdown_prefix(trimmed);
-        let lower = stripped.to_ascii_lowercase();
-        if after_task_heading {
-            if !trimmed.starts_with('#') && !trimmed.starts_with('<') && !stripped.is_empty() {
-                return normalize_inline_text(stripped);
-            }
-            after_task_heading = false;
-        }
-        if trimmed.starts_with('#') && matches!(lower.as_str(), "task" | "goal" | "objective") {
-            after_task_heading = true;
-            continue;
-        }
-        for prefix in ["task:", "card:", "title:"] {
-            if lower.starts_with(prefix) {
-                let rest = stripped[prefix.len()..].trim();
-                if !rest.is_empty() {
-                    return normalize_inline_text(rest);
-                }
-            }
-        }
-    }
-
-    in_fence = false;
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence
-            || trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || trimmed.starts_with('<')
-            || is_horizontal_rule_line(trimmed)
-        {
-            continue;
-        }
-        let stripped = strip_markdown_prefix(trimmed);
-        if stripped.is_empty() {
-            continue;
-        }
-        let lower = stripped.to_ascii_lowercase();
-        let is_instruction = [
-            "you are ",
-            "follow ",
-            "do not ",
-            "always ",
-            "never ",
-            "important:",
-            "note:",
-            "instructions:",
-            "rules:",
-            "system:",
-        ]
-        .iter()
-        .any(|p| lower.starts_with(p));
-        if !is_instruction {
-            return normalize_inline_text(stripped);
-        }
-    }
-
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with("```") || is_horizontal_rule_line(trimmed) {
-            continue;
-        }
-        let stripped = strip_markdown_prefix(trimmed);
-        if !stripped.is_empty() {
-            return normalize_inline_text(stripped);
-        }
-    }
-
-    "Workflow prompt".to_owned()
-}
-
-fn resolve_brief_actor(
-    ui: Ui,
-    embed_start: Option<&canban_types::RichEmbed>,
-    bot_names: &BTreeMap<String, String>,
-) -> Option<String> {
-    let embed = embed_start?;
-    if let Some(bot_ref) = embed.payload["bot_id"]
-        .as_str()
-        .or_else(|| embed.payload["bot"].as_str())
-        .map(|s| s.trim().trim_start_matches('@'))
-        .filter(|s| !s.is_empty())
-    {
-        let bare = state::strip_host_prefix(bot_ref);
-        if let Some(name) = bot_names.get(bare) {
-            return Some(name.clone());
-        }
-        if let Some(name) = ui.snapshot.with_untracked(|s| {
-            s.bots
-                .iter()
-                .find(|b| {
-                    b.id == bot_ref
-                        || state::strip_host_prefix(&b.id) == bare
-                        || b.slug.trim() == bare
-                })
-                .map(state::bot_display_name)
-        }) {
-            return Some(name);
-        }
-    }
-    embed.payload["runtime"]
-        .as_str()
-        .or_else(|| embed.payload["runtime_id"].as_str())
-        .map(|s| s.trim().trim_start_matches('@'))
-        .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
-        .map(|s| {
-            canban_runtimes::display_name(s)
-                .map(str::to_owned)
-                .unwrap_or_else(|| s.to_owned())
-        })
+    super::parts::extract_workflow_brief_summary(raw)
 }
 
 fn render_collapsible_system_brief(
@@ -3377,107 +3179,13 @@ fn render_collapsible_system_brief(
     timestamp: &str,
     bot_names: &BTreeMap<String, String>,
 ) -> View {
-    let embed_start = msg.parts.iter().find_map(|part| match part {
-        ChatContentPart::RichEmbed(embed) if embed.kind.eq_ignore_ascii_case("task_step_start") => {
-            Some(embed)
-        }
-        _ => None,
-    });
-    let raw_prompt = {
-        let text_parts: Vec<&str> = msg
-            .parts
-            .iter()
-            .filter_map(|p| match p {
-                ChatContentPart::Text { text } if !text.trim().is_empty() => Some(text.trim()),
-                _ => None,
-            })
-            .collect();
-        if !text_parts.is_empty() {
-            text_parts.join("\n\n")
-        } else if let Some(embed) = embed_start {
-            embed.payload["prompt"]
-                .as_str()
-                .or_else(|| embed.payload["body"].as_str())
-                .or(embed.subtitle.as_deref())
-                .unwrap_or(embed.title.as_str())
-                .trim()
-                .to_owned()
-        } else {
-            String::new()
-        }
-    };
-
-    let sender_bare = state::strip_host_prefix(msg.sender_id.trim());
-    let req_key = msg
-        .client_request_key
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("");
-    let is_worker_brief = req_key.starts_with("wf:worker:brief");
-    let is_schedule = sender_bare.starts_with("schedule:")
-        || req_key.starts_with("schedule:")
-        || req_key.starts_with("sched:");
-    let is_merge_batch =
-        sender_bare.starts_with("merge_batch:") || req_key.starts_with("merge_batch:");
-
-    let step_name = if is_worker_brief {
-        None
-    } else {
-        extract_workflow_step_label(msg.client_request_key.as_deref()).or_else(|| {
-            embed_start.and_then(|e| {
-                e.payload["step"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
-        })
-    };
-    let agent_handle = resolve_brief_actor(ui, embed_start, bot_names);
-
-    let mut meta_parts: Vec<String> = Vec::new();
-    if is_worker_brief {
-        meta_parts.push("Brief".to_owned());
-    } else if is_schedule {
-        let sched_label = sender_bare
-            .strip_prefix("schedule:")
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.rsplit(':').next().unwrap_or(s));
-        match sched_label {
-            Some(name) if !name.is_empty() => meta_parts.push(format!("Schedule · {name}")),
-            _ => meta_parts.push("Schedule".to_owned()),
-        }
-    } else if is_merge_batch {
-        let batch_label = sender_bare
-            .strip_prefix("merge_batch:")
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        match batch_label {
-            Some(name) => meta_parts.push(format!("Merge Batch · {name}")),
-            None => meta_parts.push("Merge Batch".to_owned()),
-        }
-    } else {
-        match step_name {
-            Some(step) => meta_parts.push(format!("Step · {step}")),
-            None => meta_parts.push("Workflow Step".to_owned()),
-        }
-    }
-    if let Some(agent) = agent_handle {
-        meta_parts.push(agent);
-    }
-    if !timestamp.is_empty() {
-        meta_parts.push(timestamp.to_owned());
-    }
-    let header_meta = meta_parts.join(" · ");
-    let summary_line = extract_workflow_brief_summary(&raw_prompt);
-
+    let vm = super::parts::build_workflow_brief_vm(ui, msg, timestamp, bot_names);
     render_task_brief_block(
         ui,
-        format!("wf-prompt:{}", msg.id),
-        header_meta,
-        summary_line,
-        raw_prompt,
+        vm.expand_key,
+        vm.header_meta,
+        vm.summary_line,
+        vm.raw_prompt,
     )
 }
 
@@ -3490,249 +3198,17 @@ fn render_task_brief_block(
 ) -> View {
     let toggle_key = expand_key.clone();
     let expanded = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&expand_key)));
-    let has_body = !raw_prompt.trim().is_empty();
-
-    let mut header_row = view()
-        .w_full()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            muted(header_meta)
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .truncate(),
-        );
-
-    if has_body {
-        header_row = header_row.child(
-            press_target()
-                .px_1p5()
-                .py_0p5()
-                .rounded(px(4.))
-                .hover(|s| s.bg(INSET))
-                .flex_shrink_0()
-                .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()))
-                .child(
-                    muted(move || {
-                        if expanded.get() {
-                            "Prompt ▾"
-                        } else {
-                            "Prompt ▸"
-                        }
-                    })
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM),
-                ),
-        );
-    }
-
-    let mut block = view()
-        .w_full()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .pl_2p5()
-        .py_1p5()
-        .border_l(px(2.))
-        .border_color(ACCENT)
-        .gap_1()
-        .child(header_row)
-        .child(
-            label(summary_line)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::MEDIUM)
-                .w_full()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .truncate(),
-        );
-
-    if has_body {
-        let prompt_body = raw_prompt;
-        block = block.child(when(
-            move || expanded.get(),
-            move || {
-                view()
-                    .w_full()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .mt_1()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(BORDER)
-                    .child(
-                        label(prompt_body.clone())
-                            .text_size(px(12.))
-                            .text_color(TEXT)
-                            .select_text(),
-                    )
-            },
-        ));
-    }
-
-    block
+    super::parts::render_task_brief_block(
+        super::parts::ChatDensity::Desktop,
+        header_meta,
+        summary_line,
+        raw_prompt,
+        expanded,
+        move || state::toggle_tool_expanded(ui, toggle_key.clone()),
+    )
 }
 
-struct OutcomeReportData {
-    outcome: String,
-    summary: String,
-    stage_or_step: Option<String>,
-    commit_or_diff: Option<String>,
-    card_id: Option<String>,
-}
-
-fn parse_json_value_or_string(val: &serde_json::Value) -> Option<serde_json::Value> {
-    match val {
-        serde_json::Value::Object(_) => Some(val.clone()),
-        serde_json::Value::String(s) => serde_json::from_str::<serde_json::Value>(s.trim()).ok(),
-        _ => None,
-    }
-}
-
-fn json_str_field<'a>(obj: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
-    for key in keys {
-        if let Some(s) = obj.get(*key).and_then(|v| v.as_str()) {
-            let trimmed = s.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed);
-            }
-        }
-    }
-    None
-}
-
-fn outcome_data_from_tool_call(
-    arguments: &serde_json::Value,
-    status: &str,
-    output: Option<&serde_json::Value>,
-    error: Option<&str>,
-    fallback_card_id: Option<&str>,
-) -> OutcomeReportData {
-    let args_obj = parse_json_value_or_string(arguments).unwrap_or(serde_json::Value::Null);
-    let out_obj = output
-        .and_then(parse_json_value_or_string)
-        .unwrap_or(serde_json::Value::Null);
-
-    let outcome = json_str_field(&args_obj, &["outcome", "state", "status"])
-        .or_else(|| json_str_field(&out_obj, &["outcome", "state", "status"]))
-        .or_else(|| {
-            let trimmed = status.trim();
-            (!trimmed.is_empty()).then_some(trimmed)
-        })
-        .unwrap_or("completed")
-        .to_owned();
-
-    let summary = json_str_field(&args_obj, &["summary", "message", "body", "reason"])
-        .or_else(|| json_str_field(&out_obj, &["summary", "message", "body", "reason"]))
-        .or_else(|| {
-            output
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && !s.starts_with('{'))
-        })
-        .or_else(|| error.map(str::trim).filter(|s| !s.is_empty()))
-        .unwrap_or("")
-        .to_owned();
-
-    let stage_or_step = json_str_field(&args_obj, &["stage", "step"])
-        .or_else(|| json_str_field(&out_obj, &["stage", "step"]))
-        .map(str::to_owned);
-
-    let commit_or_diff = json_str_field(&args_obj, &["commit", "diff_summary", "branch"])
-        .or_else(|| json_str_field(&out_obj, &["commit", "diff_summary", "branch"]))
-        .map(str::to_owned);
-
-    let card_id = json_str_field(&args_obj, &["card_id"])
-        .or_else(|| json_str_field(&out_obj, &["card_id"]))
-        .or(fallback_card_id)
-        .map(str::to_owned);
-
-    OutcomeReportData {
-        outcome,
-        summary,
-        stage_or_step,
-        commit_or_diff,
-        card_id,
-    }
-}
-
-fn outcome_data_from_embed(embed: &RichEmbed, fallback_card_id: Option<&str>) -> OutcomeReportData {
-    let outcome = json_str_field(&embed.payload, &["outcome", "state", "status"])
-        .or_else(|| {
-            embed
-                .status
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or("completed")
-        .to_owned();
-
-    let summary = json_str_field(&embed.payload, &["summary", "message", "body", "reason"])
-        .or_else(|| {
-            embed
-                .subtitle
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            let trimmed = embed.title.trim();
-            (!trimmed.is_empty()).then_some(trimmed)
-        })
-        .unwrap_or("")
-        .to_owned();
-
-    let stage_or_step = json_str_field(&embed.payload, &["stage", "step"]).map(str::to_owned);
-    let commit_or_diff =
-        json_str_field(&embed.payload, &["commit", "diff_summary", "branch"]).map(str::to_owned);
-    let card_id = json_str_field(&embed.payload, &["card_id"])
-        .or_else(|| {
-            embed
-                .resource_ref
-                .as_ref()
-                .filter(|r| r.kind == "card")
-                .map(|r| r.id.as_str())
-        })
-        .or(fallback_card_id)
-        .map(str::to_owned);
-
-    OutcomeReportData {
-        outcome,
-        summary,
-        stage_or_step,
-        commit_or_diff,
-        card_id,
-    }
-}
-
-fn outcome_visual_style(outcome: &str) -> (&'static str, String, ThemeColor) {
-    match outcome.trim().to_ascii_lowercase().as_str() {
-        "completed" | "done" | "succeeded" | "ok" => ("✓", "Completed".to_owned(), SUCCESS),
-        "blocked" | "needs_input" | "waiting" | "paused" => {
-            ("!", "Blocked · Needs input".to_owned(), ATTENTION)
-        }
-        "failed" | "error" | "aborted" | "cancelled" | "canceled" => {
-            ("×", "Failed".to_owned(), DANGER)
-        }
-        "backlog" | "returned" | "requeued" => ("↩", "Returned to Backlog".to_owned(), MUTED),
-        other if !other.is_empty() => {
-            let mut chars = other.chars();
-            let title = match chars.next() {
-                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                None => "Outcome".to_owned(),
-            };
-            ("•", title, ACCENT)
-        }
-        _ => ("•", "Outcome".to_owned(), ACCENT),
-    }
-}
+use super::parts::{OutcomeReportData, outcome_data_from_embed, outcome_data_from_tool_call};
 
 fn render_outcome_report(
     ui: Ui,
@@ -3740,120 +3216,27 @@ fn render_outcome_report(
     data: OutcomeReportData,
     timestamp: &str,
 ) -> View {
-    let (icon_glyph, status_title, tone_color) = outcome_visual_style(&data.outcome);
-
-    let mut header_left = view()
-        .flex_1()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .child(
-            text(icon_glyph)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tone_color)
-                .flex_shrink_0(),
-        )
-        .child(
-            label(status_title)
-                .text_size(px(12.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .flex_shrink_0(),
-        );
-    if let Some(stage) = data.stage_or_step {
-        header_left = header_left.child(
-            muted(format!("· {stage}"))
-                .text_size(px(11.5))
-                .truncate()
-                .min_w(px(0.)),
-        );
-    }
-
-    let mut header_row = view()
-        .w_full()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(header_left);
-    if !timestamp.is_empty() {
-        header_row = header_row.child(
-            muted(timestamp.to_owned())
-                .text_size(px(11.))
-                .flex_shrink_0(),
-        );
-    }
-
-    let mut block = view()
-        .w_full()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .pl_2p5()
-        .py_2()
-        .border_l(px(2.))
-        .border_color(tone_color)
-        .gap_1p5()
-        .child(header_row);
-
-    if !data.summary.trim().is_empty() {
-        block = block.child(
+    let tid = thread_id.to_owned();
+    super::parts::render_outcome_report(
+        super::parts::ChatDensity::Desktop,
+        data,
+        timestamp,
+        move |summary| chat_rich_reader(ui, &tid, summary).into_element(),
+        move |cid_open| {
             view()
-                .w_full()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .child(chat_rich_reader(ui, thread_id, &data.summary)),
-        );
-    }
-
-    if data.commit_or_diff.is_some() || data.card_id.is_some() {
-        let mut footer = view()
-            .w_full()
-            .min_w(px(0.))
-            .overflow_hidden()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .pt_0p5();
-
-        if let Some(commit) = data.commit_or_diff {
-            footer = footer.child(
-                muted(commit)
-                    .font_family(MONO_FONT)
-                    .text_size(px(11.))
-                    .flex_1()
-                    .min_w(px(0.))
-                    .truncate(),
-            );
-        } else {
-            footer = footer.child(view().flex_1().min_w(px(0.)));
-        }
-
-        if let Some(cid) = data.card_id {
-            let cid_open = cid;
-            footer = footer.child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .flex_shrink_0()
-                    .child(compact_action("Diff", Variant::Quiet, move |_| {
-                        crate::files::sidebar::open_tab(ui, WorkbenchTab::Diff);
-                    }))
-                    .child(compact_action("Task ↗", Variant::Quiet, move |_| {
-                        crate::files::sidebar::open_task(ui, cid_open.clone());
-                    })),
-            );
-        }
-
-        block = block.child(footer);
-    }
-
-    block
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .flex_shrink_0()
+                .child(compact_action("Diff", Variant::Quiet, move |_| {
+                    crate::files::sidebar::open_tab(ui, WorkbenchTab::Diff);
+                }))
+                .child(compact_action("Task ↗", Variant::Quiet, move |_| {
+                    crate::files::sidebar::open_task(ui, cid_open.clone());
+                }))
+                .into_element()
+        },
+    )
 }
 
 fn render_tool_call_group(
@@ -3865,33 +3248,22 @@ fn render_tool_call_group(
     msg_is_streaming: bool,
     trailing_in_streaming_msg: bool,
 ) -> AnyElement {
-    let first_tool_id = parts.iter().find_map(|p| match p {
-        ChatContentPart::ToolCall { id, .. } if !id.trim().is_empty() => Some(id.trim()),
-        _ => None,
-    });
-    let group_key = match first_tool_id {
-        Some(tid) => format!("{msg_id}:tool-group:{tid}"),
-        None => format!("{msg_id}:tool-group:{start_idx}"),
-    };
+    let group = super::parts::prepare_tool_group(
+        msg_id,
+        "tool-group",
+        start_idx,
+        parts,
+        msg_is_streaming,
+        trailing_in_streaming_msg,
+    );
+    let group_key = group.group_key;
     let toggle_key = group_key.clone();
     let expanded = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&group_key)));
 
-    let summary =
-        state::summarize_tool_call_group(parts, msg_is_streaming, trailing_in_streaming_msg);
-    let is_running = summary.is_active;
-    let show_failed_style = summary.last_tool_failed;
-    let summary_label = summary.label;
-
-    let owned_parts: Vec<(usize, ChatContentPart)> = parts
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| match p {
-            ChatContentPart::ToolCall { .. } => true,
-            ChatContentPart::Thinking { text } => !text.trim().is_empty(),
-            _ => false,
-        })
-        .map(|(offset, part)| (start_idx + offset, part.clone()))
-        .collect();
+    let is_running = group.summary.is_active;
+    let show_failed_style = group.summary.last_tool_failed;
+    let summary_label = group.summary.label;
+    let owned_parts = group.owned_parts;
     let msg_id_owned = msg_id.to_owned();
 
     let mut summary_btn = press_target()
@@ -3907,27 +3279,12 @@ fn render_tool_call_group(
         .rounded(px(5.))
         .hover(|s| s.bg(INSET))
         .tooltip(hint_tooltip(summary_label.clone()).placement(Placement::Top))
-        .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()));
-
-    summary_btn = if is_running {
-        summary_btn.child(live_dot(ACCENT).flex_shrink_0())
-    } else if show_failed_style {
-        summary_btn.child(
-            text("×")
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(DANGER)
-                .flex_shrink_0(),
-        )
-    } else {
-        summary_btn.child(
-            text("✓")
-                .text_size(px(12.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(SUCCESS)
-                .flex_shrink_0(),
-        )
-    };
+        .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()))
+        .child(super::parts::render_tool_group_status_indicator(
+            super::parts::ChatDensity::Desktop,
+            is_running,
+            show_failed_style,
+        ));
 
     summary_btn = summary_btn.child(
         label(summary_label)
@@ -4489,253 +3846,31 @@ fn render_diff_summary(
     deletions: u32,
     files: &[canban_types::DiffFileStat],
 ) -> AnyElement {
-    use super::diff_summary::{
-        INITIAL_VISIBLE_FILES, StatSegment, file_status, files_toggle_label, show_more_label,
-        split_path, stat_bar_segments, title,
-    };
-
-    let files_len = files.len();
-    let has_files = !files.is_empty();
     let expand_key = format!("{part_key}:diff");
     let show_all_key = format!("{part_key}:diff:all");
-    let toggle_key = expand_key.clone();
+    let toggle_expand_key = expand_key.clone();
+    let toggle_all_key = show_all_key.clone();
     let expanded = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&expand_key)));
     let show_all = computed(move || ui.chats.expanded_tools.with(|s| s.contains(&show_all_key)));
 
-    let mut stat_bar = view().flex_row().items_center().gap(px(2.)).flex_shrink_0();
-    for seg in stat_bar_segments(insertions, deletions) {
-        let color = match seg {
-            StatSegment::Added => SUCCESS,
-            StatSegment::Deleted => DANGER,
-            StatSegment::Neutral => BORDER,
-        };
-        stat_bar = stat_bar.child(view().w(px(6.)).h(px(6.)).rounded(px(1.5)).bg(color));
-    }
-
-    let mut right_actions = view().flex_row().items_center().gap_1().flex_shrink_0();
-    if has_files {
-        right_actions = right_actions.child(
-            press_target()
-                .px_1p5()
-                .py_0p5()
-                .rounded(px(4.))
-                .hover(|s| s.bg(CARD_HOVER))
-                .flex_shrink_0()
-                .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()))
-                .child(
-                    muted(move || files_toggle_label(files_changed, files_len, expanded.get()))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM),
-                ),
-        );
-    }
-    right_actions = right_actions.child(compact_action("Open Diff", Variant::Quiet, move |_| {
-        crate::files::sidebar::open_tab(ui, WorkbenchTab::Diff);
-    }));
-
-    let header_strip = view()
-        .w_full()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .px_2p5()
-        .py_1p5()
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .child(
-                    icon_tinted(Icon::Branch, MUTED)
-                        .w(px(13.))
-                        .h(px(13.))
-                        .flex_shrink_0(),
-                )
-                .child(
-                    label(title(summary, files_changed, files_len))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_size(px(12.5))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate(),
-                ),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .flex_shrink_0()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .flex_shrink_0()
-                        .child(
-                            text(format!("+{insertions}"))
-                                .font_family(MONO_FONT)
-                                .text_size(px(11.5))
-                                .text_color(SUCCESS)
-                                .tabular_nums(),
-                        )
-                        .child(
-                            text(format!("-{deletions}"))
-                                .font_family(MONO_FONT)
-                                .text_size(px(11.5))
-                                .text_color(DANGER)
-                                .tabular_nums(),
-                        ),
-                )
-                .child(stat_bar),
-        )
-        .child(right_actions);
-
-    let files_owned = files.to_vec();
-    let show_all_toggle_key = format!("{part_key}:diff:all");
-
-    let mut container = view()
-        .w_full()
-        .min_w(px(0.))
-        .overflow_hidden()
-        .bg(SURFACE)
-        .rounded(px(6.))
-        .child(header_strip);
-
-    if has_files {
-        container = container.child(dynamic(move || {
-            if !expanded.get() {
-                return view().into_element();
-            }
-            let showing_all = show_all.get() || files_owned.len() <= INITIAL_VISIBLE_FILES;
-            let visible_count = if showing_all {
-                files_owned.len()
-            } else {
-                INITIAL_VISIBLE_FILES
-            };
-            let mut ledger = view()
-                .w_full()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .child(view().w_full().h(px(1.)).bg(BORDER));
-
-            let mut list = view().w_full().min_w(px(0.)).py_1();
-            for file in files_owned.iter().take(visible_count) {
-                let (badge, badge_color) = file_status(file.insertions, file.deletions);
-                let (dir, name) = split_path(&file.path);
-                let click_path = file.path.clone();
-
-                let mut path_row = view()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .flex_row()
-                    .items_center();
-                if dir.is_empty() {
-                    path_row = path_row.child(
-                        label(name.to_owned())
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .min_w(px(0.))
-                            .truncate(),
-                    );
-                } else {
-                    path_row = path_row
-                        .child(
-                            muted(dir.to_owned())
-                                .text_size(px(11.5))
-                                .flex_shrink(1.0)
-                                .min_w(px(0.))
-                                .truncate(),
-                        )
-                        .child(
-                            label(name.to_owned())
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .flex_shrink_0(),
-                        );
-                }
-
-                list = list.child(
-                    press_target()
-                        .w_full()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .px_2p5()
-                        .py_1()
-                        .hover(|s| s.bg(CARD_HOVER))
-                        .on_press(move || {
-                            crate::files::sidebar::open_diff_file(ui, click_path.clone());
-                        })
-                        .child(
-                            text(badge)
-                                .font_family(MONO_FONT)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(11.))
-                                .text_color(badge_color)
-                                .w(px(12.))
-                                .flex_shrink_0(),
-                        )
-                        .child(path_row)
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1p5()
-                                .flex_shrink_0()
-                                .child(
-                                    text(format!("+{}", file.insertions))
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(11.))
-                                        .text_color(SUCCESS)
-                                        .tabular_nums(),
-                                )
-                                .child(
-                                    text(format!("-{}", file.deletions))
-                                        .font_family(MONO_FONT)
-                                        .text_size(px(11.))
-                                        .text_color(DANGER)
-                                        .tabular_nums(),
-                                ),
-                        ),
-                );
-            }
-
-            if !showing_all {
-                let remaining = files_owned.len().saturating_sub(INITIAL_VISIBLE_FILES);
-                let more_key = show_all_toggle_key.clone();
-                list = list.child(
-                    press_target()
-                        .w_full()
-                        .min_w(px(0.))
-                        .flex_row()
-                        .items_center()
-                        .px_2p5()
-                        .py_1()
-                        .hover(|s| s.bg(CARD_HOVER))
-                        .on_press(move || state::toggle_tool_expanded(ui, more_key.clone()))
-                        .child(
-                            muted(show_more_label(remaining))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM),
-                        ),
-                );
-            }
-
-            ledger = ledger.child(list);
-            ledger.into_element()
-        }));
-    }
-
-    container.into_element()
+    super::parts::render_diff_summary(
+        super::parts::ChatDensity::Desktop,
+        summary,
+        files_changed,
+        insertions,
+        deletions,
+        files,
+        expanded,
+        show_all,
+        std::rc::Rc::new(move || state::toggle_tool_expanded(ui, toggle_expand_key.clone())),
+        std::rc::Rc::new(move || state::toggle_tool_expanded(ui, toggle_all_key.clone())),
+        Some(std::rc::Rc::new(move || {
+            crate::files::sidebar::open_tab(ui, WorkbenchTab::Diff);
+        })),
+        std::rc::Rc::new(move |path| {
+            crate::files::sidebar::open_diff_file(ui, path);
+        }),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5165,227 +4300,16 @@ fn render_pr_embed(ui: Ui, embed: &RichEmbed) -> View {
 }
 
 fn render_card_embed(ui: Ui, embed: &RichEmbed) -> View {
-    let card_id = embed
-        .resource_ref
-        .as_ref()
-        .filter(|r| r.kind == "card" && !r.id.is_empty())
-        .map(|r| r.id.clone())
-        .or_else(|| {
-            embed.payload["card_id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
-    let fallback_number = embed.payload["number"].as_u64().filter(|&n| n > 0);
-    let fallback_title = embed.title.clone();
-    let fallback_stage = embed
-        .status
-        .clone()
-        .or_else(|| {
-            embed.payload["stage"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-        .unwrap_or_default();
-    let fallback_project = embed
-        .resource_ref
-        .as_ref()
-        .and_then(|r| r.scope_id.as_deref())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            embed.payload["project_id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            embed
-                .subtitle
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .map(|p| {
-            if state::is_global_project(p) {
-                "General".to_owned()
-            } else {
-                p.to_owned()
-            }
-        })
-        .unwrap_or_default();
+    let card_id = super::parts::card_embed_id(embed);
     let res_ref = embed.resource_ref.clone();
-
-    let live_info = computed({
-        let cid = card_id.clone();
-        let fallback_title = fallback_title.clone();
-        let fallback_stage = fallback_stage.clone();
-        let fallback_project = fallback_project.clone();
-        move || {
-            if cid.is_empty() {
-                return (
-                    fallback_number,
-                    fallback_title.clone(),
-                    fallback_project.clone(),
-                    fallback_stage.clone(),
-                    None::<canban_types::AcpSessionState>,
-                );
-            }
-            ui.snapshot.with(|s| {
-                let card = s.cards.iter().find(|c| c.id == cid);
-                let number = card
-                    .and_then(|c| (c.number > 0).then_some(c.number))
-                    .or(fallback_number);
-                let title = card
-                    .map(|c| c.title.clone())
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or_else(|| fallback_title.clone());
-                let project_name = if let Some(c) = card {
-                    if state::is_global_project(&c.project_id) {
-                        "General".to_owned()
-                    } else {
-                        s.projects
-                            .iter()
-                            .find(|p| p.id == c.project_id)
-                            .map(|p| p.name.clone())
-                            .filter(|n| !n.trim().is_empty())
-                            .unwrap_or_else(|| fallback_project.clone())
-                    }
-                } else if !fallback_project.is_empty() {
-                    if state::is_global_project(&fallback_project) {
-                        "General".to_owned()
-                    } else {
-                        s.projects
-                            .iter()
-                            .find(|p| p.id == fallback_project)
-                            .map(|p| p.name.clone())
-                            .unwrap_or_else(|| fallback_project.clone())
-                    }
-                } else {
-                    String::new()
-                };
-                let stage = card
-                    .map(|c| {
-                        s.projects
-                            .iter()
-                            .find(|p| p.id == c.project_id)
-                            .and_then(|p| p.workflow.stages.iter().find(|st| st.id == c.stage))
-                            .map(|st| st.name.clone())
-                            .unwrap_or_else(|| c.stage.clone())
-                    })
-                    .unwrap_or_else(|| fallback_stage.clone());
-                let expected_tid = canban_types::resource_thread_id("card", &cid);
-                let tid = s
-                    .chat_threads
-                    .iter()
-                    .find(|t| {
-                        t.id == expected_tid
-                            || (t.owner.owner_kind() == "card" && t.owner.owner_id() == cid)
-                    })
-                    .map(|t| t.id.as_str())
-                    .unwrap_or(expected_tid.as_str());
-                let acp_state = s
-                    .acp_sessions
-                    .iter()
-                    .find(|a| a.thread_id == tid && a.state.is_active())
-                    .map(|a| a.state)
-                    .or_else(|| {
-                        s.chat_threads
-                            .iter()
-                            .find(|t| t.id == tid)
-                            .and_then(|t| t.active_acp_state)
-                            .filter(|st| st.is_active())
-                    });
-                (number, title, project_name, stage, acp_state)
-            })
+    let live_info = super::parts::resolve_card_embed_vm(ui, embed, false);
+    super::parts::render_card_embed(super::parts::ChatDensity::Desktop, live_info, move || {
+        if !card_id.is_empty() {
+            ui.focused_pane().open_card(card_id.clone());
+        } else if let Some(ref res) = res_ref {
+            state::open_resource_ref(ui, res);
         }
-    });
-
-    let cid_open = card_id.clone();
-    view().w_full().child(
-        press_target()
-            .w_full()
-            .pl_3()
-            .pr_2p5()
-            .py_2()
-            .bg(INSET)
-            .hover(|s| s.bg(SELECTED))
-            .border_l(px(2.))
-            .border_color(BORDER)
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .on_press(move |_: &()| {
-                if !cid_open.is_empty() {
-                    ui.focused_pane().open_card(cid_open.clone());
-                } else if let Some(ref res) = res_ref {
-                    state::open_resource_ref(ui, res);
-                }
-            })
-            .child(dynamic(move || {
-                let (number, title, project_name, stage, acp_state) = live_info.get();
-                let mut left = view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .min_w(px(0.))
-                    .flex_1()
-                    .overflow_hidden();
-                if let Some(num) = number {
-                    left = left.child(
-                        muted(format!("#{num}"))
-                            .text_size(px(12.))
-                            .tabular_nums()
-                            .flex_shrink_0(),
-                    );
-                }
-                left = left.child(
-                    label(title)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(12.5))
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate(),
-                );
-                if !project_name.is_empty() {
-                    left = left.child(muted(project_name).text_size(px(11.5)).flex_shrink_0());
-                }
-                let mut right = view().flex_row().items_center().gap_1p5().flex_shrink_0();
-                if let Some(st) = acp_state {
-                    let (bot_label, tone) = match st {
-                        canban_types::AcpSessionState::Starting => ("Starting", Tone::Info),
-                        canban_types::AcpSessionState::WaitingPermission => {
-                            ("Needs approval", Tone::Attention)
-                        }
-                        _ => ("Running", Tone::Info),
-                    };
-                    right = right.child(status(bot_label, tone));
-                }
-                if !stage.is_empty() {
-                    right = right.child(status(stage, Tone::Neutral));
-                }
-                right = right.child(
-                    icon_tinted(Icon::Forward, MUTED)
-                        .w(px(12.))
-                        .h(px(12.))
-                        .flex_shrink_0(),
-                );
-                view()
-                    .w_full()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(left)
-                    .child(right)
-                    .into_element()
-            })),
-    )
+    })
 }
 
 fn render_rich_embed(ui: Ui, embed: &RichEmbed) -> impl IntoElement {
@@ -5482,339 +4406,19 @@ fn embed_status_tone(raw: &str) -> Tone {
     }
 }
 
-pub(super) fn action_terminal_presentation(status: &str) -> (ThemeColor, &'static str, String) {
-    match status.trim().to_ascii_lowercase().as_str() {
-        "approved" | "completed" | "allowed" | "accepted" => (SUCCESS, "✓", "Approved".to_owned()),
-        "rejected" | "denied" | "declined" | "cancelled" | "canceled" => {
-            (DANGER, "×", "Denied".to_owned())
-        }
-        "superseded" => (MUTED, "—", "Superseded".to_owned()),
-        "expired" => (MUTED, "—", "Expired".to_owned()),
-        other => (MUTED, "—", title_case_status(other)),
-    }
-}
-
 pub(super) fn clean_action_card_title(raw: &str) -> String {
     crate::tool_display::clean_action_card_title(raw)
 }
 
-pub(super) fn render_approval_fields_rows(fields: &[(String, String)]) -> View {
-    let mut rows = view().w_full().min_w(px(0.)).gap_1();
-    for (field_label, field_value) in fields {
-        let mut val_el = label(field_value.clone())
-            .text_size(px(12.))
-            .text_color(TEXT)
-            .truncate()
-            .min_w(px(0.))
-            .flex_1()
-            .select_text();
-        if crate::tool_display::field_uses_mono(field_label) {
-            val_el = val_el.font_family(MONO_FONT).text_size(px(11.5));
-        }
-        rows = rows.child(
-            view()
-                .w_full()
-                .min_w(px(0.))
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .child(
-                    muted(field_label.clone())
-                        .text_size(px(11.5))
-                        .w(px(64.))
-                        .flex_shrink_0(),
-                )
-                .child(val_el),
-        );
-    }
-    rows
-}
-
-pub(super) fn extract_action_card_preview(
-    body: &str,
-    payload: &serde_json::Value,
-) -> Option<String> {
-    if !body.trim().is_empty() {
-        return None;
-    }
-    let pick_str = |obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]| {
-        keys.iter().find_map(|k| {
-            obj.get(*k)
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        })
-    };
-    if let Some(tc) = payload
-        .get("tool_call")
-        .and_then(serde_json::Value::as_object)
-    {
-        for nested_key in ["rawInput", "input", "arguments"] {
-            if let Some(nested) = tc.get(nested_key).and_then(serde_json::Value::as_object)
-                && let Some(found) =
-                    pick_str(nested, &["command", "cmd", "path", "file_path", "filePath"])
-            {
-                return Some(found);
-            }
-        }
-        if let Some(found) = pick_str(tc, &["command", "cmd", "path", "file_path", "filePath"]) {
-            return Some(found);
-        }
-        for nested_key in ["rawInput", "input", "arguments"] {
-            if let Some(nested) = tc.get(nested_key) {
-                let compact = state::format_json_compact(nested);
-                if !compact.is_empty() && compact != "{}" {
-                    return Some(compact);
-                }
-            }
-        }
-        if let Some(found) = pick_str(tc, &["title", "name"]) {
-            return Some(found);
-        }
-    }
-    if let Some(obj) = payload.as_object()
-        && let Some(found) = pick_str(
-            obj,
-            &[
-                "command",
-                "cmd",
-                "path",
-                "file_path",
-                "filePath",
-                "body",
-                "summary",
-            ],
-        )
-    {
-        return Some(found);
-    }
-    None
-}
-
-pub(super) fn action_option_variant(opt: &ActionCardOption) -> Variant {
-    match opt
-        .style
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("primary" | "allow_once" | "allow_always") => Variant::Primary,
-        Some("danger" | "reject_once" | "reject_always") => Variant::Danger,
-        Some("quiet") => Variant::Quiet,
-        Some("secondary") => Variant::Secondary,
-        _ => match opt.id.trim().to_ascii_lowercase().as_str() {
-            "allow_once" | "approve" => Variant::Primary,
-            "reject_once" | "reject_always" | "deny" => Variant::Danger,
-            "reject" | "cancel" => Variant::Quiet,
-            _ => Variant::Secondary,
-        },
-    }
-}
-
 fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -> impl IntoElement {
-    let host_offline = live.is_some_and(|a| a.host_offline);
-    let effective_status = live.map(|a| a.status.as_str()).unwrap_or_else(|| {
-        if card.status.is_empty() {
-            "open"
-        } else {
-            card.status.as_str()
-        }
-    });
-    let display_title = clean_action_card_title(&card.title);
-    let preview_payload = live.map(|a| &a.payload).unwrap_or(&card.payload);
-    let is_open = effective_status == "open";
-    if !is_open {
-        let (rail_color, glyph, status_label) = action_terminal_presentation(effective_status);
-        let target_hint = crate::tool_display::extract_approval_target_hint(preview_payload)
-            .filter(|h| !display_title.contains(h.as_str()));
-        let collapsed_label = match target_hint {
-            Some(hint) => format!("{display_title} · {hint}"),
-            None => display_title,
-        };
-        return view()
-            .w_full()
-            .pl_2p5()
-            .py_1()
-            .border_l(px(2.))
-            .border_color(rail_color)
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .min_w(px(0.))
-                    .flex_1()
-                    .child(
-                        text(glyph)
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rail_color)
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        muted(collapsed_label)
-                            .text_size(px(12.))
-                            .truncate()
-                            .min_w(px(0.)),
-                    )
-                    .child(muted(status_label).text_size(px(11.)).flex_shrink_0()),
-            )
-            .children(card.resource_ref.clone().map(|res| {
-                compact_action("Open", Variant::Quiet, move |_| {
-                    state::open_resource_ref(ui, &res);
-                })
-            }));
-    }
-    // Keep Card review/merge gates calm in Chats: status + entry only, opening the Card page.
-    let card_only_entry = card.resource_ref.as_ref().is_some_and(|r| r.kind == "card")
-        && !matches!(
-            card.kind.as_str(),
-            "permission" | "mcp_approval" | "card_proposal"
-        );
-    if card_only_entry {
-        let res_open = card.resource_ref.clone();
-        return view()
-            .w_full()
-            .pl_3()
-            .pr_2p5()
-            .py_2()
-            .bg(INSET)
-            .border_l(px(2.))
-            .border_color(if host_offline { MUTED } else { ATTENTION })
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .min_w(px(0.))
-                    .flex_1()
-                    .child(
-                        label(display_title)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(12.5))
-                            .truncate()
-                            .min_w(px(0.)),
-                    )
-                    .child(if host_offline {
-                        status("Offline", Tone::Neutral)
-                    } else {
-                        status("Open", Tone::Attention)
-                    }),
-            )
-            .children(res_open.map(|res| {
-                compact_action("Task ↗", Variant::Quiet, move |_| {
-                    state::open_resource_ref(ui, &res);
-                })
-            }));
-    }
-
-    let action_id = card.action_id.clone();
-    let open_badge_label = if matches!(card.kind.as_str(), "permission" | "mcp_approval") {
-        "Approval"
-    } else {
-        "Open"
-    };
-
-    let mut header = view()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_2()
-                .min_w(px(0.))
-                .child(
-                    label(display_title)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(13.))
-                        .truncate(),
-                )
-                .child(if host_offline {
-                    status("Offline", Tone::Neutral)
-                } else {
-                    status(open_badge_label, Tone::Attention)
-                }),
-        );
-    if let Some(res) = card.resource_ref.clone() {
-        header = header.child(compact_action("Open", Variant::Quiet, move |_| {
-            state::open_resource_ref(ui, &res);
-        }));
-    }
-
-    let mut box_view = view()
-        .pl_3()
-        .pr_3()
-        .py_2p5()
-        .bg(INSET)
-        .border_l(px(2.))
-        .border_color(if host_offline { MUTED } else { ATTENTION })
-        .gap_2()
-        .child(header);
-
-    let approval_fields = crate::tool_display::extract_approval_fields(preview_payload);
-    if !approval_fields.is_empty() {
-        box_view = box_view.child(render_approval_fields_rows(&approval_fields));
-    } else if !card.body.trim().is_empty()
-        && !crate::tool_display::is_internal_policy_reason(&card.body)
-    {
-        box_view = box_view.child(read_text(card.body.clone()));
-    } else if let Some(preview) = extract_action_card_preview("", preview_payload) {
-        box_view = box_view.child(
-            label(preview)
-                .font_family(MONO_FONT)
-                .text_size(px(11.5))
-                .text_color(TEXT)
-                .select_text(),
-        );
-    }
-
-    if is_open {
-        let mut btn_row = view().flex_row().flex_wrap().items_center().gap_1p5();
-        let options = if card.options.is_empty() {
-            vec![
-                ActionCardOption {
-                    id: "approve".into(),
-                    label: "Approve".into(),
-                    style: Some("primary".into()),
-                },
-                ActionCardOption {
-                    id: "reject".into(),
-                    label: "Reject".into(),
-                    style: Some("quiet".into()),
-                },
-            ]
-        } else {
-            card.options.clone()
-        };
-        for opt in options {
-            let aid = action_id.clone();
-            let aid_busy = action_id.clone();
-            let opt_id = opt.id.clone();
-            let opt_label = opt.label.clone();
-            let variant = action_option_variant(&opt);
-            btn_row = btn_row.child(
-                compact_action(opt.label.clone(), variant, move |_| {
-                    state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
-                })
-                .disabled(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))),
-            );
-        }
-        box_view = box_view.child(btn_row);
-    }
-
-    box_view
+    super::parts::render_action_card(
+        ui,
+        super::parts::ChatDensity::Desktop,
+        card,
+        live,
+        None,
+        std::rc::Rc::new(move |res| state::open_resource_ref(ui, res)),
+    )
 }
 
 fn parse_file_uris(uris: &[String]) -> Vec<std::path::PathBuf> {

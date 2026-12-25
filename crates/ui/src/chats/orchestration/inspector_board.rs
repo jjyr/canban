@@ -37,22 +37,7 @@ fn render_board_message_row(ui: Ui, tid_feed: &str, msg: &SwarmBoardMessageRecor
         .focus(|s| s.border_1().border_color(ACCENT))
         .min_w(px(0.))
         .on_press(move || {
-            let sender_run_id = orch.swarm_data.with_untracked(|d| {
-                d.roster
-                    .iter()
-                    .find(|w| {
-                        w.roster_name
-                            .as_deref()
-                            .is_some_and(|rn| normalize_handle(rn) == sender_handle)
-                    })
-                    .or_else(|| {
-                        d.roster
-                            .iter()
-                            .find(|w| normalize_handle(&w.role) == sender_handle)
-                    })
-                    .map(|w| w.id.clone())
-            });
-            if let Some(rid) = sender_run_id {
+            if let Some(rid) = super::shared_ui::find_roster_run_id_by_handle(ui, &sender_handle) {
                 select_transcript_worker(ui, rid);
             } else {
                 orch.board_worker_filter.update(|cur| {

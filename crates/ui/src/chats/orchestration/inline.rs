@@ -39,37 +39,13 @@ pub(crate) fn desktop_elapsed_el(
     finished_at: Option<u64>,
     is_running: bool,
 ) -> Option<AnyElement> {
-    match (started_at, finished_at) {
-        (Some(start), Some(end)) if start > 0 => Some(
-            muted(state::format_elapsed_streaming(start, end))
-                .text_size(px(11.))
-                .tabular_nums()
-                .flex_shrink_0()
-                .into_element(),
-        ),
-        (Some(start), None) if start > 0 && is_running => Some(
-            text(move || {
-                let now = ui.runtime_clock.get().max(ui.now_ms());
-                state::format_elapsed_streaming(start, now)
-            })
-            .text_size(px(11.))
-            .text_color(MUTED)
-            .tabular_nums()
-            .flex_shrink_0()
-            .into_element(),
-        ),
-        (Some(start), None) if start > 0 => {
-            let now = ui.runtime_clock.get_untracked().max(ui.now_ms());
-            Some(
-                muted(state::format_elapsed_streaming(start, now))
-                    .text_size(px(11.))
-                    .tabular_nums()
-                    .flex_shrink_0()
-                    .into_element(),
-            )
-        }
-        _ => None,
-    }
+    super::shared_ui::elapsed_el(
+        ui,
+        super::shared_ui::OrchestrationLayout::Desktop,
+        started_at,
+        finished_at,
+        is_running,
+    )
 }
 
 pub(super) fn desktop_live_relative_time_el(ui: Ui, ts_ms: u64) -> Option<AnyElement> {
@@ -162,7 +138,7 @@ pub(super) fn render_approval_action_buttons(
         let aid = action_id.clone();
         let opt_id = opt.id.clone();
         let opt_label = opt.label.clone();
-        let variant = crate::chats::view::action_option_variant(&opt);
+        let variant = crate::chats::parts::action_option_variant(&opt);
         btn_row = btn_row.child(
             compact_action(opt.label, variant, move |_| {
                 state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
@@ -178,115 +154,14 @@ fn render_inline_approval_block(
     action_id: String,
     pending_action: Option<PendingAction>,
 ) -> View {
-    let raw_title = approval_title_or_default(pending_action.as_ref());
-    let title = crate::tool_display::clean_action_card_title(&raw_title);
-    let effective_status = pending_action
-        .as_ref()
-        .map(|a| a.status.as_str())
-        .unwrap_or("open");
-
-    if effective_status != "open" {
-        let (rail_color, glyph, status_label) =
-            crate::chats::view::action_terminal_presentation(effective_status);
-        let target_hint = pending_action
-            .as_ref()
-            .and_then(|a| crate::tool_display::extract_approval_target_hint(&a.payload))
-            .filter(|h| !title.contains(h.as_str()));
-        let collapsed_label = match target_hint {
-            Some(hint) => format!("{title} · {hint}"),
-            None => title,
-        };
-        return view()
-            .w_full()
-            .min_w(px(0.))
-            .pt_1()
-            .gap_1()
-            .child(hairline_sep())
-            .child(
-                view()
-                    .w_full()
-                    .pl_2()
-                    .border_l(px(2.))
-                    .border_color(rail_color)
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .min_w(px(0.))
-                    .child(
-                        text(glyph)
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rail_color)
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        muted(collapsed_label)
-                            .text_size(px(11.5))
-                            .truncate()
-                            .min_w(px(0.))
-                            .flex_1(),
-                    )
-                    .child(muted(status_label).text_size(px(11.)).flex_shrink_0()),
-            );
-    }
-
-    let host_offline = pending_action.as_ref().is_some_and(|a| a.host_offline);
-    let approval_fields = pending_action
-        .as_ref()
-        .map(|a| crate::tool_display::extract_approval_fields(&a.payload))
-        .unwrap_or_default();
-    let preview: Option<String> = if approval_fields.is_empty() {
-        pending_action
-            .as_ref()
-            .and_then(|a| crate::chats::view::extract_action_card_preview("", &a.payload))
-    } else {
-        None
-    };
-
-    let mut header = view()
-        .flex_row()
-        .items_center()
-        .gap_1p5()
-        .min_w(px(0.))
-        .child(
-            label(title)
-                .text_size(px(12.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(TEXT)
-                .truncate()
-                .min_w(px(0.))
-                .flex_1()
-                .select_text(),
-        );
-    if host_offline {
-        header = header.child(status("Offline", Tone::Neutral));
-    }
-
-    let mut block = view()
-        .w_full()
-        .min_w(px(0.))
-        .pt_1()
-        .gap_1p5()
-        .child(hairline_sep())
-        .child(header);
-    if !approval_fields.is_empty() {
-        block = block.child(crate::chats::view::render_approval_fields_rows(
-            &approval_fields,
-        ));
-    } else if let Some(p) = preview {
-        block = block.child(
-            muted(truncate_inline(&p, 180))
-                .font_family(MONO_FONT)
-                .text_size(px(11.5))
-                .select_text(),
-        );
-    }
-
-    block.child(render_approval_action_buttons(
+    crate::chats::parts::render_inline_approval(
         ui,
+        crate::chats::parts::ChatDensity::Desktop,
         action_id,
-        pending_action.as_ref(),
-    ))
+        pending_action,
+        true,
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

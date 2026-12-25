@@ -11,11 +11,259 @@
 use canban_ui_kit::markdown::MarkdownInput;
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
+use std::collections::BTreeSet;
 
 pub const STOP_TOOLTIP: &str = "Stop";
 pub const EDIT_QUEUE_TOOLTIP: &str = "Edit (↑)";
 pub const REMOVE_QUEUE_TOOLTIP: &str = "Remove";
 pub const REMOVE_QUEUE_A11Y: &str = "Remove queued message";
+
+/// Trigger kind detected at the active trailing token of a composer input (`/`, `#`, `@`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ComposerTriggerKind {
+    Slash,
+    Task,
+    Agent,
+}
+
+/// Active composer completion trigger span and query text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerTrigger {
+    pub kind: ComposerTriggerKind,
+    pub start_byte: usize,
+    pub end_byte: usize,
+    pub query: String,
+}
+
+/// Detect a trailing `/command`, `#task`, or `@agent` trigger token at the end of `text`.
+pub fn detect_composer_trigger(text: &str) -> Option<ComposerTrigger> {
+    let token_start_byte = text
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .unwrap_or(0);
+    let token = &text[token_start_byte..];
+    let (kind, query) = if let Some(q) = token.strip_prefix('/') {
+        (ComposerTriggerKind::Slash, q)
+    } else if let Some(q) = token.strip_prefix('#') {
+        (ComposerTriggerKind::Task, q)
+    } else {
+        let q = token.strip_prefix('@')?;
+        (ComposerTriggerKind::Agent, q)
+    };
+    Some(ComposerTrigger {
+        kind,
+        start_byte: token_start_byte,
+        end_byte: text.len(),
+        query: query.to_owned(),
+    })
+}
+
+/// Replace `trigger`'s byte span with `{prefix}{value}` (appending a trailing space when needed).
+pub fn apply_composer_completion(
+    text: &str,
+    trigger: &ComposerTrigger,
+    prefix: char,
+    value: &str,
+) -> String {
+    let start = trigger.start_byte.min(text.len());
+    let end = trigger.end_byte.clamp(start, text.len());
+    let after = &text[end..];
+    let mut out = String::with_capacity(text.len() + value.len() + 2);
+    out.push_str(&text[..start]);
+    out.push(prefix);
+    out.push_str(value);
+    if !after.starts_with(char::is_whitespace) {
+        out.push(' ');
+    }
+    out.push_str(after);
+    out
+}
+
+/// Task (`#number`) completion candidate for composer popovers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerTaskCandidate {
+    pub number: u64,
+    pub title: String,
+    pub stage: String,
+}
+
+/// Agent (`@handle`) completion candidate for composer popovers (enabled bots + installed runtimes).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerAgentCandidate {
+    pub handle: String,
+    pub label: String,
+    pub tag: &'static str,
+}
+
+/// Collect ranked `#task` candidates matching `query` within the active project/host scope.
+pub fn collect_task_candidates(
+    ui: crate::presenter::Ui,
+    scope_id: Option<&str>,
+    host_id: &str,
+    query: &str,
+    limit: usize,
+) -> Vec<ComposerTaskCandidate> {
+    use crate::chats::state::{is_global_project, strip_host_prefix};
+    if limit == 0 {
+        return Vec::new();
+    }
+    let needle = query.trim().trim_start_matches('#').to_ascii_lowercase();
+    let preferred_project = scope_id
+        .map(str::trim)
+        .filter(|pid| !pid.is_empty() && !is_global_project(pid))
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            let sel = ui.project.get_untracked();
+            let trimmed = sel.trim();
+            (!trimmed.is_empty() && !is_global_project(trimmed)).then(|| trimmed.to_owned())
+        });
+    ui.snapshot.with_untracked(|s| {
+        let mut ranked: Vec<(u8, bool, u64, ComposerTaskCandidate)> = s
+            .cards
+            .iter()
+            .filter(|c| c.archived_at.is_none())
+            .filter(|c| {
+                if let Some(ref pref) = preferred_project {
+                    c.project_id == *pref
+                        || (s.host_of(&c.project_id) == host_id
+                            && strip_host_prefix(&c.project_id) == strip_host_prefix(pref))
+                } else {
+                    host_id.is_empty() || s.host_of(&c.project_id) == host_id
+                }
+            })
+            .filter_map(|c| {
+                let num_str = c.number.to_string();
+                let title_lower = c.title.to_ascii_lowercase();
+                let rank = if needle.is_empty() || num_str == needle {
+                    0
+                } else if num_str.starts_with(&needle) {
+                    1
+                } else if title_lower.starts_with(&needle) {
+                    2
+                } else if title_lower.contains(&needle) {
+                    3
+                } else {
+                    return None;
+                };
+                let is_done = c.stage.eq_ignore_ascii_case("done");
+                Some((
+                    rank,
+                    is_done,
+                    c.number,
+                    ComposerTaskCandidate {
+                        number: c.number,
+                        title: c.title.clone(),
+                        stage: c.stage.clone(),
+                    },
+                ))
+            })
+            .collect();
+        ranked.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| b.2.cmp(&a.2))
+        });
+        ranked.into_iter().take(limit).map(|x| x.3).collect()
+    })
+}
+
+/// Collect ranked `@agent` candidates (enabled bots + installed ACP runtimes) for `host_id`.
+pub fn collect_agent_candidates(
+    ui: crate::presenter::Ui,
+    host_id: &str,
+    query: &str,
+    limit: usize,
+) -> Vec<ComposerAgentCandidate> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let needle = query.trim().trim_start_matches('@').to_ascii_lowercase();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut raw: Vec<ComposerAgentCandidate> = Vec::new();
+
+    ui.snapshot.with_untracked(|s| {
+        for bot in &s.bots {
+            if !bot.enabled {
+                continue;
+            }
+            if !host_id.is_empty() && s.host_of(&bot.id) != host_id {
+                continue;
+            }
+            let display = crate::chats::state::bot_display_name(bot);
+            let handle = if !bot.slug.trim().is_empty() {
+                bot.slug.trim().to_owned()
+            } else {
+                display
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>()
+            };
+            if handle.is_empty() {
+                continue;
+            }
+            let key = handle.to_ascii_lowercase();
+            if seen.insert(key) {
+                raw.push(ComposerAgentCandidate {
+                    handle,
+                    label: display,
+                    tag: "bot",
+                });
+            }
+        }
+    });
+
+    let host_runtimes = ui
+        .chats
+        .acp_runtimes_by_host
+        .with_untracked(|map| map.get(host_id).cloned())
+        .unwrap_or_else(|| ui.chats.acp_runtimes.get_untracked());
+    for rt in host_runtimes.runtimes {
+        if !rt.installed {
+            continue;
+        }
+        let handle = rt.id.trim().to_owned();
+        if handle.is_empty() {
+            continue;
+        }
+        let key = handle.to_ascii_lowercase();
+        if seen.insert(key) {
+            let label = if rt.name.trim().is_empty() {
+                handle.clone()
+            } else {
+                rt.name.trim().to_owned()
+            };
+            raw.push(ComposerAgentCandidate {
+                handle,
+                label,
+                tag: "runtime",
+            });
+        }
+    }
+
+    let mut ranked: Vec<(u8, String, ComposerAgentCandidate)> = raw
+        .into_iter()
+        .filter_map(|cand| {
+            let h_lower = cand.handle.to_ascii_lowercase();
+            let l_lower = cand.label.to_ascii_lowercase();
+            let rank = if needle.is_empty() || h_lower == needle {
+                0
+            } else if h_lower.starts_with(&needle) {
+                1
+            } else if l_lower.starts_with(&needle) {
+                2
+            } else if h_lower.contains(&needle) || l_lower.contains(&needle) {
+                3
+            } else {
+                return None;
+            };
+            Some((rank, h_lower, cand))
+        })
+        .collect();
+    ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    ranked.into_iter().take(limit).map(|x| x.2).collect()
+}
 
 /// Collapse multi-line or extra whitespace into a single-line preview string.
 pub fn normalize_queue_preview(raw: &str) -> String {

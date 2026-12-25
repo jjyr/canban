@@ -6,6 +6,7 @@ pub mod channel_state;
 pub(crate) mod commands;
 pub(crate) mod diff_summary;
 pub mod orchestration;
+pub mod parts;
 pub mod state;
 #[cfg(not(target_arch = "wasm32"))]
 mod view;
