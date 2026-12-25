@@ -3163,7 +3163,8 @@ impl InvariantOracle {
             );
         }
         // Post-bounce recovery: 0 active `agent_runs` on dead/missing ACP sessions + clean FK check.
-        // Live warm persistent `Idle` ACP sessions (present and non-dead in
+        // Live warm persistent `Idle` ACP sessions (present with `phase.can_reuse_warm()`, i.e.
+        // `AgentSessionPhase::Idle { invalidated: false, .. }` in
         // `server.live_acp_session_snapshots()`) legitimately host multi-turn async orchestration
         // (`swarm_worker`, `child_session`, `bot_delegation`, and active `swarm_groups`) after a
         // host has recovered from an earlier bounce. Immediately post-bounce/reboot
@@ -3182,7 +3183,7 @@ impl InvariantOracle {
             let live_sessions = server.live_acp_session_snapshots();
             let live_thread_sessions: BTreeSet<(&str, &str)> = live_sessions
                 .iter()
-                .filter(|(_, _, _, phase)| !phase.is_dead())
+                .filter(|(_, _, _, phase)| phase.can_reuse_warm())
                 .map(|(tid, _, sid, _)| (tid.as_str(), sid.as_str()))
                 .collect();
 
