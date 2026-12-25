@@ -524,10 +524,6 @@ pub(crate) fn render_image_preview(
     )
 }
 
-fn normalize_inline_text(input: &str) -> String {
-    input.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn streaming_phase_label(
     active_state: Option<AcpSessionState>,
     messages: &[ChatMessage],
@@ -7666,7 +7662,7 @@ fn thread_view_inner(
                     .as_ref()
                     .map(|q| {
                         if !q.text.trim().is_empty() {
-                            normalize_inline_text(&q.text)
+                            crate::chats::parts::normalize_inline_text(&q.text)
                         } else {
                             format!("{} image(s)", q.images.len())
                         }
@@ -9171,26 +9167,6 @@ fn open_mobile_resource_ref(ui: Ui, state: MobileState, resource: &ResourceRef) 
     }
 }
 
-fn mobile_action_option_variant(opt: &ActionCardOption) -> Variant {
-    let style_l = opt
-        .style
-        .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .unwrap_or_default();
-    let id_l = opt.id.trim().to_ascii_lowercase();
-    if style_l == "primary" || style_l.starts_with("allow") || id_l == "allow_once" {
-        Variant::Primary
-    } else if style_l == "danger"
-        || style_l.starts_with("reject")
-        || id_l.starts_with("reject")
-        || id_l == "deny"
-    {
-        Variant::Danger
-    } else {
-        Variant::Secondary
-    }
-}
-
 fn title_case_status(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "external" => "External".to_owned(),
@@ -9230,7 +9206,7 @@ fn render_sticky_needs_you_row(ui: Ui, state: MobileState, act: &PendingAction) 
         let aid_busy = act.id.clone();
         let opt_id = opt.id.clone();
         let opt_label = opt.label.clone();
-        let variant = mobile_action_option_variant(&opt);
+        let variant = crate::chats::parts::action_option_variant(&opt);
         btn_row = btn_row.child(
             mobile_inline_button(opt.label, variant, move |_| {
                 trigger_haptic(Haptic::Selection);
@@ -9329,10 +9305,13 @@ fn render_sticky_needs_you_row(ui: Ui, state: MobileState, act: &PendingAction) 
 
 fn render_mobile_card_embed(ui: Ui, state: MobileState, embed: &RichEmbed) -> View {
     let card_id = crate::chats::parts::card_embed_id(embed);
+    let tappable = !card_id.is_empty();
     let live_info = crate::chats::parts::resolve_card_embed_vm(ui, embed, true);
     crate::chats::parts::render_card_embed(
+        ui,
         crate::chats::parts::ChatDensity::Mobile,
         live_info,
+        tappable,
         move || {
             if !card_id.is_empty() {
                 trigger_haptic(Haptic::Selection);
@@ -9482,7 +9461,7 @@ fn render_mobile_message(
 
     let msg_timestamp = compact_age(now_ms, msg.created_at);
 
-    if is_mobile_workflow_task_start_message(msg) {
+    if crate::chats::parts::is_workflow_task_start_message(msg) {
         return row.child(render_mobile_workflow_task_start(
             ui,
             msg,
@@ -9804,7 +9783,7 @@ fn render_mobile_message(
                 error,
                 ..
             } => {
-                if is_mobile_outcome_report_tool(name) {
+                if crate::chats::state::is_outcome_report_tool(name) {
                     let data = mobile_outcome_data_from_tool_call(
                         arguments,
                         status,
@@ -9918,7 +9897,8 @@ fn render_mobile_message(
                         }
                         None => "Workflow Step".to_owned(),
                     };
-                    let summary_line = extract_mobile_workflow_brief_summary(&raw_prompt);
+                    let summary_line =
+                        crate::chats::parts::extract_workflow_brief_summary(&raw_prompt);
                     row = row.child(render_mobile_task_brief_block(
                         format!("wf-prompt:{}:{idx}", msg.id),
                         header_meta,
@@ -10532,18 +10512,6 @@ pub(crate) fn render_mobile_action_card(
     )
 }
 
-fn is_mobile_outcome_report_tool(name: &str) -> bool {
-    crate::chats::state::is_outcome_report_tool(name)
-}
-
-fn is_mobile_workflow_task_start_message(msg: &ChatMessage) -> bool {
-    crate::chats::parts::is_workflow_task_start_message(msg)
-}
-
-fn extract_mobile_workflow_brief_summary(raw: &str) -> String {
-    crate::chats::parts::extract_workflow_brief_summary(raw)
-}
-
 fn render_mobile_workflow_task_start(
     ui: Ui,
     msg: &ChatMessage,
@@ -10731,7 +10699,7 @@ fn render_mobile_tool_group(
         } = &owned_parts[0].1
     {
         let status_indicator = render_tool_status_indicator(status);
-        let item_name = normalize_inline_text(name);
+        let item_name = crate::chats::parts::normalize_inline_text(name);
         let display_name = if item_name.is_empty() {
             "tool".to_owned()
         } else {
@@ -10907,7 +10875,7 @@ fn render_mobile_tool_group(
                         computed(move || expanded_tools.with(|set| set.contains(&i_check)));
                     let toggle_item = item_key.clone();
                     let status_indicator = render_tool_status_indicator(status);
-                    let raw_item_name = normalize_inline_text(name);
+                    let raw_item_name = crate::chats::parts::normalize_inline_text(name);
                     let item_name = if raw_item_name.is_empty() {
                         "tool".to_owned()
                     } else {

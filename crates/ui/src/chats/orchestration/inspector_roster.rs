@@ -18,17 +18,26 @@ fn render_roster_approval_row(
     action_id: String,
     pending_action: Option<PendingAction>,
 ) -> View {
-    let title = approval_title_or_default(pending_action.as_ref());
-    let body: Option<String> = pending_action.as_ref().and_then(|a| {
-        a.payload
-            .get("body")
-            .or_else(|| a.payload.get("command"))
-            .or_else(|| a.payload.get("summary"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    });
+    let raw_title = approval_title_or_default(pending_action.as_ref());
+    let title = crate::tool_display::clean_action_card_title(&raw_title);
+    let approval_fields = pending_action
+        .as_ref()
+        .map(|a| crate::tool_display::extract_approval_fields(&a.payload))
+        .unwrap_or_default();
+    let body: Option<String> = if approval_fields.is_empty() {
+        pending_action.as_ref().and_then(|a| {
+            a.payload
+                .get("body")
+                .or_else(|| a.payload.get("command"))
+                .or_else(|| a.payload.get("summary"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !crate::tool_display::is_internal_policy_reason(s))
+                .map(str::to_owned)
+        })
+    } else {
+        None
+    };
 
     let mut header = view()
         .w_full()
@@ -50,7 +59,12 @@ fn render_roster_approval_row(
     );
 
     let mut block = view().w_full().min_w(px(0.)).gap_1().child(header);
-    if let Some(b) = body {
+    if !approval_fields.is_empty() {
+        block = block.child(crate::chats::parts::render_approval_fields_rows(
+            crate::chats::parts::ChatDensity::Desktop,
+            &approval_fields,
+        ));
+    } else if let Some(b) = body {
         block = block.child(
             muted(truncate_inline(&b, 180))
                 .text_size(px(11.5))

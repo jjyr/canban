@@ -663,7 +663,7 @@ pub fn mobile_stop_button(on_press: impl Fn(&()) + 'static) -> nsh_base::ButtonE
         .on_press(on_press)
 }
 
-/// Mobile anti-overflow Queue Bar with `36×36` icon-only `Steer (⚡)` and `Remove (×)` buttons.
+/// Mobile anti-overflow Queue Bar with `44×44` icon-only `Steer (⚡)` and `Remove (×)` buttons.
 pub fn mobile_queue_bar(
     prefix_pill: impl IntoElement,
     preview: String,

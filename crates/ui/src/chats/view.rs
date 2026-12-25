@@ -291,10 +291,6 @@ fn build_composer_model_picker(ui: Ui) -> Option<ComposerModelPicker> {
     })
 }
 
-fn normalize_inline_text(input: &str) -> String {
-    input.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 fn streaming_pulse_dots() -> impl IntoElement {
     let reduced = canban_ui_kit::motion::reduced();
     let mut row = view()
@@ -369,7 +365,7 @@ fn streaming_indicator_footer(
             hint_tooltip(move || {
                 streaming_state.with(|s| {
                     s.as_ref()
-                        .map(|(phase, _)| normalize_inline_text(phase))
+                        .map(|(phase, _)| super::parts::normalize_inline_text(phase))
                         .unwrap_or_default()
                 })
             })
@@ -380,7 +376,7 @@ fn streaming_indicator_footer(
             text(move || {
                 streaming_state.with(|s| {
                     s.as_ref()
-                        .map(|(phase, _)| normalize_inline_text(phase))
+                        .map(|(phase, _)| super::parts::normalize_inline_text(phase))
                         .unwrap_or_default()
                 })
             })
@@ -1891,7 +1887,7 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
     }
 
     let is_pairing = act.kind == "channel_pairing";
-    let clean_title = clean_action_card_title(&act.title);
+    let clean_title = crate::tool_display::clean_action_card_title(&act.title);
     let display_title = match super::orchestration::pending_action_source_tag(&act) {
         Some(tag) => format!("{tag} · {clean_title}"),
         None => clean_title,
@@ -1972,7 +1968,7 @@ fn render_resolved_action_line(
                         .flex_shrink_0(),
                 )
                 .child(
-                    muted(clean_action_card_title(title))
+                    muted(crate::tool_display::clean_action_card_title(title))
                         .text_size(px(12.))
                         .flex_1()
                         .min_w(px(0.))
@@ -2957,7 +2953,7 @@ fn render_message(
         row.pt_3p5()
     };
 
-    if is_collapsible_system_brief(&msg) {
+    if super::parts::is_workflow_task_start_message(&msg) {
         return row.child(render_collapsible_system_brief(
             ui, &msg, &timestamp, bot_names,
         ));
@@ -3159,18 +3155,6 @@ fn render_message(
         row.children(has_body_children.then_some(body_parts))
             .child(hover_meta)
     }
-}
-
-fn is_outcome_report_tool(name: &str) -> bool {
-    state::is_outcome_report_tool(name)
-}
-
-fn is_collapsible_system_brief(msg: &ChatMessage) -> bool {
-    super::parts::is_workflow_task_start_message(msg)
-}
-
-fn extract_workflow_brief_summary(raw: &str) -> String {
-    super::parts::extract_workflow_brief_summary(raw)
 }
 
 fn render_collapsible_system_brief(
@@ -3500,7 +3484,7 @@ fn extract_tool_inline_summary(arguments: &serde_json::Value) -> Option<String> 
             .find(|(k, _)| k.eq_ignore_ascii_case(target))
             .and_then(|(_, v)| v.as_str())
         {
-            let norm = normalize_inline_text(val);
+            let norm = super::parts::normalize_inline_text(val);
             if !norm.is_empty() {
                 if norm.chars().count() > 80 {
                     let head: String = norm.chars().take(79).collect();
@@ -3572,7 +3556,7 @@ fn render_single_tool_details(part: &ChatContentPart, msg_is_streaming: bool) ->
         return view();
     };
     let effective_status = state::effective_tool_call_status(status, msg_is_streaming);
-    let tool_name = normalize_inline_text(name);
+    let tool_name = super::parts::normalize_inline_text(name);
     let display_name = if tool_name.is_empty() {
         "tool".to_owned()
     } else {
@@ -3694,7 +3678,7 @@ fn render_single_tool_row(
         .unwrap_or_default();
     let err_text = error.clone().unwrap_or_default();
     let (status_label, _) = format_tool_status(effective_status);
-    let raw_tool_name = normalize_inline_text(name);
+    let raw_tool_name = super::parts::normalize_inline_text(name);
     let tool_name = if raw_tool_name.is_empty() {
         "tool".to_owned()
     } else {
@@ -3973,7 +3957,7 @@ fn render_part(
             error,
             ..
         } => {
-            if is_outcome_report_tool(name) {
+            if state::is_outcome_report_tool(name) {
                 let data = outcome_data_from_tool_call(
                     arguments,
                     status,
@@ -4060,7 +4044,7 @@ fn render_part(
                     None if !timestamp.is_empty() => format!("Workflow Step · {timestamp}"),
                     None => "Workflow Step".to_owned(),
                 };
-                let summary_line = extract_workflow_brief_summary(&raw_prompt);
+                let summary_line = super::parts::extract_workflow_brief_summary(&raw_prompt);
                 return render_task_brief_block(
                     ui,
                     format!("wf-prompt:{part_key}"),
@@ -4302,14 +4286,21 @@ fn render_pr_embed(ui: Ui, embed: &RichEmbed) -> View {
 fn render_card_embed(ui: Ui, embed: &RichEmbed) -> View {
     let card_id = super::parts::card_embed_id(embed);
     let res_ref = embed.resource_ref.clone();
+    let tappable = !card_id.is_empty() || res_ref.is_some();
     let live_info = super::parts::resolve_card_embed_vm(ui, embed, false);
-    super::parts::render_card_embed(super::parts::ChatDensity::Desktop, live_info, move || {
-        if !card_id.is_empty() {
-            ui.focused_pane().open_card(card_id.clone());
-        } else if let Some(ref res) = res_ref {
-            state::open_resource_ref(ui, res);
-        }
-    })
+    super::parts::render_card_embed(
+        ui,
+        super::parts::ChatDensity::Desktop,
+        live_info,
+        tappable,
+        move || {
+            if !card_id.is_empty() {
+                ui.focused_pane().open_card(card_id.clone());
+            } else if let Some(ref res) = res_ref {
+                state::open_resource_ref(ui, res);
+            }
+        },
+    )
 }
 
 fn render_rich_embed(ui: Ui, embed: &RichEmbed) -> impl IntoElement {
@@ -4404,10 +4395,6 @@ fn embed_status_tone(raw: &str) -> Tone {
         "cancelled" | "canceled" | "draft" | "skipped" | "offline" => Tone::Neutral,
         _ => Tone::Info,
     }
-}
-
-pub(super) fn clean_action_card_title(raw: &str) -> String {
-    crate::tool_display::clean_action_card_title(raw)
 }
 
 fn render_action_card(ui: Ui, card: &ActionCard, live: Option<&PendingAction>) -> impl IntoElement {

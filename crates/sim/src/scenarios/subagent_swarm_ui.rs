@@ -68,6 +68,7 @@ pub const COVERAGE_PROPERTIES: &[&str] = &[
     "subagent_swarm_ui.session_scoped_workbench_swarm_isolation",
     "subagent_swarm_ui.codex_multi_subagent_session_workbench",
     "subagent_swarm_ui.session_thread_resolution_and_canonical_aliases",
+    "subagent_swarm_ui.ui_parity_and_approval_regressions",
 ];
 
 const NOW_MS: u64 = 1_760_000_200_000;
@@ -4266,6 +4267,322 @@ fn verify_transcript_chat_parity_projection_and_dom(trace: &mut EventTrace) -> R
     Ok(())
 }
 
+fn verify_ui_parity_and_approval_regressions(trace: &mut EventTrace) -> Result<()> {
+    // 1. Historical ActionCards with live == None and terminal statuses
+    //    ("declined", "completed", "allowed", "accepted") must render collapsed with NO Approve/Deny buttons.
+    #[component]
+    fn TerminalActionCardsProbe() -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let ui = Ui::with_clock(|| NOW_MS);
+        ui.snapshot.set(build_snapshot());
+        ui.snapshot_ready.set(true);
+
+        let make_card = |id: &str, title: &str, status: &str| canban_types::ActionCard {
+            action_id: id.to_owned(),
+            kind: "permission".to_owned(),
+            title: title.to_owned(),
+            body: "policy requires approval for capability domain 'dispatch'".to_owned(),
+            status: status.to_owned(),
+            options: vec![
+                canban_types::ActionCardOption {
+                    id: "approve".to_owned(),
+                    label: "Approve".to_owned(),
+                    style: Some("primary".to_owned()),
+                },
+                canban_types::ActionCardOption {
+                    id: "deny".to_owned(),
+                    label: "Deny".to_owned(),
+                    style: Some("danger".to_owned()),
+                },
+            ],
+            payload: json!({}),
+            resource_ref: None,
+        };
+
+        let mut col = view().w(px(460.)).h(px(600.)).gap_2();
+        for (idx, status_str) in ["declined", "completed", "allowed", "accepted"]
+            .iter()
+            .enumerate()
+        {
+            let card = make_card(
+                &format!("act-term-{idx}"),
+                &format!("Action {status_str}"),
+                status_str,
+            );
+            let density = if idx % 2 == 0 {
+                chats::parts::ChatDensity::Desktop
+            } else {
+                chats::parts::ChatDensity::Mobile
+            };
+            col = col.child(chats::parts::render_action_card(
+                ui,
+                density,
+                &card,
+                None,
+                None,
+                std::rc::Rc::new(|_| {}),
+            ));
+        }
+        col
+    }
+
+    {
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(460.0), px(600.0)));
+        core.set_components(nsh_base::registry());
+        core.set_tree_order_tracking(true);
+        core.mount_root(&Root::new::<TerminalActionCardsProbe>(|| ()));
+        let mut mounted = SimMountedTree::default();
+        mounted.pump(&mut core, &clock);
+
+        let vis = mounted.all_visible_texts();
+        ensure!(
+            vis.iter().any(|t| t == "Denied") && vis.iter().any(|t| t == "Approved"),
+            "historical terminal ActionCards must render collapsed Denied/Approved labels: {vis:?}"
+        );
+        ensure!(
+            !vis.iter()
+                .any(|t| matches!(t.as_str(), "Approve" | "Deny" | "Reject")),
+            "historical terminal ActionCards with live == None must NEVER render Approve/Deny/Reject buttons: {vis:?}"
+        );
+    }
+
+    // 2. Desktop Swarm Roster approval row with raw MCP tool name + internal policy reason
+    //    must render clean "Create pull request" and suppress both raw tool name and policy reason.
+    #[component]
+    fn RosterApprovalProbe() -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let ui = Ui::with_clock(|| NOW_MS);
+        let mut snap = build_snapshot();
+        snap.pending_actions.push(
+            serde_json::from_value(json!({
+                "id": "pa-roster-pr",
+                "kind": "mcp_approval",
+                "title": "Permission required: mcp__canban__canban_pr_create",
+                "status": "open",
+                "thread_id": SWARM_THREAD_ID,
+                "message_id": "msg-roster-1",
+                "payload": {
+                    "body": "policy requires approval for capability domain 'dispatch'",
+                },
+                "created_at": NOW_MS - 2_000,
+                "host_offline": false,
+            }))
+            .expect("pending action fixture"),
+        );
+        ui.snapshot.set(snap);
+        ui.snapshot_ready.set(true);
+        ui.chats.acp_runtimes.set(build_runtimes_state());
+        ui.chats.selected_thread.set(SWARM_THREAD_ID.to_owned());
+        ui.set_rpc_dispatcher(
+            Arc::new(DeterministicIdGen::new(0x5A03)),
+            move |method, _params, _project| {
+                let resp = match method {
+                    "swarm.get" => Ok(json!({
+                        "swarm": SwarmGroupRecord {
+                            id: "swarm-roster-pr".to_owned(),
+                            thread_id: SWARM_THREAD_ID.to_owned(),
+                            message_id: "msg-roster-1".to_owned(),
+                            provider_swarm_ref: "agy-roster-pr".to_owned(),
+                            title: "PR Approval Swarm".to_owned(),
+                            status: SwarmStatus::Active,
+                            plan_steps: vec![],
+                            board_head_seq: 0,
+                            started_at: NOW_MS - 10_000,
+                            finished_at: None,
+                            updated_at: NOW_MS - 1_000,
+                        },
+                        "roster": [AgentRunRecord {
+                            id: "run-pr-worker".to_owned(),
+                            thread_id: SWARM_THREAD_ID.to_owned(),
+                            message_id: "msg-roster-1".to_owned(),
+                            swarm_id: Some("swarm-roster-pr".to_owned()),
+                            provider_run_key: "pr-worker".to_owned(),
+                            origin: AgentRunOrigin::SwarmWorker,
+                            role: "PR Worker".to_owned(),
+                            roster_name: Some("pr-worker".to_owned()),
+                            status: AgentRunStatus::WaitingPermission,
+                            pending_action_id: Some("pa-roster-pr".to_owned()),
+                            depth: 1,
+                            step_count: 1,
+                            has_transcript: true,
+                            visibility_tier: SubagentVisibilityTier::FullTranscript,
+                            started_at: NOW_MS - 10_000,
+                            updated_at: NOW_MS - 1_000,
+                            ..Default::default()
+                        }],
+                        "plan_steps": [],
+                        "board_head_seq": 0,
+                    })),
+                    "swarm.list" => Ok(json!({ "swarms": [] })),
+                    "agent.runs.list" => Ok(json!({ "runs": [] })),
+                    other => Err(anyhow::anyhow!(
+                        "unexpected RPC in RosterApprovalProbe: {other}"
+                    )),
+                };
+                Box::pin(async move { resp })
+            },
+        );
+        open_swarm_inspector(
+            ui,
+            SWARM_THREAD_ID.to_owned(),
+            "swarm-roster-pr".to_owned(),
+            "PR Approval Swarm".to_owned(),
+            InspectorTab::Roster,
+            None,
+        );
+        view()
+            .w(px(460.))
+            .h(px(700.))
+            .child(orchestration::render_inspector_pane(ui))
+    }
+
+    {
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(460.0), px(700.0)));
+        core.set_components(nsh_base::registry());
+        core.set_tree_order_tracking(true);
+        core.mount_root(&Root::new::<RosterApprovalProbe>(|| ()));
+        let mut mounted = SimMountedTree::default();
+        mounted.pump(&mut core, &clock);
+
+        let vis = mounted.all_visible_texts();
+        ensure!(
+            vis.iter().any(|t| t == "Create pull request"),
+            "Desktop Swarm Roster approval row must render cleaned title 'Create pull request': {vis:?}"
+        );
+        ensure!(
+            !vis.iter().any(|t| {
+                t.contains("mcp__canban__canban_pr_create")
+                    || t.contains("Permission required:")
+                    || t.contains("policy requires approval")
+            }),
+            "Desktop Swarm Roster approval row must NOT leak raw tool name or internal policy reason: {vis:?}"
+        );
+    }
+
+    // 3. Mobile Card Embed must render project name, rich status ("Needs you"), and PR status pill.
+    #[component]
+    fn MobileCardEmbedProbe() -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let ui = Ui::with_clock(|| NOW_MS);
+        let mut snap = build_snapshot();
+        snap.projects.push(Project {
+            id: "proj-alpha".to_owned(),
+            name: "Alpha Project".to_owned(),
+            directory: "/workspace/alpha".to_owned(),
+            target_branch: Some("main".to_owned()),
+            workflow: Default::default(),
+            created_at: NOW_MS - 100_000,
+            github: None,
+            detected_github: None,
+            github_disconnected: false,
+            delivery_mode: Default::default(),
+            agent_overrides: std::collections::BTreeMap::new(),
+            tags: Vec::new(),
+        });
+        let mut card: Card = serde_json::from_value(json!({
+            "id": "card-mobile-pr-1",
+            "project_id": "proj-alpha",
+            "number": 42,
+            "title": "Ship Mobile Embed Parity",
+            "body": "",
+            "stage": "review",
+            "attention": "Review PR before merge",
+            "revision": 1,
+            "created_at": NOW_MS - 50_000,
+        }))
+        .expect("card fixture");
+        card.pull_request = Some(canban_types::GitHubPr {
+            review_summary: String::new(),
+            repository: "org/alpha".to_owned(),
+            repository_id: 1,
+            number: 88,
+            url: "https://github.com/org/alpha/pull/88".to_owned(),
+            state: "open".to_owned(),
+            head: "deadbeef".to_owned(),
+            head_branch: "feat/mobile-embed".to_owned(),
+            base_branch: "main".to_owned(),
+            merged: false,
+            checks: "success".to_owned(),
+            checks_summary: None,
+            workspace: canban_types::WorkspaceBinding {
+                directory: "/tmp/alpha".to_owned(),
+                path: "/tmp/alpha-wt".to_owned(),
+                branch: Some("feat/mobile-embed".to_owned()),
+                base_commit: None,
+                target_branch: Some("main".to_owned()),
+            },
+        });
+        snap.cards.push(card);
+        ui.snapshot.set(snap);
+        ui.snapshot_ready.set(true);
+
+        let embed = canban_types::RichEmbed {
+            kind: "card".to_owned(),
+            title: "Ship Mobile Embed Parity".to_owned(),
+            subtitle: None,
+            status: Some("review".to_owned()),
+            fields: vec![],
+            resource_ref: Some(canban_types::ResourceRef {
+                kind: "card".to_owned(),
+                id: "card-mobile-pr-1".to_owned(),
+                scope_id: Some("proj-alpha".to_owned()),
+            }),
+            payload: json!({
+                "card_id": "card-mobile-pr-1",
+                "number": 42,
+            }),
+        };
+        let live_info = chats::parts::resolve_card_embed_vm(ui, &embed, true);
+        view()
+            .w(px(390.))
+            .h(px(200.))
+            .child(chats::parts::render_card_embed(
+                ui,
+                chats::parts::ChatDensity::Mobile,
+                live_info,
+                true,
+                || {},
+            ))
+    }
+
+    {
+        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
+        let _clock = clock.enter();
+        let mut core = Core::new(ApproxTextEngine, size(px(390.0), px(200.0)));
+        core.set_components(nsh_base::registry());
+        core.set_tree_order_tracking(true);
+        core.mount_root(&Root::new::<MobileCardEmbedProbe>(|| ()));
+        let mut mounted = SimMountedTree::default();
+        mounted.pump(&mut core, &clock);
+
+        let vis = mounted.all_visible_texts();
+        ensure!(
+            vis.iter().any(|t| t == "Alpha Project"),
+            "Mobile Card Embed must render project_name 'Alpha Project': {vis:?}"
+        );
+        ensure!(
+            vis.iter().any(|t| t == "Needs you"),
+            "Mobile Card Embed must render rich status 'Needs you': {vis:?}"
+        );
+        ensure!(
+            vis.iter().any(|t| t.contains("#88")),
+            "Mobile Card Embed must render PR status pill for PR #88: {vis:?}"
+        );
+        ensure!(
+            vis.iter().any(|t| t == "#42") && vis.iter().any(|t| t == "Ship Mobile Embed Parity"),
+            "Mobile Card Embed must render card number and title: {vis:?}"
+        );
+    }
+
+    record_coverage_hit("subagent_swarm_ui.ui_parity_and_approval_regressions");
+    trace.mix_u64(0x5A01_0007);
+    Ok(())
+}
+
 pub fn run(seed: u64) -> Result<u64> {
     let mut trace = EventTrace::new(seed, "subagent_swarm_ui");
     record_coverage_hit("sim.scenario.subagent_swarm_ui");
@@ -4276,6 +4593,7 @@ pub fn run(seed: u64) -> Result<u64> {
     verify_hardening_and_concurrency(&mut trace)?;
     verify_session_scoped_workbench_and_codex_subagents(&mut trace)?;
     verify_transcript_chat_parity_projection_and_dom(&mut trace)?;
+    verify_ui_parity_and_approval_regressions(&mut trace)?;
     trace.mix_u64(seed);
     Ok(trace.digest())
 }

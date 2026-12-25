@@ -1889,26 +1889,21 @@ fn render_mobile_swarm_board(ui: Ui) -> impl IntoElement {
 
             for msg in filtered {
                 let sender_handle = normalize_handle(&msg.sender);
-                col = col.child(render_board_message_row(
-                    ui,
-                    OrchestrationLayout::Compact,
-                    msg,
-                    move || {
-                        trigger_haptic(Haptic::Selection);
-                        filter_open.set(false);
-                        if let Some(rid) = find_roster_run_id_by_handle(ui, &sender_handle) {
-                            select_transcript_worker(ui, rid);
-                        } else if !sender_handle.is_empty() {
-                            orch.board_worker_filter.update(|cur| {
-                                if cur.as_deref() == Some(sender_handle.as_str()) {
-                                    *cur = None;
-                                } else {
-                                    *cur = Some(sender_handle.clone());
-                                }
-                            });
-                        }
-                    },
-                ));
+                col = col.child(render_board_message_row(ui, msg, move || {
+                    trigger_haptic(Haptic::Selection);
+                    filter_open.set(false);
+                    if let Some(rid) = find_roster_run_id_by_handle(ui, &sender_handle) {
+                        select_transcript_worker(ui, rid);
+                    } else if !sender_handle.is_empty() {
+                        orch.board_worker_filter.update(|cur| {
+                            if cur.as_deref() == Some(sender_handle.as_str()) {
+                                *cur = None;
+                            } else {
+                                *cur = Some(sender_handle.clone());
+                            }
+                        });
+                    }
+                }));
             }
             col.into_element()
         }));
@@ -2309,7 +2304,7 @@ fn render_mobile_transcript_view(
 }
 
 fn render_mobile_transcript_item(item: &ChildTranscriptItem) -> View {
-    render_transcript_item(OrchestrationLayout::Compact, item)
+    render_transcript_item(item)
 }
 
 // ---------------------------------------------------------------------------

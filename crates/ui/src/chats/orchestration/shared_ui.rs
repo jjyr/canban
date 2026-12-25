@@ -25,10 +25,6 @@ impl OrchestrationLayout {
     pub const fn is_compact(self) -> bool {
         matches!(self, Self::Compact)
     }
-
-    pub const fn is_desktop(self) -> bool {
-        matches!(self, Self::Desktop)
-    }
 }
 
 /// Animated disclosure chevron (`Icon::ChevronDown` when open, `Icon::Forward` when collapsed).
@@ -458,10 +454,9 @@ pub fn render_plan_step_row(layout: OrchestrationLayout, step: &SwarmPlanStep) -
     row
 }
 
-/// Shared board message row parameterized by `OrchestrationLayout`.
+/// Compact board message row used by Mobile/Web orchestration sheets.
 pub fn render_board_message_row(
     ui: Ui,
-    layout: OrchestrationLayout,
     msg: &SwarmBoardMessageRecord,
     on_sender_press: impl Fn() + 'static,
 ) -> View {
@@ -470,12 +465,6 @@ pub fn render_board_message_row(
     let sender_handle = normalize_handle(&msg.sender);
     let sender_is_coord = sender_handle == "coordinator";
     let is_done = board_message_is_done(msg);
-    let is_attn = board_message_is_attention(msg);
-    let kind_clean = msg.kind.trim();
-    let show_kind_chip = !kind_clean.is_empty()
-        && !kind_clean.eq_ignore_ascii_case("message")
-        && !kind_clean.eq_ignore_ascii_case("post")
-        && !is_done;
     let ts = if msg.created_at > 0 {
         chat_state::format_message_timestamp(msg.created_at, ui.now_ms())
     } else {
@@ -492,36 +481,26 @@ pub fn render_board_message_row(
         .items_center()
         .gap_1p5()
         .min_w(px(0.))
+        .min_h(px(44.))
+        .flex_1()
+        .active(|s| s.opacity(0.72))
         .on_press(move |_: &()| on_sender_press())
         .child(
             text(format!("#{}", msg.seq))
                 .font_family(MONO_FONT)
-                .text_size(px(if layout.is_compact() { 11.5 } else { 10.5 }))
+                .text_size(px(11.5))
                 .text_color(MUTED)
                 .tabular_nums()
                 .flex_shrink_0(),
         )
         .child(
             text(sender_display)
-                .text_size(px(if layout.is_compact() { 13. } else { 12. }))
+                .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(if sender_is_coord { ACCENT } else { TEXT })
                 .truncate()
                 .min_w(px(0.)),
         );
-    sender_btn = if layout.is_compact() {
-        sender_btn
-            .min_h(px(44.))
-            .flex_1()
-            .active(|s| s.opacity(0.72))
-    } else {
-        sender_btn
-            .px_1()
-            .py(px(1.))
-            .rounded(px(4.))
-            .hover(|s| s.bg(INSET))
-            .focus(|s| s.border_1().border_color(ACCENT))
-    };
 
     if is_done {
         sender_btn = sender_btn.child(
@@ -533,24 +512,9 @@ pub fn render_board_message_row(
                 .flex_shrink_0()
                 .child(
                     text("done")
-                        .text_size(px(if layout.is_compact() { 10.5 } else { 10. }))
+                        .text_size(px(10.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(SUCCESS),
-                ),
-        );
-    } else if show_kind_chip && layout.is_desktop() {
-        sender_btn = sender_btn.child(
-            view()
-                .px_1p5()
-                .py(px(1.))
-                .rounded(px(4.))
-                .bg(INSET)
-                .flex_shrink_0()
-                .child(
-                    text(kind_clean.to_owned())
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if is_attn { ATTENTION } else { MUTED }),
                 ),
         );
     }
@@ -559,7 +523,7 @@ pub fn render_board_message_row(
         .flex_1()
         .min_w(px(0.))
         .pl_3()
-        .pr(px(if layout.is_compact() { 16. } else { 12. }))
+        .pr(px(16.))
         .pb_2p5()
         .gap_0p5()
         .child(
@@ -573,7 +537,7 @@ pub fn render_board_message_row(
                 .child(sender_btn)
                 .children((!ts.is_empty()).then(|| {
                     text(ts)
-                        .text_size(px(if layout.is_compact() { 12. } else { 11. }))
+                        .text_size(px(12.))
                         .text_color(MUTED)
                         .tabular_nums()
                         .flex_shrink_0()
@@ -581,7 +545,7 @@ pub fn render_board_message_row(
         )
         .child(
             text(msg.text.clone())
-                .text_size(px(if layout.is_compact() { 13.5 } else { 12.5 }))
+                .text_size(px(13.5))
                 .text_color(TEXT)
                 .select_text(),
         );
@@ -603,12 +567,9 @@ pub fn render_board_message_row(
         .child(msg_body)
 }
 
-/// Shared child-run transcript item renderer parameterized by `OrchestrationLayout`.
-pub fn render_transcript_item(layout: OrchestrationLayout, item: &ChildTranscriptItem) -> View {
+/// Compact child-run transcript item renderer used by Mobile/Web orchestration sheets.
+pub fn render_transcript_item(item: &ChildTranscriptItem) -> View {
     let kind = item.kind.trim().to_ascii_lowercase();
-    let mono_size = if layout.is_compact() { 12.5 } else { 12. };
-    let body_size = if layout.is_compact() { 13.5 } else { 12.5 };
-    let muted_size = if layout.is_compact() { 12. } else { 11.5 };
 
     if kind == "tool_call" || kind == "step" || item.name.is_some() {
         let status_str = item.status.as_deref().unwrap_or("");
@@ -635,7 +596,7 @@ pub fn render_transcript_item(layout: OrchestrationLayout, item: &ChildTranscrip
             .child(
                 text(name)
                     .font_family(MONO_FONT)
-                    .text_size(px(mono_size))
+                    .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(TEXT)
                     .flex_shrink_0(),
@@ -643,7 +604,7 @@ pub fn render_transcript_item(layout: OrchestrationLayout, item: &ChildTranscrip
         if let Some(d) = detail {
             row = row.child(
                 text(d)
-                    .text_size(px(muted_size))
+                    .text_size(px(12.))
                     .text_color(MUTED)
                     .truncate()
                     .min_w(px(0.))
@@ -662,7 +623,7 @@ pub fn render_transcript_item(layout: OrchestrationLayout, item: &ChildTranscrip
     if !body.is_empty() {
         return view().w_full().min_w(px(0.)).py_0p5().child(
             text(body.to_owned())
-                .text_size(px(body_size))
+                .text_size(px(13.5))
                 .text_color(TEXT)
                 .select_text(),
         );
@@ -683,7 +644,7 @@ pub fn render_transcript_item(layout: OrchestrationLayout, item: &ChildTranscrip
             .border_color(BORDER)
             .child(
                 text(thinking.to_owned())
-                    .text_size(px(if layout.is_compact() { 12.5 } else { 12. }))
+                    .text_size(px(12.5))
                     .text_color(MUTED)
                     .select_text(),
             );
