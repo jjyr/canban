@@ -210,6 +210,7 @@ impl Drop for RpcHealthGuard {
     }
 }
 
+#[derive(Default)]
 struct WebState {
     projection_dirty: bool,
     subscribers: Vec<UnboundedSender<BackendEvent>>,
@@ -265,67 +266,6 @@ struct WebState {
     sw_update_ready_value: bool,
     pwa_installable: Option<Signal<bool>>,
     pwa_installable_value: bool,
-}
-
-impl Default for WebState {
-    fn default() -> Self {
-        Self {
-            projection_dirty: false,
-            subscribers: Vec::new(),
-            ws_installed: false,
-            ws_ping_probe_timer: None,
-            ws_state: None,
-            ws_banner_visible: None,
-            proxy_auth_required: None,
-            reconnect_epoch: None,
-            cache_hydrated_epoch: None,
-            cache_hydrated_epoch_value: 0,
-            ws_deferred_resync_timer_gen: 0,
-            sync: WebSyncEngine::new(),
-            session_gen: 0,
-            flush_gen: 0,
-            next_rpc_id: 0,
-            outbox_loaded: false,
-            outbox_loading: false,
-            outbox_load_waiters: Vec::new(),
-            cache_loaded: false,
-            cache_loading: false,
-            snapshot_loaded: false,
-            snapshot_loading: false,
-            drafts_loaded: false,
-            drafts_loading: false,
-            acp_runtimes_loaded: false,
-            acp_runtimes_loading: false,
-            outbox_persist_dirty: false,
-            cache_persist_dirty: false,
-            snapshot_persist_dirty: false,
-            drafts_persist_dirty: false,
-            acp_runtimes_persist_dirty: false,
-            drafts_persist_timer_gen: 0,
-            drafts_persist_timer: None,
-            acp_runtimes_persist_timer_gen: 0,
-            acp_runtimes_persist_timer: None,
-            persist_worker_running: false,
-            flush_running: false,
-            flush_wake_tx: None,
-            outbox_retry_timer_gen: 0,
-            auth_listener: None,
-            push_installed: false,
-            push_status: None,
-            push_busy: None,
-            push_error: None,
-            push_test_status: None,
-            push_test_seq: 0,
-            vapid_public_key: None,
-            vapid_prefetching: false,
-            navigate_listener: None,
-            pending_navigate_url: None,
-            sw_update_ready: None,
-            sw_update_ready_value: false,
-            pwa_installable: None,
-            pwa_installable_value: false,
-        }
-    }
 }
 
 impl WebState {
