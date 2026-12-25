@@ -157,10 +157,6 @@ run = "python3 scripts/test-release-upgrade.py"
 depends = ["build"]
 run = "python3 scripts/run-acceptance.py --suite integration"
 
-[tasks.acceptance-agent-launch]
-depends = ["terminal-deps"]
-run = "cargo nextest run --workspace --locked --run-ignored only -E 'package(canban-runtimes) & test(real_codex_thread_environment_isolation)'"
-
 [tasks.build-profiling]
 depends = ["terminal-deps"]
 run = ["cargo build --profile profiling --locked -p canban-ui -p canban-cli -p canban-updater", "python3 scripts/package.py --profile profiling"]

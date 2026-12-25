@@ -824,34 +824,14 @@ const BASE_REQUIRED_COVERAGE: &[&str] = &[
     "oracle.sqlite_integrity_checked",
 ];
 
-// The hover probe mounts actual desktop components without a SimWorld.
-const UI_HOVER_REQUIRED_COVERAGE: &[&str] = &[
-    "sim.scenario.started",
-    "sim.scenario.passed",
-    canban_sim::scenarios::UI_HOVER_STABILITY_COVERAGE,
-    canban_sim::scenarios::COMPOSER_QUEUE_BAR_COVERAGE,
-    "ui_hover_stability.tool_call_collapsed_and_expanded_verified",
-    "ui_hover_stability.tool_call_zero_flicker_50_burst_verified",
-];
-
-// The subagent & swarm UI probe mounts real desktop + mobile components without a SimWorld.
-const SUBAGENT_SWARM_UI_REQUIRED_COVERAGE: &[&str] = &[
-    "sim.scenario.started",
-    "sim.scenario.passed",
-    "subagent_swarm_ui.full_swarm_desktop_inspector",
-    "subagent_swarm_ui.orchestration_delta_narrow_refresh",
-    "subagent_swarm_ui.auto_collapse_and_manual_pin_rules",
-    "subagent_swarm_ui.codex_rich_subagent_and_control",
-    "subagent_swarm_ui.claude_nested_and_inline_approval",
-    "subagent_swarm_ui.coarse_subagent_zero_empty_chrome",
-    "subagent_swarm_ui.pi_zero_orchestration_chrome",
-    "subagent_swarm_ui.sidebar_and_mobile_badge_parity",
-    "subagent_swarm_ui.mobile_swarm_route_and_agent_sheet",
-    "subagent_swarm_ui.hardening_races_lru_and_multihost",
-    "subagent_swarm_ui.session_scoped_workbench_swarm_isolation",
-    "subagent_swarm_ui.codex_multi_subagent_session_workbench",
-    "subagent_swarm_ui.session_thread_resolution_and_canonical_aliases",
-];
+/// UI probe scenarios mount real desktop/mobile components without a `SimWorld`, so they
+/// emit `sim.scenario.started` and `sim.scenario.passed` alongside their per-scenario
+/// coverage keys rather than full `BASE_REQUIRED_COVERAGE`.
+fn ui_probe_required_coverage(sc: Scenario) -> Vec<&'static str> {
+    let mut keys = vec!["sim.scenario.started", "sim.scenario.passed"];
+    keys.extend_from_slice(required_coverage_for_scenario(sc));
+    keys
+}
 
 /// Additional full-suite coverage properties emitted by older scenarios that do not yet
 /// define per-scenario `*_REQUIRED_COVERAGE` arrays, plus cross-scenario oracle properties.
@@ -2122,12 +2102,12 @@ fn run_suite(
         .iter()
         .all(|entry| entry.scenario == Scenario::UiHoverStability)
     {
-        UI_HOVER_REQUIRED_COVERAGE.to_vec()
+        ui_probe_required_coverage(Scenario::UiHoverStability)
     } else if plan
         .iter()
         .all(|entry| entry.scenario == Scenario::SubagentSwarmUi)
     {
-        SUBAGENT_SWARM_UI_REQUIRED_COVERAGE.to_vec()
+        ui_probe_required_coverage(Scenario::SubagentSwarmUi)
     } else {
         [BASE_REQUIRED_COVERAGE, &scenario_required].concat()
     };
@@ -2513,14 +2493,14 @@ fn random_required_coverage(
         .trim()
         .eq_ignore_ascii_case("ui_hover_stability")
     {
-        return UI_HOVER_REQUIRED_COVERAGE.to_vec();
+        return ui_probe_required_coverage(Scenario::UiHoverStability);
     }
     if scenario_arg
         .trim()
         .eq_ignore_ascii_case("subagent_swarm_ui")
         || scenario_arg.trim().eq_ignore_ascii_case("orchestration_ui")
     {
-        return SUBAGENT_SWARM_UI_REQUIRED_COVERAGE.to_vec();
+        return ui_probe_required_coverage(Scenario::SubagentSwarmUi);
     }
     let mut random_req = BASE_REQUIRED_COVERAGE.to_vec();
     if scenario_arg.trim().eq_ignore_ascii_case("chaos") && passed >= 10 {
