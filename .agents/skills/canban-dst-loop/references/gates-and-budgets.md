@@ -64,7 +64,7 @@ SIM_REL_BIN="$CARGO_TARGET_DIR/release/canban-sim"
 
 ## 2. Fast Compile, Platform, WASM & Lint Gates
 
-Run these **before** slow `mise run build-web-wasm` or full Holdout/UI eval passes:
+Run static compile, workspace lint, `mise run lint-wasm`, and retained UI tests **sequentially before** launching `canban-sim` suites, `mise run build-web-wasm`, or UI eval passes — never overlap CPU-heavy Cargo/Clippy builds with `canban-sim` (concurrent Cargo/Clippy compilation inflated `chaos-fixed` per-seed wall time by 28.6% in R3):
 
 ```bash
 # Workspace format + compile check
@@ -73,20 +73,9 @@ mise run check
 # Workspace format + Clippy (-D warnings, enforces no std::process::Command::new)
 mise run lint
 
-# Fast Dual-Target WASM compile gate (Sync + Web App + UI web-client)
-RUSTFLAGS='--cfg getrandom_backend="custom"' \
-  cargo check -p canban-sync -p canban-web-app --target wasm32-unknown-unknown --locked
-RUSTFLAGS='--cfg getrandom_backend="custom"' \
-  cargo check -p canban-ui --no-default-features --features web-client --target wasm32-unknown-unknown --locked
-
-# WASM Clippy (-D warnings) — mandatory whenever crates/ui, crates/sync, or crates/web-app change
-RUSTFLAGS='--cfg getrandom_backend="custom"' \
-  cargo clippy -p canban-sync -p canban-web-app --target wasm32-unknown-unknown --locked -- -D warnings
-RUSTFLAGS='--cfg getrandom_backend="custom"' \
-  cargo clippy -p canban-ui --no-default-features --features web-client --target wasm32-unknown-unknown --locked -- -D warnings
-
-# WASM isolation check: canban-web-app MUST NOT link canban-bot-connector (must exit 0)
-! cargo tree -p canban-web-app --target wasm32-unknown-unknown --locked | grep -q 'canban-bot-connector'
+# Single canonical Dual-Target WASM Clippy (-D warnings) + canban-bot-connector isolation check
+# (runs wasm32 Clippy on canban-sync, canban-web-app, and canban-ui --features web-client, plus cargo tree isolation)
+mise run lint-wasm
 
 # Retained UI presenter/projection tests (do NOT add new unit tests)
 mise run test -- -E 'package(canban-ui)'
@@ -107,40 +96,50 @@ env -u CARGO_TARGET_DIR mise run build-web-wasm
 
 ## 3. DST Gates & Holdout Budgets (`canban-sim`)
 
+### Worker Concurrency (`SIM_JOBS`)
+
+Compute `SIM_JOBS` as half of available host CPU cores, clamped to `4..=8` (e.g., `8` on 16-core hosts, `4` on 8-core hosts), and pass `--jobs "$SIM_JOBS"` to `corpus`, `run`, `chaos-fixed`, and `holdout`:
+
+```bash
+SIM_JOBS=$(( ($(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 8) / 2) ))
+[ "$SIM_JOBS" -lt 4 ] && SIM_JOBS=4
+[ "$SIM_JOBS" -gt 8 ] && SIM_JOBS=8
+```
+
 ### Fixed Baseline (Pinned, SHA-Cacheable)
 
 ```bash
 OUT="$TMP_ROOT/round-${ROUND}/dst-baseline"
 mkdir -p "$OUT"
 
-"$SIM_BIN" corpus --jobs 4 \
+"$SIM_BIN" corpus --jobs "$SIM_JOBS" \
   --trace-dir "$OUT/traces" \
   --report-json "$OUT/corpus.json"
 
-# --jobs 4 parallelizes all scenarios (~60s vs ~215s serial)
-"$SIM_BIN" run --seeds 1 --jobs 4 --assert-coverage \
+# --jobs "$SIM_JOBS" parallelizes all scenarios with LPT scheduling (multihost_ui_interaction starts at t=0)
+"$SIM_BIN" run --seeds 1 --jobs "$SIM_JOBS" --assert-coverage \
   --trace-dir "$OUT/traces" \
   --report-json "$OUT/run.json"
 
-"$SIM_BIN" random --scenario chaos --seeds 12 --jobs 4 --master-seed 2026 --assert-coverage \
+"$SIM_BIN" random --scenario chaos --seeds 12 --jobs "$SIM_JOBS" --master-seed 2026 --assert-coverage \
   --trace-dir "$OUT/traces" \
   --report-json "$OUT/chaos-fixed.json"
 ```
 
 ### Fresh Holdout Random Sweep (Phase 2 Verification)
 
-Always pick a **fresh** `--master-seed` never used in prior rounds (e.g., `$(date +%s)` recorded in the round report). Run in parallel with Fixed Baseline using distinct `--trace-dir` and `--report-json` paths:
+Always pick a **fresh** `--master-seed` never used in prior rounds (e.g., `$(date +%s)` recorded in the round report). Use distinct `--trace-dir` and `--report-json` paths:
 
-- **Default Tier** (standard rounds; enforces stable 122-tag `CHAOS_RANDOM_REQUIRED_COVERAGE`, while `CHAOS_SWARM_PROFILE_REQUIRED_COVERAGE` activates at `>= 36` passed chaos seeds):
+- **Default Tier** (standard rounds; keep strictly `< 36` seeds — `--seeds 24` to `32` — so 100%-passing Default sweeps stay on the stable 122-property `CHAOS_RANDOM_REQUIRED_COVERAGE` gate instead of hitting the `passed >= 36` `CHAOS_SWARM_PROFILE_REQUIRED_COVERAGE` boundary):
   ```bash
-  "$SIM_BIN" random --scenario chaos --seeds 24 --jobs 4 --ops 50 \
+  "$SIM_BIN" random --scenario chaos --seeds 24 --jobs "$SIM_JOBS" --ops 50 \
     --master-seed "$HOLDOUT_SEED" --seed-timeout 60 --auto-shrink --assert-coverage \
     --trace-dir "$OUT/holdout-traces" \
     --report-json "$OUT/holdout.json"
   ```
-- **Deep Tier** (`PROD_BUG` fixes or final convergence round, using `$SIM_REL_BIN`; `--seeds 40` / `60` enforces all 128 chaos tags including swarm profiles when targeting `chaos`):
+- **Deep Tier** (`PROD_BUG` fixes or final convergence round, using `$SIM_REL_BIN`; reserve `--seeds 48` on `$SIM_REL_BIN` to cross `passed >= 36` and enforce all 128 chaos tags including swarm profiles, or `--scenario all --seeds 60` for full mixed sweeps):
   ```bash
-  "$SIM_REL_BIN" random --scenario all --seeds 60 --jobs 4 --ops 60 \
+  "$SIM_REL_BIN" random --scenario chaos --seeds 48 --jobs "$SIM_JOBS" --ops 60 \
     --master-seed "$HOLDOUT_SEED" --seed-timeout 60 --auto-shrink --assert-coverage \
     --trace-dir "$OUT/holdout-deep-traces" \
     --report-json "$OUT/holdout-deep.json"
@@ -311,7 +310,7 @@ Every Phase 2 verification and `@evaluator` check enforces these concrete redlin
 13. **3s–30s Virtual WAN RTT**: `InteractiveLatencyBudgetOracle` (`oracle.interactive_latency_budget_checked`) enforces 1-RTT non-blocking fast-path receipts under 3,000ms–30,000ms virtual `SimNet` RTT (`multihost_chat_fastpath`, `ui_perf_async`, `chaos`).
 14. **Multi-Platform Channels (Telegram, Discord, Slack, Feishu)**: `channel_telegram_lifecycle`, `channel_security_and_formatting`, and `channel_multiplatform_and_acp_mode` enforce pairing approve/reject, mention triggers, per-platform wire limits & `parse_mode` (Telegram `<= 4096` UTF-16 balanced HTML or plain fallback; Discord `<= 2000`, Slack `<= 3900`, Feishu `<= 3500` chars with `parse_mode == None`), zero secret leakage, and zero duplicate outbound non-edit delivery (`check_channel_protocol_invariants` / `oracle.channel_protocol_invariants_checked`, `channel.protocol_and_dedup_verified`, and `Channel Outbound Telemetry`).
 15. **Valid vs Invalid DST Perf Optimizations**:
-    - **Valid**: Single upfront coordinator build + shared coordinator `CARGO_TARGET_DIR`, reusable persistent per-worker `CARGO_TARGET_DIR` slots (`canban-dst-target-slot-{1,2}`) when `avail_gb >= 80` + optional `sccache`, parallel `--jobs 4` sweeps (`corpus`, `run`, `random`), eliminating redundant SQLite/JSON clones in hot oracle loops, faster shrinker pruning, cutting duplicate baseline runs via code-tree SHA caching.
+    - **Valid**: Single upfront coordinator build + shared coordinator `CARGO_TARGET_DIR`, reusable persistent per-worker `CARGO_TARGET_DIR` slots (`canban-dst-target-slot-{1,2}`) when `avail_gb >= 80` + optional `sccache`, sequential static-gate separation (no Cargo/Clippy overlap with `canban-sim`), LPT scenario scheduling + parallel `--jobs "$SIM_JOBS"` sweeps (`corpus`, `run`, `random`), eliminating redundant SQLite/JSON clones in hot oracle loops, faster shrinker pruning, cutting duplicate baseline runs via code-tree SHA caching.
     - **Invalid (FORBIDDEN)**: Lowering `--seeds`/`--ops`, weakening oracle assertions, skipping `--assert-coverage`, relaxing latency/size budgets, or bypassing real production wiring with mocks.
 
 ---

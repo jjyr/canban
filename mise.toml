@@ -31,6 +31,16 @@ run = [
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
 ]
 
+[tasks.lint-wasm]
+description = "Run Dual-Target wasm32 Clippy (-D warnings) and WASM isolation check"
+depends = ["terminal-deps"]
+env = { RUSTFLAGS = '--cfg getrandom_backend="custom"' }
+run = [
+  "cargo clippy -p canban-sync -p canban-web-app --target wasm32-unknown-unknown --locked -- -D warnings",
+  "cargo clippy -p canban-ui --no-default-features --features web-client --target wasm32-unknown-unknown --locked -- -D warnings",
+  "! cargo tree -p canban-web-app --target wasm32-unknown-unknown --locked | grep -q canban-bot-connector",
+]
+
 [tasks.check-ios]
 description = "Cross-compile canban-terminal and canban-ios for iOS device and simulator"
 depends = ["terminal-deps"]

@@ -1855,6 +1855,15 @@ fn scenario_cost_rank(sc: Scenario) -> u16 {
     }
 }
 
+fn lpt_schedule_key(entry: &ReplayEntry) -> (u16, usize) {
+    let ops_weight = if entry.scenario == Scenario::Chaos {
+        entry.ops
+    } else {
+        0
+    };
+    (scenario_cost_rank(entry.scenario), ops_weight)
+}
+
 fn run_corpus(
     file: PathBuf,
     jobs: usize,
@@ -1874,11 +1883,8 @@ fn run_corpus(
         .collect();
     if workers > 1 {
         indexed_entries.sort_by(|a, b| {
-            b.1.ops
-                .cmp(&a.1.ops)
-                .then_with(|| {
-                    scenario_cost_rank(b.1.scenario).cmp(&scenario_cost_rank(a.1.scenario))
-                })
+            lpt_schedule_key(&b.1)
+                .cmp(&lpt_schedule_key(&a.1))
                 .then_with(|| a.0.cmp(&b.0))
         });
     }
@@ -2293,12 +2299,14 @@ fn run_suite(
     let total = plan.len();
     let workers = jobs.max(1).min(total.max(1));
     let mut plan = plan;
-    if workers > 1 && report_scenario == "all" {
-        plan.sort_by(|a, b| {
-            scenario_cost_rank(b.scenario)
-                .cmp(&scenario_cost_rank(a.scenario))
-                .then_with(|| a.seed.cmp(&b.seed))
+    if workers > 1 {
+        let mut indexed: Vec<(usize, ReplayEntry)> = plan.into_iter().enumerate().collect();
+        indexed.sort_by(|a, b| {
+            lpt_schedule_key(&b.1)
+                .cmp(&lpt_schedule_key(&a.1))
+                .then_with(|| a.0.cmp(&b.0))
         });
+        plan = indexed.into_iter().map(|(_, entry)| entry).collect();
     }
     let plan_ref = Arc::new(plan);
     let next_idx = Arc::new(AtomicUsize::new(0));
