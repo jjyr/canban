@@ -20,7 +20,7 @@ use crate::{
     world::{SimWorldConfig, run_with_world},
 };
 use anyhow::{Context, Result, ensure};
-use canban_app_server::workflow_parallel::ReadOnlyPermissionGuard;
+use canban_app_server::review_runner::{PermissionGuardDecision, ReadOnlyPermissionGuard};
 use serde_json::json;
 
 const UNGUARDED_CYCLE_YAML: &str = r#"schema: 16
@@ -196,21 +196,26 @@ pub fn run(seed: u64) -> Result<u64> {
             "git -c core.pager=sh diff",
             "git --git-dir=/tmp/evil status",
             "find . -delete",
+            "fd -x rm {}",
             "rg --pre sh foo",
             "rg --pre=sh foo",
             "echo hi > out.txt",
             "bash -c 'echo hi'",
         ] {
-            let (allowed, _) = ReadOnlyPermissionGuard::evaluate_shell_command(bad);
             ensure!(
-                !allowed,
+                matches!(
+                    ReadOnlyPermissionGuard::evaluate_shell_command(bad),
+                    PermissionGuardDecision::Deny { .. }
+                ),
                 "ReadOnlyPermissionGuard must reject mutating/metachar command: {bad}"
             );
         }
         for good in ["git status", "git diff", "git log -n 5", "rg TODO"] {
-            let (allowed, _) = ReadOnlyPermissionGuard::evaluate_shell_command(good);
             ensure!(
-                allowed,
+                matches!(
+                    ReadOnlyPermissionGuard::evaluate_shell_command(good),
+                    PermissionGuardDecision::Allow
+                ),
                 "ReadOnlyPermissionGuard should allow read-only command: {good}"
             );
         }
@@ -320,25 +325,29 @@ pub fn run(seed: u64) -> Result<u64> {
         let acp = world
             .acp("remote-a")
             .context("remote-a SimAcpTransport missing")?;
-        let blocker_json = json!({
-            "verdict": "request_changes",
-            "summary": "Missing token expiry check",
-            "findings": [{
-                "path": "src/auth.rs",
-                "line": 42,
-                "end_line": 45,
-                "side": "RIGHT",
-                "severity": "blocker",
-                "body": "Validate token expiration before accepting request."
-            }]
-        })
-        .to_string();
-        let approve_json = json!({
-            "verdict": "approve",
-            "summary": "Looks good",
-            "findings": []
-        })
-        .to_string();
+        let blocker_json = format!(
+            "```json\n{}\n```",
+            json!({
+                "verdict": "request_changes",
+                "summary": "Missing token expiry check",
+                "findings": [{
+                    "path": "src/auth.rs",
+                    "start_line": 42,
+                    "end_line": 45,
+                    "side": "RIGHT",
+                    "severity": "blocker",
+                    "body": "Validate token expiration before accepting request."
+                }]
+            })
+        );
+        let approve_json = format!(
+            "```json\n{}\n```",
+            json!({
+                "verdict": "approve",
+                "summary": "Looks good",
+                "findings": []
+            })
+        );
 
         // Round 1
         acp.enqueue_turn(scripted_text("Implemented initial auth changes."));

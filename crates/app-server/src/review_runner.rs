@@ -1302,6 +1302,22 @@ impl AppServer {
         pump_task.abort();
         let _ = pump_task.await;
 
+        // Drain any buffered trailing `agent_message_chunk` events emitted right before
+        // `session_prompt` settled so fast turns never drop their final JSON block.
+        while let Some(ev) = session.try_next_event() {
+            if let AcpEvent::SessionUpdate(upd) = ev
+                && upd.update.get("sessionUpdate").and_then(Value::as_str)
+                    == Some("agent_message_chunk")
+                && let Some(text) = upd
+                    .update
+                    .get("content")
+                    .and_then(|c| c.get("text"))
+                    .and_then(Value::as_str)
+            {
+                assistant_text.lock().unwrap().push_str(text);
+            }
+        }
+
         if let Some(violation) = violation_err.lock().unwrap().take() {
             bail!("{violation}");
         }
