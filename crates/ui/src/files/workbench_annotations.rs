@@ -1078,6 +1078,7 @@ fn render_inline_saved_comment(
                                     .child(chrome_button(Icon::Close, delete_label, move |_| {
                                         st.pending_comments
                                             .update(|list| list.retain(|c| c.id != del_id));
+                                        sync_workbench_draft_to_server(ui);
                                     })),
                             ),
                     )
@@ -1412,8 +1413,17 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                 .gap_1()
                 .child(
                     label(move || {
-                        let n = st.pending_comments.with(Vec::len);
-                        format!("Notes ({n})")
+                        let (included, total) = st.pending_comments.with(|list| {
+                            (
+                                list.iter().filter(|c| c.is_included()).count(),
+                                list.len(),
+                            )
+                        });
+                        if included == total {
+                            format!("Notes ({included})")
+                        } else {
+                            format!("Notes ({included}/{total})")
+                        }
                     })
                     .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
@@ -1473,6 +1483,19 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                     let mut col = view().w_full().min_w(px(0.)).flex_col();
                     for (idx, item) in list.into_iter().enumerate() {
                         let is_editing = active_edit.as_deref() == Some(item.id.as_str());
+                        let is_included = item.is_included();
+                        let is_reviewer = item.origin
+                            == canban_types::ReviewCommentOrigin::Reviewer
+                            || (item.author.is_some() && !item.edited_by_user);
+                        let (tone, bar_color, row_bg) = if !is_included {
+                            (Tone::Neutral, BORDER_SUBTLE, INSET)
+                        } else if item.severity == Some(canban_types::ReviewSeverity::Blocker) {
+                            (Tone::Danger, DANGER, DANGER_FILL)
+                        } else if item.severity == Some(canban_types::ReviewSeverity::Nit) {
+                            (Tone::Attention, ATTENTION, INSET)
+                        } else {
+                            (Tone::Info, ACCENT, BACKGROUND)
+                        };
                         let tag_txt = item.source.label();
                         let tag_color = match item.source {
                             AnnotationSource::Diff => ACCENT,
@@ -1490,6 +1513,7 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                         let loc_txt = format!("{}{file_note}{side_note}", item.location_display());
 
                         let jump_item = item.clone();
+                        let toggle_id = item.id.clone();
                         let edit_item_id = item.id.clone();
                         let edit_item_body = item.body.clone();
                         let discard_id = item.id.clone();
@@ -1502,6 +1526,44 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                             .unwrap_or("")
                             .to_owned();
                         let body_txt = item.body.clone();
+                        let author_txt = if is_reviewer {
+                            let base = item.author.as_deref().unwrap_or("Reviewer");
+                            if item.edited_by_user {
+                                format!("{base} · Edited")
+                            } else {
+                                base.to_owned()
+                            }
+                        } else {
+                            "You".to_owned()
+                        };
+
+                        let mut meta_row = view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5();
+                        if let Some(sev) = item.severity {
+                            let (sev_txt, sev_fg) = match sev {
+                                canban_types::ReviewSeverity::Blocker => ("Blocker", DANGER),
+                                canban_types::ReviewSeverity::Nit => ("Nit", MUTED),
+                            };
+                            meta_row = meta_row.child(
+                                label(sev_txt)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(sev_fg)
+                                    .flex_shrink_0(),
+                            );
+                        }
+                        meta_row = meta_row.child(
+                            label(author_txt)
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if is_included { MUTED } else { BORDER_SUBTLE })
+                                .truncate()
+                                .min_w(px(0.)),
+                        );
 
                         let mut row_body = view()
                             .flex_1()
@@ -1526,6 +1588,49 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                                             .items_center()
                                             .gap_1()
                                             .overflow_hidden()
+                                            .child(
+                                                press_target()
+                                                    .w(px(15.))
+                                                    .h(px(15.))
+                                                    .rounded(px(RADIUS_SM))
+                                                    .bg(if is_included {
+                                                        SELECTED
+                                                    } else {
+                                                        INSET
+                                                    })
+                                                    .hover(|s| s.bg(CARD_HOVER))
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .flex_shrink_0()
+                                                    .accessibility_label(if is_included {
+                                                        format!("Exclude note {} from Send", idx + 1)
+                                                    } else {
+                                                        format!("Include note {} in Send", idx + 1)
+                                                    })
+                                                    .on_press(move || {
+                                                        let tid = toggle_id.clone();
+                                                        st.pending_comments.update(|items| {
+                                                            if let Some(c) = items
+                                                                .iter_mut()
+                                                                .find(|x| x.id == tid)
+                                                            {
+                                                                c.status = if c.status.is_included()
+                                                                {
+                                                                    canban_types::ReviewCommentStatus::Dismissed
+                                                                } else {
+                                                                    canban_types::ReviewCommentStatus::Active
+                                                                };
+                                                            }
+                                                        });
+                                                        sync_workbench_draft_to_server(ui);
+                                                    })
+                                                    .children(is_included.then(|| {
+                                                        icon_tinted(Icon::Check, bar_color)
+                                                            .w(px(10.))
+                                                            .h(px(10.))
+                                                    })),
+                                            )
                                             .child(
                                                 text(tag_txt)
                                                     .font_family(MONO_FONT)
@@ -1634,6 +1739,7 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                                                                     .try_set(false);
                                                             }
                                                         });
+                                                        sync_workbench_draft_to_server(ui);
                                                     })
                                                     .child(
                                                         icon_tinted(Icon::Close, MUTED)
@@ -1642,7 +1748,8 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                                                     ),
                                             ),
                                     ),
-                            );
+                            )
+                            .child(meta_row);
 
                         if !snippet_first.is_empty() {
                             row_body = row_body.child(
@@ -1699,6 +1806,7 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                                                 }
                                             });
                                         });
+                                        sync_workbench_draft_to_server(ui);
                                     },
                                 );
                                 on_key_with(
@@ -1799,6 +1907,7 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                                                         }
                                                     });
                                                 });
+                                                sync_workbench_draft_to_server(ui);
                                             })
                                             .accessibility_label("Save edited note")
                                             .disabled(move || {
@@ -1815,13 +1924,16 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                             );
                         }
 
-                        col = col.child(
-                            accent_rail_row(Tone::Info)
-                                .rail_color(ACCENT)
-                                .border_color(BORDER)
-                                .padding(0.0, 0.0)
-                                .child(row_body),
-                        );
+                        let mut rail_row = accent_rail_row(tone)
+                            .rail_color(bar_color)
+                            .bg(row_bg)
+                            .border_color(BORDER)
+                            .padding(0.0, 0.0)
+                            .child(row_body);
+                        if !is_included {
+                            rail_row = rail_row.opacity(0.45);
+                        }
+                        col = col.child(rail_row);
                     }
                     col.into_element()
                 })),

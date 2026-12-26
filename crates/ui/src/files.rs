@@ -3155,6 +3155,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                 let editor_viewport_w = signal(0.0_f32);
                 let editor_gutter_w = signal(54.0_f32);
                 let plus_hovered = signal(false);
+                let shift_held = signal(false);
 
                 let move_ed = editor;
                 let scroll_ed = editor;
@@ -3262,7 +3263,11 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                             let _ = editor_gutter_w.try_set(gw);
                         }
                     })
+                    .on_press_down(move |ev: &PressEvent| {
+                        shift_held.set(ev.modifiers.shift);
+                    })
                     .on_mouse_move(move |ev: &MouseEvent| {
+                        shift_held.set(ev.modifiers.shift);
                         let y = ev.position.y.0;
                         last_mouse_y.set(Some(y));
                         let (hit, gw_opt) = move_ed
@@ -3298,11 +3303,13 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                     })
                     .on_mouse_leave(move |_: &MouseEvent| {
                         last_mouse_y.set(None);
+                        shift_held.set(false);
                         if drag_anchor_line.get_untracked().is_none() {
                             hovered_gutter.set(None);
                         }
                     })
-                    .on_mouse_up(move |_: &MouseEvent| {
+                    .on_mouse_up(move |ev: &MouseEvent| {
+                        shift_held.set(ev.modifiers.shift);
                         if let Some(anchor) = drag_anchor_line.get_untracked() {
                             let cur = drag_current_line.get_untracked().unwrap_or(anchor);
                             drag_anchor_line.set(None);
@@ -3378,7 +3385,7 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
                                     &ln_key,
                                     &ln_doc,
                                     line_0.saturating_add(1),
-                                    false,
+                                    shift_held.get_untracked(),
                                 );
                             })
                             .on_scroll(move |_: &nsh_base::editor::EditorEvent| {

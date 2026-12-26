@@ -483,6 +483,12 @@ fn card_host_project_untracked(ui: Ui, card_id: &str) -> Option<(String, String)
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn current_draft_scope(ui: Ui) -> model::ReviewDraftScope {
     let st = ui.review_state;
+    if st.compact.get_untracked() {
+        let checkout = crate::files::sidebar::resolve_workbench_checkout_untracked(ui);
+        return ui.snapshot.with_untracked(|s| {
+            crate::files::workbench_annotations::resolve_workbench_draft_scope(s, checkout.as_ref())
+        });
+    }
     if let Some(repository) = st.repository.get_untracked() {
         return model::ReviewDraftScope::Checkout {
             host: repository.host_id,

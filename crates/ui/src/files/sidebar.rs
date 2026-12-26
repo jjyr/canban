@@ -618,6 +618,7 @@ pub fn workbench_panel(ui: Ui) -> impl IntoElement {
     // across both `Diff` and `Files` tabs so switching worktrees/projects isolates notes cleanly.
     effect(move || {
         let checkout = active_checkout.get();
+        let _ = ui.index.get();
         super::workbench_annotations::sync_workbench_draft_scope(ui, checkout.as_ref());
     });
 
@@ -1929,7 +1930,7 @@ pub(super) fn resolve_workbench_checkout(ui: Ui) -> Option<WorkbenchCheckoutTarg
     resolve_workbench_checkout_inner(ui, SignalTrack::Tracked)
 }
 
-pub(super) fn resolve_workbench_checkout_untracked(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
+pub(crate) fn resolve_workbench_checkout_untracked(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
     resolve_workbench_checkout_inner(ui, SignalTrack::Untracked)
 }
 

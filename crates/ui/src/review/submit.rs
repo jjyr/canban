@@ -131,7 +131,7 @@ pub fn open_submit_panel(ui: Ui) {
     let is_pr = st.mode.get_untracked() == "github_pr" || st.pr_target.get_untracked().is_some();
     let has_agent_drafts = st
         .pending_comments
-        .with_untracked(|list| list.iter().any(|c| c.author.is_some()))
+        .with_untracked(|list| list.iter().any(|c| c.is_included() && c.author.is_some()))
         || st.draft_anchor_sha.with_untracked(Option::is_some);
     let cur_action = st.submit_action.get_untracked();
     if is_pr && has_agent_drafts && st.mode.get_untracked() == "github_pr" {
@@ -201,9 +201,13 @@ fn render_full_bottom_bar(ui: Ui) -> impl IntoElement {
                         .child(dynamic(move || {
                             let (total, agent_count) = st.pending_comments.with(|list| {
                                 (
-                                    list.len(),
+                                    list.iter().filter(|c| c.is_included()).count(),
                                     list.iter()
-                                        .filter(|c| c.author.is_some() && !c.edited_by_user)
+                                        .filter(|c| {
+                                            c.is_included()
+                                                && c.author.is_some()
+                                                && !c.edited_by_user
+                                        })
                                         .count(),
                                 )
                             });
@@ -266,7 +270,9 @@ fn render_full_bottom_bar(ui: Ui) -> impl IntoElement {
                         }))
                         .child(compact_action(
                             move || {
-                                let n = st.pending_comments.with(Vec::len);
+                                let n = st.pending_comments.with(|list| {
+                                    list.iter().filter(|c| c.is_included()).count()
+                                });
                                 let is_pr = st.mode.get() == "github_pr" || st.pr_target.with(Option::is_some);
                                 if st.submit_open.get() {
                                     "Hide Review Panel ▾".into()
@@ -752,6 +758,41 @@ fn profile_picker(ui: Ui, selected: Signal<String>) -> impl IntoElement {
     })
 }
 
+pub fn build_send_agent_inline_comments(
+    pending: &[super::model::PendingInlineComment],
+) -> Vec<serde_json::Value> {
+    pending
+        .iter()
+        .filter(|c| c.is_included())
+        .map(|c| {
+            json!({
+                "path": c.path,
+                "line": c.line.max(1),
+                "side": c.side,
+                "snippet": c.snippet,
+                "body": if c.section.is_empty() { c.body.clone() } else { format!("[{}]\n{}", c.section, c.body) },
+            })
+        })
+        .collect()
+}
+
+pub fn build_github_review_comments(
+    pending: &[super::model::PendingInlineComment],
+) -> Vec<serde_json::Value> {
+    pending
+        .iter()
+        .filter(|c| c.is_included())
+        .map(|c| {
+            json!({
+                "path": c.path,
+                "line": c.line.max(1),
+                "side": c.side,
+                "body": if c.section.is_empty() { c.body.clone() } else { format!("[{}]\n{}", c.section, c.body) },
+            })
+        })
+        .collect()
+}
+
 fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
     let st = ui.review_state;
     let btn_label = move || {
@@ -785,18 +826,7 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
         let action_kind = st.submit_action.get_untracked();
         let summary = st.submit_summary.get_untracked();
         let pending = st.pending_comments.get_untracked();
-        let inline_json: Vec<serde_json::Value> = pending
-            .iter()
-            .map(|c| {
-                json!({
-                    "path": c.path,
-                    "line": c.line.max(1),
-                    "side": c.side,
-                    "snippet": c.snippet,
-                    "body": if c.section.is_empty() { c.body.clone() } else { format!("[{}]\n{}", c.section, c.body) },
-                })
-            })
-            .collect();
+        let inline_json = build_send_agent_inline_comments(&pending);
 
         if !ui.has_rpc_dispatcher() {
             // Gallery mode: simulate clean completion with toast feedback.
@@ -821,17 +851,7 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
                 .as_str()
                 .unwrap_or("")
                 .to_owned();
-            let gh_comments: Vec<serde_json::Value> = pending
-                .iter()
-                .map(|c| {
-                    json!({
-                        "path": c.path,
-                        "line": c.line.max(1),
-                        "side": c.side,
-                        "body": if c.section.is_empty() { c.body.clone() } else { format!("[{}]\n{}", c.section, c.body) },
-                    })
-                })
-                .collect();
+            let gh_comments = build_github_review_comments(&pending);
             let r = GitHubReference {
                 repository: repo,
                 kind: "pr".into(),
@@ -962,13 +982,16 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
         });
     })
     .disabled(move || {
+        let has_included = st
+            .pending_comments
+            .with(|c| c.iter().any(|item| item.is_included()));
         let stale_draft = st.submit_action.get() == "github_review"
             && !st.draft_drift_dismissed.get()
-            && st.pending_comments.with(|c| !c.is_empty())
+            && has_included
             && st.draft_anchor_sha.get().is_some_and(|anchor| {
-                let live = st.compare_data.with(|d| {
-                    d["compare_sha"].as_str().unwrap_or("").to_owned()
-                });
+                let live = st
+                    .compare_data
+                    .with(|d| d["compare_sha"].as_str().unwrap_or("").to_owned());
                 !anchor.is_empty() && !live.is_empty() && anchor != live
             });
         stale_draft
@@ -976,11 +999,11 @@ fn submit_primary_button(ui: Ui, pr_info: Option<Value>) -> impl IntoElement {
             || ui.is_method_pending("github.remote.review")
             || (st.submit_action.get() != "github_review"
                 && st.submit_summary.with(|s| s.trim().is_empty())
-                && st.pending_comments.with(Vec::is_empty))
+                && !has_included)
             || (st.submit_action.get() == "github_review"
                 && st.submit_gh_event.get() == "COMMENT"
                 && st.submit_summary.with(|s| s.trim().is_empty())
-                && st.pending_comments.with(Vec::is_empty))
+                && !has_included)
             || (st.submit_action.get() == "github_review"
                 && st.submit_gh_event.get() == "REQUEST_CHANGES"
                 && st.submit_summary.with(|s| s.trim().is_empty()))

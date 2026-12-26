@@ -1338,6 +1338,93 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
             )
     };
 
+    let ask_reviewer_state = computed(move || {
+        let card_id = match st.active_draft_scope.get() {
+            Some(super::model::ReviewDraftScope::Card { card_id, .. }) => card_id,
+            _ => return None,
+        };
+        ui.snapshot.with(|s| {
+            let card = s.cards.iter().find(|c| c.id == card_id)?;
+            let active = super::active_review_run(s, &card_id);
+            if active.is_none() && (!card.active() || card.resolved()) {
+                return None;
+            }
+            let (author, started) = active.unwrap_or_else(|| (String::new(), None));
+            Some((
+                card_id,
+                started.is_some() || !author.is_empty(),
+                author,
+                started,
+            ))
+        })
+    });
+
+    let ask_reviewer_btn = dynamic(move || {
+        let Some((card_id, is_reviewing, author_lbl, started_at)) = ask_reviewer_state.get() else {
+            return view().into_element();
+        };
+        let cid_quick = card_id.clone();
+        let cid_menu = card_id.clone();
+        let cid_cancel = card_id.clone();
+        let default_pref = super::resolved_default_reviewer_target(ui, Some(&card_id));
+        let default_label = super::reviewer_target_display_label(ui, &default_pref);
+        let tip = format!("Ask Reviewer ({default_label})");
+        split_action_button("Reviewer", Variant::Secondary, move |_| {
+            super::ask_reviewer(ui, &cid_quick, None, None);
+        })
+        .compact()
+        .height(22.)
+        .radius(RADIUS_SM)
+        .bg(INSET)
+        .icon(Icon::Eye)
+        .icon_color(ACCENT)
+        .primary_a11y(tip.clone())
+        .primary_tooltip(move || tip.clone().into(), Placement::Bottom)
+        .dynamic_label(move || {
+            if ui.is_method_pending("review.ask") {
+                "Starting…".into()
+            } else {
+                "Reviewer".into()
+            }
+        })
+        .dynamic_running(
+            move || {
+                let elapsed = started_at
+                    .map(|t| {
+                        crate::components::activity::compact_duration(
+                            ui.runtime_clock.get().saturating_sub(t),
+                        )
+                    })
+                    .unwrap_or_default();
+                if elapsed.is_empty() {
+                    if author_lbl.trim().is_empty() {
+                        "Reviewing".into()
+                    } else {
+                        author_lbl.clone().into()
+                    }
+                } else {
+                    elapsed.into()
+                }
+            },
+            move || is_reviewing,
+        )
+        .running_live_dot()
+        .disabled(move || ui.is_method_pending("review.ask"))
+        .on_cancel("Cancel Ask Reviewer", move |_| {
+            super::cancel_ask_reviewer(ui, &cid_cancel, None);
+        })
+        .chevron_icon()
+        .menu("Choose reviewer", move |_| {
+            let items = build_reviewer_menu_items(ui, &cid_menu);
+            if !items.is_empty() {
+                ui.spawn(async move {
+                    let _ = nsh_core::element::desktop::popup_menu(items).await;
+                });
+            }
+        })
+        .into_element()
+    });
+
     let fold_all_btn = dynamic(move || {
         let collapsed = all_collapsed.get();
         let has_files = file_count.get() > 0;
@@ -1381,6 +1468,7 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
                 .left(branch_btn)
                 .left(commits_btn)
                 .left(compare_btn)
+                .right(ask_reviewer_btn)
                 .right(files_btn)
                 .right(fold_all_btn)
                 .right(render_refresh_with_density(ui, LayoutDensity::Compact)),
@@ -1628,6 +1716,85 @@ struct ActiveDeliveryModel {
     merge_remote_pr: Option<(String, bool)>,
     active_review: Option<(String, Option<u64>)>,
     default_prof: String,
+}
+
+fn build_reviewer_menu_items(ui: Ui, card_id: &str) -> Vec<nsh_core::element::desktop::MenuItem> {
+    let task_running = ui.snapshot.with_untracked(|s| {
+        s.terminals.iter().any(|t| {
+            t.agent
+                .as_ref()
+                .is_some_and(|a| a.card_id == card_id && !a.finished() && !a.agent_stopped())
+        })
+    });
+    let task_rt = ui.snapshot.with_untracked(|s| {
+        s.terminals.iter().rev().find_map(|t| {
+            t.agent
+                .as_ref()
+                .filter(|a| a.card_id == card_id)
+                .map(|a| a.profile.id.clone())
+        })
+    });
+    let mut items: Vec<nsh_core::element::desktop::MenuItem> = Vec::new();
+    let bots = ui.bots.get_untracked();
+    let enabled_bots: Vec<_> = bots.into_iter().filter(|b| b.enabled).collect();
+    if !enabled_bots.is_empty() {
+        for b in enabled_bots {
+            let cid_b = card_id.to_owned();
+            let is_codex = b.acp_agent.eq_ignore_ascii_case("codex");
+            let blocked = task_running && !is_codex;
+            let title = if let Some(ref m) = b.model {
+                format!("@{} · {m}", b.slug)
+            } else {
+                format!("@{}", b.slug)
+            };
+            let pref = canban_types::ReviewerTargetPref {
+                kind: "bot".to_owned(),
+                id: b.id.clone(),
+                model: None,
+                reasoning_effort: None,
+            };
+            let mut item = nsh_core::element::desktop::MenuItem::new(title).on_select(move || {
+                super::ask_reviewer(ui, &cid_b, Some(pref.clone()), None);
+            });
+            if blocked {
+                item = item.disabled(true);
+            }
+            items.push(item);
+        }
+        items.push(nsh_core::element::desktop::MenuItem::separator());
+    }
+    let runtimes: Vec<String> = ui.runtimes.with_untracked(|profiles| {
+        profiles
+            .iter()
+            .filter(|r| r.enabled && !r.is_identity())
+            .map(|r| r.id.clone())
+            .collect()
+    });
+    for rt_id in runtimes {
+        let cid_r = card_id.to_owned();
+        let is_codex = rt_id.eq_ignore_ascii_case("codex");
+        let blocked = task_running && !is_codex;
+        let disp = crate::sessions::runtime_display_label(&rt_id);
+        let title = if task_rt.as_deref() == Some(rt_id.as_str()) {
+            format!("{disp} · Task")
+        } else {
+            disp
+        };
+        let pref = canban_types::ReviewerTargetPref {
+            kind: "runtime".to_owned(),
+            id: rt_id,
+            model: None,
+            reasoning_effort: None,
+        };
+        let mut item = nsh_core::element::desktop::MenuItem::new(title).on_select(move || {
+            super::ask_reviewer(ui, &cid_r, Some(pref.clone()), None);
+        });
+        if blocked {
+            item = item.disabled(true);
+        }
+        items.push(item);
+    }
+    items
 }
 
 pub fn render_card_delivery_banner(ui: Ui) -> impl IntoElement {
@@ -1897,21 +2064,6 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
         let default_pref = super::resolved_default_reviewer_target(ui, Some(&c.id));
         let default_label = super::reviewer_target_display_label(ui, &default_pref);
         let default_label_dyn = default_label.clone();
-        let task_running = ui.snapshot.with_untracked(|s| {
-            s.terminals.iter().any(|t| {
-                t.agent
-                    .as_ref()
-                    .is_some_and(|a| a.card_id == c.id && !a.finished() && !a.agent_stopped())
-            })
-        });
-        let task_rt = ui.snapshot.with_untracked(|s| {
-            s.terminals.iter().rev().find_map(|t| {
-                t.agent
-                    .as_ref()
-                    .filter(|a| a.card_id == c.id)
-                    .map(|a| a.profile.id.clone())
-            })
-        });
         right_controls = right_controls.child(
             split_action_button("Ask Reviewer", Variant::Secondary, move |_| {
                 super::ask_reviewer(ui, &cid_quick, None, None);
@@ -1957,68 +2109,7 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
             })
             .chevron_icon()
             .menu("Choose reviewer", move |_| {
-                let mut items: Vec<nsh_core::element::desktop::MenuItem> = Vec::new();
-                let bots = ui.bots.get_untracked();
-                let enabled_bots: Vec<_> = bots.into_iter().filter(|b| b.enabled).collect();
-                if !enabled_bots.is_empty() {
-                    for b in enabled_bots {
-                        let cid_b = cid_menu.clone();
-                        let is_codex = b.acp_agent.eq_ignore_ascii_case("codex");
-                        let blocked = task_running && !is_codex;
-                        let title = if let Some(ref m) = b.model {
-                            format!("@{} · {m}", b.slug)
-                        } else {
-                            format!("@{}", b.slug)
-                        };
-                        let pref = canban_types::ReviewerTargetPref {
-                            kind: "bot".to_owned(),
-                            id: b.id.clone(),
-                            model: None,
-                            reasoning_effort: None,
-                        };
-                        let mut item =
-                            nsh_core::element::desktop::MenuItem::new(title).on_select(move || {
-                                super::ask_reviewer(ui, &cid_b, Some(pref.clone()), None);
-                            });
-                        if blocked {
-                            item = item.disabled(true);
-                        }
-                        items.push(item);
-                    }
-                    items.push(nsh_core::element::desktop::MenuItem::separator());
-                }
-                let runtimes: Vec<String> = ui.runtimes.with_untracked(|profiles| {
-                    profiles
-                        .iter()
-                        .filter(|r| r.enabled && !r.is_identity())
-                        .map(|r| r.id.clone())
-                        .collect()
-                });
-                for rt_id in runtimes {
-                    let cid_r = cid_menu.clone();
-                    let is_codex = rt_id.eq_ignore_ascii_case("codex");
-                    let blocked = task_running && !is_codex;
-                    let disp = crate::sessions::runtime_display_label(&rt_id);
-                    let title = if task_rt.as_deref() == Some(rt_id.as_str()) {
-                        format!("{disp} · Task")
-                    } else {
-                        disp
-                    };
-                    let pref = canban_types::ReviewerTargetPref {
-                        kind: "runtime".to_owned(),
-                        id: rt_id,
-                        model: None,
-                        reasoning_effort: None,
-                    };
-                    let mut item =
-                        nsh_core::element::desktop::MenuItem::new(title).on_select(move || {
-                            super::ask_reviewer(ui, &cid_r, Some(pref.clone()), None);
-                        });
-                    if blocked {
-                        item = item.disabled(true);
-                    }
-                    items.push(item);
-                }
+                let items = build_reviewer_menu_items(ui, &cid_menu);
                 if !items.is_empty() {
                     ui.spawn(async move {
                         let _ = nsh_core::element::desktop::popup_menu(items).await;

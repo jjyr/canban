@@ -424,6 +424,22 @@ fn run_scenario(world: &mut SimWorld, seed: u64) -> Result<()> {
         !send_body.contains("borrowing"),
         "Dismissed finding body must NOT appear in Send to Task payload"
     );
+    let pending_ui =
+        canban_ui::review::model::ReviewDraftSnapshot::from_server_draft(&updated_draft)
+            .pending_comments;
+    let send_agent_payload =
+        canban_ui::review::submit::build_send_agent_inline_comments(&pending_ui);
+    let gh_review_payload = canban_ui::review::submit::build_github_review_comments(&pending_ui);
+    ensure!(
+        send_agent_payload.len() == included.len()
+            && !json!(send_agent_payload).to_string().contains("borrowing"),
+        "review.send_agent payload must exclude Dismissed comments: {send_agent_payload:?}"
+    );
+    ensure!(
+        gh_review_payload.len() == included.len()
+            && !json!(gh_review_payload).to_string().contains("borrowing"),
+        "github.remote.review payload must exclude Dismissed comments: {gh_review_payload:?}"
+    );
     acp.enqueue_turn(SimAcpScriptedTurn {
         updates: vec![text_chunk("Acknowledged review findings.".to_owned())],
         ..SimAcpScriptedTurn::default()

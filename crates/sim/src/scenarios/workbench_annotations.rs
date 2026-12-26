@@ -2981,6 +2981,178 @@ pub fn run(seed: u64) -> Result<u64> {
             "wide (>=780px) Compact commits panel must render as 220px left column beside Diff: panel={wide_panel_rect:?}, diff={wide_diff_rect:?}"
         );
 
+        // =====================================================================
+        // PART 17 — Card Worktree Workbench Parity: Notes Drawer `[✓]` Toggle,
+        //           Severity/Author, Edit/Delete Server Sync (`review.draft.set`),
+        //           and Compact Top Bar `Ask Reviewer`
+        // =====================================================================
+        let mut card_wb_ui = WorkbenchSession::new_with_options(
+            world,
+            seed.wrapping_add(303),
+            world.now_ms(),
+            pid_a.clone(),
+            conv_1_tid.clone(),
+            "diff",
+            WB_WIDTH,
+        )?;
+        card_wb_ui.act({
+            let pid_card = pid_a.clone();
+            let wt_dir = wt_path.clone();
+            let cid_card = draft_card_id.clone();
+            move |u| {
+                u.snapshot.update(|s| {
+                    if let Some(c) = s.cards.iter_mut().find(|c| c.id == cid_card) {
+                        c.worktree = Some(wt_dir.clone());
+                        c.branch = Some("feat/notes-wt".into());
+                    }
+                });
+                files::sidebar::open_worktree_tab(
+                    u,
+                    WorkbenchWorktreeTarget {
+                        project_id: pid_card,
+                        worktree_path: wt_dir,
+                        branch: "feat/notes-wt".into(),
+                    },
+                    WorkbenchTab::Diff,
+                );
+            }
+        })?;
+        let _ = card_wb_ui.drain_rpcs(world)?;
+        card_wb_ui.act(move |u| {
+            let st = files::workbench_review_state(u);
+            st.pending_comments.set(vec![
+                PendingInlineComment {
+                    id: "rev-blocker-1".into(),
+                    path: "src/lib.rs".into(),
+                    line: 10,
+                    end_line: None,
+                    side: "RIGHT".into(),
+                    source: AnnotationSource::Diff,
+                    section: String::new(),
+                    snippet: "unsafe_call();".into(),
+                    body: "Guard against null deref".into(),
+                    author: Some("Security Reviewer".into()),
+                    origin: canban_types::ReviewCommentOrigin::Reviewer,
+                    severity: Some(canban_types::ReviewSeverity::Blocker),
+                    status: canban_types::ReviewCommentStatus::Active,
+                    edited_by_user: false,
+                    reviewer_id: Some("bot:security-reviewer".into()),
+                    ..Default::default()
+                },
+                PendingInlineComment {
+                    id: "human-note-2".into(),
+                    path: "src/lib.rs".into(),
+                    line: 22,
+                    end_line: None,
+                    side: "RIGHT".into(),
+                    source: AnnotationSource::File,
+                    section: String::new(),
+                    snippet: "let x = 1;".into(),
+                    body: "Initial human note".into(),
+                    author: None,
+                    origin: canban_types::ReviewCommentOrigin::Human,
+                    severity: None,
+                    status: canban_types::ReviewCommentStatus::Active,
+                    edited_by_user: false,
+                    reviewer_id: None,
+                    ..Default::default()
+                },
+            ]);
+        })?;
+        let _ = card_wb_ui.drain_rpcs(world)?;
+
+        let active_scope_now = card_wb_ui.read(|u| {
+            files::workbench_review_state(u)
+                .active_draft_scope
+                .get_untracked()
+        })?;
+        ensure!(
+            matches!(active_scope_now, Some(ReviewDraftScope::Card { ref card_id, .. }) if card_id == &draft_card_id),
+            "Card worktree must resolve ReviewDraftScope::Card({draft_card_id}), got: {active_scope_now:?}"
+        );
+
+        // Right Workbench Diff on Card worktree exposes Ask Reviewer split button.
+        ensure!(
+            card_wb_ui.mounted.visible_text("Reviewer"),
+            "Right Workbench Diff on Card worktree must render compact Ask Reviewer button"
+        );
+
+        // Open Notes Drawer -> verify count parity, Blocker badge, and author label.
+        card_wb_ui.press_label("Toggle notes drawer")?;
+        ensure!(
+            card_wb_ui.mounted.visible_text("Notes (2)")
+                && card_wb_ui.mounted.visible_text("Blocker")
+                && card_wb_ui.mounted.visible_text("Security Reviewer"),
+            "Notes Drawer must show 'Notes (2)', 'Blocker', and 'Security Reviewer'"
+        );
+
+        // Toggle `[✓]` on note 1 -> header becomes `Notes (1/2)`, bottom bar becomes `1 note ▾`,
+        // and `review.draft.set` syncs Dismissed status to server.
+        card_wb_ui.clear_rpc_history();
+        card_wb_ui.press_label("Exclude note 1 from Send")?;
+        let toggle_rpcs = card_wb_ui.drain_rpcs(world)?;
+        ensure!(
+            toggle_rpcs.iter().any(|m| m == "review.draft.set"),
+            "Toggling [✓] in Notes Drawer must sync review.draft.set, saw: {toggle_rpcs:?}"
+        );
+        ensure!(
+            card_wb_ui.mounted.visible_text("Notes (1/2)")
+                && card_wb_ui.mounted.visible_text("1 note ▾"),
+            "Dismissing 1 of 2 notes must align Notes Drawer ('Notes (1/2)') with bottom bar ('1 note ▾')"
+        );
+
+        // Edit note 2 in Notes Drawer -> Save must sync `review.draft.set` with updated body.
+        card_wb_ui.clear_rpc_history();
+        card_wb_ui.press_label("Edit note 2")?;
+        card_wb_ui.set_editor_text("Edit note comment", "Edited human note synced")?;
+        card_wb_ui.press_label("Save edited note")?;
+        let edit_rpcs = card_wb_ui.drain_rpcs(world)?;
+        ensure!(
+            edit_rpcs.iter().any(|m| m == "review.draft.set"),
+            "Saving edited note in Notes Drawer must sync review.draft.set, saw: {edit_rpcs:?}"
+        );
+        let draft_after_edit = world
+            .server("local")
+            .context("missing local server")?
+            .snapshot()?
+            .review_drafts
+            .into_iter()
+            .find(|d| d.card_id == draft_card_id)
+            .context("missing review draft after Notes Drawer edit")?;
+        ensure!(
+            draft_after_edit
+                .comments
+                .iter()
+                .any(|c| c.id == "human-note-2" && c.body.contains("Edited human note synced")),
+            "Server review-draft must reflect edited note body: {:?}",
+            draft_after_edit.comments
+        );
+
+        // Discard note 2 in Notes Drawer -> must sync `review.draft.set` with only 1 note remaining.
+        card_wb_ui.clear_rpc_history();
+        card_wb_ui.press_label("Discard note 2")?;
+        let del_rpcs = card_wb_ui.drain_rpcs(world)?;
+        ensure!(
+            del_rpcs.iter().any(|m| m == "review.draft.set"),
+            "Discarding note in Notes Drawer must sync review.draft.set, saw: {del_rpcs:?}"
+        );
+        let draft_after_del = world
+            .server("local")
+            .context("missing local server")?
+            .snapshot()?
+            .review_drafts
+            .into_iter()
+            .find(|d| d.card_id == draft_card_id)
+            .context("missing review draft after Notes Drawer delete")?;
+        ensure!(
+            draft_after_del.comments.len() == 1
+                && draft_after_del.comments[0].id == "rev-blocker-1"
+                && draft_after_del.comments[0].status
+                    == canban_types::ReviewCommentStatus::Dismissed,
+            "Server review-draft must reflect deleted note & dismissed status: {:?}",
+            draft_after_del.comments
+        );
+
         // Final quiesce, oracle verification, and zero-OS-spawn check.
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;
