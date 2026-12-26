@@ -110,6 +110,8 @@ pub fn classify_remote_mutation(method: &str, params: &Value) -> QueueDecision {
         "chat.thread.update" => QueueDecision::Queue(MutationKind::ChatThreadUpdate),
         "chat.thread.delete" => QueueDecision::Queue(MutationKind::ChatThreadDelete),
         "action.resolve" => QueueDecision::Queue(MutationKind::ActionResolve),
+        "review.draft.set" => QueueDecision::Queue(MutationKind::ReviewDraftSet),
+        "review.draft.clear" => QueueDecision::Queue(MutationKind::ReviewDraftClear),
         _ => QueueDecision::NotQueueable,
     }
 }

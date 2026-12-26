@@ -629,20 +629,34 @@ impl CommittedWrites {
                     self.record_terminal_hint(hint);
                 }
             }
-            "review.draft.set" => {
+            "review.draft.set" | "review.draft.merge_findings" => {
                 if let Ok(draft) = serde_json::from_value::<ReviewDraft>(reply["draft"].clone()) {
-                    let ts = draft.updated_at;
+                    let ver = draft.revision.max(draft.updated_at);
                     self.review_drafts
-                        .insert(draft.card_id.clone(), (Some(draft), ts));
+                        .insert(draft.card_id.clone(), (Some(draft), ver));
+                } else if reply["cleared"] == true
+                    && let Some(card_id) = reply["card_id"].as_str()
+                {
+                    let ver = reply["revision"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .max(reply["cleared_at"].as_u64().unwrap_or(u64::MAX));
+                    self.review_drafts.insert(card_id.to_owned(), (None, ver));
                 }
             }
             "review.draft.clear" => {
-                if reply["cleared"] == true
+                if let Ok(draft) = serde_json::from_value::<ReviewDraft>(reply["draft"].clone()) {
+                    let ver = draft.revision.max(draft.updated_at);
+                    self.review_drafts
+                        .insert(draft.card_id.clone(), (Some(draft), ver));
+                } else if reply["cleared"] == true
                     && let Some(card_id) = reply["card_id"].as_str()
                 {
-                    let cleared_at = reply["cleared_at"].as_u64().unwrap_or(u64::MAX);
-                    self.review_drafts
-                        .insert(card_id.to_owned(), (None, cleared_at));
+                    let ver = reply["revision"]
+                        .as_u64()
+                        .unwrap_or(0)
+                        .max(reply["cleared_at"].as_u64().unwrap_or(u64::MAX));
+                    self.review_drafts.insert(card_id.to_owned(), (None, ver));
                 }
             }
             "configuration.open" => {
@@ -1053,7 +1067,7 @@ impl CommittedWrites {
                 snapshot.schedule_states.push(st.clone());
             }
         }
-        for (card_id, (draft_opt, ts)) in &self.review_drafts {
+        for (card_id, (draft_opt, ver)) in &self.review_drafts {
             match draft_opt {
                 Some(draft) => {
                     if let Some(existing) = snapshot
@@ -1061,7 +1075,10 @@ impl CommittedWrites {
                         .iter_mut()
                         .find(|d| d.card_id == draft.card_id)
                     {
-                        if existing.updated_at < draft.updated_at {
+                        if existing.revision < draft.revision
+                            || (existing.revision == draft.revision
+                                && existing.updated_at < draft.updated_at)
+                        {
                             *existing = draft.clone();
                         }
                     } else {
@@ -1069,9 +1086,9 @@ impl CommittedWrites {
                     }
                 }
                 None => {
-                    snapshot
-                        .review_drafts
-                        .retain(|d| !(d.card_id == *card_id && d.updated_at <= *ts));
+                    snapshot.review_drafts.retain(|d| {
+                        !(d.card_id == *card_id && d.revision.max(d.updated_at) <= *ver)
+                    });
                 }
             }
         }

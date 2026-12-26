@@ -1008,14 +1008,33 @@ impl Db<'_> {
         let active = rows
             .map(|row| Ok(serde_json::from_str(&row?)?))
             .collect::<Result<Vec<WorkflowRevision>>>()?;
+        let cards: Vec<Card> = self
+            .list::<Card>()?
+            .into_iter()
+            .filter(|c| c.removed_at.is_none())
+            .collect();
+        let active_card_ids: std::collections::HashSet<&str> = cards
+            .iter()
+            .filter(|c| c.archived_at.is_none())
+            .map(|c| c.id.as_str())
+            .collect();
         let review_drafts = {
             let mut q = self.conn.prepare(
-                "SELECT data FROM editor_drafts WHERE id LIKE 'review-draft:%' AND data != 'null' ORDER BY updated_at DESC, id",
+                "SELECT revision, data FROM editor_drafts WHERE id LIKE 'review-draft:%' AND data != 'null' ORDER BY updated_at DESC, id",
             )?;
-            let rows = q.query_map([], |row| row.get::<_, String>(0))?;
+            let rows = q.query_map([], |row| {
+                Ok((row.get::<_, u64>(0)?, row.get::<_, String>(1)?))
+            })?;
             rows.filter_map(|row| {
-                let raw = row.ok()?;
-                serde_json::from_str::<ReviewDraft>(&raw).ok()
+                let (rev, raw) = row.ok()?;
+                let mut draft = serde_json::from_str::<ReviewDraft>(&raw).ok()?;
+                if !active_card_ids.contains(draft.card_id.as_str()) {
+                    return None;
+                }
+                if draft.revision == 0 {
+                    draft.revision = rev;
+                }
+                Some(draft)
             })
             .collect::<Vec<_>>()
         };
@@ -1039,11 +1058,7 @@ impl Db<'_> {
             terminal_contexts: Vec::new(),
             merging_cards: Vec::new(),
             projects: self.list()?,
-            cards: self
-                .list::<Card>()?
-                .into_iter()
-                .filter(|c| c.removed_at.is_none())
-                .collect(),
+            cards,
             reports: self.list()?,
             notes: self.list()?,
             notices: self.list()?,

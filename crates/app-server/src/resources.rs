@@ -1,7 +1,31 @@
 use super::*;
 
 impl AppServer {
+    pub(super) fn read_resource_rpc(&self, p: &Value) -> Result<Value> {
+        let card_id = strp(p, "card_id")?;
+        let path = strp(p, "path")?;
+        let tail_bytes = p["tail_bytes"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .map(|n| n.min(65_536));
+        let tail_lines = p["tail_lines"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .map(|n| (n as usize).min(500));
+        self.read_resource_tail(card_id, path, tail_bytes, tail_lines)
+    }
+
     pub(super) fn read_resource(&self, card_id: &str, path: &str) -> Result<Value> {
+        self.read_resource_tail(card_id, path, None, None)
+    }
+
+    fn read_resource_tail(
+        &self,
+        card_id: &str,
+        path: &str,
+        tail_bytes: Option<u64>,
+        tail_lines: Option<usize>,
+    ) -> Result<Value> {
         let c: Card = self.store.lock().unwrap().db().get(card_id)?;
         let root = canban_context::card_dir(&self.home, &c.project_id, c.number);
         let full = self.home.join(path);
@@ -12,12 +36,68 @@ impl AppServer {
                     .any(|c| matches!(c, std::path::Component::ParentDir)),
             "Resource is outside this Card"
         );
-        let bytes = if full.exists() {
-            std::fs::read(full)?
+        let (raw_bytes, total_bytes, mut truncated) = if full.exists() {
+            if let Some(limit) = tail_bytes {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = std::fs::File::open(&full)?;
+                let len = f.metadata()?.len();
+                if len > limit {
+                    f.seek(SeekFrom::End(-(limit as i64)))?;
+                    let mut buf = Vec::with_capacity(limit as usize);
+                    f.read_to_end(&mut buf)?;
+                    (buf, len, true)
+                } else {
+                    let mut buf = Vec::with_capacity(len as usize);
+                    f.read_to_end(&mut buf)?;
+                    (buf, len, false)
+                }
+            } else {
+                let bytes = std::fs::read(&full)?;
+                let len = bytes.len() as u64;
+                (bytes, len, false)
+            }
         } else {
-            canban_context::archived_file(&self.home, &c, path)?
+            let bytes = canban_context::archived_file(&self.home, &c, path)?;
+            let len = bytes.len() as u64;
+            if let Some(limit) = tail_bytes
+                && len > limit
+            {
+                let start = (len - limit) as usize;
+                (bytes[start..].to_vec(), len, true)
+            } else {
+                (bytes, len, false)
+            }
         };
-        Ok(json!({"body":String::from_utf8(bytes).context("Resource is not UTF-8 text")?}))
+
+        let text = if truncated {
+            // Advance past any partial UTF-8 lead/continuation bytes at the slice boundary.
+            let mut offset = 0usize;
+            while offset < raw_bytes.len() && (raw_bytes[offset] & 0b1100_0000) == 0b1000_0000 {
+                offset += 1;
+            }
+            String::from_utf8_lossy(&raw_bytes[offset..]).into_owned()
+        } else {
+            String::from_utf8(raw_bytes).context("Resource is not UTF-8 text")?
+        };
+
+        let body = if let Some(max_lines) = tail_lines {
+            let lines: Vec<&str> = text.lines().collect();
+            if lines.len() > max_lines {
+                truncated = true;
+                lines[lines.len() - max_lines..].join("\n")
+            } else {
+                text
+            }
+        } else {
+            text
+        };
+        let returned_lines = body.lines().count();
+        Ok(json!({
+            "body": body,
+            "truncated": truncated,
+            "total_bytes": total_bytes,
+            "returned_lines": returned_lines,
+        }))
     }
     pub(super) fn add_attachment(&self, p: &Value) -> Result<Value> {
         let c: Card = self.store.lock().unwrap().db().get(strp(p, "card_id")?)?;

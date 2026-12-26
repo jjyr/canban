@@ -642,19 +642,22 @@ pub fn discard_review_draft(ui: Ui, card_id: &str) {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn sync_pending_draft_to_server(ui: Ui) {
-    if !ui.has_rpc_dispatcher() {
+pub fn sync_state_draft_to_server(ui: Ui, st: State, card_id: &str) {
+    if !ui.has_rpc_dispatcher() || card_id.is_empty() {
         return;
     }
-    let cid = ui.card.get_untracked();
-    let st = ui.review_state;
-    if cid.is_empty() || st.mode.get_untracked() == "git" {
-        return;
-    }
+    let cid = card_id.to_owned();
     let pending = st.pending_comments.get_untracked();
     let summary = st.submit_summary.get_untracked();
+    let expected_revision = ui
+        .index
+        .with_untracked(|idx| idx.review_draft(&cid).map(|d| d.revision));
     if pending.is_empty() && summary.trim().is_empty() {
-        dispatch_complete(ui, "review.draft.clear", json!({"card_id": cid}), |_| {});
+        let mut payload = json!({"card_id": cid});
+        if let Some(rev) = expected_revision {
+            payload["expected_revision"] = json!(rev);
+        }
+        dispatch_complete(ui, "review.draft.clear", payload, |_| {});
         return;
     }
     let verdict = match st.submit_gh_event.get_untracked().as_str() {
@@ -664,19 +667,7 @@ pub fn sync_pending_draft_to_server(ui: Ui) {
     };
     let comments: Vec<Value> = pending
         .iter()
-        .map(|c| {
-            json!({
-                "id": c.id,
-                "path": c.path,
-                "section": c.section,
-                "line": c.line.max(1),
-                "side": c.side,
-                "snippet": c.snippet,
-                "body": c.body,
-                "author": c.author,
-                "edited_by_user": c.edited_by_user,
-            })
-        })
+        .map(model::PendingInlineComment::to_server_json)
         .collect();
     let mut payload = json!({
         "card_id": cid,
@@ -684,10 +675,32 @@ pub fn sync_pending_draft_to_server(ui: Ui) {
         "verdict": verdict,
         "comments": comments,
     });
+    if let Some(rev) = expected_revision {
+        payload["expected_revision"] = json!(rev);
+    }
     if let Some(sha) = st.draft_anchor_sha.get_untracked() {
         payload["compare_sha"] = json!(sha);
     }
     dispatch_complete(ui, "review.draft.set", payload, |_| {});
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sync_pending_draft_to_server(ui: Ui) {
+    if !ui.has_rpc_dispatcher() {
+        return;
+    }
+    let st = ui.review_state;
+    if let Some(model::ReviewDraftScope::Card { card_id, .. }) =
+        st.active_draft_scope.get_untracked()
+    {
+        sync_state_draft_to_server(ui, st, &card_id);
+        return;
+    }
+    let cid = ui.card.get_untracked();
+    if cid.is_empty() || st.mode.get_untracked() == "git" {
+        return;
+    }
+    sync_state_draft_to_server(ui, st, &cid);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2131,15 +2144,11 @@ mod tests {
             st.pending_comments.set(vec![PendingInlineComment {
                 id: "pc-pr".into(),
                 path: "src/lib.rs".into(),
-                section: String::new(),
                 line: 12,
-                end_line: None,
                 side: "RIGHT".into(),
                 source: AnnotationSource::Diff,
-                snippet: String::new(),
                 body: "Check PR edge case".into(),
-                author: None,
-                edited_by_user: false,
+                ..Default::default()
             }]);
 
             ui.open_board();
@@ -2168,15 +2177,11 @@ mod tests {
             st.pending_comments.set(vec![PendingInlineComment {
                 id: "pc-commit".into(),
                 path: "src/main.rs".into(),
-                section: String::new(),
                 line: 5,
-                end_line: None,
                 side: "RIGHT".into(),
                 source: AnnotationSource::Diff,
-                snippet: String::new(),
                 body: "Commit comment".into(),
-                author: None,
-                edited_by_user: false,
+                ..Default::default()
             }]);
 
             ui.open_board();

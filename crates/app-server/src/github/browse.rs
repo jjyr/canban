@@ -665,18 +665,42 @@ impl AppServer {
                 .to_owned()
         };
 
-        let comments: Vec<Value> = draft
-            .comments
-            .iter()
-            .map(|c| {
-                json!({
+        let mut inline_comments: Vec<Value> = Vec::new();
+        let mut folded_notes: Vec<String> = Vec::new();
+        for c in draft.comments.iter().filter(|c| c.status.is_included()) {
+            let is_diff_line =
+                c.surface == canban_types::ReviewAnnotationSurface::Diff && c.line > 0;
+            if is_diff_line {
+                let end_line = c.end_line.filter(|&e| e > c.line);
+                let mut obj = json!({
                     "path": c.path,
-                    "line": c.line,
+                    "line": end_line.unwrap_or(c.line),
                     "side": c.side,
                     "body": c.body,
-                })
-            })
-            .collect();
+                });
+                if let Some(end) = end_line {
+                    let _ = end;
+                    obj["start_line"] = json!(c.line);
+                    obj["start_side"] = json!(c.side);
+                }
+                inline_comments.push(obj);
+            } else {
+                let loc = match (c.line, c.end_line) {
+                    (0, _) => c.path.clone(),
+                    (s, Some(e)) if e > s => format!("{}:L{s}-L{e}", c.path),
+                    (s, _) => format!("{}:L{s}", c.path),
+                };
+                folded_notes.push(format!("- `{loc}`: {}", c.body.trim()));
+            }
+        }
+        let mut body = draft.summary.clone();
+        if !folded_notes.is_empty() {
+            if !body.trim().is_empty() {
+                body.push_str("\n\n");
+            }
+            body.push_str("### File Notes\n");
+            body.push_str(&folded_notes.join("\n"));
+        }
         let request_key = p["request_key"]
             .as_str()
             .map(str::trim)
@@ -693,8 +717,8 @@ impl AppServer {
             },
             "head": head,
             "event": event,
-            "body": draft.summary,
-            "comments": comments,
+            "body": body,
+            "comments": inline_comments,
         });
         self.github_remote_action("github.remote.review", &review_payload)
     }
@@ -782,28 +806,83 @@ impl AppServer {
                 matches!(event, "COMMENT" | "APPROVE" | "REQUEST_CHANGES"),
                 "Invalid Review decision"
             );
-            let comments = p["comments"].as_array().cloned().unwrap_or_default();
+            let raw_comments = p["comments"].as_array().cloned().unwrap_or_default();
+            let cached_hunks = self.cached_pr_diff_hunk_lines(&r.repository, number);
+            let mut inline_comments = Vec::new();
+            let mut folded_notes = Vec::new();
+            for c in &raw_comments {
+                if c["status"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("dismissed"))
+                {
+                    continue;
+                }
+                let path = c["path"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("Invalid line comment")?;
+                let c_body = c["body"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .context("Invalid line comment")?;
+                let line = c["line"].as_u64().unwrap_or(0);
+                let start_line = c["start_line"].as_u64().filter(|&s| s > 0 && s < line);
+                let side = c["side"].as_str().unwrap_or("RIGHT");
+                ensure!(matches!(side, "LEFT" | "RIGHT"), "Invalid line comment");
+                let is_file_surface = c["surface"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("file"));
+                let in_cached_hunk = cached_hunks.as_ref().is_none_or(|map| {
+                    map.get(&(path.to_owned(), side.to_owned()))
+                        .is_some_and(|lines| {
+                            lines.contains(&line) && start_line.is_none_or(|s| lines.contains(&s))
+                        })
+                });
+                if !is_file_surface && line > 0 && in_cached_hunk {
+                    let mut obj = json!({
+                        "path": path,
+                        "line": line,
+                        "side": side,
+                        "body": c_body,
+                    });
+                    if let Some(s) = start_line {
+                        obj["start_line"] = json!(s);
+                        obj["start_side"] = json!(side);
+                    }
+                    inline_comments.push(obj);
+                } else {
+                    let loc = match (start_line, line) {
+                        (_, 0) => path.to_owned(),
+                        (Some(s), e) if e > s => format!("{path}:L{s}-L{e}"),
+                        (_, l) => format!("{path}:L{l}"),
+                    };
+                    folded_notes.push(format!("- `{loc}`: {c_body}"));
+                }
+            }
+            let mut effective_body = body.to_owned();
+            if !folded_notes.is_empty() {
+                if !effective_body.trim().is_empty() {
+                    effective_body.push_str("\n\n");
+                }
+                effective_body.push_str("### File Notes\n");
+                effective_body.push_str(&folded_notes.join("\n"));
+            }
             ensure!(
-                event != "COMMENT" || !body.trim().is_empty() || !comments.is_empty(),
+                event != "COMMENT"
+                    || !effective_body.trim().is_empty()
+                    || !inline_comments.is_empty(),
                 "Add a Review summary or line comment"
             );
             ensure!(
-                event != "REQUEST_CHANGES" || !body.trim().is_empty(),
+                event != "REQUEST_CHANGES" || !effective_body.trim().is_empty(),
                 "Request changes requires a Review summary"
             );
-            for c in &comments {
-                ensure!(
-                    c["path"].as_str().is_some()
-                        && c["line"].as_u64().is_some_and(|n| n > 0)
-                        && matches!(c["side"].as_str(), Some("LEFT" | "RIGHT"))
-                        && c["body"].as_str().is_some_and(|s| !s.trim().is_empty()),
-                    "Invalid line comment"
-                );
-            }
             (
                 "POST",
                 format!("/repos/{}/pulls/{number}/reviews", r.repository),
-                json!({"body":body,"event":event,"commit_id":head,"comments":comments}),
+                json!({"body":effective_body,"event":event,"commit_id":head,"comments":inline_comments}),
                 Some(head.to_owned()),
             )
         } else if method == "github.remote.reply" {
@@ -1087,6 +1166,81 @@ impl AppServer {
             let _ = self.github_pr_refresh(json!({"card_id": card_id}));
         }
     }
+    fn cached_pr_diff_hunk_lines(
+        &self,
+        repository: &str,
+        number: u64,
+    ) -> Option<std::collections::BTreeMap<(String, String), std::collections::BTreeSet<u64>>> {
+        let client = self.github_cached_client().ok()?;
+        let files = client
+            .cached::<Vec<Value>>(&format!(
+                "/repos/{repository}/pulls/{number}/files?per_page=100"
+            ))
+            .or_else(|| {
+                client.cached::<Vec<Value>>(&format!(
+                    "/repos/{repository}/pulls/{number}/files?per_page=30&page=1"
+                ))
+            })?;
+        let mut map: std::collections::BTreeMap<(String, String), std::collections::BTreeSet<u64>> =
+            std::collections::BTreeMap::new();
+        for f in &files {
+            let Some(filename) = f["filename"].as_str() else {
+                continue;
+            };
+            let Some(patch) = f["patch"].as_str() else {
+                continue;
+            };
+            let mut old_ln = 0u64;
+            let mut new_ln = 0u64;
+            let mut in_hunk = false;
+            for line in patch.lines() {
+                if let Some(rest) = line.strip_prefix("@@ ")
+                    && let Some((range_part, _)) = rest.split_once(" @@")
+                {
+                    let mut parts = range_part.split_whitespace();
+                    old_ln = parts
+                        .next()
+                        .and_then(|s| s.strip_prefix('-'))
+                        .and_then(|s| s.split(',').next())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1);
+                    new_ln = parts
+                        .next()
+                        .and_then(|s| s.strip_prefix('+'))
+                        .and_then(|s| s.split(',').next())
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1);
+                    in_hunk = true;
+                    continue;
+                }
+                if !in_hunk {
+                    continue;
+                }
+                if line.starts_with('+') {
+                    map.entry((filename.to_owned(), "RIGHT".to_owned()))
+                        .or_default()
+                        .insert(new_ln);
+                    new_ln += 1;
+                } else if line.starts_with('-') {
+                    map.entry((filename.to_owned(), "LEFT".to_owned()))
+                        .or_default()
+                        .insert(old_ln);
+                    old_ln += 1;
+                } else if !line.starts_with('\\') {
+                    map.entry((filename.to_owned(), "LEFT".to_owned()))
+                        .or_default()
+                        .insert(old_ln);
+                    map.entry((filename.to_owned(), "RIGHT".to_owned()))
+                        .or_default()
+                        .insert(new_ln);
+                    old_ln += 1;
+                    new_ln += 1;
+                }
+            }
+        }
+        Some(map)
+    }
+
     pub(crate) fn github_refresh_queries(&self) {
         self.github_refresh_queries_filtered(false);
     }

@@ -611,6 +611,7 @@ fn verify_pure_format_markdown(seed: u64) -> Result<()> {
             body: "Check single-line edge case".into(),
             author: None,
             edited_by_user: false,
+            ..Default::default()
         },
         PendingInlineComment {
             id: format!("c2-{seed}"),
@@ -624,6 +625,7 @@ fn verify_pure_format_markdown(seed: u64) -> Result<()> {
             body: "Preserve old fallback\nAdd regression check".into(),
             author: None,
             edited_by_user: false,
+            ..Default::default()
         },
         PendingInlineComment {
             id: format!("c3-{seed}"),
@@ -637,6 +639,7 @@ fn verify_pure_format_markdown(seed: u64) -> Result<()> {
             body: "File-level note on module boundary".into(),
             author: None,
             edited_by_user: false,
+            ..Default::default()
         },
         PendingInlineComment {
             id: format!("c4-{seed}"),
@@ -650,6 +653,7 @@ fn verify_pure_format_markdown(seed: u64) -> Result<()> {
             body: "Update code fence snippet".into(),
             author: None,
             edited_by_user: false,
+            ..Default::default()
         },
     ];
 
@@ -1208,6 +1212,7 @@ fn verify_pure_checkout_scope_isolation(seed: u64) -> Result<()> {
         body: "Main note".into(),
         author: None,
         edited_by_user: false,
+        ..Default::default()
     });
     live.submit_summary = "Main summary".into();
 
@@ -1235,6 +1240,7 @@ fn verify_pure_checkout_scope_isolation(seed: u64) -> Result<()> {
         body: "Worktree note".into(),
         author: None,
         edited_by_user: false,
+        ..Default::default()
     });
 
     // Switch to project 2 -> empty live pool.
@@ -1503,7 +1509,6 @@ pub fn run(seed: u64) -> Result<u64> {
         let _ = ui.assert_bounded_node("Copy notes for Agent")?;
         let _ = ui.assert_bounded_node("Send notes to conversation")?;
         let _ = ui.assert_bounded_node("Choose conversation to send notes")?;
-        let _ = ui.assert_bounded_node("Clear notes")?;
 
         // 3c. Diff tab: Shift+click multi-line range (anchor line 6 -> upward Shift+click line 4).
         ui.press_label("Add review comment on src/lib.rs line 6")?;
@@ -1864,6 +1869,7 @@ pub fn run(seed: u64) -> Result<u64> {
             ui.mounted.visible_text("1 note ▴"),
             "Returning to worktree checkout must restore its 1 isolated note"
         );
+        ui.press_label("Toggle notes drawer")?;
         ui.press_label("Clear notes")?;
         ui.assert_bar_hidden("Worktree checkout after pressing Clear")?;
 
@@ -2335,6 +2341,7 @@ pub fn run(seed: u64) -> Result<u64> {
             ui.mounted.visible_text("1 note ▴"),
             "Main checkout must retain rolled-back note after cross-scope RPC failure"
         );
+        ui.press_label("Toggle notes drawer")?;
         ui.press_label("Clear notes")?;
         world.hit("workbench_annotations.mounted_send_error_rollback");
 
@@ -2374,6 +2381,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     body: zero_line_body_act,
                     author: None,
                     edited_by_user: false,
+                    ..Default::default()
                 }]);
             canban_ui::review::sync_pending_draft_to_server(u);
         })?;
@@ -2395,14 +2403,20 @@ pub fn run(seed: u64) -> Result<u64> {
             saved_draft
                 .comments
                 .iter()
-                .any(|c| c.path == "src/lib.rs" && c.line == 1 && c.body == zero_line_body),
-            "Persisted Card ReviewDraft must clamp line=0 to line=1: {saved_draft:?}"
+                .any(|c| c.path == "src/lib.rs" && c.line == 0 && c.body == zero_line_body),
+            "Persisted Card ReviewDraft must preserve file-level line=0: {saved_draft:?}"
         );
         ui.act(|u| {
             u.card.set(String::new());
             u.review_state.pending_comments.set(Vec::new());
             u.review_state.mode.set("git".into());
         })?;
+        let _ = world.client_call(
+            "review.draft.clear",
+            json!({"card_id": draft_card_id}),
+            Some(&pid_a),
+        )?;
+        world.heal_and_quiesce(5_000)?;
         world.hit("workbench_annotations.card_review_draft_zero_line_clamped");
 
         // =====================================================================
@@ -2702,7 +2716,6 @@ pub fn run(seed: u64) -> Result<u64> {
         let _ = narrow_ui.assert_bounded_node("Copy notes for Agent")?;
         let _ = narrow_ui.assert_bounded_node("Send notes to conversation")?;
         let _ = narrow_ui.assert_bounded_node("Choose conversation to send notes")?;
-        let _ = narrow_ui.assert_bounded_node("Clear notes")?;
         world.hit("workbench_annotations.mounted_narrow_280px_layout");
 
         // =====================================================================
@@ -2852,6 +2865,7 @@ pub fn run(seed: u64) -> Result<u64> {
             summary_copied.contains(&orphan_summary),
             "Copy with summary-only bar must copy summary Markdown, got: {summary_copied:?}"
         );
+        ui.press_label("Toggle notes drawer")?;
         ui.press_label("Clear notes")?;
         ui.assert_bar_hidden("After clearing summary-only bar")?;
         world.hit("workbench_annotations.mounted_last_note_discard_preserves_summary");

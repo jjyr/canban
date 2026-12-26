@@ -7,6 +7,8 @@ pub(crate) mod changes;
 mod details;
 #[cfg(not(target_arch = "wasm32"))]
 mod header;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) mod proof_strip;
 pub mod quick_merge;
 pub(crate) mod resolve;
 #[cfg(not(target_arch = "wasm32"))]
@@ -432,7 +434,7 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
                                             reading.scroll.scroll_to_end(false);
                                         }
                                     })
-                                    .child(review_draft_banner(ui))
+                                    .child(proof_strip::render(ui))
                                     .child(task::render(ui, draft, reading))
                                     .child(details::render(ui, draft))
                                     .child(when(
@@ -532,134 +534,6 @@ pub(crate) fn proxy(draft: Signal<Draft>, comment: bool) -> Signal<String> {
         }
     });
     text
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, PartialEq, Eq)]
-struct ReviewDraftBannerModel {
-    card_id: String,
-    author: String,
-    head_note: String,
-    summary_preview: String,
-    files_summary: String,
-}
-
-/// Local unpublished PR review draft banner on the Card detail view.
-#[cfg(not(target_arch = "wasm32"))]
-fn review_draft_banner(ui: Ui) -> impl IntoElement {
-    let model = computed(move || {
-        let card = ui.current_card()?;
-        let draft = ui.index.with(|idx| idx.review_draft(&card.id).cloned())?;
-        let author = draft.author.as_deref().unwrap_or("Agent").to_owned();
-        let head_note = draft
-            .compare_sha
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(|s| format!(" · head {}", &s[..s.len().min(7)]))
-            .unwrap_or_default();
-        let count = draft.comments.len();
-        let mut files = Vec::<String>::new();
-        for c in &draft.comments {
-            let short = c.path.rsplit('/').next().unwrap_or(&c.path).to_owned();
-            if !files.contains(&short) {
-                files.push(short);
-            }
-        }
-        let files_summary = if count == 0 {
-            "Summary only (0 inline comments)".to_owned()
-        } else {
-            let shown: Vec<String> = files.iter().take(3).cloned().collect();
-            let more = if files.len() > 3 {
-                format!(" +{} more", files.len() - 3)
-            } else {
-                String::new()
-            };
-            format!(
-                "{count} inline comment{} across {}{more}",
-                if count == 1 { "" } else { "s" },
-                shown.join(", ")
-            )
-        };
-        let summary_preview = draft
-            .summary
-            .lines()
-            .map(str::trim)
-            .find(|l| !l.is_empty())
-            .unwrap_or("")
-            .to_owned();
-        Some(ReviewDraftBannerModel {
-            card_id: card.id,
-            author,
-            head_note,
-            summary_preview,
-            files_summary,
-        })
-    });
-    dynamic(move || {
-        let Some(m) = model.get() else {
-            return view().into_element();
-        };
-        let cid_discard = m.card_id.clone();
-        let cid_open = m.card_id;
-        let mut box_view = view()
-            .w_full()
-            .pl_3()
-            .pr_2p5()
-            .py_2p5()
-            .border_l(px(2.))
-            .border_color(ACCENT)
-            .bg(INSET)
-            .gap_1p5()
-            .child(
-                view()
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(icon_tinted(Icon::Eye, ACCENT).w(px(14.)).h(px(14.)))
-                            .child(
-                                label(format!(
-                                    "{} · local PR review draft{}",
-                                    m.author, m.head_note
-                                ))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(12.5)),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                compact_action("Discard", Variant::Quiet, move |_| {
-                                    crate::review::discard_review_draft(ui, &cid_discard);
-                                })
-                                .disabled(move || ui.is_method_pending("review.draft.clear")),
-                            )
-                            .child(compact_action(
-                                "Open in PR Diff & Publish →",
-                                Variant::Primary,
-                                move |_| crate::review::open_card_pr(ui, &cid_open),
-                            )),
-                    ),
-            );
-        if !m.summary_preview.is_empty() {
-            box_view = box_view.child(muted(m.summary_preview).truncate());
-        }
-        view()
-            .w_full()
-            .border_b_1()
-            .border_color(BORDER)
-            .child(box_view.child(muted(m.files_summary).text_size(px(11.5))))
-            .into_element()
-    })
 }
 
 /// Open this Card's conversation thread in Chats, resolving any host-qualified

@@ -1262,30 +1262,154 @@ fn default_review_side() -> String {
 fn default_review_verdict() -> String {
     "comment".into()
 }
+pub const REVIEW_DRAFT_MAX_COMMENTS: usize = 100;
+pub const REVIEW_DRAFT_MAX_BODY_BYTES: usize = 4_096;
+pub const REVIEW_DRAFT_MAX_SNIPPET_BYTES: usize = 400;
+pub const REVIEW_DRAFT_MAX_SUMMARY_BYTES: usize = 8_192;
+pub const REVIEW_DRAFT_MAX_BYTES: usize = 128 * 1024;
+pub const REVIEW_DRAFT_MAX_RUNS: usize = 16;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewAnnotationSurface {
+    #[default]
+    Diff,
+    File,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewCommentOrigin {
+    #[default]
+    Human,
+    Reviewer,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewSeverity {
+    Blocker,
+    Nit,
+}
+
+impl ReviewSeverity {
+    pub const fn sort_rank(self) -> u8 {
+        match self {
+            Self::Blocker => 0,
+            Self::Nit => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewCommentStatus {
+    #[default]
+    Active,
+    Accepted,
+    Dismissed,
+}
+
+impl ReviewCommentStatus {
+    pub const fn is_included(self) -> bool {
+        !matches!(self, Self::Dismissed)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewRunMeta {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default = "default_review_verdict")]
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compare_sha: Option<String>,
+    #[serde(default)]
+    pub at: u64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReviewDraftComment {
     pub id: String,
     pub path: String,
     #[serde(default)]
     pub section: String,
+    #[serde(alias = "start_line")]
     pub line: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u64>,
     #[serde(default = "default_review_side")]
     pub side: String,
     #[serde(default)]
+    pub surface: ReviewAnnotationSurface,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hunk_header: Option<String>,
+    #[serde(default)]
     pub snippet: String,
     pub body: String,
+    #[serde(default)]
+    pub origin: ReviewCommentOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<ReviewSeverity>,
+    #[serde(default)]
+    pub status: ReviewCommentStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_sha: Option<String>,
     #[serde(default)]
     pub edited_by_user: bool,
 }
+
+impl ReviewDraftComment {
+    pub fn effective_origin(&self) -> ReviewCommentOrigin {
+        if self.origin == ReviewCommentOrigin::Reviewer
+            || (self.author.is_some() && !self.edited_by_user)
+        {
+            ReviewCommentOrigin::Reviewer
+        } else {
+            ReviewCommentOrigin::Human
+        }
+    }
+
+    pub fn is_human_preserved(&self) -> bool {
+        self.edited_by_user || self.effective_origin() == ReviewCommentOrigin::Human
+    }
+
+    pub fn reviewer_sort_key(&self) -> (&str, u64, u64, &str, u8, &str, &str) {
+        (
+            self.path.as_str(),
+            self.line,
+            self.end_line.unwrap_or(self.line),
+            self.side.as_str(),
+            self.severity.map_or(2, ReviewSeverity::sort_rank),
+            self.reviewer_id
+                .as_deref()
+                .or(self.author.as_deref())
+                .unwrap_or(""),
+            self.id.as_str(),
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReviewDraft {
     pub card_id: String,
+    #[serde(default)]
+    pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr_number: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compare_sha: Option<String>,
     #[serde(default)]
@@ -1296,6 +1420,8 @@ pub struct ReviewDraft {
     pub comments: Vec<ReviewDraftComment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub author: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviewer_runs: Vec<ReviewRunMeta>,
     #[serde(default)]
     pub updated_at: u64,
 }

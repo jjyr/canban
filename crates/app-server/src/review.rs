@@ -1622,24 +1622,272 @@ impl AppServer {
         Ok(outcome)
     }
 
+    fn write_review_draft_tombstone(db: Db<'_>, card_id: &str, now_ms: u64) -> Result<u64> {
+        let key = format!("review-draft:{card_id}");
+        let prev_rev: Option<u64> = db
+            .conn
+            .query_row(
+                "SELECT revision FROM editor_drafts WHERE id=?1",
+                [&key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let next = prev_rev.unwrap_or(0) + 1;
+        db.conn.execute(
+            "INSERT INTO editor_drafts(id,revision,updated_at,data) VALUES(?1,?2,?3,'null') ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,data='null'",
+            params![key, next, now_ms],
+        )?;
+        Ok(next)
+    }
+
+    fn parse_draft_comment(
+        &self,
+        item: &Value,
+        top_author: Option<&str>,
+        default_origin: canban_types::ReviewCommentOrigin,
+    ) -> Result<ReviewDraftComment> {
+        let path = validate_draft_comment_path(
+            item["path"]
+                .as_str()
+                .context("Each draft comment requires a file 'path'")?,
+        )?;
+        let line = item["line"]
+            .as_u64()
+            .or_else(|| item["start_line"].as_u64())
+            .unwrap_or(0);
+        let end_line = item["end_line"].as_u64().filter(|&e| line > 0 && e > line);
+        let side_raw = item["side"]
+            .as_str()
+            .unwrap_or("RIGHT")
+            .trim()
+            .to_ascii_uppercase();
+        let side = match side_raw.as_str() {
+            "" | "RIGHT" => "RIGHT".to_owned(),
+            "LEFT" => "LEFT".to_owned(),
+            other => anyhow::bail!("Invalid comment side '{other}'; expected LEFT or RIGHT"),
+        };
+        let surface = match item["surface"]
+            .as_str()
+            .unwrap_or("diff")
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "" | "diff" => canban_types::ReviewAnnotationSurface::Diff,
+            "file" => canban_types::ReviewAnnotationSurface::File,
+            other => anyhow::bail!("Invalid comment surface '{other}'; expected diff or file"),
+        };
+        let body = item["body"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("Each draft comment requires a non-empty 'body'")?
+            .to_owned();
+        ensure!(
+            body.len() <= canban_types::REVIEW_DRAFT_MAX_BODY_BYTES,
+            "Draft comment body exceeds {} bytes",
+            canban_types::REVIEW_DRAFT_MAX_BODY_BYTES
+        );
+        let snippet_raw = item["snippet"].as_str().unwrap_or("").trim();
+        let snippet = if snippet_raw.len() <= canban_types::REVIEW_DRAFT_MAX_SNIPPET_BYTES {
+            snippet_raw.to_owned()
+        } else {
+            let mut cut = canban_types::REVIEW_DRAFT_MAX_SNIPPET_BYTES;
+            while cut > 0 && !snippet_raw.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            snippet_raw[..cut].to_owned()
+        };
+        let edited_by_user = item["edited_by_user"].as_bool().unwrap_or(false);
+        let item_author = item["author"]
+            .as_str()
+            .map(str::trim)
+            .map(|s| s.trim_start_matches('@'))
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                if canban_types::is_legacy_role_id(s) {
+                    "Task Agent".to_owned()
+                } else {
+                    canban_runtimes::display_name(s)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| s.to_owned())
+                }
+            })
+            .or_else(|| {
+                if edited_by_user {
+                    None
+                } else {
+                    top_author.map(str::to_owned)
+                }
+            });
+        let origin = match item["origin"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("human") => canban_types::ReviewCommentOrigin::Human,
+            Some("reviewer") => canban_types::ReviewCommentOrigin::Reviewer,
+            Some(other) => {
+                anyhow::bail!("Invalid comment origin '{other}'; expected human or reviewer")
+            }
+            None => {
+                if default_origin == canban_types::ReviewCommentOrigin::Reviewer
+                    || (item_author.is_some() && !edited_by_user)
+                {
+                    canban_types::ReviewCommentOrigin::Reviewer
+                } else {
+                    canban_types::ReviewCommentOrigin::Human
+                }
+            }
+        };
+        let severity = match item["severity"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            Some("blocker") => Some(canban_types::ReviewSeverity::Blocker),
+            Some("nit") => Some(canban_types::ReviewSeverity::Nit),
+            Some(other) => {
+                anyhow::bail!("Invalid comment severity '{other}'; expected blocker or nit")
+            }
+            None => None,
+        };
+        let status = match item["status"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None | Some("active") => canban_types::ReviewCommentStatus::Active,
+            Some("accepted") => canban_types::ReviewCommentStatus::Accepted,
+            Some("dismissed") => canban_types::ReviewCommentStatus::Dismissed,
+            Some(other) => anyhow::bail!(
+                "Invalid comment status '{other}'; expected active, accepted, or dismissed"
+            ),
+        };
+        let cid = item["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.next_id());
+        let hunk_header = item["hunk_header"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let reviewer_id = item["reviewer_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let reviewer_run_id = item["reviewer_run_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let anchor_sha = item["anchor_sha"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        Ok(ReviewDraftComment {
+            id: cid,
+            path,
+            section: item["section"].as_str().unwrap_or("").trim().to_owned(),
+            line,
+            end_line,
+            side,
+            surface,
+            hunk_header,
+            snippet,
+            body,
+            origin,
+            severity,
+            status,
+            author: item_author,
+            reviewer_id,
+            reviewer_run_id,
+            anchor_sha,
+            edited_by_user,
+        })
+    }
+
     pub(super) fn review_draft_clear(&self, p: Value) -> Result<Value> {
         let card = {
             let store = self.store.lock().unwrap();
             super::resolve_card(store.db(), &p)?
         };
+        let expected_rev = p["expected_revision"].as_u64();
+        let scope = p["scope"].as_str().unwrap_or("all").trim();
+        ensure!(
+            matches!(scope, "all" | "reviewer_only"),
+            "Invalid review draft clear scope '{scope}'"
+        );
         let key = format!("review-draft:{}", card.id);
-        self.store.lock().unwrap().write(|db| {
-            db.conn
-                .execute("DELETE FROM editor_drafts WHERE id=?1", [&key])?;
-            Ok(())
-        })?;
         let cleared_at = self.now_ms();
+        let (revision, remaining_draft) = self.store.lock().unwrap().write(|db| {
+            let prev: Option<(u64, String)> = db
+                .conn
+                .query_row(
+                    "SELECT revision, data FROM editor_drafts WHERE id=?1",
+                    [&key],
+                    |r| Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            let current_rev = prev.as_ref().map(|v| v.0).unwrap_or(0);
+            if let Some(exp) = expected_rev
+                && current_rev != exp
+            {
+                let cur_draft = prev
+                    .as_ref()
+                    .filter(|(_, d)| d != "null")
+                    .and_then(|(_, d)| serde_json::from_str::<ReviewDraft>(d).ok());
+                anyhow::bail!(
+                    "draft_conflict: {}",
+                    json!({
+                        "code": "draft_conflict",
+                        "current_revision": current_rev,
+                        "current_draft": cur_draft,
+                    })
+                );
+            }
+            if scope == "reviewer_only"
+                && let Some((_, ref raw)) = prev
+                && raw != "null"
+                && let Ok(mut draft) = serde_json::from_str::<ReviewDraft>(raw)
+            {
+                draft.comments.retain(ReviewDraftComment::is_human_preserved);
+                draft.reviewer_runs.clear();
+                if !draft.comments.is_empty() || !draft.summary.trim().is_empty() {
+                    let next = current_rev + 1;
+                    draft.revision = next;
+                    draft.updated_at = cleared_at;
+                    let encoded = serde_json::to_string(&draft)?;
+                    db.conn.execute(
+                        "INSERT INTO editor_drafts(id,revision,updated_at,data) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,data=excluded.data",
+                        params![key, next, cleared_at, encoded],
+                    )?;
+                    return Ok((next, Some(draft)));
+                }
+            }
+            let next = Self::write_review_draft_tombstone(db, &card.id, cleared_at)?;
+            Ok((next, None))
+        })?;
         self.emit("review", Some(card.id.clone()));
         Ok(json!({
-            "cleared": true,
+            "cleared": remaining_draft.is_none(),
             "card_id": card.id,
             "card": card.number,
+            "revision": revision,
             "cleared_at": cleared_at,
+            "draft": remaining_draft,
         }))
     }
 
@@ -1673,11 +1921,10 @@ impl AppServer {
         if target_cards.is_empty() {
             return Ok(());
         }
+        let now_ms = self.now_ms();
         self.store.lock().unwrap().write(|db| {
             for cid in &target_cards {
-                let key = format!("review-draft:{cid}");
-                db.conn
-                    .execute("DELETE FROM editor_drafts WHERE id=?1", [&key])?;
+                Self::write_review_draft_tombstone(db, cid, now_ms)?;
             }
             Ok(())
         })?;
@@ -1692,9 +1939,20 @@ impl AppServer {
             let store = self.store.lock().unwrap();
             super::resolve_card(store.db(), &p)?
         };
+        let expected_rev = p["expected_revision"].as_u64();
         let summary = p["summary"].as_str().unwrap_or("").trim().to_owned();
+        ensure!(
+            summary.len() <= canban_types::REVIEW_DRAFT_MAX_SUMMARY_BYTES,
+            "Review draft summary exceeds {} bytes",
+            canban_types::REVIEW_DRAFT_MAX_SUMMARY_BYTES
+        );
         let verdict = normalize_review_verdict(p["verdict"].as_str())?;
         let raw_comments = p["comments"].as_array().cloned().unwrap_or_default();
+        ensure!(
+            raw_comments.len() <= canban_types::REVIEW_DRAFT_MAX_COMMENTS,
+            "Review draft exceeds {} comments",
+            canban_types::REVIEW_DRAFT_MAX_COMMENTS
+        );
         let profile_author = p["runtime_id"]
             .as_str()
             .or_else(|| p["profile_id"].as_str())
@@ -1728,78 +1986,46 @@ impl AppServer {
 
         let mut comments = Vec::with_capacity(raw_comments.len());
         for item in &raw_comments {
-            let path = validate_draft_comment_path(
-                item["path"]
-                    .as_str()
-                    .context("Each draft comment requires a file 'path'")?,
-            )?;
-            let line = item["line"]
-                .as_u64()
-                .filter(|&n| n > 0)
-                .context("Each draft comment requires a positive 'line' number")?;
-            let side_raw = item["side"]
-                .as_str()
-                .unwrap_or("RIGHT")
-                .trim()
-                .to_ascii_uppercase();
-            let side = match side_raw.as_str() {
-                "" | "RIGHT" => "RIGHT".to_owned(),
-                "LEFT" => "LEFT".to_owned(),
-                other => anyhow::bail!("Invalid comment side '{other}'; expected LEFT or RIGHT"),
-            };
-            let body = item["body"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .context("Each draft comment requires a non-empty 'body'")?
-                .to_owned();
-            let edited_by_user = item["edited_by_user"].as_bool().unwrap_or(false);
-            let item_author = item["author"]
-                .as_str()
-                .map(str::trim)
-                .map(|s| s.trim_start_matches('@'))
-                .filter(|s| !s.is_empty())
-                .map(|s| {
-                    if canban_types::is_legacy_role_id(s) {
-                        "Task Agent".to_owned()
-                    } else {
-                        canban_runtimes::display_name(s)
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| s.to_owned())
-                    }
-                })
-                .or_else(|| {
-                    if edited_by_user {
-                        None
-                    } else {
-                        top_author.clone()
-                    }
-                });
-            let cid = item["id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| self.next_id());
-            comments.push(ReviewDraftComment {
-                id: cid,
-                path,
-                section: item["section"].as_str().unwrap_or("").trim().to_owned(),
-                line,
-                side,
-                snippet: item["snippet"].as_str().unwrap_or("").trim().to_owned(),
-                body,
-                author: item_author,
-                edited_by_user,
-            });
+            comments.push(self.parse_draft_comment(
+                item,
+                top_author.as_deref(),
+                canban_types::ReviewCommentOrigin::Human,
+            )?);
         }
 
         let key = format!("review-draft:{}", card.id);
+        let now_ms = self.now_ms();
         if summary.is_empty() && comments.is_empty() {
-            self.store.lock().unwrap().write(|db| {
-                db.conn
-                    .execute("DELETE FROM editor_drafts WHERE id=?1", [&key])?;
-                Ok(())
+            let next = self.store.lock().unwrap().write(|db| {
+                if let Some(exp) = expected_rev {
+                    let prev: Option<(u64, String)> = db
+                        .conn
+                        .query_row(
+                            "SELECT revision, data FROM editor_drafts WHERE id=?1",
+                            [&key],
+                            |r| Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()?;
+                    let current_rev = prev.as_ref().map(|v| v.0).unwrap_or(0);
+                    if current_rev != exp {
+                        if prev.as_ref().is_some_and(|(_, d)| d == "null") {
+                            return Ok(current_rev);
+                        }
+                        let cur_draft = prev
+                            .as_ref()
+                            .filter(|(_, d)| d != "null")
+                            .and_then(|(_, d)| serde_json::from_str::<ReviewDraft>(d).ok());
+                        anyhow::bail!(
+                            "draft_conflict: {}",
+                            json!({
+                                "code": "draft_conflict",
+                                "current_revision": current_rev,
+                                "current_draft": cur_draft,
+                            })
+                        );
+                    }
+                }
+                Self::write_review_draft_tombstone(db, &card.id, now_ms)
             })?;
             self.emit("review", Some(card.id.clone()));
             return Ok(json!({
@@ -1807,6 +2033,8 @@ impl AppServer {
                 "cleared": true,
                 "card_id": card.id,
                 "card": card.number,
+                "revision": next,
+                "cleared_at": now_ms,
                 "comment_count": 0,
             }));
         }
@@ -1833,6 +2061,11 @@ impl AppServer {
                     .map(|pr| pr.number)
             }
         });
+        let base_sha = p["base_sha"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let compare_sha = p["compare_sha"]
             .as_str()
             .map(str::trim)
@@ -1853,49 +2086,316 @@ impl AppServer {
                     .as_deref()
                     .and_then(|wt| self.ops().head_sha(Path::new(wt)))
             });
+        let mut reviewer_runs: Vec<canban_types::ReviewRunMeta> = p["reviewer_runs"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| serde_json::from_value(v.clone()).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if reviewer_runs.len() > canban_types::REVIEW_DRAFT_MAX_RUNS {
+            let excess = reviewer_runs.len() - canban_types::REVIEW_DRAFT_MAX_RUNS;
+            reviewer_runs.drain(0..excess);
+        }
 
-        let draft = ReviewDraft {
+        let mut draft = ReviewDraft {
             card_id: card.id.clone(),
+            revision: 0,
             repository,
             pr_number,
+            base_sha,
             compare_sha,
             summary,
             verdict: verdict.clone(),
             comments,
             author: top_author,
-            updated_at: self.now_ms(),
+            reviewer_runs,
+            updated_at: now_ms,
         };
-        let encoded = serde_json::to_string(&draft)?;
-        ensure!(
-            encoded.len() <= 4 * 1024 * 1024,
-            "Review draft exceeds 4 MiB"
-        );
 
-        self.store.lock().unwrap().write(|db| {
-            let prev_rev: Option<u64> = db
+        let saved_draft = self.store.lock().unwrap().write(|db| {
+            let prev: Option<(u64, String)> = db
                 .conn
                 .query_row(
-                    "SELECT revision FROM editor_drafts WHERE id=?1",
+                    "SELECT revision, data FROM editor_drafts WHERE id=?1",
                     [&key],
-                    |r| r.get(0),
+                    |r| Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?)),
                 )
                 .optional()?;
-            let next = prev_rev.unwrap_or(0) + 1;
+            let current_rev = prev.as_ref().map(|v| v.0).unwrap_or(0);
+            let prev_draft = prev
+                .as_ref()
+                .filter(|(_, d)| d != "null")
+                .and_then(|(_, d)| serde_json::from_str::<ReviewDraft>(d).ok());
+
+            // Preserve existing reviewer_runs if caller omitted them.
+            if draft.reviewer_runs.is_empty()
+                && let Some(ref pd) = prev_draft
+                && !pd.reviewer_runs.is_empty()
+            {
+                draft.reviewer_runs = pd.reviewer_runs.clone();
+            }
+
+            if let Some(exp) = expected_rev
+                && current_rev != exp
+            {
+                // Idempotent retry when content matches stored draft (ignoring revision/updated_at).
+                if let Some(ref pd) = prev_draft
+                    && pd.summary == draft.summary
+                    && pd.verdict == draft.verdict
+                    && pd.comments == draft.comments
+                    && pd.compare_sha == draft.compare_sha
+                {
+                    let mut echoed = pd.clone();
+                    echoed.revision = current_rev;
+                    return Ok(echoed);
+                }
+                anyhow::bail!(
+                    "draft_conflict: {}",
+                    json!({
+                        "code": "draft_conflict",
+                        "current_revision": current_rev,
+                        "current_draft": prev_draft,
+                    })
+                );
+            }
+
+            let next = current_rev + 1;
+            draft.revision = next;
+            let encoded = serde_json::to_string(&draft)?;
+            ensure!(
+                encoded.len() <= canban_types::REVIEW_DRAFT_MAX_BYTES,
+                "Review draft exceeds {} bytes",
+                canban_types::REVIEW_DRAFT_MAX_BYTES
+            );
             db.conn.execute(
                 "INSERT INTO editor_drafts(id,revision,updated_at,data) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,data=excluded.data",
                 params![key, next, draft.updated_at, encoded],
             )?;
-            Ok(())
+            Ok(draft)
         })?;
         self.emit("review", Some(card.id.clone()));
-        let comment_count = draft.comments.len();
+        let comment_count = saved_draft.comments.len();
         Ok(json!({
             "saved": true,
             "card_id": card.id,
             "card": card.number,
+            "revision": saved_draft.revision,
             "comment_count": comment_count,
             "verdict": verdict,
-            "draft": draft,
+            "draft": saved_draft,
+        }))
+    }
+
+    pub(super) fn review_draft_merge_findings(&self, p: Value) -> Result<Value> {
+        let card = {
+            let store = self.store.lock().unwrap();
+            super::resolve_card(store.db(), &p)?
+        };
+        let mut run_meta: canban_types::ReviewRunMeta =
+            serde_json::from_value(p["run_meta"].clone())
+                .context("review.draft.merge_findings requires 'run_meta'")?;
+        ensure!(
+            !run_meta.run_id.trim().is_empty(),
+            "run_meta.run_id must not be empty"
+        );
+        run_meta.verdict = normalize_review_verdict(Some(&run_meta.verdict))?;
+        let now_ms = self.now_ms();
+        if run_meta.at == 0 {
+            run_meta.at = now_ms;
+        }
+        let replace_scope = p["replace_scope"].as_str().unwrap_or("run_id").trim();
+        ensure!(
+            matches!(replace_scope, "run_id" | "reviewer_id"),
+            "Invalid replace_scope '{replace_scope}'; expected run_id or reviewer_id"
+        );
+        let summary_append = p["summary_append"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let raw_findings = p["findings"].as_array().cloned().unwrap_or_default();
+
+        let mut incoming = Vec::with_capacity(raw_findings.len());
+        for item in &raw_findings {
+            let mut c = self.parse_draft_comment(
+                item,
+                run_meta.author.as_deref(),
+                canban_types::ReviewCommentOrigin::Reviewer,
+            )?;
+            c.origin = canban_types::ReviewCommentOrigin::Reviewer;
+            c.edited_by_user = false;
+            c.status = canban_types::ReviewCommentStatus::Active;
+            if c.reviewer_run_id.is_none() {
+                c.reviewer_run_id = Some(run_meta.run_id.clone());
+            }
+            if c.reviewer_id.is_none() {
+                c.reviewer_id = run_meta.reviewer_id.clone();
+            }
+            if c.anchor_sha.is_none() {
+                c.anchor_sha = run_meta.compare_sha.clone();
+            }
+            incoming.push(c);
+        }
+
+        let key = format!("review-draft:{}", card.id);
+        let saved_draft = self.store.lock().unwrap().write(|db| {
+            let prev: Option<(u64, String)> = db
+                .conn
+                .query_row(
+                    "SELECT revision, data FROM editor_drafts WHERE id=?1",
+                    [&key],
+                    |r| Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?)),
+                )
+                .optional()?;
+            let current_rev = prev.as_ref().map(|v| v.0).unwrap_or(0);
+            let mut draft = prev
+                .as_ref()
+                .filter(|(_, d)| d != "null")
+                .and_then(|(_, d)| serde_json::from_str::<ReviewDraft>(d).ok())
+                .unwrap_or_else(|| ReviewDraft {
+                    card_id: card.id.clone(),
+                    repository: if card.is_github_pr() {
+                        card.github_issue().map(|s| s.repository.clone())
+                    } else {
+                        card.pull_request.as_ref().map(|pr| pr.repository.clone())
+                    },
+                    pr_number: if card.is_github_pr() {
+                        card.github_issue().map(|s| s.number)
+                    } else {
+                        card.pull_request
+                            .as_ref()
+                            .filter(|pr| pr.number > 0)
+                            .map(|pr| pr.number)
+                    },
+                    compare_sha: run_meta.compare_sha.clone(),
+                    verdict: "comment".into(),
+                    ..Default::default()
+                });
+
+            // Collect pre-send dismissed fingerprints from current draft before replacing.
+            type DismissedKey = (String, u64, Option<u64>, String, Option<String>, String);
+            let dismissed_keys: std::collections::HashSet<DismissedKey> = draft
+                .comments
+                .iter()
+                .filter(|c| c.status == canban_types::ReviewCommentStatus::Dismissed)
+                .map(|c| {
+                    (
+                        c.path.clone(),
+                        c.line,
+                        c.end_line,
+                        c.side.clone(),
+                        c.reviewer_id.clone(),
+                        c.body.clone(),
+                    )
+                })
+                .collect();
+
+            // Partition: keep ALL human & edited_by_user comments untouched.
+            let mut human_and_edited = Vec::new();
+            let mut other_reviewer = Vec::new();
+            for c in draft.comments.drain(..) {
+                if c.is_human_preserved() {
+                    human_and_edited.push(c);
+                } else {
+                    let drop_match = match replace_scope {
+                        "reviewer_id" => {
+                            run_meta.reviewer_id.is_some() && c.reviewer_id == run_meta.reviewer_id
+                        }
+                        _ => c.reviewer_run_id.as_deref() == Some(run_meta.run_id.as_str()),
+                    };
+                    if !drop_match {
+                        other_reviewer.push(c);
+                    }
+                }
+            }
+
+            // Apply pre-send dismissal suppression to incoming findings.
+            for c in &mut incoming {
+                let fp = (
+                    c.path.clone(),
+                    c.line,
+                    c.end_line,
+                    c.side.clone(),
+                    c.reviewer_id.clone(),
+                    c.body.clone(),
+                );
+                if dismissed_keys.contains(&fp) {
+                    c.status = canban_types::ReviewCommentStatus::Dismissed;
+                }
+            }
+
+            other_reviewer.extend(incoming);
+            other_reviewer.sort_by(|a, b| a.reviewer_sort_key().cmp(&b.reviewer_sort_key()));
+
+            // Enforce REVIEW_DRAFT_MAX_COMMENTS cap while always keeping human items first.
+            let remaining_budget = canban_types::REVIEW_DRAFT_MAX_COMMENTS
+                .saturating_sub(human_and_edited.len());
+            other_reviewer.truncate(remaining_budget);
+
+            draft.comments = human_and_edited;
+            draft.comments.extend(other_reviewer);
+
+            if let Some(append) = summary_append {
+                if draft.summary.trim().is_empty() {
+                    draft.summary = append;
+                } else if !draft.summary.contains(&append) {
+                    let combined = format!("{}\n\n{}", draft.summary.trim_end(), append);
+                    if combined.len() <= canban_types::REVIEW_DRAFT_MAX_SUMMARY_BYTES {
+                        draft.summary = combined;
+                    }
+                }
+            }
+
+            // Monotonic verdict escalation (request_changes > comment; preserve human-set approve unless blocker).
+            let has_active_blocker = draft.comments.iter().any(|c| {
+                c.status.is_included() && c.severity == Some(canban_types::ReviewSeverity::Blocker)
+            });
+            if run_meta.verdict == "request_changes" || has_active_blocker {
+                draft.verdict = "request_changes".into();
+            } else if draft.verdict.trim().is_empty() {
+                draft.verdict = run_meta.verdict.clone();
+            }
+
+            if run_meta.compare_sha.is_some() {
+                draft.compare_sha = run_meta.compare_sha.clone();
+            }
+            if draft.author.is_none() {
+                draft.author = run_meta.author.clone();
+            }
+            draft.reviewer_runs.retain(|r| r.run_id != run_meta.run_id);
+            draft.reviewer_runs.push(run_meta);
+            if draft.reviewer_runs.len() > canban_types::REVIEW_DRAFT_MAX_RUNS {
+                let excess = draft.reviewer_runs.len() - canban_types::REVIEW_DRAFT_MAX_RUNS;
+                draft.reviewer_runs.drain(0..excess);
+            }
+
+            let next = current_rev + 1;
+            draft.revision = next;
+            draft.updated_at = now_ms;
+            let encoded = serde_json::to_string(&draft)?;
+            ensure!(
+                encoded.len() <= canban_types::REVIEW_DRAFT_MAX_BYTES,
+                "Review draft exceeds {} bytes",
+                canban_types::REVIEW_DRAFT_MAX_BYTES
+            );
+            db.conn.execute(
+                "INSERT INTO editor_drafts(id,revision,updated_at,data) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,data=excluded.data",
+                params![key, next, now_ms, encoded],
+            )?;
+            Ok(draft)
+        })?;
+
+        self.emit("review", Some(card.id.clone()));
+        Ok(json!({
+            "saved": true,
+            "card_id": card.id,
+            "card": card.number,
+            "revision": saved_draft.revision,
+            "comment_count": saved_draft.comments.len(),
+            "verdict": saved_draft.verdict,
+            "draft": saved_draft,
         }))
     }
 

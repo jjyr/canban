@@ -3020,6 +3020,7 @@ fn commit_inline_composer(ui: Ui, target: &LineTarget) {
             body: trimmed_owned,
             author: target.editing_author.clone(),
             edited_by_user: target.editing_author.is_some(),
+            ..Default::default()
         });
     });
     st.active_line.set(None);

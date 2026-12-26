@@ -143,6 +143,9 @@ fn prepare_params(op: &Mutation, snapshot: &Snapshot) -> PrepareResult {
             }
             PrepareResult::Send(strip_host_and_force(op.params.clone()))
         }
+        MutationKind::ReviewDraftSet | MutationKind::ReviewDraftClear => {
+            PrepareResult::Send(strip_host_and_force(op.params.clone()))
+        }
         MutationKind::ActionResolve => {
             let action_id = op
                 .params
@@ -377,7 +380,9 @@ fn card_already_matches_after_key_conflict(op: &Mutation, snapshot: &Snapshot) -
         | MutationKind::ChatThreadCreate
         | MutationKind::ChatThreadUpdate
         | MutationKind::ChatThreadDelete
-        | MutationKind::ActionResolve => false,
+        | MutationKind::ActionResolve
+        | MutationKind::ReviewDraftSet
+        | MutationKind::ReviewDraftClear => false,
     }
 }
 

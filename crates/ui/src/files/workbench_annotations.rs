@@ -64,7 +64,9 @@ pub fn resolve_checkout_annotation_scope(
     }
 }
 
-/// Resolves the canonical in-memory annotation bucket for a Right Workbench checkout.
+/// Resolves the canonical draft scope for a Right Workbench checkout.
+/// Card worktrees bind to `ReviewDraftScope::Card` so Diff & Files annotations persist
+/// in `review-draft:{cid}` and stay unified across Desktop, Mobile, and Ask Reviewer.
 pub(crate) fn resolve_workbench_draft_scope(
     snapshot: &canban_types::Snapshot,
     checkout: Option<&WorkbenchCheckoutTarget>,
@@ -76,7 +78,97 @@ pub(crate) fn resolve_workbench_draft_scope(
             cwd: String::new(),
         };
     };
+    let host = if target.host_id.trim().is_empty() {
+        "local".to_owned()
+    } else {
+        target.host_id.clone()
+    };
+    if target.using_card_worktree && target.worker_worktree.is_none() {
+        let norm_cwd = super::sidebar::normalize_dir_for_cmp(&target.cwd);
+        if let Some(wt) = target.card_worktree.as_ref()
+            && super::sidebar::normalize_dir_for_cmp(&wt.worktree_path) == norm_cwd
+        {
+            return ReviewDraftScope::Card {
+                host,
+                project_id: target.project_id.clone(),
+                card_id: wt.card_id.clone(),
+            };
+        }
+        if !norm_cwd.is_empty()
+            && !target.project_id.is_empty()
+            && let Some(card) = snapshot
+                .cards
+                .iter()
+                .filter(|card| {
+                    card.project_id == target.project_id
+                        && card.removed_at.is_none()
+                        && card.archived_at.is_none()
+                        && card
+                            .worktree
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .or_else(|| {
+                                card.workspace
+                                    .as_ref()
+                                    .map(|w| w.path.trim())
+                                    .filter(|p| !p.is_empty())
+                            })
+                            .is_some_and(|p| super::sidebar::normalize_dir_for_cmp(p) == norm_cwd)
+                })
+                .max_by_key(|card| (card.number, &card.id))
+        {
+            return ReviewDraftScope::Card {
+                host,
+                project_id: target.project_id.clone(),
+                card_id: card.id.clone(),
+            };
+        }
+    }
     resolve_checkout_annotation_scope(snapshot, &target.host_id, &target.project_id, &target.cwd)
+}
+
+pub(crate) fn sync_workbench_draft_to_server(ui: Ui) {
+    let st = ui.files.workbench_review_state;
+    if let Some(ReviewDraftScope::Card { card_id, .. }) = st.active_draft_scope.get_untracked() {
+        crate::review::sync_state_draft_to_server(ui, st, &card_id);
+    }
+}
+
+pub(crate) fn hydrate_workbench_card_draft(ui: Ui, card_id: &str, force: bool) {
+    let st = ui.files.workbench_review_state;
+    let draft_opt = ui
+        .index
+        .with_untracked(|idx| idx.review_draft(card_id).cloned());
+    let active_scope = st.active_draft_scope.get_untracked();
+    let loaded_key = st.loaded_draft_key.with(|v| v.clone());
+    match crate::review::model::plan_server_draft_hydration(
+        active_scope.as_ref(),
+        &loaded_key,
+        card_id,
+        draft_opt.as_ref(),
+        force,
+    ) {
+        crate::review::model::HydrateAction::Unchanged => {}
+        crate::review::model::HydrateAction::ClearAnchorOnly => {
+            batch(|| {
+                st.loaded_draft_key.replace((card_id.to_owned(), 0));
+                st.draft_anchor_sha.set(None);
+                st.draft_drift_dismissed.set(false);
+            });
+        }
+        crate::review::model::HydrateAction::Apply(snap) => {
+            batch(|| {
+                st.pending_comments.set(snap.pending_comments);
+                st.submit_summary.set(snap.submit_summary);
+                st.submit_gh_event.set(snap.submit_gh_event);
+                st.draft_anchor_sha.set(snap.draft_anchor_sha);
+                st.draft_drift_dismissed.set(snap.draft_drift_dismissed);
+                st.loaded_draft_key.replace(snap.loaded_draft_key);
+                st.draft_store_revision.update(|n| *n += 1);
+            });
+        }
+    }
 }
 
 /// Synchronizes the shared Workbench annotation pool to `checkout`, saving the prior checkout's
@@ -191,6 +283,18 @@ pub fn clear_workbench_annotations(ui: Ui) {
         .snapshot
         .with_untracked(|s| resolve_workbench_draft_scope(s, checkout.as_ref()));
     crate::review::clear_draft_for_state_scope(ui.files.workbench_review_state, &scope);
+    if let ReviewDraftScope::Card { card_id, .. } = &scope
+        && ui.has_rpc_dispatcher()
+    {
+        let expected_rev = ui
+            .index
+            .with_untracked(|idx| idx.review_draft(card_id).map(|d| d.revision));
+        let mut payload = serde_json::json!({"card_id": card_id});
+        if let Some(rev) = expected_rev {
+            payload["expected_revision"] = serde_json::json!(rev);
+        }
+        crate::presenter::dispatch_complete(ui, "review.draft.clear", payload, |_| {});
+    }
     batch(move || {
         let _ = ui.files.workbench_notes_drawer_open.try_set(false);
         let _ = ui.files.workbench_send_picker_open.try_set(false);
@@ -483,8 +587,10 @@ pub(super) fn commit_file_annotation(ui: Ui) {
             body: trimmed_owned,
             author: None,
             edited_by_user: false,
+            ..Default::default()
         });
     });
+    sync_workbench_draft_to_server(ui);
     batch(move || {
         ui.files.workbench_file_composer.set(None);
         ui.files.workbench_file_composer_draft.set(String::new());
@@ -1321,13 +1427,36 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                     .truncate()
                     .min_w(px(0.)),
                 )
-                .child(chrome_button(
-                    Icon::Close,
-                    "Close notes drawer",
-                    move |_| {
-                        let _ = ui.files.workbench_notes_drawer_open.try_set(false);
-                    },
-                )),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .flex_shrink_0()
+                        .child(
+                            press_target()
+                                .h(px(22.))
+                                .px_1p5()
+                                .rounded(px(4.))
+                                .items_center()
+                                .justify_center()
+                                .bg(CLEAR)
+                                .hover(|s| s.bg(INSET))
+                                .focus(|s| s.border_1().border_color(ACCENT))
+                                .accessibility_label("Clear notes")
+                                .on_press(move || {
+                                    clear_workbench_annotations(ui);
+                                })
+                                .child(muted("Clear").text_size(px(11.))),
+                        )
+                        .child(chrome_button(
+                            Icon::Close,
+                            "Close notes drawer",
+                            move |_| {
+                                let _ = ui.files.workbench_notes_drawer_open.try_set(false);
+                            },
+                        )),
+                ),
         )
         // Flat 1px hairline list with 2px ACCENT left rail per item
         .child(
@@ -1735,9 +1864,10 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                         })
                         .on_blur(move |_: &()| {
                             let _ = summary_focused.try_set(false);
+                            sync_workbench_draft_to_server(ui);
                         })
                         .accessibility_label("Annotation summary")
-                        .placeholder("Summary (optional)")
+                        .placeholder("Summary…")
                         .line_numbers(false)
                         .folding(false)
                         .soft_wrap(true)
@@ -2186,15 +2316,43 @@ pub(super) fn workbench_annotation_bar(
         }
     });
 
+    effect(move || {
+        let cid = submit_card.get();
+        if cid.is_empty() {
+            return;
+        }
+        let _rev = ui
+            .index
+            .with(|idx| idx.review_draft(&cid).map(|d| (d.revision, d.updated_at)));
+        let checkout = active_checkout.get_untracked();
+        sync_workbench_draft_scope(ui, checkout.as_ref());
+        hydrate_workbench_card_draft(ui, &cid, false);
+    });
+
+    let active_card_running = computed(move || {
+        let cid = submit_card.get();
+        if cid.is_empty() {
+            return false;
+        }
+        ui.views
+            .card_status
+            .with(|cs| cs.get(&cid).is_some_and(|s| !s.running.is_empty()))
+    });
+
     let default_target_tip_memo = computed(move || {
         if !bar_visible.get() {
             return "Send notes to conversation".to_owned();
         }
         let checkout = active_checkout.get();
+        let verb = if active_card_running.get() {
+            "Queue for"
+        } else {
+            "Send to"
+        };
         ranked_targets_tracked(ui, checkout.as_ref())
             .into_iter()
             .next()
-            .map(|t| format!("Send to {}", t.label))
+            .map(|t| format!("{verb} {}", t.label))
             .unwrap_or_else(|| "Send notes to conversation".to_owned())
     });
 
@@ -2229,93 +2387,115 @@ pub(super) fn workbench_annotation_bar(
                         .items_center()
                         .justify_between()
                         .gap_1()
-                        // Left: N note(s) toggle button
+                        // Left: [● blocker dot] N note(s) ▴ [● sync dot]
                         .child(
-                            press_target()
-                                .h(px(24.))
-                                .px_1p5()
-                                .rounded(px(4.))
-                                .min_w(px(0.))
-                                .flex_shrink(1.0)
+                            view()
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
-                                .bg(move || if notes_open.get() { SELECTED } else { CLEAR })
-                                .hover(|s| s.bg(INSET))
-                                .focus(|s| s.border_1().border_color(ACCENT))
-                                .expanded(move || Some(notes_open.get()))
-                                .accessibility_label("Toggle notes drawer")
-                                .on_press(move || {
-                                    let next = !notes_open.get_untracked();
-                                    batch(move || {
-                                        let _ = notes_open.try_set(next);
-                                        if next {
-                                            let _ = picker_open.try_set(false);
-                                            st.submit_open.set(false);
-                                        }
-                                    });
-                                })
+                                .min_w(px(0.))
+                                .flex_shrink(1.0)
                                 .child(
-                                    label(move || {
-                                        let count = st.pending_comments.with(Vec::len);
-                                        let open = notes_open.get();
-                                        let chevron = if open { "▾" } else { "▴" };
-                                        if count == 0
-                                            && !st.submit_summary.with(|s| s.trim().is_empty())
-                                        {
-                                            format!("Summary {chevron}")
-                                        } else {
-                                            format!(
-                                                "{count} note{} {chevron}",
-                                                if count == 1 { "" } else { "s" },
-                                            )
-                                        }
-                                    })
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(
-                                        move || if notes_open.get() { ACCENT } else { TEXT },
-                                    )
-                                    .truncate()
-                                    .min_w(px(0.)),
-                                ),
+                                    press_target()
+                                        .h(px(24.))
+                                        .px_1p5()
+                                        .rounded(px(4.))
+                                        .min_w(px(0.))
+                                        .flex_shrink(1.0)
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .bg(move || if notes_open.get() { SELECTED } else { CLEAR })
+                                        .hover(|s| s.bg(INSET))
+                                        .focus(|s| s.border_1().border_color(ACCENT))
+                                        .expanded(move || Some(notes_open.get()))
+                                        .accessibility_label("Toggle notes drawer")
+                                        .on_press(move || {
+                                            let next = !notes_open.get_untracked();
+                                            batch(move || {
+                                                let _ = notes_open.try_set(next);
+                                                if next {
+                                                    let _ = picker_open.try_set(false);
+                                                    st.submit_open.set(false);
+                                                }
+                                            });
+                                        })
+                                        .child(when(
+                                            move || {
+                                                st.pending_comments.with(|list| {
+                                                    list.iter()
+                                                        .any(PendingInlineComment::is_blocker)
+                                                })
+                                            },
+                                            move || {
+                                                view()
+                                                    .w(px(6.))
+                                                    .h(px(6.))
+                                                    .rounded(px(3.))
+                                                    .bg(DANGER)
+                                                    .flex_shrink_0()
+                                            },
+                                        ))
+                                        .child(
+                                            label(move || {
+                                                let count = st.pending_comments.with(|list| {
+                                                    list.iter().filter(|c| c.is_included()).count()
+                                                });
+                                                let open = notes_open.get();
+                                                let chevron = if open { "▾" } else { "▴" };
+                                                if count == 0
+                                                    && !st
+                                                        .submit_summary
+                                                        .with(|s| s.trim().is_empty())
+                                                {
+                                                    format!("Summary {chevron}")
+                                                } else {
+                                                    format!(
+                                                        "{count} note{} {chevron}",
+                                                        if count == 1 { "" } else { "s" },
+                                                    )
+                                                }
+                                            })
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                if notes_open.get() { ACCENT } else { TEXT }
+                                            })
+                                            .truncate()
+                                            .min_w(px(0.)),
+                                        ),
+                                )
+                                .child(when(
+                                    move || ui.is_method_pending("review.draft.set"),
+                                    move || {
+                                        view()
+                                            .w(px(5.))
+                                            .h(px(5.))
+                                            .rounded(px(3.))
+                                            .bg(MUTED)
+                                            .flex_shrink_0()
+                                    },
+                                )),
                         )
-                        // Right: Copy | Send ▾ | Clear
+                        // Right: [⎘] icon-only Copy | [Send/Queue ▾]
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
                                 .flex_shrink_0()
-                                .child(
-                                    view()
-                                        .flex_shrink_0()
-                                        .tooltip(
-                                            hint_tooltip("Copy notes as Markdown")
-                                                .placement(Placement::Top),
-                                        )
-                                        .child(
-                                            press_target()
-                                                .h(px(24.))
-                                                .px_1p5()
-                                                .rounded(px(4.))
-                                                .items_center()
-                                                .justify_center()
-                                                .bg(CLEAR)
-                                                .hover(|s| s.bg(INSET))
-                                                .focus(|s| s.border_1().border_color(ACCENT))
-                                                .accessibility_label("Copy notes for Agent")
-                                                .on_press(move || {
-                                                    copy_workbench_annotations(ui);
-                                                })
-                                                .child(
-                                                    label("Copy")
-                                                        .text_size(px(11.5))
-                                                        .font_weight(FontWeight::MEDIUM),
-                                                ),
-                                        ),
-                                )
-                                // Split Send button (joined flat pair, zero nested borders)
+                                .child(copy_icon_button(
+                                    "Copy notes for Agent",
+                                    "Copy Markdown",
+                                    24.0,
+                                    13.0,
+                                    INSET,
+                                    Placement::Top,
+                                    move || {
+                                        copy_workbench_annotations(ui);
+                                    },
+                                ))
+                                // Split Send/Queue button (joined flat pair, zero nested borders)
                                 .child(
                                     view()
                                         .flex_row()
@@ -2351,10 +2531,16 @@ pub(super) fn workbench_annotation_bar(
                                                             send_workbench_annotations(ui, None);
                                                         })
                                                         .child(
-                                                            text("Send")
-                                                                .text_size(px(11.5))
-                                                                .font_weight(FontWeight::MEDIUM)
-                                                                .text_color(ON_ACCENT),
+                                                            text(move || {
+                                                                if active_card_running.get() {
+                                                                    "Queue"
+                                                                } else {
+                                                                    "Send"
+                                                                }
+                                                            })
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(ON_ACCENT),
                                                         ),
                                                 ),
                                         )
@@ -2370,7 +2556,7 @@ pub(super) fn workbench_annotation_bar(
                                             view()
                                                 .flex_shrink_0()
                                                 .tooltip(
-                                                    hint_tooltip("Choose conversation")
+                                                    hint_tooltip("Choose destination")
                                                         .placement(Placement::Top),
                                                 )
                                                 .child(
@@ -2410,22 +2596,6 @@ pub(super) fn workbench_annotation_bar(
                                                         ),
                                                 ),
                                         ),
-                                )
-                                .child(
-                                    press_target()
-                                        .h(px(24.))
-                                        .px_1p5()
-                                        .rounded(px(4.))
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(CLEAR)
-                                        .hover(|s| s.bg(INSET))
-                                        .focus(|s| s.border_1().border_color(ACCENT))
-                                        .accessibility_label("Clear notes")
-                                        .on_press(move || {
-                                            clear_workbench_annotations(ui);
-                                        })
-                                        .child(muted("Clear").text_size(px(11.5))),
                                 ),
                         ),
                 )

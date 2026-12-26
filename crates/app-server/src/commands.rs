@@ -1434,6 +1434,7 @@ impl AppServer {
             "review.send_agent" => self.review_send_agent(p),
             "review.run_agent" => self.review_run_agent(p),
             "review.draft.set" => self.review_draft_set(p),
+            "review.draft.merge_findings" => self.review_draft_merge_findings(p),
             "review.draft.clear" => self.review_draft_clear(p),
             "agent.open" => self.open_agent(p),
             "agent.bind" => {
@@ -1470,7 +1471,7 @@ impl AppServer {
                 anyhow::bail!("Legacy PTY agent retry has been removed; retry via workflow or agent chat")
             }),
             "execution.output" | "terminal.output" => self.output(strp(&p, "terminal_id")?),
-            "resource.read" => self.read_resource(strp(&p, "card_id")?, strp(&p, "path")?),
+            "resource.read" => self.read_resource_rpc(&p),
             "resource.materialize" => {
                 let card: Card = self.store.lock().unwrap().db().get(strp(&p, "card_id")?)?;
                 let path = strp(&p, "path")?;

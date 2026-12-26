@@ -1115,6 +1115,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 body: "Main checkout comment 1".into(),
                 author: None,
                 edited_by_user: false,
+                ..Default::default()
             },
             PendingInlineComment {
                 id: format!("main-2-{seed}"),
@@ -1128,6 +1129,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 body: "Main checkout comment 2".into(),
                 author: None,
                 edited_by_user: false,
+                ..Default::default()
             },
         ];
         live.submit_summary = format!("Main checkout notes ({seed})");
@@ -1194,6 +1196,7 @@ pub fn run(seed: u64) -> Result<u64> {
             body: "Worktree-only comment".into(),
             author: None,
             edited_by_user: false,
+            ..Default::default()
         });
 
         // Returning to main checkout via full `project_dir/` restores main's 2 comments & summary.
@@ -1442,6 +1445,7 @@ pub fn run(seed: u64) -> Result<u64> {
             body: "Standalone PR comment".into(),
             author: None,
             edited_by_user: false,
+            ..Default::default()
         });
         ensure!(
             rail_pending_count_pure(
@@ -3090,6 +3094,9 @@ pub fn run(seed: u64) -> Result<u64> {
         verify_upstream_default_base_ref_and_numstat(world)?;
         world.hit("review_events.upstream_default_base_ref_verified");
 
+        verify_card_216_review_draft_and_proof(world, seed)?;
+        world.hit("review_events.card_216_review_draft_and_proof_verified");
+
         // Final global quiesce, oracle verification, and zero-OS-spawn check.
         world.heal_and_quiesce(20_000)?;
         oracle.check_quiescent_invariants(world)?;
@@ -3370,5 +3377,367 @@ fn verify_upstream_default_base_ref_and_numstat(world: &mut SimWorld) -> Result<
     }
 
     let _ = world;
+    Ok(())
+}
+
+fn verify_card_216_review_draft_and_proof(world: &mut SimWorld, seed: u64) -> Result<()> {
+    let local_dir = world.client_data_dir.join("p-216-proof");
+    std::fs::create_dir_all(&local_dir)?;
+    let proj = world.server_call(
+        "local",
+        "project.create",
+        json!({
+            "name": format!("ReviewDraft216-{seed}"),
+            "directory": local_dir.to_string_lossy(),
+        }),
+    )?;
+    let pid = proj["id"].as_str().context("p-216 id")?.to_owned();
+    let card = world.server_call(
+        "local",
+        "card.create",
+        json!({
+            "project_id": pid,
+            "title": format!("Card 216 Unified Draft ({seed})"),
+            "body": "Verify CAS, merge_findings, tombstones, bounds, and bounded resource.read",
+        }),
+    )?;
+    let cid = card["id"].as_str().context("c-216 id")?.to_owned();
+    let card_num = card["number"].as_u64().context("c-216 number")?;
+
+    // 1. Canonical review.draft.set with Diff range + File surface + line==0 + hunk_header.
+    let set1 = world.server_call(
+        "local",
+        "review.draft.set",
+        json!({
+            "card_id": cid,
+            "summary": "Initial human review",
+            "verdict": "comment",
+            "comments": [
+                {
+                    "id": "human-1",
+                    "path": "src/review.rs",
+                    "line": 10,
+                    "end_line": 14,
+                    "side": "RIGHT",
+                    "surface": "diff",
+                    "hunk_header": "@@ -8,6 +10,8 @@",
+                    "origin": "human",
+                    "body": "Human range note"
+                },
+                {
+                    "id": "human-file",
+                    "path": "src/lib.rs",
+                    "line": 0,
+                    "side": "RIGHT",
+                    "surface": "file",
+                    "origin": "human",
+                    "body": "File-level architecture note"
+                }
+            ]
+        }),
+    )?;
+    let rev1 = set1["revision"].as_u64().context("rev1")?;
+    ensure!(rev1 == 1, "expected initial revision 1, got {rev1}");
+
+    // Idempotent identical retry with stale expected_revision=0 succeeds with rev1.
+    let retry_ok = world.server_call(
+        "local",
+        "review.draft.set",
+        json!({
+            "card_id": cid,
+            "expected_revision": 0,
+            "summary": "Initial human review",
+            "verdict": "comment",
+            "comments": [
+                {
+                    "id": "human-1",
+                    "path": "src/review.rs",
+                    "line": 10,
+                    "end_line": 14,
+                    "side": "RIGHT",
+                    "surface": "diff",
+                    "hunk_header": "@@ -8,6 +10,8 @@",
+                    "origin": "human",
+                    "body": "Human range note"
+                },
+                {
+                    "id": "human-file",
+                    "path": "src/lib.rs",
+                    "line": 0,
+                    "side": "RIGHT",
+                    "surface": "file",
+                    "origin": "human",
+                    "body": "File-level architecture note"
+                }
+            ]
+        }),
+    )?;
+    ensure!(
+        retry_ok["revision"].as_u64() == Some(rev1),
+        "idempotent retry must return current revision {rev1}"
+    );
+
+    // Non-identical stale CAS must fail with draft_conflict.
+    let stale_err = world
+        .server_call(
+            "local",
+            "review.draft.set",
+            json!({
+                "card_id": cid,
+                "expected_revision": 0,
+                "summary": "Divergent write",
+                "verdict": "comment",
+                "comments": []
+            }),
+        )
+        .expect_err("stale expected_revision must fail");
+    ensure!(
+        stale_err.to_string().contains("draft_conflict"),
+        "expected draft_conflict error, got: {stale_err:#}"
+    );
+
+    // 2. Atomic review.draft.merge_findings: preserves human notes, sorts Blocker < Nit,
+    //    escalates verdict to request_changes, and preserves pre-send dismissed state on re-run.
+    let merged1 = world.server_call(
+        "local",
+        "review.draft.merge_findings",
+        json!({
+            "card_id": cid,
+            "replace_scope": "reviewer_id",
+            "run_meta": {
+                "run_id": "ask:run-1",
+                "reviewer_id": "codex",
+                "author": "Codex",
+                "verdict": "request_changes",
+                "compare_sha": "abc1234"
+            },
+            "findings": [
+                {
+                    "id": "f-nit",
+                    "path": "src/b.rs",
+                    "line": 20,
+                    "side": "RIGHT",
+                    "severity": "nit",
+                    "body": "Rename variable"
+                },
+                {
+                    "id": "f-blocker",
+                    "path": "src/a.rs",
+                    "line": 5,
+                    "end_line": 8,
+                    "side": "RIGHT",
+                    "severity": "blocker",
+                    "body": "Missing revision check"
+                }
+            ]
+        }),
+    )?;
+    let rev2 = merged1["revision"].as_u64().context("rev2")?;
+    ensure!(
+        rev2 == 2,
+        "merge_findings must bump revision to 2, got {rev2}"
+    );
+    let d2: canban_types::ReviewDraft = serde_json::from_value(merged1["draft"].clone())?;
+    ensure!(
+        d2.verdict == "request_changes"
+            && d2.comments.len() == 4
+            && d2.comments[0].id == "human-1"
+            && d2.comments[1].id == "human-file"
+            && d2.comments[2].id == "f-blocker"
+            && d2.comments[3].id == "f-nit",
+        "merge_findings must keep human notes first and sort reviewer findings deterministically: {d2:?}"
+    );
+
+    // Dismiss f-nit via human review.draft.set, then re-run reviewer -> f-nit stays dismissed.
+    let mut updated_comments: Vec<Value> = d2
+        .comments
+        .iter()
+        .map(|c| serde_json::to_value(c).unwrap())
+        .collect();
+    updated_comments[3]["status"] = json!("dismissed");
+    let dismissed_res = world.server_call(
+        "local",
+        "review.draft.set",
+        json!({
+            "card_id": cid,
+            "expected_revision": rev2,
+            "summary": d2.summary,
+            "verdict": d2.verdict,
+            "comments": updated_comments,
+        }),
+    )?;
+    let rev3 = dismissed_res["revision"].as_u64().context("rev3")?;
+    ensure!(rev3 == 3, "expected rev3 == 3, got {rev3}");
+
+    let merged2 = world.server_call(
+        "local",
+        "review.draft.merge_findings",
+        json!({
+            "card_id": cid,
+            "replace_scope": "reviewer_id",
+            "run_meta": {
+                "run_id": "ask:run-2",
+                "reviewer_id": "codex",
+                "author": "Codex",
+                "verdict": "comment",
+                "compare_sha": "abc1234"
+            },
+            "findings": [
+                {
+                    "id": "f-nit-2",
+                    "path": "src/b.rs",
+                    "line": 20,
+                    "side": "RIGHT",
+                    "severity": "nit",
+                    "body": "Rename variable"
+                }
+            ]
+        }),
+    )?;
+    let d3: canban_types::ReviewDraft = serde_json::from_value(merged2["draft"].clone())?;
+    ensure!(
+        d3.revision == 4
+            && d3
+                .comments
+                .iter()
+                .find(|c| c.body == "Rename variable")
+                .is_some_and(|c| c.status == canban_types::ReviewCommentStatus::Dismissed),
+        "pre-send dismissed finding must remain dismissed across reviewer re-run: {d3:?}"
+    );
+
+    // 3. Bounds check: > 100 comments rejected.
+    let too_many: Vec<Value> = (0..101)
+        .map(|i| {
+            json!({
+                "path": "src/a.rs",
+                "line": i + 1,
+                "side": "RIGHT",
+                "body": "x"
+            })
+        })
+        .collect();
+    ensure!(
+        world
+            .server_call(
+                "local",
+                "review.draft.set",
+                json!({
+                    "card_id": cid,
+                    "summary": "",
+                    "verdict": "comment",
+                    "comments": too_many,
+                }),
+            )
+            .is_err(),
+        "review.draft.set must reject > 100 comments"
+    );
+
+    // 4. Tombstone check: review.draft.clear writes data='null' with bumped revision (5),
+    //    preventing stale expected_revision=4 from resurrecting the cleared draft.
+    let cleared = world.server_call(
+        "local",
+        "review.draft.clear",
+        json!({
+            "card_id": cid,
+            "expected_revision": d3.revision,
+        }),
+    )?;
+    let rev5 = cleared["revision"].as_u64().context("rev5")?;
+    ensure!(
+        cleared["cleared"] == true && rev5 == 5,
+        "review.draft.clear must write tombstone at rev 5, got {cleared}"
+    );
+    let resurrect_err = world
+        .server_call(
+            "local",
+            "review.draft.set",
+            json!({
+                "card_id": cid,
+                "expected_revision": 4,
+                "summary": "Zombie offline save",
+                "verdict": "comment",
+                "comments": []
+            }),
+        )
+        .expect_err("stale save must not resurrect tombstoned draft");
+    ensure!(
+        resurrect_err.to_string().contains("draft_conflict"),
+        "expected draft_conflict against tombstone, got: {resurrect_err:#}"
+    );
+
+    // 5. Bounded resource.read tail truncation on a synthetic 120 KiB script log.
+    let local_home = world
+        .servers
+        .get("local")
+        .or_else(|| world.servers.values().next())
+        .context("server handle")?
+        .home
+        .clone();
+    let card_dir = canban_context::card_dir(&local_home, &pid, card_num);
+    let log_dir = card_dir.join("logs");
+    std::fs::create_dir_all(&log_dir)?;
+    let log_file = log_dir.join("script-test.log");
+    let mut big_log = String::with_capacity(130_000);
+    for i in 0..2_000 {
+        big_log.push_str(&format!(
+            "line-{i:04}: deterministic test output payload 0123456789abcdef\n"
+        ));
+    }
+    std::fs::write(&log_file, &big_log)?;
+    let rel_path = canban_context::relative(&local_home, &log_file)?;
+    let tail_res = world.server_call(
+        "local",
+        "resource.read",
+        json!({
+            "card_id": cid,
+            "path": rel_path,
+            "tail_bytes": 16_384,
+            "tail_lines": 80,
+        }),
+    )?;
+    let body = tail_res["body"].as_str().unwrap_or("");
+    ensure!(
+        tail_res["truncated"] == true
+            && tail_res["returned_lines"].as_u64() == Some(80)
+            && body.contains("line-1999:")
+            && !body.contains("line-0000:"),
+        "bounded resource.read must return last 80 lines with truncated=true: {tail_res}"
+    );
+
+    // 6. canban-sync offline outbox coalescing for review.draft.set / review.draft.clear.
+    let mut outbox = canban_sync::Outbox::new_in_memory();
+    let m1 = canban_sync::Mutation {
+        id: "m-draft-1".into(),
+        host_id: "remote-a".into(),
+        card_id: cid.clone(),
+        kind: canban_sync::MutationKind::ReviewDraftSet,
+        params: json!({"card_id": cid, "summary": "v1", "comments": []}),
+        base: Default::default(),
+        sent_params: Value::Null,
+        retry_same_params: false,
+        state: canban_sync::MutationState::Queued,
+        created_at: 100,
+        attempts: 0,
+    };
+    let m2 = canban_sync::Mutation {
+        id: "m-draft-2".into(),
+        host_id: "remote-a".into(),
+        card_id: cid.clone(),
+        kind: canban_sync::MutationKind::ReviewDraftSet,
+        params: json!({"card_id": cid, "summary": "v2", "comments": []}),
+        base: Default::default(),
+        sent_params: Value::Null,
+        retry_same_params: false,
+        state: canban_sync::MutationState::Queued,
+        created_at: 200,
+        attempts: 0,
+    };
+    outbox.enqueue(m1)?;
+    outbox.enqueue(m2)?;
+    ensure!(
+        outbox.ops.len() == 1 && outbox.ops[0].params["summary"] == "v2",
+        "consecutive queued review.draft.set must coalesce to latest"
+    );
+
     Ok(())
 }

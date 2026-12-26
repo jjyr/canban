@@ -504,6 +504,71 @@ fn apply_one(snapshot: &mut Snapshot, host_id: &str, op: &Mutation) {
                 }
             }
         }
+        MutationKind::ReviewDraftSet => {
+            if matches!(op.state, MutationState::Queued | MutationState::InFlight)
+                && !op.card_id.is_empty()
+            {
+                let mut comments = Vec::new();
+                if let Some(arr) = op.params.get("comments").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Ok(c) =
+                            serde_json::from_value::<canban_types::ReviewDraftComment>(item.clone())
+                        {
+                            comments.push(c);
+                        }
+                    }
+                }
+                let summary = op
+                    .params
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                let verdict = op
+                    .params
+                    .get("verdict")
+                    .and_then(Value::as_str)
+                    .unwrap_or("comment")
+                    .to_owned();
+                let compare_sha = op
+                    .params
+                    .get("compare_sha")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                if summary.trim().is_empty() && comments.is_empty() {
+                    snapshot.review_drafts.retain(|d| d.card_id != op.card_id);
+                } else if let Some(existing) = snapshot
+                    .review_drafts
+                    .iter_mut()
+                    .find(|d| d.card_id == op.card_id)
+                {
+                    existing.summary = summary;
+                    existing.verdict = verdict;
+                    existing.comments = comments;
+                    if compare_sha.is_some() {
+                        existing.compare_sha = compare_sha;
+                    }
+                    existing.updated_at = op.created_at;
+                } else {
+                    snapshot.review_drafts.push(canban_types::ReviewDraft {
+                        card_id: op.card_id.clone(),
+                        compare_sha,
+                        summary,
+                        verdict,
+                        comments,
+                        updated_at: op.created_at,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        MutationKind::ReviewDraftClear => {
+            if matches!(op.state, MutationState::Queued | MutationState::InFlight)
+                && !op.card_id.is_empty()
+            {
+                snapshot.review_drafts.retain(|d| d.card_id != op.card_id);
+            }
+        }
         MutationKind::AddComment | MutationKind::SyncGlobalEnv => {}
     }
 }
@@ -525,6 +590,8 @@ pub fn compute_pending_sync(ops: &[Mutation]) -> BTreeMap<String, SyncMark> {
                 | MutationKind::ChatThreadUpdate
                 | MutationKind::ChatThreadDelete
                 | MutationKind::ActionResolve
+                | MutationKind::ReviewDraftSet
+                | MutationKind::ReviewDraftClear
         ) || op.card_id.is_empty()
         {
             continue;

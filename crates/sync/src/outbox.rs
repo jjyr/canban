@@ -33,6 +33,8 @@ pub enum MutationKind {
     ChatThreadUpdate,
     ChatThreadDelete,
     ActionResolve,
+    ReviewDraftSet,
+    ReviewDraftClear,
 }
 
 impl MutationKind {
@@ -57,6 +59,8 @@ impl MutationKind {
             Self::ChatThreadUpdate => "chat.thread.update",
             Self::ChatThreadDelete => "chat.thread.delete",
             Self::ActionResolve => "action.resolve",
+            Self::ReviewDraftSet => "review.draft.set",
+            Self::ReviewDraftClear => "review.draft.clear",
         }
     }
 
@@ -81,6 +85,8 @@ impl MutationKind {
             Self::ChatThreadUpdate => "Update Conversation",
             Self::ChatThreadDelete => "Delete Conversation",
             Self::ActionResolve => "Resolve Pending Action",
+            Self::ReviewDraftSet => "Save Review Draft",
+            Self::ReviewDraftClear => "Clear Review Draft",
         }
     }
 }
@@ -158,6 +164,9 @@ impl Mutation {
                     .or_else(|| (!self.card_id.is_empty()).then_some(self.card_id.as_str()))
                     .unwrap_or(self.id.as_str());
                 format!("pending_action:{aid}")
+            }
+            MutationKind::ReviewDraftSet | MutationKind::ReviewDraftClear => {
+                format!("review_draft:{}", self.card_id)
             }
             _ => self.card_id.clone(),
         }
@@ -396,6 +405,29 @@ impl Outbox {
             }
             Ok(())
         };
+        if matches!(
+            mutation.kind,
+            MutationKind::ReviewDraftSet | MutationKind::ReviewDraftClear
+        ) && !mutation.card_id.is_empty()
+        {
+            let block_key = mutation.block_key();
+            if let Some(last_pos) = self.ops.iter().rposition(|m| m.block_key() == block_key)
+                && matches!(
+                    self.ops[last_pos].kind,
+                    MutationKind::ReviewDraftSet | MutationKind::ReviewDraftClear
+                )
+                && matches!(self.ops[last_pos].state, MutationState::Queued)
+                && !self.ops[last_pos].retry_same_params
+            {
+                self.ops[last_pos].kind = mutation.kind;
+                self.ops[last_pos].params = mutation.params;
+                self.ops[last_pos].created_at = mutation.created_at;
+                self.ops[last_pos].attempts = 0;
+                let updated = self.ops[last_pos].clone();
+                save_or_rollback(self)?;
+                return Ok((updated, true));
+            }
+        }
         if mutation.kind == MutationKind::SyncGlobalEnv {
             // Explicit sync retries clear prior failed/conflict SyncGlobalEnv entries so
             // `"__global_env__"` is unblocked before queuing/coalescing the next attempt.

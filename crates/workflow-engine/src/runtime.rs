@@ -1165,8 +1165,9 @@ impl<'a> WorkflowTx<'a> {
     }
 
     fn finish_script_step(
+        &self,
         run: &mut WorkflowRun,
-        outcome: ScriptOutcome<'_>,
+        mut outcome: ScriptOutcome<'_>,
     ) -> Result<Option<String>> {
         ensure!(
             run.state == "waiting_script",
@@ -1180,11 +1181,29 @@ impl<'a> WorkflowTx<'a> {
             ),
             "Current step is not a Script step"
         );
+        let duration_ms = run
+            .inputs
+            .get("script_started_at")
+            .and_then(Value::as_u64)
+            .map(|started| self.now_ms.saturating_sub(started));
+        if let (Some(dur), Some(obj)) = (duration_ms, outcome.output.as_object_mut()) {
+            obj.insert("duration_ms".into(), json!(dur));
+        }
         merge_env_into_run(run, outcome.exported_env);
         if let Some(obj) = run.inputs.as_object_mut() {
             obj.remove("script_started_at");
             obj.remove("script_terminal");
         }
+        run.history.push(json!({
+            "step": key,
+            "visit": run.visit,
+            "event": "completed",
+            "duration_ms": duration_ms,
+            "exit_code": outcome.output["exit_code"],
+            "path": outcome.output["path"],
+            "outputs": outcome.output,
+            "at": self.now_ms,
+        }));
         run.outputs.insert(key, outcome.output);
         Ok(run.inputs["pending_next"].as_str().map(str::to_owned))
     }
@@ -1193,7 +1212,7 @@ impl<'a> WorkflowTx<'a> {
         &self,
         run: &mut WorkflowRun,
         card: Option<&Card>,
-        failure: &ScriptFailure<'_>,
+        failure: &mut ScriptFailure<'_>,
     ) -> Result<Option<String>> {
         ensure!(
             run.state == "waiting_script",
@@ -1204,6 +1223,14 @@ impl<'a> WorkflowTx<'a> {
             Some(WorkflowStep::Script { on_failure, .. }) => on_failure.clone(),
             _ => bail!("Current step is not a Script step"),
         };
+        let duration_ms = run
+            .inputs
+            .get("script_started_at")
+            .and_then(Value::as_u64)
+            .map(|started| self.now_ms.saturating_sub(started));
+        if let (Some(dur), Some(obj)) = (duration_ms, failure.outcome.output.as_object_mut()) {
+            obj.insert("duration_ms".into(), json!(dur));
+        }
         merge_env_into_run(run, failure.outcome.exported_env);
         if let Some(obj) = run.inputs.as_object_mut() {
             obj.remove("script_started_at");
@@ -1213,6 +1240,7 @@ impl<'a> WorkflowTx<'a> {
             "step": key,
             "visit": run.visit,
             "event": "failed",
+            "duration_ms": duration_ms,
             "outputs": failure.outcome.output,
             "at": self.now_ms,
         }));
@@ -1280,7 +1308,7 @@ impl<'a> WorkflowTx<'a> {
         run: &mut WorkflowRun,
         outcome: ScriptOutcome<'_>,
     ) -> Result<()> {
-        let to = Self::finish_script_step(run, outcome)?;
+        let to = self.finish_script_step(run, outcome)?;
         self.advance_step(run, to);
         self.drive(card, run)
     }
@@ -1292,10 +1320,10 @@ impl<'a> WorkflowTx<'a> {
         &self,
         card: &mut Card,
         run: &mut WorkflowRun,
-        failure: ScriptFailure<'_>,
+        mut failure: ScriptFailure<'_>,
     ) -> Result<()> {
         if self
-            .record_script_failure(run, Some(card), &failure)?
+            .record_script_failure(run, Some(card), &mut failure)?
             .is_some()
         {
             return self.drive(card, run);
@@ -2161,7 +2189,7 @@ impl<'a> WorkflowTx<'a> {
             run.card_id.is_none(),
             "complete_cardless_script requires a cardless WorkflowRun"
         );
-        let to = Self::finish_script_step(run, outcome)?;
+        let to = self.finish_script_step(run, outcome)?;
         self.advance_step(run, to);
         self.drive_cardless(run)
     }
@@ -2171,13 +2199,16 @@ impl<'a> WorkflowTx<'a> {
     pub fn fail_cardless_script(
         &self,
         run: &mut WorkflowRun,
-        failure: ScriptFailure<'_>,
+        mut failure: ScriptFailure<'_>,
     ) -> Result<()> {
         ensure!(
             run.card_id.is_none(),
             "fail_cardless_script requires a cardless WorkflowRun"
         );
-        if self.record_script_failure(run, None, &failure)?.is_some() {
+        if self
+            .record_script_failure(run, None, &mut failure)?
+            .is_some()
+        {
             return self.drive_cardless(run);
         }
         run.state = "failed".into();

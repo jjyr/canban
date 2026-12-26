@@ -204,12 +204,22 @@ impl ReviewDraftSnapshot {
                 path: c.path.clone(),
                 section: c.section.clone(),
                 line: c.line,
-                end_line: None,
+                end_line: c.end_line,
                 side: c.side.clone(),
-                source: AnnotationSource::Diff,
+                source: match c.surface {
+                    canban_types::ReviewAnnotationSurface::Diff => AnnotationSource::Diff,
+                    canban_types::ReviewAnnotationSurface::File => AnnotationSource::File,
+                },
+                hunk_header: c.hunk_header.clone(),
                 snippet: c.snippet.clone(),
                 body: c.body.clone(),
+                origin: c.effective_origin(),
+                severity: c.severity,
+                status: c.status,
                 author: c.author.clone(),
+                reviewer_id: c.reviewer_id.clone(),
+                reviewer_run_id: c.reviewer_run_id.clone(),
+                anchor_sha: c.anchor_sha.clone(),
                 edited_by_user: c.edited_by_user,
             })
             .collect();
@@ -219,13 +229,14 @@ impl ReviewDraftSnapshot {
             _ => "COMMENT",
         }
         .to_owned();
+        let draft_ver = draft.revision.max(draft.updated_at);
         Self {
             pending_comments,
             submit_summary: draft.summary.clone(),
             submit_gh_event,
             draft_anchor_sha: draft.compare_sha.clone(),
             draft_drift_dismissed: false,
-            loaded_draft_key: (draft.card_id.clone(), draft.updated_at),
+            loaded_draft_key: (draft.card_id.clone(), draft_ver),
         }
     }
 }
@@ -303,7 +314,7 @@ pub fn plan_server_draft_hydration(
     force: bool,
 ) -> HydrateAction {
     if let Some(draft) = server_draft {
-        let key = (card_id.to_owned(), draft.updated_at);
+        let key = (card_id.to_owned(), draft.revision.max(draft.updated_at));
         if !force && current_loaded_key == &key {
             return HydrateAction::Unchanged;
         }
@@ -400,7 +411,7 @@ impl AnnotationSource {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PendingInlineComment {
     pub id: String,
     pub path: String,
@@ -409,13 +420,67 @@ pub struct PendingInlineComment {
     pub end_line: Option<u64>,
     pub side: String, // "LEFT" | "RIGHT"
     pub source: AnnotationSource,
+    pub hunk_header: Option<String>,
     pub snippet: String,
     pub body: String,
+    pub origin: canban_types::ReviewCommentOrigin,
+    pub severity: Option<canban_types::ReviewSeverity>,
+    pub status: canban_types::ReviewCommentStatus,
     pub author: Option<String>,
+    pub reviewer_id: Option<String>,
+    pub reviewer_run_id: Option<String>,
+    pub anchor_sha: Option<String>,
     pub edited_by_user: bool,
 }
 
 impl PendingInlineComment {
+    pub fn is_included(&self) -> bool {
+        self.status.is_included()
+    }
+
+    pub fn is_blocker(&self) -> bool {
+        self.is_included() && self.severity == Some(canban_types::ReviewSeverity::Blocker)
+    }
+
+    pub fn to_server_json(&self) -> Value {
+        let surface = match self.source {
+            AnnotationSource::Diff => "diff",
+            AnnotationSource::File => "file",
+        };
+        let origin = match self.origin {
+            canban_types::ReviewCommentOrigin::Human => "human",
+            canban_types::ReviewCommentOrigin::Reviewer => "reviewer",
+        };
+        let status = match self.status {
+            canban_types::ReviewCommentStatus::Active => "active",
+            canban_types::ReviewCommentStatus::Accepted => "accepted",
+            canban_types::ReviewCommentStatus::Dismissed => "dismissed",
+        };
+        let severity = self.severity.map(|s| match s {
+            canban_types::ReviewSeverity::Blocker => "blocker",
+            canban_types::ReviewSeverity::Nit => "nit",
+        });
+        json!({
+            "id": self.id,
+            "path": self.path,
+            "section": self.section,
+            "line": self.line,
+            "end_line": self.end_line,
+            "side": self.side,
+            "surface": surface,
+            "hunk_header": self.hunk_header,
+            "snippet": self.snippet,
+            "body": self.body,
+            "origin": origin,
+            "severity": severity,
+            "status": status,
+            "author": self.author,
+            "reviewer_id": self.reviewer_id,
+            "reviewer_run_id": self.reviewer_run_id,
+            "anchor_sha": self.anchor_sha,
+            "edited_by_user": self.edited_by_user,
+        })
+    }
     pub fn normalized_range(&self) -> Option<(u64, u64)> {
         if self.line == 0 {
             return None;
@@ -979,13 +1044,15 @@ fn append_formatted_annotation(out: &mut String, idx: usize, item: &PendingInlin
     }
 }
 
-/// Formats unified Diff + Files annotations into clean Agent-ready Markdown.
+/// Formats unified Diff + Files annotations into clean Agent-ready Markdown, excluding dismissed findings.
 pub fn format_agent_annotations(
     context_label: &str,
     summary: &str,
     comments: &[PendingInlineComment],
 ) -> String {
-    if comments.is_empty() && summary.trim().is_empty() {
+    let included: Vec<&PendingInlineComment> =
+        comments.iter().filter(|c| c.is_included()).collect();
+    if included.is_empty() && summary.trim().is_empty() {
         return String::new();
     }
     let ctx = context_label.trim();
@@ -999,10 +1066,8 @@ pub fn format_agent_annotations(
         out.push_str(summary.trim());
         out.push('\n');
     }
-    if !comments.is_empty() {
-        for (idx, item) in comments.iter().enumerate() {
-            append_formatted_annotation(&mut out, idx, item);
-        }
+    for (idx, item) in included.iter().enumerate() {
+        append_formatted_annotation(&mut out, idx, item);
     }
     out
 }
@@ -1012,15 +1077,17 @@ pub fn format_pending_markdown(
     summary: &str,
     comments: &[PendingInlineComment],
 ) -> String {
+    let included: Vec<&PendingInlineComment> =
+        comments.iter().filter(|c| c.is_included()).collect();
     let mut out = format!("### Code Review ({context_label})\n");
     if !summary.trim().is_empty() {
         out.push('\n');
         out.push_str(summary.trim());
         out.push('\n');
     }
-    if !comments.is_empty() {
+    if !included.is_empty() {
         out.push_str("\n#### Inline Comments\n");
-        for (idx, item) in comments.iter().enumerate() {
+        for (idx, item) in included.iter().enumerate() {
             append_formatted_annotation(&mut out, idx, item);
         }
     }

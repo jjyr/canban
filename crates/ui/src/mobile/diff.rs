@@ -140,8 +140,11 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
     let picker_open = signal(false);
     let picker_query = signal(String::new());
     let collapsed_hunks: Signal<BTreeSet<(String, usize)>> = signal(BTreeSet::new());
+    let note_target: Signal<Option<(String, u64, String)>> = signal(None);
+    let note_body = signal(String::new());
     let retry_tick = signal(0u64);
     let fetch_epoch = stored(0u64);
+    let draft_cid = card_id.clone();
 
     let query = computed({
         let cid = card_id.clone();
@@ -910,6 +913,43 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                                 .cursor_pointer()
                                                 .active(|s| s.opacity(0.65))
                                                 .accessibility_label(Some(SharedString::from(
+                                                    "Add note",
+                                                )))
+                                                .child(
+                                                    text("Note")
+                                                        .text_size(px(12.))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(ACCENT),
+                                                )
+                                                .on_press({
+                                                    let note_file = file.filename.clone();
+                                                    let first_ln = hunk
+                                                        .lines
+                                                        .iter()
+                                                        .find_map(|l| l.new_line.or(l.old_line))
+                                                        .unwrap_or(1);
+                                                    move |_: &()| {
+                                                        trigger_haptic(Haptic::Selection);
+                                                        note_target.set(Some((
+                                                            note_file.clone(),
+                                                            first_ln,
+                                                            "RIGHT".into(),
+                                                        )));
+                                                        note_body.set(String::new());
+                                                    }
+                                                }),
+                                        )
+                                        .child(
+                                            press_target()
+                                                .min_h(px(44.))
+                                                .min_w(px(44.))
+                                                .px_2p5()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .active(|s| s.opacity(0.65))
+                                                .accessibility_label(Some(SharedString::from(
                                                     "Quote hunk",
                                                 )))
                                                 .child(
@@ -934,18 +974,216 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                         ),
                                 );
                                         if !is_collapsed {
+                                            let server_draft = ui
+                                                .index
+                                                .with(|idx| idx.review_draft(&draft_cid).cloned());
+                                            let active_note_target = note_target.get();
                                             let mut lines_col = if wrap {
                                                 view().w_full()
                                             } else {
                                                 view().min_w(Percentage(1.0))
                                             };
                                             for line in hunk.lines {
-                                                lines_col = lines_col.child(render_diff_line(
+                                                let line_num = line.new_line.or(line.old_line);
+                                                let side_str = if line.kind == '-' {
+                                                    "LEFT"
+                                                } else {
+                                                    "RIGHT"
+                                                };
+                                                let row_el = render_diff_line(
                                                     line,
                                                     wrap,
                                                     font_size,
                                                     line_height,
-                                                ));
+                                                );
+                                                lines_col = lines_col.child(row_el);
+                                                if let Some(ln) = line_num {
+                                                    let is_composing = active_note_target
+                                                        .as_ref()
+                                                        .is_some_and(|(p, l, s)| {
+                                                            p == &file.filename
+                                                                && *l == ln
+                                                                && s == side_str
+                                                        });
+                                                    if let Some(ref draft) = server_draft {
+                                                        for c in draft.comments.iter().filter(|c| {
+                                                            c.path == file.filename
+                                                                && c.end_line.unwrap_or(c.line)
+                                                                    == ln
+                                                                && c.side == side_str
+                                                        }) {
+                                                            let is_dismissed =
+                                                                !c.status.is_included();
+                                                            let (rail, bg) = if is_dismissed {
+                                                                (BORDER_SUBTLE, INSET)
+                                                            } else if c.severity
+                                                                == Some(
+                                                                    canban_types::ReviewSeverity::Blocker,
+                                                                )
+                                                            {
+                                                                (DANGER, DANGER_FILL)
+                                                            } else if c.severity
+                                                                == Some(
+                                                                    canban_types::ReviewSeverity::Nit,
+                                                                )
+                                                            {
+                                                                (ATTENTION, INSET)
+                                                            } else {
+                                                                (ACCENT, INSET)
+                                                            };
+                                                            let header_txt = match (
+                                                                c.severity,
+                                                                c.author.as_deref(),
+                                                            ) {
+                                                                (
+                                                                    Some(
+                                                                        canban_types::ReviewSeverity::Blocker,
+                                                                    ),
+                                                                    Some(a),
+                                                                ) => format!("Blocker · {a}"),
+                                                                (
+                                                                    Some(
+                                                                        canban_types::ReviewSeverity::Nit,
+                                                                    ),
+                                                                    Some(a),
+                                                                ) => format!("Nit · {a}"),
+                                                                (_, Some(a)) => a.to_owned(),
+                                                                _ => "Note".to_owned(),
+                                                            };
+                                                            lines_col = lines_col.child(
+                                                                view()
+                                                                    .w_full()
+                                                                    .pl_3()
+                                                                    .pr_2()
+                                                                    .py_1p5()
+                                                                    .border_l(px(2.))
+                                                                    .border_color(rail)
+                                                                    .bg(bg)
+                                                                    .opacity(if is_dismissed {
+                                                                        0.45
+                                                                    } else {
+                                                                        1.0
+                                                                    })
+                                                                    .gap_0p5()
+                                                                    .child(
+                                                                        text(header_txt)
+                                                                            .text_size(px(11.))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(rail),
+                                                                    )
+                                                                    .child(
+                                                                        text(c.body.clone())
+                                                                            .text_size(px(12.5))
+                                                                            .text_color(TEXT),
+                                                                    ),
+                                                            );
+                                                        }
+                                                    }
+                                                    if is_composing {
+                                                        let save_cid = draft_cid.clone();
+                                                        let save_file = file.filename.clone();
+                                                        let save_side = side_str.to_owned();
+                                                        lines_col = lines_col.child(
+                                                            view()
+                                                                .w_full()
+                                                                .px_3()
+                                                                .py_2()
+                                                                .border_l(px(2.))
+                                                                .border_color(ACCENT)
+                                                                .bg(SURFACE)
+                                                                .gap_2()
+                                                                .child(mobile_field(
+                                                                    note_body,
+                                                                    "Add note…",
+                                                                ))
+                                                                .child(
+                                                                    view()
+                                                                        .flex_row()
+                                                                        .items_center()
+                                                                        .justify_end()
+                                                                        .gap_2()
+                                                                        .child(mobile_button(
+                                                                            "Cancel",
+                                                                            Variant::Quiet,
+                                                                            move |_| {
+                                                                                note_target
+                                                                                    .set(None);
+                                                                            },
+                                                                        ))
+                                                                        .child(mobile_button(
+                                                                            "Save",
+                                                                            Variant::Primary,
+                                                                            move |_| {
+                                                                                let text = note_body
+                                                                                    .get_untracked()
+                                                                                    .trim()
+                                                                                    .to_owned();
+                                                                                if text.is_empty() {
+                                                                                    return;
+                                                                                }
+                                                                                let existing = ui
+                                                                                    .index
+                                                                                    .with_untracked(
+                                                                                        |idx| {
+                                                                                            idx.review_draft(
+                                                                                                &save_cid,
+                                                                                            )
+                                                                                            .cloned()
+                                                                                        },
+                                                                                    );
+                                                                                let mut comments =
+                                                                                    existing
+                                                                                        .as_ref()
+                                                                                        .map(|d| {
+                                                                                            d.comments
+                                                                                                .clone()
+                                                                                        })
+                                                                                        .unwrap_or_default();
+                                                                                comments.push(
+                                                                                    canban_types::ReviewDraftComment {
+                                                                                        id: canban_types::id(),
+                                                                                        path: save_file.clone(),
+                                                                                        line: ln,
+                                                                                        side: save_side.clone(),
+                                                                                        body: text,
+                                                                                        ..Default::default()
+                                                                                    },
+                                                                                );
+                                                                                let mut payload =
+                                                                                    json!({
+                                                                                        "card_id": save_cid,
+                                                                                        "summary": existing.as_ref().map(|d| d.summary.as_str()).unwrap_or(""),
+                                                                                        "verdict": existing.as_ref().map(|d| d.verdict.as_str()).unwrap_or("comment"),
+                                                                                        "comments": comments,
+                                                                                    });
+                                                                                if let Some(rev) =
+                                                                                    existing
+                                                                                        .as_ref()
+                                                                                        .map(|d| {
+                                                                                            d.revision
+                                                                                        })
+                                                                                {
+                                                                                    payload["expected_revision"] =
+                                                                                        json!(rev);
+                                                                                }
+                                                                                dispatch(
+                                                                                    ui,
+                                                                                    "review.draft.set",
+                                                                                    payload,
+                                                                                );
+                                                                                note_target
+                                                                                    .set(None);
+                                                                                note_body.set(
+                                                                                    String::new(),
+                                                                                );
+                                                                            },
+                                                                        )),
+                                                                ),
+                                                        );
+                                                    }
+                                                }
                                             }
                                             if wrap {
                                                 diff_card = diff_card.child(lines_col);
