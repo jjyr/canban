@@ -312,16 +312,20 @@ where
 
     let auth_work = move || {
         auth::authenticate_noise_session(
-            &device_store,
-            &pairing_codes,
-            ts_verifier.as_deref(),
-            &ts_devices,
-            peer_addr,
-            &client_static,
-            &auth_mode,
-            pairing_code.as_deref(),
-            device_name.as_deref(),
-            allow_pairing,
+            &auth::NoiseAuthContext {
+                device_store: &device_store,
+                pairing_codes: &pairing_codes,
+                tailscale_verifier: ts_verifier.as_deref(),
+                tailscale_devices: &ts_devices,
+            },
+            &auth::NoiseAuthPeer {
+                peer_addr,
+                client_static: &client_static,
+                auth_mode: &auth_mode,
+                pairing_code: pairing_code.as_deref(),
+                device_name: device_name.as_deref(),
+                allow_pairing,
+            },
         )
     };
 
@@ -396,15 +400,17 @@ where
 
         let leftover = reader.buffer().to_vec();
         let inner = reader.into_inner().unsplit(writer);
-        return handle_mux_session(
-            inner,
-            leftover,
-            cfg,
+        let peer = AuthenticatedPeer {
             device_id,
-            client_pubkey_b64,
+            client_pubkey: client_pubkey_b64,
             compress_zstd,
-            stop_rx,
             inline_auth,
+        };
+        return handle_mux_session(
+            PrefixedStream::new(leftover, inner),
+            cfg,
+            peer,
+            stop_rx,
             handler,
         )
         .await;
@@ -413,40 +419,81 @@ where
     let leftover = reader.buffer().to_vec();
     let has_pipelined_bytes = !leftover.is_empty();
     let inner = reader.into_inner().unsplit(writer);
+    let peer = AuthenticatedPeer {
+        device_id,
+        client_pubkey: client_pubkey_b64,
+        compress_zstd: false,
+        inline_auth,
+    };
     let (conn_stop_tx, conn_stop_rx) = tokio::sync::watch::channel(false);
     let watcher = tokio::spawn(watch_stop_and_revocation(
         cfg.device_store.clone(),
         stop_rx,
         cfg.revocations.subscribe(),
-        device_id.clone(),
-        inline_auth,
+        peer.device_id.clone(),
+        peer.inline_auth,
         conn_stop_tx,
     ));
-    handler(AcceptedStream {
-        stream: TransportStream::boxed_prefixed(leftover, inner),
-        initial_request: Some(input),
+    handler(peer.into_accepted_stream(
+        TransportStream::boxed_prefixed(leftover, inner),
+        Some(input),
         has_pipelined_bytes,
-        device_id: Some(device_id),
-        client_pubkey: Some(client_pubkey_b64),
-        compress_zstd: false,
-        stop_rx: conn_stop_rx,
-    })
+        conn_stop_rx,
+    ))
     .await;
     watcher.abort();
     let _ = watcher.await;
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_mux_session<S, H, Fut>(
-    stream: S,
-    leftover: Vec<u8>,
-    cfg: Arc<ServerTransportConfig>,
+struct AuthenticatedPeer {
     device_id: String,
     client_pubkey: String,
     compress_zstd: bool,
-    mut stop_rx: tokio::sync::watch::Receiver<bool>,
     inline_auth: bool,
+}
+
+impl AuthenticatedPeer {
+    fn into_accepted_stream(
+        self,
+        stream: TransportStream,
+        initial_request: Option<Value>,
+        has_pipelined_bytes: bool,
+        stop_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> AcceptedStream {
+        AcceptedStream {
+            stream,
+            initial_request,
+            has_pipelined_bytes,
+            device_id: Some(self.device_id),
+            client_pubkey: Some(self.client_pubkey),
+            compress_zstd: self.compress_zstd,
+            stop_rx,
+        }
+    }
+
+    fn accepted_mux_stream(
+        &self,
+        mux_stream: crate::mux::MuxStream,
+        stop_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> AcceptedStream {
+        AcceptedStream {
+            stream: TransportStream::Mux(mux_stream),
+            initial_request: None,
+            has_pipelined_bytes: false,
+            device_id: Some(self.device_id.clone()),
+            client_pubkey: Some(self.client_pubkey.clone()),
+            compress_zstd: self.compress_zstd,
+            stop_rx,
+        }
+    }
+}
+
+async fn handle_mux_session<S, H, Fut>(
+    stream: PrefixedStream<S>,
+    cfg: Arc<ServerTransportConfig>,
+    peer: AuthenticatedPeer,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
     handler: Arc<H>,
 ) -> Result<()>
 where
@@ -454,8 +501,7 @@ where
     H: Fn(AcceptedStream) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let mut mux_server =
-        crate::mux::accept_mux_with_options(PrefixedStream::new(leftover, stream), inline_auth);
+    let mut mux_server = crate::mux::accept_mux_with_options(stream, peer.inline_auth);
     let mut revoke_rx = cfg.revocations.subscribe();
     let (conn_stop_tx, conn_stop_rx) = tokio::sync::watch::channel(false);
 
@@ -466,26 +512,15 @@ where
         tokio::select! {
             biased;
             _ = stop_rx.changed() => break,
-            _ = wait_device_revoked(&cfg.device_store, &mut revoke_rx, &device_id, inline_auth) => break,
+            _ = wait_device_revoked(&cfg.device_store, &mut revoke_rx, &peer.device_id, peer.inline_auth) => break,
             stream_opt = mux_server.next_stream() => {
                 let Some(mux_stream) = stream_opt else {
                     break;
                 };
                 let h = handler.clone();
-                let child_stop = conn_stop_rx.clone();
-                let did = device_id.clone();
-                let cpk = client_pubkey.clone();
+                let accepted = peer.accepted_mux_stream(mux_stream, conn_stop_rx.clone());
                 tokio::spawn(async move {
-                    h(AcceptedStream {
-                        stream: TransportStream::Mux(mux_stream),
-                        initial_request: None,
-                        has_pipelined_bytes: false,
-                        device_id: Some(did),
-                        client_pubkey: Some(cpk),
-                        compress_zstd,
-                        stop_rx: child_stop,
-                    })
-                    .await;
+                    h(accepted).await;
                 });
             }
         }

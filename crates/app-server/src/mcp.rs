@@ -869,19 +869,19 @@ impl AppMcpExecutor<'_> {
             ops.collect_worktree_diff_stats(wt_path, base_ref);
         let open_pr = find_open_pr_for_branch(self.server, &project, &resolved_branch);
 
-        let embed = build_worktree_rich_embed(
-            &project,
-            Some(&wt.id),
-            &wt.path,
-            &resolved_branch,
-            base_ref,
-            &state,
+        let embed = WorktreeEmbedInput {
+            worktree_id: Some(&wt.id),
+            worktree_path: &wt.path,
+            branch: &resolved_branch,
+            base_branch: base_ref,
+            state: &state,
             dirty,
             files_changed,
             insertions,
             deletions,
-            open_pr.as_ref(),
-        );
+            open_pr: open_pr.as_ref(),
+        }
+        .into_rich_embed(&project);
         self.server
             .attach_rich_embed_to_caller_message(claims, embed);
 
@@ -925,19 +925,19 @@ impl AppMcpExecutor<'_> {
             ops.collect_worktree_diff_stats(wt_path, base_ref);
         let open_pr = find_open_pr_for_branch(self.server, &project, &resolved_branch);
 
-        let embed = build_worktree_rich_embed(
-            &project,
-            target.worktree_id.as_deref(),
-            &target.path,
-            &resolved_branch,
-            base_ref,
-            &state,
+        let embed = WorktreeEmbedInput {
+            worktree_id: target.worktree_id.as_deref(),
+            worktree_path: &target.path,
+            branch: &resolved_branch,
+            base_branch: base_ref,
+            state: &state,
             dirty,
             files_changed,
             insertions,
             deletions,
-            open_pr.as_ref(),
-        );
+            open_pr: open_pr.as_ref(),
+        }
+        .into_rich_embed(&project);
         self.server
             .attach_rich_embed_to_caller_message(claims, embed);
 
@@ -1116,10 +1116,8 @@ impl AppMcpExecutor<'_> {
         let embed = build_pr_rich_embed(
             &project,
             &repository,
-            number,
-            &pr_title,
-            &pr_status,
-            &pr_url,
+            &pr_val,
+            title,
             &target.path,
             &branch,
             &base_branch,
@@ -2604,19 +2602,19 @@ impl AppServer {
                     }
                 }
                 let open_pr = find_open_pr_for_branch(self, project, &resolved_branch);
-                let embed = build_worktree_rich_embed(
-                    project,
-                    managed_rec.map(|m| m.id.as_str()),
-                    &gw.path,
-                    &resolved_branch,
-                    base_ref,
-                    "available",
+                let embed = WorktreeEmbedInput {
+                    worktree_id: managed_rec.map(|m| m.id.as_str()),
+                    worktree_path: &gw.path,
+                    branch: &resolved_branch,
+                    base_branch: base_ref,
+                    state: "available",
                     dirty,
                     files_changed,
                     insertions,
                     deletions,
-                    open_pr.as_ref(),
-                );
+                    open_pr: open_pr.as_ref(),
+                }
+                .into_rich_embed(project);
                 if cancel.is_cancelled()
                     || !self.can_attach_post_turn_git_changes(thread_id, msg_id, acp_session_id)
                 {
@@ -2834,67 +2832,77 @@ fn find_open_pr_for_branch(server: &AppServer, project: &Project, branch: &str) 
     None
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_worktree_rich_embed(
-    project: &Project,
-    worktree_id: Option<&str>,
-    worktree_path: &str,
-    branch: &str,
-    base_branch: Option<&str>,
-    state: &str,
+struct WorktreeEmbedInput<'a> {
+    worktree_id: Option<&'a str>,
+    worktree_path: &'a str,
+    branch: &'a str,
+    base_branch: Option<&'a str>,
+    state: &'a str,
     dirty: bool,
     files_changed: u32,
     insertions: u32,
     deletions: u32,
-    open_pr: Option<&Value>,
-) -> RichEmbed {
-    let status = if state != "available" {
-        state.to_owned()
-    } else if dirty {
-        "dirty".to_owned()
-    } else {
-        "clean".to_owned()
-    };
-    RichEmbed {
-        kind: "worktree".to_owned(),
-        title: branch.to_owned(),
-        subtitle: Some(project.name.clone()),
-        status: Some(status),
-        resource_ref: Some(ResourceRef {
-            kind: "project".to_owned(),
-            id: project.id.clone(),
-            scope_id: Some(project.id.clone()),
-        }),
-        fields: Vec::new(),
-        payload: json!({
-            "project_id": project.id,
-            "project_name": project.name,
-            "worktree_id": worktree_id,
-            "worktree_path": worktree_path,
-            "branch": branch,
-            "base_branch": base_branch,
-            "state": state,
-            "dirty": dirty,
-            "files_changed": files_changed,
-            "insertions": insertions,
-            "deletions": deletions,
-            "open_pr": open_pr,
-        }),
+    open_pr: Option<&'a Value>,
+}
+
+impl WorktreeEmbedInput<'_> {
+    fn status_label(&self) -> String {
+        if self.state != "available" {
+            self.state.to_owned()
+        } else if self.dirty {
+            "dirty".to_owned()
+        } else {
+            "clean".to_owned()
+        }
+    }
+
+    fn into_rich_embed(self, project: &Project) -> RichEmbed {
+        RichEmbed {
+            kind: "worktree".to_owned(),
+            title: self.branch.to_owned(),
+            subtitle: Some(project.name.clone()),
+            status: Some(self.status_label()),
+            resource_ref: Some(ResourceRef {
+                kind: "project".to_owned(),
+                id: project.id.clone(),
+                scope_id: Some(project.id.clone()),
+            }),
+            fields: Vec::new(),
+            payload: json!({
+                "project_id": project.id,
+                "project_name": project.name,
+                "worktree_id": self.worktree_id,
+                "worktree_path": self.worktree_path,
+                "branch": self.branch,
+                "base_branch": self.base_branch,
+                "state": self.state,
+                "dirty": self.dirty,
+                "files_changed": self.files_changed,
+                "insertions": self.insertions,
+                "deletions": self.deletions,
+                "open_pr": self.open_pr,
+            }),
+        }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_pr_rich_embed(
     project: &Project,
     repository: &str,
-    number: u64,
-    title: &str,
-    status: &str,
-    url: &str,
+    pr_val: &Value,
+    fallback_title: &str,
     worktree_path: &str,
     branch: &str,
     base_branch: &str,
 ) -> RichEmbed {
+    let number = pr_val["number"].as_u64().unwrap_or(0);
+    let title = pr_val["title"].as_str().unwrap_or(fallback_title);
+    let status = if pr_val["merged"].as_bool().unwrap_or(false) {
+        "merged"
+    } else {
+        pr_val["state"].as_str().unwrap_or("open")
+    };
+    let url = pr_val["html_url"].as_str().unwrap_or("");
     RichEmbed {
         kind: "pr".to_owned(),
         title: title.to_owned(),

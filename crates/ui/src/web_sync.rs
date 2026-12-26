@@ -10,9 +10,9 @@ use anyhow::{Context, Result, anyhow};
 use canban_sync::{
     Mutation, MutationKind, MutationState, Outbox, QueueDecision, ReadCache, UpdateBase,
     replay::{
-        DrainReport, FinishOutcome, MAX_REVISION_REBUILDS_PER_DRAIN, StepAction, finish_step,
-        is_drop_target_changed_error, is_transient_busy_error, needs_snapshot_refresh_on_error,
-        prepare_next_step,
+        DrainReport, FinishOutcome, MAX_REVISION_REBUILDS_PER_DRAIN, StepAction, StepDelivery,
+        finish_step, is_drop_target_changed_error, is_transient_busy_error,
+        needs_snapshot_refresh_on_error, prepare_next_step,
     },
 };
 use canban_types::{
@@ -1063,11 +1063,7 @@ impl WebSyncEngine {
         let kind = self.outbox.ops[pos].kind;
         let method = kind.as_method();
         let params_copy = self.outbox.ops[pos].params.clone();
-        let was_retry_same_params = self
-            .in_flight_meta
-            .remove(op_id)
-            .map(|(_, r)| r)
-            .unwrap_or(false);
+        self.in_flight_meta.remove(op_id);
         self.retry_after_ms.remove(op_id);
         self.rebuild_counts.remove(op_id);
 
@@ -1079,11 +1075,7 @@ impl WebSyncEngine {
             &mut self.outbox,
             &mut snap,
             op_id,
-            Ok(reply.clone()),
-            was_retry_same_params,
-            false,
-            None,
-            false,
+            StepDelivery::Reply(reply.clone()),
             &mut blocked,
             &mut report,
         );
@@ -1132,11 +1124,7 @@ impl WebSyncEngine {
         let kind = self.outbox.ops[pos].kind;
         let method = kind.as_method();
         let attempts = self.outbox.ops[pos].attempts;
-        let was_retry_same_params = self
-            .in_flight_meta
-            .remove(op_id)
-            .map(|(_, r)| r)
-            .unwrap_or(false);
+        self.in_flight_meta.remove(op_id);
 
         if is_transport_err {
             let had_snapshot = self.last_server_snapshot.is_some();
@@ -1147,11 +1135,7 @@ impl WebSyncEngine {
                 &mut self.outbox,
                 &mut snap,
                 op_id,
-                Err(anyhow!("{err}")),
-                was_retry_same_params,
-                true,
-                None,
-                false,
+                StepDelivery::ConnectionError(anyhow!("{err}")),
                 &mut blocked,
                 &mut report,
             );
@@ -1183,11 +1167,7 @@ impl WebSyncEngine {
             &mut self.outbox,
             &mut snap,
             op_id,
-            Err(anyhow!("{err}")),
-            was_retry_same_params,
-            false,
-            refreshed_snapshot,
-            allow_rebuild,
+            StepDelivery::rejected(anyhow!("{err}"), refreshed_snapshot, allow_rebuild),
             &mut blocked,
             &mut report,
         );

@@ -958,10 +958,12 @@ impl AppServer {
                 self.store.lock().unwrap().write(|db| {
                     events::github::complete_collection_with_login(
                         db,
-                        &source.repository,
-                        source.number,
-                        if card.is_github_pr() { "pr" } else { "issue" },
-                        section,
+                        events::github::GitHubObservationTarget {
+                            repository: &source.repository,
+                            number: source.number,
+                            kind: if card.is_github_pr() { "pr" } else { "issue" },
+                            section,
+                        },
                         &items,
                         current_login.as_deref(),
                         self.now_ms(),

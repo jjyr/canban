@@ -593,92 +593,73 @@ fn run_subscribe_worker(
     weak: &std::sync::Weak<AppClient>,
     topics: &[&str],
     is_closed: impl Fn() -> bool,
-    mut on_ready: impl FnMut(),
-    mut emit: impl FnMut(ClientPushEvent) -> bool,
+    on_ready: impl FnMut(),
+    emit: impl FnMut(ClientPushEvent) -> bool,
 ) {
-    let mut last = Value::Null;
-    let mut connected = false;
-    while !is_closed() {
-        let Some(app) = weak.upgrade() else {
-            break;
-        };
-        let transport = app.transport.clone();
-        drop(app);
-        match subscribe_session(
-            &transport,
-            weak,
-            topics,
-            &mut last,
-            &mut connected,
-            &is_closed,
-            &mut on_ready,
-            &mut emit,
-        ) {
-            Ok(true) => return,
-            Ok(false) | Err(_) => {
-                if is_closed() {
-                    return;
+    let mut subscriber = PushSubscriber {
+        weak,
+        topics,
+        last: Value::Null,
+        connected: false,
+        is_closed,
+        on_ready,
+        emit,
+    };
+    subscriber.run();
+}
+
+struct PushSubscriber<'a, FClosed, FReady, FEmit> {
+    weak: &'a std::sync::Weak<AppClient>,
+    topics: &'a [&'a str],
+    last: Value,
+    connected: bool,
+    is_closed: FClosed,
+    on_ready: FReady,
+    emit: FEmit,
+}
+
+impl<FClosed, FReady, FEmit> PushSubscriber<'_, FClosed, FReady, FEmit>
+where
+    FClosed: Fn() -> bool,
+    FReady: FnMut(),
+    FEmit: FnMut(ClientPushEvent) -> bool,
+{
+    fn run(&mut self) {
+        while !(self.is_closed)() {
+            let Some(app) = self.weak.upgrade() else {
+                break;
+            };
+            let transport = app.transport.clone();
+            drop(app);
+            match self.run_session(&transport) {
+                Ok(true) => return,
+                Ok(false) | Err(_) => {
+                    if (self.is_closed)() {
+                        return;
+                    }
+                    self.connected = false;
+                    std::thread::sleep(Duration::from_millis(750));
                 }
-                connected = false;
-                std::thread::sleep(Duration::from_millis(750));
             }
         }
     }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn subscribe_session(
-    transport: &canban_transport::ClientTransport,
-    weak: &std::sync::Weak<AppClient>,
-    topics: &[&str],
-    last: &mut Value,
-    connected: &mut bool,
-    is_closed: &impl Fn() -> bool,
-    on_ready: &mut impl FnMut(),
-    emit: &mut impl FnMut(ClientPushEvent) -> bool,
-) -> Result<bool> {
-    let stream =
-        transport.open_sync_stream(Some(Duration::from_secs(45)), Some(Duration::from_secs(30)))?;
-    let (read_io, mut write_io) = (stream.reader, stream.writer);
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "app.subscribe",
-        "params": {
-            "after": last["revision"],
-            "topics": topics,
-        }
-    });
-    canban_transport::write_json_line(&mut write_io, &req)?;
+    fn run_session(&mut self, transport: &canban_transport::ClientTransport) -> Result<bool> {
+        let stream = transport
+            .open_sync_stream(Some(Duration::from_secs(45)), Some(Duration::from_secs(30)))?;
+        let (read_io, mut write_io) = (stream.reader, stream.writer);
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "app.subscribe",
+            "params": {
+                "after": self.last["revision"],
+                "topics": self.topics,
+            }
+        });
+        canban_transport::write_json_line(&mut write_io, &req)?;
 
-    let mut reader = BufReader::new(read_io);
-    let Some(line) =
-        canban_transport::read_bounded_line_sync(&mut reader, canban_transport::MAX_FRAME_BYTES)?
-    else {
-        return Ok(false);
-    };
-    let reply: Value = serde_json::from_str(&line)?;
-    if let Some(err) = reply.get("error") {
-        let msg = err["message"].as_str().unwrap_or("app.subscribe failed");
-        bail!("{msg}");
-    }
-    let result = reply
-        .get("result")
-        .context("Invalid app.subscribe response")?;
-    let want_snapshot = topics.is_empty() || topics.contains(&"snapshot");
-    if want_snapshot && (!*connected || result["changed"] == true) {
-        if !emit(ClientPushEvent::State(AppEvent::Changed {
-            topic: change_topic(*connected, last, result),
-            card_id: None,
-        })) {
-            return Ok(true);
-        }
-        *last = super::state::state_marker(result);
-    }
-    *connected = true;
-    on_ready();
-
-    loop {
+        let mut reader = BufReader::new(read_io);
         let Some(line) = canban_transport::read_bounded_line_sync(
             &mut reader,
             canban_transport::MAX_FRAME_BYTES,
@@ -686,65 +667,101 @@ fn subscribe_session(
         else {
             return Ok(false);
         };
-        if weak.strong_count() == 0 || is_closed() {
-            return Ok(true);
+        let reply: Value = serde_json::from_str(&line)?;
+        if let Some(err) = reply.get("error") {
+            let msg = err["message"].as_str().unwrap_or("app.subscribe failed");
+            bail!("{msg}");
         }
-        let mut msg: Value = serde_json::from_str(&line)?;
-        let push_ev = match msg["method"].as_str() {
-            Some("heartbeat") => continue,
-            Some("event") => {
-                let params = &msg["params"];
-                let topic = static_event_topic(params["topic"].as_str(), last, params);
-                let card_id = params["card_id"].as_str().map(str::to_owned);
-                *last = super::state::state_marker(params);
-                ClientPushEvent::State(AppEvent::Changed { topic, card_id })
+        let result = reply
+            .get("result")
+            .context("Invalid app.subscribe response")?;
+        let want_snapshot = self.topics.is_empty() || self.topics.contains(&"snapshot");
+        if want_snapshot && (!self.connected || result["changed"] == true) {
+            if !(self.emit)(ClientPushEvent::State(AppEvent::Changed {
+                topic: change_topic(self.connected, &self.last, result),
+                card_id: None,
+            })) {
+                return Ok(true);
             }
-            Some("update.changed") => ClientPushEvent::UpdateChanged(msg["params"]["state"].take()),
-            Some("utilities.changed") => {
-                ClientPushEvent::UtilitiesChanged(msg["params"]["state"].take())
+            self.last = super::state::state_marker(result);
+        }
+        self.connected = true;
+        (self.on_ready)();
+
+        loop {
+            let Some(line) = canban_transport::read_bounded_line_sync(
+                &mut reader,
+                canban_transport::MAX_FRAME_BYTES,
+            )?
+            else {
+                return Ok(false);
+            };
+            if self.weak.strong_count() == 0 || (self.is_closed)() {
+                return Ok(true);
             }
-            Some("usage.changed") => ClientPushEvent::UsageChanged(msg["params"]["state"].take()),
-            Some("herdr.install") => ClientPushEvent::HerdrInstall(msg["params"]["state"].take()),
-            Some("chat.delta") => {
-                let patch = match msg["params"]["patch"].take() {
-                    Value::Null => None,
-                    v => Some(v),
-                };
-                let message = match msg["params"]["message"].take() {
-                    Value::Null => None,
-                    v => Some(v),
-                };
-                ClientPushEvent::ChatDelta {
+            let mut msg: Value = serde_json::from_str(&line)?;
+            let push_ev = match msg["method"].as_str() {
+                Some("heartbeat") => continue,
+                Some("event") => {
+                    let params = &msg["params"];
+                    let topic = static_event_topic(params["topic"].as_str(), &self.last, params);
+                    let card_id = params["card_id"].as_str().map(str::to_owned);
+                    self.last = super::state::state_marker(params);
+                    ClientPushEvent::State(AppEvent::Changed { topic, card_id })
+                }
+                Some("update.changed") => {
+                    ClientPushEvent::UpdateChanged(msg["params"]["state"].take())
+                }
+                Some("utilities.changed") => {
+                    ClientPushEvent::UtilitiesChanged(msg["params"]["state"].take())
+                }
+                Some("usage.changed") => {
+                    ClientPushEvent::UsageChanged(msg["params"]["state"].take())
+                }
+                Some("herdr.install") => {
+                    ClientPushEvent::HerdrInstall(msg["params"]["state"].take())
+                }
+                Some("chat.delta") => {
+                    let patch = match msg["params"]["patch"].take() {
+                        Value::Null => None,
+                        v => Some(v),
+                    };
+                    let message = match msg["params"]["message"].take() {
+                        Value::Null => None,
+                        v => Some(v),
+                    };
+                    ClientPushEvent::ChatDelta {
+                        seq: msg["params"]["seq"].as_u64().unwrap_or(0),
+                        thread_id: msg["params"]["thread_id"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        patch,
+                        message,
+                    }
+                }
+                Some("orchestration.delta") => ClientPushEvent::OrchestrationDelta {
                     seq: msg["params"]["seq"].as_u64().unwrap_or(0),
                     thread_id: msg["params"]["thread_id"]
                         .as_str()
                         .unwrap_or_default()
                         .to_owned(),
-                    patch,
-                    message,
-                }
+                    swarm_id: msg["params"]["swarm_id"].as_str().map(str::to_owned),
+                    run_id: msg["params"]["run_id"].as_str().map(str::to_owned),
+                    board_head_seq: msg["params"]["board_head_seq"].as_u64(),
+                },
+                Some("web.session.revoked") => ClientPushEvent::WebSessionRevoked {
+                    seq: msg["params"]["seq"].as_u64().unwrap_or(0),
+                    session_id: msg["params"]["session_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                },
+                _ => continue,
+            };
+            if !(self.emit)(push_ev) {
+                return Ok(true);
             }
-            Some("orchestration.delta") => ClientPushEvent::OrchestrationDelta {
-                seq: msg["params"]["seq"].as_u64().unwrap_or(0),
-                thread_id: msg["params"]["thread_id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                swarm_id: msg["params"]["swarm_id"].as_str().map(str::to_owned),
-                run_id: msg["params"]["run_id"].as_str().map(str::to_owned),
-                board_head_seq: msg["params"]["board_head_seq"].as_u64(),
-            },
-            Some("web.session.revoked") => ClientPushEvent::WebSessionRevoked {
-                seq: msg["params"]["seq"].as_u64().unwrap_or(0),
-                session_id: msg["params"]["session_id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-            },
-            _ => continue,
-        };
-        if !emit(push_ev) {
-            return Ok(true);
         }
     }
 }

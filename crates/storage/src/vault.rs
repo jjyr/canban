@@ -234,6 +234,51 @@ fn decrypt_with_key(
     Ok(Zeroizing::new(text))
 }
 
+/// Composite primary key `(namespace, scope, key)` identifying an encrypted vault entry
+/// and deriving its authenticated associated data (AAD).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaultKey<'a> {
+    pub namespace: &'a str,
+    pub scope: &'a str,
+    pub key: &'a str,
+}
+
+impl<'a> VaultKey<'a> {
+    pub const fn new(namespace: &'a str, scope: &'a str, key: &'a str) -> Self {
+        Self {
+            namespace,
+            scope,
+            key,
+        }
+    }
+
+    pub fn aad(&self) -> Vec<u8> {
+        entry_aad(self.namespace, self.scope, self.key)
+    }
+}
+
+/// Durability and deterministic-RNG options for vault master-key and entry writes.
+#[derive(Clone, Copy)]
+pub struct VaultWriteOptions<'a> {
+    pub fs_sync: bool,
+    pub id_gen: Option<&'a dyn IdGen>,
+}
+
+impl Default for VaultWriteOptions<'_> {
+    fn default() -> Self {
+        Self {
+            fs_sync: true,
+            id_gen: None,
+        }
+    }
+}
+
+impl<'a> VaultWriteOptions<'a> {
+    pub fn new(fs_sync: bool, id_gen: Option<&'a dyn IdGen>) -> Self {
+        Self { fs_sync, id_gen }
+    }
+}
+
 pub fn put(
     conn: &Connection,
     home: &Path,
@@ -243,49 +288,43 @@ pub fn put(
     plaintext: &str,
     updated_at: u64,
 ) -> Result<String> {
-    put_with_sync(
-        conn, home, namespace, scope, key, plaintext, updated_at, true,
+    put_with_options(
+        conn,
+        home,
+        VaultKey::new(namespace, scope, key),
+        plaintext,
+        updated_at,
+        VaultWriteOptions::default(),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn put_with_sync(
+pub fn put_with_options(
     conn: &Connection,
     home: &Path,
-    namespace: &str,
-    scope: &str,
-    key: &str,
+    entry: VaultKey<'_>,
     plaintext: &str,
     updated_at: u64,
-    fs_sync: bool,
+    options: VaultWriteOptions<'_>,
 ) -> Result<String> {
-    put_with_sync_and_id_gen(
-        conn, home, namespace, scope, key, plaintext, updated_at, fs_sync, None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn put_with_sync_and_id_gen(
-    conn: &Connection,
-    home: &Path,
-    namespace: &str,
-    scope: &str,
-    key: &str,
-    plaintext: &str,
-    updated_at: u64,
-    fs_sync: bool,
-    id_gen: Option<&dyn IdGen>,
-) -> Result<String> {
-    let master = load_or_create_master_key_with_sync_and_id_gen(home, fs_sync, id_gen)?;
-    let aad = entry_aad(namespace, scope, key);
-    let (nonce, ciphertext) = encrypt_with_key(&master, &aad, plaintext, id_gen)?;
+    let master =
+        load_or_create_master_key_with_sync_and_id_gen(home, options.fs_sync, options.id_gen)?;
+    let aad = entry.aad();
+    let (nonce, ciphertext) = encrypt_with_key(&master, &aad, plaintext, options.id_gen)?;
     let hint = secret_hint(plaintext);
     conn.execute(
         "INSERT INTO vault_entries(namespace, scope, key, nonce, ciphertext, hint, updated_at) \
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7) \
          ON CONFLICT(namespace, scope, key) DO UPDATE SET \
            nonce=excluded.nonce, ciphertext=excluded.ciphertext, hint=excluded.hint, updated_at=excluded.updated_at",
-        params![namespace, scope, key, nonce, ciphertext, hint, updated_at as i64],
+        params![
+            entry.namespace,
+            entry.scope,
+            entry.key,
+            nonce,
+            ciphertext,
+            hint,
+            updated_at as i64
+        ],
     )?;
     Ok(hint)
 }
@@ -509,15 +548,13 @@ mod tests {
             );
         }
 
-        let hint = put_with_sync(
+        let hint = put_with_options(
             &store.conn,
             home.path(),
-            "env",
-            "global",
-            "SIM_TOKEN",
+            VaultKey::new("env", "global", "SIM_TOKEN"),
             "sim-secret-1234",
             100,
-            false,
+            VaultWriteOptions::new(false, None),
         )
         .unwrap();
         assert_eq!(hint, "••••1234");
@@ -566,66 +603,51 @@ mod tests {
             "vault.key files must be bit-for-bit identical"
         );
 
-        put_with_sync_and_id_gen(
+        put_with_options(
             &store_a.conn,
             home_a.path(),
-            "env",
-            "global",
-            "SECRET_1",
+            VaultKey::new("env", "global", "SECRET_1"),
             "alpha-value",
             100,
-            false,
-            Some(&g_a),
+            VaultWriteOptions::new(false, Some(&g_a)),
         )
         .unwrap();
-        put_with_sync_and_id_gen(
+        put_with_options(
             &store_a.conn,
             home_a.path(),
-            "env",
-            "global",
-            "SECRET_2",
+            VaultKey::new("env", "global", "SECRET_2"),
             "alpha-value",
             100,
-            false,
-            Some(&g_a),
+            VaultWriteOptions::new(false, Some(&g_a)),
         )
         .unwrap();
 
-        put_with_sync_and_id_gen(
+        put_with_options(
             &store_b.conn,
             home_b.path(),
-            "env",
-            "global",
-            "SECRET_1",
+            VaultKey::new("env", "global", "SECRET_1"),
             "alpha-value",
             100,
-            false,
-            Some(&g_b),
+            VaultWriteOptions::new(false, Some(&g_b)),
         )
         .unwrap();
-        put_with_sync_and_id_gen(
+        put_with_options(
             &store_b.conn,
             home_b.path(),
-            "env",
-            "global",
-            "SECRET_2",
+            VaultKey::new("env", "global", "SECRET_2"),
             "alpha-value",
             100,
-            false,
-            Some(&g_b),
+            VaultWriteOptions::new(false, Some(&g_b)),
         )
         .unwrap();
 
-        put_with_sync_and_id_gen(
+        put_with_options(
             &store_c.conn,
             home_c.path(),
-            "env",
-            "global",
-            "SECRET_1",
+            VaultKey::new("env", "global", "SECRET_1"),
             "alpha-value",
             100,
-            false,
-            Some(&g_c),
+            VaultWriteOptions::new(false, Some(&g_c)),
         )
         .unwrap();
 

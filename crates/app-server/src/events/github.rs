@@ -184,23 +184,24 @@ pub(crate) fn observe_batch_with_context(
         let Some(number) = item["number"].as_u64() else {
             continue;
         };
-        observe_with_cards(
-            db,
+        let target = GitHubObservationTarget {
             repository,
             number,
-            kind.unwrap_or(if item.get("pull_request").is_some() {
+            kind: kind.unwrap_or(if item.get("pull_request").is_some() {
                 "pr"
             } else {
                 "issue"
             }),
-            "overview",
-            item,
-            baseline_at.is_some(),
-            Some(&cards),
+            section: "overview",
+        };
+        let ctx = ObservationContext {
+            collection_known: baseline_at.is_some(),
+            cards: Some(&cards),
             baseline_at,
             current_login,
             now_ms,
-        )?;
+        };
+        observe_with_cards(db, target, item, &ctx)?;
     }
     Ok(())
 }
@@ -232,19 +233,20 @@ pub(crate) fn observe_repo_comments_batch(
                     })
             });
         let kind = if is_pr { "pr" } else { "issue" };
-        observe_with_cards(
-            db,
+        let target = GitHubObservationTarget {
             repository,
             number,
             kind,
-            "discussion",
-            comment,
+            section: "discussion",
+        };
+        let ctx = ObservationContext {
             collection_known,
-            Some(&cards),
-            None,
+            cards: Some(&cards),
+            baseline_at: None,
             current_login,
             now_ms,
-        )?;
+        };
+        observe_with_cards(db, target, comment, &ctx)?;
     }
     Ok(())
 }
@@ -310,21 +312,56 @@ fn canonicalize_observed_field(field: &str, value: &Value) -> Value {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Identifies a GitHub issue/PR section being observed for incremental change detection.
+#[derive(Clone, Copy)]
+pub(crate) struct GitHubObservationTarget<'a> {
+    pub(crate) repository: &'a str,
+    pub(crate) number: u64,
+    pub(crate) kind: &'a str,
+    pub(crate) section: &'a str,
+}
+
+impl GitHubObservationTarget<'_> {
+    fn complete_key(&self) -> String {
+        format!(
+            "complete:{}:{}:{}:{}",
+            self.repository, self.kind, self.number, self.section
+        )
+    }
+
+    fn subject(&self, db: Db<'_>) -> Result<String> {
+        subject(db, self.repository, self.kind, self.number)
+    }
+}
+
+struct ObservationContext<'a> {
+    collection_known: bool,
+    cards: Option<&'a Relations>,
+    baseline_at: Option<&'a str>,
+    current_login: Option<&'a str>,
+    now_ms: u64,
+}
+
 fn observe_with_cards(
     db: Db<'_>,
-    repository: &str,
-    number: u64,
-    kind: &str,
-    section: &str,
+    target: GitHubObservationTarget<'_>,
     value: &Value,
-    collection_known: bool,
-    cards: Option<&Relations>,
-    baseline_at: Option<&str>,
-    current_login: Option<&str>,
-    now_ms: u64,
+    ctx: &ObservationContext<'_>,
 ) -> Result<()> {
-    let object = subject(db, repository, kind, number)?;
+    let GitHubObservationTarget {
+        repository,
+        number,
+        kind,
+        section,
+    } = target;
+    let ObservationContext {
+        collection_known,
+        cards,
+        baseline_at,
+        current_login,
+        now_ms,
+    } = *ctx;
+    let object = target.subject(db)?;
     let item = if section == "overview" {
         object.clone()
     } else {
@@ -607,47 +644,49 @@ impl AppServer {
         let now_ms = self.now_ms();
         self.store.lock().unwrap().write(|db| {
             if section == "overview" {
-                observe_with_cards(
-                    db,
-                    &repo,
+                let target = GitHubObservationTarget {
+                    repository: &repo,
                     number,
                     kind,
                     section,
-                    data,
-                    false,
-                    None,
-                    None,
-                    current_login.as_deref(),
+                };
+                let ctx = ObservationContext {
+                    collection_known: false,
+                    cards: None,
+                    baseline_at: None,
+                    current_login: current_login.as_deref(),
                     now_ms,
-                )?;
+                };
+                observe_with_cards(db, target, data, &ctx)?;
             } else {
+                let target = GitHubObservationTarget {
+                    repository: &repo,
+                    number,
+                    kind,
+                    section,
+                };
                 let key = format!("collection:{path}");
                 let known = db.conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM source_observations WHERE id=?1)",
                     [&key],
                     |r| r.get::<_, bool>(0),
                 )?;
-                let complete_key = format!("complete:{repo}:{kind}:{number}:{section}");
+                let complete_key = target.complete_key();
                 let known = known
                     || db.conn.query_row(
                         "SELECT EXISTS(SELECT 1 FROM source_observations WHERE id=?1)",
                         [complete_key],
                         |r| r.get::<_, bool>(0),
                     )?;
+                let ctx = ObservationContext {
+                    collection_known: known,
+                    cards: None,
+                    baseline_at: None,
+                    current_login: current_login.as_deref(),
+                    now_ms,
+                };
                 for item in data.as_array().context("Expected GitHub collection")? {
-                    observe_with_cards(
-                        db,
-                        &repo,
-                        number,
-                        kind,
-                        section,
-                        item,
-                        known,
-                        None,
-                        None,
-                        current_login.as_deref(),
-                        now_ms,
-                    )?;
+                    observe_with_cards(db, target, item, &ctx)?;
                 }
                 db.conn.execute(
                     "INSERT OR IGNORE INTO source_observations(id,data) VALUES(?1,'{}')",
@@ -674,21 +713,28 @@ pub(crate) fn complete_collection(
     section: &str,
     items: &[Value],
 ) -> Result<()> {
-    complete_collection_with_login(db, repo, number, kind, section, items, None, now())
+    complete_collection_with_login(
+        db,
+        GitHubObservationTarget {
+            repository: repo,
+            number,
+            kind,
+            section,
+        },
+        items,
+        None,
+        now(),
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn complete_collection_with_login(
     db: Db<'_>,
-    repo: &str,
-    number: u64,
-    kind: &str,
-    section: &str,
+    target: GitHubObservationTarget<'_>,
     items: &[Value],
     current_login: Option<&str>,
     now_ms: u64,
 ) -> Result<()> {
-    let key = format!("complete:{repo}:{kind}:{number}:{section}");
+    let key = target.complete_key();
     let old: Option<String> = db
         .conn
         .query_row(
@@ -703,33 +749,29 @@ pub(crate) fn complete_collection_with_login(
         .transpose()?
         .unwrap_or_default();
     let ids: Vec<_> = items.iter().filter_map(|v| v["id"].as_u64()).collect();
+    let ctx = ObservationContext {
+        collection_known: old.is_some(),
+        cards: None,
+        baseline_at: None,
+        current_login,
+        now_ms,
+    };
     for value in items {
-        observe_with_cards(
-            db,
-            repo,
-            number,
-            kind,
-            section,
-            value,
-            old.is_some(),
-            None,
-            None,
-            current_login,
-            now_ms,
-        )?;
+        observe_with_cards(db, target, value, &ctx)?;
     }
     let related: Vec<_> = db
         .list::<Card>()?
         .iter()
         .filter(|c| {
-            c.github_issue()
-                .is_some_and(|s| s.repository.eq_ignore_ascii_case(repo) && s.number == number)
+            c.github_issue().is_some_and(|s| {
+                s.repository.eq_ignore_ascii_case(target.repository) && s.number == target.number
+            })
         })
         .map(|c| json!({"card_id":c.id,"project_id":c.project_id,"kind":"source"}))
         .collect();
     let changed = old.is_none() || ids != before;
     for removed in before.into_iter().filter(|id| !ids.contains(id)) {
-        db.append(canban_timeline::event_at("","",&format!("github.{kind}.{}",if section=="checks"{"check_removed"}else if section=="reviews"{"review_removed"}else{"comment_deleted"}),"github","Remote collection item removed",json!({"origin":"github","repository":repo,"number":number,"subject":subject(db,repo,kind,number)?,"section":section,"item_id":removed,"related_cards":related,"observation":"complete_poll"}), now_ms))?;
+        db.append(canban_timeline::event_at("","",&format!("github.{}.{}", target.kind, if target.section=="checks"{"check_removed"}else if target.section=="reviews"{"review_removed"}else{"comment_deleted"}),"github","Remote collection item removed",json!({"origin":"github","repository":target.repository,"number":target.number,"subject":target.subject(db)?,"section":target.section,"item_id":removed,"related_cards":related,"observation":"complete_poll"}), now_ms))?;
     }
     if changed {
         db.conn.execute("INSERT INTO source_observations(id,data) VALUES(?1,?2) ON CONFLICT(id) DO UPDATE SET data=excluded.data",params![key,serde_json::to_string(&ids)?])?;

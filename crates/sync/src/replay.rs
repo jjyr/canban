@@ -566,6 +566,47 @@ pub enum FinishOutcome {
     StopConnection,
 }
 
+/// Result of delivering a prepared outbox step over the host transport.
+///
+/// Encoding the transport outcome as a typed enum makes invalid combinations
+/// (such as a successful reply with `is_conn_err = true` or a revision rebuild
+/// without a refreshed snapshot) unrepresentable.
+#[derive(Debug)]
+pub enum StepDelivery {
+    /// Host accepted the mutation and returned its JSON reply.
+    Reply(Value),
+    /// Transport dropped during the RPC or follow-up snapshot refresh.
+    ConnectionError(anyhow::Error),
+    /// Host returned an application-level rejection without a refreshed snapshot.
+    Rejected(anyhow::Error),
+    /// Host returned an application-level rejection and a fresh snapshot was fetched
+    /// to reconcile revision, drop-target, or request-key conflicts.
+    RejectedWithSnapshot {
+        error: anyhow::Error,
+        snapshot: Box<Snapshot>,
+        allow_revision_rebuild: bool,
+    },
+}
+
+impl StepDelivery {
+    /// Builds [`Self::RejectedWithSnapshot`] when a refreshed snapshot was fetched,
+    /// or [`Self::Rejected`] otherwise.
+    pub fn rejected(
+        error: anyhow::Error,
+        refreshed_snapshot: Option<Snapshot>,
+        allow_revision_rebuild: bool,
+    ) -> Self {
+        match refreshed_snapshot {
+            Some(snapshot) => Self::RejectedWithSnapshot {
+                error,
+                snapshot: Box::new(snapshot),
+                allow_revision_rebuild,
+            },
+            None => Self::Rejected(error),
+        }
+    }
+}
+
 /// Inspect `outbox` and prepare the next non-blocked operation without holding locks across I/O.
 pub fn prepare_next_step(
     outbox: &mut Outbox,
@@ -635,25 +676,19 @@ pub fn prepare_next_step(
 }
 
 /// Apply the result of executing `mutation_id` (outside the outbox lock) back into `outbox`.
-#[allow(clippy::too_many_arguments)]
 pub fn finish_step(
     outbox: &mut Outbox,
     snapshot: &mut Snapshot,
     mutation_id: &str,
-    result: Result<Value>,
-    was_retry_same_params: bool,
-    is_conn_err: bool,
-    refreshed_snapshot: Option<Snapshot>,
-    allow_revision_rebuild: bool,
+    delivery: StepDelivery,
     blocked: &mut BTreeSet<String>,
     report: &mut DrainReport,
 ) -> FinishOutcome {
     let Some(pos) = outbox.ops.iter().position(|m| m.id == mutation_id) else {
         return FinishOutcome::Continue;
     };
-    let block_key = outbox.ops[pos].block_key();
-    match result {
-        Ok(reply) => {
+    match delivery {
+        StepDelivery::Reply(reply) => {
             if outbox.ops[pos].kind == MutationKind::ActionResolve {
                 let action_id = outbox.ops[pos]
                     .params
@@ -710,129 +745,150 @@ pub fn finish_step(
             report.applied += 1;
             FinishOutcome::Continue
         }
-        Err(err) => {
+        StepDelivery::ConnectionError(err) => {
             let msg = format!("{err:#}");
-            if is_conn_err {
-                outbox.ops[pos].state = MutationState::Queued;
-                // A `revision_conflict` or `Drop target changed` proves the server rejected our
-                // stale request without committing `request_key`, so when the follow-up `app.state`
-                // refresh fails with a transport error we must NOT preserve the stale `sent_params`
-                // across reconnect; let the next drain re-classify against the fresh snapshot.
-                let stale_uncommitted = msg.contains("revision_conflict")
-                    || (outbox.ops[pos].kind == MutationKind::MoveCard
-                        && is_drop_target_changed_error(&msg));
-                outbox.ops[pos].retry_same_params = !stale_uncommitted;
-                let _ = outbox.save();
-                report.aborted_by_connection = true;
-                return FinishOutcome::StopConnection;
+            outbox.ops[pos].state = MutationState::Queued;
+            // A `revision_conflict` or `Drop target changed` proves the server rejected our
+            // stale request without committing `request_key`, so when the follow-up `app.state`
+            // refresh fails with a transport error we must NOT preserve the stale `sent_params`
+            // across reconnect; let the next drain re-classify against the fresh snapshot.
+            let stale_uncommitted = msg.contains("revision_conflict")
+                || (outbox.ops[pos].kind == MutationKind::MoveCard
+                    && is_drop_target_changed_error(&msg));
+            outbox.ops[pos].retry_same_params = !stale_uncommitted;
+            let _ = outbox.save();
+            report.aborted_by_connection = true;
+            FinishOutcome::StopConnection
+        }
+        StepDelivery::Rejected(err) => {
+            finish_rejected_step(outbox, snapshot, pos, err, None, blocked, report)
+        }
+        StepDelivery::RejectedWithSnapshot {
+            error,
+            snapshot: fresh,
+            allow_revision_rebuild,
+        } => finish_rejected_step(
+            outbox,
+            snapshot,
+            pos,
+            error,
+            Some((*fresh, allow_revision_rebuild)),
+            blocked,
+            report,
+        ),
+    }
+}
+
+fn finish_rejected_step(
+    outbox: &mut Outbox,
+    snapshot: &mut Snapshot,
+    pos: usize,
+    err: anyhow::Error,
+    refreshed: Option<(Snapshot, bool)>,
+    blocked: &mut BTreeSet<String>,
+    report: &mut DrainReport,
+) -> FinishOutcome {
+    let block_key = outbox.ops[pos].block_key();
+    let msg = format!("{err:#}");
+    if let Some((fresh, allow_revision_rebuild)) = refreshed {
+        *snapshot = fresh;
+        let stale_drop_target =
+            outbox.ops[pos].kind == MutationKind::MoveCard && is_drop_target_changed_error(&msg);
+        if msg.contains("revision_conflict") || stale_drop_target {
+            // A `revision_conflict` or `Drop target changed` proves the server never committed
+            // `request_key`, so refreshing and re-classifying / rebuilding is safe.
+            outbox.ops[pos].retry_same_params = false;
+            if stale_drop_target && let Some(obj) = outbox.ops[pos].params.as_object_mut() {
+                obj.remove("before_card_id");
             }
-            if let Some(fresh) = refreshed_snapshot {
-                *snapshot = fresh;
-                let stale_drop_target = outbox.ops[pos].kind == MutationKind::MoveCard
-                    && is_drop_target_changed_error(&msg);
-                if msg.contains("revision_conflict") || stale_drop_target {
-                    // A `revision_conflict` or `Drop target changed` proves the server never
-                    // committed `request_key` (even when `was_retry_same_params` was true after a
-                    // transport drop), so refreshing and re-classifying / rebuilding is safe.
-                    let _ = was_retry_same_params;
-                    outbox.ops[pos].retry_same_params = false;
-                    if stale_drop_target && let Some(obj) = outbox.ops[pos].params.as_object_mut() {
-                        obj.remove("before_card_id");
-                    }
-                    if allow_revision_rebuild {
-                        outbox.ops[pos].state = MutationState::Queued;
-                        let _ = outbox.save();
-                        return FinishOutcome::RetryImmediate;
-                    }
-                    // Immediate rebuild budget for this drain pass is exhausted; re-evaluate
-                    // against the freshly fetched snapshot so genuine conflicts, no-ops, or
-                    // archived/deleted cards resolve immediately instead of becoming a spurious
-                    // `Failed("revision_conflict")`, while still-valid edits stay `Queued` and
-                    // defer to the next drain pass.
-                    match prepare_params(&outbox.ops[pos], snapshot) {
-                        PrepareResult::AlreadySatisfied => {
-                            outbox.ops.remove(pos);
-                            let _ = outbox.save();
-                            report.applied += 1;
-                            return FinishOutcome::Continue;
-                        }
-                        PrepareResult::Conflict(fields) => {
-                            outbox.ops[pos].state = MutationState::Conflict { fields };
-                            let _ = outbox.save();
-                            blocked.insert(block_key);
-                            report.conflicts += 1;
-                            return FinishOutcome::Continue;
-                        }
-                        PrepareResult::Failed(message) => {
-                            outbox.ops[pos].state = MutationState::Failed { message };
-                            let _ = outbox.save();
-                            blocked.insert(block_key);
-                            report.failed += 1;
-                            return FinishOutcome::Continue;
-                        }
-                        PrepareResult::Send(_) => {
-                            outbox.ops[pos].state = MutationState::Queued;
-                            let _ = outbox.save();
-                            blocked.insert(block_key);
-                            report.deferred += 1;
-                            return FinishOutcome::Deferred;
-                        }
-                    }
-                }
-                if msg.contains("request_key_conflict")
-                    && card_already_matches_after_key_conflict(&outbox.ops[pos], snapshot)
-                {
+            if allow_revision_rebuild {
+                outbox.ops[pos].state = MutationState::Queued;
+                let _ = outbox.save();
+                return FinishOutcome::RetryImmediate;
+            }
+            // Immediate rebuild budget for this drain pass is exhausted; re-evaluate against the
+            // freshly fetched snapshot so genuine conflicts, no-ops, or archived/deleted cards
+            // resolve immediately instead of becoming a spurious `Failed("revision_conflict")`,
+            // while still-valid edits stay `Queued` and defer to the next drain pass.
+            match prepare_params(&outbox.ops[pos], snapshot) {
+                PrepareResult::AlreadySatisfied => {
                     outbox.ops.remove(pos);
                     let _ = outbox.save();
                     report.applied += 1;
                     return FinishOutcome::Continue;
                 }
+                PrepareResult::Conflict(fields) => {
+                    outbox.ops[pos].state = MutationState::Conflict { fields };
+                    let _ = outbox.save();
+                    blocked.insert(block_key);
+                    report.conflicts += 1;
+                    return FinishOutcome::Continue;
+                }
+                PrepareResult::Failed(message) => {
+                    outbox.ops[pos].state = MutationState::Failed { message };
+                    let _ = outbox.save();
+                    blocked.insert(block_key);
+                    report.failed += 1;
+                    return FinishOutcome::Continue;
+                }
+                PrepareResult::Send(_) => {
+                    outbox.ops[pos].state = MutationState::Queued;
+                    let _ = outbox.save();
+                    blocked.insert(block_key);
+                    report.deferred += 1;
+                    return FinishOutcome::Deferred;
+                }
             }
-            if matches!(
-                outbox.ops[pos].kind,
-                MutationKind::ChatMarkRead
-                    | MutationKind::ChatCancel
-                    | MutationKind::ChatNewContext
-            ) && msg.contains("Chat thread not found")
-            {
-                outbox.ops.remove(pos);
-                let _ = outbox.save();
-                report.applied += 1;
-                return FinishOutcome::Continue;
-            }
-            if outbox.ops[pos].kind == MutationKind::NotificationsRead
-                && msg.to_ascii_lowercase().contains("not found")
-            {
-                outbox.ops.remove(pos);
-                let _ = outbox.save();
-                report.applied += 1;
-                return FinishOutcome::Continue;
-            }
-            if outbox.ops[pos].kind == MutationKind::ActionResolve && is_action_conflict_error(&msg)
-            {
-                outbox.ops[pos].state = MutationState::Conflict {
-                    fields: vec!["status".into()],
-                };
-                let _ = outbox.save();
-                blocked.insert(block_key);
-                report.conflicts += 1;
-                return FinishOutcome::Continue;
-            }
-            if is_transient_busy_error(&msg) {
-                outbox.ops[pos].state = MutationState::Queued;
-                outbox.ops[pos].retry_same_params = true;
-                let _ = outbox.save();
-                blocked.insert(block_key);
-                report.deferred += 1;
-                return FinishOutcome::Deferred;
-            }
-            outbox.ops[pos].state = MutationState::Failed { message: msg };
+        }
+        if msg.contains("request_key_conflict")
+            && card_already_matches_after_key_conflict(&outbox.ops[pos], snapshot)
+        {
+            outbox.ops.remove(pos);
             let _ = outbox.save();
-            blocked.insert(block_key);
-            report.failed += 1;
-            FinishOutcome::Continue
+            report.applied += 1;
+            return FinishOutcome::Continue;
         }
     }
+    if matches!(
+        outbox.ops[pos].kind,
+        MutationKind::ChatMarkRead | MutationKind::ChatCancel | MutationKind::ChatNewContext
+    ) && msg.contains("Chat thread not found")
+    {
+        outbox.ops.remove(pos);
+        let _ = outbox.save();
+        report.applied += 1;
+        return FinishOutcome::Continue;
+    }
+    if outbox.ops[pos].kind == MutationKind::NotificationsRead
+        && msg.to_ascii_lowercase().contains("not found")
+    {
+        outbox.ops.remove(pos);
+        let _ = outbox.save();
+        report.applied += 1;
+        return FinishOutcome::Continue;
+    }
+    if outbox.ops[pos].kind == MutationKind::ActionResolve && is_action_conflict_error(&msg) {
+        outbox.ops[pos].state = MutationState::Conflict {
+            fields: vec!["status".into()],
+        };
+        let _ = outbox.save();
+        blocked.insert(block_key);
+        report.conflicts += 1;
+        return FinishOutcome::Continue;
+    }
+    if is_transient_busy_error(&msg) {
+        outbox.ops[pos].state = MutationState::Queued;
+        outbox.ops[pos].retry_same_params = true;
+        let _ = outbox.save();
+        blocked.insert(block_key);
+        report.deferred += 1;
+        return FinishOutcome::Deferred;
+    }
+    outbox.ops[pos].state = MutationState::Failed { message: msg };
+    let _ = outbox.save();
+    blocked.insert(block_key);
+    report.failed += 1;
+    FinishOutcome::Continue
 }
 
 /// Replay queued mutations in FIFO order; blocked cards do not stall other cards.
@@ -849,16 +905,15 @@ pub fn drain(
         mutation_id,
         method,
         sent_params,
-        was_retry_same_params,
+        ..
     } = prepare_next_step(outbox, snapshot, &mut blocked, &mut report)
     {
         let allow_rebuild = rebuild_counts.get(&mutation_id).copied().unwrap_or(0)
             < MAX_REVISION_REBUILDS_PER_DRAIN;
-        let result = transport.call(method, sent_params);
-        let (is_conn_err, refreshed) = match &result {
-            Ok(_) => (false, None),
+        let delivery = match transport.call(method, sent_params) {
+            Ok(reply) => StepDelivery::Reply(reply),
             Err(err) => {
-                let mut conn = transport.is_connection_error(err);
+                let mut conn = transport.is_connection_error(&err);
                 let msg = format!("{err:#}");
                 let need_refresh = !conn && needs_snapshot_refresh_on_error(&msg);
                 let snap = if need_refresh {
@@ -874,18 +929,18 @@ pub fn drain(
                 } else {
                     None
                 };
-                (conn, snap)
+                if conn {
+                    StepDelivery::ConnectionError(err)
+                } else {
+                    StepDelivery::rejected(err, snap, allow_rebuild)
+                }
             }
         };
         let outcome = finish_step(
             outbox,
             snapshot,
             &mutation_id,
-            result,
-            was_retry_same_params,
-            is_conn_err,
-            refreshed,
-            allow_rebuild,
+            delivery,
             &mut blocked,
             &mut report,
         );

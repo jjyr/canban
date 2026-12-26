@@ -1422,8 +1422,10 @@ impl AppServer {
                         &pid,
                         &writes,
                         now_ms,
-                        self.platform.fs_durability == canban_context::FsDurability::Full,
-                        self.vault_id_gen(),
+                        canban_storage::vault::VaultWriteOptions::new(
+                            self.platform.fs_durability == canban_context::FsDurability::Full,
+                            self.vault_id_gen(),
+                        ),
                     )?;
                 }
             }

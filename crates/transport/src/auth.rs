@@ -538,69 +538,106 @@ pub enum NoiseAuthOutcome {
     },
 }
 
-/// Authorizes an established `Noise_XX` peer (`client_static`) via one-time pairing code,
-/// Tailscale WhoIs same-account verification, or persistent `AuthorizedDeviceStore` membership.
-#[allow(clippy::too_many_arguments)]
-pub fn authenticate_noise_session(
-    device_store: &AuthorizedDeviceStore,
-    pairing_codes: &PairingCodeStore,
-    tailscale_verifier: Option<&dyn TailscalePeerVerifier>,
-    tailscale_devices: &TailscaleSessionRegistry,
-    peer_addr: Option<SocketAddr>,
-    client_static: &[u8; 32],
-    auth_mode: &str,
-    pairing_code: Option<&str>,
-    device_name: Option<&str>,
-    allow_pairing: bool,
-) -> Result<NoiseAuthOutcome> {
-    let client_pk_b64 = encode_pubkey(client_static);
-    let client_fp = pubkey_fingerprint(client_static);
+/// Server-side stores and verifiers used to authenticate an established `Noise_XX` peer.
+pub struct NoiseAuthContext<'a> {
+    pub device_store: &'a AuthorizedDeviceStore,
+    pub pairing_codes: &'a PairingCodeStore,
+    pub tailscale_verifier: Option<&'a dyn TailscalePeerVerifier>,
+    pub tailscale_devices: &'a TailscaleSessionRegistry,
+}
 
-    if let Some(raw_code) = pairing_code.map(str::trim).filter(|s| !s.is_empty()) {
-        if allow_pairing && is_pairing_code(raw_code) && pairing_codes.consume_code(raw_code)? {
-            let effective_name = device_name
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("Remote device");
-            let device = device_store.authorize_pubkey(effective_name, &client_pk_b64)?;
+/// Per-connection peer credentials presented on the authenticated `Noise_XX` handshake.
+pub struct NoiseAuthPeer<'a> {
+    pub peer_addr: Option<SocketAddr>,
+    pub client_static: &'a [u8; 32],
+    pub auth_mode: &'a str,
+    pub pairing_code: Option<&'a str>,
+    pub device_name: Option<&'a str>,
+    pub allow_pairing: bool,
+}
+
+impl<'a> NoiseAuthPeer<'a> {
+    fn trimmed_pairing_code(&self) -> Option<&'a str> {
+        self.pairing_code.map(str::trim).filter(|s| !s.is_empty())
+    }
+
+    fn effective_device_name<'b>(&'a self, fallback: &'b str) -> &'b str
+    where
+        'a: 'b,
+    {
+        self.device_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback)
+    }
+
+    fn is_tailscale_mode(&self) -> bool {
+        self.auth_mode == "tailscale"
+    }
+}
+
+impl NoiseAuthContext<'_> {
+    /// Authorizes `peer` via one-time pairing code, Tailscale WhoIs same-account verification,
+    /// or persistent `AuthorizedDeviceStore` membership.
+    pub fn authenticate(&self, peer: &NoiseAuthPeer<'_>) -> Result<NoiseAuthOutcome> {
+        let client_pk_b64 = encode_pubkey(peer.client_static);
+        let client_fp = pubkey_fingerprint(peer.client_static);
+
+        if let Some(raw_code) = peer.trimmed_pairing_code() {
+            if peer.allow_pairing
+                && is_pairing_code(raw_code)
+                && self.pairing_codes.consume_code(raw_code)?
+            {
+                let effective_name = peer.effective_device_name("Remote device");
+                let device = self
+                    .device_store
+                    .authorize_pubkey(effective_name, &client_pk_b64)?;
+                return Ok(NoiseAuthOutcome::Authenticated {
+                    device_id: device.id,
+                    auth_kind: "key",
+                });
+            }
+            return Ok(NoiseAuthOutcome::Rejected {
+                is_tailscale: false,
+            });
+        }
+
+        if peer.is_tailscale_mode() {
+            if let (Some(verifier), Some(addr)) = (self.tailscale_verifier, peer.peer_addr)
+                && let Some(ts_peer) = verifier.verify_peer(addr)
+            {
+                let device_id = format!("ts:{}", ts_peer.node_id);
+                let effective_name = peer.effective_device_name(&ts_peer.device_name);
+                self.tailscale_devices
+                    .record(&device_id, effective_name, &client_fp);
+                return Ok(NoiseAuthOutcome::Authenticated {
+                    device_id,
+                    auth_kind: "tailscale",
+                });
+            }
+            return Ok(NoiseAuthOutcome::Rejected { is_tailscale: true });
+        }
+
+        if let Some(device) = self.device_store.verify_pubkey(&client_pk_b64) {
             return Ok(NoiseAuthOutcome::Authenticated {
                 device_id: device.id,
                 auth_kind: "key",
             });
         }
-        return Ok(NoiseAuthOutcome::Rejected {
+
+        Ok(NoiseAuthOutcome::Rejected {
             is_tailscale: false,
-        });
+        })
     }
+}
 
-    if auth_mode == "tailscale" {
-        if let (Some(verifier), Some(addr)) = (tailscale_verifier, peer_addr)
-            && let Some(peer) = verifier.verify_peer(addr)
-        {
-            let device_id = format!("ts:{}", peer.node_id);
-            let effective_name = device_name
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or(&peer.device_name);
-            tailscale_devices.record(&device_id, effective_name, &client_fp);
-            return Ok(NoiseAuthOutcome::Authenticated {
-                device_id,
-                auth_kind: "tailscale",
-            });
-        }
-        return Ok(NoiseAuthOutcome::Rejected { is_tailscale: true });
-    }
-
-    if let Some(device) = device_store.verify_pubkey(&client_pk_b64) {
-        return Ok(NoiseAuthOutcome::Authenticated {
-            device_id: device.id,
-            auth_kind: "key",
-        });
-    }
-
-    Ok(NoiseAuthOutcome::Rejected {
-        is_tailscale: false,
-    })
+/// Authorizes an established `Noise_XX` peer (`client_static`) via one-time pairing code,
+/// Tailscale WhoIs same-account verification, or persistent `AuthorizedDeviceStore` membership.
+pub fn authenticate_noise_session(
+    ctx: &NoiseAuthContext<'_>,
+    peer: &NoiseAuthPeer<'_>,
+) -> Result<NoiseAuthOutcome> {
+    ctx.authenticate(peer)
 }
 
 #[cfg(test)]
@@ -656,16 +693,20 @@ mod tests {
         clock.0.store(T0 + 10_000, Ordering::SeqCst);
         assert_eq!(
             authenticate_noise_session(
-                &devices,
-                &codes,
-                None,
-                &ts,
-                None,
-                kp.public_bytes(),
-                "key",
-                Some(&code_ok),
-                Some("Phone"),
-                true,
+                &NoiseAuthContext {
+                    device_store: &devices,
+                    pairing_codes: &codes,
+                    tailscale_verifier: None,
+                    tailscale_devices: &ts,
+                },
+                &NoiseAuthPeer {
+                    peer_addr: None,
+                    client_static: kp.public_bytes(),
+                    auth_mode: "key",
+                    pairing_code: Some(&code_ok),
+                    device_name: Some("Phone"),
+                    allow_pairing: true,
+                },
             )
             .unwrap(),
             NoiseAuthOutcome::Authenticated {

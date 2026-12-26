@@ -534,34 +534,31 @@ impl Db<'_> {
 
     // --- Channel Ambient Messages ---
 
-    #[allow(clippy::too_many_arguments)]
     pub fn append_channel_ambient_message(
         &self,
-        account_id: &str,
-        chat_id: &str,
-        topic_id: Option<&str>,
-        update_id: i64,
-        sender_label: &str,
-        text: &str,
-        received_at: u64,
+        msg: &ChannelAmbientMessage,
         max_rows: usize,
     ) -> Result<()> {
         if max_rows == 0 {
             return Ok(());
         }
-        let norm_topic = topic_id.map(str::trim).filter(|s| !s.is_empty());
+        let norm_topic = msg
+            .topic_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         self.conn.execute(
             "INSERT INTO channel_ambient_messages(\
                 account_id, chat_id, topic_id, update_id, sender_label, text, received_at\
              ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
-                account_id,
-                chat_id,
+                msg.account_id,
+                msg.chat_id,
                 norm_topic,
-                update_id,
-                sender_label,
-                text,
-                received_at as i64,
+                msg.update_id,
+                msg.sender_label,
+                msg.text,
+                msg.received_at as i64,
             ],
         )?;
         let keep = max_rows as i64;
@@ -573,7 +570,7 @@ impl Db<'_> {
                    WHERE account_id = ?1 AND chat_id = ?2 AND COALESCE(topic_id, '') = COALESCE(?3, '') \
                    ORDER BY id DESC LIMIT ?4 \
                )",
-            params![account_id, chat_id, norm_topic, keep],
+            params![msg.account_id, msg.chat_id, norm_topic, keep],
         )?;
         Ok(())
     }

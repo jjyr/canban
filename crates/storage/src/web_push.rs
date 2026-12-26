@@ -19,27 +19,20 @@ fn map_row(row: &Row<'_>) -> rusqlite::Result<WebPushSubscriptionInfo> {
 }
 
 /// Inserts or updates a Web Push subscription keyed by `endpoint`.
-#[allow(clippy::too_many_arguments)]
 pub fn upsert(
     conn: &Connection,
-    id: &str,
-    session_id: &str,
-    endpoint: &str,
-    p256dh: &str,
-    auth: &str,
-    user_agent: &str,
-    now_ms: u64,
+    subscription: &WebPushSubscriptionInfo,
 ) -> Result<WebPushSubscriptionInfo> {
-    let ts = now_ms as i64;
+    let ts = subscription.created_at as i64;
     let existing_owner: Option<String> = conn
         .query_row(
             "SELECT session_id FROM web_push_subscriptions WHERE endpoint = ?1",
-            params![endpoint],
+            params![subscription.endpoint],
             |r| r.get(0),
         )
         .optional()?;
     if let Some(owner) = existing_owner
-        && owner != session_id
+        && owner != subscription.session_id
     {
         anyhow::bail!("Push endpoint is already registered to another session");
     }
@@ -52,12 +45,20 @@ pub fn upsert(
             auth = excluded.auth, \
             user_agent = excluded.user_agent, \
             failure_count = 0",
-        params![id, session_id, endpoint, p256dh, auth, user_agent, ts],
+        params![
+            subscription.id,
+            subscription.session_id,
+            subscription.endpoint,
+            subscription.p256dh,
+            subscription.auth,
+            subscription.user_agent,
+            ts
+        ],
     )?;
     let row = conn.query_row(
         "SELECT id, session_id, endpoint, p256dh, auth, user_agent, created_at, last_success_at, failure_count \
          FROM web_push_subscriptions WHERE endpoint = ?1",
-        params![endpoint],
+        params![subscription.endpoint],
         map_row,
     )?;
     Ok(row)

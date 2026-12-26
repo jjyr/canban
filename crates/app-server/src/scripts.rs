@@ -822,15 +822,18 @@ impl AppServer {
                 .map(Card::trust_level)
                 .or_else(|| cardless_run_source_trust(&current_run));
             let wf_env = current_run.custom_env_for_step(Some(out.step_id));
+            let empty_protected = BTreeMap::new();
             let resolved_secrets = crate::env::resolve_effective_env(
                 db,
                 &self.home,
                 &config,
-                None,
-                Some(&project_for_env),
-                &BTreeMap::new(),
-                Some(&wf_env),
-                source_trust,
+                &crate::env::EnvResolutionContext {
+                    profile: None,
+                    project: Some(&project_for_env),
+                    protected_context: &empty_protected,
+                    workflow_env: Some(&wf_env),
+                    source_trust,
+                },
             )?;
             let local_log = if let Some(card) = &card_opt {
                 canban_context::card_dir(&self.home, &card.project_id, card.number)
@@ -1128,16 +1131,9 @@ impl AppServer {
 
             // Before preparing and spawning a new script PTY, sweep any live orphan PTY
             // left by an abrupt crash between `terminal.run` and SQLite commit.
-            if let Some(orphan_addr) = self.find_live_labeled_terminal(
-                &client,
-                false,
-                "canban.script_run",
-                &run.id,
-                "canban.script_step",
-                &step_id,
-                "canban.script_visit",
-                &visit_str,
-            ) {
+            if let Some(orphan_addr) =
+                self.find_live_script_terminal(&client, false, &run.id, &step_id, &visit_str)
+            {
                 let core_id = self.verified_core_id().ok();
                 let msg = format!(
                     "Found unrecorded live script terminal `{orphan_addr}` for `{step_id}`; terminated without re-running"
@@ -1320,20 +1316,14 @@ impl AppServer {
                 }
                 Err(e) => {
                     let msg = format!("Failed to launch script `{step_id}`: {e:#}");
-                    if let Some(orphan_addr) = self.find_live_labeled_terminal(
-                        &client,
-                        true,
-                        "canban.script_run",
-                        &run.id,
-                        "canban.script_step",
-                        &step_id,
-                        "canban.script_visit",
-                        &visit_str,
-                    ) && !self.confirm_orphan_terminal_terminated(
-                        &client,
-                        &orphan_addr,
-                        core_id.as_deref(),
-                    ) {
+                    if let Some(orphan_addr) =
+                        self.find_live_script_terminal(&client, true, &run.id, &step_id, &visit_str)
+                        && !self.confirm_orphan_terminal_terminated(
+                            &client,
+                            &orphan_addr,
+                            core_id.as_deref(),
+                        )
+                    {
                         let _ = self.store.lock().unwrap().write(|db| {
                             let mut current: WorkflowRun = db.get(&run.id)?;
                             if current.active()

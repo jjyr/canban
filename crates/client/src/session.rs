@@ -160,6 +160,52 @@ pub struct HandshakeInfo {
     pub rtt_ms: u64,
 }
 
+/// Connection and handshake parameters for establishing a [`SingleHostSession`].
+#[derive(Clone, Debug)]
+pub struct SessionConnectRequest<'a> {
+    pub host_id: &'a str,
+    pub transport: &'a HostTransport,
+    pub device_name: &'a str,
+    pub pairing_code: Option<&'a str>,
+    pub after: Value,
+    pub if_none_match: Option<&'a str>,
+    pub min_api_version: Option<u32>,
+}
+
+impl<'a> SessionConnectRequest<'a> {
+    pub fn new(host_id: &'a str, transport: &'a HostTransport, device_name: &'a str) -> Self {
+        Self {
+            host_id,
+            transport,
+            device_name,
+            pairing_code: None,
+            after: Value::Null,
+            if_none_match: None,
+            min_api_version: None,
+        }
+    }
+
+    pub fn pairing_code(mut self, code: Option<&'a str>) -> Self {
+        self.pairing_code = code;
+        self
+    }
+
+    pub fn after(mut self, after: Value) -> Self {
+        self.after = after;
+        self
+    }
+
+    pub fn if_none_match(mut self, etag: Option<&'a str>) -> Self {
+        self.if_none_match = etag;
+        self
+    }
+
+    pub fn min_api_version(mut self, min_api_version: Option<u32>) -> Self {
+        self.min_api_version = min_api_version;
+        self
+    }
+}
+
 /// Authenticated single-host client session built on [`ClientTransport`] + [`ConnectionLease`].
 pub struct SingleHostSession {
     transport: Arc<ClientTransport>,
@@ -168,6 +214,34 @@ pub struct SingleHostSession {
 }
 
 impl SingleHostSession {
+    /// Connects to `request.transport` through `connector`, enforces `request.min_api_version`
+    /// (returning [`ApiMismatchError`] before issuing `app.state` when the remote daemon is too
+    /// old), and completes the canonical `app.ping` + `app.state` handshake using `clock`.
+    pub async fn connect_with_request(
+        connector: &dyn HostConnector,
+        request: SessionConnectRequest<'_>,
+        clock: &dyn Clock,
+    ) -> Result<Self> {
+        let started_ms = clock.now_ms();
+        let connected = connector
+            .connect(
+                request.host_id,
+                request.transport,
+                request.device_name,
+                request.pairing_code,
+            )
+            .await?;
+        Self::handshake_checked_async_with_clock_and_etag(
+            connected,
+            request.after,
+            request.if_none_match,
+            started_ms,
+            request.min_api_version,
+            clock,
+        )
+        .await
+    }
+
     /// Connects to `transport` through `connector` and completes the canonical
     /// `app.ping` + `app.state` handshake.
     pub async fn connect_async(
@@ -193,7 +267,6 @@ impl SingleHostSession {
     /// Connects to `transport` through `connector`, enforces `min_api_version` (returning
     /// [`ApiMismatchError`] before issuing `app.state` when the remote daemon is too old), and
     /// completes the canonical `app.ping` + `app.state` handshake.
-    #[allow(clippy::too_many_arguments)]
     pub async fn connect_checked_async(
         connector: &dyn HostConnector,
         host_id: &str,
@@ -212,7 +285,10 @@ impl SingleHostSession {
 
     /// Clock-injected variant of [`Self::connect_checked_async`] that measures handshake RTT
     /// through `clock` instead of ambient clocks.
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Retained 8-arg public signature called by crates/sim; new callers use connect_with_request"
+    )]
     pub async fn connect_checked_async_with_clock(
         connector: &dyn HostConnector,
         host_id: &str,
@@ -223,44 +299,12 @@ impl SingleHostSession {
         min_api_version: Option<u32>,
         clock: &dyn Clock,
     ) -> Result<Self> {
-        Self::connect_checked_async_with_clock_and_etag(
+        Self::connect_with_request(
             connector,
-            host_id,
-            transport,
-            device_name,
-            pairing_code,
-            after,
-            None,
-            min_api_version,
-            clock,
-        )
-        .await
-    }
-
-    /// Clock-injected handshake variant that also forwards `if_none_match` (`state_hash`) on
-    /// `app.state` so unchanged snapshots return a compact `unchanged: true` envelope.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn connect_checked_async_with_clock_and_etag(
-        connector: &dyn HostConnector,
-        host_id: &str,
-        transport: &HostTransport,
-        device_name: &str,
-        pairing_code: Option<&str>,
-        after: Value,
-        if_none_match: Option<&str>,
-        min_api_version: Option<u32>,
-        clock: &dyn Clock,
-    ) -> Result<Self> {
-        let started_ms = clock.now_ms();
-        let connected = connector
-            .connect(host_id, transport, device_name, pairing_code)
-            .await?;
-        Self::handshake_checked_async_with_clock_and_etag(
-            connected,
-            after,
-            if_none_match,
-            started_ms,
-            min_api_version,
+            SessionConnectRequest::new(host_id, transport, device_name)
+                .pairing_code(pairing_code)
+                .after(after)
+                .min_api_version(min_api_version),
             clock,
         )
         .await

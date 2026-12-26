@@ -5,10 +5,14 @@
 //! `canban-sync` offline synchronization.
 pub mod capabilities;
 pub mod connector;
+mod entity_router;
+mod env_replication;
 pub mod multi_host;
 pub mod pairing;
 pub mod preferences;
 pub mod push;
+mod push_supervisor;
+mod remote_updater;
 pub mod session;
 mod slot;
 pub mod store;
@@ -31,8 +35,8 @@ pub use pairing::{
     parse_tailscale_host_input, probe_addr, probe_addr_blocking,
 };
 pub use session::{
-    ApiMismatchError, HandshakeInfo, SingleHostSession, load_cli_client_keypair, parse_endpoint,
-    rpc_once, rpc_tcp_once,
+    ApiMismatchError, HandshakeInfo, SessionConnectRequest, SingleHostSession,
+    load_cli_client_keypair, parse_endpoint, rpc_once, rpc_tcp_once,
 };
 pub use store::{
     CredentialHostStore, CredentialStore, FileCredentialStore, HostStore, InlineHostsFileStore,

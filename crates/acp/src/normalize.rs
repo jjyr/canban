@@ -20,6 +20,16 @@ use crate::{
     protocol::{AcpPermissionRequestParams, AcpSessionUpdateParams},
 };
 
+/// Parsed tool-call payload shared across backend-specific normalizers (`agy`, Claude Teams).
+pub struct ToolCallSnapshot<'a> {
+    pub call_id: &'a str,
+    pub raw_name: Option<&'a str>,
+    pub status_str: &'a str,
+    pub arguments: &'a Value,
+    pub output: Option<&'a Value>,
+    pub error: Option<&'a str>,
+}
+
 /// Typed error returned when an ACP backend or session does not support an optional
 /// orchestration capability (such as live child transcript fetch or interactive control).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -612,17 +622,16 @@ pub fn normalize_session_update(
 
             // 0. Fold `agy` coordinator swarm tools (`swarm`, `post_message`, `read_board`,
             //    `swarm_wait`) into canonical `SwarmUpsert` / `AgentRunUpsert` / `SwarmBoardPost`.
-            let agy_swarm_events = crate::normalize_agy::normalize_agy_swarm_tool_call(
-                ctx,
-                params,
-                &call_id,
+            let call = ToolCallSnapshot {
+                call_id: &call_id,
                 raw_name,
-                &status_str,
-                &arguments,
-                output.as_ref(),
-                error.as_deref(),
-                now_ms,
-            );
+                status_str: &status_str,
+                arguments: &arguments,
+                output: output.as_ref(),
+                error: error.as_deref(),
+            };
+            let agy_swarm_events =
+                crate::normalize_agy::normalize_agy_swarm_tool_call(ctx, params, &call, now_ms);
             if !agy_swarm_events.is_empty() {
                 return agy_swarm_events;
             }

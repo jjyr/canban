@@ -263,18 +263,20 @@ fn emit_board_messages_from_value(
 /// into normalized `SwarmUpsert` / `AgentRunUpsert` / `SwarmBoardPost` events so the coordinator's
 /// main chat renders one clean `SwarmAnchor` instead of raw swarm tool rows, and degrades
 /// gracefully even when `.system_generated/swarm/` is unreachable.
-#[allow(clippy::too_many_arguments)]
 pub fn normalize_agy_swarm_tool_call(
     ctx: &NormalizeContext,
     params: &AcpSessionUpdateParams,
-    call_id: &str,
-    raw_name: Option<&str>,
-    status_str: &str,
-    arguments: &Value,
-    output: Option<&Value>,
-    error: Option<&str>,
+    call: &crate::normalize::ToolCallSnapshot<'_>,
     now_ms: u64,
 ) -> Vec<AcpNormalizedEvent> {
+    let crate::normalize::ToolCallSnapshot {
+        call_id,
+        raw_name,
+        status_str,
+        arguments,
+        output,
+        error,
+    } = *call;
     if ctx.backend != AcpBackendKind::Agy {
         return Vec::new();
     }

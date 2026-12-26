@@ -264,11 +264,18 @@ pub fn apply_env_writes(
     entries: &BTreeMap<String, EnvWriteEntry>,
     now: u64,
 ) -> Result<BTreeMap<String, EnvEntryMeta>> {
-    apply_env_writes_with_options(conn, home, scope, target_id, entries, now, true, None)
+    apply_env_writes_with_options(
+        conn,
+        home,
+        scope,
+        target_id,
+        entries,
+        now,
+        vault::VaultWriteOptions::default(),
+    )
 }
 
 /// Configurable durability and vault RNG variant of [`apply_env_writes`].
-#[allow(clippy::too_many_arguments)]
 pub fn apply_env_writes_with_options(
     conn: &Connection,
     home: &Path,
@@ -276,8 +283,7 @@ pub fn apply_env_writes_with_options(
     target_id: &str,
     entries: &BTreeMap<String, EnvWriteEntry>,
     now: u64,
-    fs_sync: bool,
-    id_gen: Option<&dyn IdGen>,
+    options: vault::VaultWriteOptions<'_>,
 ) -> Result<BTreeMap<String, EnvEntryMeta>> {
     ensure!(
         matches!(scope, SCOPE_GLOBAL | SCOPE_AGENT | SCOPE_PROJECT),
@@ -371,16 +377,13 @@ pub fn apply_env_writes_with_options(
                     );
                     let effective_ts =
                         next_monotonic_env_updated_at(conn, scope, tid, key, prev_vault_ts, now)?;
-                    vault::put_with_sync_and_id_gen(
+                    vault::put_with_options(
                         conn,
                         home,
-                        NAMESPACE_ENV,
-                        &vscope,
-                        key,
+                        vault::VaultKey::new(NAMESPACE_ENV, &vscope, key),
                         plaintext,
                         effective_ts,
-                        fs_sync,
-                        id_gen,
+                        options,
                     )?;
                     keep_secrets.insert(key.clone());
                     conn.execute(
@@ -693,16 +696,13 @@ pub fn apply_synced_global_env_with_options(
                     "Synced secret '{}' contains NUL",
                     rec.key
                 );
-                vault::put_with_sync_and_id_gen(
+                vault::put_with_options(
                     conn,
                     home,
-                    NAMESPACE_ENV,
-                    SCOPE_GLOBAL,
-                    &rec.key,
+                    vault::VaultKey::new(NAMESPACE_ENV, SCOPE_GLOBAL, &rec.key),
                     plain,
                     rec.updated_at,
-                    fs_sync,
-                    id_gen,
+                    vault::VaultWriteOptions::new(fs_sync, id_gen),
                 )?;
                 conn.execute(
                     "INSERT INTO env_entries(scope, target_id, key, kind, value, updated_at, deleted) \

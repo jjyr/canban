@@ -359,18 +359,21 @@ fn parse_claude_task_step(val: &Value, fallback_id: Option<&str>) -> Option<Swar
 
 /// Normalizes Claude Code experimental Agent Teams tool calls (`TeamCreate`, `TeammateTool`,
 /// `TeamDelete`, `SendMessage`, `TaskCreate`, `TaskUpdate`, `TaskList`).
-#[allow(clippy::too_many_arguments)]
 fn try_normalize_claude_teams_tool(
     tool_name: &str,
-    call_id: &str,
-    status_str: &str,
-    arguments: &Value,
-    output: Option<&Value>,
+    call: &crate::normalize::ToolCallSnapshot<'_>,
     update: &Value,
     meta: Option<&Value>,
     active_swarm_ref: Option<&str>,
     now_ms: u64,
 ) -> Option<Vec<AcpNormalizedEvent>> {
+    let crate::normalize::ToolCallSnapshot {
+        call_id,
+        status_str,
+        arguments,
+        output,
+        ..
+    } = *call;
     let lower = tool_name.trim().to_ascii_lowercase();
     let claude_meta = extract_claude_meta(update, meta);
     let explicit_team_ref = extract_str(
@@ -661,14 +664,19 @@ pub fn normalize_acp_v1_tool_update(
 
     // 1. Check Claude experimental Agent Teams wire signals (`TeamCreate`, `TeammateTool`,
     //    `TeamDelete`, `SendMessage`, `TaskCreate`, `TaskUpdate`, `TaskList`).
+    let tool_call = crate::normalize::ToolCallSnapshot {
+        call_id: &call_id,
+        raw_name: effective_tool_name,
+        status_str: &status_str,
+        arguments: &arguments,
+        output: output.as_ref(),
+        error: None,
+    };
     if ctx.allow_tool_name_heuristics
         && let Some(tname) = effective_tool_name
         && let Some(team_events) = try_normalize_claude_teams_tool(
             tname,
-            &call_id,
-            &status_str,
-            &arguments,
-            output.as_ref(),
+            &tool_call,
             update,
             meta,
             ctx.active_swarm_ref.as_deref(),

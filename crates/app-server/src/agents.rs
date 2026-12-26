@@ -167,35 +167,28 @@ impl AppServer {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn probe_cli_models_with_timeout_and_env(
+    fn probe_agy_models(
         &self,
-        cache_key: &str,
-        program: &str,
-        args: &[&str],
-        timeout: Duration,
+        agy_path: &str,
         defaults: &[ModelOption],
-        parser: fn(&str) -> Vec<ModelOption>,
-        update_agy_cache: bool,
+        env_fingerprint: &str,
         extra_env: &BTreeMap<String, String>,
         unset_keys: &BTreeSet<String>,
     ) -> Vec<ModelOption> {
+        let cache_key = format!("agy:{agy_path}:{env_fingerprint}");
         let now_ms = self.now_ms();
         if let Ok(guard) = self.model_probes.cache.lock()
-            && let Some((ts, cached)) = guard.get(cache_key)
+            && let Some((ts, cached)) = guard.get(&cache_key)
             && now_ms.saturating_sub(*ts) < AGENT_MODEL_CACHE_TTL_MS
             && !cached.is_empty()
         {
-            if update_agy_cache
-                && let Ok(mut agy_guard) = self.model_probes.probed_agy_models.lock()
-            {
+            if let Ok(mut agy_guard) = self.model_probes.probed_agy_models.lock() {
                 *agy_guard = cached.clone();
             }
             return cached.clone();
         }
 
-        let program_owned = program.to_owned();
-        let args_owned: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+        let program_owned = agy_path.to_owned();
         let extra_env_owned = extra_env.clone();
         let unset_keys_owned = unset_keys.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -207,14 +200,14 @@ impl AppServer {
             if !extra_env_owned.is_empty() {
                 cmd.envs(&extra_env_owned);
             }
-            cmd.args(&args_owned)
+            cmd.arg("models")
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::null());
             let parsed = match cmd.output() {
                 Ok(output) if output.status.success() => {
                     let text = String::from_utf8_lossy(&output.stdout);
-                    parser(&text)
+                    parse_agy_models_output(&text)
                 }
                 _ => Vec::new(),
             };
@@ -226,50 +219,25 @@ impl AppServer {
             std::thread::spawn(run_probe);
         }
 
-        if let Ok(parsed) = rx.recv_timeout(timeout)
+        if let Ok(parsed) = rx.recv_timeout(AGENT_MODEL_PROBE_TIMEOUT)
             && !parsed.is_empty()
         {
-            if update_agy_cache
-                && let Ok(mut agy_guard) = self.model_probes.probed_agy_models.lock()
-            {
+            if let Ok(mut agy_guard) = self.model_probes.probed_agy_models.lock() {
                 *agy_guard = parsed.clone();
             }
             if let Ok(mut guard) = self.model_probes.cache.lock() {
-                guard.insert(cache_key.to_owned(), (self.now_ms(), parsed.clone()));
+                guard.insert(cache_key, (self.now_ms(), parsed.clone()));
             }
             return parsed;
         }
 
-        if update_agy_cache
-            && let Ok(agy_guard) = self.model_probes.probed_agy_models.lock()
+        if let Ok(agy_guard) = self.model_probes.probed_agy_models.lock()
             && !agy_guard.is_empty()
         {
             return agy_guard.clone();
         }
 
         defaults.to_vec()
-    }
-
-    fn probe_agy_models(
-        &self,
-        agy_path: &str,
-        defaults: &[ModelOption],
-        env_fingerprint: &str,
-        extra_env: &BTreeMap<String, String>,
-        unset_keys: &BTreeSet<String>,
-    ) -> Vec<ModelOption> {
-        let cache_key = format!("agy:{agy_path}:{env_fingerprint}");
-        self.probe_cli_models_with_timeout_and_env(
-            &cache_key,
-            agy_path,
-            &["models"],
-            AGENT_MODEL_PROBE_TIMEOUT,
-            defaults,
-            parse_agy_models_output,
-            true,
-            extra_env,
-            unset_keys,
-        )
     }
 
     fn models_for_entry(

@@ -574,18 +574,22 @@ impl AppServer {
             .collect();
         let sub_id = format!("wps_{}", self.platform.id_gen.next_id());
         let now_ms = self.now_ms();
-        let sub = self.store.lock().unwrap().write(|db| {
-            canban_storage::web_push::upsert(
-                db.conn,
-                &sub_id,
-                session_id,
-                &endpoint,
-                p256dh,
-                auth,
-                &user_agent,
-                now_ms,
-            )
-        })?;
+        let incoming = canban_types::WebPushSubscriptionInfo {
+            id: sub_id,
+            session_id: session_id.to_owned(),
+            endpoint,
+            p256dh: p256dh.to_owned(),
+            auth: auth.to_owned(),
+            user_agent,
+            created_at: now_ms,
+            last_success_at: None,
+            failure_count: 0,
+        };
+        let sub = self
+            .store
+            .lock()
+            .unwrap()
+            .write(|db| canban_storage::web_push::upsert(db.conn, &incoming))?;
         Ok(json!({ "subscription": sub }))
     }
 

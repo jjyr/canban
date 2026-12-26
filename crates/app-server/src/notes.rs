@@ -112,30 +112,35 @@ fn origin(db: Db<'_>, p: &Value, project: &str) -> Result<Origin> {
         terminal_id: active_entry.map(|t| t.id),
     })
 }
-#[allow(clippy::too_many_arguments)]
-fn emit(
-    db: Db<'_>,
-    note: &Note,
-    kind: &str,
+struct NoteEventDraft<'a> {
+    kind: &'a str,
     message: String,
-    origin: &Origin,
+    origin: &'a Origin,
     data: Value,
-    now_ms: u64,
-    id_gen: &dyn canban_types::IdGen,
-) -> Result<()> {
-    db.save(&NoteEvent {
-        id: id_gen.next_id(),
-        project_id: note.project_id.clone(),
-        note_id: note.id.clone(),
-        sequence: db.counter(&format!("note-timeline:{}", note.id))?,
-        kind: kind.into(),
-        actor: origin.actor.clone(),
-        message,
-        card_id: origin.card.clone(),
-        revision: note.revision,
-        data,
-        created_at: now_ms,
-    })
+}
+
+impl NoteEventDraft<'_> {
+    fn emit(
+        self,
+        db: Db<'_>,
+        note: &Note,
+        now_ms: u64,
+        id_gen: &dyn canban_types::IdGen,
+    ) -> Result<()> {
+        db.save(&NoteEvent {
+            id: id_gen.next_id(),
+            project_id: note.project_id.clone(),
+            note_id: note.id.clone(),
+            sequence: db.counter(&format!("note-timeline:{}", note.id))?,
+            kind: self.kind.into(),
+            actor: self.origin.actor.clone(),
+            message: self.message,
+            card_id: self.origin.card.clone(),
+            revision: note.revision,
+            data: self.data,
+            created_at: now_ms,
+        })
+    }
 }
 fn revision(db: Db<'_>, n: &Note, now_ms: u64) -> Result<()> {
     db.save(&NoteRevision {
@@ -213,29 +218,27 @@ pub(super) fn relate_card(
         note.card_ids.retain(|id| id != &card.id);
     }
     db.save(&note)?;
-    emit(
-        db,
-        &note,
-        if linked {
+    let origin = Origin {
+        actor: "user".into(),
+        card: Some(card.id.clone()),
+        ..Default::default()
+    };
+    NoteEventDraft {
+        kind: if linked {
             "note.card_linked"
         } else {
             "note.card_unlinked"
         },
-        format!(
+        message: format!(
             "{} Card #{} · {}",
             if linked { "Linked" } else { "Unlinked" },
             card.number,
             card.title
         ),
-        &Origin {
-            actor: "user".into(),
-            card: Some(card.id.clone()),
-            ..Default::default()
-        },
-        json!({"card_id":card.id}),
-        now_ms,
-        id_gen,
-    )
+        origin: &origin,
+        data: json!({"card_id":card.id}),
+    }
+    .emit(db, &note, now_ms, id_gen)
 }
 
 impl AppServer {
@@ -314,12 +317,40 @@ impl AppServer {
             if let Some(card)=&source.card && !n.card_ids.contains(card){n.card_ids.push(card.clone());}
             db.save(&n)?;revision(db,&n,now_ms)?;
             let kind=if old.is_none(){"note.created"}else if old.as_ref().is_some_and(|o|o.title!=n.title){"note.renamed"}else{"note.updated"};
-            emit(db,&n,kind,format!("{} {}",if old.is_none(){"Created"}else if kind=="note.renamed"{"Renamed"}else{"Updated"},n.title),&source,json!({"previous_revision":old.as_ref().map(|o|o.revision),"links":n.links}),now_ms,self.platform.id_gen.as_ref())?;
+            NoteEventDraft {
+                kind,
+                message: format!(
+                    "{} {}",
+                    if old.is_none() {
+                        "Created"
+                    } else if kind == "note.renamed" {
+                        "Renamed"
+                    } else {
+                        "Updated"
+                    },
+                    n.title
+                ),
+                origin: &source,
+                data: json!({"previous_revision":old.as_ref().map(|o|o.revision),"links":n.links}),
+            }
+            .emit(db, &n, now_ms, self.platform.id_gen.as_ref())?;
             let previous=old.as_ref().map(|o|o.links.clone()).unwrap_or_default();
             for target in previous.iter().chain(&n.links).collect::<BTreeSet<_>>() {
                 let before=previous.contains(target);let after=n.links.contains(target);
                 if before==after {continue}
-                if let Ok(other)=db.get::<Note>(target) {emit(db,&other,if after{"note.referenced"}else{"note.unreferenced"},format!("{} {}",if after{"Referenced by"}else{"Reference removed from"},n.title),&source,json!({"source_note_id":n.id}),now_ms,self.platform.id_gen.as_ref())?;}
+                if let Ok(other)=db.get::<Note>(target) {
+                    NoteEventDraft {
+                        kind: if after { "note.referenced" } else { "note.unreferenced" },
+                        message: format!(
+                            "{} {}",
+                            if after { "Referenced by" } else { "Reference removed from" },
+                            n.title
+                        ),
+                        origin: &source,
+                        data: json!({"source_note_id":n.id}),
+                    }
+                    .emit(db, &other, now_ms, self.platform.id_gen.as_ref())?;
+                }
             }
             if let Some(card)=&source.card {let card:Card=db.get(card)?;log(db, &card, crate::CardEvent { kind, actor: &source.actor, message: &format!("Updated Note · {}",n.title), terminal_id: source.terminal_id.as_deref(), data: json!({"note_id":n.id,"revision":n.revision}) }, now_ms)?;}
             Ok(serde_json::to_value(n)?)

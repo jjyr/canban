@@ -409,16 +409,13 @@ impl AppServer {
     ) -> Result<String> {
         let fs_sync = self.platform.fs_durability == canban_context::FsDurability::Full;
         let vault_id_gen = self.vault_id_gen();
-        vault::put_with_sync_and_id_gen(
+        vault::put_with_options(
             conn,
             &self.home,
-            VAULT_CHANNEL_NAMESPACE,
-            account_id,
-            key,
+            vault::VaultKey::new(VAULT_CHANNEL_NAMESPACE, account_id, key),
             secret,
             now_ms,
-            fs_sync,
-            vault_id_gen,
+            vault::VaultWriteOptions::new(fs_sync, vault_id_gen),
         )
     }
 
@@ -1376,13 +1373,16 @@ impl AppServer {
                         now_ms
                     };
                     db.append_channel_ambient_message(
-                        account_id,
-                        &chat_id,
-                        topic_id.as_deref(),
-                        event.update_id,
-                        &sender_label,
-                        &text,
-                        ts,
+                        &canban_storage::ChannelAmbientMessage {
+                            id: 0,
+                            account_id: account_id.to_owned(),
+                            chat_id,
+                            topic_id,
+                            update_id: event.update_id,
+                            sender_label,
+                            text,
+                            received_at: ts,
+                        },
                         limit,
                     )?;
                     Ok(PostTxAction::None)

@@ -4,17 +4,21 @@
 use crate::{
     capabilities::{ClientCapabilities, GlobalEnvSyncProvider, LocalHostDriver},
     connector::{ConnectionLease, HostConnector, TcpConnector},
+    entity_router::{EntityOwnershipIndex, normalize_card_thread_id_param},
+    env_replication::GlobalEnvReplicator,
     pairing::PairingInvite,
     preferences::ClientPreferencesStore,
-    push::{HeartbeatTimeout, PushFrame, open_async_subscribe, state_marker},
-    session::{ApiMismatchError, SingleHostSession},
+    push::{HeartbeatTimeout, state_marker},
+    push_supervisor::{API_MISMATCH_RETRY_DELAY, host_supervisor_task, local_push_supervisor},
+    remote_updater,
+    session::{ApiMismatchError, SessionConnectRequest, SingleHostSession},
     slot::{
         OutboxStepCommit, RefreshedErrorState, RemoteHostSlot, StateUpdate, WakeFlags, WakeTicket,
-        count_active_agents, extract_state_hash, is_runtime_topic, parse_refreshed_snapshot,
+        count_active_agents, extract_state_hash, parse_refreshed_snapshot,
     },
     store::{
         CredentialHostStore, CredentialStore, HostStore, load_or_create_client_keypair_with_store,
-        outbox_path, save_global_env_sync_fingerprint_with_durability,
+        outbox_path,
     },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -23,17 +27,18 @@ use canban_sync::{
     Outbox, QueueDecision,
     outbox::{Mutation, MutationKind, MutationState, UpdateBase},
     replay::{
-        DrainReport, FinishOutcome, MAX_REVISION_REBUILDS_PER_DRAIN, StepAction, finish_step,
-        is_drop_target_changed_error, needs_snapshot_refresh_on_error, prepare_next_step,
+        DrainReport, FinishOutcome, MAX_REVISION_REBUILDS_PER_DRAIN, StepAction, StepDelivery,
+        finish_step, is_drop_target_changed_error, needs_snapshot_refresh_on_error,
+        prepare_next_step,
     },
 };
 use canban_terminal::session::PtyTransport;
 use canban_transport::{ClientTransport, HostKeyMismatchError, RpcError, system_noise_rng};
 use canban_types::{
-    AppEvent, Clock, Config, DiscoveredCanbanHost, Failpoints, GlobalEnvSyncHostFailure,
-    GlobalEnvSyncStatus, GlobalEnvSyncSummary, HostConnectionState, HostSummary, HostTransport,
-    IdGen, RuntimeState, SavedHost, Snapshot, SyncAction, SyncItemState, SyncItemView,
-    normalize_daemon_addr, system_clock, system_id_gen,
+    AppEvent, Clock, Config, DiscoveredCanbanHost, Failpoints, GlobalEnvSyncStatus,
+    GlobalEnvSyncSummary, HostConnectionState, HostSummary, HostTransport, IdGen, RuntimeState,
+    SavedHost, Snapshot, SyncAction, SyncItemState, SyncItemView, normalize_daemon_addr,
+    system_clock, system_id_gen,
 };
 use serde_json::{Value, json};
 use std::{
@@ -45,32 +50,6 @@ use std::{
 use tokio::sync::{Notify, broadcast, mpsc, watch};
 
 const DEFAULT_READ_CACHE_BUDGET: u64 = 20 * 1024 * 1024;
-const PUSH_DEBOUNCE: Duration = Duration::from_millis(30);
-const PUSH_MAX_DEBOUNCE: Duration = Duration::from_millis(100);
-const PUSH_REFRESH_RETRY_BASE_MS: u64 = 200;
-const PUSH_REFRESH_RETRY_MAX_MS: u64 = 2_000;
-const PUSH_REFRESH_MAX_NON_STORAGE_RETRIES: u32 = 8;
-const MAX_BACKOFF: Duration = Duration::from_secs(10);
-const API_MISMATCH_RETRY_DELAY: Duration = Duration::from_secs(30);
-const LEGACY_POLL_INTERVAL: Duration = Duration::from_secs(5);
-const SUBSCRIBE_TOPICS: &[&str] = &["snapshot", "update", "utilities", "usage", "herdr"];
-
-fn is_unsupported_subscribe_error(err: &anyhow::Error) -> bool {
-    let msg = format!("{err:#}");
-    msg.contains("Unknown operation") && msg.contains("app.subscribe")
-}
-
-fn merge_push_topic(current: &'static str, incoming: &'static str) -> &'static str {
-    if current == "resync" || incoming == "resync" {
-        "resync"
-    } else if current == "github" || incoming == "github" {
-        "github"
-    } else if !is_runtime_topic(current) && is_runtime_topic(incoming) {
-        current
-    } else {
-        incoming
-    }
-}
 
 /// Configuration for [`RemoteClient`].
 #[derive(Clone, Debug)]
@@ -165,15 +144,14 @@ pub struct MultiHostClient {
     local_host: Option<Arc<dyn LocalHostDriver>>,
     local_preferences: Option<ClientPreferencesStore>,
     local_summary_counts: Mutex<Option<(usize, usize, u64)>>,
-    global_env_provider: Option<Arc<dyn GlobalEnvSyncProvider>>,
+    env_replicator: GlobalEnvReplicator,
     min_api_version: Option<u32>,
     clock: Arc<dyn Clock>,
     id_gen: Arc<dyn IdGen>,
     fs_durability: FsDurability,
     failpoints: RwLock<Option<Arc<Failpoints>>>,
     hosts: RwLock<BTreeMap<String, RemoteHostSlot>>,
-    entity_hosts: RwLock<BTreeMap<String, String>>,
-    acknowledged_owners: Mutex<BTreeMap<String, String>>,
+    entity_ownership: EntityOwnershipIndex,
     events: broadcast::Sender<ClientEvent>,
     local_wake_notify: Arc<Notify>,
     shutdown_tx: watch::Sender<bool>,
@@ -218,7 +196,7 @@ impl Drop for MultiHostClient {
     }
 }
 
-fn is_connection_error(err: &anyhow::Error) -> bool {
+pub(crate) fn is_connection_error(err: &anyhow::Error) -> bool {
     if err
         .chain()
         .any(|cause| cause.downcast_ref::<RpcError>().is_some())
@@ -298,26 +276,7 @@ fn is_timeout_error(err: &anyhow::Error) -> bool {
         && !lower.contains("closed")
 }
 
-/// Deterministic bounded reconnect backoff jitter in `[0%, +25%]` of `base`, capped at
-/// `MAX_BACKOFF`, derived purely from `(host_id, attempt)` so multi-host reconnects do not
-/// synchronize into thundering-herd storms while remaining 100% deterministic in DST.
-fn jittered_reconnect_backoff(base: Duration, host_id: &str, attempt: u32) -> Duration {
-    let base_ms = base.as_millis() as u64;
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in host_id.as_bytes() {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h ^= u64::from(attempt).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^= h >> 33;
-    let spread = (base_ms / 4).max(1);
-    let jitter_ms = h % (spread + 1);
-    Duration::from_millis(base_ms.saturating_add(jitter_ms)).min(MAX_BACKOFF)
-}
-
-fn is_auth_error(err: &anyhow::Error) -> bool {
+pub(crate) fn is_auth_error(err: &anyhow::Error) -> bool {
     if let Some(rpc) = err
         .chain()
         .find_map(|cause| cause.downcast_ref::<RpcError>())
@@ -336,7 +295,7 @@ fn is_auth_error(err: &anyhow::Error) -> bool {
 
 /// Identifies transient server-side SQLite lock contention or I/O faults that should
 /// defer and retry queued outbox mutations rather than permanently failing the FIFO queue.
-fn is_transient_storage_error(err: &anyhow::Error) -> bool {
+pub(crate) fn is_transient_storage_error(err: &anyhow::Error) -> bool {
     let lower = format!("{err:#}").to_ascii_lowercase();
     lower.contains("sqlite_busy")
         || lower.contains("sqlite_locked")
@@ -360,15 +319,6 @@ fn is_transient_busy_error(err: &anyhow::Error) -> bool {
 fn transient_storage_retry_delay_ms(attempts: u32) -> u64 {
     let shift = attempts.saturating_sub(1).min(5);
     100u64.saturating_mul(1u64 << shift).min(2_000)
-}
-
-/// Pure bounded exponential backoff (200ms..=2000ms) for push-supervisor refresh retries
-/// after transient non-connection, non-auth errors.
-fn push_refresh_retry_delay_ms(attempt: u32) -> u64 {
-    let shift = attempt.saturating_sub(1).min(4);
-    PUSH_REFRESH_RETRY_BASE_MS
-        .saturating_mul(1u64 << shift)
-        .min(PUSH_REFRESH_RETRY_MAX_MS)
 }
 
 fn auth_failed_error(host_name: &str, error: &str) -> anyhow::Error {
@@ -397,141 +347,6 @@ where
             .join()
             .expect("blocking Tokio bridge panicked")
     })
-}
-
-fn entity_id_candidates<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
-    let keys: &[&str] = match method {
-        m if m.starts_with("terminal.") => &[
-            "terminal_id",
-            "inherit_terminal_id",
-            "card_id",
-            "project_id",
-            "worktree_id",
-        ],
-        m if m.starts_with("card.") || m.starts_with("timeline.") || m.starts_with("comment.") => {
-            &["card_id", "project_id", "comment_id", "id"]
-        }
-        m if m.starts_with("project.") => &["project_id", "id"],
-        m if m.starts_with("workflow.") => &[
-            "run_id",
-            "source_id",
-            "workflow_id",
-            "revision_id",
-            "project_id",
-            "card_id",
-        ],
-        m if m.starts_with("schedule.") => &["schedule_id", "schedule_run_id", "project_id"],
-        m if m.starts_with("configuration.") => &["session_id", "project_id"],
-        m if m.starts_with("merge_batch.") => &["batch_id", "project_id"],
-        m if m.starts_with("bot.") => &[
-            "bot_id",
-            "thread_id",
-            "schedule_id",
-            "scope_id",
-            "project_id",
-            "id",
-        ],
-        m if m.starts_with("chat.") => &[
-            "thread_id",
-            "scope_id",
-            "project_id",
-            "bot_id",
-            "card_id",
-            "id",
-        ],
-        m if m.starts_with("action.") => &["action_id", "thread_id", "bot_id", "scope_id", "id"],
-        m if m.starts_with("agent.run") => &["thread_id", "swarm_id", "run_id", "id"],
-        m if m.starts_with("swarm.") => &["thread_id", "swarm_id", "id"],
-        m if m.starts_with("channel.") => &[
-            "account_id",
-            "binding_id",
-            "pairing_id",
-            "bot_id",
-            "default_bot_id",
-            "id",
-        ],
-        _ => &[
-            "card_id",
-            "project_id",
-            "bot_id",
-            "thread_id",
-            "action_id",
-            "acp_session_id",
-            "schedule_id",
-            "schedule_run_id",
-            "run_id",
-            "source_id",
-            "workflow_id",
-            "revision_id",
-            "terminal_id",
-            "worktree_id",
-            "inherit_terminal_id",
-            "session_id",
-            "batch_id",
-            "execution_id",
-            "comment_id",
-            "notification_id",
-            "target_id",
-            "id",
-        ],
-    };
-    let mut out = Vec::new();
-    for k in keys {
-        if let Some(val) = params
-            .get(*k)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            out.push(val);
-            if *k == "thread_id" {
-                let raw = canban_types::unqualified_entity_id(val);
-                if let Some(card_id) = raw.strip_prefix("thread:card:")
-                    && !card_id.is_empty()
-                {
-                    out.push(card_id);
-                }
-            }
-        }
-    }
-    out
-}
-
-fn normalize_card_thread_id_param(params: &mut Value, host_id: &str) {
-    if let Some(tid) = params
-        .get("thread_id")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        && let Some(card_part) = tid.strip_prefix("thread:card:")
-        && let Some((h, raw_card_id)) = canban_types::split_qualified_host_id(card_part)
-        && h == host_id
-        && let Some(obj) = params.as_object_mut()
-    {
-        obj.insert(
-            "thread_id".into(),
-            json!(format!("thread:card:{raw_card_id}")),
-        );
-    }
-}
-
-fn snapshot_contains_entity(snap: &Snapshot, id: &str) -> bool {
-    snap.entity_hosts.contains_key(id)
-        || snap.projects.iter().any(|p| p.id == id)
-        || snap.cards.iter().any(|c| c.id == id)
-        || snap.terminals.iter().any(|t| t.id == id)
-        || snap.workflow_runs.iter().any(|r| r.id == id)
-        || snap.workflow_sources.iter().any(|s| s.id == id)
-        || snap.schedule_states.iter().any(|s| s.id == id)
-        || snap.configuration_sessions.iter().any(|s| s.id == id)
-        || snap.merge_batches.iter().any(|b| b.id == id)
-        || snap.bots.iter().any(|b| b.id == id)
-        || snap.bot_schedules.iter().any(|s| s.id == id)
-        || snap.chat_threads.iter().any(|t| t.id == id)
-        || snap.pending_actions.iter().any(|a| a.id == id)
-        || snap.acp_sessions.iter().any(|s| s.id == id)
-        || snap.channel_accounts.iter().any(|a| a.id == id)
-        || snap.channel_bindings.iter().any(|b| b.id == id)
-        || snap.channel_pairings.iter().any(|p| p.id == id)
 }
 
 fn cache_and_augment_timeline(
@@ -768,15 +583,14 @@ impl MultiHostClient {
             local_host,
             local_preferences,
             local_summary_counts: Mutex::new(None),
-            global_env_provider,
+            env_replicator: GlobalEnvReplicator::new(global_env_provider),
             min_api_version,
             clock,
             id_gen,
             fs_durability,
             failpoints: RwLock::new(failpoints),
             hosts: RwLock::new(slots),
-            entity_hosts: RwLock::new(initial_entity_hosts),
-            acknowledged_owners: Mutex::new(BTreeMap::new()),
+            entity_ownership: EntityOwnershipIndex::new(initial_entity_hosts),
             events,
             local_wake_notify: Arc::new(Notify::new()),
             shutdown_tx,
@@ -815,8 +629,46 @@ impl MultiHostClient {
         self.capabilities
     }
 
-    fn now_ms(&self) -> u64 {
+    pub(crate) fn now_ms(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    pub(crate) fn hosts_lock(&self) -> &RwLock<BTreeMap<String, RemoteHostSlot>> {
+        &self.hosts
+    }
+
+    pub(crate) fn next_id(&self) -> String {
+        self.id_gen.next_id()
+    }
+
+    pub(crate) fn connector_ref(&self) -> &dyn HostConnector {
+        self.connector.as_ref()
+    }
+
+    pub(crate) fn device_name(&self) -> &str {
+        &self.config.device_name
+    }
+
+    pub(crate) fn min_api_version(&self) -> Option<u32> {
+        self.min_api_version
+    }
+
+    pub(crate) fn clock_ref(&self) -> &dyn Clock {
+        self.clock.as_ref()
+    }
+
+    pub(crate) fn is_active_host_session(&self, host_id: &str, epoch: u64, conn_gen: u64) -> bool {
+        let guard = self.hosts.read().unwrap();
+        guard
+            .get(host_id)
+            .is_some_and(|s| s.is_active_session(epoch, conn_gen))
+    }
+
+    pub(crate) fn deactivate_push_stream(&self, host_id: &str, conn_gen: u64) {
+        let mut guard = self.hosts.write().unwrap();
+        if let Some(slot) = guard.get_mut(host_id) {
+            slot.conn.deactivate_push_stream(conn_gen);
+        }
     }
 
     /// Returns `true` when this client's configured [`HostConnector`] supports `transport`.
@@ -996,46 +848,30 @@ impl MultiHostClient {
     }
 
     fn replace_host_entity_owners(&self, host_id: &str, snap_entities: &BTreeMap<String, String>) {
-        let acknowledged = self.acknowledged_owners.lock().unwrap();
-        let mut eh = self.entity_hosts.write().unwrap();
-        eh.retain(|k, v| {
-            v != host_id
-                || snap_entities.contains_key(k)
-                || acknowledged.get(k).map(String::as_str) == Some(host_id)
-        });
-        for (k, v) in snap_entities {
-            match eh.get(k) {
-                Some(existing) if existing != v => {
-                    eh.insert(canban_types::qualify_host_id(host_id, k), v.clone());
-                }
-                _ => {
-                    eh.insert(k.clone(), v.clone());
-                }
-            }
-        }
+        self.entity_ownership
+            .replace_host_owners(host_id, snap_entities);
     }
 
     fn qualify_remote_response(&self, host_id: &str, val: &mut Value) {
-        let eh = self.entity_hosts.read().unwrap();
-        canban_types::qualify_remote_value_ids(val, host_id, &eh);
+        self.entity_ownership.qualify_remote_response(host_id, val);
     }
 
     fn upgrade_self(&self) -> Option<Arc<Self>> {
         self.self_weak.get().and_then(Weak::upgrade)
     }
 
-    fn emit(&self, event: ClientEvent) {
+    pub(crate) fn emit(&self, event: ClientEvent) {
         let _ = self.events.send(event);
     }
 
-    fn emit_host(&self, host_id: &str, event: AppEvent) {
+    pub(crate) fn emit_host(&self, host_id: &str, event: AppEvent) {
         self.emit(ClientEvent::Host {
             host_id: host_id.to_owned(),
             event,
         });
     }
 
-    fn schedule_host_retry(&self, host_id: &str, epoch: u64, delay: Duration) {
+    pub(crate) fn schedule_host_retry(&self, host_id: &str, epoch: u64, delay: Duration) {
         let now_ms = self.now_ms();
         let changed = {
             let mut guard = self.hosts.write().unwrap();
@@ -1058,7 +894,7 @@ impl MultiHostClient {
         }
     }
 
-    fn mark_slot_dialing(&self, host_id: &str, epoch: u64) {
+    pub(crate) fn mark_slot_dialing(&self, host_id: &str, epoch: u64) {
         let changed = {
             let mut guard = self.hosts.write().unwrap();
             if let Some(slot) = guard.get_mut(host_id)
@@ -1475,15 +1311,16 @@ impl MultiHostClient {
             server_pubkey: invite.server_pubkey.clone(),
             tailscale_auth: invite.tailscale_auth,
         };
-        let session_res = SingleHostSession::connect_checked_async_with_clock_and_etag(
+        let session_res = SingleHostSession::connect_with_request(
             self.connector.as_ref(),
-            preferred_id.as_deref().unwrap_or("pairing"),
-            &tcp_transport,
-            &self.config.device_name,
-            invite.pairing_code.as_deref(),
-            Value::Null,
-            Some("*"),
-            self.min_api_version,
+            SessionConnectRequest::new(
+                preferred_id.as_deref().unwrap_or("pairing"),
+                &tcp_transport,
+                &self.config.device_name,
+            )
+            .pairing_code(invite.pairing_code.as_deref())
+            .if_none_match(Some("*"))
+            .min_api_version(self.min_api_version),
             self.clock.as_ref(),
         )
         .await;
@@ -1838,15 +1675,11 @@ impl MultiHostClient {
         }
 
         if host.enabled {
-            let session = SingleHostSession::connect_checked_async_with_clock_and_etag(
+            let session = SingleHostSession::connect_with_request(
                 self.connector.as_ref(),
-                &host.id,
-                &host.transport,
-                &self.config.device_name,
-                None,
-                Value::Null,
-                Some("*"),
-                self.min_api_version,
+                SessionConnectRequest::new(&host.id, &host.transport, &self.config.device_name)
+                    .if_none_match(Some("*"))
+                    .min_api_version(self.min_api_version),
                 self.clock.as_ref(),
             )
             .await?;
@@ -2216,14 +2049,7 @@ impl MultiHostClient {
             }
         }
 
-        self.acknowledged_owners.lock().unwrap().retain(|id, host| {
-            if merged.entity_hosts.contains_key(id) || !merged.host_summaries.contains_key(host) {
-                return false;
-            }
-            merged.entity_hosts.insert(id.clone(), host.clone());
-            true
-        });
-        *self.entity_hosts.write().unwrap() = merged.entity_hosts.clone();
+        self.entity_ownership.sync_from_merged_snapshot(&mut merged);
         Ok(merged)
     }
 
@@ -2288,25 +2114,13 @@ impl MultiHostClient {
                     .collect()
             };
 
-            let entity_owners = self.entity_hosts.read().unwrap().clone();
+            let entity_owners = self.entity_ownership.snapshot_owners();
             for (host_id, remote_rt) in remote_states {
                 combined.merge_remote_with_owners(remote_rt, &host_id, &entity_owners);
             }
 
-            let acknowledged: Vec<(String, String)> = self
-                .acknowledged_owners
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            let mut routing = self.entity_hosts.write().unwrap();
-            for (tid, host) in &combined.terminal_hosts {
-                routing.insert(tid.clone(), host.clone());
-            }
-            for (id, host) in acknowledged {
-                routing.entry(id).or_insert(host);
-            }
+            self.entity_ownership
+                .merge_terminal_owners(&combined.terminal_hosts);
             return Ok(combined);
         }
 
@@ -2363,173 +2177,14 @@ impl MultiHostClient {
         params: &Value,
         active_project_id: Option<&str>,
     ) -> String {
-        if let Some(explicit) = params["host_id"]
-            .as_str()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return explicit.to_owned();
-        }
-        if self.handles_utility_locally(method, params) {
-            return "local".into();
-        }
-        if self.local_host.is_some() {
-            if method == "env.save" {
-                return match params["scope"].as_str().unwrap_or("") {
-                    "global" => "local".into(),
-                    "project" => {
-                        let target_id = params["target_id"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        if let Some(tid) = target_id
-                            && let Some((h, _)) = canban_types::split_qualified_host_id(tid)
-                        {
-                            return h.to_owned();
-                        }
-                        if let Some(pid) = active_project_id.filter(|s| !s.is_empty())
-                            && let Some((h, _)) = canban_types::split_qualified_host_id(pid)
-                            && target_id.is_none()
-                        {
-                            return h.to_owned();
-                        }
-                        let map = self.entity_hosts.read().unwrap();
-                        target_id
-                            .and_then(|id| map.get(id).cloned())
-                            .or_else(|| {
-                                active_project_id
-                                    .filter(|s| !s.is_empty())
-                                    .and_then(|pid| map.get(pid).cloned())
-                            })
-                            .unwrap_or_else(|| "local".into())
-                    }
-                    _ => "local".into(),
-                };
-            }
-            if canban_types::RpcPolicy::for_method(method).local_only {
-                return "local".into();
-            }
-        }
-
-        if (method.starts_with("chat.")
-            || method.starts_with("agent.run")
-            || method.starts_with("swarm."))
-            && let Some(tid) = params["thread_id"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            if let Some((h, _)) = canban_types::split_qualified_host_id(tid) {
-                return h.to_owned();
-            }
-            let card_id_from_thread = tid.strip_prefix("thread:card:").filter(|s| !s.is_empty());
-            if let Some(cid) = card_id_from_thread
-                && let Some((h, _)) = canban_types::split_qualified_host_id(cid)
-            {
-                return h.to_owned();
-            }
-            {
-                let map = self.entity_hosts.read().unwrap();
-                if let Some(h) = map.get(tid) {
-                    return h.clone();
-                }
-                if let Some(cid) = card_id_from_thread
-                    && let Some(h) = map.get(cid)
-                {
-                    return h.clone();
-                }
-            }
-            {
-                let ack = self.acknowledged_owners.lock().unwrap();
-                if let Some(h) = ack.get(tid) {
-                    return h.clone();
-                }
-                if let Some(cid) = card_id_from_thread
-                    && let Some(h) = ack.get(cid)
-                {
-                    return h.clone();
-                }
-            }
-            if self.local_host.is_some() && tid == canban_types::MAIN_THREAD_ID {
-                return "local".into();
-            }
-            let raw_tid = canban_types::unqualified_entity_id(tid);
-            let raw_card_id = card_id_from_thread.map(canban_types::unqualified_entity_id);
-            let guard = self.hosts.read().unwrap();
-            for slot in guard.values() {
-                let in_outbox = slot
-                    .sync
-                    .has_thread_or_card_in_outbox(tid, raw_tid, raw_card_id);
-                let snap = slot.cache.snapshot();
-                let in_threads = snap
-                    .chat_threads
-                    .iter()
-                    .any(|t| t.id == tid || canban_types::unqualified_entity_id(&t.id) == raw_tid);
-                let in_cards = raw_card_id.is_some_and(|cid| {
-                    snap.cards
-                        .iter()
-                        .any(|c| c.id == cid || canban_types::unqualified_entity_id(&c.id) == cid)
-                });
-                if in_outbox || in_threads || in_cards {
-                    return slot.saved.id.clone();
-                }
-            }
-        }
-
-        let candidates = entity_id_candidates(method, params);
-        for candidate in &candidates {
-            if let Some((h, _)) = canban_types::split_qualified_host_id(candidate) {
-                return h.to_owned();
-            }
-        }
-        {
-            let map = self.entity_hosts.read().unwrap();
-            for candidate in &candidates {
-                if let Some(h) = map.get(*candidate) {
-                    return h.clone();
-                }
-            }
-        }
-        let guard = self.hosts.read().unwrap();
-        for candidate in candidates {
-            if self.local_host.is_some()
-                && (candidate == canban_types::MAIN_THREAD_ID
-                    || candidate == canban_types::MAIN_BOT_ID)
-            {
-                continue;
-            }
-            for slot in guard.values() {
-                let in_outbox = slot.sync.has_entity_in_outbox(candidate);
-                if in_outbox || snapshot_contains_entity(slot.cache.snapshot(), candidate) {
-                    return slot.saved.id.clone();
-                }
-            }
-        }
-        if let Some(pid) = active_project_id.filter(|s| !s.is_empty()) {
-            if let Some((h, _)) = canban_types::split_qualified_host_id(pid) {
-                return h.to_owned();
-            }
-            if let Some(h) = self.entity_hosts.read().unwrap().get(pid) {
-                return h.clone();
-            }
-            for slot in guard.values() {
-                let snap = slot.cache.snapshot();
-                if snap.projects.iter().any(|p| p.id == pid) || snapshot_contains_entity(snap, pid)
-                {
-                    return slot.saved.id.clone();
-                }
-            }
-        }
-        if self.local_host.is_some() {
-            return "local".into();
-        }
-        guard
-            .values()
-            .find(|s| s.saved.enabled && s.conn.has_client())
-            .or_else(|| guard.values().find(|s| s.saved.enabled))
-            .or_else(|| guard.values().next())
-            .map(|s| s.saved.id.clone())
-            .unwrap_or_default()
+        self.entity_ownership.resolve_target_host(
+            method,
+            params,
+            active_project_id,
+            self.local_host.is_some(),
+            self.handles_utility_locally(method, params),
+            &self.hosts,
+        )
     }
 
     /// Synchronously returns a locally cached response for cacheable read methods
@@ -2653,14 +2308,8 @@ impl MultiHostClient {
                     .as_str()
                     .filter(|s| !s.trim().is_empty())
             {
-                self.acknowledged_owners
-                    .lock()
-                    .unwrap()
-                    .insert(id.to_owned(), "local".to_owned());
-                self.entity_hosts
-                    .write()
-                    .unwrap()
-                    .insert(id.to_owned(), "local".to_owned());
+                self.entity_ownership
+                    .record_acknowledged(id.to_owned(), "local");
             }
             return Ok(res);
         }
@@ -3072,59 +2721,26 @@ impl MultiHostClient {
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned)
             {
-                let existing_other = {
-                    let eh = self.entity_hosts.read().unwrap();
-                    eh.get(&id).is_some_and(|owner| owner != host_id)
-                };
-                let tracked_id = if existing_other {
-                    let q = canban_types::qualify_host_id(host_id, &id);
-                    res["thread"]["id"] = json!(q);
-                    q
-                } else {
-                    id
-                };
-                self.acknowledged_owners
-                    .lock()
-                    .unwrap()
-                    .insert(tracked_id.clone(), host_id.to_owned());
-                self.entity_hosts
-                    .write()
-                    .unwrap()
-                    .insert(tracked_id, host_id.to_owned());
+                let (tracked_id, qualified) = self.entity_ownership.claim_entity_id(host_id, &id);
+                if qualified {
+                    res["thread"]["id"] = json!(tracked_id);
+                }
             }
             if method == "chat.thread.delete"
                 && let Some(id) = res["thread_id"].as_str().filter(|s| !s.trim().is_empty())
             {
-                let qualified = canban_types::qualify_host_id(host_id, id);
-                let mut owners = self.acknowledged_owners.lock().unwrap();
-                owners.remove(id);
-                owners.remove(&qualified);
+                self.entity_ownership.forget_acknowledged(host_id, id);
             }
             self.qualify_remote_response(host_id, res);
             if matches!(
                 method,
                 "card.create" | "github.issue.add" | "github.item.add" | "terminal.create"
-            ) && let Some(id) = res["id"].as_str()
+            ) && let Some(id) = res["id"].as_str().map(str::to_owned)
             {
-                let existing_other = {
-                    let eh = self.entity_hosts.read().unwrap();
-                    eh.get(id).is_some_and(|owner| owner != host_id)
-                };
-                let tracked_id = if existing_other {
-                    let q = canban_types::qualify_host_id(host_id, id);
-                    res["id"] = json!(q);
-                    q
-                } else {
-                    id.to_owned()
-                };
-                self.acknowledged_owners
-                    .lock()
-                    .unwrap()
-                    .insert(tracked_id.clone(), host_id.to_owned());
-                self.entity_hosts
-                    .write()
-                    .unwrap()
-                    .insert(tracked_id, host_id.to_owned());
+                let (tracked_id, qualified) = self.entity_ownership.claim_entity_id(host_id, &id);
+                if qualified {
+                    res["id"] = json!(tracked_id);
+                }
             }
             // Avoid calling `wake_host` when an active `app.subscribe` push stream is already
             // driving debounced server refreshes. This branch does not mutate
@@ -3147,26 +2763,12 @@ impl MultiHostClient {
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned)
                 {
-                    let existing_other = {
-                        let eh = self.entity_hosts.read().unwrap();
-                        eh.get(&id).is_some_and(|owner| owner != host_id)
-                    };
-                    let tracked_id = if existing_other {
-                        let q = canban_types::qualify_host_id(host_id, &id);
-                        res["bot"]["id"] = json!(q);
-                        qualified_bot_id = Some((id, q.clone()));
-                        q
-                    } else {
-                        id
-                    };
-                    self.acknowledged_owners
-                        .lock()
-                        .unwrap()
-                        .insert(tracked_id.clone(), host_id.to_owned());
-                    self.entity_hosts
-                        .write()
-                        .unwrap()
-                        .insert(tracked_id, host_id.to_owned());
+                    let (tracked_id, qualified) =
+                        self.entity_ownership.claim_entity_id(host_id, &id);
+                    if qualified {
+                        res["bot"]["id"] = json!(&tracked_id);
+                        qualified_bot_id = Some((id, tracked_id));
+                    }
                 }
                 if let Some((orig_bid, qual_bid)) = qualified_bot_id
                     && let Some(thread_obj) = res.get_mut("thread").and_then(Value::as_object_mut)
@@ -3187,25 +2789,11 @@ impl MultiHostClient {
                     .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned)
                 {
-                    let existing_other = {
-                        let eh = self.entity_hosts.read().unwrap();
-                        eh.get(&id).is_some_and(|owner| owner != host_id)
-                    };
-                    let tracked_id = if existing_other {
-                        let q = canban_types::qualify_host_id(host_id, &id);
-                        res["thread"]["id"] = json!(q);
-                        q
-                    } else {
-                        id
-                    };
-                    self.acknowledged_owners
-                        .lock()
-                        .unwrap()
-                        .insert(tracked_id.clone(), host_id.to_owned());
-                    self.entity_hosts
-                        .write()
-                        .unwrap()
-                        .insert(tracked_id, host_id.to_owned());
+                    let (tracked_id, qualified) =
+                        self.entity_ownership.claim_entity_id(host_id, &id);
+                    if qualified {
+                        res["thread"]["id"] = json!(tracked_id);
+                    }
                 }
             }
             self.qualify_remote_response(host_id, res);
@@ -3297,14 +2885,8 @@ impl MultiHostClient {
             MutationKind::CreateCard | MutationKind::ChatThreadCreate
         ) && !card_id.is_empty()
         {
-            self.acknowledged_owners
-                .lock()
-                .unwrap()
-                .insert(card_id.clone(), host_id.to_owned());
-            self.entity_hosts
-                .write()
-                .unwrap()
-                .insert(card_id.clone(), host_id.to_owned());
+            self.entity_ownership
+                .record_acknowledged(card_id.clone(), host_id);
         }
         self.qualify_remote_response(host_id, &mut receipt);
         self.emit_host(
@@ -3458,7 +3040,7 @@ impl MultiHostClient {
         }
     }
 
-    fn apply_chat_delta_in_memory_to_read_cache(
+    pub(crate) fn apply_chat_delta_in_memory_to_read_cache(
         &self,
         host_id: &str,
         thread_id: &str,
@@ -3480,7 +3062,7 @@ impl MultiHostClient {
             .unwrap_or(false)
     }
 
-    fn flush_read_cache(&self, host_id: &str) {
+    pub(crate) fn flush_read_cache(&self, host_id: &str) {
         let reads = {
             let guard = self.hosts.read().unwrap();
             guard.get(host_id).map(|slot| slot.sync.reads_arc())
@@ -3660,7 +3242,7 @@ impl MultiHostClient {
         Err(conn_err)
     }
 
-    fn mark_slot_disconnected(
+    pub(crate) fn mark_slot_disconnected(
         &self,
         host_id: &str,
         expected_gen: Option<u64>,
@@ -3988,37 +3570,14 @@ impl MultiHostClient {
     /// Enqueues a pointer-only `SyncGlobalEnv` mutation into matching enabled remote hosts' outboxes
     /// and immediately triggers drain on connected hosts. Zero secrets are persisted to `.outbox.json`.
     pub fn enqueue_global_env_sync_for(&self, host_ids: Option<&[String]>) {
-        let targets: Vec<(String, Arc<Mutex<Outbox>>, bool)> = {
-            let guard = self.hosts.read().unwrap();
-            guard
-                .iter()
-                .filter(|(id, slot)| {
-                    slot.saved.enabled && host_ids.is_none_or(|list| list.iter().any(|x| x == *id))
-                })
-                .map(|(id, slot)| (id.clone(), slot.sync.outbox_arc(), slot.conn.has_client()))
-                .collect()
-        };
-        if targets.is_empty() {
+        let (enqueued, connected_targets) = self.env_replicator.enqueue_for(
+            &self.hosts,
+            host_ids,
+            self.id_gen.as_ref(),
+            self.now_ms(),
+        );
+        if !enqueued {
             return;
-        }
-        for (hid, outbox_arc, _) in &targets {
-            let mutation = Mutation {
-                id: self.id_gen.next_uuid().to_string(),
-                host_id: hid.clone(),
-                card_id: String::new(),
-                kind: MutationKind::SyncGlobalEnv,
-                params: json!({}),
-                base: UpdateBase::default(),
-                sent_params: Value::Null,
-                retry_same_params: false,
-                state: MutationState::Queued,
-                created_at: self.now_ms(),
-                attempts: 0,
-            };
-            if let Ok(mut ob) = outbox_arc.lock() {
-                let _ = ob.enqueue(mutation);
-                let _ = ob.save();
-            }
         }
         self.emit_host(
             "local",
@@ -4028,13 +3587,11 @@ impl MultiHostClient {
             },
         );
         if let Some(this) = self.upgrade_self() {
-            for (hid, _, connected) in targets {
-                if connected {
-                    let c = Arc::clone(&this);
-                    self.runtime_handle.spawn(async move {
-                        let _ = c.drain_outbox_async(&hid).await;
-                    });
-                }
+            for hid in connected_targets {
+                let c = Arc::clone(&this);
+                self.runtime_handle.spawn(async move {
+                    let _ = c.drain_outbox_async(&hid).await;
+                });
             }
         }
     }
@@ -4045,115 +3602,11 @@ impl MultiHostClient {
     }
 
     pub fn global_env_sync_status(&self) -> GlobalEnvSyncStatus {
-        let local_fp = self
-            .global_env_provider
-            .as_ref()
-            .and_then(|p| p.current_fingerprint());
-        let guard = self.hosts.read().unwrap();
-        let mut status = GlobalEnvSyncStatus::default();
-        for slot in guard.values() {
-            if !slot.saved.enabled {
-                continue;
-            }
-            status.total_remote_hosts += 1;
-            let mut failed_message: Option<String> = None;
-            let mut has_in_flight = false;
-            let mut has_queued = false;
-            {
-                let ob = slot.sync.lock_outbox();
-                for m in &ob.ops {
-                    if m.kind != MutationKind::SyncGlobalEnv {
-                        continue;
-                    }
-                    match &m.state {
-                        MutationState::Failed { message } => {
-                            if failed_message.is_none() {
-                                failed_message = Some(message.clone());
-                            }
-                        }
-                        MutationState::Conflict { .. } => {
-                            if failed_message.is_none() {
-                                failed_message = Some("Sync conflict".into());
-                            }
-                        }
-                        MutationState::InFlight => has_in_flight = true,
-                        MutationState::Queued => has_queued = true,
-                    }
-                }
-            }
-            let host_name = slot.saved.name.clone();
-            if let Some(message) = failed_message {
-                status.failed_hosts.push(GlobalEnvSyncHostFailure {
-                    host_id: slot.saved.id.clone(),
-                    host_name,
-                    message,
-                });
-            } else if has_in_flight
-                || (has_queued && (slot.conn.has_client() || slot.sync.is_draining()))
-            {
-                status.syncing_hosts.push(host_name);
-            } else if has_queued {
-                status.queued_hosts.push(host_name);
-            } else if local_fp
-                .as_deref()
-                .is_some_and(|fp| slot.cache.global_env_synced_fingerprint() != Some(fp))
-            {
-                status.unsynced_hosts.push(host_name);
-            } else {
-                status.synced_hosts.push(host_name);
-            }
-        }
-        status
+        self.env_replicator.status(&self.hosts)
     }
 
     pub fn global_env_sync_summary(&self) -> GlobalEnvSyncSummary {
-        if self.global_env_provider.is_some() {
-            let status = self.global_env_sync_status();
-            let mut pending_hosts = Vec::with_capacity(
-                status.syncing_hosts.len()
-                    + status.queued_hosts.len()
-                    + status.unsynced_hosts.len()
-                    + status.failed_hosts.len(),
-            );
-            for name in status
-                .syncing_hosts
-                .iter()
-                .chain(status.queued_hosts.iter())
-                .chain(status.unsynced_hosts.iter())
-                .chain(status.failed_hosts.iter().map(|f| &f.host_name))
-            {
-                if !pending_hosts.contains(name) {
-                    pending_hosts.push(name.clone());
-                }
-            }
-            return GlobalEnvSyncSummary {
-                synced_hosts: status.synced_hosts.len(),
-                pending_hosts,
-                total_remote_hosts: status.total_remote_hosts,
-            };
-        }
-        let guard = self.hosts.read().unwrap();
-        let enabled: Vec<&RemoteHostSlot> = guard.values().filter(|s| s.saved.enabled).collect();
-        let total_remote_hosts = enabled.len();
-        let mut pending_hosts = Vec::new();
-        let mut synced_hosts = 0;
-        for slot in enabled {
-            let outbox = slot.sync.lock_outbox();
-            let has_pending_env = outbox
-                .ops
-                .iter()
-                .any(|m| m.kind == MutationKind::SyncGlobalEnv);
-            if has_pending_env || !slot.conn.has_client() {
-                pending_hosts.push(slot.saved.name.clone());
-            } else {
-                synced_hosts += 1;
-            }
-        }
-        GlobalEnvSyncSummary {
-            synced_hosts,
-            pending_hosts,
-            total_remote_hosts,
-        }
+        self.env_replicator.summary(&self.hosts)
     }
 
     /// Triggers `update.daemon` on a remote host (even when held in `ApiMismatch`), transitions
@@ -4168,307 +3621,77 @@ impl MultiHostClient {
 
     /// Async implementation of [`Self::update_remote_daemon`].
     pub async fn update_remote_daemon_async(&self, host_id: &str) -> Result<Value> {
-        ensure!(
-            host_id != "local",
-            "Use Settings -> Updates to update This Mac"
-        );
-        let (saved, prior_server_id) = {
-            let mut guard = self.hosts.write().unwrap();
-            let slot = guard
-                .get_mut(host_id)
-                .with_context(|| format!("Unknown Canban host '{host_id}'"))?;
-            if slot.updating || slot.conn.is_updating() {
-                bail!(
-                    "Daemon update is already in progress on '{}'",
-                    slot.saved.name
-                );
+        remote_updater::update_remote_daemon_async(self, host_id).await
+    }
+
+    pub(crate) fn adopt_restarted_session(
+        &self,
+        host_id: &str,
+        session: SingleHostSession,
+        started_write_gen: u64,
+    ) -> bool {
+        let (transport, lease, hs) = session.into_parts();
+        let entities = {
+            let mut hguard = self.hosts.write().unwrap();
+            let Some(slot) = hguard.get_mut(host_id) else {
+                transport.close();
+                drop(lease);
+                return false;
+            };
+            slot.updating = false;
+            slot.wake.clear_retry();
+            slot.clear_connection(HostConnectionState::Connecting);
+            let mut persist_needed = false;
+            if let HostTransport::Tcp {
+                server_pubkey: cur_pk,
+                ..
+            } = &mut slot.saved.transport
+                && cur_pk.is_none()
+                && let Some(pk) = hs.server_pubkey.clone()
+            {
+                *cur_pk = Some(pk);
+                persist_needed = true;
             }
-            if matches!(slot.saved.transport, HostTransport::Local) {
-                bail!("Cannot remote-update Local transport");
+            if let Some(sid) = hs.server_id.clone() {
+                slot.saved.server_id = Some(sid);
             }
-            slot.updating = true;
-            slot.clear_connection(HostConnectionState::Updating {
-                version: String::new(),
+            slot.conn
+                .mark_connected(Arc::clone(&transport), lease, self.runtime_handle.clone());
+            slot.apply_state(
+                StateUpdate {
+                    data_dir: &self.config.data_dir,
+                    state_val: &hs.state,
+                    rtt_ms: Some(hs.rtt_ms),
+                    probe_val: Some(&hs.ping),
+                    preferred_topic: None,
+                    fallback_marker: None,
+                    now_ms: self.now_ms(),
+                    fs_durability: self.fs_durability,
+                },
+                Some(started_write_gen),
+            );
+            let entities = slot.cache.snapshot().entity_hosts.clone();
+            if persist_needed {
+                let _ = self.persist_locked(&hguard);
+            }
+            entities
+        };
+        if !entities.is_empty() {
+            self.replace_host_entity_owners(host_id, &entities);
+        }
+        if let Some(this) = self.upgrade_self() {
+            let hid = host_id.to_owned();
+            self.runtime_handle.spawn(async move {
+                let _ = this.drain_outbox_async(&hid).await;
             });
-            (slot.saved.clone(), slot.saved.server_id.clone())
-        };
-
-        struct UpdatingGuard<'a> {
-            client: &'a MultiHostClient,
-            host_id: String,
-            active: bool,
         }
-        impl Drop for UpdatingGuard<'_> {
-            fn drop(&mut self) {
-                if !self.active {
-                    return;
-                }
-                {
-                    let mut guard = self.client.hosts.write().unwrap();
-                    if let Some(slot) = guard.get_mut(&self.host_id) {
-                        slot.updating = false;
-                        slot.wake.clear_retry();
-                        if slot.conn.is_updating() {
-                            let next_state = if slot.saved.enabled {
-                                HostConnectionState::Connecting
-                            } else {
-                                HostConnectionState::Offline {
-                                    error: "Disabled".into(),
-                                    cached_at: slot.cache.cached_at(),
-                                }
-                            };
-                            slot.conn.set_state(next_state);
-                        }
-                    }
-                }
-                self.client.emit_host(
-                    &self.host_id,
-                    AppEvent::Changed {
-                        topic: "host",
-                        card_id: None,
-                    },
-                );
-                self.client.wake_host(&self.host_id);
-            }
-        }
-
-        let mut guard = UpdatingGuard {
-            client: self,
-            host_id: host_id.to_owned(),
-            active: true,
-        };
-        self.emit_host(
-            host_id,
-            AppEvent::Changed {
-                topic: "host",
-                card_id: None,
-            },
-        );
-        self.wake_host(host_id);
-
-        let params = json!({ "request_key": self.id_gen.next_id() });
-        let rpc_res = match self
-            .connector
-            .connect(
-                &format!("{host_id}-update"),
-                &saved.transport,
-                &self.config.device_name,
-                None,
-            )
-            .await
-        {
-            Ok(connected) => {
-                let res = connected
-                    .transport
-                    .call_async("update.daemon", &params)
-                    .await;
-                connected.transport.close();
-                drop(connected.lease);
-                res
-            }
-            Err(err) => Err(err),
-        };
-
-        let res = match rpc_res {
-            Ok(val) => val,
-            Err(err) => {
-                guard.active = false;
-                self.clear_updating_and_reprobe(host_id).await;
-                self.emit_host(
-                    host_id,
-                    AppEvent::Changed {
-                        topic: "host",
-                        card_id: None,
-                    },
-                );
-                self.wake_host(host_id);
-                return Err(err);
-            }
-        };
-
-        if res["updated"] == true {
-            let target_ver = res["version"]
-                .as_str()
-                .unwrap_or_default()
-                .trim()
-                .to_owned();
-            if !target_ver.is_empty() {
-                {
-                    let mut hguard = self.hosts.write().unwrap();
-                    if let Some(slot) = hguard.get_mut(host_id)
-                        && slot.updating
-                    {
-                        slot.conn.set_state(HostConnectionState::Updating {
-                            version: target_ver.clone(),
-                        });
-                    }
-                }
-                self.emit_host(
-                    host_id,
-                    AppEvent::Changed {
-                        topic: "host",
-                        card_id: None,
-                    },
-                );
-            }
-
-            let deadline_ms = self.now_ms().saturating_add(10_000);
-            let mono_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            let mut connected = false;
-            while tokio::time::Instant::now() < mono_deadline && self.now_ms() < deadline_ms {
-                let (still_enabled, started_write_gen) = {
-                    let guard = self.hosts.read().unwrap();
-                    guard
-                        .get(host_id)
-                        .map(|s| (s.saved.enabled, s.cache.remote_write_gen()))
-                        .unwrap_or((false, 0))
-                };
-                if !still_enabled {
-                    break;
-                }
-                if let Ok(session) = SingleHostSession::connect_checked_async_with_clock_and_etag(
-                    self.connector.as_ref(),
-                    host_id,
-                    &saved.transport,
-                    &self.config.device_name,
-                    None,
-                    Value::Null,
-                    Some("*"),
-                    self.min_api_version,
-                    self.clock.as_ref(),
-                )
-                .await
-                {
-                    let version = session.handshake().ping["build"]["version"]
-                        .as_str()
-                        .or_else(|| session.handshake().ping["version"].as_str())
-                        .unwrap_or("unknown");
-                    let new_sid = session.handshake().server_id.as_deref();
-                    let sid_changed = prior_server_id
-                        .as_deref()
-                        .zip(new_sid)
-                        .is_some_and(|(old, cur)| old != cur);
-                    if target_ver.is_empty() || version == target_ver || sid_changed {
-                        let (transport, lease, hs) = session.into_parts();
-                        guard.active = false;
-                        let entities = {
-                            let mut hguard = self.hosts.write().unwrap();
-                            let Some(slot) = hguard.get_mut(host_id) else {
-                                transport.close();
-                                drop(lease);
-                                break;
-                            };
-                            slot.updating = false;
-                            slot.wake.clear_retry();
-                            slot.clear_connection(HostConnectionState::Connecting);
-                            let mut persist_needed = false;
-                            if let HostTransport::Tcp {
-                                server_pubkey: cur_pk,
-                                ..
-                            } = &mut slot.saved.transport
-                                && cur_pk.is_none()
-                                && let Some(pk) = hs.server_pubkey.clone()
-                            {
-                                *cur_pk = Some(pk);
-                                persist_needed = true;
-                            }
-                            if let Some(sid) = hs.server_id.clone() {
-                                slot.saved.server_id = Some(sid);
-                            }
-                            slot.conn.mark_connected(
-                                Arc::clone(&transport),
-                                lease,
-                                self.runtime_handle.clone(),
-                            );
-                            slot.apply_state(
-                                StateUpdate {
-                                    data_dir: &self.config.data_dir,
-                                    state_val: &hs.state,
-                                    rtt_ms: Some(hs.rtt_ms),
-                                    probe_val: Some(&hs.ping),
-                                    preferred_topic: None,
-                                    fallback_marker: None,
-                                    now_ms: self.now_ms(),
-                                    fs_durability: self.fs_durability,
-                                },
-                                Some(started_write_gen),
-                            );
-                            let entities = slot.cache.snapshot().entity_hosts.clone();
-                            if persist_needed {
-                                let _ = self.persist_locked(&hguard);
-                            }
-                            entities
-                        };
-                        if !entities.is_empty() {
-                            self.replace_host_entity_owners(host_id, &entities);
-                        }
-                        if let Some(this) = self.upgrade_self() {
-                            let hid = host_id.to_owned();
-                            self.runtime_handle.spawn(async move {
-                                let _ = this.drain_outbox_async(&hid).await;
-                            });
-                        }
-                        connected = true;
-                        break;
-                    } else {
-                        let (transport, lease, _) = session.into_parts();
-                        transport.close();
-                        drop(lease);
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(400)).await;
-            }
-
-            if !connected {
-                guard.active = false;
-                self.clear_updating_and_reprobe(host_id).await;
-            }
-
-            self.emit_host(
-                host_id,
-                AppEvent::Changed {
-                    topic: if connected { "resync" } else { "host" },
-                    card_id: None,
-                },
-            );
-            self.wake_host(host_id);
-        } else {
-            guard.active = false;
-            self.clear_updating_and_reprobe(host_id).await;
-            self.emit_host(
-                host_id,
-                AppEvent::Changed {
-                    topic: "host",
-                    card_id: None,
-                },
-            );
-            self.wake_host(host_id);
-        }
-        Ok(res)
+        true
     }
 
-    async fn clear_updating_and_reprobe(&self, host_id: &str) {
-        {
-            let mut guard = self.hosts.write().unwrap();
-            if let Some(slot) = guard.get_mut(host_id) {
-                slot.updating = false;
-                slot.wake.clear_retry();
-                let next_state = if slot.saved.enabled {
-                    HostConnectionState::Connecting
-                } else {
-                    HostConnectionState::Offline {
-                        error: "Disabled".into(),
-                        cached_at: slot.cache.cached_at(),
-                    }
-                };
-                slot.clear_connection(next_state);
-            }
-        }
-        let _ = self.sync_one_host_once(host_id).await;
-    }
-
-    async fn connect_slot_async(&self, host_id: &str) -> Result<(Arc<ClientTransport>, u64)> {
+    pub(crate) async fn connect_slot_async(
+        &self,
+        host_id: &str,
+    ) -> Result<(Arc<ClientTransport>, u64)> {
         let (
             start_epoch,
             start_conn_gen,
@@ -4523,15 +3746,12 @@ impl MultiHostClient {
                 && slot.saved.transport == start_transport
         };
 
-        let session = match SingleHostSession::connect_checked_async_with_clock_and_etag(
+        let session = match SingleHostSession::connect_with_request(
             self.connector.as_ref(),
-            host_id,
-            &transport_spec,
-            &self.config.device_name,
-            None,
-            refresh_token.after_revision().clone(),
-            Some(refresh_token.if_none_match()),
-            self.min_api_version,
+            SessionConnectRequest::new(host_id, &transport_spec, &self.config.device_name)
+                .after(refresh_token.after_revision().clone())
+                .if_none_match(Some(refresh_token.if_none_match()))
+                .min_api_version(self.min_api_version),
             self.clock.as_ref(),
         )
         .await
@@ -4726,7 +3946,7 @@ impl MultiHostClient {
         Ok((transport, conn_gen))
     }
 
-    async fn refresh_host_now_async(
+    pub(crate) async fn refresh_host_now_async(
         &self,
         host_id: &str,
         client: &Arc<ClientTransport>,
@@ -4819,7 +4039,7 @@ impl MultiHostClient {
         Ok((emitted, outcome.needs_resync))
     }
 
-    async fn refresh_host_runtime_async(
+    pub(crate) async fn refresh_host_runtime_async(
         &self,
         host_id: &str,
         client: &Arc<ClientTransport>,
@@ -4915,21 +4135,12 @@ impl MultiHostClient {
                         mutation_id,
                         method,
                         sent_params,
-                        was_retry_same_params,
-                    } => Some((
-                        client,
-                        client_gen,
-                        mutation_id,
-                        method,
-                        sent_params,
-                        was_retry_same_params,
-                    )),
+                        ..
+                    } => Some((client, client_gen, mutation_id, method, sent_params)),
                 }
             };
 
-            let Some((client, client_gen, mutation_id, method, sent_params, was_retry_same_params)) =
-                step
-            else {
+            let Some((client, client_gen, mutation_id, method, sent_params)) = step else {
                 break;
             };
 
@@ -4937,14 +4148,7 @@ impl MultiHostClient {
                 < MAX_REVISION_REBUILDS_PER_DRAIN;
             let is_global_env_sync = method == "env.global.sync";
             let (payload, sync_fingerprint) = if is_global_env_sync {
-                if let Some(provider) = &self.global_env_provider {
-                    match provider.build_sync_payload() {
-                        Ok((wire_params, fp)) => (Ok(wire_params), fp),
-                        Err(e) => (Err(e), None),
-                    }
-                } else {
-                    (Ok(sent_params), None)
-                }
+                self.env_replicator.build_wire_payload(sent_params)
             } else {
                 (Ok(sent_params), None)
             };
@@ -4960,7 +4164,7 @@ impl MultiHostClient {
                 self.record_chat_mutation_in_read_cache(host_id, method, reply);
             }
             if is_global_env_sync && sync_succeeded {
-                save_global_env_sync_fingerprint_with_durability(
+                self.env_replicator.persist_synced_fingerprint(
                     &self.config.data_dir,
                     host_id,
                     sync_fingerprint.as_deref(),
@@ -5075,17 +4279,22 @@ impl MultiHostClient {
                 } else {
                     let (mut snap, mut error_refresh_plan) =
                         slot.prepare_outbox_error_refresh(refreshed);
+                    let delivery = match result {
+                        Ok(reply) => StepDelivery::Reply(reply),
+                        Err(err) if is_conn_err => StepDelivery::ConnectionError(err),
+                        Err(err) => StepDelivery::rejected(
+                            err,
+                            error_refresh_plan.refreshed_snapshot.take(),
+                            allow_rebuild,
+                        ),
+                    };
                     let outcome = {
                         let mut outbox = slot.sync.lock_outbox();
                         let outcome = finish_step(
                             &mut outbox,
                             &mut snap,
                             &mutation_id,
-                            result,
-                            was_retry_same_params,
-                            is_conn_err,
-                            error_refresh_plan.refreshed_snapshot.take(),
-                            allow_rebuild,
+                            delivery,
                             &mut blocked,
                             &mut report,
                         );
@@ -5188,7 +4397,7 @@ impl MultiHostClient {
         Ok(report)
     }
 
-    async fn sync_one_host_once(&self, host_id: &str) -> Result<()> {
+    pub(crate) async fn sync_one_host_once(&self, host_id: &str) -> Result<()> {
         let now_ms = self.now_ms();
         let existing = {
             let guard = self.hosts.read().unwrap();
@@ -5251,1065 +4460,9 @@ impl MultiHostClient {
     }
 }
 
-async fn local_push_supervisor(
-    weak_client: Weak<MultiHostClient>,
-    local_host: Arc<dyn LocalHostDriver>,
-    wake_notify: Arc<Notify>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut last = Value::Null;
-    let mut woken_by_foreground = false;
-    loop {
-        if *shutdown_rx.borrow() || weak_client.strong_count() == 0 {
-            return;
-        }
-        let transport_res = tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => return,
-            res = local_host.connect_push_transport() => res,
-        };
-        let transport = match transport_res {
-            Ok(t) => t,
-            Err(_) => {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => return,
-                    _ = wake_notify.notified() => {
-                        woken_by_foreground = true;
-                        continue;
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
-                }
-            }
-        };
-        let open_res = tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => return,
-            res = open_async_subscribe(&transport, &last["revision"], SUBSCRIBE_TOPICS, None) => res,
-        };
-        let (mut stream, handshake) = match open_res {
-            Ok(v) => v,
-            Err(_) => {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => return,
-                    _ = wake_notify.notified() => {
-                        woken_by_foreground = true;
-                        continue;
-                    }
-                    _ = tokio::time::sleep(Duration::from_millis(500)) => continue,
-                }
-            }
-        };
-        let force_resync = std::mem::take(&mut woken_by_foreground);
-        if !handshake.marker["revision"].is_null() {
-            last = handshake.marker;
-        }
-        if handshake.changed || force_resync {
-            if let Some(rc) = weak_client.upgrade() {
-                rc.emit_host(
-                    "local",
-                    AppEvent::Changed {
-                        topic: "resync",
-                        card_id: None,
-                    },
-                );
-            } else {
-                return;
-            }
-        }
-
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = shutdown_rx.changed() => return,
-                _ = wake_notify.notified() => {
-                    woken_by_foreground = true;
-                    break;
-                }
-                res = stream.next_frame() => res,
-            };
-            let Some(rc) = weak_client.upgrade() else {
-                return;
-            };
-            match next {
-                Ok(Some(PushFrame::Heartbeat)) => {}
-                Ok(Some(PushFrame::StateChanged {
-                    topic,
-                    card_id,
-                    marker,
-                })) => {
-                    if !marker["revision"].is_null() {
-                        last = marker;
-                    }
-                    rc.emit_host("local", AppEvent::Changed { topic, card_id });
-                }
-                Ok(Some(PushFrame::UpdateChanged(state))) => {
-                    rc.emit(ClientEvent::UpdateChanged {
-                        host_id: "local".into(),
-                        state,
-                    });
-                }
-                Ok(Some(PushFrame::UtilitiesChanged(state))) => {
-                    rc.emit(ClientEvent::UtilitiesChanged {
-                        host_id: "local".into(),
-                        state,
-                    });
-                }
-                Ok(Some(PushFrame::UsageChanged(state))) => {
-                    rc.emit(ClientEvent::UsageChanged {
-                        host_id: "local".into(),
-                        state,
-                    });
-                }
-                Ok(Some(PushFrame::HerdrInstall(state))) => {
-                    rc.emit(ClientEvent::HerdrInstall {
-                        host_id: "local".into(),
-                        state,
-                    });
-                }
-                Ok(Some(PushFrame::ChatDelta {
-                    seq,
-                    thread_id,
-                    patch,
-                    message,
-                })) => {
-                    rc.emit(ClientEvent::ChatDelta {
-                        host_id: "local".into(),
-                        seq,
-                        thread_id,
-                        patch,
-                        message,
-                    });
-                }
-                Ok(Some(PushFrame::OrchestrationDelta {
-                    seq,
-                    thread_id,
-                    swarm_id,
-                    run_id,
-                    board_head_seq,
-                })) => {
-                    rc.emit(ClientEvent::OrchestrationDelta {
-                        host_id: "local".into(),
-                        seq,
-                        thread_id,
-                        swarm_id,
-                        run_id,
-                        board_head_seq,
-                    });
-                }
-                Ok(None) | Err(_) => break,
-            }
-        }
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => return,
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-struct PendingRefresh {
-    topic: &'static str,
-    card_id: Option<String>,
-    latest_marker: Value,
-    deadline: tokio::time::Instant,
-    max_deadline: tokio::time::Instant,
-    retry_attempts: u32,
-}
-
-impl PendingRefresh {
-    fn schedule_push(
-        pending: &mut Option<Self>,
-        topic: &'static str,
-        card_id: Option<String>,
-        marker: Value,
-        now: tokio::time::Instant,
-    ) {
-        let rev_present = !marker["revision"].is_null();
-        match pending {
-            Some(p) => {
-                p.topic = merge_push_topic(p.topic, topic);
-                if p.card_id != card_id {
-                    p.card_id = None;
-                }
-                if rev_present {
-                    p.latest_marker = marker;
-                }
-                if p.retry_attempts == 0 {
-                    p.deadline = (now + PUSH_DEBOUNCE).min(p.max_deadline);
-                }
-            }
-            None => {
-                *pending = Some(Self {
-                    topic,
-                    card_id,
-                    latest_marker: marker,
-                    deadline: now + PUSH_DEBOUNCE,
-                    max_deadline: now + PUSH_MAX_DEBOUNCE,
-                    retry_attempts: 0,
-                });
-            }
-        }
-    }
-
-    fn seed_retry(
-        topic: &'static str,
-        card_id: Option<String>,
-        latest_marker: Value,
-        err: &anyhow::Error,
-        now: tokio::time::Instant,
-    ) -> Option<Self> {
-        Self {
-            topic,
-            card_id,
-            latest_marker,
-            deadline: now,
-            max_deadline: now,
-            retry_attempts: 0,
-        }
-        .requeue_after_error(err, now)
-    }
-
-    fn requeue_after_error(
-        mut self,
-        err: &anyhow::Error,
-        now: tokio::time::Instant,
-    ) -> Option<Self> {
-        let next_attempt = self.retry_attempts.saturating_add(1);
-        if !is_transient_storage_error(err) && next_attempt > PUSH_REFRESH_MAX_NON_STORAGE_RETRIES {
-            return None;
-        }
-        let delay = Duration::from_millis(push_refresh_retry_delay_ms(next_attempt));
-        self.retry_attempts = next_attempt;
-        self.deadline = now + delay;
-        self.max_deadline = self.deadline;
-        Some(self)
-    }
-}
-
-async fn run_legacy_poll_loop(
-    weak_client: &Weak<MultiHostClient>,
-    host_id: &str,
-    epoch: u64,
-    conn_gen: u64,
-    transport: &Arc<ClientTransport>,
-    notify: &Arc<Notify>,
-    shutdown_rx: &mut watch::Receiver<bool>,
-) -> bool {
-    let slot_active = || {
-        let Some(rc) = weak_client.upgrade() else {
-            return false;
-        };
-        let guard = rc.hosts.read().unwrap();
-        guard
-            .get(host_id)
-            .is_some_and(|s| s.is_active_session(epoch, conn_gen))
-    };
-    while slot_active() {
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => { return true; }
-            _ = notify.notified() => {}
-            _ = tokio::time::sleep(LEGACY_POLL_INTERVAL) => {}
-        }
-        if !slot_active() {
-            break;
-        }
-        let Some(rc) = weak_client.upgrade() else {
-            return true;
-        };
-        let drained = rc.drain_outbox_async(host_id).await;
-        if let Ok(ref rep) = drained {
-            if rep.aborted_by_connection {
-                break;
-            }
-            if rep.applied > 0 || rep.conflicts > 0 || rep.failed > 0 {
-                continue;
-            }
-        }
-        match rc
-            .refresh_host_now_async(host_id, transport, None, None, None)
-            .await
-        {
-            Ok(_) => {}
-            Err(err) if is_connection_error(&err) || is_auth_error(&err) => {
-                rc.mark_slot_disconnected(
-                    host_id,
-                    Some(conn_gen),
-                    err.to_string(),
-                    is_auth_error(&err),
-                    false,
-                );
-                break;
-            }
-            Err(_) => {}
-        }
-    }
-    false
-}
-
-enum PushControlMsg {
-    StateChanged {
-        topic: &'static str,
-        card_id: Option<String>,
-        marker: Value,
-    },
-    FlushReadCache,
-    Closed {
-        reason: String,
-        is_auth: bool,
-        heartbeat_timeout: bool,
-    },
-}
-
-struct PushReaderGuard {
-    weak_client: Weak<MultiHostClient>,
-    host_id: String,
-    conn_gen: u64,
-    handle: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for PushReaderGuard {
-    fn drop(&mut self) {
-        self.handle.abort();
-        if let Some(rc) = self.weak_client.upgrade() {
-            let mut guard = rc.hosts.write().unwrap();
-            if let Some(slot) = guard.get_mut(&self.host_id) {
-                slot.conn.deactivate_push_stream(self.conn_gen);
-            }
-        }
-    }
-}
-
-async fn host_supervisor_task(
-    weak_client: Weak<MultiHostClient>,
-    host_id: String,
-    epoch: u64,
-    notify: Arc<Notify>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) {
-    let mut backoff = Duration::from_millis(250);
-    let mut reconnect_attempt: u32 = 0;
-    loop {
-        if *shutdown_rx.borrow() || weak_client.strong_count() == 0 {
-            return;
-        }
-        let (enabled, epoch_matches, updating, halted, retry_wait, existing) = {
-            let Some(rc) = weak_client.upgrade() else {
-                return;
-            };
-            let now_ms = rc.now_ms();
-            let guard = rc.hosts.read().unwrap();
-            let Some(slot) = guard.get(&host_id) else {
-                return;
-            };
-            (
-                slot.saved.enabled,
-                slot.conn.supervisor_epoch() == epoch,
-                slot.updating,
-                slot.conn.is_halted(),
-                slot.wake.retry_remaining(now_ms),
-                slot.conn
-                    .client_with_gen()
-                    .map(|(c, cg)| (c, cg, slot.cache.last_marker().clone())),
-            )
-        };
-        if !enabled || !epoch_matches {
-            return;
-        }
-        if updating || halted {
-            tokio::select! {
-                biased;
-                _ = shutdown_rx.changed() => { return; }
-                _ = notify.notified() => {}
-            }
-            continue;
-        }
-
-        let (transport, conn_gen, last_marker) = if let Some(pair) = existing {
-            pair
-        } else {
-            if let Some(wait) = retry_wait {
-                tokio::select! {
-                    biased;
-                    _ = shutdown_rx.changed() => { return; }
-                    _ = notify.notified() => {}
-                    _ = tokio::time::sleep(wait) => {}
-                }
-                continue;
-            }
-            let connect_res = {
-                let Some(rc) = weak_client.upgrade() else {
-                    return;
-                };
-                rc.mark_slot_dialing(&host_id, epoch);
-                match rc.connect_slot_async(&host_id).await {
-                    Ok((c, conn_gen)) => {
-                        let marker = rc
-                            .hosts
-                            .read()
-                            .unwrap()
-                            .get(&host_id)
-                            .map(|s| s.cache.last_marker().clone())
-                            .unwrap_or(Value::Null);
-                        Ok((c, conn_gen, marker))
-                    }
-                    Err(err) => Err(err),
-                }
-            };
-            match connect_res {
-                Ok(triple) => triple,
-                Err(err) => {
-                    let still_current =
-                        weak_client.upgrade().is_some_and(|rc| {
-                            rc.hosts.read().unwrap().get(&host_id).is_some_and(|s| {
-                                s.saved.enabled && s.conn.supervisor_epoch() == epoch
-                            })
-                        });
-                    if !still_current {
-                        return;
-                    }
-                    if err.downcast_ref::<ApiMismatchError>().is_some() {
-                        if let Some(rc) = weak_client.upgrade() {
-                            rc.schedule_host_retry(&host_id, epoch, API_MISMATCH_RETRY_DELAY);
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = shutdown_rx.changed() => { return; }
-                            _ = notify.notified() => {
-                                backoff = Duration::from_millis(250);
-                                reconnect_attempt = 0;
-                            }
-                            _ = tokio::time::sleep(API_MISMATCH_RETRY_DELAY) => {}
-                        }
-                    } else if is_auth_error(&err)
-                        || err.downcast_ref::<HostKeyMismatchError>().is_some()
-                    {
-                        tokio::select! {
-                            biased;
-                            _ = shutdown_rx.changed() => { return; }
-                            _ = notify.notified() => {}
-                        }
-                    } else {
-                        let wait = jittered_reconnect_backoff(backoff, &host_id, reconnect_attempt);
-                        if let Some(rc) = weak_client.upgrade() {
-                            rc.schedule_host_retry(&host_id, epoch, wait);
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = shutdown_rx.changed() => { return; }
-                            _ = notify.notified() => {
-                                backoff = Duration::from_millis(250);
-                                reconnect_attempt = 0;
-                            }
-                            _ = tokio::time::sleep(wait) => {
-                                backoff = (backoff * 2).min(MAX_BACKOFF);
-                                reconnect_attempt = reconnect_attempt.saturating_add(1);
-                            }
-                        }
-                    }
-                    continue;
-                }
-            }
-        };
-
-        if let Some(rc) = weak_client.upgrade() {
-            let _ = rc.drain_outbox_async(&host_id).await;
-        } else {
-            return;
-        }
-
-        let sub_res = tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => return,
-            res = open_async_subscribe(
-                &transport,
-                &last_marker["revision"],
-                SUBSCRIBE_TOPICS,
-                Some(15_000),
-            ) => res,
-        };
-        let (mut stream, handshake) = match sub_res {
-            Ok(res) => {
-                backoff = Duration::from_millis(250);
-                reconnect_attempt = 0;
-                res
-            }
-            Err(err) if is_unsupported_subscribe_error(&err) => {
-                backoff = Duration::from_millis(250);
-                reconnect_attempt = 0;
-                if run_legacy_poll_loop(
-                    &weak_client,
-                    &host_id,
-                    epoch,
-                    conn_gen,
-                    &transport,
-                    &notify,
-                    &mut shutdown_rx,
-                )
-                .await
-                {
-                    return;
-                }
-                continue;
-            }
-            Err(err) => {
-                let auth = is_auth_error(&err);
-                if let Some(rc) = weak_client.upgrade() {
-                    rc.mark_slot_disconnected(
-                        &host_id,
-                        Some(conn_gen),
-                        err.to_string(),
-                        auth,
-                        false,
-                    );
-                } else {
-                    return;
-                }
-                if auth {
-                    tokio::select! {
-                        biased;
-                        _ = shutdown_rx.changed() => { return; }
-                        _ = notify.notified() => {
-                            backoff = Duration::from_millis(250);
-                            reconnect_attempt = 0;
-                        }
-                    }
-                } else {
-                    let wait = jittered_reconnect_backoff(backoff, &host_id, reconnect_attempt);
-                    if let Some(rc) = weak_client.upgrade() {
-                        rc.schedule_host_retry(&host_id, epoch, wait);
-                    }
-                    tokio::select! {
-                        biased;
-                        _ = shutdown_rx.changed() => { return; }
-                        _ = notify.notified() => {
-                            backoff = Duration::from_millis(250);
-                            reconnect_attempt = 0;
-                        }
-                        _ = tokio::time::sleep(wait) => {
-                            backoff = (backoff * 2).min(MAX_BACKOFF);
-                            reconnect_attempt = reconnect_attempt.saturating_add(1);
-                        }
-                    }
-                }
-                continue;
-            }
-        };
-
-        let hb_timeout_ms = stream.read_timeout().as_millis() as u64;
-        if let Some(rc) = weak_client.upgrade() {
-            let now_ms = rc.now_ms();
-            let reads_on_reconnect = {
-                let mut guard = rc.hosts.write().unwrap();
-                if let Some(slot) = guard.get_mut(&host_id)
-                    && slot
-                        .conn
-                        .activate_push_stream(conn_gen, now_ms, hb_timeout_ms)
-                {
-                    if !handshake.changed {
-                        slot.cache.seed_initial_marker(&handshake.marker);
-                    }
-                    Some(slot.sync.reads_arc())
-                } else {
-                    None
-                }
-            };
-            if let Some(reads) = reads_on_reconnect {
-                let _ = reads
-                    .lock()
-                    .unwrap()
-                    .invalidate_active_orchestration_chat_threads();
-            }
-        } else {
-            return;
-        }
-
-        // Dedicated push-reader task decoupled from `refresh_host_now_async` and
-        // `drain_outbox_async` so `PushFrame::ChatDelta` and heartbeats are NEVER
-        // head-of-line blocked behind multi-second WAN RPCs or disk I/O.
-        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<PushControlMsg>();
-        let reader_weak = Weak::clone(&weak_client);
-        let reader_host_id = host_id.clone();
-        let mut reader_shutdown_rx = shutdown_rx.clone();
-        let reader_handle = tokio::spawn(async move {
-            loop {
-                let frame_res = tokio::select! {
-                    biased;
-                    _ = reader_shutdown_rx.changed() => break,
-                    res = stream.next_frame() => res,
-                };
-                let Some(rc) = reader_weak.upgrade() else {
-                    break;
-                };
-                match frame_res {
-                    Ok(Some(PushFrame::Heartbeat)) => {
-                        let now_ms = rc.now_ms();
-                        let mut guard = rc.hosts.write().unwrap();
-                        if let Some(slot) = guard.get_mut(&reader_host_id)
-                            && slot.conn.record_heartbeat(conn_gen, now_ms)
-                        {
-                            slot.cache.record_heartbeat_sync(now_ms);
-                        }
-                    }
-                    Ok(Some(PushFrame::StateChanged {
-                        topic,
-                        card_id,
-                        marker,
-                    })) => {
-                        let now_ms = rc.now_ms();
-                        {
-                            let mut guard = rc.hosts.write().unwrap();
-                            if let Some(slot) = guard.get_mut(&reader_host_id) {
-                                slot.conn.record_heartbeat(conn_gen, now_ms);
-                            }
-                        }
-                        if matches!(topic, "bot_commands" | "acp_runtimes") {
-                            rc.emit_host(&reader_host_id, AppEvent::Changed { topic, card_id });
-                        } else if ctrl_tx
-                            .send(PushControlMsg::StateChanged {
-                                topic,
-                                card_id,
-                                marker,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                    Ok(Some(PushFrame::UpdateChanged(state))) => {
-                        rc.emit(ClientEvent::UpdateChanged {
-                            host_id: reader_host_id.clone(),
-                            state,
-                        });
-                    }
-                    Ok(Some(PushFrame::UtilitiesChanged(state))) => {
-                        rc.emit(ClientEvent::UtilitiesChanged {
-                            host_id: reader_host_id.clone(),
-                            state,
-                        });
-                    }
-                    Ok(Some(PushFrame::UsageChanged(state))) => {
-                        rc.emit(ClientEvent::UsageChanged {
-                            host_id: reader_host_id.clone(),
-                            state,
-                        });
-                    }
-                    Ok(Some(PushFrame::HerdrInstall(state))) => {
-                        rc.emit(ClientEvent::HerdrInstall {
-                            host_id: reader_host_id.clone(),
-                            state,
-                        });
-                    }
-                    Ok(Some(PushFrame::ChatDelta {
-                        seq,
-                        thread_id,
-                        patch,
-                        message,
-                    })) => {
-                        let patch_for_cache = patch.clone();
-                        let message_for_cache = message.clone();
-                        let tid_for_cache = thread_id.clone();
-                        // Emit `ClientEvent::ChatDelta` to UI subscribers IMMEDIATELY BEFORE
-                        // touching `ReadCache` (which runs in-memory only with zero disk I/O).
-                        rc.emit(ClientEvent::ChatDelta {
-                            host_id: reader_host_id.clone(),
-                            seq,
-                            thread_id,
-                            patch,
-                            message,
-                        });
-                        {
-                            let now_ms = rc.now_ms();
-                            let mut guard = rc.hosts.write().unwrap();
-                            if let Some(slot) = guard.get_mut(&reader_host_id) {
-                                slot.conn.record_heartbeat(conn_gen, now_ms);
-                            }
-                        }
-                        if rc.apply_chat_delta_in_memory_to_read_cache(
-                            &reader_host_id,
-                            &tid_for_cache,
-                            patch_for_cache.as_ref(),
-                            message_for_cache.as_ref(),
-                        ) {
-                            let _ = ctrl_tx.send(PushControlMsg::FlushReadCache);
-                        }
-                    }
-                    Ok(Some(PushFrame::OrchestrationDelta {
-                        seq,
-                        thread_id,
-                        swarm_id,
-                        run_id,
-                        board_head_seq,
-                    })) => {
-                        rc.emit(ClientEvent::OrchestrationDelta {
-                            host_id: reader_host_id.clone(),
-                            seq,
-                            thread_id,
-                            swarm_id,
-                            run_id,
-                            board_head_seq,
-                        });
-                    }
-                    Ok(None) => {
-                        let _ = ctrl_tx.send(PushControlMsg::Closed {
-                            reason: "Server closed push subscription".into(),
-                            is_auth: false,
-                            heartbeat_timeout: false,
-                        });
-                        break;
-                    }
-                    Err(err) => {
-                        let heartbeat_timeout = err
-                            .downcast_ref::<std::io::Error>()
-                            .and_then(std::io::Error::get_ref)
-                            .is_some_and(|cause| cause.is::<HeartbeatTimeout>());
-                        let _ = ctrl_tx.send(PushControlMsg::Closed {
-                            reason: err.to_string(),
-                            is_auth: is_auth_error(&err),
-                            heartbeat_timeout,
-                        });
-                        break;
-                    }
-                }
-            }
-        });
-        let _push_reader_guard = PushReaderGuard {
-            weak_client: Weak::clone(&weak_client),
-            host_id: host_id.clone(),
-            conn_gen,
-            handle: reader_handle,
-        };
-
-        let mut pending: Option<PendingRefresh> = None;
-
-        if handshake.changed {
-            if let Some(rc) = weak_client.upgrade() {
-                let drained = rc.drain_outbox_async(&host_id).await;
-                if let Ok(ref rep) = drained
-                    && rep.aborted_by_connection
-                {
-                    continue;
-                }
-                let already_refreshed = drained
-                    .as_ref()
-                    .is_ok_and(|rep| rep.applied > 0 || rep.conflicts > 0 || rep.failed > 0);
-                if !already_refreshed
-                    && let Err(err) = rc
-                        .refresh_host_now_async(
-                            &host_id,
-                            &transport,
-                            None,
-                            None,
-                            Some(&handshake.marker),
-                        )
-                        .await
-                {
-                    if is_auth_error(&err) {
-                        rc.mark_slot_disconnected(
-                            &host_id,
-                            Some(conn_gen),
-                            err.to_string(),
-                            true,
-                            false,
-                        );
-                        continue;
-                    }
-                    if is_connection_error(&err) {
-                        rc.mark_slot_disconnected(
-                            &host_id,
-                            Some(conn_gen),
-                            err.to_string(),
-                            false,
-                            false,
-                        );
-                        continue;
-                    }
-                    pending = PendingRefresh::seed_retry(
-                        "resync",
-                        None,
-                        handshake.marker.clone(),
-                        &err,
-                        tokio::time::Instant::now(),
-                    );
-                }
-            } else {
-                return;
-            }
-        }
-
-        loop {
-            {
-                let Some(rc) = weak_client.upgrade() else {
-                    return;
-                };
-                let guard = rc.hosts.read().unwrap();
-                let still_valid = guard
-                    .get(&host_id)
-                    .is_some_and(|s| s.is_active_session(epoch, conn_gen));
-                if !still_valid {
-                    break;
-                }
-            }
-
-            tokio::select! {
-                biased;
-                _ = shutdown_rx.changed() => {
-                    return;
-                }
-                ctrl_msg = ctrl_rx.recv() => {
-                    let Some(rc) = weak_client.upgrade() else {
-                        return;
-                    };
-                    match ctrl_msg {
-                        Some(PushControlMsg::StateChanged { topic, card_id, marker }) => {
-                            let rev = &marker["revision"];
-                            let same_marker = {
-                                let guard = rc.hosts.read().unwrap();
-                                guard
-                                    .get(&host_id)
-                                    .is_some_and(|s| s.cache.is_cursor_covered(topic, rev))
-                            };
-                            if same_marker {
-                                continue;
-                            }
-                            PendingRefresh::schedule_push(
-                                &mut pending,
-                                topic,
-                                card_id,
-                                marker,
-                                tokio::time::Instant::now(),
-                            );
-                        }
-                        Some(PushControlMsg::FlushReadCache) => {
-                            rc.flush_read_cache(&host_id);
-                        }
-                        Some(PushControlMsg::Closed {
-                            reason,
-                            is_auth,
-                            heartbeat_timeout,
-                        }) => {
-                            if heartbeat_timeout
-                                && let Some(slot) = rc.hosts.write().unwrap().get_mut(&host_id)
-                            {
-                                slot.conn.record_heartbeat_timeout(conn_gen);
-                            }
-                            rc.mark_slot_disconnected(
-                                &host_id,
-                                Some(conn_gen),
-                                reason,
-                                is_auth,
-                                false,
-                            );
-                            break;
-                        }
-                        None => {
-                            rc.mark_slot_disconnected(
-                                &host_id,
-                                Some(conn_gen),
-                                "Push reader closed unexpectedly".into(),
-                                false,
-                                false,
-                            );
-                            break;
-                        }
-                    }
-                }
-                _ = notify.notified() => {
-                    let Some(rc) = weak_client.upgrade() else {
-                        return;
-                    };
-                    let (still_valid, wake_flags) = {
-                        let guard = rc.hosts.read().unwrap();
-                        guard
-                            .get(&host_id)
-                            .map(|s| {
-                                let valid = s.is_active_session(epoch, conn_gen);
-                                let flags = if valid {
-                                    s.wake.take_flags()
-                                } else {
-                                    WakeFlags::NONE
-                                };
-                                (valid, flags)
-                            })
-                            .unwrap_or((false, WakeFlags::NONE))
-                    };
-                    if !still_valid {
-                        break;
-                    }
-                    // Drain ready outbox ops BEFORE running a full `app.state` refresh so
-                    // offline/queued mutations replay without stalling behind an extra WAN RTT.
-                    let drained = rc.drain_outbox_async(&host_id).await;
-                    if let Ok(ref rep) = drained {
-                        if rep.aborted_by_connection {
-                            break;
-                        }
-                        if rep.applied > 0 || rep.conflicts > 0 || rep.failed > 0 {
-                            if pending
-                                .as_ref()
-                                .is_some_and(|p| p.latest_marker["revision"].is_null())
-                            {
-                                pending = None;
-                            }
-                            continue;
-                        }
-                        if !wake_flags.contains(WakeFlags::EXPLICIT_REFRESH) && rep.deferred > 0 {
-                            let skip_refresh = {
-                                let guard = rc.hosts.read().unwrap();
-                                guard.get(&host_id).is_some_and(|s| {
-                                    s.conn.is_live_push_session(conn_gen)
-                                        && !s.wake.take_flag(WakeFlags::EXPLICIT_REFRESH)
-                                })
-                            };
-                            if skip_refresh {
-                                continue;
-                            }
-                        }
-                    }
-                    match rc
-                        .refresh_host_now_async(&host_id, &transport, None, None, None)
-                        .await
-                    {
-                        Ok(_) => {
-                            if pending
-                                .as_ref()
-                                .is_some_and(|p| p.latest_marker["revision"].is_null())
-                            {
-                                pending = None;
-                            }
-                        }
-                        Err(err) if is_auth_error(&err) => {
-                            rc.mark_slot_disconnected(
-                                &host_id,
-                                Some(conn_gen),
-                                err.to_string(),
-                                true,
-                                false,
-                            );
-                            break;
-                        }
-                        Err(err) if is_connection_error(&err) => {
-                            rc.mark_slot_disconnected(
-                                &host_id,
-                                Some(conn_gen),
-                                err.to_string(),
-                                false,
-                                false,
-                            );
-                            break;
-                        }
-                        Err(err) => {
-                            let now_i = tokio::time::Instant::now();
-                            pending = match pending.take() {
-                                Some(existing) => existing.requeue_after_error(&err, now_i),
-                                None => PendingRefresh::seed_retry(
-                                    "application",
-                                    None,
-                                    Value::Null,
-                                    &err,
-                                    now_i,
-                                ),
-                            };
-                        }
-                    }
-                }
-                _ = async {
-                    match pending.as_ref() {
-                        Some(p) => tokio::time::sleep_until(p.deadline).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    let Some(p) = pending.take() else {
-                        continue;
-                    };
-                    let Some(rc) = weak_client.upgrade() else {
-                        return;
-                    };
-                    let (still_active, already_fetched, can_use_runtime) = {
-                        let guard = rc.hosts.read().unwrap();
-                        let Some(slot) = guard.get(&host_id) else {
-                            break;
-                        };
-                        let active = slot.is_active_session(epoch, conn_gen);
-                        let rev = &p.latest_marker["revision"];
-                        let up_to_date = slot.cache.is_cursor_covered(p.topic, rev);
-                        let can_runtime = slot.cache.can_apply_runtime_delta(p.topic);
-                        (active, up_to_date, can_runtime)
-                    };
-                    if !still_active {
-                        break;
-                    }
-                    if already_fetched {
-                        continue;
-                    }
-                    let refresh_res: Result<()> = if can_use_runtime {
-                        rc.refresh_host_runtime_async(
-                            &host_id,
-                            &transport,
-                            p.topic,
-                            p.card_id.clone(),
-                            &p.latest_marker,
-                        )
-                        .await
-                    } else {
-                        rc.refresh_host_now_async(
-                            &host_id,
-                            &transport,
-                            Some(p.topic),
-                            p.card_id.clone(),
-                            Some(&p.latest_marker),
-                        )
-                        .await
-                        .map(|_| ())
-                    };
-                    if let Err(err) = refresh_res {
-                        if is_auth_error(&err) {
-                            rc.mark_slot_disconnected(
-                                &host_id,
-                                Some(conn_gen),
-                                err.to_string(),
-                                true,
-                                false,
-                            );
-                            break;
-                        }
-                        if is_connection_error(&err) {
-                            rc.mark_slot_disconnected(
-                                &host_id,
-                                Some(conn_gen),
-                                err.to_string(),
-                                false,
-                                false,
-                            );
-                            break;
-                        }
-                        pending = p.requeue_after_error(&err, tokio::time::Instant::now());
-                    }
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::slot::{is_stale_snapshot_cursor, preserve_monotonic_card_revisions};
-
-    #[test]
-    fn merge_push_topic_preserves_durable_github_and_resync_precedence() {
-        assert_eq!(merge_push_topic("terminals", "reclaim"), "reclaim");
-        assert_eq!(merge_push_topic("reclaim", "terminals"), "terminals");
-        assert_eq!(merge_push_topic("application", "terminals"), "application");
-        assert_eq!(merge_push_topic("application", "reclaim"), "application");
-        assert_eq!(merge_push_topic("terminals", "application"), "application");
-        assert_eq!(merge_push_topic("github", "application"), "github");
-        assert_eq!(merge_push_topic("terminals", "github"), "github");
-        assert_eq!(merge_push_topic("github", "resync"), "resync");
-        assert_eq!(merge_push_topic("resync", "terminals"), "resync");
-    }
 
     #[test]
     fn transient_storage_error_classification_and_backoff_bounds() {
@@ -6349,346 +4502,5 @@ mod tests {
         assert_eq!(transient_storage_retry_delay_ms(5), 1_600);
         assert_eq!(transient_storage_retry_delay_ms(6), 2_000);
         assert_eq!(transient_storage_retry_delay_ms(u32::MAX), 2_000);
-    }
-
-    fn make_test_snapshot_with_card(card_id: &str, title: &str, revision: u64) -> Snapshot {
-        use canban_types::Workflow;
-        let mut snap = Snapshot::default();
-        snap.projects.push(
-            serde_json::from_value(json!({
-                "id": "p-mono",
-                "name": "Mono Project",
-                "directory": "/srv/mono",
-                "workflow": Workflow::default(),
-                "created_at": 1000,
-            }))
-            .unwrap(),
-        );
-        snap.cards.push(
-            serde_json::from_value(json!({
-                "id": card_id,
-                "project_id": "p-mono",
-                "number": 1,
-                "title": title,
-                "body": "Body",
-                "stage": "backlog",
-                "revision": revision,
-                "created_at": 1000,
-            }))
-            .unwrap(),
-        );
-        snap
-    }
-
-    #[test]
-    fn snapshot_cursor_monotonicity_and_restart_boundaries() {
-        let dir = tempfile::tempdir().unwrap();
-        let saved = SavedHost {
-            id: "remote-mono".into(),
-            name: "Mono Host".into(),
-            transport: HostTransport::Tcp {
-                addr: "127.0.0.1:7680".into(),
-                server_pubkey: None,
-                tailscale_auth: false,
-            },
-            ssh_target: None,
-            server_id: Some("srv-mono".into()),
-            enabled: true,
-            added_at: 1000,
-        };
-        let mut slot = RemoteHostSlot::from_saved(
-            saved,
-            dir.path(),
-            DEFAULT_READ_CACHE_BUDGET,
-            FsDurability::Full,
-            None,
-        );
-        assert_eq!(slot.cache.cache_gen(), 0);
-
-        // Uninitialized / malformed cursors must never block initial snapshot application.
-        let snap_rev1 = make_test_snapshot_with_card("c-1", "Rev 1", 1);
-        assert!(!is_stale_snapshot_cursor(
-            &Value::Null,
-            slot.cache.snapshot(),
-            &json!(["srv-mono", "inst-1", 1, 1, 0]),
-            Some(&snap_rev1),
-        ));
-        assert!(!is_stale_snapshot_cursor(
-            &json!(["", "inst-1", 99, 99, 0]),
-            &snap_rev1,
-            &json!(["srv-mono", "inst-1", 1, 1, 0]),
-            Some(&snap_rev1),
-        ));
-        assert!(!is_stale_snapshot_cursor(
-            &json!([0, "inst-1", 99, 99, 0]),
-            &snap_rev1,
-            &json!(["srv-mono", "inst-1", 1, 1, 0]),
-            Some(&snap_rev1),
-        ));
-
-        // 1. Apply rev 3 (cursor changes=12, state_revision=3).
-        let state_rev3 = json!({
-            "changed": true,
-            "revision": ["srv-mono", "inst-1", 12, 3, 100],
-            "github_revision": 0,
-            "server_id": "srv-mono",
-            "snapshot": make_test_snapshot_with_card("c-1", "Rev 3", 3),
-            "config": Config::default(),
-            "home": "/srv/mono",
-        });
-        let probe = json!({
-            "server_id": "srv-mono",
-            "api_version": 90,
-            "version": "test",
-            "platform": "macos",
-        });
-        let out1 = slot.apply_state(
-            StateUpdate {
-                data_dir: dir.path(),
-                state_val: &state_rev3,
-                rtt_ms: Some(5),
-                probe_val: Some(&probe),
-                preferred_topic: None,
-                fallback_marker: None,
-                now_ms: 1001,
-                fs_durability: FsDurability::Full,
-            },
-            None,
-        );
-        assert!(!out1.stale_rejected);
-        assert!(!out1.needs_resync);
-        assert_eq!(slot.cache.cache_gen(), 1);
-        assert_eq!(slot.cache.snapshot().cards[0].revision, 3);
-        assert_eq!(slot.cache.snapshot().cards[0].title, "Rev 3");
-        assert_eq!(
-            slot.cache.last_marker()["revision"],
-            json!(["srv-mono", "inst-1", 12, 3, 100])
-        );
-
-        // 2. Out-of-order older cursor on same `(identity, state_instance)` (rev 2, cursor 10/2)
-        // must be rejected without mutating snapshot, marker, or cache_gen.
-        let state_rev2_stale = json!({
-            "changed": true,
-            "revision": ["srv-mono", "inst-1", 10, 2, 90],
-            "github_revision": 0,
-            "server_id": "srv-mono",
-            "snapshot": make_test_snapshot_with_card("c-1", "Stale Rev 2", 2),
-            "config": Config::default(),
-            "home": "/srv/mono",
-        });
-        let out2 = slot.apply_state(
-            StateUpdate {
-                data_dir: dir.path(),
-                state_val: &state_rev2_stale,
-                rtt_ms: Some(4),
-                probe_val: None,
-                preferred_topic: None,
-                fallback_marker: None,
-                now_ms: 1002,
-                fs_durability: FsDurability::Full,
-            },
-            None,
-        );
-        assert!(out2.stale_rejected);
-        assert!(!out2.needs_resync);
-        assert_eq!(out2.emitted_topic, None);
-        assert_eq!(slot.cache.cache_gen(), 1);
-        assert_eq!(slot.cache.snapshot().cards[0].revision, 3);
-        assert_eq!(slot.cache.snapshot().cards[0].title, "Rev 3");
-        assert_eq!(
-            slot.cache.last_marker()["revision"],
-            json!(["srv-mono", "inst-1", 12, 3, 100])
-        );
-
-        // 3. Tied cursor (or cursor ahead of stale last_marker) that regresses card revision
-        // (e.g., after local write-receipt hydration bumped card to rev 4) must be rejected and
-        // request a resync.
-        slot.cache.snapshot_mut().cards[0].revision = 4;
-        slot.cache.snapshot_mut().cards[0].title = "Hydrated Rev 4".into();
-        let state_tied_regressing = json!({
-            "changed": true,
-            "revision": ["srv-mono", "inst-1", 12, 3, 100],
-            "github_revision": 0,
-            "server_id": "srv-mono",
-            "snapshot": make_test_snapshot_with_card("c-1", "Regressing Rev 3", 3),
-            "config": Config::default(),
-            "home": "/srv/mono",
-        });
-        let out3 = slot.apply_state(
-            StateUpdate {
-                data_dir: dir.path(),
-                state_val: &state_tied_regressing,
-                rtt_ms: Some(4),
-                probe_val: None,
-                preferred_topic: None,
-                fallback_marker: None,
-                now_ms: 1003,
-                fs_durability: FsDurability::Full,
-            },
-            None,
-        );
-        assert!(out3.stale_rejected);
-        assert!(out3.needs_resync);
-        assert_eq!(slot.cache.snapshot().cards[0].revision, 4);
-        assert_eq!(slot.cache.snapshot().cards[0].title, "Hydrated Rev 4");
-
-        // 4. Tied cursor with non-regressing card revision (e.g., mock server with static cursor)
-        // must still be accepted.
-        let state_tied_advancing = json!({
-            "changed": true,
-            "revision": ["srv-mono", "inst-1", 12, 3, 100],
-            "github_revision": 0,
-            "server_id": "srv-mono",
-            "snapshot": make_test_snapshot_with_card("c-1", "Rev 5", 5),
-            "config": Config::default(),
-            "home": "/srv/mono",
-        });
-        let out4 = slot.apply_state(
-            StateUpdate {
-                data_dir: dir.path(),
-                state_val: &state_tied_advancing,
-                rtt_ms: Some(4),
-                probe_val: None,
-                preferred_topic: None,
-                fallback_marker: None,
-                now_ms: 1004,
-                fs_durability: FsDurability::Full,
-            },
-            None,
-        );
-        assert!(!out4.stale_rejected);
-        assert_eq!(slot.cache.cache_gen(), 2);
-        assert_eq!(slot.cache.snapshot().cards[0].revision, 5);
-
-        // 5. Server reboot (`state_instance` changed to `inst-2`, counters reset to 1/1) MUST
-        // replace `slot.cache.snapshot()` and `slot.cache.last_marker()`.
-        let state_post_reboot = json!({
-            "changed": true,
-            "revision": ["srv-mono", "inst-2", 1, 1, 0],
-            "github_revision": 0,
-            "server_id": "srv-mono",
-            "snapshot": make_test_snapshot_with_card("c-1", "Post Reboot", 1),
-            "config": Config::default(),
-            "home": "/srv/mono",
-        });
-        let out5 = slot.apply_state(
-            StateUpdate {
-                data_dir: dir.path(),
-                state_val: &state_post_reboot,
-                rtt_ms: Some(3),
-                probe_val: None,
-                preferred_topic: None,
-                fallback_marker: None,
-                now_ms: 1005,
-                fs_durability: FsDurability::Full,
-            },
-            None,
-        );
-        assert!(!out5.stale_rejected);
-        assert_eq!(slot.cache.cache_gen(), 3);
-        assert_eq!(slot.cache.snapshot().cards[0].revision, 1);
-        assert_eq!(slot.cache.snapshot().cards[0].title, "Post Reboot");
-        assert_eq!(
-            slot.cache.last_marker()["revision"],
-            json!(["srv-mono", "inst-2", 1, 1, 0])
-        );
-
-        // 6. `preserve_monotonic_card_revisions` blocks idempotent replay rev regression.
-        let current_rev3 = make_test_snapshot_with_card("c-1", "Current Rev 3", 3);
-        let mut replay_rev2 = make_test_snapshot_with_card("c-1", "Old Replay Rev 2", 2);
-        preserve_monotonic_card_revisions(&current_rev3, &mut replay_rev2);
-        assert_eq!(replay_rev2.cards[0].revision, 3);
-        assert_eq!(replay_rev2.cards[0].title, "Current Rev 3");
-    }
-
-    #[test]
-    fn push_refresh_retry_state_machine_and_backoff_bounds() {
-        assert_eq!(push_refresh_retry_delay_ms(0), 200);
-        assert_eq!(push_refresh_retry_delay_ms(1), 200);
-        assert_eq!(push_refresh_retry_delay_ms(2), 400);
-        assert_eq!(push_refresh_retry_delay_ms(3), 800);
-        assert_eq!(push_refresh_retry_delay_ms(4), 1_600);
-        assert_eq!(push_refresh_retry_delay_ms(5), 2_000);
-        assert_eq!(push_refresh_retry_delay_ms(u32::MAX), 2_000);
-
-        let t0 = tokio::time::Instant::now();
-        let mut pending: Option<PendingRefresh> = None;
-
-        // Initial push schedules debounce at +30ms (max +100ms).
-        PendingRefresh::schedule_push(
-            &mut pending,
-            "application",
-            Some("c-1".into()),
-            json!({"revision": ["srv", "i1", 2, 2, 0], "github_revision": 0}),
-            t0,
-        );
-        let p = pending.as_ref().unwrap();
-        assert_eq!(p.deadline, t0 + PUSH_DEBOUNCE);
-        assert_eq!(p.max_deadline, t0 + PUSH_MAX_DEBOUNCE);
-        assert_eq!(p.retry_attempts, 0);
-
-        // Transient SQLITE_BUSY re-queues with bounded exponential backoff and keeps retrying
-        // past the non-storage retry cap while connected.
-        let busy_err =
-            anyhow!("injected SQLITE_BUSY fault: Error code 5: The database file is locked");
-        let mut cur = pending.take().unwrap();
-        let mut now = t0 + PUSH_DEBOUNCE;
-        let expected_delays = [
-            200, 400, 800, 1_600, 2_000, 2_000, 2_000, 2_000, 2_000, 2_000,
-        ];
-        for (idx, expected_ms) in expected_delays.iter().enumerate() {
-            cur = cur
-                .requeue_after_error(&busy_err, now)
-                .expect("transient storage error must keep re-scheduling");
-            assert_eq!(cur.retry_attempts, (idx + 1) as u32);
-            assert_eq!(cur.deadline, now + Duration::from_millis(*expected_ms));
-            now = cur.deadline;
-        }
-
-        // A newer push frame arriving during backoff merges topic/marker WITHOUT resetting the
-        // backoff deadline back to 30ms (prevents busy-spinning during a fault storm).
-        let backoff_deadline = cur.deadline;
-        let mut backed_off = Some(cur);
-        PendingRefresh::schedule_push(
-            &mut backed_off,
-            "github",
-            Some("c-2".into()),
-            json!({"revision": ["srv", "i1", 5, 5, 0], "github_revision": 1}),
-            now - Duration::from_millis(500),
-        );
-        let merged = backed_off.unwrap();
-        assert_eq!(merged.topic, "github");
-        assert_eq!(merged.card_id, None);
-        assert_eq!(
-            merged.latest_marker["revision"],
-            json!(["srv", "i1", 5, 5, 0])
-        );
-        assert_eq!(merged.deadline, backoff_deadline);
-
-        // Non-storage RPC errors also retry with bounded backoff, then cap cleanly.
-        let generic_err = anyhow!("temporary internal rpc error");
-        let mut generic = PendingRefresh::seed_retry(
-            "application",
-            None,
-            json!({"revision": ["srv", "i1", 6, 6, 0], "github_revision": 0}),
-            &generic_err,
-            t0,
-        )
-        .expect("first retry scheduled");
-        assert_eq!(generic.retry_attempts, 1);
-        for attempt in 2..=PUSH_REFRESH_MAX_NON_STORAGE_RETRIES {
-            let next_now = generic.deadline;
-            generic = generic
-                .requeue_after_error(&generic_err, next_now)
-                .expect("within non-storage retry cap");
-            assert_eq!(generic.retry_attempts, attempt);
-        }
-        let final_now = generic.deadline;
-        assert!(
-            generic
-                .requeue_after_error(&generic_err, final_now)
-                .is_none(),
-            "non-storage error must cap retries to avoid infinite loops"
-        );
     }
 }

@@ -513,40 +513,12 @@ async fn handle_subscribe(
     server: Arc<AppServer>,
     id: Value,
     params: Value,
-    reader: tokio::io::BufReader<tokio::io::ReadHalf<TransportStream>>,
-    writer: tokio::io::WriteHalf<TransportStream>,
-    compress_zstd: bool,
-    stop_rx: tokio::sync::watch::Receiver<bool>,
-) -> Result<()> {
-    let push_rx = server.subscribe_push();
-    handle_subscribe_with_rx(
-        server,
-        id,
-        params,
-        reader,
-        writer,
-        compress_zstd,
-        stop_rx,
-        push_rx,
-    )
-    .await
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn handle_subscribe_with_rx<R, W>(
-    server: Arc<AppServer>,
-    id: Value,
-    params: Value,
-    mut reader: tokio::io::BufReader<R>,
-    mut writer: W,
+    mut reader: tokio::io::BufReader<tokio::io::ReadHalf<TransportStream>>,
+    mut writer: tokio::io::WriteHalf<TransportStream>,
     compress_zstd: bool,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
-    mut push_rx: tokio::sync::broadcast::Receiver<state::PushEvent>,
-) -> Result<()>
-where
-    R: tokio::io::AsyncRead + Unpin,
-    W: tokio::io::AsyncWrite + Unpin,
-{
+) -> Result<()> {
+    let mut push_rx = server.subscribe_push();
     if *stop_rx.borrow() || server.stopped() {
         return Ok(());
     }
@@ -2149,25 +2121,21 @@ impl AppServer {
         }
     }
 
-    /// Finds a live (non-finished) Herdr terminal matching the workflow run/step/visit labels.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn find_live_labeled_terminal(
+    /// Finds a live (non-finished) Herdr script terminal matching `(run_id, step_id, visit)`.
+    pub(super) fn find_live_script_terminal(
         &self,
         client: &canban_pty::Client,
         fresh: bool,
-        run_label_key: &str,
         run_id: &str,
-        step_label_key: &str,
         step_id: &str,
-        visit_label_key: &str,
         visit: &str,
     ) -> Option<String> {
         let terminals = self.list_herdr_terminals(client, fresh)?;
         terminals.into_iter().find_map(|v| {
             let live = v["state"] != "finished";
-            let matches_run = v["labels"][run_label_key].as_str() == Some(run_id);
-            let matches_step = v["labels"][step_label_key].as_str() == Some(step_id);
-            let matches_visit = v["labels"][visit_label_key]
+            let matches_run = v["labels"]["canban.script_run"].as_str() == Some(run_id);
+            let matches_step = v["labels"]["canban.script_step"].as_str() == Some(step_id);
+            let matches_visit = v["labels"]["canban.script_visit"]
                 .as_str()
                 .is_none_or(|vis| vis == visit);
             if live && matches_run && matches_step && matches_visit {

@@ -367,16 +367,17 @@ impl AppServer {
             vault_id_gen,
         )?;
         self.store.lock().unwrap().write(|db| {
-            canban_storage::vault::put_with_sync_and_id_gen(
+            canban_storage::vault::put_with_options(
                 db.conn,
                 &self.home,
-                VAULT_CLOUDFLARE_NAMESPACE,
-                VAULT_CLOUDFLARE_SCOPE,
-                VAULT_CLOUDFLARE_TOKEN_KEY,
+                canban_storage::vault::VaultKey::new(
+                    VAULT_CLOUDFLARE_NAMESPACE,
+                    VAULT_CLOUDFLARE_SCOPE,
+                    VAULT_CLOUDFLARE_TOKEN_KEY,
+                ),
                 trimmed,
                 now_ms,
-                fs_sync,
-                vault_id_gen,
+                canban_storage::vault::VaultWriteOptions::new(fs_sync, vault_id_gen),
             )?;
             Ok(())
         })

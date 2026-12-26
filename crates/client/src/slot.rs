@@ -1536,3 +1536,261 @@ impl RemoteHostSlot {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use canban_types::{HostTransport, Workflow};
+    use serde_json::json;
+
+    const TEST_READ_CACHE_BUDGET: u64 = 20 * 1024 * 1024;
+
+    fn make_test_snapshot_with_card(card_id: &str, title: &str, revision: u64) -> Snapshot {
+        let mut snap = Snapshot::default();
+        snap.projects.push(
+            serde_json::from_value(json!({
+                "id": "p-mono",
+                "name": "Mono Project",
+                "directory": "/srv/mono",
+                "workflow": Workflow::default(),
+                "created_at": 1000,
+            }))
+            .unwrap(),
+        );
+        snap.cards.push(
+            serde_json::from_value(json!({
+                "id": card_id,
+                "project_id": "p-mono",
+                "number": 1,
+                "title": title,
+                "body": "Body",
+                "stage": "backlog",
+                "revision": revision,
+                "created_at": 1000,
+            }))
+            .unwrap(),
+        );
+        snap
+    }
+
+    #[test]
+    fn snapshot_cursor_monotonicity_and_restart_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = SavedHost {
+            id: "remote-mono".into(),
+            name: "Mono Host".into(),
+            transport: HostTransport::Tcp {
+                addr: "127.0.0.1:7680".into(),
+                server_pubkey: None,
+                tailscale_auth: false,
+            },
+            ssh_target: None,
+            server_id: Some("srv-mono".into()),
+            enabled: true,
+            added_at: 1000,
+        };
+        let mut slot = RemoteHostSlot::from_saved(
+            saved,
+            dir.path(),
+            TEST_READ_CACHE_BUDGET,
+            FsDurability::Full,
+            None,
+        );
+        assert_eq!(slot.cache.cache_gen(), 0);
+
+        // Uninitialized / malformed cursors must never block initial snapshot application.
+        let snap_rev1 = make_test_snapshot_with_card("c-1", "Rev 1", 1);
+        assert!(!is_stale_snapshot_cursor(
+            &Value::Null,
+            slot.cache.snapshot(),
+            &json!(["srv-mono", "inst-1", 1, 1, 0]),
+            Some(&snap_rev1),
+        ));
+        assert!(!is_stale_snapshot_cursor(
+            &json!(["", "inst-1", 99, 99, 0]),
+            &snap_rev1,
+            &json!(["srv-mono", "inst-1", 1, 1, 0]),
+            Some(&snap_rev1),
+        ));
+        assert!(!is_stale_snapshot_cursor(
+            &json!([0, "inst-1", 99, 99, 0]),
+            &snap_rev1,
+            &json!(["srv-mono", "inst-1", 1, 1, 0]),
+            Some(&snap_rev1),
+        ));
+
+        // 1. Apply rev 3 (cursor changes=12, state_revision=3).
+        let state_rev3 = json!({
+            "changed": true,
+            "revision": ["srv-mono", "inst-1", 12, 3, 100],
+            "github_revision": 0,
+            "server_id": "srv-mono",
+            "snapshot": make_test_snapshot_with_card("c-1", "Rev 3", 3),
+            "config": Config::default(),
+            "home": "/srv/mono",
+        });
+        let probe = json!({
+            "server_id": "srv-mono",
+            "api_version": 90,
+            "version": "test",
+            "platform": "macos",
+        });
+        let out1 = slot.apply_state(
+            StateUpdate {
+                data_dir: dir.path(),
+                state_val: &state_rev3,
+                rtt_ms: Some(5),
+                probe_val: Some(&probe),
+                preferred_topic: None,
+                fallback_marker: None,
+                now_ms: 1001,
+                fs_durability: FsDurability::Full,
+            },
+            None,
+        );
+        assert!(!out1.stale_rejected);
+        assert!(!out1.needs_resync);
+        assert_eq!(slot.cache.cache_gen(), 1);
+        assert_eq!(slot.cache.snapshot().cards[0].revision, 3);
+        assert_eq!(slot.cache.snapshot().cards[0].title, "Rev 3");
+        assert_eq!(
+            slot.cache.last_marker()["revision"],
+            json!(["srv-mono", "inst-1", 12, 3, 100])
+        );
+
+        // 2. Out-of-order older cursor on same `(identity, state_instance)` (rev 2, cursor 10/2)
+        // must be rejected without mutating snapshot, marker, or cache_gen.
+        let state_rev2_stale = json!({
+            "changed": true,
+            "revision": ["srv-mono", "inst-1", 10, 2, 90],
+            "github_revision": 0,
+            "server_id": "srv-mono",
+            "snapshot": make_test_snapshot_with_card("c-1", "Stale Rev 2", 2),
+            "config": Config::default(),
+            "home": "/srv/mono",
+        });
+        let out2 = slot.apply_state(
+            StateUpdate {
+                data_dir: dir.path(),
+                state_val: &state_rev2_stale,
+                rtt_ms: Some(4),
+                probe_val: None,
+                preferred_topic: None,
+                fallback_marker: None,
+                now_ms: 1002,
+                fs_durability: FsDurability::Full,
+            },
+            None,
+        );
+        assert!(out2.stale_rejected);
+        assert!(!out2.needs_resync);
+        assert_eq!(out2.emitted_topic, None);
+        assert_eq!(slot.cache.cache_gen(), 1);
+        assert_eq!(slot.cache.snapshot().cards[0].revision, 3);
+        assert_eq!(slot.cache.snapshot().cards[0].title, "Rev 3");
+        assert_eq!(
+            slot.cache.last_marker()["revision"],
+            json!(["srv-mono", "inst-1", 12, 3, 100])
+        );
+
+        // 3. Tied cursor (or cursor ahead of stale last_marker) that regresses card revision
+        // (e.g., after local write-receipt hydration bumped card to rev 4) must be rejected and
+        // request a resync.
+        slot.cache.snapshot_mut().cards[0].revision = 4;
+        slot.cache.snapshot_mut().cards[0].title = "Hydrated Rev 4".into();
+        let state_tied_regressing = json!({
+            "changed": true,
+            "revision": ["srv-mono", "inst-1", 12, 3, 100],
+            "github_revision": 0,
+            "server_id": "srv-mono",
+            "snapshot": make_test_snapshot_with_card("c-1", "Regressing Rev 3", 3),
+            "config": Config::default(),
+            "home": "/srv/mono",
+        });
+        let out3 = slot.apply_state(
+            StateUpdate {
+                data_dir: dir.path(),
+                state_val: &state_tied_regressing,
+                rtt_ms: Some(4),
+                probe_val: None,
+                preferred_topic: None,
+                fallback_marker: None,
+                now_ms: 1003,
+                fs_durability: FsDurability::Full,
+            },
+            None,
+        );
+        assert!(out3.stale_rejected);
+        assert!(out3.needs_resync);
+        assert_eq!(slot.cache.snapshot().cards[0].revision, 4);
+        assert_eq!(slot.cache.snapshot().cards[0].title, "Hydrated Rev 4");
+
+        // 4. Tied cursor with non-regressing card revision (e.g., mock server with static cursor)
+        // must still be accepted.
+        let state_tied_advancing = json!({
+            "changed": true,
+            "revision": ["srv-mono", "inst-1", 12, 3, 100],
+            "github_revision": 0,
+            "server_id": "srv-mono",
+            "snapshot": make_test_snapshot_with_card("c-1", "Rev 5", 5),
+            "config": Config::default(),
+            "home": "/srv/mono",
+        });
+        let out4 = slot.apply_state(
+            StateUpdate {
+                data_dir: dir.path(),
+                state_val: &state_tied_advancing,
+                rtt_ms: Some(4),
+                probe_val: None,
+                preferred_topic: None,
+                fallback_marker: None,
+                now_ms: 1004,
+                fs_durability: FsDurability::Full,
+            },
+            None,
+        );
+        assert!(!out4.stale_rejected);
+        assert_eq!(slot.cache.cache_gen(), 2);
+        assert_eq!(slot.cache.snapshot().cards[0].revision, 5);
+
+        // 5. Server reboot (`state_instance` changed to `inst-2`, counters reset to 1/1) MUST
+        // replace `slot.cache.snapshot()` and `slot.cache.last_marker()`.
+        let state_post_reboot = json!({
+            "changed": true,
+            "revision": ["srv-mono", "inst-2", 1, 1, 0],
+            "github_revision": 0,
+            "server_id": "srv-mono",
+            "snapshot": make_test_snapshot_with_card("c-1", "Post Reboot", 1),
+            "config": Config::default(),
+            "home": "/srv/mono",
+        });
+        let out5 = slot.apply_state(
+            StateUpdate {
+                data_dir: dir.path(),
+                state_val: &state_post_reboot,
+                rtt_ms: Some(3),
+                probe_val: None,
+                preferred_topic: None,
+                fallback_marker: None,
+                now_ms: 1005,
+                fs_durability: FsDurability::Full,
+            },
+            None,
+        );
+        assert!(!out5.stale_rejected);
+        assert_eq!(slot.cache.cache_gen(), 3);
+        assert_eq!(slot.cache.snapshot().cards[0].revision, 1);
+        assert_eq!(slot.cache.snapshot().cards[0].title, "Post Reboot");
+        assert_eq!(
+            slot.cache.last_marker()["revision"],
+            json!(["srv-mono", "inst-2", 1, 1, 0])
+        );
+
+        // 6. `preserve_monotonic_card_revisions` blocks idempotent replay rev regression.
+        let current_rev3 = make_test_snapshot_with_card("c-1", "Current Rev 3", 3);
+        let mut replay_rev2 = make_test_snapshot_with_card("c-1", "Old Replay Rev 2", 2);
+        preserve_monotonic_card_revisions(&current_rev3, &mut replay_rev2);
+        assert_eq!(replay_rev2.cards[0].revision, 3);
+        assert_eq!(replay_rev2.cards[0].title, "Current Rev 3");
+    }
+}

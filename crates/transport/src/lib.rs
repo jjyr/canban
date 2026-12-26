@@ -9,8 +9,8 @@ pub mod noise;
 pub mod server;
 
 pub use auth::{
-    AuthorizedDeviceStore, NoiseAuthOutcome, PairingCodeStore, RevocationBus,
-    TailscalePeerIdentity, TailscalePeerVerifier, TailscaleSessionRegistry,
+    AuthorizedDeviceStore, NoiseAuthContext, NoiseAuthOutcome, NoiseAuthPeer, PairingCodeStore,
+    RevocationBus, TailscalePeerIdentity, TailscalePeerVerifier, TailscaleSessionRegistry,
     authenticate_noise_session,
 };
 pub use client::{

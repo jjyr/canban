@@ -259,6 +259,31 @@ fn render_batch_prompt(
     )
 }
 
+enum BatchFinalizeMode<'a> {
+    AutoMerged,
+    Resolved { actor: &'a str },
+}
+
+impl<'a> BatchFinalizeMode<'a> {
+    fn deletes_transient_row(&self) -> bool {
+        matches!(self, Self::AutoMerged)
+    }
+
+    fn verb(&self) -> &'static str {
+        match self {
+            Self::AutoMerged => "Auto-merged",
+            Self::Resolved { .. } => "Resolved & merged",
+        }
+    }
+
+    fn actor(&self) -> &'a str {
+        match self {
+            Self::AutoMerged => "system",
+            Self::Resolved { actor } => actor,
+        }
+    }
+}
+
 impl AppServer {
     /// Selects either a single-card delivery (for held/no-worktree/single-without-tests) or a
     /// compatible FIFO batch of up to `batch_size` `waiting_delivery` runs for `project_id`.
@@ -667,13 +692,10 @@ impl AppServer {
                     return Err(err);
                 }
                 if let Err(err) = self.finalize_clean_batch(
-                    &project,
                     &mut batch,
                     &head_sha,
                     push_result,
-                    true,
-                    "Auto-merged",
-                    "system",
+                    BatchFinalizeMode::AutoMerged,
                 ) {
                     let _ = self
                         .store
@@ -927,17 +949,16 @@ impl AppServer {
         Ok(false)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finalize_clean_batch(
         &self,
-        project: &Project,
         batch: &mut MergeBatch,
         head_sha: &str,
         push_result: Option<Result<Option<String>>>,
-        delete_transient_row: bool,
-        verb: &str,
-        actor: &str,
+        mode: BatchFinalizeMode<'_>,
     ) -> Result<()> {
+        let delete_transient_row = mode.deletes_transient_row();
+        let verb = mode.verb();
+        let actor = mode.actor();
         let short_id = batch.short_id().to_owned();
         let batch_id = batch.id.clone();
         let target_branch = batch.target_branch.clone();
@@ -1034,7 +1055,6 @@ impl AppServer {
         self.request_scripts();
         self.emit("review", None);
         self.wake_runtime();
-        let _ = project;
         Ok(())
     }
 
@@ -1894,16 +1914,24 @@ impl AppServer {
                     format!("Evicted from merge batch by {display_label}: {message}")
                 };
                 self.hold_evicted_batch_items(&mut updated_batch, &actor, &evict_reason, true)?;
-                self.save_batch_report_record(
-                    &updated_batch,
-                    report_id,
-                    &actor,
-                    state,
-                    &message,
-                    report_path,
-                    key,
+                self.save_batch_report_record(Report {
+                    id: report_id,
+                    terminal_id: Some(updated_batch.id.clone()),
+                    workflow_run_id: None,
+                    actor: actor.clone(),
+                    project_id: updated_batch.project_id.clone(),
+                    card_id: updated_batch
+                        .items
+                        .first()
+                        .map(|i| i.card_id.clone())
+                        .unwrap_or_default(),
+                    state: state.to_owned(),
+                    message: message.clone(),
+                    path: report_path,
+                    request_key: key.to_owned(),
                     fingerprint,
-                )?;
+                    created_at: self.now_ms(),
+                })?;
                 self.close_batch_session(&updated_batch);
                 self.request_deliveries();
                 self.emit("review", None);
@@ -1982,24 +2010,29 @@ impl AppServer {
                 self.hold_evicted_batch_items(&mut updated_batch, &actor, &evict_reason, false)?;
             }
             self.finalize_clean_batch(
-                &project,
                 &mut updated_batch,
                 &resolved_head,
                 push_result,
-                false,
-                "Resolved & merged",
-                &actor,
+                BatchFinalizeMode::Resolved { actor: &actor },
             )?;
-            self.save_batch_report_record(
-                &updated_batch,
-                report_id,
-                &actor,
-                state,
-                &message,
-                report_path,
-                key,
+            self.save_batch_report_record(Report {
+                id: report_id,
+                terminal_id: Some(updated_batch.id.clone()),
+                workflow_run_id: None,
+                actor: actor.clone(),
+                project_id: updated_batch.project_id.clone(),
+                card_id: updated_batch
+                    .items
+                    .first()
+                    .map(|i| i.card_id.clone())
+                    .unwrap_or_default(),
+                state: state.to_owned(),
+                message: message.clone(),
+                path: report_path,
+                request_key: key.to_owned(),
                 fingerprint,
-            )?;
+                created_at: self.now_ms(),
+            })?;
             self.close_batch_session(&updated_batch);
             self.request_deliveries();
             return Ok(json!({
@@ -2025,16 +2058,24 @@ impl AppServer {
         updated_batch.error = Some(reason.clone());
         updated_batch.updated_at = self.now_ms();
         self.fail_batch_runs(&mut updated_batch, &actor, "execution.reported", &reason)?;
-        self.save_batch_report_record(
-            &updated_batch,
-            report_id,
-            &actor,
-            state,
-            &message,
-            report_path,
-            key,
+        self.save_batch_report_record(Report {
+            id: report_id,
+            terminal_id: Some(updated_batch.id.clone()),
+            workflow_run_id: None,
+            actor: actor.clone(),
+            project_id: updated_batch.project_id.clone(),
+            card_id: updated_batch
+                .items
+                .first()
+                .map(|i| i.card_id.clone())
+                .unwrap_or_default(),
+            state: state.to_owned(),
+            message: message.clone(),
+            path: report_path,
+            request_key: key.to_owned(),
             fingerprint,
-        )?;
+            created_at: self.now_ms(),
+        })?;
         self.close_batch_session(&updated_batch);
         self.request_deliveries();
         self.emit("review", None);
@@ -2082,39 +2123,8 @@ impl AppServer {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn save_batch_report_record(
-        &self,
-        batch: &MergeBatch,
-        report_id: String,
-        actor: &str,
-        state: &str,
-        message: &str,
-        path: Option<String>,
-        request_key: &str,
-        fingerprint: String,
-    ) -> Result<()> {
-        let primary_card = batch
-            .items
-            .first()
-            .map(|i| i.card_id.clone())
-            .unwrap_or_default();
-        self.store.lock().unwrap().write(|db| {
-            db.save(&Report {
-                id: report_id,
-                terminal_id: Some(batch.id.clone()),
-                workflow_run_id: None,
-                actor: actor.to_owned(),
-                project_id: batch.project_id.clone(),
-                card_id: primary_card,
-                state: state.to_owned(),
-                message: message.to_owned(),
-                path,
-                request_key: request_key.to_owned(),
-                fingerprint,
-                created_at: self.now_ms(),
-            })
-        })
+    fn save_batch_report_record(&self, report: Report) -> Result<()> {
+        self.store.lock().unwrap().write(|db| db.save(&report))
     }
 
     /// Cancels an active `MergeBatch` when its ACP conversation thread is archived or deleted.

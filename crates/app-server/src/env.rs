@@ -184,18 +184,32 @@ fn fingerprint_for(
     format!("{:x}", hasher.finalize())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Layered inputs and trust boundary for resolving effective environment variables and secrets.
+pub(crate) struct EnvResolutionContext<'a> {
+    pub(crate) profile: Option<&'a RuntimeConfig>,
+    pub(crate) project: Option<&'a Project>,
+    pub(crate) protected_context: &'a BTreeMap<String, String>,
+    pub(crate) workflow_env: Option<&'a BTreeMap<String, String>>,
+    pub(crate) source_trust: Option<&'a str>,
+}
+
+impl EnvResolutionContext<'_> {
+    fn is_trusted(&self) -> bool {
+        is_trusted_source(self.source_trust)
+    }
+
+    fn collect_layers(&self, db: Db<'_>, resolved_config: &Config) -> Result<Vec<EnvLayer>> {
+        collect_env_layers(db, resolved_config, self.profile, self.project)
+    }
+}
+
 pub(crate) fn resolve_effective_env(
     db: Db<'_>,
     home: &Path,
     resolved_config: &Config,
-    profile: Option<&RuntimeConfig>,
-    project: Option<&Project>,
-    protected_context: &BTreeMap<String, String>,
-    workflow_env: Option<&BTreeMap<String, String>>,
-    source_trust: Option<&str>,
+    ctx: &EnvResolutionContext<'_>,
 ) -> Result<ResolvedEnv> {
-    let trusted = is_trusted_source(source_trust);
+    let trusted = ctx.is_trusted();
     let mut env = BTreeMap::new();
     let mut user_effective = BTreeMap::new();
     let mut vars = BTreeMap::new();
@@ -210,7 +224,7 @@ pub(crate) fn resolve_effective_env(
         }
     };
 
-    for layer in collect_env_layers(db, resolved_config, profile, project)? {
+    for layer in ctx.collect_layers(db, resolved_config)? {
         let decrypted = if trusted && layer.meta.values().any(EnvEntryMeta::is_secret) {
             env_store::list_decrypted_scope(db.conn, home, layer.scope, &layer.target_id)?
         } else {
@@ -248,13 +262,13 @@ pub(crate) fn resolve_effective_env(
         }
     }
 
-    for (k, v) in protected_context {
+    for (k, v) in ctx.protected_context {
         unset_keys.remove(k);
         env.insert(k.clone(), v.clone());
     }
 
     let mut safe_workflow_env = BTreeMap::new();
-    if let Some(wf_env) = workflow_env {
+    if let Some(wf_env) = ctx.workflow_env {
         let secret_strings: BTreeMap<String, String> = secret_map
             .iter()
             .map(|(k, v)| (k.clone(), v.as_str().to_owned()))
@@ -284,7 +298,7 @@ pub(crate) fn resolve_effective_env(
     }
 
     for core_key in CORE_PROTECTED_KEYS {
-        if let Some(v) = protected_context.get(*core_key) {
+        if let Some(v) = ctx.protected_context.get(*core_key) {
             unset_keys.remove(*core_key);
             env.insert((*core_key).to_owned(), v.clone());
         }
@@ -449,11 +463,13 @@ impl AppServer {
             store.db(),
             &self.home,
             &resolved_config,
-            profile,
-            project,
-            protected_context,
-            workflow_env,
-            source_trust,
+            &EnvResolutionContext {
+                profile,
+                project,
+                protected_context,
+                workflow_env,
+                source_trust,
+            },
         )
     }
 
@@ -552,8 +568,7 @@ impl AppServer {
                 &tid,
                 &entries,
                 now_ts,
-                fs_sync,
-                vault_id_gen,
+                canban_storage::vault::VaultWriteOptions::new(fs_sync, vault_id_gen),
             )?;
             Ok((tid, snap_key, meta))
         })?;

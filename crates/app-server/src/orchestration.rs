@@ -369,21 +369,17 @@ fn save_cached_operation(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn ensure_swarm_group_in_tx(
-    db: Db<'_>,
-    thread_id: &str,
-    msg_id: &str,
-    swarm_ref: &str,
-    title: Option<&str>,
+#[derive(Default)]
+struct SwarmGroupPatch<'a> {
+    title: Option<&'a str>,
     status: Option<SwarmStatus>,
     plan_steps: Option<Vec<SwarmPlanStep>>,
-    now_ms: u64,
-    next_id: &mut impl FnMut() -> String,
-) -> Result<(SwarmGroupRecord, bool)> {
-    if let Some(mut existing) = db.get_swarm_group_by_ref(thread_id, swarm_ref)? {
+}
+
+impl SwarmGroupPatch<'_> {
+    fn apply_to(&mut self, existing: &mut SwarmGroupRecord) -> bool {
         let mut changed = false;
-        if let Some(t) = title.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(t) = self.title.map(str::trim).filter(|s| !s.is_empty()) {
             let bounded = truncate_bounded_chars(t, MAX_SWARM_TITLE_CHARS);
             if existing.title != bounded {
                 existing.title = bounded;
@@ -391,14 +387,14 @@ fn ensure_swarm_group_in_tx(
             }
         }
         // Reject stale active updates once swarm has reached a terminal state.
-        if let Some(next_status) = status
+        if let Some(next_status) = self.status
             && (!existing.status.is_terminal() || next_status.is_terminal())
             && existing.status != next_status
         {
             existing.status = next_status;
             changed = true;
         }
-        if let Some(steps) = plan_steps
+        if let Some(steps) = self.plan_steps.take()
             && !steps.is_empty()
         {
             let before_steps = existing.plan_steps.clone();
@@ -433,6 +429,52 @@ fn ensure_swarm_group_in_tx(
                 changed = true;
             }
         }
+        changed
+    }
+
+    fn into_new_record(
+        self,
+        id: String,
+        thread_id: &str,
+        msg_id: &str,
+        swarm_ref: &str,
+        now_ms: u64,
+    ) -> SwarmGroupRecord {
+        let title_str = self
+            .title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(swarm_ref);
+        let initial_status = self.status.unwrap_or(SwarmStatus::Active);
+        let mut initial_plan_steps = self.plan_steps.unwrap_or_default();
+        initial_plan_steps.truncate(64);
+        SwarmGroupRecord {
+            id,
+            thread_id: thread_id.to_owned(),
+            message_id: msg_id.to_owned(),
+            provider_swarm_ref: swarm_ref.to_owned(),
+            title: truncate_bounded_chars(title_str, MAX_SWARM_TITLE_CHARS),
+            status: initial_status,
+            plan_steps: initial_plan_steps,
+            board_head_seq: 0,
+            started_at: now_ms,
+            finished_at: initial_status.is_terminal().then_some(now_ms),
+            updated_at: now_ms,
+        }
+    }
+}
+
+fn ensure_swarm_group_in_tx(
+    db: Db<'_>,
+    thread_id: &str,
+    msg_id: &str,
+    swarm_ref: &str,
+    mut patch: SwarmGroupPatch<'_>,
+    now_ms: u64,
+    next_id: &mut impl FnMut() -> String,
+) -> Result<(SwarmGroupRecord, bool)> {
+    if let Some(mut existing) = db.get_swarm_group_by_ref(thread_id, swarm_ref)? {
+        let mut changed = patch.apply_to(&mut existing);
         if existing.status.is_terminal() && existing.finished_at.is_none() {
             existing.finished_at = Some(now_ms.max(existing.started_at));
             changed = true;
@@ -445,26 +487,7 @@ fn ensure_swarm_group_in_tx(
     }
 
     let id = format!("swarm-{}", next_id());
-    let title_str = title
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(swarm_ref);
-    let initial_status = status.unwrap_or(SwarmStatus::Active);
-    let mut initial_plan_steps = plan_steps.unwrap_or_default();
-    initial_plan_steps.truncate(64);
-    let record = SwarmGroupRecord {
-        id,
-        thread_id: thread_id.to_owned(),
-        message_id: msg_id.to_owned(),
-        provider_swarm_ref: swarm_ref.to_owned(),
-        title: truncate_bounded_chars(title_str, MAX_SWARM_TITLE_CHARS),
-        status: initial_status,
-        plan_steps: initial_plan_steps,
-        board_head_seq: 0,
-        started_at: now_ms,
-        finished_at: initial_status.is_terminal().then_some(now_ms),
-        updated_at: now_ms,
-    };
+    let record = patch.into_new_record(id, thread_id, msg_id, swarm_ref, now_ms);
     db.save_swarm_group(&record)?;
     Ok((record, true))
 }
@@ -550,9 +573,11 @@ pub(crate) fn apply_normalized_events_in_tx(
                     thread_id,
                     &msg.id,
                     &swarm_ref,
-                    title.as_deref(),
-                    Some(status),
-                    Some(plan_steps),
+                    SwarmGroupPatch {
+                        title: title.as_deref(),
+                        status: Some(status),
+                        plan_steps: Some(plan_steps),
+                    },
                     now_ms,
                     next_id,
                 )?;
@@ -576,7 +601,13 @@ pub(crate) fn apply_normalized_events_in_tx(
                 timestamp_ms,
             } => {
                 let (mut swarm, swarm_changed) = ensure_swarm_group_in_tx(
-                    db, thread_id, &msg.id, &swarm_ref, None, None, None, now_ms, next_id,
+                    db,
+                    thread_id,
+                    &msg.id,
+                    &swarm_ref,
+                    SwarmGroupPatch::default(),
+                    now_ms,
+                    next_id,
                 )?;
                 let already_exists: bool = db.conn.query_row(
                     "SELECT EXISTS(SELECT 1 FROM swarm_board_messages WHERE swarm_id = ?1 AND seq = ?2)",
@@ -632,7 +663,13 @@ pub(crate) fn apply_normalized_events_in_tx(
             } => {
                 let swarm = if let Some(sref) = swarm_ref.as_deref() {
                     Some(ensure_swarm_group_in_tx(
-                        db, thread_id, &msg.id, sref, None, None, None, now_ms, next_id,
+                        db,
+                        thread_id,
+                        &msg.id,
+                        sref,
+                        SwarmGroupPatch::default(),
+                        now_ms,
+                        next_id,
                     )?)
                 } else {
                     None

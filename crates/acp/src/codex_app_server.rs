@@ -1616,7 +1616,7 @@ async fn emit_reader_event(
 }
 
 async fn run_reader<R: AsyncRead + Unpin + Send + 'static>(
-    mut reader: R,
+    reader: R,
     pending: Arc<Mutex<PendingMap>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
     root_thread_id: Arc<Mutex<Option<String>>>,
@@ -1624,385 +1624,407 @@ async fn run_reader<R: AsyncRead + Unpin + Send + 'static>(
     outbound_tx: mpsc::Sender<Vec<u8>>,
     event_tx: mpsc::Sender<AcpEvent>,
 ) {
-    let mut line_buf: Vec<u8> = Vec::with_capacity(READ_CHUNK_SIZE);
-    let mut chunk = [0u8; READ_CHUNK_SIZE];
-    let mut reader_state = ReaderState::default();
+    let mut runner = CodexReaderLoop {
+        pending,
+        active_turn,
+        root_thread_id,
+        resumed_threads,
+        outbound_tx,
+        event_tx,
+        reader_state: ReaderState::default(),
+    };
+    runner.run(reader).await;
+}
 
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) => {
-                if !line_buf.is_empty() {
-                    let trailing = std::mem::take(&mut line_buf);
-                    handle_raw_line(
-                        &trailing,
-                        &pending,
-                        &active_turn,
-                        &root_thread_id,
-                        &resumed_threads,
-                        &outbound_tx,
-                        &event_tx,
-                        &mut reader_state,
-                    )
-                    .await;
-                }
-                fail_all_pending(
-                    &pending,
-                    &active_turn,
-                    "codex app-server stdio stream closed (EOF)".to_owned(),
-                )
-                .await;
-                let _ = event_tx.send(AcpEvent::Closed { reason: None }).await;
-                return;
-            }
-            Ok(n) => {
-                line_buf.extend_from_slice(&chunk[..n]);
-                while let Some(newline_pos) = line_buf.iter().position(|&b| b == b'\n') {
-                    let mut raw_line: Vec<u8> = line_buf.drain(..=newline_pos).collect();
-                    raw_line.pop();
-                    if raw_line.last() == Some(&b'\r') {
-                        raw_line.pop();
+struct CodexReaderLoop {
+    pending: Arc<Mutex<PendingMap>>,
+    active_turn: Arc<Mutex<Option<ActiveTurn>>>,
+    root_thread_id: Arc<Mutex<Option<String>>>,
+    resumed_threads: Arc<Mutex<BTreeSet<String>>>,
+    outbound_tx: mpsc::Sender<Vec<u8>>,
+    event_tx: mpsc::Sender<AcpEvent>,
+    reader_state: ReaderState,
+}
+
+impl CodexReaderLoop {
+    async fn run<R: AsyncRead + Unpin + Send + 'static>(&mut self, mut reader: R) {
+        let mut line_buf: Vec<u8> = Vec::with_capacity(READ_CHUNK_SIZE);
+        let mut chunk = [0u8; READ_CHUNK_SIZE];
+
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) => {
+                    if !line_buf.is_empty() {
+                        let trailing = std::mem::take(&mut line_buf);
+                        self.handle_raw_line(&trailing).await;
                     }
-                    handle_raw_line(
-                        &raw_line,
-                        &pending,
-                        &active_turn,
-                        &root_thread_id,
-                        &resumed_threads,
-                        &outbound_tx,
-                        &event_tx,
-                        &mut reader_state,
+                    fail_all_pending(
+                        &self.pending,
+                        &self.active_turn,
+                        "codex app-server stdio stream closed (EOF)".to_owned(),
                     )
                     .await;
+                    let _ = self.event_tx.send(AcpEvent::Closed { reason: None }).await;
+                    return;
+                }
+                Ok(n) => {
+                    line_buf.extend_from_slice(&chunk[..n]);
+                    while let Some(newline_pos) = line_buf.iter().position(|&b| b == b'\n') {
+                        let mut raw_line: Vec<u8> = line_buf.drain(..=newline_pos).collect();
+                        raw_line.pop();
+                        if raw_line.last() == Some(&b'\r') {
+                            raw_line.pop();
+                        }
+                        self.handle_raw_line(&raw_line).await;
+                    }
+                }
+                Err(err) => {
+                    let reason = format!("codex app-server stdio read error: {err}");
+                    fail_all_pending(&self.pending, &self.active_turn, reason.clone()).await;
+                    let _ = self
+                        .event_tx
+                        .send(AcpEvent::Closed {
+                            reason: Some(reason),
+                        })
+                        .await;
+                    return;
                 }
             }
+        }
+    }
+
+    async fn handle_raw_line(&mut self, raw_bytes: &[u8]) {
+        let Self {
+            pending,
+            active_turn,
+            root_thread_id,
+            resumed_threads,
+            outbound_tx,
+            event_tx,
+            reader_state,
+        } = self;
+        let line = match std::str::from_utf8(raw_bytes) {
+            Ok(s) => s.trim(),
             Err(err) => {
-                let reason = format!("codex app-server stdio read error: {err}");
-                fail_all_pending(&pending, &active_turn, reason.clone()).await;
                 let _ = event_tx
-                    .send(AcpEvent::Closed {
-                        reason: Some(reason),
+                    .send(AcpEvent::ProtocolError {
+                        message: format!("non-UTF-8 codex app-server frame: {err}"),
+                        raw_line: Some(String::from_utf8_lossy(raw_bytes).into_owned()),
                     })
                     .await;
                 return;
             }
-        }
-    }
-}
+        };
 
-#[allow(clippy::too_many_arguments)]
-async fn handle_raw_line(
-    raw_bytes: &[u8],
-    pending: &Arc<Mutex<PendingMap>>,
-    active_turn: &Arc<Mutex<Option<ActiveTurn>>>,
-    root_thread_id: &Arc<Mutex<Option<String>>>,
-    resumed_threads: &Arc<Mutex<BTreeSet<String>>>,
-    outbound_tx: &mpsc::Sender<Vec<u8>>,
-    event_tx: &mpsc::Sender<AcpEvent>,
-    reader_state: &mut ReaderState,
-) {
-    let line = match std::str::from_utf8(raw_bytes) {
-        Ok(s) => s.trim(),
-        Err(err) => {
-            let _ = event_tx
-                .send(AcpEvent::ProtocolError {
-                    message: format!("non-UTF-8 codex app-server frame: {err}"),
-                    raw_line: Some(String::from_utf8_lossy(raw_bytes).into_owned()),
-                })
-                .await;
+        if line.is_empty() {
             return;
         }
-    };
 
-    if line.is_empty() {
-        return;
-    }
+        let value: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = event_tx
+                    .send(AcpEvent::ProtocolError {
+                        message: format!("malformed codex app-server JSON frame: {err}"),
+                        raw_line: Some(line.to_owned()),
+                    })
+                    .await;
+                return;
+            }
+        };
 
-    let value: Value = match serde_json::from_str(line) {
-        Ok(v) => v,
-        Err(err) => {
+        let Some(obj) = value.as_object() else {
             let _ = event_tx
                 .send(AcpEvent::ProtocolError {
-                    message: format!("malformed codex app-server JSON frame: {err}"),
+                    message: "codex app-server JSON-RPC frame must be an object".to_owned(),
                     raw_line: Some(line.to_owned()),
                 })
                 .await;
             return;
-        }
-    };
+        };
 
-    let Some(obj) = value.as_object() else {
-        let _ = event_tx
-            .send(AcpEvent::ProtocolError {
-                message: "codex app-server JSON-RPC frame must be an object".to_owned(),
-                raw_line: Some(line.to_owned()),
-            })
-            .await;
-        return;
-    };
+        let method = obj.get("method").and_then(Value::as_str);
+        let parsed_id: Option<AcpJsonRpcId> = obj
+            .get("id")
+            .filter(|v| !v.is_null())
+            .and_then(|v| serde_json::from_value(v.clone()).ok());
 
-    let method = obj.get("method").and_then(Value::as_str);
-    let parsed_id: Option<AcpJsonRpcId> = obj
-        .get("id")
-        .filter(|v| !v.is_null())
-        .and_then(|v| serde_json::from_value(v.clone()).ok());
-
-    match (method, parsed_id) {
-        // Server-to-client approval requests.
-        (Some(method), Some(id)) => {
-            let params = obj.get("params").cloned().unwrap_or(Value::Null);
-            let root_tid = root_thread_id.lock().await.clone();
-            if let Some(perm_params) = translate_codex_approval_request(
-                method,
-                &params,
-                root_tid.as_deref(),
-                &reader_state.known_child_threads,
-            ) {
-                let responder =
-                    PermissionResponder::new_codex_approval(id.clone(), outbound_tx.clone());
-                let _ = event_tx
-                    .send(AcpEvent::PermissionRequest(AcpPermissionRequest {
-                        id,
-                        params: perm_params,
-                        responder,
-                    }))
-                    .await;
-            } else if let Ok(frame) = encode_jsonrpc_error_response(
-                &id,
-                ERR_METHOD_NOT_FOUND,
-                &format!("unsupported codex client method '{method}'"),
-            ) {
-                let _ = outbound_tx.send(frame).await;
+        match (method, parsed_id) {
+            // Server-to-client approval requests.
+            (Some(method), Some(id)) => {
+                let params = obj.get("params").cloned().unwrap_or(Value::Null);
+                let root_tid = root_thread_id.lock().await.clone();
+                if let Some(perm_params) = translate_codex_approval_request(
+                    method,
+                    &params,
+                    root_tid.as_deref(),
+                    &reader_state.known_child_threads,
+                ) {
+                    let responder =
+                        PermissionResponder::new_codex_approval(id.clone(), outbound_tx.clone());
+                    let _ = event_tx
+                        .send(AcpEvent::PermissionRequest(AcpPermissionRequest {
+                            id,
+                            params: perm_params,
+                            responder,
+                        }))
+                        .await;
+                } else if let Ok(frame) = encode_jsonrpc_error_response(
+                    &id,
+                    ERR_METHOD_NOT_FOUND,
+                    &format!("unsupported codex client method '{method}'"),
+                ) {
+                    let _ = outbound_tx.send(frame).await;
+                }
             }
-        }
-        // Server-to-client notifications.
-        (Some(method), None) => {
-            let params = obj.get("params").cloned().unwrap_or(Value::Null);
-            if method == "turn/completed" {
-                let completed_thread_id = params.get("threadId").and_then(Value::as_str);
-                let completed_turn_id = extract_turn_id(&params);
-                let mut guard = active_turn.lock().await;
-                let matches_active = match guard.as_ref() {
-                    Some(current) => {
-                        let thread_ok = completed_thread_id
-                            .is_none_or(|ctid| ctid.is_empty() || ctid == current.thread_id);
-                        let turn_ok =
-                            match (current.turn_id.as_deref(), completed_turn_id.as_deref()) {
-                                (Some(expected), Some(cid)) => expected == cid,
-                                _ => true,
-                            };
-                        thread_ok && turn_ok
-                    }
-                    None => false,
-                };
-                if matches_active {
-                    reader_state.streamed_text_items.clear();
-                    reader_state.pending_spawns.clear();
-                    let usage_tid = completed_thread_id
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .or_else(|| guard.as_ref().map(|c| c.thread_id.clone()))
-                        .unwrap_or_default();
-                    let turn_delta = if usage_tid.is_empty() {
-                        None
-                    } else {
-                        reader_state.commit_turn_usage(&usage_tid)
+            // Server-to-client notifications.
+            (Some(method), None) => {
+                let params = obj.get("params").cloned().unwrap_or(Value::Null);
+                if method == "turn/completed" {
+                    let completed_thread_id = params.get("threadId").and_then(Value::as_str);
+                    let completed_turn_id = extract_turn_id(&params);
+                    let mut guard = active_turn.lock().await;
+                    let matches_active = match guard.as_ref() {
+                        Some(current) => {
+                            let thread_ok = completed_thread_id
+                                .is_none_or(|ctid| ctid.is_empty() || ctid == current.thread_id);
+                            let turn_ok =
+                                match (current.turn_id.as_deref(), completed_turn_id.as_deref()) {
+                                    (Some(expected), Some(cid)) => expected == cid,
+                                    _ => true,
+                                };
+                            thread_ok && turn_ok
+                        }
+                        None => false,
                     };
-                    let turn_result = build_turn_result(&params, turn_delta);
-                    if let Some(current) = guard.take() {
-                        let _ = current.done_tx.send(turn_result);
-                    }
-                } else {
-                    drop(guard);
-                    let root_tid = root_thread_id.lock().await.clone();
-                    if let Some(ctid) = completed_thread_id.filter(|s| !s.is_empty()) {
-                        let is_child = reader_state.known_child_threads.contains(ctid)
-                            || root_tid
-                                .as_deref()
-                                .is_some_and(|root| !root.is_empty() && root != ctid);
-                        if is_child && let Some(child_delta) = reader_state.commit_turn_usage(ctid)
-                        {
-                            let status = params
-                                .get("turn")
-                                .and_then(|t| t.get("status"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("completed");
-                            let upd = AcpSessionUpdateParams {
-                                session_id: root_tid.unwrap_or_else(|| ctid.to_owned()),
-                                update: json!({
-                                    "sessionUpdate": "usage_update",
-                                    "isSubagent": true,
-                                    "agentThreadId": ctid,
-                                    "final": true,
-                                    "status": status,
-                                    "_meta": {
-                                        "canban": {
-                                            "turnUsage": crate::token_usage::encode_canonical_token_usage(&child_delta),
+                    if matches_active {
+                        reader_state.streamed_text_items.clear();
+                        reader_state.pending_spawns.clear();
+                        let usage_tid = completed_thread_id
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .or_else(|| guard.as_ref().map(|c| c.thread_id.clone()))
+                            .unwrap_or_default();
+                        let turn_delta = if usage_tid.is_empty() {
+                            None
+                        } else {
+                            reader_state.commit_turn_usage(&usage_tid)
+                        };
+                        let turn_result = build_turn_result(&params, turn_delta);
+                        if let Some(current) = guard.take() {
+                            let _ = current.done_tx.send(turn_result);
+                        }
+                    } else {
+                        drop(guard);
+                        let root_tid = root_thread_id.lock().await.clone();
+                        if let Some(ctid) = completed_thread_id.filter(|s| !s.is_empty()) {
+                            let is_child = reader_state.known_child_threads.contains(ctid)
+                                || root_tid
+                                    .as_deref()
+                                    .is_some_and(|root| !root.is_empty() && root != ctid);
+                            if is_child
+                                && let Some(child_delta) = reader_state.commit_turn_usage(ctid)
+                            {
+                                let status = params
+                                    .get("turn")
+                                    .and_then(|t| t.get("status"))
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("completed");
+                                let upd = AcpSessionUpdateParams {
+                                    session_id: root_tid.unwrap_or_else(|| ctid.to_owned()),
+                                    update: json!({
+                                        "sessionUpdate": "usage_update",
+                                        "isSubagent": true,
+                                        "agentThreadId": ctid,
+                                        "final": true,
+                                        "status": status,
+                                        "_meta": {
+                                            "canban": {
+                                                "turnUsage": crate::token_usage::encode_canonical_token_usage(&child_delta),
+                                            }
                                         }
-                                    }
-                                }),
-                                meta: None,
-                            };
-                            emit_reader_event(event_tx, active_turn, AcpEvent::SessionUpdate(upd))
+                                    }),
+                                    meta: None,
+                                };
+                                emit_reader_event(
+                                    event_tx,
+                                    active_turn,
+                                    AcpEvent::SessionUpdate(upd),
+                                )
                                 .await;
+                            }
                         }
                     }
+                    return;
                 }
-                return;
-            }
-            if method == "thread/tokenUsage/updated" {
-                let tid = params
-                    .get("threadId")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if !tid.is_empty()
-                    && let Some(token_usage) = params.get("tokenUsage")
-                {
-                    let total = token_usage
-                        .get("total")
-                        .and_then(|v| {
-                            crate::token_usage::parse_wire_token_usage(
-                                v,
-                                crate::launch::AcpBackendKind::Codex,
-                            )
-                        })
+                if method == "thread/tokenUsage/updated" {
+                    let tid = params
+                        .get("threadId")
+                        .and_then(Value::as_str)
                         .unwrap_or_default();
-                    let last = token_usage
-                        .get("last")
-                        .and_then(|v| {
-                            crate::token_usage::parse_wire_token_usage(
-                                v,
-                                crate::launch::AcpBackendKind::Codex,
-                            )
-                        })
-                        .unwrap_or_default();
-                    if !total.is_empty() || !last.is_empty() {
-                        let was_resumed = resumed_threads.lock().await.remove(tid);
-                        let turn_delta =
-                            reader_state.record_thread_token_usage(tid, total, last, was_resumed);
-                        let root_tid = root_thread_id.lock().await.clone();
-                        let is_child = reader_state.known_child_threads.contains(tid)
-                            || root_tid
-                                .as_deref()
-                                .is_some_and(|root| !root.is_empty() && root != tid);
-                        if !is_child {
-                            let window = token_usage
-                                .get("modelContextWindow")
-                                .and_then(Value::as_u64)
-                                .filter(|&w| w > 0);
-                            let mut upd = json!({
-                                "sessionUpdate": "usage_update",
-                                "used": last.total_tokens(),
-                                "_meta": {
-                                    "canban": {
-                                        "turnUsage": crate::token_usage::encode_canonical_token_usage(&turn_delta),
+                    if !tid.is_empty()
+                        && let Some(token_usage) = params.get("tokenUsage")
+                    {
+                        let total = token_usage
+                            .get("total")
+                            .and_then(|v| {
+                                crate::token_usage::parse_wire_token_usage(
+                                    v,
+                                    crate::launch::AcpBackendKind::Codex,
+                                )
+                            })
+                            .unwrap_or_default();
+                        let last = token_usage
+                            .get("last")
+                            .and_then(|v| {
+                                crate::token_usage::parse_wire_token_usage(
+                                    v,
+                                    crate::launch::AcpBackendKind::Codex,
+                                )
+                            })
+                            .unwrap_or_default();
+                        if !total.is_empty() || !last.is_empty() {
+                            let was_resumed = resumed_threads.lock().await.remove(tid);
+                            let turn_delta = reader_state.record_thread_token_usage(
+                                tid,
+                                total,
+                                last,
+                                was_resumed,
+                            );
+                            let root_tid = root_thread_id.lock().await.clone();
+                            let is_child = reader_state.known_child_threads.contains(tid)
+                                || root_tid
+                                    .as_deref()
+                                    .is_some_and(|root| !root.is_empty() && root != tid);
+                            if !is_child {
+                                let window = token_usage
+                                    .get("modelContextWindow")
+                                    .and_then(Value::as_u64)
+                                    .filter(|&w| w > 0);
+                                let mut upd = json!({
+                                    "sessionUpdate": "usage_update",
+                                    "used": last.total_tokens(),
+                                    "_meta": {
+                                        "canban": {
+                                            "turnUsage": crate::token_usage::encode_canonical_token_usage(&turn_delta),
+                                        }
                                     }
+                                });
+                                if let Some(size) = window {
+                                    upd["size"] = json!(size);
                                 }
-                            });
-                            if let Some(size) = window {
-                                upd["size"] = json!(size);
+                                emit_reader_event(
+                                    event_tx,
+                                    active_turn,
+                                    AcpEvent::SessionUpdate(AcpSessionUpdateParams {
+                                        session_id: tid.to_owned(),
+                                        update: upd,
+                                        meta: None,
+                                    }),
+                                )
+                                .await;
                             }
+                        }
+                    }
+                    return;
+                }
+                if method == "error" {
+                    let message = params
+                        .get("error")
+                        .and_then(|e| {
+                            e.get("message")
+                                .and_then(Value::as_str)
+                                .or_else(|| e.as_str())
+                        })
+                        .or_else(|| params.get("message").and_then(Value::as_str))
+                        .unwrap_or("codex app-server error")
+                        .to_owned();
+                    emit_reader_event(
+                        event_tx,
+                        active_turn,
+                        AcpEvent::ProtocolError {
+                            message,
+                            raw_line: Some(line.to_owned()),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+                let root_tid = root_thread_id.lock().await.clone();
+                match translate_codex_notification(
+                    method,
+                    &params,
+                    root_tid.as_deref(),
+                    reader_state,
+                ) {
+                    NotificationOutcome::Updates(updates) => {
+                        for update in updates {
                             emit_reader_event(
                                 event_tx,
                                 active_turn,
-                                AcpEvent::SessionUpdate(AcpSessionUpdateParams {
-                                    session_id: tid.to_owned(),
-                                    update: upd,
-                                    meta: None,
-                                }),
+                                AcpEvent::SessionUpdate(update),
                             )
                             .await;
                         }
                     }
-                }
-                return;
-            }
-            if method == "error" {
-                let message = params
-                    .get("error")
-                    .and_then(|e| {
-                        e.get("message")
-                            .and_then(Value::as_str)
-                            .or_else(|| e.as_str())
-                    })
-                    .or_else(|| params.get("message").and_then(Value::as_str))
-                    .unwrap_or("codex app-server error")
-                    .to_owned();
-                emit_reader_event(
-                    event_tx,
-                    active_turn,
-                    AcpEvent::ProtocolError {
-                        message,
-                        raw_line: Some(line.to_owned()),
-                    },
-                )
-                .await;
-                return;
-            }
-            let root_tid = root_thread_id.lock().await.clone();
-            match translate_codex_notification(method, &params, root_tid.as_deref(), reader_state) {
-                NotificationOutcome::Updates(updates) => {
-                    for update in updates {
-                        emit_reader_event(event_tx, active_turn, AcpEvent::SessionUpdate(update))
-                            .await;
+                    NotificationOutcome::Suppressed => {}
+                    NotificationOutcome::Unhandled => {
+                        // Best-effort non-blocking forward so unhandled notifications never stall `run_reader`.
+                        let _ = event_tx.try_send(AcpEvent::Notification {
+                            method: method.to_owned(),
+                            params,
+                        });
                     }
                 }
-                NotificationOutcome::Suppressed => {}
-                NotificationOutcome::Unhandled => {
-                    // Best-effort non-blocking forward so unhandled notifications never stall `run_reader`.
-                    let _ = event_tx.try_send(AcpEvent::Notification {
-                        method: method.to_owned(),
-                        params,
-                    });
+            }
+            // Response to an earlier client request.
+            (None, Some(id)) => {
+                let pending_req = {
+                    let mut map = pending.lock().await;
+                    map.remove(&id)
+                };
+                let Some(pending_req) = pending_req else {
+                    let _ = event_tx
+                        .send(AcpEvent::ProtocolError {
+                            message: format!("unmatched codex app-server response id {id:?}"),
+                            raw_line: Some(line.to_owned()),
+                        })
+                        .await;
+                    return;
+                };
+                if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
+                    let rpc_err = serde_json::from_value::<AcpJsonRpcError>(err_val.clone())
+                        .unwrap_or_else(|_| AcpJsonRpcError {
+                            code: -32603,
+                            message: err_val.to_string(),
+                            data: None,
+                        });
+                    let _ = pending_req.tx.send(Err(rpc_err));
+                } else {
+                    let result = obj.get("result").cloned().unwrap_or(Value::Null);
+                    if let Some((expected_thread_id, expected_turn_id)) =
+                        pending_req.steer_boundary_target
+                    {
+                        let matches_active_turn =
+                            active_turn.lock().await.as_ref().is_some_and(|current| {
+                                current.thread_id == expected_thread_id
+                                    && current.turn_id.as_deref() == Some(expected_turn_id.as_str())
+                            });
+                        if matches_active_turn {
+                            let _ = event_tx.send(AcpEvent::SteerBoundary).await;
+                        }
+                    }
+                    let _ = pending_req.tx.send(Ok(result));
                 }
             }
-        }
-        // Response to an earlier client request.
-        (None, Some(id)) => {
-            let pending_req = {
-                let mut map = pending.lock().await;
-                map.remove(&id)
-            };
-            let Some(pending_req) = pending_req else {
+            (None, None) => {
                 let _ = event_tx
                     .send(AcpEvent::ProtocolError {
-                        message: format!("unmatched codex app-server response id {id:?}"),
+                        message: "codex app-server frame missing both 'method' and 'id'".to_owned(),
                         raw_line: Some(line.to_owned()),
                     })
                     .await;
-                return;
-            };
-            if let Some(err_val) = obj.get("error").filter(|v| !v.is_null()) {
-                let rpc_err = serde_json::from_value::<AcpJsonRpcError>(err_val.clone())
-                    .unwrap_or_else(|_| AcpJsonRpcError {
-                        code: -32603,
-                        message: err_val.to_string(),
-                        data: None,
-                    });
-                let _ = pending_req.tx.send(Err(rpc_err));
-            } else {
-                let result = obj.get("result").cloned().unwrap_or(Value::Null);
-                if let Some((expected_thread_id, expected_turn_id)) =
-                    pending_req.steer_boundary_target
-                {
-                    let matches_active_turn =
-                        active_turn.lock().await.as_ref().is_some_and(|current| {
-                            current.thread_id == expected_thread_id
-                                && current.turn_id.as_deref() == Some(expected_turn_id.as_str())
-                        });
-                    if matches_active_turn {
-                        let _ = event_tx.send(AcpEvent::SteerBoundary).await;
-                    }
-                }
-                let _ = pending_req.tx.send(Ok(result));
             }
-        }
-        (None, None) => {
-            let _ = event_tx
-                .send(AcpEvent::ProtocolError {
-                    message: "codex app-server frame missing both 'method' and 'id'".to_owned(),
-                    raw_line: Some(line.to_owned()),
-                })
-                .await;
         }
     }
 }

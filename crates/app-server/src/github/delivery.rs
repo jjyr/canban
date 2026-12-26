@@ -529,33 +529,25 @@ impl AppServer {
                 pr.head = next.head.clone();
                 pr.base_branch = next.base_branch.clone();
             }
+            let pr_target = PrObservationTarget {
+                repository: &next.repository,
+                repository_id: next.repository_id,
+                number: next.number,
+                url: &next.url,
+                state: &next.state,
+                draft: pr_draft,
+                merged: next.merged,
+            };
             let now_ms = self.now_ms();
             if let Some(checks) = checks_summary.as_ref() {
-                ci_event_emitted = record_pr_ci_observation(
-                    db,
-                    &mut current,
-                    &next.repository,
-                    next.repository_id,
-                    next.number,
-                    &next.url,
-                    pr_open,
-                    next.merged,
-                    checks,
-                    false,
-                    now_ms,
-                )?;
+                ci_event_emitted =
+                    record_pr_ci_observation(db, &mut current, &pr_target, checks, false, now_ms)?;
             }
             if let Some(payload) = activity_payload.as_ref() {
                 activity_emitted = record_pr_activity_updates(
                     db,
                     &mut current,
-                    &next.repository,
-                    next.repository_id,
-                    next.number,
-                    &next.url,
-                    &next.state,
-                    pr_draft,
-                    next.merged,
+                    &pr_target,
                     &next.head,
                     payload,
                     current_login.as_deref(),
@@ -688,16 +680,20 @@ impl AppServer {
             );
             let mut current: Card = db.get(&card.id)?;
             let before = current.clone();
+            let pr_target = PrObservationTarget {
+                repository: &repository,
+                repository_id,
+                number: pr_number,
+                url: &pr_url,
+                state: "open",
+                draft: false,
+                merged: false,
+            };
             let now_ms = self.now_ms();
             ci_event_emitted = record_pr_ci_observation(
                 db,
                 &mut current,
-                &repository,
-                repository_id,
-                pr_number,
-                &pr_url,
-                true,
-                false,
+                &pr_target,
                 &checks_summary,
                 false,
                 now_ms,
@@ -837,17 +833,21 @@ impl AppServer {
                 );
                 let mut current: Card = db.get(&card.id)?;
                 let before = current.clone();
+                let pr_target = PrObservationTarget {
+                    repository: &source.repository,
+                    repository_id: source.repository_id,
+                    number: source.number,
+                    url: &pr_url,
+                    state: &pr_state,
+                    draft: pr_draft,
+                    merged: pr_merged,
+                };
                 let now_ms = self.now_ms();
                 if !skip_checks && let Some(summary) = checks_summary.as_ref() {
                     ci_event_emitted = record_pr_ci_observation(
                         db,
                         &mut current,
-                        &source.repository,
-                        source.repository_id,
-                        source.number,
-                        &pr_url,
-                        pr_open,
-                        pr_merged,
+                        &pr_target,
                         summary,
                         baseline_if_unseen,
                         now_ms,
@@ -857,13 +857,7 @@ impl AppServer {
                     activity_emitted = record_pr_activity_updates(
                         db,
                         &mut current,
-                        &source.repository,
-                        source.repository_id,
-                        source.number,
-                        &pr_url,
-                        &pr_state,
-                        pr_draft,
-                        pr_merged,
+                        &pr_target,
                         &head_sha,
                         payload,
                         current_login.as_deref(),
@@ -1586,27 +1580,47 @@ fn fetch_pr_checks_summary(
     Ok(policy::summarize_checks(pr_url, head_sha, &runs, &statuses))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Records per-SHA PR CI checkpoint and emits Card CI transition events"
-)]
+/// Identity and lifecycle snapshot of a GitHub PR being observed for CI or activity updates.
+struct PrObservationTarget<'a> {
+    repository: &'a str,
+    repository_id: u64,
+    number: u64,
+    url: &'a str,
+    state: &'a str,
+    draft: bool,
+    merged: bool,
+}
+
+impl PrObservationTarget<'_> {
+    fn is_open(&self) -> bool {
+        self.state.eq_ignore_ascii_case("open")
+    }
+
+    fn observation_key(&self, prefix: &str) -> String {
+        format!("{prefix}:{}:{}", self.repository_id, self.number)
+    }
+}
+
 fn record_pr_ci_observation(
     db: Db<'_>,
     card: &mut Card,
-    repository: &str,
-    repository_id: u64,
-    pr_number: u64,
-    pr_url: &str,
-    pr_open: bool,
-    pr_merged: bool,
+    pr: &PrObservationTarget<'_>,
     summary: &GitHubPrChecks,
     baseline_if_unseen: bool,
     now_ms: u64,
 ) -> Result<bool> {
+    let (repository, repository_id, pr_number, pr_url, pr_open, pr_merged) = (
+        pr.repository,
+        pr.repository_id,
+        pr.number,
+        pr.url,
+        pr.is_open(),
+        pr.merged,
+    );
     if !pr_open || pr_merged || summary.head_sha.is_empty() {
         return Ok(false);
     }
-    let obs_id = format!("pr-ci:{repository_id}:{pr_number}");
+    let obs_id = pr.observation_key("pr-ci");
     let prev: Option<String> = db
         .conn
         .query_row(
@@ -1861,26 +1875,25 @@ fn seed_pr_activity_cache(
     );
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Tracks PR activity baseline and emits metadata-only update/comment/review events"
-)]
 fn record_pr_activity_updates(
     db: Db<'_>,
     card: &mut Card,
-    repository: &str,
-    repository_id: u64,
-    pr_number: u64,
-    pr_url: &str,
-    pr_state: &str,
-    pr_draft: bool,
-    pr_merged: bool,
+    pr: &PrObservationTarget<'_>,
     head_sha: &str,
     payload: &PrActivityPayload,
     current_login: Option<&str>,
     now_ms: u64,
 ) -> Result<bool> {
-    let obs_id = format!("pr-activity:{repository_id}:{pr_number}");
+    let (repository, repository_id, pr_number, pr_url, pr_state, pr_draft, pr_merged) = (
+        pr.repository,
+        pr.repository_id,
+        pr.number,
+        pr.url,
+        pr.state,
+        pr.draft,
+        pr.merged,
+    );
+    let obs_id = pr.observation_key("pr-activity");
     let prev: Option<String> = db
         .conn
         .query_row(
