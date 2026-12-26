@@ -36,6 +36,15 @@ impl Tint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct ParallelBranchModel {
+    id: String,
+    name: String,
+    bot: Option<String>,
+    runtime: Option<String>,
+    instruction: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct StepModel {
     id: String,
     /// Previous card in the lane (drop indicator anchor).
@@ -48,8 +57,8 @@ struct StepModel {
     badge: String,
     summary: String,
     enabled: bool,
-    /// "If …" / "Otherwise" when this card starts a condition branch.
-    branch: Option<String>,
+    /// ("If …" / "Otherwise", is_backward_loop) when this card starts a condition branch.
+    branch: Option<(String, bool)>,
     pills: Vec<String>,
     bot: Option<String>,
     runtime: Option<String>,
@@ -74,6 +83,10 @@ struct StepModel {
     script_timeout_minutes: Option<u32>,
     script_continue_on_error: bool,
     on_failure: String,
+    step_max_reworks: Option<u32>,
+    parallel_branches: Vec<ParallelBranchModel>,
+    parallel_failure_policy: String,
+    parallel_min_quorum: Option<u32>,
     env_map: BTreeMap<String, String>,
 }
 
@@ -189,7 +202,7 @@ fn step_model(
     doc: &Document,
     step: &source::Step,
     prev: Option<String>,
-    branch: Option<String>,
+    branch: Option<(String, bool)>,
     titles: &BTreeMap<String, String>,
     _col_names: &BTreeMap<String, String>,
 ) -> StepModel {
@@ -290,6 +303,62 @@ fn step_model(
         .or_else(|| with_str(step, "on_failure"))
         .unwrap_or("")
         .to_owned();
+    let step_max_reworks = step.max_reworks;
+    let parallel_branches: Vec<ParallelBranchModel> = step
+        .with
+        .get("branches")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .enumerate()
+                .map(|(idx, b)| {
+                    let id = b["id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("branch_{}", idx + 1));
+                    let name = b["name"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| id.clone());
+                    let bot = b["bot"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let runtime = if bot.is_some() {
+                        None
+                    } else {
+                        b["runtime"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    };
+                    let instruction = b["instruction"].as_str().unwrap_or("").to_owned();
+                    ParallelBranchModel {
+                        id,
+                        name,
+                        bot,
+                        runtime,
+                        instruction,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let parallel_failure_policy = match with_str(step, "failure_policy") {
+        Some("fail_fast") => "fail_fast".to_owned(),
+        _ => "allow_partial".to_owned(),
+    };
+    let parallel_min_quorum = step
+        .with
+        .get("min_quorum")
+        .and_then(Value::as_u64)
+        .map(|v| v as u32);
     let env_map = merged_step_env(step);
     let (icon, tint, badge, summary) = match kind {
         "agent" => {
@@ -536,6 +605,10 @@ fn step_model(
         script_timeout_minutes,
         script_continue_on_error,
         on_failure,
+        step_max_reworks,
+        parallel_branches,
+        parallel_failure_policy,
+        parallel_min_quorum,
         env_map,
     }
 }
@@ -551,18 +624,29 @@ fn build_model(doc: &Document) -> GraphModel {
         .iter()
         .map(|s| (s.id.clone(), humanize_step_title(s, &col_names)))
         .collect();
-    let mut branches = BTreeMap::new();
-    for s in doc.steps.iter().filter(|s| s.kind() == "condition") {
-        if let Some(t) = with_str(s, "then") {
-            branches.insert(t.to_owned(), format!("If {}", titles[&s.id]));
-        }
-        if let Some(o) = with_str(s, "otherwise") {
-            branches.insert(o.to_owned(), "Otherwise".to_owned());
+    let views = stages::stages(doc);
+    let mut step_pos: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for (lane_idx, v) in views.iter().enumerate() {
+        for (step_idx, id) in v.steps.iter().enumerate() {
+            step_pos.insert(id.clone(), (lane_idx, step_idx));
         }
     }
-    let views = stages::stages(doc);
+    let mut branches: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    for s in doc.steps.iter().filter(|s| s.kind() == "condition") {
+        let cond_pos = step_pos.get(&s.id).copied();
+        if let Some(t) = with_str(s, "then") {
+            let is_backward =
+                matches!((cond_pos, step_pos.get(t).copied()), (Some(c), Some(tp)) if tp <= c);
+            branches.insert(t.to_owned(), (format!("If {}", titles[&s.id]), is_backward));
+        }
+        if let Some(o) = with_str(s, "otherwise") {
+            let is_backward =
+                matches!((cond_pos, step_pos.get(o).copied()), (Some(c), Some(tp)) if tp <= c);
+            branches.insert(o.to_owned(), ("Otherwise".to_owned(), is_backward));
+        }
+    }
     let total = views.len();
-    let lanes = views
+    let lanes: Vec<LaneModel> = views
         .into_iter()
         .enumerate()
         .map(|(index, v)| {
@@ -602,6 +686,7 @@ fn build_model(doc: &Document) -> GraphModel {
             }
         })
         .collect();
+    let step_count = lanes.iter().map(|l| l.nodes.len()).sum();
     GraphModel {
         has_doc: true,
         workflow_name: doc.name.clone(),
@@ -611,7 +696,7 @@ fn build_model(doc: &Document) -> GraphModel {
         workflow_env: doc.env.clone(),
         columns: doc.columns.clone(),
         lanes,
-        step_count: doc.steps.iter().filter(|s| s.kind() != "complete").count(),
+        step_count,
         rework_targets: doc
             .steps
             .iter()
@@ -758,6 +843,7 @@ struct Ctx {
     prompt: Signal<String>,
     script_dialog: Signal<String>,
     env_dialog: Signal<Option<String>>,
+    reworks_dialog: Signal<bool>,
     renaming: Signal<String>,
     rename_text: Signal<String>,
     adding: Signal<String>,
@@ -827,6 +913,7 @@ pub(super) fn render(ui: Ui) -> AnyElement {
         prompt: signal(String::new()),
         script_dialog: signal(String::new()),
         env_dialog: signal(None),
+        reworks_dialog: signal(false),
         renaming: signal(String::new()),
         rename_text: signal(String::new()),
         adding: signal(String::new()),
@@ -898,6 +985,10 @@ pub(super) fn render(ui: Ui) -> AnyElement {
         .child(when(
             move || ctx.env_dialog.get().is_some(),
             move || env_editor_dialog(ctx),
+        ))
+        .child(when(
+            move || ctx.reworks_dialog.get(),
+            move || reworks_editor_dialog(ctx),
         ))
         .into_element()
 }
@@ -1082,21 +1173,16 @@ fn stage_canvas(ctx: Ctx) -> AnyElement {
                         crate::schedules::add_schedule_rule_to_file(ctx.ui, &sel);
                     },
                 ))
-                .right(when(
+                .right(compact_action(
                     move || {
-                        ctx.graph
-                            .with(|g| g.workflow_max_reworks.is_some_and(|n| n > 0))
+                        ctx.graph.with(|g| match g.workflow_max_reworks {
+                            Some(n) if n > 0 => format!("Max {n} reworks"),
+                            Some(0) => "Max 0 reworks".to_owned(),
+                            _ => "Reworks".to_owned(),
+                        })
                     },
-                    move || {
-                        compact_action(
-                            move || {
-                                let n = ctx.graph.with(|g| g.workflow_max_reworks.unwrap_or(0));
-                                format!("Max {n} reworks")
-                            },
-                            Variant::Quiet,
-                            move |_| ctx.env_dialog.set(Some(String::new())),
-                        )
-                    },
+                    Variant::Quiet,
+                    move |_| ctx.reworks_dialog.set(true),
                 ))
                 .right(compact_action(
                     move || {
@@ -1607,8 +1693,14 @@ fn step_card(ctx: Ctx, node: ReadSignal<StepModel>, lane_id: String) -> impl Int
         .child(when(
             move || node.with(|n| n.branch.is_some()),
             move || {
-                muted(move || node.with(|n| format!("{} ↓", n.branch.clone().unwrap_or_default())))
-                    .text_size(px(11.))
+                muted(move || {
+                    node.with(|n| match &n.branch {
+                        Some((lbl, true)) => format!("{lbl} ↺"),
+                        Some((lbl, false)) => format!("{lbl} ↓"),
+                        None => String::new(),
+                    })
+                })
+                .text_size(px(11.))
             },
         ))
         .child(card)
@@ -1917,7 +2009,8 @@ fn step_settings(ctx: Ctx, node: ReadSignal<StepModel>) -> AnyElement {
                             },
                         ),
                     )
-                }));
+                }))
+                .child(step_max_reworks_row(ctx, node, id.clone()));
         }
         "admit" => {
             let (slot_id, ready_id) = (id.clone(), id.clone());
@@ -2139,9 +2232,14 @@ fn step_settings(ctx: Ctx, node: ReadSignal<StepModel>) -> AnyElement {
             }));
         }
         "condition" => {
-            form = form.child(muted(move || {
-                node.with(|n| format!("When {} · branches are edited in YAML Source", n.condition))
-            }));
+            form = form
+                .child(step_max_reworks_row(ctx, node, id.clone()))
+                .child(muted(move || {
+                    node.with(|n| format!("When {} · edit branches in YAML", n.condition))
+                }));
+        }
+        "parallel" => {
+            form = form.child(parallel_settings(ui, ctx, node, id.clone()));
         }
         _ => {}
     }
@@ -2162,6 +2260,422 @@ fn step_settings(ctx: Ctx, node: ReadSignal<StepModel>) -> AnyElement {
             })),
     )
     .into_element()
+}
+
+fn step_max_reworks_row(
+    ctx: Ctx,
+    node: ReadSignal<StepModel>,
+    step_id: String,
+) -> impl IntoElement {
+    dynamic(move || {
+        let wf_default = ctx.graph.with(|g| g.workflow_max_reworks);
+        let current = node.with(|n| n.step_max_reworks);
+        let default_label = match wf_default {
+            Some(n) => format!("Default ({n})"),
+            None => "Default".to_owned(),
+        };
+        let mut values = vec![0u32, 1, 2, 3, 5];
+        if let Some(m) = current
+            && !values.contains(&m)
+        {
+            values.push(m);
+            values.sort_unstable();
+        }
+        let mut options = vec![(default_label, None)];
+        options.extend(values.into_iter().map(|m| (m.to_string(), Some(m))));
+        let sid = step_id.clone();
+        setting_row(
+            "Max reworks",
+            choice(
+                options,
+                move || node.with(|n| n.step_max_reworks),
+                move |val: Option<u32>| {
+                    let sid = sid.clone();
+                    ctx.edit(move |d| stages::set_step_max_reworks(d, &sid, val));
+                },
+            ),
+        )
+    })
+}
+
+fn sanitize_branch_id(name: &str, existing: &[String]) -> String {
+    let mut base: String = name
+        .to_ascii_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    base = base.trim_matches('-').to_owned();
+    if base.is_empty() {
+        base = "branch".to_owned();
+    }
+    if !existing.iter().any(|e| e == &base) {
+        return base;
+    }
+    for n in 2..=99 {
+        let cand = format!("{base}-{n}");
+        if !existing.iter().any(|e| e == &cand) {
+            return cand;
+        }
+    }
+    format!("{base}-x")
+}
+
+fn mutate_parallel_branches(ctx: Ctx, step_id: &str, f: impl FnOnce(&mut Vec<Value>) + 'static) {
+    let sid = step_id.to_owned();
+    ctx.edit(move |d| {
+        let Some(step) = d.steps.iter_mut().find(|s| s.id == sid) else {
+            anyhow::bail!("Unknown step {sid}");
+        };
+        let mut branches = step
+            .with
+            .get("branches")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        f(&mut branches);
+        let len = branches.len() as u32;
+        step.with.insert("branches".into(), Value::Array(branches));
+        if let Some(q) = step.with.get("min_quorum").and_then(Value::as_u64)
+            && q as u32 > len
+        {
+            if len == 0 {
+                step.with.remove("min_quorum");
+            } else {
+                step.with.insert("min_quorum".into(), json!(len));
+            }
+        }
+        Ok(())
+    });
+}
+
+fn parallel_settings(
+    ui: Ui,
+    ctx: Ctx,
+    node: ReadSignal<StepModel>,
+    step_id: String,
+) -> impl IntoElement {
+    let policy_id = step_id.clone();
+    let quorum_id = step_id.clone();
+    let fail_id = step_id.clone();
+    let add_id = step_id.clone();
+    let branches_step_id = step_id.clone();
+
+    let target_options = computed(move || {
+        let proj = ui.current_project();
+        let proj_id = proj.as_ref().map(|p| p.id.as_str());
+        let bots = ui
+            .bots
+            .get()
+            .into_iter()
+            .filter(|b| {
+                b.enabled
+                    && (b.scope != canban_types::BotScope::Project
+                        || proj_id.is_none()
+                        || b.scope_id.as_deref() == proj_id)
+            })
+            .map(|b| {
+                let mark = crate::runtimes::agent_icon(&b.acp_agent);
+                (b.id, b.slug, b.name, mark)
+            })
+            .collect::<Vec<_>>();
+        let runtimes = ui
+            .runtimes
+            .get()
+            .into_iter()
+            .filter(|prof| prof.enabled && !prof.is_identity())
+            .map(|prof| {
+                let (mark, _, _) = crate::runtimes::effective_provider(&prof, proj.as_ref());
+                let title = prof
+                    .name
+                    .clone()
+                    .filter(|n| !n.trim().is_empty())
+                    .unwrap_or_else(|| crate::sessions::runtime_display_label(&prof.id));
+                (prof.id, title, mark)
+            })
+            .collect::<Vec<_>>();
+        (bots, runtimes)
+    });
+
+    view()
+        .gap_2()
+        .child(setting_row(
+            "On branch failure",
+            choice(
+                vec![
+                    ("Allow partial".to_owned(), "allow_partial".to_owned()),
+                    ("Fail fast".to_owned(), "fail_fast".to_owned()),
+                ],
+                move || node.with(|n| n.parallel_failure_policy.clone()),
+                move |policy: String| {
+                    ctx.set_with(
+                        &policy_id,
+                        "failure_policy",
+                        (policy != "allow_partial").then(|| json!(policy)),
+                    );
+                },
+            ),
+        ))
+        .child(dynamic(move || {
+            let count = node.with(|n| n.parallel_branches.len()).max(1) as u32;
+            let mut options = vec![("All".to_owned(), None)];
+            for q in 1..=count {
+                options.push((q.to_string(), Some(q)));
+            }
+            let qid = quorum_id.clone();
+            setting_row(
+                "Min quorum",
+                choice(
+                    options,
+                    move || node.with(|n| n.parallel_min_quorum),
+                    move |q: Option<u32>| {
+                        ctx.set_with(&qid, "min_quorum", q.map(|v| json!(v)));
+                    },
+                ),
+            )
+        }))
+        .child(dynamic(move || {
+            let targets = ctx.graph.with(|g| g.rework_targets.clone());
+            let mut options = vec![("Pause for human".to_owned(), String::new())];
+            options.extend(targets.into_iter().map(|(tid, title)| (title, tid)));
+            let fid = fail_id.clone();
+            setting_row(
+                "On failure →",
+                choice(
+                    options,
+                    move || node.with(|n| n.on_failure.clone()),
+                    move |t: String| {
+                        let fid = fid.clone();
+                        ctx.edit(move |d| {
+                            stages::set_on_failure(d, &fid, Some(t).filter(|t| !t.is_empty()))
+                        });
+                    },
+                ),
+            )
+        }))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .pt_1()
+                .border_t_1()
+                .border_color(BORDER_SUBTLE)
+                .child(
+                    muted(move || {
+                        format!("Branches ({})", node.with(|n| n.parallel_branches.len()))
+                    })
+                    .text_size(px(12.)),
+                )
+                .child(
+                    compact_action("+ Add branch", Variant::Secondary, move |_| {
+                        mutate_parallel_branches(ctx, &add_id, move |branches| {
+                            if branches.len() >= canban_types::MAX_PARALLEL_BRANCHES {
+                                return;
+                            }
+                            let existing: Vec<String> = branches
+                                .iter()
+                                .filter_map(|b| b["id"].as_str().map(str::to_owned))
+                                .collect();
+                            let num = branches.len() + 1;
+                            let name = format!("Reviewer {num}");
+                            let id = sanitize_branch_id(&name, &existing);
+                            branches.push(json!({
+                                "id": id,
+                                "name": name,
+                                "instruction": "Review for correctness, edge cases, and regressions."
+                            }));
+                        });
+                    })
+                    .disabled(move || {
+                        node.with(|n| {
+                            n.parallel_branches.len() >= canban_types::MAX_PARALLEL_BRANCHES
+                        })
+                    }),
+                ),
+        )
+        .child({
+            let branch_ids = computed(move || {
+                node.with(|n| {
+                    n.parallel_branches
+                        .iter()
+                        .map(|b| b.id.clone())
+                        .collect::<Vec<_>>()
+                })
+            });
+            dynamic(move || {
+                let ids = branch_ids.get();
+                let branches = node.with_untracked(|n| n.parallel_branches.clone());
+                let (bots, runtimes) = target_options.get();
+                let total = ids.len();
+                let mut list = view().gap_2();
+                for (idx, branch_id) in ids.into_iter().enumerate() {
+                    let branch = branches.get(idx).cloned().unwrap_or(ParallelBranchModel {
+                        id: branch_id.clone(),
+                        name: branch_id.clone(),
+                        bot: None,
+                        runtime: None,
+                        instruction: String::new(),
+                    });
+                    let sid_name = branches_step_id.clone();
+                    let sid_focus = branches_step_id.clone();
+                    let sid_rm = branches_step_id.clone();
+                    let name_val = signal(branch.name.clone());
+                    let name_mounted = stored(false);
+                    effect(move || {
+                        let v = name_val.get();
+                        if !name_mounted.replace(true) {
+                            return;
+                        }
+                        let sid = sid_name.clone();
+                        mutate_parallel_branches(ctx, &sid, move |list| {
+                            if let Some(obj) = list.get_mut(idx).and_then(Value::as_object_mut) {
+                                let trimmed = v.trim();
+                                if trimmed.is_empty() {
+                                    obj.remove("name");
+                                } else {
+                                    obj.insert("name".into(), json!(trimmed));
+                                }
+                            }
+                        });
+                    });
+
+                    let focus_val = signal(branch.instruction.clone());
+                    let focus_mounted = stored(false);
+                    effect(move || {
+                        let v = focus_val.get();
+                        if !focus_mounted.replace(true) {
+                            return;
+                        }
+                        let sid = sid_focus.clone();
+                        mutate_parallel_branches(ctx, &sid, move |list| {
+                            if let Some(obj) = list.get_mut(idx).and_then(Value::as_object_mut) {
+                                obj.insert("instruction".into(), json!(v));
+                            }
+                        });
+                    });
+
+                    let mut seg = view().flex_row().flex_wrap().gap_1();
+                    let sid_def = branches_step_id.clone();
+                    seg = seg.child(compact_segment(
+                        "Default",
+                        Some(Icon::Agent),
+                        move || {
+                            node.with(|n| {
+                                n.parallel_branches
+                                    .get(idx)
+                                    .is_some_and(|b| b.bot.is_none() && b.runtime.is_none())
+                            })
+                        },
+                        move |_| {
+                            mutate_parallel_branches(ctx, &sid_def, move |list| {
+                                if let Some(obj) = list.get_mut(idx).and_then(Value::as_object_mut)
+                                {
+                                    obj.remove("bot");
+                                    obj.remove("runtime");
+                                }
+                            });
+                        },
+                    ));
+                    for (bot_id, bot_slug, bot_name, mark) in &bots {
+                        let sid_b = branches_step_id.clone();
+                        let chosen_slug = bot_slug.clone();
+                        let match_slug = bot_slug.clone();
+                        let match_id = bot_id.clone();
+                        seg = seg.child(compact_segment(
+                            format!("{bot_name} (@{bot_slug})"),
+                            Some(*mark),
+                            move || {
+                                node.with(|n| {
+                                    n.parallel_branches.get(idx).is_some_and(|b| {
+                                        b.bot.as_deref() == Some(match_slug.as_str())
+                                            || b.bot.as_deref() == Some(match_id.as_str())
+                                    })
+                                })
+                            },
+                            move |_| {
+                                let val = chosen_slug.clone();
+                                mutate_parallel_branches(ctx, &sid_b, move |list| {
+                                    if let Some(obj) =
+                                        list.get_mut(idx).and_then(Value::as_object_mut)
+                                    {
+                                        obj.remove("runtime");
+                                        obj.insert("bot".into(), json!(val));
+                                    }
+                                });
+                            },
+                        ));
+                    }
+                    for (rt_id, rt_title, mark) in &runtimes {
+                        let sid_r = branches_step_id.clone();
+                        let chosen_rt = rt_id.clone();
+                        let match_rt = rt_id.clone();
+                        seg = seg.child(compact_segment(
+                            rt_title.clone(),
+                            Some(*mark),
+                            move || {
+                                node.with(|n| {
+                                    n.parallel_branches.get(idx).is_some_and(|b| {
+                                        b.bot.is_none()
+                                            && b.runtime.as_deref() == Some(match_rt.as_str())
+                                    })
+                                })
+                            },
+                            move |_| {
+                                let val = chosen_rt.clone();
+                                mutate_parallel_branches(ctx, &sid_r, move |list| {
+                                    if let Some(obj) =
+                                        list.get_mut(idx).and_then(Value::as_object_mut)
+                                    {
+                                        obj.remove("bot");
+                                        obj.insert("runtime".into(), json!(val));
+                                    }
+                                });
+                            },
+                        ));
+                    }
+
+                    let mut head_row = view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(field(name_val, "Branch name").flex_1().min_w(px(100.)));
+                    if total > 1 {
+                        head_row = head_row.child(compact_action(
+                            "Remove",
+                            Variant::Quiet,
+                            move |_| {
+                                mutate_parallel_branches(ctx, &sid_rm, move |list| {
+                                    if idx < list.len() && list.len() > 1 {
+                                        list.remove(idx);
+                                    }
+                                });
+                            },
+                        ));
+                    }
+
+                    let mut branch_block = view().gap_1p5();
+                    if idx > 0 {
+                        branch_block = branch_block
+                            .pt_2()
+                            .border_t_1()
+                            .border_color(BORDER_SUBTLE);
+                    }
+                    branch_block = branch_block
+                        .child(head_row)
+                        .child(seg)
+                        .child(field(focus_val, "Review focus").w_full());
+                    list = list.child(branch_block);
+                }
+                list
+            })
+        })
 }
 
 fn target_picker(
@@ -2623,6 +3137,57 @@ fn env_editor_dialog(ctx: Ctx) -> impl IntoElement {
     .into_element()
 }
 
+fn reworks_editor_dialog(ctx: Ctx) -> impl IntoElement {
+    let close = move || ctx.reworks_dialog.set(false);
+    super::workflow_dialog(
+        view()
+            .gap_3()
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(icon(Icon::Refresh))
+                    .child(heading("Max reworks"))
+                    .child(view().flex_1())
+                    .child(chrome_button(
+                        Icon::Close,
+                        "Close max reworks editor",
+                        move |_| close(),
+                    )),
+            )
+            .child(dynamic(move || {
+                let current = ctx.graph.with(|g| g.workflow_max_reworks);
+                let mut values = vec![0u32, 1, 2, 3, 5, 8];
+                if let Some(m) = current
+                    && !values.contains(&m)
+                {
+                    values.push(m);
+                    values.sort_unstable();
+                }
+                let mut options = vec![("Off".to_owned(), None)];
+                options.extend(values.into_iter().map(|m| (m.to_string(), Some(m))));
+                setting_row(
+                    "Workflow default",
+                    choice(
+                        options,
+                        move || ctx.graph.with(|g| g.workflow_max_reworks),
+                        move |val: Option<u32>| {
+                            ctx.edit(move |d| stages::set_workflow_max_reworks(d, val));
+                        },
+                    ),
+                )
+            }))
+            .child(view().flex_row().justify_end().gap_2().child(action(
+                "Done",
+                Variant::Primary,
+                move |_| close(),
+            ))),
+        close,
+    )
+    .into_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2650,10 +3215,13 @@ mod tests {
         let review: Vec<_> = g.lanes[2].nodes.iter().map(|n| n.uses.as_str()).collect();
         assert_eq!(review, ["condition", "approval", "deliver"]);
         assert_eq!(
-            g.lanes[2].nodes[1].branch.as_deref(),
-            Some("If External PR check")
+            g.lanes[2].nodes[1].branch,
+            Some(("If External PR check".to_owned(), false))
         );
-        assert_eq!(g.lanes[2].nodes[2].branch.as_deref(), Some("Otherwise"));
+        assert_eq!(
+            g.lanes[2].nodes[2].branch,
+            Some(("Otherwise".to_owned(), false))
+        );
         assert!(g.lanes[2].last);
     }
 

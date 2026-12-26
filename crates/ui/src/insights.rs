@@ -79,7 +79,7 @@ pub struct State {
     pub agent_group: Signal<AgentGroup>,
     pub token_usage_group: Signal<TokenUsageGroup>,
     pub effort_group: Signal<EffortGroup>,
-    pub diagnostics_open: Signal<bool>,
+    pub diagnostics_open: Signal<Option<bool>>,
     pub trend_days: Signal<i64>,
     pub exclude_initial_sync: Signal<bool>,
     pub timeline_full_24h: Signal<bool>,
@@ -126,7 +126,7 @@ impl State {
             agent_group: signal(AgentGroup::RuntimeConfig),
             token_usage_group: signal(TokenUsageGroup::Model),
             effort_group: signal(EffortGroup::Project),
-            diagnostics_open: signal(false),
+            diagnostics_open: signal(None),
             trend_days: signal(14),
             exclude_initial_sync: signal(true),
             timeline_full_24h: signal(false),
@@ -1283,7 +1283,10 @@ pub fn intent(ui: Ui, operation: &str) {
         "effort-group-project" => ui.insights.effort_group.set(EffortGroup::Project),
         "effort-group-model" => ui.insights.effort_group.set(EffortGroup::Model),
         "effort-group-runtime" => ui.insights.effort_group.set(EffortGroup::Runtime),
-        "toggle-diagnostics" => ui.insights.diagnostics_open.update(|v| *v = !*v),
+        "toggle-diagnostics" => ui
+            .insights
+            .diagnostics_open
+            .update(|v| *v = Some(!v.unwrap_or(false))),
         "sort-time" => ui.insights.project_sort.set(ProjectSort::Time),
         "sort-leverage" => ui.insights.project_sort.set(ProjectSort::Leverage),
         "sort-created" => ui.insights.project_sort.set(ProjectSort::Created),
@@ -3465,8 +3468,9 @@ fn render_token_usage_chart(buckets: &[TokenUsageBucket]) -> View {
 
 fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
     let group = ui.insights.token_usage_group.get();
-    let diag_open = ui.insights.diagnostics_open.get();
     let tu = &dash.token_usage;
+    let auto_open_diag = tu.warm_cache_drop_pp().is_some_and(|pp| pp >= 15);
+    let diag_open = ui.insights.diagnostics_open.get().unwrap_or(auto_open_diag);
     let totals = tu.totals.usage();
     let total_in = totals.total_input_tokens();
 
@@ -3813,7 +3817,7 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
             .justify_between()
             .gap_2()
             .hover(|s| s.bg(CARD_HOVER))
-            .on_press(move |_: &()| intent(ui, "toggle-diagnostics"))
+            .on_press(move |_: &()| ui.insights.diagnostics_open.set(Some(!diag_open)))
             .child(
                 text(if diag_open {
                     "▾ Cache Diagnostics"
@@ -3989,6 +3993,18 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                                                 MUTED
                                             }),
                                     ),
+                            )
+                            .child(
+                                view()
+                                    .w(px(14.))
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .justify_end()
+                                    .children(b.navigable.then(|| {
+                                        text("↗")
+                                            .text_size(px(11.))
+                                            .text_color(MUTED)
+                                    })),
                             );
 
                         if b.navigable {

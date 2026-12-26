@@ -22,9 +22,11 @@ pub(crate) enum ProofState {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScriptProof {
+    pub run_id: String,
     pub step_id: String,
     pub label: String,
     pub state: ProofState,
+    pub can_replay: bool,
     pub exit_code: Option<i64>,
     pub timed_out: bool,
     pub duration_ms: Option<u64>,
@@ -63,11 +65,17 @@ pub(crate) fn extract_script_proofs(runs: &[WorkflowRun], card_id: &str) -> Vec<
                 .strip_prefix("script:")
                 .unwrap_or(step_id)
                 .to_owned();
+            let can_replay = matches!(
+                run.state.as_str(),
+                "failed" | "blocked" | "waiting_approval" | "stale" | "cancelled"
+            );
             if run.state == "waiting_script" && run.step.as_deref() == Some(step_id.as_str()) {
                 let proof = ScriptProof {
+                    run_id: run.id.clone(),
                     step_id: step_id.clone(),
                     label: short,
                     state: ProofState::Running,
+                    can_replay: false,
                     exit_code: None,
                     timed_out: false,
                     duration_ms: None,
@@ -111,6 +119,7 @@ pub(crate) fn extract_script_proofs(runs: &[WorkflowRun], card_id: &str) -> Vec<
                 outputs.push((k.clone(), val_str));
             }
             let proof = ScriptProof {
+                run_id: run.id.clone(),
                 step_id: step_id.clone(),
                 label: short,
                 state: if passed {
@@ -118,6 +127,7 @@ pub(crate) fn extract_script_proofs(runs: &[WorkflowRun], card_id: &str) -> Vec<
                 } else {
                     ProofState::Failed
                 },
+                can_replay,
                 exit_code,
                 timed_out,
                 duration_ms,
@@ -149,6 +159,7 @@ struct ProofStripModel {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LogFetchState {
     Idle,
+    Unavailable,
     Loading(String),
     Ready {
         path: String,
@@ -168,6 +179,8 @@ pub(super) fn render(
     let passing_expanded = signal(false);
     let log_state: Signal<LogFetchState> = signal(LogFetchState::Idle);
     let fetch_epoch = stored(0u64);
+    let last_loaded_key: Stored<Option<(String, String, Option<String>)>> = stored(None);
+    let replay_confirm_step: Signal<Option<String>> = signal(None);
 
     let model = computed(move || {
         let card = ui.current_card()?;
@@ -255,6 +268,35 @@ pub(super) fn render(
         });
     };
 
+    effect(move || {
+        let active = disclosure.active();
+        let m = model.get();
+        let next_key = match (active, m) {
+            (Some(super::TaskDisclosureKey::ProofScript(sid)), Some(m)) => m
+                .scripts
+                .iter()
+                .find(|p| p.step_id == sid)
+                .map(|p| (m.card_id.clone(), p.step_id.clone(), p.log_path.clone())),
+            _ => None,
+        };
+        if last_loaded_key.get() == next_key {
+            return;
+        }
+        last_loaded_key.replace(next_key.clone());
+        replay_confirm_step.set(None);
+        match next_key {
+            Some((cid, _, Some(lp))) => load_log(cid, lp),
+            Some((_, _, None)) => {
+                fetch_epoch.with(|n| *n += 1);
+                log_state.set(LogFetchState::Unavailable);
+            }
+            None => {
+                fetch_epoch.with(|n| *n += 1);
+                log_state.set(LogFetchState::Idle);
+            }
+        }
+    });
+
     dynamic(move || {
         let Some(m) = model.get() else {
             return view().into_element();
@@ -282,7 +324,7 @@ pub(super) fn render(
             .items_center()
             .gap_1p5();
 
-        let render_pill = |proof: ScriptProof, card_id: String| -> AnyElement {
+        let render_pill = |proof: ScriptProof| -> AnyElement {
             let is_selected = active_step.as_deref() == Some(proof.step_id.as_str());
             let (glyph, tone_color) = match proof.state {
                 ProofState::Failed => ("×", DANGER),
@@ -305,8 +347,6 @@ pub(super) fn render(
             }
             let text_str = label_parts.join(" · ");
             let sid = proof.step_id.clone();
-            let log_path = proof.log_path.clone();
-            let cid = card_id;
 
             press_target()
                 .h(px(24.))
@@ -321,11 +361,7 @@ pub(super) fn render(
                 .accessibility_label(format!("Inspect {}", proof.label))
                 .on_press(move || {
                     let key = super::TaskDisclosureKey::ProofScript(sid.clone());
-                    let opening = !disclosure.is_open(&key);
                     disclosure.toggle(key);
-                    if opening && let Some(ref lp) = log_path {
-                        load_log(cid.clone(), lp.clone());
-                    }
                 })
                 .child(
                     text(glyph)
@@ -348,7 +384,7 @@ pub(super) fn render(
         };
 
         for p in urgent {
-            strip_row = strip_row.child(render_pill(p, m.card_id.clone()));
+            strip_row = strip_row.child(render_pill(p));
         }
         if collapse_passing {
             let count = passing.len();
@@ -381,7 +417,7 @@ pub(super) fn render(
             );
         } else {
             for p in passing {
-                strip_row = strip_row.child(render_pill(p, m.card_id.clone()));
+                strip_row = strip_row.child(render_pill(p));
             }
         }
 
@@ -461,6 +497,11 @@ pub(super) fn render(
                         .py_2()
                         .child(muted("Loading…").text_size(px(11.5)))
                         .into_element(),
+                    LogFetchState::Unavailable => view()
+                        .px_2p5()
+                        .py_2()
+                        .child(muted("No log output available").text_size(px(11.5)))
+                        .into_element(),
                     LogFetchState::Ready { body, .. } => scroll()
                         .w_full()
                         .max_h(px(220.))
@@ -500,29 +541,90 @@ pub(super) fn render(
                         .into_element(),
                 };
 
+                let pending_action = move || {
+                    ui.is_method_pending("workflow.replay")
+                        || ui.is_method_pending("workflow.decide")
+                        || ui.is_method_pending("workflow.stop")
+                };
+                let confirming = proof.can_replay
+                    && replay_confirm_step.get().as_deref() == Some(proof.step_id.as_str());
+
                 let mut drawer_el = disclosure_drawer(meta_title)
                     .title_tone(if proof.state == ProofState::Failed {
                         Tone::Danger
                     } else {
                         Tone::Neutral
                     })
-                    .action(copy_icon_button(
-                        "Copy log tail",
-                        "Copy log tail",
-                        22.0,
-                        12.0,
-                        INSET,
-                        Placement::Top,
-                        move || {
-                            if !copy_body.is_empty() {
-                                copy_text(ui, copy_body.clone());
-                            }
-                        },
-                    ))
-                    .on_close(move |_| disclosure.close())
+                    .on_close(move |_| {
+                        replay_confirm_step.set(None);
+                        disclosure.close();
+                    })
                     .body_bg(CODE_BG)
-                    .body_flush()
-                    .child(body_el);
+                    .body_flush();
+                if proof.can_replay && !confirming {
+                    let r_sid = proof.step_id.clone();
+                    drawer_el = drawer_el.action(
+                        compact_action(
+                            move || {
+                                if ui.is_method_pending("workflow.replay") {
+                                    "Replaying…"
+                                } else {
+                                    "Replay"
+                                }
+                            },
+                            Variant::Quiet,
+                            move |_| replay_confirm_step.set(Some(r_sid.clone())),
+                        )
+                        .disabled(pending_action),
+                    );
+                }
+                drawer_el = drawer_el.action(copy_icon_button(
+                    "Copy log tail",
+                    "Copy log tail",
+                    22.0,
+                    12.0,
+                    INSET,
+                    Placement::Top,
+                    move || {
+                        if !copy_body.is_empty() {
+                            copy_text(ui, copy_body.clone());
+                        }
+                    },
+                ));
+                if confirming {
+                    let c_rid = proof.run_id.clone();
+                    let c_sid = proof.step_id.clone();
+                    drawer_el = drawer_el.child(
+                        view()
+                            .w_full()
+                            .px_2p5()
+                            .py_2()
+                            .bg(SURFACE)
+                            .border_b_1()
+                            .border_color(BORDER_SUBTLE)
+                            .child(inline_confirm(
+                                format!("Replay {}?", proof.label),
+                                "Confirm replay",
+                                Tone::Attention,
+                                move |_| {
+                                    replay_confirm_step.set(None);
+                                    if let Some(card) = ui.current_card() {
+                                        dispatch(
+                                            ui,
+                                            "workflow.replay",
+                                            json!({
+                                                "run_id": c_rid,
+                                                "step_id": c_sid,
+                                                "revision": card.revision,
+                                            }),
+                                        );
+                                    }
+                                },
+                                move |_| replay_confirm_step.set(None),
+                            )),
+                    );
+                }
+                drawer_el = drawer_el.child(body_el);
                 for (k, v) in outputs.into_iter().take(4) {
                     drawer_el = drawer_el.header_meta(
                         text(format!("{k}={v}"))

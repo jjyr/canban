@@ -457,9 +457,6 @@ pub(super) fn render(
                                 && (run.error.is_some() || active_agent_retryable)));
                     let mut stepper = view().flex_row().flex_wrap().items_center().gap_1();
                     for (idx, step_id) in steps.iter().enumerate() {
-                        if idx > 0 {
-                            stepper = stepper.child(muted("→"));
-                        }
                         let step = &run.definition.steps[step_id];
                         let is_current = run.step.as_ref() == Some(step_id) && run.active();
                         let is_done = !is_current
@@ -604,42 +601,57 @@ pub(super) fn render(
                             status(format!("{marker} {badge_label}"), tone).into_element()
                         };
 
-                        if is_done || is_current {
+                        let chip_item: AnyElement = if is_done || is_current {
                             let click_run_id = run.id.clone();
                             let click_step_id = step_id.clone();
                             let is_script_click = matches!(step, WorkflowStep::Script { .. });
+                            press_target()
+                                .rounded(px(RADIUS_SM))
+                                .hover(|s| s.bg(SELECTED))
+                                .on_press(move || {
+                                    if is_script_click {
+                                        disclosure.toggle(
+                                            super::TaskDisclosureKey::ProofScript(
+                                                click_step_id.clone(),
+                                            ),
+                                        );
+                                    } else {
+                                        disclosure.toggle(
+                                            super::TaskDisclosureKey::WorkflowStep {
+                                                run_id: click_run_id.clone(),
+                                                step_id: click_step_id.clone(),
+                                            },
+                                        );
+                                    }
+                                })
+                                .child(chip_el)
+                                .into_element()
+                        } else {
+                            chip_el
+                        };
+                        if idx > 0 {
                             stepper = stepper.child(
-                                press_target()
-                                    .rounded(px(RADIUS_SM))
-                                    .hover(|s| s.bg(SELECTED))
-                                    .on_press(move || {
-                                        if is_script_click {
-                                            disclosure.toggle(
-                                                super::TaskDisclosureKey::ProofScript(
-                                                    click_step_id.clone(),
-                                                ),
-                                            );
-                                        } else {
-                                            disclosure.toggle(
-                                                super::TaskDisclosureKey::WorkflowStep {
-                                                    run_id: click_run_id.clone(),
-                                                    step_id: click_step_id.clone(),
-                                                },
-                                            );
-                                        }
-                                    })
-                                    .child(chip_el),
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(muted("→"))
+                                    .child(chip_item),
                             );
                         } else {
-                            stepper = stepper.child(chip_el);
+                            stepper = stepper.child(chip_item);
                         }
                     }
 
                     let pending_action = move || {
                         ui.is_method_pending("workflow.decide")
                             || ui.is_method_pending("workflow.deliver")
+                            || ui.is_method_pending("workflow.replay")
+                            || ui.is_method_pending("workflow.stop")
                             || ui.is_method_pending("card.hold_auto_merge")
                     };
+                    let has_circuit_breaker =
+                        run.state == "waiting_approval" && run.circuit_breaker().is_some();
 
                     let mut actions = view()
                 .flex_row()
@@ -674,7 +686,9 @@ pub(super) fn render(
                                 .disabled(pending_action),
                             );
                         }
-                        if run.state == "waiting_approval" || run.state == "stale" {
+                        if (run.state == "waiting_approval" && !has_circuit_breaker)
+                            || run.state == "stale"
+                        {
                             if run.state == "waiting_approval" {
                                 let id = run.id.clone();
                                 let visit = run.visit;
@@ -1102,52 +1116,59 @@ pub(super) fn render(
                             );
                         }
                         let mut gate_actions = view().flex_row().items_center().gap_2();
-                        gate_actions = gate_actions.child(compact_action(
-                            "Rework +1",
-                            Variant::Primary,
-                            move |_| {
-                                if let Some(card) = ui.current_card() {
-                                    let note = rework_text.get_untracked();
-                                    rework_open.set(false);
-                                    rework_text.set(String::new());
-                                    dispatch(
-                                        ui,
-                                        "workflow.decide",
-                                        json!({
-                                            "run_id": breaker_run_id,
-                                            "visit": breaker_visit,
-                                            "revision": card.revision,
-                                            "decision": "rework",
-                                            "grant_reworks": 1,
-                                            "feedback": note,
-                                        }),
-                                    );
-                                }
-                            },
-                        ));
-                        gate_actions = gate_actions.child(compact_action(
-                            "Approve",
-                            Variant::Secondary,
-                            move |_| {
-                                if let Some(card) = ui.current_card() {
-                                    dispatch(
-                                        ui,
-                                        "workflow.decide",
-                                        json!({
-                                            "run_id": approve_run_id,
-                                            "visit": breaker_visit,
-                                            "revision": card.revision,
-                                            "decision": "approve",
-                                        }),
-                                    );
-                                }
-                            },
-                        ));
-                        gate_actions = gate_actions.child(compact_action(
-                            "···",
-                            Variant::Quiet,
-                            move |_| breaker_menu_open.update(|v| *v = !*v),
-                        ));
+                        gate_actions = gate_actions.child(
+                            compact_action(
+                                "Rework +1",
+                                Variant::Primary,
+                                move |_| {
+                                    if let Some(card) = ui.current_card() {
+                                        let note = rework_text.get_untracked();
+                                        rework_open.set(false);
+                                        rework_text.set(String::new());
+                                        dispatch(
+                                            ui,
+                                            "workflow.decide",
+                                            json!({
+                                                "run_id": breaker_run_id,
+                                                "visit": breaker_visit,
+                                                "revision": card.revision,
+                                                "decision": "rework",
+                                                "grant_reworks": 1,
+                                                "feedback": note,
+                                            }),
+                                        );
+                                    }
+                                },
+                            )
+                            .disabled(pending_action),
+                        );
+                        gate_actions = gate_actions.child(
+                            compact_action(
+                                "Approve",
+                                Variant::Secondary,
+                                move |_| {
+                                    if let Some(card) = ui.current_card() {
+                                        dispatch(
+                                            ui,
+                                            "workflow.decide",
+                                            json!({
+                                                "run_id": approve_run_id,
+                                                "visit": breaker_visit,
+                                                "revision": card.revision,
+                                                "decision": "approve",
+                                            }),
+                                        );
+                                    }
+                                },
+                            )
+                            .disabled(pending_action),
+                        );
+                        gate_actions = gate_actions.child(
+                            compact_action("···", Variant::Quiet, move |_| {
+                                breaker_menu_open.update(|v| *v = !*v)
+                            })
+                            .disabled(pending_action),
+                        );
                         let breaker_bar = view()
                             .pl_2()
                             .py_1()
@@ -1164,26 +1185,38 @@ pub(super) fn render(
                                         .flex_row()
                                         .items_center()
                                         .gap_2()
-                                        .child(compact_action(
-                                            "With note…",
-                                            Variant::Quiet,
-                                            move |_| {
-                                                breaker_menu_open.set(false);
-                                                rework_open.set(true);
-                                            },
-                                        ))
-                                        .child(compact_action(
-                                            "Stop",
-                                            Variant::Quiet,
-                                            move |_| {
-                                                breaker_menu_open.set(false);
-                                                dispatch(
-                                                    ui,
-                                                    "workflow.stop",
-                                                    json!({"run_id": srid}),
-                                                );
-                                            },
-                                        ))
+                                        .child(
+                                            compact_action(
+                                                "With note…",
+                                                Variant::Quiet,
+                                                move |_| {
+                                                    breaker_menu_open.set(false);
+                                                    rework_open.set(true);
+                                                },
+                                            )
+                                            .disabled(pending_action),
+                                        )
+                                        .child(
+                                            compact_action(
+                                                move || {
+                                                    if ui.is_method_pending("workflow.stop") {
+                                                        "Stopping…"
+                                                    } else {
+                                                        "Stop"
+                                                    }
+                                                },
+                                                Variant::Quiet,
+                                                move |_| {
+                                                    breaker_menu_open.set(false);
+                                                    dispatch(
+                                                        ui,
+                                                        "workflow.stop",
+                                                        json!({"run_id": srid}),
+                                                    );
+                                                },
+                                            )
+                                            .disabled(pending_action),
+                                        )
                                 },
                             ));
                         body = body.child(breaker_bar);
@@ -1248,26 +1281,35 @@ pub(super) fn render(
                         if can_replay && !confirming {
                             let r_rid = drawer_run.id.clone();
                             let r_sid = open_sid.clone();
-                            drawer = drawer.action(compact_action(
-                                "Replay",
-                                Variant::Quiet,
-                                move |_| {
-                                    if needs_confirm {
-                                        replay_confirm_step
-                                            .set(Some((r_rid.clone(), r_sid.clone())));
-                                    } else if let Some(card) = ui.current_card() {
-                                        dispatch(
-                                            ui,
-                                            "workflow.replay",
-                                            json!({
-                                                "run_id": r_rid,
-                                                "step_id": r_sid,
-                                                "revision": card.revision,
-                                            }),
-                                        );
-                                    }
-                                },
-                            ));
+                            drawer = drawer.action(
+                                compact_action(
+                                    move || {
+                                        if ui.is_method_pending("workflow.replay") {
+                                            "Replaying…"
+                                        } else {
+                                            "Replay"
+                                        }
+                                    },
+                                    Variant::Quiet,
+                                    move |_| {
+                                        if needs_confirm {
+                                            replay_confirm_step
+                                                .set(Some((r_rid.clone(), r_sid.clone())));
+                                        } else if let Some(card) = ui.current_card() {
+                                            dispatch(
+                                                ui,
+                                                "workflow.replay",
+                                                json!({
+                                                    "run_id": r_rid,
+                                                    "step_id": r_sid,
+                                                    "revision": card.revision,
+                                                }),
+                                            );
+                                        }
+                                    },
+                                )
+                                .disabled(pending_action),
+                            );
                         }
                         if confirming {
                             let c_rid = drawer_run.id.clone();
