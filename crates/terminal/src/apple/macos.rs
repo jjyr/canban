@@ -571,26 +571,23 @@ extern "C" fn cb_snapshot(
     host.wake.ack();
 
     if geom.cols >= 2 && geom.rows >= 1 {
-        let cw_milli = if geom.cell_width_milli > 0 {
-            geom.cell_width_milli
-        } else {
-            geom.cell_width.max(1) * 1000
-        };
-        let ch_milli = if geom.cell_height_milli > 0 {
-            geom.cell_height_milli
-        } else {
-            geom.cell_height.max(1) * 1000
-        };
-        input::apply_resize_with_cell_milli(
+        input::apply_resize(
             &host.state,
             &host.size_cv,
             host.input.as_ref(),
-            geom.cols,
-            geom.rows,
-            geom.cell_width,
-            geom.cell_height,
-            (cw_milli, ch_milli),
-            (geom.pad_left, geom.pad_right, geom.pad_top, geom.pad_bottom),
+            input::ResizeGeometry::new(
+                geom.cols,
+                geom.rows,
+                geom.cell_width,
+                geom.cell_height,
+                input::ViewportPadding::new(
+                    geom.pad_left,
+                    geom.pad_right,
+                    geom.pad_top,
+                    geom.pad_bottom,
+                ),
+            )
+            .with_cell_milli(geom.cell_width_milli, geom.cell_height_milli),
         );
     }
     let mut state = host.state.lock().unwrap();
@@ -744,12 +741,14 @@ extern "C" fn cb_wheel(
         &host.state,
         host.input.as_ref(),
         host.read_only,
-        delta_rows as isize,
-        delta_cols as isize,
-        x_px,
-        y_px,
-        mods,
-        alt_override,
+        input::WheelInput {
+            delta_rows: delta_rows as isize,
+            delta_cols: delta_cols as isize,
+            x_px,
+            y_px,
+            mods,
+            alt_override,
+        },
     );
 }
 
@@ -757,16 +756,36 @@ extern "C" fn cb_select(host_ptr: *mut c_void, ev: CbSelectEvent) -> i8 {
     let host = unsafe { &mut *(host_ptr as *mut Host) };
     let mut state = host.state.lock().unwrap();
     state.clear_attach_settle();
-    input::apply_select(
-        &mut state.model,
-        ev.kind,
-        ev.x_px,
-        ev.y_px,
-        ev.time_ns,
-        ev.repeat_interval_ns,
-        ev.shift_extend != 0,
-        ev.rectangle != 0,
-    )
+    let Some(gesture) = (match ev.kind {
+        0 => Some(input::SelectGesture::Press {
+            x_px: ev.x_px,
+            y_px: ev.y_px,
+            time_ns: ev.time_ns,
+            repeat_interval_ns: ev.repeat_interval_ns,
+            shift_extend: ev.shift_extend != 0,
+            rectangle: ev.rectangle != 0,
+        }),
+        1 => Some(input::SelectGesture::Drag {
+            x_px: ev.x_px,
+            y_px: ev.y_px,
+            rectangle: ev.rectangle != 0,
+        }),
+        2 => Some(input::SelectGesture::Release {
+            x_px: ev.x_px,
+            y_px: ev.y_px,
+        }),
+        3 => Some(input::SelectGesture::AutoscrollTick {
+            x_px: ev.x_px,
+            y_px: ev.y_px,
+            rectangle: ev.rectangle != 0,
+        }),
+        4 => Some(input::SelectGesture::SelectAll),
+        5 => Some(input::SelectGesture::Clear),
+        _ => None,
+    }) else {
+        return 0;
+    };
+    input::apply_select(&mut state.model, gesture)
 }
 
 extern "C" fn cb_copy_text(host_ptr: *mut c_void, out_len: *mut usize) -> *const u8 {

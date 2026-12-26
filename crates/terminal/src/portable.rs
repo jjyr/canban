@@ -480,11 +480,13 @@ impl ControllerSlot {
             &self.state,
             &self.size_cv,
             self.input.as_ref(),
-            size.cols,
-            size.rows,
-            cw,
-            ch,
-            (6, 6, 6, 6),
+            input::ResizeGeometry::new(
+                size.cols,
+                size.rows,
+                cw,
+                ch,
+                input::ViewportPadding::uniform(6),
+            ),
         );
     }
 
@@ -645,22 +647,7 @@ impl TerminalEmulator for SharedSessionEmulator {
     }
 
     fn resize(&mut self, size: TerminalSize) {
-        let mut slot = self.slot.borrow_mut();
-        slot.view_size = TerminalSize::new(size.cols.max(1), size.rows.max(1));
-        if size.cols < 2 || size.rows < 1 {
-            return;
-        }
-        let (cw, ch) = slot.cell_px;
-        input::apply_resize(
-            &slot.state,
-            &slot.size_cv,
-            slot.input.as_ref(),
-            size.cols,
-            size.rows,
-            cw,
-            ch,
-            (6, 6, 6, 6),
-        );
+        self.slot.borrow_mut().apply_resize(size);
     }
 
     fn line_count(&self) -> usize {
@@ -742,26 +729,108 @@ pub struct PortableOptions {
     pub on_focus: Option<Rc<dyn Fn()>>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn mount_terminal_surface(
-    initial_preview: Option<String>,
-    binding: impl Fn() -> Option<LiveBinding> + 'static,
-    theme: impl Fn() -> Value + 'static,
-    font: impl Fn() -> Value + 'static,
-    focus: impl Fn() -> FocusRequest + 'static,
-    read_only: impl Fn() -> bool + 'static,
-    input_status: impl Fn() -> String + 'static,
-    notice_status: impl Fn() -> String + 'static,
-    options: PortableOptions,
-) -> View {
-    let is_preview = initial_preview.is_some();
-    let binding = Rc::new(binding);
-    let theme = Rc::new(theme);
-    let font = Rc::new(font);
-    let focus = Rc::new(focus);
-    let read_only = Rc::new(read_only);
-    let input_status = Rc::new(input_status);
-    let notice_status = Rc::new(notice_status);
+/// Discriminated surface backing a portable terminal: either a live Herdr PTY binding
+/// or static read-only preview content.
+pub enum SurfaceKind {
+    Live(Rc<dyn Fn() -> Option<LiveBinding>>),
+    Preview(String),
+}
+
+/// Unified reactive configuration for mounting a portable `<nsh_base::Terminal />` surface.
+///
+/// Replaces telescoping `live_terminal*` / `preview_terminal*` forwarding chains with a single
+/// typed specification where live bindings and static previews are mutually exclusive by type.
+pub struct TerminalSurfaceSpec {
+    pub kind: SurfaceKind,
+    pub theme: Rc<dyn Fn() -> Value>,
+    pub font: Rc<dyn Fn() -> Value>,
+    pub focus: Rc<dyn Fn() -> FocusRequest>,
+    pub read_only: Rc<dyn Fn() -> bool>,
+    pub input_status: Rc<dyn Fn() -> String>,
+    pub notice_status: Rc<dyn Fn() -> String>,
+    pub options: PortableOptions,
+}
+
+impl TerminalSurfaceSpec {
+    pub fn live(
+        binding: impl Fn() -> Option<LiveBinding> + 'static,
+        theme: impl Fn() -> Value + 'static,
+        font: impl Fn() -> Value + 'static,
+        focus: impl Fn() -> FocusRequest + 'static,
+    ) -> Self {
+        Self {
+            kind: SurfaceKind::Live(Rc::new(binding)),
+            theme: Rc::new(theme),
+            font: Rc::new(font),
+            focus: Rc::new(focus),
+            read_only: Rc::new(|| false),
+            input_status: Rc::new(String::new),
+            notice_status: Rc::new(String::new),
+            options: PortableOptions::default(),
+        }
+    }
+
+    pub fn preview(
+        content: impl Into<String>,
+        theme: impl Fn() -> Value + 'static,
+        font: impl Fn() -> Value + 'static,
+        focus: impl Fn() -> FocusRequest + 'static,
+    ) -> Self {
+        Self {
+            kind: SurfaceKind::Preview(content.into()),
+            theme: Rc::new(theme),
+            font: Rc::new(font),
+            focus: Rc::new(focus),
+            read_only: Rc::new(|| true),
+            input_status: Rc::new(|| "Preview".to_owned()),
+            notice_status: Rc::new(String::new),
+            options: PortableOptions::default(),
+        }
+    }
+
+    pub fn read_only(mut self, read_only: impl Fn() -> bool + 'static) -> Self {
+        self.read_only = Rc::new(read_only);
+        self
+    }
+
+    pub fn input_status(mut self, input_status: impl Fn() -> String + 'static) -> Self {
+        self.input_status = Rc::new(input_status);
+        self
+    }
+
+    pub fn notice_status(mut self, notice_status: impl Fn() -> String + 'static) -> Self {
+        self.notice_status = Rc::new(notice_status);
+        self
+    }
+
+    pub fn options(mut self, options: PortableOptions) -> Self {
+        self.options = options;
+        self
+    }
+
+    pub fn mount(self) -> View {
+        mount_terminal_surface(self)
+    }
+}
+
+/// Mounts a live Herdr-backed or static preview `<nsh_base::Terminal />` surface from a
+/// unified [`TerminalSurfaceSpec`].
+pub fn mount_terminal_surface(spec: TerminalSurfaceSpec) -> View {
+    let TerminalSurfaceSpec {
+        kind,
+        theme,
+        font,
+        focus,
+        read_only,
+        input_status,
+        notice_status,
+        options,
+    } = spec;
+    let is_preview = matches!(kind, SurfaceKind::Preview(_));
+    let (initial_preview, binding) = match kind {
+        SurfaceKind::Live(binding) => (None, Some(binding)),
+        SurfaceKind::Preview(content) => (Some(content), None),
+    };
     let mobile_controls = options.mobile_controls;
     let on_fullscreen = options.on_fullscreen;
     let offline_notice = options.offline_notice;
@@ -817,10 +886,6 @@ fn mount_terminal_surface(
                 }
                 spec
             }
-        });
-        let binding_memo = computed({
-            let binding = binding.clone();
-            move || binding()
         });
         let ro_memo = computed({
             let read_only = read_only.clone();
@@ -889,7 +954,11 @@ fn mount_terminal_surface(
         }
 
         // Sync live Herdr binding (pool lookup / attach / detach).
-        if !is_preview {
+        if let Some(ref binding) = binding {
+            let binding_memo = computed({
+                let binding = binding.clone();
+                move || binding()
+            });
             let slot_bind = slot.clone();
             let term_ref_bind = term_ref;
             effect(move || {
@@ -1269,117 +1338,6 @@ fn mount_terminal_surface(
             .child(bar)
             .into_element()
     }))
-}
-
-/// Mounts a live Herdr-backed `<nsh_base::Terminal />` with reactive theme, font, focus,
-/// read-only gating, file drag-and-drop, clipboard (OSC 52 + `Ctrl+Shift+V`), and status pill overlay.
-pub fn live_terminal(
-    binding: impl Fn() -> Option<LiveBinding> + 'static,
-    theme: impl Fn() -> Value + 'static,
-    font: impl Fn() -> Value + 'static,
-    focus: impl Fn() -> FocusRequest + 'static,
-    read_only: impl Fn() -> bool + 'static,
-    input_status: impl Fn() -> String + 'static,
-    notice_status: impl Fn() -> String + 'static,
-) -> View {
-    live_terminal_with_options(
-        binding,
-        theme,
-        font,
-        focus,
-        read_only,
-        input_status,
-        notice_status,
-        PortableOptions::default(),
-    )
-}
-
-/// Mounts a live Herdr-backed `<nsh_base::Terminal />` with configurable mobile options.
-#[allow(clippy::too_many_arguments)]
-pub fn live_terminal_with_options(
-    binding: impl Fn() -> Option<LiveBinding> + 'static,
-    theme: impl Fn() -> Value + 'static,
-    font: impl Fn() -> Value + 'static,
-    focus: impl Fn() -> FocusRequest + 'static,
-    read_only: impl Fn() -> bool + 'static,
-    input_status: impl Fn() -> String + 'static,
-    notice_status: impl Fn() -> String + 'static,
-    options: PortableOptions,
-) -> View {
-    mount_terminal_surface(
-        None,
-        binding,
-        theme,
-        font,
-        focus,
-        read_only,
-        input_status,
-        notice_status,
-        options,
-    )
-}
-
-/// Mounts a static read-only `<nsh_base::Terminal />` preview with custom status labels.
-pub fn preview_terminal_with_status(
-    content: impl Into<String>,
-    theme: impl Fn() -> Value + 'static,
-    font: impl Fn() -> Value + 'static,
-    focus: impl Fn() -> FocusRequest + 'static,
-    input_status: impl Fn() -> String + 'static,
-    notice_status: impl Fn() -> String + 'static,
-) -> View {
-    preview_terminal_with_options(
-        content,
-        theme,
-        font,
-        focus,
-        || true,
-        input_status,
-        notice_status,
-        PortableOptions::default(),
-    )
-}
-
-/// Mounts a static `<nsh_base::Terminal />` preview with configurable mobile options.
-#[allow(clippy::too_many_arguments)]
-pub fn preview_terminal_with_options(
-    content: impl Into<String>,
-    theme: impl Fn() -> Value + 'static,
-    font: impl Fn() -> Value + 'static,
-    focus: impl Fn() -> FocusRequest + 'static,
-    read_only: impl Fn() -> bool + 'static,
-    input_status: impl Fn() -> String + 'static,
-    notice_status: impl Fn() -> String + 'static,
-    options: PortableOptions,
-) -> View {
-    mount_terminal_surface(
-        Some(content.into()),
-        || None,
-        theme,
-        font,
-        focus,
-        read_only,
-        input_status,
-        notice_status,
-        options,
-    )
-}
-
-/// Mounts a static read-only `<nsh_base::Terminal />` preview (for Gallery / offline previews).
-pub fn preview_terminal(
-    content: impl Into<String>,
-    theme: impl Fn() -> Value + 'static,
-    font: impl Fn() -> Value + 'static,
-    focus: impl Fn() -> FocusRequest + 'static,
-) -> View {
-    preview_terminal_with_status(
-        content,
-        theme,
-        font,
-        focus,
-        || "Preview".to_owned(),
-        String::new,
-    )
 }
 
 #[cfg(test)]

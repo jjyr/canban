@@ -397,44 +397,27 @@ impl IntoElement for TerminalView {
         }
         {
             let _ = self.ui_command_keys;
-            let theme = self.theme;
-            let font = self.font;
-            let focus = self.focus;
-            let read_only = self.read_only;
-            let input_status = self.input_status;
-            let notice_status = self.notice_status;
-            let options = crate::portable::PortableOptions {
-                mobile_controls: self.mobile_controls,
-                on_fullscreen: self.on_fullscreen,
-                offline_notice: self.offline_notice,
-                on_file_link: self.on_file_link,
-                on_focus: self.on_focus,
+            let kind = match self.surface {
+                TerminalSurface::Preview(content) => crate::portable::SurfaceKind::Preview(content),
+                TerminalSurface::Live(binding) => crate::portable::SurfaceKind::Live(binding),
             };
-
-            let el = match self.surface {
-                TerminalSurface::Preview(content) => {
-                    crate::portable::preview_terminal_with_options(
-                        content,
-                        move || theme(),
-                        move || font(),
-                        move || focus(),
-                        move || read_only(),
-                        move || input_status(),
-                        move || notice_status(),
-                        options,
-                    )
-                }
-                TerminalSurface::Live(binding) => crate::portable::live_terminal_with_options(
-                    move || binding(),
-                    move || theme(),
-                    move || font(),
-                    move || focus(),
-                    move || read_only(),
-                    move || input_status(),
-                    move || notice_status(),
-                    options,
-                ),
+            let el = crate::portable::TerminalSurfaceSpec {
+                kind,
+                theme: self.theme,
+                font: self.font,
+                focus: self.focus,
+                read_only: self.read_only,
+                input_status: self.input_status,
+                notice_status: self.notice_status,
+                options: crate::portable::PortableOptions {
+                    mobile_controls: self.mobile_controls,
+                    on_fullscreen: self.on_fullscreen,
+                    offline_notice: self.offline_notice,
+                    on_file_link: self.on_file_link,
+                    on_focus: self.on_focus,
+                },
             }
+            .mount()
             .w_full();
             let el = match self.height {
                 Some(h) => el.h(h),

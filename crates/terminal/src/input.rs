@@ -87,34 +87,117 @@ pub fn apply_focus(
     true
 }
 
-/// Applies viewport geometry (`cols`, `rows`, cell size, padding) and explicit millipoint cell
-/// metrics to the shared session model, unblocks the attach worker when size becomes ready, and
-/// forwards `Resize` / `Facts` / `AutoBytes`. Returns whether the grid dimensions changed.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_resize_with_cell_milli(
-    state: &Mutex<State>,
-    size_cv: &Condvar,
-    input: Option<&mpsc::Sender<Input>>,
+/// Inset padding around the terminal cell grid in pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewportPadding {
+    pub left: u32,
+    pub right: u32,
+    pub top: u32,
+    pub bottom: u32,
+}
+
+impl ViewportPadding {
+    pub const fn uniform(px: u32) -> Self {
+        Self {
+            left: px,
+            right: px,
+            top: px,
+            bottom: px,
+        }
+    }
+
+    pub const fn new(left: u32, right: u32, top: u32, bottom: u32) -> Self {
+        Self {
+            left,
+            right,
+            top,
+            bottom,
+        }
+    }
+}
+
+/// Self-validating viewport and cell geometry passed to [`apply_resize`].
+///
+/// Enforces grid clamping (`cols` in `2..=500`, `rows` in `1..=200`), non-zero cell pixel
+/// dimensions, and consistent millipoint fallback (`pixel * 1000` when omitted or zero).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResizeGeometry {
     cols: u16,
     rows: u16,
     cell_width: u32,
     cell_height: u32,
-    cell_milli: (u32, u32),
-    pads: (u32, u32, u32, u32),
+    cell_width_milli: u32,
+    cell_height_milli: u32,
+    padding: ViewportPadding,
+}
+
+impl ResizeGeometry {
+    pub fn new(
+        cols: u16,
+        rows: u16,
+        cell_width: u32,
+        cell_height: u32,
+        padding: ViewportPadding,
+    ) -> Self {
+        let cell_width = cell_width.max(1);
+        let cell_height = cell_height.max(1);
+        Self {
+            cols: cols.clamp(2, 500),
+            rows: rows.clamp(1, 200),
+            cell_width,
+            cell_height,
+            cell_width_milli: cell_width * 1000,
+            cell_height_milli: cell_height * 1000,
+            padding,
+        }
+    }
+
+    pub fn with_cell_milli(mut self, width_milli: u32, height_milli: u32) -> Self {
+        if width_milli > 0 {
+            self.cell_width_milli = width_milli;
+        }
+        if height_milli > 0 {
+            self.cell_height_milli = height_milli;
+        }
+        self
+    }
+
+    pub const fn cols(&self) -> u16 {
+        self.cols
+    }
+
+    pub const fn rows(&self) -> u16 {
+        self.rows
+    }
+
+    pub const fn cell_px(&self) -> (u32, u32) {
+        (self.cell_width, self.cell_height)
+    }
+
+    pub const fn cell_milli(&self) -> (u32, u32) {
+        (self.cell_width_milli, self.cell_height_milli)
+    }
+
+    pub const fn padding(&self) -> ViewportPadding {
+        self.padding
+    }
+}
+
+/// Applies validated viewport geometry (grid dimensions, cell metrics, and padding) to the
+/// shared session model, unblocks the attach worker when size becomes ready, and forwards
+/// `Resize` / `Facts` / `AutoBytes`. Returns whether the grid dimensions changed.
+pub fn apply_resize(
+    state: &Mutex<State>,
+    size_cv: &Condvar,
+    input: Option<&mpsc::Sender<Input>>,
+    geometry: ResizeGeometry,
 ) -> bool {
-    let cols = cols.clamp(2, 500);
-    let rows = rows.clamp(1, 200);
+    let cols = geometry.cols();
+    let rows = geometry.rows();
+    let (cell_width, cell_height) = geometry.cell_px();
+    let (cw_milli, ch_milli) = geometry.cell_milli();
+    let pads = geometry.padding();
     session::record_viewport_size(cols, rows);
-    let cw_milli = if cell_milli.0 > 0 {
-        cell_milli.0
-    } else {
-        cell_width.max(1) * 1000
-    };
-    let ch_milli = if cell_milli.1 > 0 {
-        cell_milli.1
-    } else {
-        cell_height.max(1) * 1000
-    };
     session::record_cell_metrics_milli(cw_milli, ch_milli);
     let (grid_changed, facts, became_ready, replies) = {
         let mut s = state.lock().unwrap();
@@ -124,12 +207,12 @@ pub fn apply_resize_with_cell_milli(
         let grid_changed = s.model.resize_with_metrics(
             cols,
             rows,
-            cell_width.max(1),
-            cell_height.max(1),
-            pads.0,
-            pads.1,
-            pads.2,
-            pads.3,
+            cell_width,
+            cell_height,
+            pads.left,
+            pads.right,
+            pads.top,
+            pads.bottom,
         );
         let facts = if s.connected && s.model.cell_size() != prev_cell {
             Some(display_facts_for_model(&s.model, s.theme.as_ref()))
@@ -152,33 +235,6 @@ pub fn apply_resize_with_cell_milli(
         send_auto_bytes(Some(tx), replies);
     }
     grid_changed
-}
-
-/// Applies viewport geometry (`cols`, `rows`, cell size, padding) to the shared session model,
-/// unblocks the attach worker when size becomes ready, and forwards `Resize` / `Facts` / `AutoBytes`.
-/// Returns whether the grid dimensions changed.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_resize(
-    state: &Mutex<State>,
-    size_cv: &Condvar,
-    input: Option<&mpsc::Sender<Input>>,
-    cols: u16,
-    rows: u16,
-    cell_width: u32,
-    cell_height: u32,
-    pads: (u32, u32, u32, u32),
-) -> bool {
-    apply_resize_with_cell_milli(
-        state,
-        size_cv,
-        input,
-        cols,
-        rows,
-        cell_width,
-        cell_height,
-        (cell_width.max(1) * 1000, cell_height.max(1) * 1000),
-        pads,
-    )
 }
 
 /// Commits UTF-8 text (IME / direct text input) into the session if writable.
@@ -331,31 +387,36 @@ pub fn send_mouse(
     true
 }
 
+/// Structured scroll-wheel input dispatched to [`send_wheel`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct WheelInput {
+    pub delta_rows: isize,
+    pub delta_cols: isize,
+    pub x_px: f32,
+    pub y_px: f32,
+    pub mods: u16,
+    pub alt_override: bool,
+}
+
 /// Processes a scroll wheel step against mouse tracking / alternate scroll / viewport scrollback.
 /// Returns `true` if bytes were sent to the PTY.
-#[allow(clippy::too_many_arguments)]
 pub fn send_wheel(
     state: &Mutex<State>,
     input: Option<&mpsc::Sender<Input>>,
     read_only: bool,
-    delta_rows: isize,
-    delta_cols: isize,
-    x_px: f32,
-    y_px: f32,
-    mods: u16,
-    alt_override: bool,
+    wheel: WheelInput,
 ) -> bool {
     let out = {
         let mut s = state.lock().unwrap();
         s.clear_attach_settle();
         let can_send = session::accepts_pty_input(&s, read_only);
         s.model.wheel(
-            delta_rows,
-            delta_cols,
-            x_px,
-            y_px,
-            mods,
-            alt_override || !can_send,
+            wheel.delta_rows,
+            wheel.delta_cols,
+            wheel.x_px,
+            wheel.y_px,
+            wheel.mods,
+            wheel.alt_override || !can_send,
         )
     };
     if let WheelOutput::Pty(bytes) = out {
@@ -367,20 +428,49 @@ pub fn send_wheel(
     }
 }
 
-/// Dispatches selection gesture actions (`0` press, `1` drag, `2` release, `3` autoscroll, `4` all, `5` clear).
-#[allow(clippy::too_many_arguments)]
-pub fn apply_select(
-    model: &mut Model,
-    kind: u8,
-    x_px: f64,
-    y_px: f64,
-    time_ns: u64,
-    repeat_interval_ns: u64,
-    shift_extend: bool,
-    rectangle: bool,
-) -> i8 {
-    match kind {
-        0 => {
+/// Typed terminal selection gesture dispatched to [`apply_select`].
+///
+/// Variant-specific payloads eliminate invalid gesture kinds and unused coordinates/timestamps
+/// at compile time.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SelectGesture {
+    Press {
+        x_px: f64,
+        y_px: f64,
+        time_ns: u64,
+        repeat_interval_ns: u64,
+        shift_extend: bool,
+        rectangle: bool,
+    },
+    Drag {
+        x_px: f64,
+        y_px: f64,
+        rectangle: bool,
+    },
+    Release {
+        x_px: f64,
+        y_px: f64,
+    },
+    AutoscrollTick {
+        x_px: f64,
+        y_px: f64,
+        rectangle: bool,
+    },
+    SelectAll,
+    Clear,
+}
+
+/// Dispatches a typed selection gesture onto the terminal [`Model`].
+pub fn apply_select(model: &mut Model, gesture: SelectGesture) -> i8 {
+    match gesture {
+        SelectGesture::Press {
+            x_px,
+            y_px,
+            time_ns,
+            repeat_interval_ns,
+            shift_extend,
+            rectangle,
+        } => {
             model.select_press(
                 x_px,
                 y_px,
@@ -391,21 +481,28 @@ pub fn apply_select(
             );
             0
         }
-        1 => model.select_drag(x_px, y_px, rectangle),
-        2 => {
+        SelectGesture::Drag {
+            x_px,
+            y_px,
+            rectangle,
+        } => model.select_drag(x_px, y_px, rectangle),
+        SelectGesture::Release { x_px, y_px } => {
             model.select_release(x_px, y_px);
             0
         }
-        3 => model.select_autoscroll_tick(x_px, y_px, rectangle),
-        4 => {
+        SelectGesture::AutoscrollTick {
+            x_px,
+            y_px,
+            rectangle,
+        } => model.select_autoscroll_tick(x_px, y_px, rectangle),
+        SelectGesture::SelectAll => {
             model.select_all();
             0
         }
-        5 => {
+        SelectGesture::Clear => {
             model.clear_selection();
             0
         }
-        _ => 0,
     }
 }
 
@@ -471,11 +568,7 @@ mod tests {
             &state,
             &cv,
             Some(&tx),
-            100,
-            40,
-            9,
-            19,
-            (6, 6, 6, 6)
+            ResizeGeometry::new(100, 40, 9, 19, ViewportPadding::uniform(6)),
         ));
         assert!(matches!(rx.try_recv(), Ok(Input::Resize(100, 40))));
         assert!(matches!(
@@ -529,9 +622,9 @@ mod tests {
         {
             let mut guard = state.lock().unwrap();
             guard.model.write(b"\r\nhello world");
-            apply_select(&mut guard.model, 4, 0.0, 0.0, 0, 0, false, false);
+            apply_select(&mut guard.model, SelectGesture::SelectAll);
             assert!(guard.model.has_selection());
-            apply_select(&mut guard.model, 5, 0.0, 0.0, 0, 0, false, false);
+            apply_select(&mut guard.model, SelectGesture::Clear);
             assert!(!guard.model.has_selection());
         }
     }
