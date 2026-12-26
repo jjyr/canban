@@ -930,7 +930,7 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
     effect(move || {
         let active = !ui.overlays.quick_open.get()
             && ui.utility_bar.popup.get().is_empty()
-            && !ui.chats.rename_conv_open.get();
+            && !ui.chats.popovers.rename_conv_open.get();
         if !active {
             return;
         }
@@ -1318,16 +1318,14 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
 
 fn render_sidebar_conversation_row(ui: Ui, conv: ConversationRow, selected: bool) -> AnyElement {
     let tid = conv.thread_id.clone();
-    if let (Some(card_id), Some(card_number)) = (conv.card_id.as_deref(), conv.card_number) {
-        let cid_archive = card_id.to_owned();
+    if let (Some(card_id), Some(card_number)) = (conv.card_id.clone(), conv.card_number) {
+        let cid_archive = card_id.clone();
         task_conversation_item(
             ui,
-            card_id.to_owned(),
+            conv,
+            card_id,
             card_number,
-            conv.title,
             selected,
-            conv.indicator,
-            conv.orchestration_counter,
             move || state::open_thread(ui.focused_pane(), tid.clone()),
             move || archive_task_conversation(ui, &cid_archive),
         )
@@ -2131,18 +2129,21 @@ fn external_group_item(
     row
 }
 
-#[allow(clippy::too_many_arguments)]
 fn task_conversation_item(
     ui: Ui,
+    conv: ConversationRow,
     card_id: String,
     card_number: u64,
-    title: String,
     selected: bool,
-    indicator: ThreadIndicator,
-    orchestration_counter: Option<String>,
     on_click: impl Fn() + 'static,
     on_archive: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let ConversationRow {
+        title,
+        indicator,
+        orchestration_counter,
+        ..
+    } = conv;
     let tooltip_text = format!("#{card_number} {title}");
     let hovered = signal(false);
     let mutating = computed(move || ui.is_entity_mutating(&card_id));

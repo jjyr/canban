@@ -48,58 +48,36 @@ pub(crate) struct CardTileModel {
 
 impl CardTileModel {
     pub fn build(ui: Ui, card: Card) -> Self {
-        let active_tags = ui.github.filters.with(|all| {
-            all.get(&card.project_id)
-                .map(|f| f.tags.clone())
-                .unwrap_or_default()
-        });
-        let ui_merging = ui.merging_cards.with(|ids| ids.contains(&card.id));
-        #[cfg(not(target_arch = "wasm32"))]
-        let (has_terminal, terminal_tint, ephemeral_agents) = ui.terminal_entries.with(|rows| {
-            let live_entries: Vec<crate::terminals::Entry> = rows
-                .iter()
-                .filter(|e| crate::terminals::is_card_live_entry(e, &card.id))
-                .cloned()
-                .collect();
-            (
-                !live_entries.is_empty(),
-                card_terminal_icon_tint(&live_entries, false),
-                extract_ephemeral_badges(&live_entries),
-            )
-        });
-        #[cfg(target_arch = "wasm32")]
-        let (has_terminal, terminal_tint, ephemeral_agents) = (false, MUTED, Vec::new());
-        let idx = ui.index.get();
-        let card_status = ui.card_status.get();
-        let known_index = ui.known_tags.get();
-        ui.snapshot.with(|snapshot| {
-            Self::from_indexed(
-                snapshot,
-                &idx,
-                &card_status,
-                &known_index,
-                active_tags,
-                ui_merging,
-                has_terminal,
-                terminal_tint,
-                ephemeral_agents,
-                card,
-            )
-        })
+        Self::build_inner(ui, card, true)
     }
 
     pub fn from_snapshot(ui: Ui, card: Card) -> Self {
-        let active_tags = ui.github.filters.with_untracked(|all| {
-            all.get(&card.project_id)
-                .map(|f| f.tags.clone())
-                .unwrap_or_default()
-        });
-        let ui_merging = ui
-            .merging_cards
-            .with_untracked(|ids| ids.contains(&card.id));
+        Self::build_inner(ui, card, false)
+    }
+
+    fn build_inner(ui: Ui, card: Card, tracked: bool) -> Self {
+        let active_tags = if tracked {
+            ui.github.filters.with(|all| {
+                all.get(&card.project_id)
+                    .map(|f| f.tags.clone())
+                    .unwrap_or_default()
+            })
+        } else {
+            ui.github.filters.with_untracked(|all| {
+                all.get(&card.project_id)
+                    .map(|f| f.tags.clone())
+                    .unwrap_or_default()
+            })
+        };
+        let ui_merging = if tracked {
+            ui.merging_cards.with(|ids| ids.contains(&card.id))
+        } else {
+            ui.merging_cards
+                .with_untracked(|ids| ids.contains(&card.id))
+        };
         #[cfg(not(target_arch = "wasm32"))]
-        let (has_terminal, terminal_tint, ephemeral_agents) =
-            ui.terminal_entries.with_untracked(|rows| {
+        let (has_terminal, terminal_tint, ephemeral_agents) = {
+            let extract = |rows: &Vec<crate::terminals::Entry>| {
                 let live_entries: Vec<crate::terminals::Entry> = rows
                     .iter()
                     .filter(|e| crate::terminals::is_card_live_entry(e, &card.id))
@@ -110,120 +88,112 @@ impl CardTileModel {
                     card_terminal_icon_tint(&live_entries, false),
                     extract_ephemeral_badges(&live_entries),
                 )
-            });
+            };
+            if tracked {
+                ui.terminal_entries.with(extract)
+            } else {
+                ui.terminal_entries.with_untracked(extract)
+            }
+        };
         #[cfg(target_arch = "wasm32")]
         let (has_terminal, terminal_tint, ephemeral_agents) = (false, MUTED, Vec::new());
-        let idx = ui.index.get_untracked();
-        let card_status = ui.card_status.get_untracked();
-        let known_index = ui.known_tags.get_untracked();
-        ui.snapshot.with_untracked(|snapshot| {
-            Self::from_indexed(
-                snapshot,
-                &idx,
-                &card_status,
-                &known_index,
-                active_tags,
-                ui_merging,
+        let (idx, card_status, known_index) = if tracked {
+            (ui.index.get(), ui.card_status.get(), ui.known_tags.get())
+        } else {
+            (
+                ui.index.get_untracked(),
+                ui.card_status.get_untracked(),
+                ui.known_tags.get_untracked(),
+            )
+        };
+        let assemble = move |snapshot: &Snapshot| {
+            let github_cached = card.github_issue().and_then(|source| {
+                idx.github_issue(&card.project_id, source.repository_id, source.issue_id)
+                    .map(|v| (v.state.clone(), v.author_login.clone()))
+            });
+            let matches_indexed = idx.cards.get(&card.id) == Some(&card);
+            let tags = if matches_indexed && card.removed_at.is_none() {
+                known_index.tags_for_card(&card.id)
+            } else {
+                let known_tags = known_index.for_project(Some(&card.project_id));
+                crate::tags::card_tags(&card, &known_tags)
+            };
+            let (attention_tooltip, mut status_specs, running) =
+                if matches_indexed && let Some(digest) = card_status.get(&card.id) {
+                    let specs = if ui_merging {
+                        digest.specs_ui_merging.clone()
+                    } else {
+                        digest.specs_normal.clone()
+                    };
+                    (
+                        digest.attention_tooltip.clone(),
+                        specs,
+                        digest.running.clone(),
+                    )
+                } else {
+                    let attention_tooltip =
+                        crate::components::activity::task_needs_attention(snapshot, &card);
+                    let specs =
+                        crate::components::activity::card_status_specs(snapshot, &card, ui_merging);
+                    let running = crate::components::activity::running_agents(snapshot, &card)
+                        .into_iter()
+                        .filter_map(|req| {
+                            let agent = req.agent.as_ref()?;
+                            let (provider_icon, provider_name) =
+                                crate::runtimes::provider(&agent.profile);
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let wait_detail = req
+                                .runtime_wait()
+                                .and_then(crate::terminals::entries::format_runtime_wait);
+                            #[cfg(target_arch = "wasm32")]
+                            let wait_detail = None;
+                            let started_at =
+                                crate::components::activity::agent_started_at(snapshot, &req);
+                            Some(crate::index::RunningAgentBadge {
+                                terminal_id: req.id.clone(),
+                                card_id: agent.card_id.clone(),
+                                profile_id: agent.profile.id.clone(),
+                                provider_icon,
+                                provider_name,
+                                herdr_status: req.herdr_status(),
+                                wait_detail,
+                                started_at,
+                            })
+                        })
+                        .collect();
+                    (attention_tooltip, specs, running)
+                };
+            let sync_mark = snapshot.pending_sync.get(&card.id).cloned();
+            if let Some(mark) = sync_mark {
+                let (label, tone) = crate::hosts::sync_chip_spec(mark);
+                status_specs.insert(0, (label.to_owned(), tone, false));
+            }
+            let replies = idx.reply_count(&card.id);
+            let review_draft = idx.review_draft(&card.id).cloned();
+            let review_running = crate::review::active_review_run(snapshot, &card.id).is_some();
+            let pr_view = crate::components::pr_status::from_card(snapshot, &idx, &card);
+            Self {
+                card,
                 has_terminal,
                 terminal_tint,
+                github_cached,
+                tags,
+                active_tags,
+                attention_tooltip,
+                status_specs,
+                running,
                 ephemeral_agents,
-                card,
-            )
-        })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn from_indexed(
-        snapshot: &Snapshot,
-        idx: &crate::index::SnapshotIndex,
-        card_status: &std::collections::BTreeMap<String, crate::index::CardStatusDigest>,
-        known_index: &crate::index::KnownTagsIndex,
-        active_tags: Vec<String>,
-        ui_merging: bool,
-        has_terminal: bool,
-        terminal_tint: ThemeColor,
-        ephemeral_agents: Vec<EphemeralAgentBadge>,
-        card: Card,
-    ) -> Self {
-        let github_cached = card.github_issue().and_then(|source| {
-            idx.github_issue(&card.project_id, source.repository_id, source.issue_id)
-                .map(|v| (v.state.clone(), v.author_login.clone()))
-        });
-        let matches_indexed = idx.cards.get(&card.id) == Some(&card);
-        let tags = if matches_indexed && card.removed_at.is_none() {
-            known_index.tags_for_card(&card.id)
-        } else {
-            let known_tags = known_index.for_project(Some(&card.project_id));
-            crate::tags::card_tags(&card, &known_tags)
+                replies,
+                review_draft,
+                review_running,
+                pr_view,
+                sync_mark,
+            }
         };
-        let (attention_tooltip, mut status_specs, running) = if matches_indexed
-            && let Some(digest) = card_status.get(&card.id)
-        {
-            let specs = if ui_merging {
-                digest.specs_ui_merging.clone()
-            } else {
-                digest.specs_normal.clone()
-            };
-            (
-                digest.attention_tooltip.clone(),
-                specs,
-                digest.running.clone(),
-            )
+        if tracked {
+            ui.snapshot.with(assemble)
         } else {
-            let attention_tooltip =
-                crate::components::activity::task_needs_attention(snapshot, &card);
-            let specs = crate::components::activity::card_status_specs(snapshot, &card, ui_merging);
-            let running = crate::components::activity::running_agents(snapshot, &card)
-                .into_iter()
-                .filter_map(|req| {
-                    let agent = req.agent.as_ref()?;
-                    let (provider_icon, provider_name) = crate::runtimes::provider(&agent.profile);
-                    #[cfg(not(target_arch = "wasm32"))]
-                    let wait_detail = req
-                        .runtime_wait()
-                        .and_then(crate::terminals::entries::format_runtime_wait);
-                    #[cfg(target_arch = "wasm32")]
-                    let wait_detail = None;
-                    let started_at = crate::components::activity::agent_started_at(snapshot, &req);
-                    Some(crate::index::RunningAgentBadge {
-                        terminal_id: req.id.clone(),
-                        card_id: agent.card_id.clone(),
-                        profile_id: agent.profile.id.clone(),
-                        provider_icon,
-                        provider_name,
-                        herdr_status: req.herdr_status(),
-                        wait_detail,
-                        started_at,
-                    })
-                })
-                .collect();
-            (attention_tooltip, specs, running)
-        };
-        let sync_mark = snapshot.pending_sync.get(&card.id).cloned();
-        if let Some(mark) = sync_mark {
-            let (label, tone) = crate::hosts::sync_chip_spec(mark);
-            status_specs.insert(0, (label.to_owned(), tone, false));
-        }
-        let replies = idx.reply_count(&card.id);
-        let review_draft = idx.review_draft(&card.id).cloned();
-        let review_running = crate::review::active_review_run(snapshot, &card.id).is_some();
-        let pr_view = crate::components::pr_status::from_card(snapshot, idx, &card);
-        Self {
-            card,
-            has_terminal,
-            terminal_tint,
-            github_cached,
-            tags,
-            active_tags,
-            attention_tooltip,
-            status_specs,
-            running,
-            ephemeral_agents,
-            replies,
-            review_draft,
-            review_running,
-            pr_view,
-            sync_mark,
+            ui.snapshot.with_untracked(assemble)
         }
     }
 }

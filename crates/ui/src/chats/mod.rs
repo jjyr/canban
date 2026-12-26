@@ -1,13 +1,16 @@
 //! Desktop Chats home (operating host Bot, General & Project conversations, streaming ACP feed,
 //! inline ActionCards, and Bot Settings drawer).
+pub mod acp_catalog;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bot_drawer;
+pub mod bot_settings;
 pub mod channel_state;
 pub(crate) mod commands;
 pub(crate) mod diff_summary;
 pub mod orchestration;
 pub mod parts;
 pub(crate) mod presenters;
+pub mod projection;
 pub mod state;
 pub(crate) mod turn_engine;
 #[cfg(not(target_arch = "wasm32"))]

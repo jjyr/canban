@@ -672,33 +672,53 @@ pub(crate) fn grouped_card(rows: Vec<AnyElement>) -> View {
     hairline_list_inset(rows, 16.0)
 }
 
+/// Self-contained horizontal swipe action specification for [`swipe_row`], pairing the visual
+/// affordance (label, icon, tone) with its trigger callback so half-configured actions cannot exist.
+pub(crate) struct SwipeAction {
+    pub label: &'static str,
+    pub icon: Icon,
+    pub tone: Tone,
+    pub on_trigger: Rc<dyn Fn()>,
+}
+
+impl SwipeAction {
+    fn render_backdrop(&self, align_start: bool) -> View {
+        let (bg, fg) = tone_colors(self.tone);
+        let icon = icon_tinted(self.icon, fg).w(px(16.)).h(px(16.));
+        let lbl = text(self.label)
+            .text_size(px(13.5))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(fg);
+        let row = view()
+            .h_full()
+            .flex_1()
+            .px_4()
+            .bg(bg)
+            .flex_row()
+            .items_center()
+            .gap_2();
+        if align_start {
+            row.justify_start().child(icon).child(lbl)
+        } else {
+            row.justify_end().child(lbl).child(icon)
+        }
+    }
+}
+
 /// Native-thread horizontal swipeable row for Inbox triage (swipe left = Done, swipe right = Defer).
 /// Uses NSH's `PanActivation::horizontal` + `pan_values` + `bind_translate_x` so vertical scrolling
 /// stays completely uninterrupted and horizontal drags track at 60/120fps on the UI thread.
-#[allow(dead_code)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn swipe_row(
     content: impl IntoElement,
-    left_label: &'static str,
-    left_icon: Icon,
-    left_tone: Tone,
-    on_swipe_right: Option<Rc<dyn Fn()>>,
-    right_label: &'static str,
-    right_icon: Icon,
-    right_tone: Tone,
-    on_swipe_left: Option<Rc<dyn Fn()>>,
+    swipe_right: Option<SwipeAction>,
+    swipe_left: Option<SwipeAction>,
 ) -> View {
-    let has_right = on_swipe_right.is_some();
-    let has_left = on_swipe_left.is_some();
-    if !has_right && !has_left {
+    if swipe_right.is_none() && swipe_left.is_none() {
         return view().w_full().child(content);
     }
 
     let tx = animated_value(0.0_f32);
-    let (left_bg, left_fg) = tone_colors(left_tone);
-    let (right_bg, right_fg) = tone_colors(right_tone);
-
-    let activation = match (has_right, has_left) {
+    let activation = match (swipe_right.is_some(), swipe_left.is_some()) {
         (true, true) => PanActivation::horizontal(px(12.0), px(12.0)),
         (true, false) => PanActivation::default()
             .active_offset_x(px(12.0))
@@ -711,56 +731,28 @@ pub(crate) fn swipe_row(
         (false, false) => PanActivation::horizontal(px(12.0), px(12.0)),
     };
 
-    let mut backdrop = view()
+    let backdrop = view()
         .absolute()
         .inset_0()
         .flex_row()
         .items_center()
         .justify_between()
-        .pointer_events(PointerEvents::None);
+        .pointer_events(PointerEvents::None)
+        .child(
+            swipe_right
+                .as_ref()
+                .map(|a| a.render_backdrop(true))
+                .unwrap_or_else(|| view().h_full().flex_1().bg(BACKGROUND)),
+        )
+        .child(
+            swipe_left
+                .as_ref()
+                .map(|a| a.render_backdrop(false))
+                .unwrap_or_else(|| view().h_full().flex_1().bg(BACKGROUND)),
+        );
 
-    backdrop = backdrop.child(if has_right {
-        view()
-            .h_full()
-            .flex_1()
-            .px_4()
-            .bg(left_bg)
-            .flex_row()
-            .items_center()
-            .justify_start()
-            .gap_2()
-            .child(icon_tinted(left_icon, left_fg).w(px(16.)).h(px(16.)))
-            .child(
-                text(left_label)
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(left_fg),
-            )
-    } else {
-        view().h_full().flex_1().bg(BACKGROUND)
-    });
-
-    backdrop = backdrop.child(if has_left {
-        view()
-            .h_full()
-            .flex_1()
-            .px_4()
-            .bg(right_bg)
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .gap_2()
-            .child(
-                text(right_label)
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(right_fg),
-            )
-            .child(icon_tinted(right_icon, right_fg).w(px(16.)).h(px(16.)))
-    } else {
-        view().h_full().flex_1().bg(BACKGROUND)
-    });
-
+    let on_swipe_right = swipe_right.map(|a| a.on_trigger);
+    let on_swipe_left = swipe_left.map(|a| a.on_trigger);
     let tx_end = tx;
     let foreground = view()
         .w_full()

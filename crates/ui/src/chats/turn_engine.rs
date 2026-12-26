@@ -146,6 +146,7 @@ impl ThreadConfigQueue {
 
 pub(crate) fn is_thread_config_update_in_flight(ui: Ui, thread_id: &str) -> bool {
     ui.chats
+        .turn_sync
         .thread_config_queue
         .try_with(|q| q.is_active(thread_id))
         .unwrap_or(false)
@@ -182,6 +183,7 @@ pub fn dispatch_thread_config_update(
     };
     let dispatch_now = ui
         .chats
+        .turn_sync
         .thread_config_queue
         .try_with(|q| q.enqueue(item))
         .flatten();
@@ -202,6 +204,7 @@ fn run_thread_config_rpc(ui: Ui, item: PendingThreadConfigRpc) {
         if res.is_err() {
             let dropped = ui
                 .chats
+                .turn_sync
                 .thread_config_queue
                 .try_with(|q| q.on_failure(&thread_id))
                 .unwrap_or_default();
@@ -212,6 +215,7 @@ fn run_thread_config_rpc(ui: Ui, item: PendingThreadConfigRpc) {
         } else {
             let next = ui
                 .chats
+                .turn_sync
                 .thread_config_queue
                 .try_with(|q| q.on_success(&thread_id))
                 .flatten();
@@ -735,7 +739,7 @@ pub(crate) fn reconcile_settled_turns_with_snapshot(ui: Ui, snapshot: &Snapshot)
 // ---------------------------------------------------------------------------
 
 fn clear_stop_latches(ui: Ui, thread_id: &str) {
-    ui.chats.stopping_threads.update(|s| {
+    ui.chats.turn_sync.stopping_threads.update(|s| {
         s.remove(thread_id);
     });
     ui.chats.queued_stop_threads.update(|s| {
@@ -1020,7 +1024,10 @@ pub(crate) fn is_optimistic_message_offline_queued(
 
 pub(crate) fn thread_stop_flags_reactive(ui: Ui, thread_id: &str) -> (bool, bool) {
     (
-        ui.chats.stopping_threads.with(|s| s.contains(thread_id)),
+        ui.chats
+            .turn_sync
+            .stopping_threads
+            .with(|s| s.contains(thread_id)),
         ui.chats.queued_stop_threads.with(|s| s.contains(thread_id)),
     )
 }
@@ -1078,7 +1085,7 @@ pub(crate) fn reconcile_fetched_messages(
         .with_untracked(|snap| thread_active_acp_state(snap, &tid).is_some());
 
     if let Some(usage_opt) = input.session_usage {
-        ui.chats.session_usage.update(|map| {
+        ui.chats.turn_sync.session_usage.update(|map| {
             if let Some(su) = usage_opt {
                 map.insert(tid.clone(), su);
             } else {
@@ -1420,39 +1427,48 @@ impl TurnDispatchMode {
 }
 
 pub(crate) fn invalidate_stale_pending_send_key(ui: Ui, thread_id: &str, payload_fp: &str) {
-    if let Some(mut key_map) = ui.chats.pending_send_keys_by_thread.try_get()
+    if let Some(mut key_map) = ui.chats.turn_sync.pending_send_keys_by_thread.try_get()
         && key_map
             .get(thread_id)
             .is_some_and(|(_, fp)| fp != payload_fp)
     {
         key_map.remove(thread_id);
-        let _ = ui.chats.pending_send_keys_by_thread.try_set(key_map);
+        let _ = ui
+            .chats
+            .turn_sync
+            .pending_send_keys_by_thread
+            .try_set(key_map);
     }
     if ui.chats.selected_thread.try_get().as_deref() == Some(thread_id)
         && ui
             .chats
+            .turn_sync
             .pending_send_key
             .try_get()
             .flatten()
             .is_some_and(|(_, fp)| fp != payload_fp)
     {
-        let _ = ui.chats.pending_send_key.try_set(None);
+        let _ = ui.chats.turn_sync.pending_send_key.try_set(None);
     }
 }
 
 pub(crate) fn clear_pending_send_key(ui: Ui, thread_id: &str) {
     if ui.chats.selected_thread.try_get().as_deref() == Some(thread_id) {
-        let _ = ui.chats.pending_send_key.try_set(None);
+        let _ = ui.chats.turn_sync.pending_send_key.try_set(None);
     }
-    remove_signal_map_key(ui.chats.pending_send_keys_by_thread, thread_id);
+    remove_signal_map_key(ui.chats.turn_sync.pending_send_keys_by_thread, thread_id);
 }
 
 fn clear_pending_send_key_if_matches(ui: Ui, thread_id: &str, req_key: &str) {
-    if let Some(mut key_map) = ui.chats.pending_send_keys_by_thread.try_get()
+    if let Some(mut key_map) = ui.chats.turn_sync.pending_send_keys_by_thread.try_get()
         && key_map.get(thread_id).map(|(k, _)| k.as_str()) == Some(req_key)
     {
         key_map.remove(thread_id);
-        let _ = ui.chats.pending_send_keys_by_thread.try_set(key_map);
+        let _ = ui
+            .chats
+            .turn_sync
+            .pending_send_keys_by_thread
+            .try_set(key_map);
     }
 }
 
@@ -1466,15 +1482,28 @@ pub(crate) fn restore_pending_send_key_if_empty(
     let Some(key) = saved_key else {
         return;
     };
-    if restore_thread_slot && let Some(mut key_map) = ui.chats.pending_send_keys_by_thread.try_get()
+    if restore_thread_slot
+        && let Some(mut key_map) = ui.chats.turn_sync.pending_send_keys_by_thread.try_get()
     {
         key_map
             .entry(thread_id.to_owned())
             .or_insert_with(|| key.clone());
-        let _ = ui.chats.pending_send_keys_by_thread.try_set(key_map);
+        let _ = ui
+            .chats
+            .turn_sync
+            .pending_send_keys_by_thread
+            .try_set(key_map);
     }
-    if restore_selected_slot && ui.chats.pending_send_key.try_get().flatten().is_none() {
-        let _ = ui.chats.pending_send_key.try_set(Some(key));
+    if restore_selected_slot
+        && ui
+            .chats
+            .turn_sync
+            .pending_send_key
+            .try_get()
+            .flatten()
+            .is_none()
+    {
+        let _ = ui.chats.turn_sync.pending_send_key.try_set(Some(key));
     }
 }
 
@@ -1497,11 +1526,12 @@ pub(crate) fn resolve_send_request_key(
         let is_selected = ui.chats.selected_thread.try_get().as_deref() == Some(thread_id);
         let existing = ui
             .chats
+            .turn_sync
             .pending_send_keys_by_thread
             .with_untracked(|m| m.get(thread_id).cloned())
             .or_else(|| {
                 is_selected
-                    .then(|| ui.chats.pending_send_key.get_untracked())
+                    .then(|| ui.chats.turn_sync.pending_send_key.get_untracked())
                     .flatten()
             })
             .filter(|(_, fp)| fp == payload_fp)
@@ -1509,11 +1539,11 @@ pub(crate) fn resolve_send_request_key(
         return existing.unwrap_or_else(|| {
             let k = ui.chats.next_request_key(key_prefix, now_ms);
             let entry = (k.clone(), payload_fp.to_owned());
-            ui.chats.pending_send_keys_by_thread.update(|m| {
+            ui.chats.turn_sync.pending_send_keys_by_thread.update(|m| {
                 m.insert(thread_id.to_owned(), entry.clone());
             });
             if is_selected {
-                ui.chats.pending_send_key.set(Some(entry));
+                ui.chats.turn_sync.pending_send_key.set(Some(entry));
             }
             k
         });
@@ -2090,19 +2120,19 @@ fn remove_signal_set_key(sig: Signal<BTreeSet<String>>, key: &str) {
 
 /// Removes all per-thread turn, queue, draft, idempotency, and config-queue state for `tid`.
 pub(crate) fn clear_thread_turn_state(ui: Ui, tid: &str) {
-    let _ = ui.chats.thread_config_queue.try_with(|q| {
+    let _ = ui.chats.turn_sync.thread_config_queue.try_with(|q| {
         q.clear_thread(tid);
     });
     remove_signal_map_key(ui.chats.threads, tid);
     remove_signal_map_key(ui.chats.pending_turns, tid);
     remove_signal_map_key(ui.chats.settled_turns, tid);
-    remove_signal_set_key(ui.chats.stopping_threads, tid);
+    remove_signal_set_key(ui.chats.turn_sync.stopping_threads, tid);
     remove_signal_set_key(ui.chats.queued_stop_threads, tid);
     remove_signal_set_key(ui.chats.cancelled_threads, tid);
     remove_signal_set_key(ui.chats.syncing_threads, tid);
     remove_signal_map_key(ui.chats.offline_queued_messages, tid);
     remove_signal_map_key(ui.chats.queued_messages, tid);
-    remove_signal_map_key(ui.chats.drafts_by_thread, tid);
-    remove_signal_map_key(ui.chats.pending_send_keys_by_thread, tid);
-    remove_signal_map_key(ui.chats.images_by_thread, tid);
+    remove_signal_map_key(ui.chats.composer.drafts_by_thread, tid);
+    remove_signal_map_key(ui.chats.turn_sync.pending_send_keys_by_thread, tid);
+    remove_signal_map_key(ui.chats.composer.images_by_thread, tid);
 }

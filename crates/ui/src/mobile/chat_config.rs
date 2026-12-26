@@ -1,4 +1,21 @@
 //! Mobile Chat ACP runtime/model/orchestrator quick picker and thread settings sheets.
+//!
+//! ## Boundary Contracts & Invariants
+//! - **Per-host runtime catalog authority**: Every picker and settings sheet resolves ACP runtimes
+//!   strictly for the thread's owning `host_id` via `chat_state::acp_runtimes_for_host`, falling
+//!   back to preview defaults only when the host catalog is empty. Opening either sheet primes
+//!   `ensure_acp_runtimes_for_host` / `refresh_acp_runtimes_for_host` so multi-host model lists
+//!   and effort tiers never bleed across machines.
+//! - **Serialized thread-config mutations**: Quick-picker selections route through
+//!   `turn_engine::dispatch_thread_config_update`, which queues concurrent updates per thread and
+//!   defers snapshot refresh until the last in-flight update settles so rapid model/effort taps
+//!   cannot race or revert each other.
+//! - **Bot vs. conversation routing**: Direct Bot threads and external channel threads route
+//!   settings to the bound bot's `MobileSheet::BotSettings` (host-qualified), whereas project
+//!   conversations and card threads edit thread-level overrides locally in the thread sheet.
+//! - **Offline / gallery parity**: When no RPC dispatcher is attached, archive and config helpers
+//!   apply deterministic local snapshot updates so mobile previews and DST simulations behave
+//!   identically without network I/O.
 use super::{
     MobileSheet, MobileState, MobileTab,
     chats::{ChatThreadViewModel, remote_host_for_entity, resolve_model_display_name},
@@ -168,6 +185,8 @@ fn acp_runtime_picker_list(
     }))
 }
 
+/// Primes the target host's ACP runtime catalog before opening the quick model/effort sheet so
+/// newly viewed remote threads do not display stale or operating-host-only model lists.
 pub(super) fn open_quick_model_picker(
     ui: Ui,
     host_id: &str,
@@ -618,6 +637,11 @@ fn quick_picker_sub_model_dropdown(
         ))
 }
 
+/// Renders the quick model, reasoning-effort, and orchestrator role picker sheet body.
+///
+/// Reacts to `model` so live snapshot hydration updates effective inherited defaults without
+/// resetting the user's filter query, while normalizing legacy `<model>-<effort>` IDs against
+/// the thread host's runtime catalog before dispatching overrides.
 pub(super) fn quick_model_picker_sheet_body(
     ui: Ui,
     model: Memo<ChatThreadViewModel>,
@@ -1640,6 +1664,9 @@ pub(super) fn quick_model_picker_sheet_body(
         )
 }
 
+/// Routes the thread header settings button to either the thread override sheet (for
+/// conversations and card threads) or the host-qualified `MobileSheet::BotSettings` sheet (for
+/// direct Bot and external-channel threads), refreshing the owning host's ACP catalog first.
 pub(super) fn open_thread_settings(
     ui: Ui,
     state: MobileState,
@@ -1668,6 +1695,12 @@ pub(super) fn open_thread_settings(
     }
 }
 
+/// Archives a conversation from the thread settings sheet, closing the sheet and popping back
+/// to the list optimistically.
+///
+/// Guards against duplicate in-flight mutations on `thread_id` and routes remote threads with
+/// explicit `host_id` so multi-host archives commit on the owning host; updates the local
+/// snapshot directly in offline/gallery mode.
 pub(super) fn archive_conversation(
     ui: Ui,
     state: MobileState,
@@ -1715,6 +1748,11 @@ pub(super) fn archive_conversation(
     });
 }
 
+/// Renders the full conversation/card thread settings sheet (rename, ACP runtime, model,
+/// reasoning effort, orchestrator planner/executor roles, and archive).
+///
+/// Initializes form state from a one-shot untracked snapshot of the thread's host catalog so
+/// mid-edit background snapshot refreshes do not clobber unsaved selections.
 pub(super) fn thread_settings_sheet_body(
     ui: Ui,
     state: MobileState,

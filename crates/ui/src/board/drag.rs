@@ -224,7 +224,7 @@ impl BoardDrag {
     fn board_visible(self) -> bool {
         untracked(|| self.board_visible_reactive())
     }
-    fn column_metrics(self) -> (f32, BTreeMap<String, ColumnMetric>) {
+    fn column_metrics(self) -> transitions::ColumnViewport {
         self.metrics.with(|m| {
             let cols = m
                 .columns
@@ -242,7 +242,7 @@ impl BoardDrag {
                     )
                 })
                 .collect();
-            (m.root.w, cols)
+            transitions::ColumnViewport::new(m.root.w, cols)
         })
     }
     fn clear_transitions(self) {
@@ -402,11 +402,14 @@ impl BoardDrag {
 
             batch(|| {
                 if cards_unchanged {
-                    let (_, cols) = self.column_metrics();
+                    let viewport = self.column_metrics();
                     if let Some(rel) = release.as_ref() {
-                        if let Some(spec) =
-                            self.make_release_flight(rel, &new_cards, &new_layout, &cols)
-                        {
+                        if let Some(spec) = self.make_release_flight(
+                            rel,
+                            &new_cards,
+                            &new_layout,
+                            &viewport.columns,
+                        ) {
                             self.flights.update(|all| {
                                 all.retain(|f| f.id != spec.id);
                                 all.push(spec);
@@ -428,7 +431,7 @@ impl BoardDrag {
                 }
 
                 if can_animate {
-                    let (root_w, cols) = self.column_metrics();
+                    let viewport = self.column_metrics();
                     let active_flights = self.flights.get_untracked();
                     let exclude_id = release.as_ref().map(|r| r.card_id.as_str());
                     let mut plan = self.cards.with_untracked(|old_cards| {
@@ -436,13 +439,10 @@ impl BoardDrag {
                             self.metrics.with(|m| {
                                 self.transition_gen.with(|next_gen| {
                                     transitions::plan(
-                                        old_cards,
-                                        &new_cards,
-                                        old_layout,
-                                        &new_layout,
+                                        transitions::BoardSnapshot::new(old_cards, old_layout),
+                                        transitions::BoardSnapshot::new(&new_cards, &new_layout),
                                         &m.heights,
-                                        &cols,
-                                        root_w,
+                                        &viewport,
                                         &active_flights,
                                         exclude_id,
                                         next_gen,
@@ -452,8 +452,12 @@ impl BoardDrag {
                         })
                     });
                     if let Some(rel) = release.as_ref()
-                        && let Some(spec) =
-                            self.make_release_flight(rel, &new_cards, &new_layout, &cols)
+                        && let Some(spec) = self.make_release_flight(
+                            rel,
+                            &new_cards,
+                            &new_layout,
+                            &viewport.columns,
+                        )
                     {
                         plan.flights.retain(|f| f.id != spec.id);
                         plan.flights.push(spec);

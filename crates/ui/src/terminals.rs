@@ -38,32 +38,20 @@ pub(crate) fn host_connect_epoch(ui: Ui, host_id: &str) -> u64 {
         .with(|m| m.get(host_id).copied().unwrap_or(0))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn estimate_terminal_size_for_layout(
-    window_size: (f32, f32),
-    narrow: bool,
-    terminal_sidebar: bool,
-    terminal_width: f32,
-    card_terminal_width: f32,
-    font_size: u16,
-    cell_metrics_milli: Option<(u32, u32)>,
-    for_card_split: bool,
-) -> Option<(u16, u16)> {
+fn terminal_pane_bounds(ui: Ui, for_card_split: bool) -> Option<(f32, f32)> {
+    let window_size = ui.window_size.get_untracked();
     if window_size.0 <= 100.0 || window_size.1 <= 100.0 {
         return None;
     }
+    let narrow = ui.narrow.get_untracked();
     const RAIL_W: f32 = 56.0;
     const TOP_CHROME_H: f32 = 42.0;
     const CARD_TAB_H: f32 = 38.0;
     const UTILITY_BAR_H: f32 = 32.0;
-    #[cfg(target_os = "macos")]
-    const PAD_X: f32 = 8.0;
-    #[cfg(not(target_os = "macos"))]
-    const PAD_X: f32 = 6.0;
-    const PAD_Y: f32 = 6.0;
 
     let avail_w = (window_size.0 - RAIL_W).max(0.0);
     let (pane_w, pane_h) = if for_card_split {
+        let card_terminal_width = ui.card_terminal_width.get_untracked();
         let pane_w = if narrow {
             avail_w
         } else {
@@ -72,6 +60,8 @@ pub(crate) fn estimate_terminal_size_for_layout(
         let pane_h = (window_size.1 - TOP_CHROME_H - CARD_TAB_H - UTILITY_BAR_H).max(0.0);
         (pane_w, pane_h)
     } else {
+        let terminal_sidebar = ui.terminal_sidebar.get_untracked();
+        let terminal_width = ui.terminal_width.get_untracked();
         let sidebar_w = if !narrow && terminal_sidebar {
             terminal_width.clamp(190.0, 544.0_f32.min((avail_w - 300.0).max(190.0)))
         } else {
@@ -81,19 +71,7 @@ pub(crate) fn estimate_terminal_size_for_layout(
         let pane_h = (window_size.1 - TOP_CHROME_H - UTILITY_BAR_H).max(0.0);
         (pane_w, pane_h)
     };
-
-    let (cw, ch) = match cell_metrics_milli {
-        Some((wm, hm)) if wm >= 4000 && hm >= 8000 => (wm as f32 / 1000.0, hm as f32 / 1000.0),
-        _ => {
-            let sz = f32::from(font_size.clamp(9, 32));
-            ((sz * 0.60).max(4.0), (sz * 1.38).ceil().max(8.0))
-        }
-    };
-    let inner_w = (pane_w - PAD_X * 2.0).max(cw * 2.0);
-    let inner_h = (pane_h - PAD_Y * 2.0).max(ch);
-    let cols = (inner_w / cw).floor().clamp(20.0, 500.0) as u16;
-    let rows = (inner_h / ch).floor().clamp(5.0, 200.0) as u16;
-    Some((cols, rows))
+    Some((pane_w, pane_h))
 }
 
 pub(crate) fn launch_terminal_size(ui: Ui, for_card_split: bool) -> Option<(u16, u16)> {
@@ -113,16 +91,9 @@ pub(crate) fn launch_terminal_size(ui: Ui, for_card_split: bool) -> Option<(u16,
             None
         }
     };
-    let size = estimate_terminal_size_for_layout(
-        ui.window_size.get_untracked(),
-        ui.narrow.get_untracked(),
-        ui.terminal_sidebar.get_untracked(),
-        ui.terminal_width.get_untracked(),
-        ui.card_terminal_width.get_untracked(),
-        font_size,
-        cell_metrics,
-        for_card_split,
-    );
+    let size = terminal_pane_bounds(ui, for_card_split).and_then(|(pane_w, pane_h)| {
+        estimate_terminal_size_for_pane_bounds(pane_w, pane_h, font_size, cell_metrics)
+    });
     #[cfg(feature = "native-client")]
     {
         size.or_else(canban_terminal::last_viewport_size)

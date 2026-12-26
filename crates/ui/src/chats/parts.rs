@@ -1568,7 +1568,12 @@ pub fn render_action_card(
                 }
                 state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
             })
-            .disabled(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))),
+            .disabled(move || {
+                ui.chats
+                    .actions_and_folds
+                    .resolving_actions
+                    .with(|s| s.contains(&aid_busy))
+            }),
         );
     }
 
@@ -1670,7 +1675,12 @@ pub fn render_inline_approval(
         }
     });
     let aid_busy = action_id.clone();
-    let busy = computed(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy)));
+    let busy = computed(move || {
+        ui.chats
+            .actions_and_folds
+            .resolving_actions
+            .with(|s| s.contains(&aid_busy))
+    });
     let was_busy = stored(false);
     let aid_err = action_id.clone();
     effect(move || {
@@ -1679,6 +1689,7 @@ pub fn render_inline_approval(
         if prev_busy && !now_busy && locally_resolved.get_untracked().is_some() {
             let failed = ui
                 .chats
+                .actions_and_folds
                 .resolution_keys
                 .try_with(|map| map.keys().any(|(id, _)| id == &aid_err))
                 .unwrap_or(false);

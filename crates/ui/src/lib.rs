@@ -603,13 +603,13 @@ pub fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
     if !plan.chat_resync_hosts.is_empty() {
         let hosts = plan.chat_resync_hosts;
         if matches!(plan.refresh_action, BackendRefreshAction::Full) {
-            let _ = ui.chats.pending_resync_hosts.try_with(|set| {
+            let _ = ui.chats.sync_cursors.pending_resync_hosts.try_with(|set| {
                 for hid in hosts {
                     set.insert(hid);
                 }
             });
         } else {
-            ui.chats.resync_epochs.update(|map| {
+            ui.chats.sync_cursors.resync_epochs.update(|map| {
                 for hid in hosts {
                     let entry = map.entry(hid).or_insert(0);
                     *entry = entry.wrapping_add(1);

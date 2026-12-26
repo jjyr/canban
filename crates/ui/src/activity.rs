@@ -372,7 +372,7 @@ pub fn init(ui: Ui) {
             last_lifecycle.replace(lc) == Lifecycle::Background && lc == Lifecycle::Active;
         if woke_from_sleep || resumed_from_background {
             ui.on_foreground();
-            let _ = ui.chats.pending_resync_hosts.try_with(|set| {
+            let _ = ui.chats.sync_cursors.pending_resync_hosts.try_with(|set| {
                 set.insert("*".to_owned());
             });
             crate::refresh(ui);

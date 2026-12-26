@@ -96,169 +96,183 @@ pub fn render_static_hunk_bar(header_text: &str) -> View {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn render_expander_bar(
-    ui: Ui,
-    ctx: &FileRenderContext,
-    gap_idx: usize,
-    above_hunk: Option<usize>,
-    below_hunk: Option<usize>,
-    remaining: Option<u64>,
-    kind: ExpandKind,
-    label_text: String,
-    is_loading: bool,
-    has_error: bool,
-) -> View {
-    let is_compact = ui.review_state.compact.get_untracked();
-    let gutter_w = if is_compact { 38. } else { 74. };
-    let single_btn_w = if is_compact { 34. } else { 60. };
-    let split_btn_w = if is_compact { 18. } else { 34. };
+/// Geometry and hunk adjacency of a collapsible diff context gap.
+#[derive(Clone, Copy)]
+pub struct ContextGap {
+    pub idx: usize,
+    pub above_hunk: Option<usize>,
+    pub below_hunk: Option<usize>,
+    pub remaining: Option<u64>,
+    pub kind: ExpandKind,
+}
 
-    let make_btn = |icon_kind: Icon,
-                    tooltip_txt: String,
-                    a11y: String,
-                    width: f32,
-                    direction: ExpandDirection| {
-        let ctx_btn = ctx.clone();
-        view()
-            .tooltip(hint_tooltip(tooltip_txt).placement(Placement::Bottom))
-            .child(
-                canban_ui_kit::press_target()
-                    .w(px(width))
-                    .h(px(22.))
+impl ContextGap {
+    pub fn render_bar(
+        self,
+        ui: Ui,
+        ctx: &FileRenderContext,
+        label_text: String,
+        is_loading: bool,
+        has_error: bool,
+    ) -> View {
+        let ContextGap {
+            idx: gap_idx,
+            above_hunk,
+            below_hunk,
+            remaining,
+            kind,
+        } = self;
+        let is_compact = ui.review_state.compact.get_untracked();
+        let gutter_w = if is_compact { 38. } else { 74. };
+        let single_btn_w = if is_compact { 34. } else { 60. };
+        let split_btn_w = if is_compact { 18. } else { 34. };
+
+        let make_btn = |icon_kind: Icon,
+                        tooltip_txt: String,
+                        a11y: String,
+                        width: f32,
+                        direction: ExpandDirection| {
+            let ctx_btn = ctx.clone();
+            view()
+                .tooltip(hint_tooltip(tooltip_txt).placement(Placement::Bottom))
+                .child(
+                    canban_ui_kit::press_target()
+                        .w(px(width))
+                        .h(px(22.))
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .bg(CLEAR)
+                        .hover(|s| s.bg(CARD_HOVER))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .disabled(move || is_loading)
+                        .accessibility_label(a11y)
+                        .on_press(move |_: &()| {
+                            expand_context_gap(
+                                ui,
+                                ctx_btn.clone(),
+                                gap_idx,
+                                above_hunk,
+                                below_hunk,
+                                direction,
+                            );
+                        })
+                        .child(icon_tinted(icon_kind, MUTED).w(px(13.)).h(px(13.))),
+                )
+        };
+
+        let gutter = match kind {
+            ExpandKind::TopOnly => {
+                let tip = match remaining {
+                    Some(r) if r <= CONTEXT_STEP => {
+                        format!(
+                            "Expand remaining {r} line{} above",
+                            if r == 1 { "" } else { "s" }
+                        )
+                    }
+                    _ => format!("Expand {CONTEXT_STEP} lines above"),
+                };
+                view()
+                    .w(px(gutter_w))
+                    .flex_shrink_0()
+                    .flex_row()
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.))
-                    .bg(CLEAR)
-                    .hover(|s| s.bg(CARD_HOVER))
-                    .focus(|s| s.border_1().border_color(ACCENT))
-                    .disabled(move || is_loading)
-                    .accessibility_label(a11y)
-                    .on_press(move |_: &()| {
-                        expand_context_gap(
-                            ui,
-                            ctx_btn.clone(),
-                            gap_idx,
-                            above_hunk,
-                            below_hunk,
-                            direction,
-                        );
-                    })
-                    .child(icon_tinted(icon_kind, MUTED).w(px(13.)).h(px(13.))),
-            )
-    };
-
-    let gutter = match kind {
-        ExpandKind::TopOnly => {
-            let tip = match remaining {
-                Some(r) if r <= CONTEXT_STEP => {
-                    format!(
-                        "Expand remaining {r} line{} above",
-                        if r == 1 { "" } else { "s" }
-                    )
-                }
-                _ => format!("Expand {CONTEXT_STEP} lines above"),
-            };
-            view()
+                    .child(make_btn(
+                        Icon::ArrowUp,
+                        tip.clone(),
+                        tip,
+                        single_btn_w,
+                        ExpandDirection::Up,
+                    ))
+            }
+            ExpandKind::BottomOnly => {
+                let tip = match remaining {
+                    Some(r) if r <= CONTEXT_STEP => {
+                        format!(
+                            "Expand remaining {r} line{} below",
+                            if r == 1 { "" } else { "s" }
+                        )
+                    }
+                    _ => format!("Expand {CONTEXT_STEP} lines below"),
+                };
+                view()
+                    .w(px(gutter_w))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .child(make_btn(
+                        Icon::ArrowDown,
+                        tip.clone(),
+                        tip,
+                        single_btn_w,
+                        ExpandDirection::Down,
+                    ))
+            }
+            ExpandKind::MergeAll => {
+                let r = remaining.unwrap_or(CONTEXT_STEP);
+                let tip = format!(
+                    "Expand all {r} hidden line{}",
+                    if r == 1 { "" } else { "s" }
+                );
+                view()
+                    .w(px(gutter_w))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .child(make_btn(
+                        Icon::ChevronsUpDown,
+                        tip.clone(),
+                        tip,
+                        single_btn_w,
+                        ExpandDirection::All,
+                    ))
+            }
+            ExpandKind::SplitUpDown => view()
                 .w(px(gutter_w))
                 .flex_shrink_0()
                 .flex_row()
                 .items_center()
                 .justify_center()
+                .gap(px(if is_compact { 2. } else { 4. }))
                 .child(make_btn(
                     Icon::ArrowUp,
-                    tip.clone(),
-                    tip,
-                    single_btn_w,
+                    format!("Expand {CONTEXT_STEP} lines up"),
+                    format!("Expand {CONTEXT_STEP} lines up"),
+                    split_btn_w,
                     ExpandDirection::Up,
                 ))
-        }
-        ExpandKind::BottomOnly => {
-            let tip = match remaining {
-                Some(r) if r <= CONTEXT_STEP => {
-                    format!(
-                        "Expand remaining {r} line{} below",
-                        if r == 1 { "" } else { "s" }
-                    )
-                }
-                _ => format!("Expand {CONTEXT_STEP} lines below"),
-            };
-            view()
-                .w(px(gutter_w))
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .justify_center()
                 .child(make_btn(
                     Icon::ArrowDown,
-                    tip.clone(),
-                    tip,
-                    single_btn_w,
+                    format!("Expand {CONTEXT_STEP} lines down"),
+                    format!("Expand {CONTEXT_STEP} lines down"),
+                    split_btn_w,
                     ExpandDirection::Down,
-                ))
-        }
-        ExpandKind::MergeAll => {
-            let r = remaining.unwrap_or(CONTEXT_STEP);
-            let tip = format!(
-                "Expand all {r} hidden line{}",
-                if r == 1 { "" } else { "s" }
-            );
-            view()
-                .w(px(gutter_w))
-                .flex_shrink_0()
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .child(make_btn(
-                    Icon::ChevronsUpDown,
-                    tip.clone(),
-                    tip,
-                    single_btn_w,
-                    ExpandDirection::All,
-                ))
-        }
-        ExpandKind::SplitUpDown => view()
-            .w(px(gutter_w))
-            .flex_shrink_0()
+                )),
+        };
+
+        view()
+            .w_full()
+            .min_h(px(26.))
+            .px_2()
+            .py_0p5()
             .flex_row()
             .items_center()
-            .justify_center()
-            .gap(px(if is_compact { 2. } else { 4. }))
-            .child(make_btn(
-                Icon::ArrowUp,
-                format!("Expand {CONTEXT_STEP} lines up"),
-                format!("Expand {CONTEXT_STEP} lines up"),
-                split_btn_w,
-                ExpandDirection::Up,
-            ))
-            .child(make_btn(
-                Icon::ArrowDown,
-                format!("Expand {CONTEXT_STEP} lines down"),
-                format!("Expand {CONTEXT_STEP} lines down"),
-                split_btn_w,
-                ExpandDirection::Down,
-            )),
-    };
-
-    view()
-        .w_full()
-        .min_h(px(26.))
-        .px_2()
-        .py_0p5()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .bg(INSET)
-        .child(gutter)
-        .child(
-            label(label_text)
-                .flex_1()
-                .min_w(px(0.))
-                .truncate()
-                .font_family(MONO_FONT)
-                .text_size(px(11.5))
-                .text_color(if has_error { DANGER } else { MUTED }),
-        )
+            .gap_2()
+            .bg(INSET)
+            .child(gutter)
+            .child(
+                label(label_text)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .text_color(if has_error { DANGER } else { MUTED }),
+            )
+    }
 }
 
 pub fn expand_context_gap(

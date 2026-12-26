@@ -402,7 +402,7 @@ fn acp_runtime_dropdown_pill(
     ui: Ui,
     picker: Memo<Option<ComposerModelPicker>>,
 ) -> impl IntoElement {
-    let open = ui.chats.acp_picker_open;
+    let open = ui.chats.popovers.acp_picker_open;
     let trigger = press_target()
         .h(px(28.))
         .px_2()
@@ -1004,7 +1004,7 @@ fn acp_runtime_popover_body(
 }
 
 fn conversation_menu_button(ui: Ui, thread_id: String, conv_title: String) -> impl IntoElement {
-    let open = ui.chats.conv_menu_open;
+    let open = ui.chats.popovers.conv_menu_open;
     let trigger = press_target()
         .w(px(26.))
         .h(px(26.))
@@ -1700,7 +1700,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 )),
         )
         .child(when(
-            move || ui.chats.rename_conv_open.get(),
+            move || ui.chats.popovers.rename_conv_open.get(),
             move || rename_conversation_modal(ui),
         ))
 }
@@ -1764,7 +1764,7 @@ fn needs_you_strip(ui: Ui) -> impl IntoElement {
         if m.open_actions.is_empty() && m.resolved_actions.is_empty() {
             return view().into_element();
         }
-        let collapsed = ui.chats.needs_you_collapsed.get();
+        let collapsed = ui.chats.popovers.needs_you_collapsed.get();
         let open_count = m.open_actions.len();
 
         let header =
@@ -1783,7 +1783,7 @@ fn needs_you_strip(ui: Ui) -> impl IntoElement {
                         .items_center()
                         .gap_1p5()
                         .on_press(move |_: &()| {
-                            ui.chats.needs_you_collapsed.update(|c| *c = !*c);
+                            ui.chats.popovers.needs_you_collapsed.update(|c| *c = !*c);
                         })
                         .child(
                             muted(if collapsed { "▸" } else { "▾" })
@@ -1865,7 +1865,12 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
             compact_action(opt.label.clone(), variant, move |_| {
                 state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
             })
-            .disabled(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))),
+            .disabled(move || {
+                ui.chats
+                    .actions_and_folds
+                    .resolving_actions
+                    .with(|s| s.contains(&aid_busy))
+            }),
         );
     }
 
@@ -3854,7 +3859,12 @@ fn render_part(
             let key = part_key.to_owned();
             let toggle_key = key.clone();
             let text_body = text.clone();
-            let expanded = computed(move || ui.chats.expanded_thinking.with(|s| s.contains(&key)));
+            let expanded = computed(move || {
+                ui.chats
+                    .actions_and_folds
+                    .expanded_thinking
+                    .with(|s| s.contains(&key))
+            });
             view()
                 .pl_2p5()
                 .border_l(px(2.))
@@ -4397,7 +4407,7 @@ fn composer(ui: Ui) -> impl IntoElement {
     let covered = computed(move || {
         ui.overlays.quick_open.get()
             || !ui.utility_bar.popup.get().is_empty()
-            || ui.chats.rename_conv_open.get()
+            || ui.chats.popovers.rename_conv_open.get()
     });
     let current = computed(move || ui.page.get() == "chats" && !ui.files.sidebar_focused.get());
     editor.restore_after(covered, current);
@@ -4418,7 +4428,7 @@ fn composer(ui: Ui) -> impl IntoElement {
             && !ui.files.sidebar_focused.get()
             && !ui.overlays.quick_open.get()
             && ui.utility_bar.popup.get().is_empty()
-            && !ui.chats.rename_conv_open.get()
+            && !ui.chats.popovers.rename_conv_open.get()
     };
 
     editor.on_submit(shortcut_allowed, move || {
@@ -4542,7 +4552,10 @@ fn composer(ui: Ui) -> impl IntoElement {
 
     let session_usage = computed(move || {
         let tid = ui.chats.selected_thread.get();
-        ui.chats.session_usage.with(|m| m.get(&tid).cloned())
+        ui.chats
+            .turn_sync
+            .session_usage
+            .with(|m| m.get(&tid).cloned())
     });
 
     let scope_project = computed(move || {
@@ -4622,8 +4635,7 @@ fn composer(ui: Ui) -> impl IntoElement {
         ui.chats.draft,
         scope_project,
         crate::references::ReferenceFormat::Markdown,
-        None,
-        Some(ui.chats.bot_commands),
+        Some(ui.chats.catalog.commands),
     );
 
     // Fetch `acp.commands.list` whenever the active host, effective ACP runtime,
@@ -4654,7 +4666,7 @@ fn composer(ui: Ui) -> impl IntoElement {
         let cache_key = full_key
             .as_ref()
             .map(|(host, agent, scope, _, _)| (host.clone(), agent.clone(), scope.clone()));
-        let (ev_seq, _ev_bot_id) = ui.chats.bot_commands_event.get();
+        let (ev_seq, _ev_bot_id) = ui.chats.catalog.commands_event.get();
         let ready = ui.snapshot_ready.get();
         let prev_key = last_commands_key.with(|k| k.clone());
         let prev_seq = last_cmd_event_seq.get();
@@ -4733,7 +4745,11 @@ fn composer(ui: Ui) -> impl IntoElement {
         });
         let runtimes = state::acp_runtimes_for_host(ui, &thread_host);
         let has_acp_runtime = state::has_available_acp_runtime(&runtimes, &profiles);
-        let stopping = ui.chats.stopping_threads.with(|s| s.contains(&thread_id));
+        let stopping = ui
+            .chats
+            .turn_sync
+            .stopping_threads
+            .with(|s| s.contains(&thread_id));
         let queued_stop = ui
             .chats
             .queued_stop_threads
@@ -4778,6 +4794,7 @@ fn composer(ui: Ui) -> impl IntoElement {
         let tid = ui.chats.selected_thread.get();
         let items: Vec<ChatImageAttachment> = ui
             .chats
+            .composer
             .images_by_thread
             .with(|m| m.get(&tid).cloned().unwrap_or_default());
         (tid, items)
@@ -5986,8 +6003,8 @@ fn rename_conversation_modal(ui: Ui) -> impl IntoElement {
         move |_| state::close_rename_conversation(ui),
     );
     let save = move || {
-        let tid = ui.chats.rename_conv_thread_id.get_untracked();
-        let title = ui.chats.rename_conv_title.get_untracked();
+        let tid = ui.chats.popovers.rename_conv_thread_id.get_untracked();
+        let title = ui.chats.popovers.rename_conv_title.get_untracked();
         if !tid.is_empty() && !title.trim().is_empty() {
             state::update_conversation(ui, tid, Some(title), None, None, None);
         }
@@ -6044,8 +6061,8 @@ fn rename_conversation_modal(ui: Ui) -> impl IntoElement {
                                 })),
                         )
                         .child(view().p_4().gap_2().child(bound_field(
-                            move || ui.chats.rename_conv_title.get(),
-                            move |v| ui.chats.rename_conv_title.set(v.to_owned()),
+                            move || ui.chats.popovers.rename_conv_title.get(),
+                            move |v| ui.chats.popovers.rename_conv_title.set(v.to_owned()),
                             "Conversation title",
                         )))
                         .child(
@@ -6065,7 +6082,10 @@ fn rename_conversation_modal(ui: Ui) -> impl IntoElement {
                                 .child(
                                     compact_action("Save", Variant::Primary, move |_| save())
                                         .disabled(move || {
-                                            ui.chats.rename_conv_title.with(|t| t.trim().is_empty())
+                                            ui.chats
+                                                .popovers
+                                                .rename_conv_title
+                                                .with(|t| t.trim().is_empty())
                                         }),
                                 ),
                         ),

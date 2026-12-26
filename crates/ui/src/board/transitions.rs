@@ -89,35 +89,78 @@ fn is_horizontally_visible(x: f32, w: f32, root_w: f32) -> bool {
     root_w > 0.0 && w > 0.0 && x + w > 0.0 && x < root_w
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct BoardSnapshot<'a> {
+    pub cards: &'a [Card],
+    pub layout: &'a Layout,
+}
+
+impl<'a> BoardSnapshot<'a> {
+    pub(super) fn new(cards: &'a [Card], layout: &'a Layout) -> Self {
+        Self { cards, layout }
+    }
+
+    fn cards_by_id(&self) -> HashMap<&'a str, &'a Card> {
+        self.cards.iter().map(|c| (c.id.as_str(), c)).collect()
+    }
+
+    fn resting_y(&self, card_id: &str) -> Option<f32> {
+        self.layout.resting.get(card_id).copied()
+    }
+}
+
+pub(super) struct ColumnViewport {
+    pub root_w: f32,
+    pub columns: BTreeMap<String, ColumnMetric>,
+}
+
+impl ColumnViewport {
+    pub(super) fn new(root_w: f32, columns: BTreeMap<String, ColumnMetric>) -> Self {
+        Self { root_w, columns }
+    }
+
+    fn has_geometry(&self) -> bool {
+        self.root_w > 0.0 && !self.columns.is_empty()
+    }
+
+    fn is_compact(&self) -> bool {
+        self.columns.len() <= 1
+    }
+
+    fn get(&self, stage: &str) -> Option<&ColumnMetric> {
+        self.columns.get(stage)
+    }
+
+    fn is_horizontally_visible(&self, col: &ColumnMetric) -> bool {
+        is_horizontally_visible(col.x, col.w, self.root_w)
+    }
+}
+
 /// Computes non-blocking Board transitions by diffing previous vs. next Cards
 /// and resting layout coordinates against measured column viewports.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn plan(
-    old_cards: &[Card],
-    new_cards: &[Card],
-    old_layout: &Layout,
-    new_layout: &Layout,
+    prev: BoardSnapshot<'_>,
+    next: BoardSnapshot<'_>,
     heights: &BTreeMap<String, f32>,
-    columns: &BTreeMap<String, ColumnMetric>,
-    root_w: f32,
+    viewport: &ColumnViewport,
     active_flights: &[FlightSpec],
     exclude_flight_id: Option<&str>,
     next_gen: &mut u64,
 ) -> TransitionPlan {
     let mut result = TransitionPlan::default();
-    let old_by_id: HashMap<&str, &Card> = old_cards.iter().map(|c| (c.id.as_str(), c)).collect();
-    let new_by_id: HashMap<&str, &Card> = new_cards.iter().map(|c| (c.id.as_str(), c)).collect();
+    let old_by_id = prev.cards_by_id();
+    let new_by_id = next.cards_by_id();
     let active_by_id: HashMap<&str, &FlightSpec> =
         active_flights.iter().map(|f| (f.id.as_str(), f)).collect();
-    let has_geometry = root_w > 0.0 && !columns.is_empty();
-    let compact = columns.len() <= 1;
+    let has_geometry = viewport.has_geometry();
+    let compact = viewport.is_compact();
 
     let mut take_gen = || {
         *next_gen = next_gen.wrapping_add(1);
         *next_gen
     };
 
-    for new_card in new_cards {
+    for new_card in next.cards {
         if exclude_flight_id == Some(new_card.id.as_str()) {
             continue;
         }
@@ -131,10 +174,10 @@ pub(super) fn plan(
                 if !has_geometry {
                     continue;
                 }
-                let old_col = columns.get(&old_card.stage);
-                let new_col = columns.get(&new_card.stage);
-                let old_rest = old_layout.resting.get(&new_card.id).copied();
-                let new_rest = new_layout.resting.get(&new_card.id).copied();
+                let old_col = viewport.get(&old_card.stage);
+                let new_col = viewport.get(&new_card.stage);
+                let old_rest = prev.resting_y(&new_card.id);
+                let new_rest = next.resting_y(&new_card.id);
 
                 if !compact
                     && let (Some(oc), Some(nc), Some(oy), Some(ny)) =
@@ -148,8 +191,8 @@ pub(super) fn plan(
                     let raw_to_y = nc.y + (ny - nc.offset);
                     let from_vis_y = is_vertically_visible(raw_from_y, card_h, oc.y, oc.h);
                     let to_vis_y = is_vertically_visible(raw_to_y, card_h, nc.y, nc.h);
-                    let from_visible = from_vis_y && is_horizontally_visible(oc.x, oc.w, root_w);
-                    let to_visible = to_vis_y && is_horizontally_visible(nc.x, nc.w, root_w);
+                    let from_visible = from_vis_y && viewport.is_horizontally_visible(oc);
+                    let to_visible = to_vis_y && viewport.is_horizontally_visible(nc);
 
                     if let Some(prev) = existing_flight {
                         if to_visible || prev.to_opacity > 0.0 {
@@ -202,7 +245,7 @@ pub(super) fn plan(
                     // Compact single-column mode or unmounted source/destination column:
                     // avoid fake cross-column flight; lightly fade in/out in place.
                     if let (Some(nc), Some(ny)) = (new_col, new_rest)
-                        && is_horizontally_visible(nc.x, nc.w, root_w)
+                        && viewport.is_horizontally_visible(nc)
                         && is_vertically_visible(nc.y + (ny - nc.offset), card_h, nc.y, nc.h)
                     {
                         result
@@ -210,7 +253,7 @@ pub(super) fn plan(
                             .insert(new_card.id.clone(), EntryKind::CompactFadeIn);
                     } else if let (Some(oc), Some(oy)) = (old_col, old_rest) {
                         let raw_y = oc.y + (oy - oc.offset);
-                        if is_horizontally_visible(oc.x, oc.w, root_w)
+                        if viewport.is_horizontally_visible(oc)
                             && is_vertically_visible(raw_y, card_h, oc.y, oc.h)
                         {
                             result.exits.push(ExitSpec {
@@ -227,13 +270,12 @@ pub(super) fn plan(
             } else if let Some(prev) = existing_flight {
                 // Card was already mid-flight into this column; keep its flight live
                 // and retarget if its destination slot shifted.
-                if let (Some(nc), Some(ny)) = (
-                    columns.get(&new_card.stage),
-                    new_layout.resting.get(&new_card.id).copied(),
-                ) {
+                if let (Some(nc), Some(ny)) =
+                    (viewport.get(&new_card.stage), next.resting_y(&new_card.id))
+                {
                     let raw_to_y = nc.y + (ny - nc.offset);
                     let to_vis_y = is_vertically_visible(raw_to_y, card_h, nc.y, nc.h);
-                    let to_visible = to_vis_y && is_horizontally_visible(nc.x, nc.w, root_w);
+                    let to_visible = to_vis_y && viewport.is_horizontally_visible(nc);
                     let target_y = if to_vis_y {
                         raw_to_y
                     } else {
@@ -261,18 +303,16 @@ pub(super) fn plan(
                 }
             }
         } else if has_geometry
-            && let (Some(nc), Some(ny)) = (
-                columns.get(&new_card.stage),
-                new_layout.resting.get(&new_card.id).copied(),
-            )
-            && is_horizontally_visible(nc.x, nc.w, root_w)
+            && let (Some(nc), Some(ny)) =
+                (viewport.get(&new_card.stage), next.resting_y(&new_card.id))
+            && viewport.is_horizontally_visible(nc)
             && is_vertically_visible(nc.y + (ny - nc.offset), card_h, nc.y, nc.h)
         {
             result.entries.insert(new_card.id.clone(), EntryKind::PopIn);
         }
     }
 
-    for old_card in old_cards {
+    for old_card in prev.cards {
         if new_by_id.contains_key(old_card.id.as_str()) {
             continue;
         }
@@ -291,12 +331,10 @@ pub(super) fn plan(
             .get(&old_card.id)
             .copied()
             .unwrap_or(model::DEFAULT_HEIGHT);
-        if let (Some(oc), Some(oy)) = (
-            columns.get(&old_card.stage),
-            old_layout.resting.get(&old_card.id).copied(),
-        ) {
+        if let (Some(oc), Some(oy)) = (viewport.get(&old_card.stage), prev.resting_y(&old_card.id))
+        {
             let raw_y = oc.y + (oy - oc.offset);
-            if is_horizontally_visible(oc.x, oc.w, root_w)
+            if viewport.is_horizontally_visible(oc)
                 && is_vertically_visible(raw_y, card_h, oc.y, oc.h)
             {
                 result.exits.push(ExitSpec {
@@ -396,13 +434,10 @@ mod tests {
         let mut next_gen = 0;
 
         let p = plan(
-            &old_cards,
-            &new_cards,
-            &old_layout,
-            &new_layout,
+            BoardSnapshot::new(&old_cards, &old_layout),
+            BoardSnapshot::new(&new_cards, &new_layout),
             &heights,
-            &cols(),
-            1000.0,
+            &ColumnViewport::new(1000.0, cols()),
             &[],
             None,
             &mut next_gen,
@@ -422,13 +457,10 @@ mod tests {
         assert!(p.exits.is_empty());
 
         let excluded = plan(
-            &old_cards,
-            &new_cards,
-            &old_layout,
-            &new_layout,
+            BoardSnapshot::new(&old_cards, &old_layout),
+            BoardSnapshot::new(&new_cards, &new_layout),
             &heights,
-            &cols(),
-            1000.0,
+            &ColumnViewport::new(1000.0, cols()),
             &[],
             Some("a"),
             &mut next_gen,
@@ -454,13 +486,10 @@ mod tests {
         let mut next_gen = 0;
 
         let one_side = plan(
-            &old_cards,
-            &new_cards,
-            &old_layout,
-            &new_layout,
+            BoardSnapshot::new(&old_cards, &old_layout),
+            BoardSnapshot::new(&new_cards, &new_layout),
             &heights,
-            &cols(),
-            1000.0,
+            &ColumnViewport::new(1000.0, cols()),
             &[],
             None,
             &mut next_gen,
@@ -474,13 +503,10 @@ mod tests {
         let mut scrolled_cols = cols();
         scrolled_cols.get_mut("develop").unwrap().offset = 2000.0;
         let both_offscreen = plan(
-            &old_cards,
-            &new_cards,
-            &old_layout,
-            &new_layout,
+            BoardSnapshot::new(&old_cards, &old_layout),
+            BoardSnapshot::new(&new_cards, &new_layout),
             &heights,
-            &scrolled_cols,
-            1000.0,
+            &ColumnViewport::new(1000.0, scrolled_cols),
             &[],
             None,
             &mut next_gen,
@@ -501,13 +527,10 @@ mod tests {
         let mut next_gen = 0;
 
         let p1 = plan(
-            &c1,
-            &c2,
-            &l1,
-            &l2,
+            BoardSnapshot::new(&c1, &l1),
+            BoardSnapshot::new(&c2, &l2),
             &heights,
-            &cols(),
-            1000.0,
+            &ColumnViewport::new(1000.0, cols()),
             &[],
             None,
             &mut next_gen,
@@ -517,13 +540,10 @@ mod tests {
         let g1 = p1.flights[0].generation;
 
         let p2 = plan(
-            &c2,
-            &c3,
-            &l2,
-            &l3,
+            BoardSnapshot::new(&c2, &l2),
+            BoardSnapshot::new(&c3, &l3),
             &heights,
-            &cols(),
-            1000.0,
+            &ColumnViewport::new(1000.0, cols()),
             &p1.flights,
             None,
             &mut next_gen,
@@ -555,13 +575,10 @@ mod tests {
         let mut next_gen = 0;
 
         let plan = plan(
-            &old_cards,
-            &new_cards,
-            &old_layout,
-            &new_layout,
+            BoardSnapshot::new(&old_cards, &old_layout),
+            BoardSnapshot::new(&new_cards, &new_layout),
             &heights,
-            &compact_cols,
-            360.0,
+            &ColumnViewport::new(360.0, compact_cols),
             &[],
             None,
             &mut next_gen,
@@ -584,13 +601,10 @@ mod tests {
         let mut next_gen = 0;
 
         let plan = plan(
-            &old_cards,
-            &new_cards,
-            &old_layout,
-            &new_layout,
+            BoardSnapshot::new(&old_cards, &old_layout),
+            BoardSnapshot::new(&new_cards, &new_layout),
             &heights,
-            &cols(),
-            1000.0,
+            &ColumnViewport::new(1000.0, cols()),
             &[],
             None,
             &mut next_gen,

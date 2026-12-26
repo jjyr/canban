@@ -1,6 +1,6 @@
 use super::context::{
-    CONTEXT_STEP, ExpandKind, FileRenderContext, anchor_ref_for, expanded_context_line,
-    render_expander_bar, render_static_hunk_bar,
+    CONTEXT_STEP, ContextGap, ExpandKind, FileRenderContext, anchor_ref_for, expanded_context_line,
+    render_static_hunk_bar,
 };
 use super::git_ops;
 use super::model::{
@@ -1882,101 +1882,19 @@ fn render_file_card(
     };
     let ctx = item.ctx.clone();
     let key = ctx.key.clone();
-    let path = ctx.path.clone();
-    let section = ctx.section.clone();
     let target = element_ref();
     st.file_targets.with(|targets| {
         targets.insert(key.clone(), target);
     });
 
-    let pending_path = path.clone();
-    let pending_section = section.clone();
-    let file_pending_count = computed(move || {
-        st.pending_comments.with(|comments| {
-            comments
-                .iter()
-                .filter(|c| c.path == pending_path && c.section == pending_section)
-                .count()
-        })
-    });
-
-    let header = render_file_header(ui, &item, file_pending_count, density);
+    let signals = FileDiffSignals::for_file(ui, &ctx);
+    let header = render_file_header(ui, &item, signals.pending_count, density);
 
     let collapse_key = key.clone();
     let initially_folded = item.initially_auto_folded;
     let is_collapsed = computed(move || {
         st.collapsed_files.with(|set| set.contains(&collapse_key))
             || (initially_folded && !deferred_applied.get())
-    });
-
-    // Per-file scoped memos so interacting with one file never re-renders any other file.
-    let active_path = path.clone();
-    let active_section = section.clone();
-    let file_active_line = computed(move || {
-        st.active_line
-            .get()
-            .filter(|t| t.path == active_path && t.section == active_section)
-    });
-    let pend_path = path.clone();
-    let pend_section = section.clone();
-    let file_pending = computed(move || {
-        st.pending_comments.with(|all| {
-            all.iter()
-                .filter(|c| {
-                    c.source == AnnotationSource::Diff
-                        && c.path == pend_path
-                        && c.section == pend_section
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        })
-    });
-    let thread_ids: Arc<BTreeSet<u64>> = Arc::new(
-        ctx.remote_threads
-            .iter()
-            .filter_map(|t| t["id"].as_u64())
-            .filter(|&id| id > 0)
-            .collect(),
-    );
-    let edit_ids = thread_ids.clone();
-    let file_editing_remote = computed(move || {
-        st.editing_remote_comment
-            .get()
-            .filter(|id| edit_ids.contains(id))
-    });
-    let del_ids = thread_ids;
-    let file_deleting_remote = computed(move || {
-        st.deleting_remote_comment
-            .get()
-            .filter(|id| del_ids.contains(id))
-    });
-    let gaps_key = key.clone();
-    let file_expanded_gaps = computed(move || {
-        st.expanded_gaps.with(|map| {
-            map.iter()
-                .filter(|((k, _), _)| k == &gaps_key)
-                .map(|((_, idx), exp)| (*idx, *exp))
-                .collect::<BTreeMap<usize, super::model::GapExpansion>>()
-        })
-    });
-    let load_key = key.clone();
-    let file_loading = computed(move || st.file_lines_loading.with(|s| s.contains(&load_key)));
-    let err_key = key.clone();
-    let file_error = computed(move || st.file_lines_errors.with(|m| m.get(&err_key).cloned()));
-    let cache_key = ctx.cache_key();
-    let file_cache_ready = computed(move || {
-        let _rev = st.file_lines_revision.get();
-        st.file_lines_cache
-            .with(|c| c.get(&cache_key).map(|entry| entry.total_lines))
-    });
-    let has_remote_threads = !ctx.remote_threads.is_empty();
-    let login_sig = ctx.login;
-    let file_login = computed(move || {
-        if has_remote_threads {
-            login_sig.get()
-        } else {
-            None
-        }
     });
 
     let fold_reason = item.fold_reason;
@@ -2025,21 +1943,418 @@ fn render_file_card(
                 view().into_element()
             }
         } else {
-            render_file_body(
-                ui,
-                &ctx,
-                file_active_line.get(),
-                &file_pending.get(),
-                file_editing_remote.get(),
-                file_deleting_remote.get(),
-                file_login.get(),
-                &file_expanded_gaps.get(),
-                file_loading.get(),
-                file_error.get(),
-                file_cache_ready.get().is_some(),
-            )
+            signals.render_body(ui, &ctx)
         }
     }))
+}
+
+/// Per-file scoped reactive subscriptions so interacting with one file (line selection,
+/// inline comments, remote comment edits, context gap loading) never re-renders sibling files.
+#[derive(Clone, Copy)]
+struct FileDiffSignals {
+    pending_count: Memo<usize>,
+    active_line: Memo<Option<LineTarget>>,
+    pending: Memo<Vec<PendingInlineComment>>,
+    editing_remote: Memo<Option<u64>>,
+    deleting_remote: Memo<Option<u64>>,
+    expanded_gaps: Memo<BTreeMap<usize, super::model::GapExpansion>>,
+    loading: Memo<bool>,
+    error: Memo<Option<String>>,
+    cache_ready: Memo<Option<usize>>,
+    login: Memo<Option<String>>,
+}
+
+impl FileDiffSignals {
+    fn for_file(ui: Ui, ctx: &FileRenderContext) -> Self {
+        let st = ui.review_state;
+        let key = ctx.key.clone();
+        let path = ctx.path.clone();
+        let section = ctx.section.clone();
+
+        let pending_path = path.clone();
+        let pending_section = section.clone();
+        let pending_count = computed(move || {
+            st.pending_comments.with(|comments| {
+                comments
+                    .iter()
+                    .filter(|c| c.path == pending_path && c.section == pending_section)
+                    .count()
+            })
+        });
+
+        let active_path = path.clone();
+        let active_section = section.clone();
+        let active_line = computed(move || {
+            st.active_line
+                .get()
+                .filter(|t| t.path == active_path && t.section == active_section)
+        });
+        let pend_path = path;
+        let pend_section = section;
+        let pending = computed(move || {
+            st.pending_comments.with(|all| {
+                all.iter()
+                    .filter(|c| {
+                        c.source == AnnotationSource::Diff
+                            && c.path == pend_path
+                            && c.section == pend_section
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+        });
+        let thread_ids: Arc<BTreeSet<u64>> = Arc::new(
+            ctx.remote_threads
+                .iter()
+                .filter_map(|t| t["id"].as_u64())
+                .filter(|&id| id > 0)
+                .collect(),
+        );
+        let edit_ids = thread_ids.clone();
+        let editing_remote = computed(move || {
+            st.editing_remote_comment
+                .get()
+                .filter(|id| edit_ids.contains(id))
+        });
+        let del_ids = thread_ids;
+        let deleting_remote = computed(move || {
+            st.deleting_remote_comment
+                .get()
+                .filter(|id| del_ids.contains(id))
+        });
+        let gaps_key = key.clone();
+        let expanded_gaps = computed(move || {
+            st.expanded_gaps.with(|map| {
+                map.iter()
+                    .filter(|((k, _), _)| k == &gaps_key)
+                    .map(|((_, idx), exp)| (*idx, *exp))
+                    .collect::<BTreeMap<usize, super::model::GapExpansion>>()
+            })
+        });
+        let load_key = key.clone();
+        let loading = computed(move || st.file_lines_loading.with(|s| s.contains(&load_key)));
+        let err_key = key;
+        let error = computed(move || st.file_lines_errors.with(|m| m.get(&err_key).cloned()));
+        let cache_key = ctx.cache_key();
+        let cache_ready = computed(move || {
+            let _rev = st.file_lines_revision.get();
+            st.file_lines_cache
+                .with(|c| c.get(&cache_key).map(|entry| entry.total_lines))
+        });
+        let has_remote_threads = !ctx.remote_threads.is_empty();
+        let login_sig = ctx.login;
+        let login = computed(move || {
+            if has_remote_threads {
+                login_sig.get()
+            } else {
+                None
+            }
+        });
+        Self {
+            pending_count,
+            active_line,
+            pending,
+            editing_remote,
+            deleting_remote,
+            expanded_gaps,
+            loading,
+            error,
+            cache_ready,
+            login,
+        }
+    }
+
+    fn render_body(self, ui: Ui, ctx: &FileRenderContext) -> AnyElement {
+        let active_line = self.active_line.get();
+        let pending_all = self.pending.get();
+        let editing_remote = self.editing_remote.get();
+        let deleting_remote = self.deleting_remote.get();
+        let my_login = self.login.get();
+        let expanded_gaps = self.expanded_gaps.get();
+        let is_loading = self.loading.get();
+        let load_err = self.error.get();
+        let has_cached_file = self.cache_ready.get().is_some();
+
+        let st = ui.review_state;
+        let cache_key = ctx.cache_key();
+        let cached_file = if has_cached_file {
+            st.file_lines_cache.with(|c| c.get(&cache_key))
+        } else {
+            None
+        };
+
+        let mut threads_by_line: HashMap<(u64, &str), Vec<&Value>> = HashMap::new();
+        for rt in ctx.remote_threads.iter() {
+            if let Some(ln) = rt["line"].as_u64().or_else(|| rt["original_line"].as_u64()) {
+                let side = rt["side"].as_str().unwrap_or("RIGHT");
+                threads_by_line.entry((ln, side)).or_default().push(rt);
+            }
+        }
+        let mut pending_by_line: HashMap<(u64, &str), Vec<&PendingInlineComment>> = HashMap::new();
+        for item in &pending_all {
+            if item.line > 0 {
+                pending_by_line
+                    .entry((item.anchor_line(), item.side.as_str()))
+                    .or_default()
+                    .push(item);
+            }
+        }
+
+        let mut rendered_comment_ids = BTreeSet::new();
+        if let Some(ref edit_id) = active_line.as_ref().and_then(|t| t.editing_id.clone()) {
+            rendered_comment_ids.insert(edit_id.clone());
+        }
+
+        let mut renderer = DiffBodyRenderer {
+            ui,
+            ctx,
+            active_line,
+            threads_by_line: &threads_by_line,
+            pending_by_line: &pending_by_line,
+            editing_remote,
+            deleting_remote,
+            my_login: my_login.as_deref(),
+            rendered_comment_ids,
+            builder: DiffBodyBuilder::new(),
+        };
+
+        let body = if ctx.patch.trim().is_empty() || ctx.hunks.is_empty() {
+            view().p_3().child(muted("No textual diff")).into_element()
+        } else {
+            let hunks = &ctx.hunks;
+            let hunk_count = hunks.len();
+            let is_added_or_removed = ctx.status == "added" || ctx.status == "removed";
+
+            // Gap 0: before Hunk 0
+            let first_entry_new = hunks[0].entry_new();
+            let top_gap_len = first_entry_new.saturating_sub(1);
+            let top_exp = expanded_gaps.get(&0).copied().unwrap_or_default();
+            let top_shown = if cached_file.is_some() {
+                top_exp.from_bottom.min(top_gap_len)
+            } else {
+                0
+            };
+            let top_remaining = top_gap_len.saturating_sub(top_shown);
+
+            if !is_added_or_removed && top_remaining > 0 {
+                let header_txt = hunks[0].formatted_header(top_shown);
+                let label_txt =
+                    format_gap_label(&header_txt, top_remaining, is_loading, load_err.as_deref());
+                renderer.push_full_width(
+                    ContextGap {
+                        idx: 0,
+                        above_hunk: None,
+                        below_hunk: Some(0),
+                        remaining: Some(top_remaining),
+                        kind: ExpandKind::TopOnly,
+                    }
+                    .render_bar(
+                        ui,
+                        ctx,
+                        label_txt,
+                        is_loading,
+                        load_err.is_some(),
+                    ),
+                );
+            } else if top_gap_len == 0 {
+                renderer.push_full_width(render_static_hunk_bar(&hunks[0].header));
+            }
+
+            if let Some(ref cached) = cached_file
+                && top_shown > 0
+            {
+                let start_ln = first_entry_new - top_shown;
+                for ln in start_ln..first_entry_new {
+                    let dl = expanded_context_line(cached, ln, ln);
+                    renderer.render_line_row(&dl, None);
+                }
+            }
+
+            for (i, hunk) in hunks.iter().enumerate() {
+                let start_ref = anchor_ref_for(st, &ctx.key, i, AnchorEdge::HunkStart);
+                let end_ref = anchor_ref_for(st, &ctx.key, i, AnchorEdge::HunkEnd);
+                for (li, dl) in hunk.lines.iter().enumerate() {
+                    if dl.kind == '\\' {
+                        renderer.push_full_width(render_static_hunk_bar(&dl.text));
+                        continue;
+                    }
+                    let line_ref = if li == 0 {
+                        Some(start_ref)
+                    } else if li + 1 == hunk.lines.len() {
+                        Some(end_ref)
+                    } else {
+                        None
+                    };
+                    if li == 0 && hunk.lines.len() == 1 {
+                        st.anchor_targets.with(|m| {
+                            m.insert((ctx.key.clone(), i, AnchorEdge::HunkEnd), start_ref);
+                        });
+                    }
+                    renderer.render_line_row(dl, line_ref);
+                }
+
+                // Gap i + 1: between Hunk i and Hunk i + 1
+                if i + 1 < hunk_count {
+                    let next_hunk = &hunks[i + 1];
+                    let gap_start_old = hunk.exit_old();
+                    let gap_start_new = hunk.exit_new();
+                    let gap_end_new = next_hunk.entry_new();
+                    let gap_len = gap_end_new.saturating_sub(gap_start_new);
+                    let gap_exp = expanded_gaps.get(&(i + 1)).copied().unwrap_or_default();
+                    let shown_top = if cached_file.is_some() {
+                        gap_exp.from_top.min(gap_len)
+                    } else {
+                        0
+                    };
+                    let shown_bottom = if cached_file.is_some() {
+                        gap_exp.from_bottom.min(gap_len.saturating_sub(shown_top))
+                    } else {
+                        0
+                    };
+                    let remaining = gap_len.saturating_sub(shown_top + shown_bottom);
+
+                    if let Some(ref cached) = cached_file {
+                        for off in 0..shown_top {
+                            let dl = expanded_context_line(
+                                cached,
+                                gap_start_old + off,
+                                gap_start_new + off,
+                            );
+                            renderer.render_line_row(&dl, None);
+                        }
+                    }
+
+                    if remaining > 0 {
+                        let header_txt = next_hunk.formatted_header(shown_bottom);
+                        let label_txt = format_gap_label(
+                            &header_txt,
+                            remaining,
+                            is_loading,
+                            load_err.as_deref(),
+                        );
+                        let kind = if remaining <= CONTEXT_STEP {
+                            ExpandKind::MergeAll
+                        } else {
+                            ExpandKind::SplitUpDown
+                        };
+                        renderer.push_full_width(
+                            ContextGap {
+                                idx: i + 1,
+                                above_hunk: Some(i),
+                                below_hunk: Some(i + 1),
+                                remaining: Some(remaining),
+                                kind,
+                            }
+                            .render_bar(
+                                ui,
+                                ctx,
+                                label_txt,
+                                is_loading,
+                                load_err.is_some(),
+                            ),
+                        );
+                    }
+
+                    if let Some(ref cached) = cached_file
+                        && shown_bottom > 0
+                    {
+                        let gap_end_old = next_hunk.entry_old();
+                        let start_new = gap_end_new - shown_bottom;
+                        let start_old = gap_end_old.saturating_sub(shown_bottom);
+                        for off in 0..shown_bottom {
+                            let dl =
+                                expanded_context_line(cached, start_old + off, start_new + off);
+                            renderer.render_line_row(&dl, None);
+                        }
+                    }
+                }
+            }
+
+            if !is_added_or_removed
+                && let Some(last_hunk) = hunks.last()
+                && !last_hunk.ends_with_no_newline()
+            {
+                let gap_idx = hunk_count;
+                let gap_start_old = last_hunk.exit_old();
+                let gap_start_new = last_hunk.exit_new();
+                let bot_exp = expanded_gaps.get(&gap_idx).copied().unwrap_or_default();
+                let (shown_top, remaining_opt) = if let Some(ref cached) = cached_file {
+                    let gap_end_new = (cached.total_lines as u64 + 1).max(gap_start_new);
+                    let gap_len = gap_end_new.saturating_sub(gap_start_new);
+                    let shown = bot_exp.from_top.min(gap_len);
+                    (shown, Some(gap_len.saturating_sub(shown)))
+                } else {
+                    (0, None)
+                };
+
+                if let Some(ref cached) = cached_file {
+                    for off in 0..shown_top {
+                        let dl =
+                            expanded_context_line(cached, gap_start_old + off, gap_start_new + off);
+                        renderer.render_line_row(&dl, None);
+                    }
+                }
+
+                if remaining_opt.is_none_or(|r| r > 0) {
+                    let label_txt = if is_loading {
+                        "Loading context…".into()
+                    } else if let Some(ref err) = load_err {
+                        err.clone()
+                    } else if let Some(rem) = remaining_opt {
+                        if rem <= CONTEXT_STEP {
+                            format!(
+                                "··· Expand remaining {rem} line{} below ···",
+                                if rem == 1 { "" } else { "s" }
+                            )
+                        } else {
+                            format!("··· Expand {CONTEXT_STEP} lines below ({rem} remaining) ···")
+                        }
+                    } else {
+                        format!("··· Expand {CONTEXT_STEP} lines below ···")
+                    };
+                    renderer.push_full_width(
+                        ContextGap {
+                            idx: gap_idx,
+                            above_hunk: Some(hunk_count - 1),
+                            below_hunk: None,
+                            remaining: remaining_opt,
+                            kind: ExpandKind::BottomOnly,
+                        }
+                        .render_bar(
+                            ui,
+                            ctx,
+                            label_txt,
+                            is_loading,
+                            load_err.is_some(),
+                        ),
+                    );
+                }
+            }
+
+            renderer.builder.finish().into_element()
+        };
+
+        let extra_composer = renderer
+            .active_line
+            .map(|target| inline_composer_box(ui, target).into_element())
+            .unwrap_or_else(|| view().into_element());
+
+        let mut unanchored_for_file = view();
+        for item in pending_all
+            .iter()
+            .filter(|c| !renderer.rendered_comment_ids.contains(&c.id))
+        {
+            unanchored_for_file = unanchored_for_file.child(render_pending_comment_card(ui, item));
+        }
+
+        view()
+            .w_full()
+            .min_w(px(0.))
+            .child(extra_composer)
+            .child(unanchored_for_file)
+            .child(body)
+            .into_element()
+    }
 }
 
 /// Keeps diff code lines inside horizontal scroll blocks while pinning context expanders,
@@ -2084,344 +2399,25 @@ impl DiffBodyBuilder {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_file_body(
+/// Per-file diff line renderer tracking active inline composer placement, rendered comment IDs,
+/// and horizontal-vs-full-width diff body assembly across all hunks and expanded context gaps.
+struct DiffBodyRenderer<'a> {
     ui: Ui,
-    ctx: &FileRenderContext,
-    mut active_line: Option<LineTarget>,
-    pending_all: &[PendingInlineComment],
+    ctx: &'a FileRenderContext,
+    active_line: Option<LineTarget>,
+    threads_by_line: &'a HashMap<(u64, &'a str), Vec<&'a Value>>,
+    pending_by_line: &'a HashMap<(u64, &'a str), Vec<&'a PendingInlineComment>>,
     editing_remote: Option<u64>,
     deleting_remote: Option<u64>,
-    my_login: Option<String>,
-    expanded_gaps: &BTreeMap<usize, super::model::GapExpansion>,
-    is_loading: bool,
-    load_err: Option<String>,
-    has_cached_file: bool,
-) -> AnyElement {
-    let st = ui.review_state;
-    let cache_key = ctx.cache_key();
-    let cached_file = if has_cached_file {
-        st.file_lines_cache.with(|c| c.get(&cache_key))
-    } else {
-        None
-    };
+    my_login: Option<&'a str>,
+    rendered_comment_ids: BTreeSet<String>,
+    builder: DiffBodyBuilder,
+}
 
-    let mut threads_by_line: HashMap<(u64, &str), Vec<&Value>> = HashMap::new();
-    for rt in ctx.remote_threads.iter() {
-        if let Some(ln) = rt["line"].as_u64().or_else(|| rt["original_line"].as_u64()) {
-            let side = rt["side"].as_str().unwrap_or("RIGHT");
-            threads_by_line.entry((ln, side)).or_default().push(rt);
-        }
+impl<'a> DiffBodyRenderer<'a> {
+    fn push_full_width(&mut self, el: impl IntoElement) {
+        self.builder.push_full_width(el);
     }
-    let mut pending_by_line: HashMap<(u64, &str), Vec<&PendingInlineComment>> = HashMap::new();
-    for item in pending_all {
-        if item.line > 0 {
-            pending_by_line
-                .entry((item.anchor_line(), item.side.as_str()))
-                .or_default()
-                .push(item);
-        }
-    }
-
-    let mut rendered_comment_ids = BTreeSet::new();
-    let active_editing_id = active_line.as_ref().and_then(|t| t.editing_id.clone());
-    if let Some(ref edit_id) = active_editing_id {
-        rendered_comment_ids.insert(edit_id.clone());
-    }
-
-    let body = if ctx.patch.trim().is_empty() {
-        view().p_3().child(muted("No textual diff")).into_element()
-    } else {
-        let hunks = &ctx.hunks;
-        if hunks.is_empty() {
-            view().p_3().child(muted("No textual diff")).into_element()
-        } else {
-            let mut builder = DiffBodyBuilder::new();
-            let hunk_count = hunks.len();
-            let is_added_or_removed = ctx.status == "added" || ctx.status == "removed";
-
-            // Gap 0: before Hunk 0
-            let first_entry_new = hunks[0].entry_new();
-            let top_gap_len = first_entry_new.saturating_sub(1);
-            let top_exp = expanded_gaps.get(&0).copied().unwrap_or_default();
-            let top_shown = if cached_file.is_some() {
-                top_exp.from_bottom.min(top_gap_len)
-            } else {
-                0
-            };
-            let top_remaining = top_gap_len.saturating_sub(top_shown);
-
-            if !is_added_or_removed && top_remaining > 0 {
-                let header_txt = hunks[0].formatted_header(top_shown);
-                let label_txt =
-                    format_gap_label(&header_txt, top_remaining, is_loading, load_err.as_deref());
-                builder.push_full_width(render_expander_bar(
-                    ui,
-                    ctx,
-                    0,
-                    None,
-                    Some(0),
-                    Some(top_remaining),
-                    ExpandKind::TopOnly,
-                    label_txt,
-                    is_loading,
-                    load_err.is_some(),
-                ));
-            } else if top_gap_len == 0 {
-                builder.push_full_width(render_static_hunk_bar(&hunks[0].header));
-            }
-
-            if let Some(ref cached) = cached_file
-                && top_shown > 0
-            {
-                let start_ln = first_entry_new - top_shown;
-                for ln in start_ln..first_entry_new {
-                    let dl = expanded_context_line(cached, ln, ln);
-                    render_diff_line_row(
-                        ui,
-                        ctx,
-                        &dl,
-                        None,
-                        &mut active_line,
-                        &threads_by_line,
-                        &pending_by_line,
-                        editing_remote,
-                        deleting_remote,
-                        my_login.as_deref(),
-                        &mut rendered_comment_ids,
-                        &mut builder,
-                    );
-                }
-            }
-
-            for (i, hunk) in hunks.iter().enumerate() {
-                let start_ref = anchor_ref_for(st, &ctx.key, i, AnchorEdge::HunkStart);
-                let end_ref = anchor_ref_for(st, &ctx.key, i, AnchorEdge::HunkEnd);
-                for (li, dl) in hunk.lines.iter().enumerate() {
-                    if dl.kind == '\\' {
-                        builder.push_full_width(render_static_hunk_bar(&dl.text));
-                        continue;
-                    }
-                    let line_ref = if li == 0 {
-                        Some(start_ref)
-                    } else if li + 1 == hunk.lines.len() {
-                        Some(end_ref)
-                    } else {
-                        None
-                    };
-                    if li == 0 && hunk.lines.len() == 1 {
-                        st.anchor_targets.with(|m| {
-                            m.insert((ctx.key.clone(), i, AnchorEdge::HunkEnd), start_ref);
-                        });
-                    }
-                    render_diff_line_row(
-                        ui,
-                        ctx,
-                        dl,
-                        line_ref,
-                        &mut active_line,
-                        &threads_by_line,
-                        &pending_by_line,
-                        editing_remote,
-                        deleting_remote,
-                        my_login.as_deref(),
-                        &mut rendered_comment_ids,
-                        &mut builder,
-                    );
-                }
-
-                // Gap i + 1: between Hunk i and Hunk i + 1
-                if i + 1 < hunk_count {
-                    let next_hunk = &hunks[i + 1];
-                    let gap_start_old = hunk.exit_old();
-                    let gap_start_new = hunk.exit_new();
-                    let gap_end_new = next_hunk.entry_new();
-                    let gap_len = gap_end_new.saturating_sub(gap_start_new);
-                    let gap_exp = expanded_gaps.get(&(i + 1)).copied().unwrap_or_default();
-                    let shown_top = if cached_file.is_some() {
-                        gap_exp.from_top.min(gap_len)
-                    } else {
-                        0
-                    };
-                    let shown_bottom = if cached_file.is_some() {
-                        gap_exp.from_bottom.min(gap_len.saturating_sub(shown_top))
-                    } else {
-                        0
-                    };
-                    let remaining = gap_len.saturating_sub(shown_top + shown_bottom);
-
-                    if let Some(ref cached) = cached_file {
-                        for off in 0..shown_top {
-                            let dl = expanded_context_line(
-                                cached,
-                                gap_start_old + off,
-                                gap_start_new + off,
-                            );
-                            render_diff_line_row(
-                                ui,
-                                ctx,
-                                &dl,
-                                None,
-                                &mut active_line,
-                                &threads_by_line,
-                                &pending_by_line,
-                                editing_remote,
-                                deleting_remote,
-                                my_login.as_deref(),
-                                &mut rendered_comment_ids,
-                                &mut builder,
-                            );
-                        }
-                    }
-
-                    if remaining > 0 {
-                        let header_txt = next_hunk.formatted_header(shown_bottom);
-                        let label_txt = format_gap_label(
-                            &header_txt,
-                            remaining,
-                            is_loading,
-                            load_err.as_deref(),
-                        );
-                        let kind = if remaining <= CONTEXT_STEP {
-                            ExpandKind::MergeAll
-                        } else {
-                            ExpandKind::SplitUpDown
-                        };
-                        builder.push_full_width(render_expander_bar(
-                            ui,
-                            ctx,
-                            i + 1,
-                            Some(i),
-                            Some(i + 1),
-                            Some(remaining),
-                            kind,
-                            label_txt,
-                            is_loading,
-                            load_err.is_some(),
-                        ));
-                    }
-
-                    if let Some(ref cached) = cached_file
-                        && shown_bottom > 0
-                    {
-                        let gap_end_old = next_hunk.entry_old();
-                        let start_new = gap_end_new - shown_bottom;
-                        let start_old = gap_end_old.saturating_sub(shown_bottom);
-                        for off in 0..shown_bottom {
-                            let dl =
-                                expanded_context_line(cached, start_old + off, start_new + off);
-                            render_diff_line_row(
-                                ui,
-                                ctx,
-                                &dl,
-                                None,
-                                &mut active_line,
-                                &threads_by_line,
-                                &pending_by_line,
-                                editing_remote,
-                                deleting_remote,
-                                my_login.as_deref(),
-                                &mut rendered_comment_ids,
-                                &mut builder,
-                            );
-                        }
-                    }
-                }
-            }
-
-            if !is_added_or_removed
-                && let Some(last_hunk) = hunks.last()
-                && !last_hunk.ends_with_no_newline()
-            {
-                let gap_idx = hunk_count;
-                let gap_start_old = last_hunk.exit_old();
-                let gap_start_new = last_hunk.exit_new();
-                let bot_exp = expanded_gaps.get(&gap_idx).copied().unwrap_or_default();
-                let (shown_top, remaining_opt) = if let Some(ref cached) = cached_file {
-                    let gap_end_new = (cached.total_lines as u64 + 1).max(gap_start_new);
-                    let gap_len = gap_end_new.saturating_sub(gap_start_new);
-                    let shown = bot_exp.from_top.min(gap_len);
-                    (shown, Some(gap_len.saturating_sub(shown)))
-                } else {
-                    (0, None)
-                };
-
-                if let Some(ref cached) = cached_file {
-                    for off in 0..shown_top {
-                        let dl =
-                            expanded_context_line(cached, gap_start_old + off, gap_start_new + off);
-                        render_diff_line_row(
-                            ui,
-                            ctx,
-                            &dl,
-                            None,
-                            &mut active_line,
-                            &threads_by_line,
-                            &pending_by_line,
-                            editing_remote,
-                            deleting_remote,
-                            my_login.as_deref(),
-                            &mut rendered_comment_ids,
-                            &mut builder,
-                        );
-                    }
-                }
-
-                if remaining_opt.is_none_or(|r| r > 0) {
-                    let label_txt = if is_loading {
-                        "Loading context…".into()
-                    } else if let Some(ref err) = load_err {
-                        err.clone()
-                    } else if let Some(rem) = remaining_opt {
-                        if rem <= CONTEXT_STEP {
-                            format!(
-                                "··· Expand remaining {rem} line{} below ···",
-                                if rem == 1 { "" } else { "s" }
-                            )
-                        } else {
-                            format!("··· Expand {CONTEXT_STEP} lines below ({rem} remaining) ···")
-                        }
-                    } else {
-                        format!("··· Expand {CONTEXT_STEP} lines below ···")
-                    };
-                    builder.push_full_width(render_expander_bar(
-                        ui,
-                        ctx,
-                        gap_idx,
-                        Some(hunk_count - 1),
-                        None,
-                        remaining_opt,
-                        ExpandKind::BottomOnly,
-                        label_txt,
-                        is_loading,
-                        load_err.is_some(),
-                    ));
-                }
-            }
-
-            builder.finish().into_element()
-        }
-    };
-
-    let extra_composer = active_line
-        .map(|target| inline_composer_box(ui, target).into_element())
-        .unwrap_or_else(|| view().into_element());
-
-    let mut unanchored_for_file = view();
-    for item in pending_all
-        .iter()
-        .filter(|c| !rendered_comment_ids.contains(&c.id))
-    {
-        unanchored_for_file = unanchored_for_file.child(render_pending_comment_card(ui, item));
-    }
-
-    view()
-        .w_full()
-        .min_w(px(0.))
-        .child(extra_composer)
-        .child(unanchored_for_file)
-        .child(body)
-        .into_element()
 }
 
 fn format_gap_label(
@@ -2442,415 +2438,421 @@ fn format_gap_label(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_diff_line_row(
-    ui: Ui,
-    ctx: &FileRenderContext,
-    dl: &DiffLine,
-    row_ref: Option<ElementRef>,
-    active_line: &mut Option<LineTarget>,
-    threads_by_line: &HashMap<(u64, &str), Vec<&Value>>,
-    pending_by_line: &HashMap<(u64, &str), Vec<&PendingInlineComment>>,
-    editing_remote: Option<u64>,
-    deleting_remote: Option<u64>,
-    my_login: Option<&str>,
-    rendered_comment_ids: &mut BTreeSet<String>,
-    builder: &mut DiffBodyBuilder,
-) {
-    let st = ui.review_state;
-    let is_compact = st.compact.get_untracked();
-    let (comment_line, comment_side) = if dl.kind == '-' {
-        (dl.old_line.unwrap_or(1), "LEFT")
-    } else {
-        (dl.new_line.or(dl.old_line).unwrap_or(1), "RIGHT")
-    };
-    let gutter_text = if is_compact {
-        dl.new_line
-            .or(dl.old_line)
-            .map(|n| format!("{n:>4}"))
-            .unwrap_or_else(|| "    ".into())
-    } else {
-        let old_str = dl
-            .old_line
-            .map(|n| format!("{n:>4}"))
-            .unwrap_or_else(|| "    ".into());
-        let new_str = dl
-            .new_line
-            .map(|n| format!("{n:>4}"))
-            .unwrap_or_else(|| "    ".into());
-        format!("{old_str} {new_str}")
-    };
-    let gutter_w = if is_compact { 48. } else { 84. };
-    let prefix = dl.kind;
-    let snippet_for_target = dl.text.clone();
-    let line_path = ctx.path.clone();
-    let line_section = ctx.section.clone();
-    let side_owned = comment_side.to_owned();
-    let in_active_range = active_line.as_ref().is_some_and(|target| {
-        target.side == comment_side
-            && target
-                .normalized_range()
-                .is_some_and(|(start, end)| comment_line >= start && comment_line <= end)
-    });
+impl<'a> DiffBodyRenderer<'a> {
+    fn render_line_row(&mut self, dl: &DiffLine, row_ref: Option<ElementRef>) {
+        let ui = self.ui;
+        let ctx = self.ctx;
+        let active_line = &mut self.active_line;
+        let threads_by_line = self.threads_by_line;
+        let pending_by_line = self.pending_by_line;
+        let editing_remote = self.editing_remote;
+        let deleting_remote = self.deleting_remote;
+        let my_login = self.my_login;
+        let rendered_comment_ids = &mut self.rendered_comment_ids;
+        let builder = &mut self.builder;
+        let st = ui.review_state;
+        let is_compact = st.compact.get_untracked();
+        let (comment_line, comment_side) = if dl.kind == '-' {
+            (dl.old_line.unwrap_or(1), "LEFT")
+        } else {
+            (dl.new_line.or(dl.old_line).unwrap_or(1), "RIGHT")
+        };
+        let gutter_text = if is_compact {
+            dl.new_line
+                .or(dl.old_line)
+                .map(|n| format!("{n:>4}"))
+                .unwrap_or_else(|| "    ".into())
+        } else {
+            let old_str = dl
+                .old_line
+                .map(|n| format!("{n:>4}"))
+                .unwrap_or_else(|| "    ".into());
+            let new_str = dl
+                .new_line
+                .map(|n| format!("{n:>4}"))
+                .unwrap_or_else(|| "    ".into());
+            format!("{old_str} {new_str}")
+        };
+        let gutter_w = if is_compact { 48. } else { 84. };
+        let prefix = dl.kind;
+        let snippet_for_target = dl.text.clone();
+        let line_path = ctx.path.clone();
+        let line_section = ctx.section.clone();
+        let side_owned = comment_side.to_owned();
+        let in_active_range = active_line.as_ref().is_some_and(|target| {
+            target.side == comment_side
+                && target
+                    .normalized_range()
+                    .is_some_and(|(start, end)| comment_line >= start && comment_line <= end)
+        });
 
-    let text_col = match dl.kind {
-        '+' => SUCCESS,
-        '-' => DANGER,
-        _ => TEXT,
-    };
-    let row_bg = if in_active_range {
-        SELECTED
-    } else {
-        match dl.kind {
-            '+' => SUCCESS_SURFACE,
-            '-' => DANGER_SURFACE,
-            _ => CLEAR,
-        }
-    };
-
-    let row_hovered = signal(false);
-    let open_comment_path = line_path.clone();
-    let open_comment_section = line_section.clone();
-    let open_comment_side = side_owned.clone();
-    let open_comment_snippet = snippet_for_target.clone();
-    let hunks_for_gutter = ctx.hunks.clone();
-    let cache_key_for_gutter = ctx.cache_key();
-    let gutter_btn = canban_ui_kit::press_target_view()
-        .w(px(gutter_w))
-        .flex_shrink_0()
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .px_0p5()
-        .rounded(px(3.))
-        .bg(if in_active_range { SELECTED } else { CLEAR })
-        .hover(|s| s.bg(CARD_HOVER))
-        .focus(|s| s.border_1().border_color(ACCENT))
-        .label(format!(
-            "Add review comment on {} line {comment_line}",
-            ctx.path
-        ))
-        .on_press(move |ev: &PressEvent| {
-            if ev.modifiers.shift
-                && let Some(cur) = st.active_line.get_untracked()
-                && cur.path == open_comment_path
-                && cur.section == open_comment_section
-                && cur.side == open_comment_side
-                && cur.line > 0
-            {
-                let anchor_start = cur.line;
-                let start = anchor_start.min(comment_line);
-                let end = anchor_start.max(comment_line);
-                let cached = st.file_lines_cache.with(|c| c.get(&cache_key_for_gutter));
-                let range_snippet = extract_hunk_range_snippet(
-                    &hunks_for_gutter,
-                    cached.as_ref(),
-                    &open_comment_side,
-                    start,
-                    end,
-                );
-                st.active_line.set(Some(LineTarget {
-                    path: cur.path,
-                    section: cur.section,
-                    line: start,
-                    end_line: (end > start).then_some(end),
-                    side: cur.side,
-                    source: AnnotationSource::Diff,
-                    snippet: if range_snippet.is_empty() {
-                        open_comment_snippet.clone()
-                    } else {
-                        range_snippet
-                    },
-                    editing_author: cur.editing_author,
-                    editing_id: cur.editing_id,
-                }));
-                return;
+        let text_col = match dl.kind {
+            '+' => SUCCESS,
+            '-' => DANGER,
+            _ => TEXT,
+        };
+        let row_bg = if in_active_range {
+            SELECTED
+        } else {
+            match dl.kind {
+                '+' => SUCCESS_SURFACE,
+                '-' => DANGER_SURFACE,
+                _ => CLEAR,
             }
-            st.active_line.set(Some(LineTarget {
-                path: open_comment_path.clone(),
-                section: open_comment_section.clone(),
-                line: comment_line,
-                end_line: None,
-                side: open_comment_side.clone(),
-                source: AnnotationSource::Diff,
-                snippet: open_comment_snippet.clone(),
-                editing_author: None,
-                editing_id: None,
-            }));
-            st.line_draft.set(String::new());
-        })
-        .child(
-            text("+")
-                .font_family(MONO_FONT)
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(ACCENT)
-                .w(px(10.))
-                .flex_shrink_0()
-                .opacity(move || {
-                    if row_hovered.get() || in_active_range {
-                        1.0_f32
-                    } else {
-                        0.0_f32
-                    }
-                }),
-        )
-        .child(
-            label(gutter_text)
-                .font_family(MONO_FONT)
-                .text_size(px(11.))
-                .text_color(if in_active_range { ACCENT } else { MUTED }),
-        );
+        };
 
-    let jump_line = dl.new_line.or(dl.old_line);
-    let can_open = can_open_in_files(ui, ctx) && jump_line.is_some();
-    let menu_ctx = ctx.clone();
-    let menu_snippet = dl.text.clone();
-
-    let mut line_row = view()
-        .w_full()
-        .px(px(if is_compact { 6. } else { 8. }))
-        .py_0p5()
-        .flex_row()
-        .items_start()
-        .gap(px(if is_compact { 6. } else { 8. }))
-        .bg(row_bg)
-        .hover(|s| s.bg(SELECTED))
-        .on_mouse_enter(move |_: &MouseEvent| {
-            let _ = row_hovered.try_set(true);
-        })
-        .on_mouse_leave(move |_: &MouseEvent| {
-            let _ = row_hovered.try_set(false);
-        })
-        .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
-            use nsh_core::element::desktop::{MenuItem, popup_menu_at};
-            let pos = ev.page_position;
-            let c_path = line_path.clone();
-            let c_section = line_section.clone();
-            let c_side = side_owned.clone();
-            let c_snippet = snippet_for_target.clone();
-            let copy_line = menu_snippet.clone();
-            let open_ctx = menu_ctx.clone();
-            ui.spawn(async move {
-                let mut items = vec![
-                    MenuItem::new(format!("Comment on line {comment_line}")).on_select(move || {
-                        st.active_line.set(Some(LineTarget {
-                            path: c_path.clone(),
-                            section: c_section.clone(),
-                            line: comment_line,
-                            end_line: None,
-                            side: c_side.clone(),
-                            source: AnnotationSource::Diff,
-                            snippet: c_snippet.clone(),
-                            editing_author: None,
-                            editing_id: None,
-                        }));
-                        st.line_draft.set(String::new());
+        let row_hovered = signal(false);
+        let open_comment_path = line_path.clone();
+        let open_comment_section = line_section.clone();
+        let open_comment_side = side_owned.clone();
+        let open_comment_snippet = snippet_for_target.clone();
+        let hunks_for_gutter = ctx.hunks.clone();
+        let cache_key_for_gutter = ctx.cache_key();
+        let gutter_btn = canban_ui_kit::press_target_view()
+            .w(px(gutter_w))
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .px_0p5()
+            .rounded(px(3.))
+            .bg(if in_active_range { SELECTED } else { CLEAR })
+            .hover(|s| s.bg(CARD_HOVER))
+            .focus(|s| s.border_1().border_color(ACCENT))
+            .label(format!(
+                "Add review comment on {} line {comment_line}",
+                ctx.path
+            ))
+            .on_press(move |ev: &PressEvent| {
+                if ev.modifiers.shift
+                    && let Some(cur) = st.active_line.get_untracked()
+                    && cur.path == open_comment_path
+                    && cur.section == open_comment_section
+                    && cur.side == open_comment_side
+                    && cur.line > 0
+                {
+                    let anchor_start = cur.line;
+                    let start = anchor_start.min(comment_line);
+                    let end = anchor_start.max(comment_line);
+                    let cached = st.file_lines_cache.with(|c| c.get(&cache_key_for_gutter));
+                    let range_snippet = extract_hunk_range_snippet(
+                        &hunks_for_gutter,
+                        cached.as_ref(),
+                        &open_comment_side,
+                        start,
+                        end,
+                    );
+                    st.active_line.set(Some(LineTarget {
+                        path: cur.path,
+                        section: cur.section,
+                        line: start,
+                        end_line: (end > start).then_some(end),
+                        side: cur.side,
+                        source: AnnotationSource::Diff,
+                        snippet: if range_snippet.is_empty() {
+                            open_comment_snippet.clone()
+                        } else {
+                            range_snippet
+                        },
+                        editing_author: cur.editing_author,
+                        editing_id: cur.editing_id,
+                    }));
+                    return;
+                }
+                st.active_line.set(Some(LineTarget {
+                    path: open_comment_path.clone(),
+                    section: open_comment_section.clone(),
+                    line: comment_line,
+                    end_line: None,
+                    side: open_comment_side.clone(),
+                    source: AnnotationSource::Diff,
+                    snippet: open_comment_snippet.clone(),
+                    editing_author: None,
+                    editing_id: None,
+                }));
+                st.line_draft.set(String::new());
+            })
+            .child(
+                text("+")
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(ACCENT)
+                    .w(px(10.))
+                    .flex_shrink_0()
+                    .opacity(move || {
+                        if row_hovered.get() || in_active_range {
+                            1.0_f32
+                        } else {
+                            0.0_f32
+                        }
                     }),
-                ];
-                if can_open && let Some(ln) = jump_line {
-                    items.push(
-                        MenuItem::new(format!("Open in Files at line {ln}")).on_select(move || {
-                            open_diff_file_in_files(ui, &open_ctx, Some(ln));
-                        }),
+            )
+            .child(
+                label(gutter_text)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.))
+                    .text_color(if in_active_range { ACCENT } else { MUTED }),
+            );
+
+        let jump_line = dl.new_line.or(dl.old_line);
+        let can_open = can_open_in_files(ui, ctx) && jump_line.is_some();
+        let menu_ctx = ctx.clone();
+        let menu_snippet = dl.text.clone();
+
+        let mut line_row = view()
+            .w_full()
+            .px(px(if is_compact { 6. } else { 8. }))
+            .py_0p5()
+            .flex_row()
+            .items_start()
+            .gap(px(if is_compact { 6. } else { 8. }))
+            .bg(row_bg)
+            .hover(|s| s.bg(SELECTED))
+            .on_mouse_enter(move |_: &MouseEvent| {
+                let _ = row_hovered.try_set(true);
+            })
+            .on_mouse_leave(move |_: &MouseEvent| {
+                let _ = row_hovered.try_set(false);
+            })
+            .on_context_menu(move |ev: &nsh_core::ContextMenuEvent| {
+                use nsh_core::element::desktop::{MenuItem, popup_menu_at};
+                let pos = ev.page_position;
+                let c_path = line_path.clone();
+                let c_section = line_section.clone();
+                let c_side = side_owned.clone();
+                let c_snippet = snippet_for_target.clone();
+                let copy_line = menu_snippet.clone();
+                let open_ctx = menu_ctx.clone();
+                ui.spawn(async move {
+                    let mut items = vec![
+                        MenuItem::new(format!("Comment on line {comment_line}")).on_select(
+                            move || {
+                                st.active_line.set(Some(LineTarget {
+                                    path: c_path.clone(),
+                                    section: c_section.clone(),
+                                    line: comment_line,
+                                    end_line: None,
+                                    side: c_side.clone(),
+                                    source: AnnotationSource::Diff,
+                                    snippet: c_snippet.clone(),
+                                    editing_author: None,
+                                    editing_id: None,
+                                }));
+                                st.line_draft.set(String::new());
+                            },
+                        ),
+                    ];
+                    if can_open && let Some(ln) = jump_line {
+                        items.push(
+                            MenuItem::new(format!("Open in Files at line {ln}")).on_select(
+                                move || {
+                                    open_diff_file_in_files(ui, &open_ctx, Some(ln));
+                                },
+                            ),
+                        );
+                    }
+                    items.push(MenuItem::new("Copy line").on_select(move || {
+                        copy_text(ui, copy_line.clone());
+                    }));
+                    popup_menu_at(items, pos).await;
+                });
+            })
+            .child(gutter_btn)
+            .child(
+                label(format!("{prefix} {}", dl.text))
+                    .select_text()
+                    .flex_shrink_0()
+                    .font_family(MONO_FONT)
+                    .text_size(px(12.))
+                    .text_color(text_col),
+            );
+        if let Some(ref r) = row_ref {
+            line_row = line_row.element_ref(r);
+        }
+
+        builder.push_code_line(line_row);
+
+        // Render existing remote GitHub PR review comments on this exact line
+        if let Some(line_threads) = threads_by_line.get(&(comment_line, comment_side)) {
+            for &rt in line_threads {
+                let author_opt = rt["user"]["login"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let author = author_opt.unwrap_or("GitHub user").to_owned();
+                let author_display = match author_opt {
+                    Some(login) => format!("@{login}"),
+                    None => "GitHub user".to_owned(),
+                };
+                let cid = rt["id"].as_u64().unwrap_or(0);
+                let web_url =
+                    crate::github::comment_web_url(rt, ctx.pr_base_url.as_deref(), "threads");
+                let is_own = cid > 0
+                    && ctx.pr_target.is_some()
+                    && my_login.is_some_and(|me| author.eq_ignore_ascii_case(me));
+                let is_editing = cid > 0 && editing_remote == Some(cid);
+                let is_deleting = cid > 0 && deleting_remote == Some(cid);
+                let was_edited = match (rt["created_at"].as_str(), rt["updated_at"].as_str()) {
+                    (Some(c), Some(u)) if !c.is_empty() && !u.is_empty() => c != u,
+                    _ => false,
+                };
+                let body_txt = rt["body"].as_str().unwrap_or("").to_owned();
+                let mut header_row = view()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(Icon::GitHub).w(px(12.)).h(px(12.)))
+                    .child(
+                        label(author_display)
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::SEMIBOLD),
+                    )
+                    .child(badge("GitHub PR comment"));
+                if was_edited {
+                    header_row = header_row.child(muted("· edited").text_size(px(11.)));
+                }
+                let mut trailing = view().flex_row().items_center().gap_1();
+                let mut has_trailing = false;
+                if let Some(jump_url) = web_url {
+                    has_trailing = true;
+                    trailing = trailing.child(
+                        view()
+                            .tooltip(hint_tooltip("Open comment in GitHub"))
+                            .child(
+                                compact_action("GitHub ↗", Variant::Quiet, move |_| {
+                                    crate::github::open_url(ui, jump_url.clone())
+                                })
+                                .accessibility_label(|| Some("Open comment in GitHub".into())),
+                            ),
                     );
                 }
-                items.push(MenuItem::new("Copy line").on_select(move || {
-                    copy_text(ui, copy_line.clone());
-                }));
-                popup_menu_at(items, pos).await;
-            });
-        })
-        .child(gutter_btn)
-        .child(
-            label(format!("{prefix} {}", dl.text))
-                .select_text()
-                .flex_shrink_0()
-                .font_family(MONO_FONT)
-                .text_size(px(12.))
-                .text_color(text_col),
-        );
-    if let Some(ref r) = row_ref {
-        line_row = line_row.element_ref(r);
-    }
-
-    builder.push_code_line(line_row);
-
-    // Render existing remote GitHub PR review comments on this exact line
-    if let Some(line_threads) = threads_by_line.get(&(comment_line, comment_side)) {
-        for &rt in line_threads {
-            let author_opt = rt["user"]["login"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let author = author_opt.unwrap_or("GitHub user").to_owned();
-            let author_display = match author_opt {
-                Some(login) => format!("@{login}"),
-                None => "GitHub user".to_owned(),
-            };
-            let cid = rt["id"].as_u64().unwrap_or(0);
-            let web_url = crate::github::comment_web_url(rt, ctx.pr_base_url.as_deref(), "threads");
-            let is_own = cid > 0
-                && ctx.pr_target.is_some()
-                && my_login.is_some_and(|me| author.eq_ignore_ascii_case(me));
-            let is_editing = cid > 0 && editing_remote == Some(cid);
-            let is_deleting = cid > 0 && deleting_remote == Some(cid);
-            let was_edited = match (rt["created_at"].as_str(), rt["updated_at"].as_str()) {
-                (Some(c), Some(u)) if !c.is_empty() && !u.is_empty() => c != u,
-                _ => false,
-            };
-            let body_txt = rt["body"].as_str().unwrap_or("").to_owned();
-            let mut header_row = view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(icon(Icon::GitHub).w(px(12.)).h(px(12.)))
-                .child(
-                    label(author_display)
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::SEMIBOLD),
-                )
-                .child(badge("GitHub PR comment"));
-            if was_edited {
-                header_row = header_row.child(muted("· edited").text_size(px(11.)));
-            }
-            let mut trailing = view().flex_row().items_center().gap_1();
-            let mut has_trailing = false;
-            if let Some(jump_url) = web_url {
-                has_trailing = true;
-                trailing = trailing.child(
+                if is_own && !is_editing && !is_deleting {
+                    has_trailing = true;
+                    let initial_body = body_txt.clone();
+                    let anchor = element_ref();
+                    trailing = trailing.child(
+                        canban_ui_kit::press_target()
+                            .element_ref(&anchor)
+                            .w(px(26.))
+                            .h(px(26.))
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .bg(CLEAR)
+                            .hover(|s| s.bg(INSET))
+                            .focus(|s| s.border_1().border_color(ACCENT))
+                            .accessibility_label(|| Some("PR comment actions".into()))
+                            .child(icon_tinted(Icon::More, MUTED).w(px(15.)).h(px(15.)))
+                            .on_press(move |_: &()| {
+                                use nsh_core::element::desktop::{MenuItem, popup_menu_at};
+                                let body_val = initial_body.clone();
+                                ui.spawn(async move {
+                                    let Some(bounds) = anchor.measure().await else {
+                                        return;
+                                    };
+                                    popup_menu_at(
+                                        vec![
+                                            MenuItem::new("Edit comment").on_select(move || {
+                                                let b = body_val.clone();
+                                                batch(move || {
+                                                    st.remote_edit_error.set(String::new());
+                                                    st.remote_delete_error.set(String::new());
+                                                    st.deleting_remote_comment.set(None);
+                                                    st.remote_edit_draft.set(b);
+                                                    st.editing_remote_comment.set(Some(cid));
+                                                });
+                                            }),
+                                            MenuItem::new("Delete comment…").on_select(move || {
+                                                batch(move || {
+                                                    st.remote_delete_error.set(String::new());
+                                                    st.remote_edit_error.set(String::new());
+                                                    st.editing_remote_comment.set(None);
+                                                    st.deleting_remote_comment.set(Some(cid));
+                                                });
+                                            }),
+                                        ],
+                                        point(
+                                            bounds.page.x,
+                                            bounds.page.y + bounds.frame.size.height,
+                                        ),
+                                    )
+                                    .await;
+                                });
+                            }),
+                    );
+                }
+                if has_trailing {
+                    header_row = header_row.child(view().flex_1()).child(trailing);
+                }
+                let border_col = if is_deleting {
+                    DANGER
+                } else if is_editing {
+                    ACCENT
+                } else {
+                    BORDER
+                };
+                let mut comment_card = if is_compact {
                     view()
-                        .tooltip(hint_tooltip("Open comment in GitHub"))
-                        .child(
-                            compact_action("GitHub ↗", Variant::Quiet, move |_| {
-                                crate::github::open_url(ui, jump_url.clone())
-                            })
-                            .accessibility_label(|| Some("Open comment in GitHub".into())),
-                        ),
-                );
-            }
-            if is_own && !is_editing && !is_deleting {
-                has_trailing = true;
-                let initial_body = body_txt.clone();
-                let anchor = element_ref();
-                trailing = trailing.child(
-                    canban_ui_kit::press_target()
-                        .element_ref(&anchor)
-                        .w(px(26.))
-                        .h(px(26.))
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(5.))
-                        .bg(CLEAR)
-                        .hover(|s| s.bg(INSET))
-                        .focus(|s| s.border_1().border_color(ACCENT))
-                        .accessibility_label(|| Some("PR comment actions".into()))
-                        .child(icon_tinted(Icon::More, MUTED).w(px(15.)).h(px(15.)))
-                        .on_press(move |_: &()| {
-                            use nsh_core::element::desktop::{MenuItem, popup_menu_at};
-                            let body_val = initial_body.clone();
-                            ui.spawn(async move {
-                                let Some(bounds) = anchor.measure().await else {
-                                    return;
-                                };
-                                popup_menu_at(
-                                    vec![
-                                        MenuItem::new("Edit comment").on_select(move || {
-                                            let b = body_val.clone();
-                                            batch(move || {
-                                                st.remote_edit_error.set(String::new());
-                                                st.remote_delete_error.set(String::new());
-                                                st.deleting_remote_comment.set(None);
-                                                st.remote_edit_draft.set(b);
-                                                st.editing_remote_comment.set(Some(cid));
-                                            });
-                                        }),
-                                        MenuItem::new("Delete comment…").on_select(move || {
-                                            batch(move || {
-                                                st.remote_delete_error.set(String::new());
-                                                st.remote_edit_error.set(String::new());
-                                                st.editing_remote_comment.set(None);
-                                                st.deleting_remote_comment.set(Some(cid));
-                                            });
-                                        }),
-                                    ],
-                                    point(bounds.page.x, bounds.page.y + bounds.frame.size.height),
-                                )
-                                .await;
-                            });
-                        }),
-                );
-            }
-            if has_trailing {
-                header_row = header_row.child(view().flex_1()).child(trailing);
-            }
-            let border_col = if is_deleting {
-                DANGER
-            } else if is_editing {
-                ACCENT
-            } else {
-                BORDER
-            };
-            let mut comment_card = if is_compact {
-                view()
-                    .w_full()
-                    .min_w(px(0.))
-                    .px_2()
-                    .py_2()
-                    .border_t_1()
-                    .border_b_1()
-                    .border_color(border_col)
-                    .bg(SURFACE)
-                    .gap_1p5()
-                    .child(header_row)
-            } else {
-                view()
-                    .mx_4()
-                    .my_1()
-                    .p_2p5()
-                    .rounded(px(RADIUS))
-                    .border_1()
-                    .border_color(border_col)
-                    .bg(SURFACE)
-                    .gap_1p5()
-                    .child(header_row)
-            };
-            if is_deleting {
-                comment_card = comment_card.child(remote_pr_comment_delete_confirm(
-                    ui,
-                    cid,
-                    ctx.pr_target.clone(),
-                ));
-            }
-            let content = if is_editing {
-                remote_pr_comment_editor(ui, cid, ctx.pr_target.clone()).into_element()
-            } else {
-                canban_ui_kit::markdown::reader(move || body_txt.clone())
-                    .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| {
-                        crate::links::open(ui, &e.url)
-                    })
-                    .into_element()
-            };
-            builder.push_full_width(comment_card.child(content));
-        }
-    }
-
-    // Render any pending inline comments saved for this file + line + side
-    if let Some(line_pending) = pending_by_line.get(&(comment_line, comment_side)) {
-        for &item in line_pending {
-            if rendered_comment_ids.insert(item.id.clone()) {
-                builder.push_full_width(render_pending_comment_card(ui, item));
+                        .w_full()
+                        .min_w(px(0.))
+                        .px_2()
+                        .py_2()
+                        .border_t_1()
+                        .border_b_1()
+                        .border_color(border_col)
+                        .bg(SURFACE)
+                        .gap_1p5()
+                        .child(header_row)
+                } else {
+                    view()
+                        .mx_4()
+                        .my_1()
+                        .p_2p5()
+                        .rounded(px(RADIUS))
+                        .border_1()
+                        .border_color(border_col)
+                        .bg(SURFACE)
+                        .gap_1p5()
+                        .child(header_row)
+                };
+                if is_deleting {
+                    comment_card = comment_card.child(remote_pr_comment_delete_confirm(
+                        ui,
+                        cid,
+                        ctx.pr_target.clone(),
+                    ));
+                }
+                let content = if is_editing {
+                    remote_pr_comment_editor(ui, cid, ctx.pr_target.clone()).into_element()
+                } else {
+                    canban_ui_kit::markdown::reader(move || body_txt.clone())
+                        .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| {
+                            crate::links::open(ui, &e.url)
+                        })
+                        .into_element()
+                };
+                builder.push_full_width(comment_card.child(content));
             }
         }
-    }
 
-    // Render active inline composer right beneath the clicked line (or range end line)
-    if active_line.as_ref().is_some_and(|target| {
-        target.line > 0 && target.anchor_line() == comment_line && target.side == comment_side
-    }) && let Some(target) = active_line.take()
-    {
-        builder.push_full_width(inline_composer_box(ui, target));
+        // Render any pending inline comments saved for this file + line + side
+        if let Some(line_pending) = pending_by_line.get(&(comment_line, comment_side)) {
+            for &item in line_pending {
+                if rendered_comment_ids.insert(item.id.clone()) {
+                    builder.push_full_width(render_pending_comment_card(ui, item));
+                }
+            }
+        }
+
+        // Render active inline composer right beneath the clicked line (or range end line)
+        if active_line.as_ref().is_some_and(|target| {
+            target.line > 0 && target.anchor_line() == comment_line && target.side == comment_side
+        }) && let Some(target) = active_line.take()
+        {
+            builder.push_full_width(inline_composer_box(ui, target));
+        }
     }
 }
 

@@ -482,25 +482,24 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         true,
         || false,
         move || ui.card_submit.update(|n| *n += 1),
-        None,
     );
-    let (local_editor, local_view) = crate::editor::body_with_mentions(
+    let (local_editor, local_view) = crate::editor::body(
         ui,
         local,
         computed(move || target.get()),
         computed(move || active.get() && kind.get() == "local"),
         height,
+        false,
         move || ui.card_submit.update(|n| *n += 1),
-        None,
     );
-    let (instructions_editor, instructions_view) = crate::editor::body_with_mentions(
+    let (instructions_editor, instructions_view) = crate::editor::body(
         ui,
         instructions,
         computed(move || target.get()),
         computed(move || active.get() && kind.get() != "local"),
         height,
+        false,
         move || ui.card_submit.update(|n| *n += 1),
-        None,
     );
     effect(move || {
         if !active.get() {

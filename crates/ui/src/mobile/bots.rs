@@ -2270,7 +2270,7 @@ fn format_policy_summary(policy: &ChannelPolicyConfig) -> String {
 
 fn default_mobile_create_bot_host(ui: Ui) -> String {
     let hosts = ui.hosts.get_untracked();
-    let preferred = ui.chats.last_created_bot_host.get_untracked();
+    let preferred = ui.chats.bot_editor.last_created_host.get_untracked();
     ui.snapshot.with_untracked(|s| {
         let ordered = chat_state::ordered_target_hosts(s, &hosts);
         if let Some(ref pref) = preferred
@@ -2459,7 +2459,8 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                     if !target_host_id.is_empty() {
                         let _ = ui
                             .chats
-                            .last_created_bot_host
+                            .bot_editor
+                            .last_created_host
                             .try_set(Some(target_host_id.clone()));
                     }
                     let (new_bid, new_tid) =

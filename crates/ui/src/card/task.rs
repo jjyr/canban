@@ -139,7 +139,6 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                     false,
                     move || github,
                     move || ui.task_submit.update(|n| *n += 1),
-                    None,
                 );
                 let (editor, body_view) = crate::editor::body(
                     ui,

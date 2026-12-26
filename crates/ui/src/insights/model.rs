@@ -2416,6 +2416,46 @@ pub fn compute<Tz: TimeZone>(
     )
 }
 
+/// Project and host filter scope for [`compute_dashboard_scoped`], owning the canonical
+/// project/segment membership predicates across local and remote hosts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DashboardScope<'a> {
+    pub project: Option<&'a str>,
+    pub host: Option<&'a str>,
+}
+
+impl<'a> DashboardScope<'a> {
+    pub fn new(project: Option<&'a str>, host: Option<&'a str>) -> Self {
+        Self {
+            project: project.filter(|s| !s.is_empty()),
+            host: host.filter(|s| !s.is_empty()),
+        }
+    }
+
+    pub fn matches_project(&self, snapshot: &Snapshot, pid: &str) -> bool {
+        if let Some(s) = self.project {
+            return s == pid;
+        }
+        if let Some(hs) = self.host {
+            return snapshot.project_host(pid) == hs;
+        }
+        snapshot.projects.is_empty() || snapshot.projects.iter().any(|p| p.id == pid)
+    }
+
+    pub fn matches_segment(&self, snapshot: &Snapshot, seg: &ActivitySegment) -> bool {
+        let Some(hs) = self.host else {
+            return true;
+        };
+        if let Some(pid) = seg.project_id.as_deref().filter(|p| !p.is_empty()) {
+            return snapshot.project_host(pid) == hs;
+        }
+        if let Some(tid) = seg.terminal_id.as_deref().filter(|t| !t.is_empty()) {
+            return snapshot.terminal_host(tid) == hs;
+        }
+        hs == "local"
+    }
+}
+
 pub fn compute_dashboard<Tz: TimeZone>(
     snapshot: &Snapshot,
     events: &[Event],
@@ -2429,21 +2469,18 @@ pub fn compute_dashboard<Tz: TimeZone>(
         snapshot,
         events,
         activity,
-        scope_project,
-        None,
+        DashboardScope::new(scope_project, None),
         tz,
         profiles,
         opts,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn compute_dashboard_scoped<Tz: TimeZone>(
     snapshot: &Snapshot,
     events: &[Event],
     activity: &ActivityInput,
-    scope_project: Option<&str>,
-    scope_host: Option<&str>,
+    scope: DashboardScope<'_>,
     tz: &Tz,
     profiles: &[RuntimeConfig],
     opts: ViewOptions,
@@ -2459,29 +2496,10 @@ pub fn compute_dashboard_scoped<Tz: TimeZone>(
         trend_days,
         exclude_initial_sync,
     } = opts;
-    let scope = scope_project.filter(|s| !s.is_empty());
-    let host_scope = scope_host.filter(|s| !s.is_empty());
-    let in_scope = |pid: &str| {
-        if let Some(s) = scope {
-            return s == pid;
-        }
-        if let Some(hs) = host_scope {
-            return snapshot.project_host(pid) == hs;
-        }
-        snapshot.projects.is_empty() || snapshot.projects.iter().any(|p| p.id == pid)
-    };
-    let seg_in_host_scope = |s: &ActivitySegment| -> bool {
-        let Some(hs) = host_scope else {
-            return true;
-        };
-        if let Some(pid) = s.project_id.as_deref().filter(|p| !p.is_empty()) {
-            return snapshot.project_host(pid) == hs;
-        }
-        if let Some(tid) = s.terminal_id.as_deref().filter(|t| !t.is_empty()) {
-            return snapshot.terminal_host(tid) == hs;
-        }
-        hs == "local"
-    };
+    let normalized_scope = DashboardScope::new(scope.project, scope.host);
+    let scope = normalized_scope.project;
+    let in_scope = |pid: &str| normalized_scope.matches_project(snapshot, pid);
+    let seg_in_host_scope = |s: &ActivitySegment| normalized_scope.matches_segment(snapshot, s);
     let now = chrono::DateTime::from_timestamp_millis(now_ms as i64)
         .unwrap()
         .with_timezone(tz);
@@ -6157,8 +6175,7 @@ mod tests {
             &local,
             &[],
             &act,
-            None,
-            None,
+            DashboardScope::default(),
             &tz,
             &[],
             ViewOptions::with_now(now),
@@ -6191,8 +6208,7 @@ mod tests {
             &local,
             &[],
             &act,
-            None,
-            Some("devpc"),
+            DashboardScope::new(None, Some("devpc")),
             &tz,
             &[],
             ViewOptions::with_now(now),

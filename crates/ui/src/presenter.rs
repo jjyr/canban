@@ -1170,7 +1170,7 @@ impl Ui {
     pub fn has_blocking_overlay(self) -> bool {
         let base = self.overlays.has_blocking_untracked()
             || !self.utility_bar.popup.get_untracked().is_empty()
-            || self.chats.acp_picker_open.get_untracked()
+            || self.chats.popovers.acp_picker_open.get_untracked()
             || self.review_state.repository_picker.get_untracked()
             || self.terminal_rename.get_untracked().is_some()
             || self.terminal_close_confirm.get_untracked().is_some()
@@ -1192,7 +1192,7 @@ impl Ui {
     pub fn has_blocking_overlay_tracked(self) -> bool {
         let base = self.overlays.has_blocking_tracked()
             || !self.utility_bar.popup.get().is_empty()
-            || self.chats.acp_picker_open.get()
+            || self.chats.popovers.acp_picker_open.get()
             || self.review_state.repository_picker.get()
             || self.terminal_rename.get().is_some()
             || self.terminal_close_confirm.get().is_some()
@@ -2892,11 +2892,11 @@ pub fn refresh(ui: Ui) {
                 }
                 let pending_resync = ui
                     .chats
-                    .pending_resync_hosts
+                    .sync_cursors.pending_resync_hosts
                     .try_with(std::mem::take)
                     .unwrap_or_default();
                 if !pending_resync.is_empty() {
-                    ui.chats.resync_epochs.update(|map| {
+                    ui.chats.sync_cursors.resync_epochs.update(|map| {
                         for hid in pending_resync {
                             let entry = map.entry(hid).or_insert(0);
                             *entry = entry.wrapping_add(1);
@@ -2982,11 +2982,11 @@ pub fn refresh(ui: Ui) {
                     ui.snapshot_ready.set(true);
                     let pending_resync = ui
                         .chats
-                        .pending_resync_hosts
+                        .sync_cursors.pending_resync_hosts
                         .try_with(std::mem::take)
                         .unwrap_or_default();
                     if !pending_resync.is_empty() {
-                        ui.chats.resync_epochs.update(|map| {
+                        ui.chats.sync_cursors.resync_epochs.update(|map| {
                             for hid in pending_resync {
                                 let entry = map.entry(hid).or_insert(0);
                                 *entry = entry.wrapping_add(1);

@@ -102,7 +102,7 @@ pub(super) fn quote_selection_to_chat(ui: Ui, key: &Key, doc: &Document) {
         });
         batch(move || {
             pane.chats.draft.set(next.clone());
-            pane.chats.drafts_by_thread.update(|map| {
+            pane.chats.composer.drafts_by_thread.update(|map| {
                 map.insert(thread_id, next);
             });
             pane.chats.composer_focus.update(|n| *n = n.wrapping_add(1));

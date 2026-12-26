@@ -1,5 +1,20 @@
 //! Mobile Chat message feed rendering: markdown/code blocks, image previews, streaming phases,
 //! sticky Needs-You rows, inline ActionCards, Diff summaries, tool groups, and rich embeds.
+//!
+//! ## Boundary Contracts & Invariants
+//! - **Shared presenter parity with Desktop**: ActionCards, Diff summaries, workflow briefs,
+//!   outcome reports, subagent/swarm anchors, and streaming/tool-group labels delegate directly
+//!   to `crate::chats::{parts, presenters, state}` with `ChatDensity::Mobile` so status semantics
+//!   and DST wire-to-DOM projections never diverge across platforms.
+//! - **Reactive fan-out isolation**: Per-thread message rendering receives pre-computed
+//!   `MobileVisibleMsgItem` grouping flags and a thread-scoped `MessageRenderEnv` snapshot so
+//!   streaming deltas and tool-fold toggles do not trigger full-snapshot scans per message row.
+//! - **Pure clock & deterministic formatting**: Elapsed streaming durations and relative
+//!   timestamps derive exclusively from the caller-supplied `now_ms` parameter (never wall-clock
+//!   reads) to preserve DST determinism.
+//! - **Touch-first safe navigation**: Markdown links, image previews, workspace file references,
+//!   and `ResourceRef` taps route through Mobile's stack/sheet navigation (`MobileState`) with
+//!   selection haptics rather than desktop split panes.
 use super::{
     CardSegment, MobileSheet, MobileState, MobileTab,
     chats::{compact_age, is_global_project, status_pill},
@@ -90,6 +105,8 @@ fn split_markdown_fences(source: &str) -> Vec<MarkdownSegment> {
     segments
 }
 
+/// Renders chat markdown prose and fenced code blocks with cached markdown parsing and
+/// mobile-routed link taps (`open_mobile_file_link`) scoped to `thread_id` for relative paths.
 pub(super) fn render_mobile_markdown(
     ui: Ui,
     state: MobileState,
@@ -133,6 +150,8 @@ pub(super) fn render_mobile_markdown(
 /// Clean inline image preview for Mobile WebUI / iOS chat messages with explicit
 /// aspect-ratio-fitted dimensions (preventing 0x0 collapse) and tap-to-enlarge sheet preview
 /// on both the image thumbnail and its filename caption.
+/// Renders a tappable thumbnail for an attached or received chat image that opens the
+/// full-screen `MobileSheet::ImagePreview` sheet; shared by both the message feed and composer.
 pub(crate) fn render_image_preview(
     state: MobileState,
     name: &str,
@@ -284,6 +303,8 @@ pub(super) fn chat_thread_loading_skeleton() -> View {
         .child(assistant_block_two)
 }
 
+/// Navigates to a `ResourceRef` (`card`, `project`, or workspace file) inside Mobile's tab and
+/// sheet stack, switching tabs and syncing `ui.project` when required.
 pub(super) fn open_mobile_resource_ref(ui: Ui, state: MobileState, resource: &ResourceRef) {
     match resource.kind.as_str() {
         "card" => {
@@ -306,6 +327,8 @@ pub(super) fn open_mobile_resource_ref(ui: Ui, state: MobileState, resource: &Re
     }
 }
 
+/// Renders the pinned Needs-You banner row above the message list for a pending thread action,
+/// exposing inline resolution buttons synchronized with `ui.chats.actions_and_folds.resolving_actions`.
 pub(super) fn render_sticky_needs_you_row(ui: Ui, state: MobileState, act: &PendingAction) -> View {
     let fallback_reject = if act.kind == "channel_pairing" {
         ActionCardOption {
@@ -342,7 +365,12 @@ pub(super) fn render_sticky_needs_you_row(ui: Ui, state: MobileState, act: &Pend
                 chat_state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
             })
             .min_h(px(44.))
-            .disabled(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy))),
+            .disabled(move || {
+                ui.chats
+                    .actions_and_folds
+                    .resolving_actions
+                    .with(|s| s.contains(&aid_busy))
+            }),
         );
     }
     if let Some(res) = act.resource_ref.clone() {
@@ -439,6 +467,8 @@ fn render_mobile_card_embed(ui: Ui, state: MobileState, embed: &RichEmbed) -> Vi
     )
 }
 
+/// Pre-grouped message row item carrying consecutive-sender clustering flags and retry eligibility
+/// computed once over the visible feed so individual rows stay O(1) to render.
 #[derive(Clone, PartialEq)]
 pub(super) struct MobileVisibleMsgItem {
     pub(super) msg: ChatMessage,
@@ -448,6 +478,8 @@ pub(super) struct MobileVisibleMsgItem {
     pub(super) retry_prompt: Option<String>,
 }
 
+/// Per-row rendering context binding explicit `now_ms` (pure clock), per-thread tool expansion
+/// state, sender-group boundaries, and optional retry callback for failed/interrupted turns.
 #[derive(Clone)]
 pub(super) struct MobileMessageCtx {
     pub(super) ui: Ui,
@@ -461,6 +493,9 @@ pub(super) struct MobileMessageCtx {
     pub(super) on_retry: Option<Rc<dyn Fn(String)>>,
 }
 
+/// Thread-scoped snapshot projection shared across all visible rows in a render pass
+/// (resolved bot display names, live `PendingAction` map, active ACP session state, and
+/// bot-enabled status) so each row avoids re-scanning `ui.snapshot`.
 #[derive(Clone, PartialEq)]
 pub(super) struct MessageRenderEnv {
     pub(super) bot_id: Option<String>,
@@ -471,6 +506,9 @@ pub(super) struct MessageRenderEnv {
     pub(super) bot_enabled: bool,
 }
 
+/// Renders a single visible chat message row (user bubble, bot/agent/external turn, inline
+/// tool groups, diff summaries, ActionCards, embeds, and streaming/interrupted indicators)
+/// using the pre-computed `ctx` and `env` without mutating global snapshot state.
 pub(super) fn render_mobile_message(
     ctx: MobileMessageCtx,
     msg: &ChatMessage,
@@ -1551,6 +1589,8 @@ fn render_mobile_diff_summary(
     )
 }
 
+/// Renders an inline `ActionCard` using Desktop/Mobile shared `chats::parts::render_action_card`
+/// at `ChatDensity::Mobile`, wiring haptic feedback and `open_mobile_resource_ref` navigation.
 pub(crate) fn render_mobile_action_card(
     ui: Ui,
     state: MobileState,

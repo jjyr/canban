@@ -111,7 +111,6 @@ pub fn source(
         text,
         project,
         ReferenceFormat::Markdown,
-        None,
     )
 }
 
@@ -122,12 +121,10 @@ pub fn attach(
     text: Signal<String>,
     project: Memo<String>,
     format: ReferenceFormat,
-    on_mention: Option<std::rc::Rc<dyn Fn(String)>>,
 ) -> (nsh_base::EditorElement, Signal<String>) {
-    attach_with_commands(ui, editor, element, text, project, format, on_mention, None)
+    attach_with_commands(ui, editor, element, text, project, format, None)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn attach_with_commands(
     ui: Ui,
     editor: MarkdownInput,
@@ -135,7 +132,6 @@ pub fn attach_with_commands(
     text: Signal<String>,
     project: Memo<String>,
     format: ReferenceFormat,
-    on_mention: Option<std::rc::Rc<dyn Fn(String)>>,
     slash_commands: Option<Signal<crate::chats::state::BotCommandsState>>,
 ) -> (nsh_base::EditorElement, Signal<String>) {
     let epoch = signal(0u64);
@@ -151,25 +147,7 @@ pub fn attach_with_commands(
         .completion_trigger_characters(triggers)
         .on_completion_accept(move |event: &EditorCompletionAcceptEvent| {
             let project_id = accept_project.get_untracked();
-            if accept_tag(ui, &project_id, event).is_some() {
-                return;
-            }
-            if let Some(on_mention) = &on_mention {
-                let id = event.item.label.to_string();
-                if event
-                    .item
-                    .insert_text
-                    .as_ref()
-                    .is_some_and(|text| text.as_ref() == format!("@{id} "))
-                    && ui.snapshot.with_untracked(|s| {
-                        s.bots
-                            .iter()
-                            .any(|b| b.enabled && (b.slug.trim() == id || b.id == id))
-                    })
-                {
-                    on_mention(id);
-                }
-            }
+            let _ = accept_tag(ui, &project_id, event);
         })
         .on_completion_request(move |request: &EditorCompletionRequest| {
             epoch.update(|n| *n += 1);

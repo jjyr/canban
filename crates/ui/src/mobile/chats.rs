@@ -10,7 +10,7 @@
 use super::{
     CardSegment, MobileRoute, MobileSheet, MobileState, MobileTab,
     chrome::{
-        MOBILE_BODY, MOBILE_SECTION, composer_bottom_pad, debounced_search_signal,
+        MOBILE_BODY, MOBILE_SECTION, SwipeAction, composer_bottom_pad, debounced_search_signal,
         disclosure_chevron, effective_keyboard_height, empty_state, hairline_divider,
         hairline_divider_inset, hairline_list, hairline_list_inset, ios_header_reconnect_item,
         is_ios, is_web_offline, mobile_connection_alert_strip, mobile_field, mobile_footnote,
@@ -361,7 +361,7 @@ fn build_chats_list_model(
     let filter = filter_sig.get();
     let filter_active = filter != ChatsRootFilter::All;
     let hosts = ui.hosts.get();
-    let drafts = ui.chats.drafts_by_thread.get();
+    let drafts = ui.chats.composer.drafts_by_thread.get();
     let draft_for = |tid: &str| -> Option<String> {
         drafts
             .get(tid)
@@ -1118,27 +1118,24 @@ fn conversation_row(ui: Ui, row: ConversationRow, now_ms: u64, state: MobileStat
             state.push_chat(tid.clone());
         });
 
-    let on_swipe_left: Option<Rc<dyn Fn()>> = Some(Rc::new(move || {
-        archive_conversation_from_list(ui, tid_archive.clone());
-    }));
-    let on_swipe_right: Option<Rc<dyn Fn()>> = (row.unread > 0).then(|| {
-        Rc::new(move || {
+    let swipe_left = Some(SwipeAction {
+        label: "Archive",
+        icon: Icon::Archive,
+        tone: Tone::Attention,
+        on_trigger: Rc::new(move || {
+            archive_conversation_from_list(ui, tid_archive.clone());
+        }),
+    });
+    let swipe_right = (row.unread > 0).then(|| SwipeAction {
+        label: "Read",
+        icon: Icon::Check,
+        tone: Tone::Info,
+        on_trigger: Rc::new(move || {
             mark_conversation_read_from_list(ui, tid_read.clone());
-        }) as Rc<dyn Fn()>
+        }),
     });
 
-    swipe_row(
-        row_btn,
-        "Read",
-        Icon::Check,
-        Tone::Info,
-        on_swipe_right,
-        "Archive",
-        Icon::Archive,
-        Tone::Attention,
-        on_swipe_left,
-    )
-    .into_element()
+    swipe_row(row_btn, swipe_right, swipe_left).into_element()
 }
 
 fn restore_archived_conversation(ui: Ui, thread_id: String) {
@@ -2600,6 +2597,7 @@ fn thread_view_inner(
     let load_error = signal(String::new());
     let initial_draft = ui
         .chats
+        .composer
         .drafts_by_thread
         .with_untracked(|map| map.get(&thread_id).cloned().unwrap_or_default());
     let draft = signal(initial_draft);
@@ -2664,7 +2662,7 @@ fn thread_view_inner(
     // Coalesces bursty text/thinking appends with a deterministic 32ms leading+trailing gate
     // while flushing immediately on `FullMessage`, structural part/status changes, or >= 32ms elapsed.
     const DELTA_COALESCE_MS: u64 = 32;
-    let last_seen_delta_seq = stored(ui.chats.delta_seq.get_untracked());
+    let last_seen_delta_seq = stored(ui.chats.sync_cursors.delta_seq.get_untracked());
     let pending_delta_patches: std::rc::Rc<std::cell::RefCell<Vec<canban_types::ChatDeltaPatch>>> =
         std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let pending_delta_rolled_over = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -2794,7 +2792,7 @@ fn thread_view_inner(
         let delta_flush_timer = std::rc::Rc::clone(&delta_flush_timer);
         let flush_pending_deltas = std::rc::Rc::clone(&flush_pending_deltas);
         effect(move || {
-            let cur_seq = ui.chats.delta_seq.get();
+            let cur_seq = ui.chats.sync_cursors.delta_seq.get();
             let prev_seq = last_seen_delta_seq.get();
             if cur_seq == prev_seq {
                 return;
@@ -2877,11 +2875,12 @@ fn thread_view_inner(
         let pending_delta_rolled_over = std::rc::Rc::clone(&pending_delta_rolled_over);
         let last_seen_sync = stored(
             ui.chats
+                .sync_cursors
                 .thread_messages_sync
                 .with_untracked(|(seq, _)| *seq),
         );
         effect(move || {
-            let (sync_seq, changed_tid) = ui.chats.thread_messages_sync.get();
+            let (sync_seq, changed_tid) = ui.chats.sync_cursors.thread_messages_sync.get();
             if sync_seq == last_seen_sync.replace(sync_seq) {
                 return;
             }
@@ -3414,7 +3413,7 @@ fn thread_view_inner(
                 if clear_composer {
                     draft.set(String::new());
                     attached_images.set(Vec::new());
-                    ui.chats.drafts_by_thread.update(|m| {
+                    ui.chats.composer.drafts_by_thread.update(|m| {
                         m.remove(&tid_base);
                     });
                     turn_engine::clear_pending_send_key(ui, &tid_base);
@@ -3460,7 +3459,7 @@ fn thread_view_inner(
                         Box::new(move || {
                             let _ = draft.try_set(String::new());
                             let _ = attached_images.try_set(Vec::new());
-                            ui.chats.drafts_by_thread.update(|m| {
+                            ui.chats.composer.drafts_by_thread.update(|m| {
                                 m.remove(&tid_clear);
                             });
                             turn_engine::clear_pending_send_key(ui, &tid_clear);
@@ -3474,12 +3473,12 @@ fn thread_view_inner(
                                 let _ = draft.try_set(saved_text.clone());
                                 restored_draft = true;
                             }
-                            if let Some(mut m) = ui.chats.drafts_by_thread.try_get() {
+                            if let Some(mut m) = ui.chats.composer.drafts_by_thread.try_get() {
                                 if m.get(&tid_err).is_none_or(|d| d.trim().is_empty()) {
                                     m.insert(tid_err.clone(), saved_text);
                                     restored_draft = true;
                                 }
-                                let _ = ui.chats.drafts_by_thread.try_set(m);
+                                let _ = ui.chats.composer.drafts_by_thread.try_set(m);
                             }
                             if !saved_images.is_empty()
                                 && attached_images.try_get().is_some_and(|v| v.is_empty())
@@ -3549,7 +3548,7 @@ fn thread_view_inner(
                 );
                 draft.set(String::new());
                 attached_images.set(Vec::new());
-                ui.chats.drafts_by_thread.update(|m| {
+                ui.chats.composer.drafts_by_thread.update(|m| {
                     m.remove(&tid_queue);
                 });
                 turn_engine::clear_pending_send_key(ui, &tid_queue);
@@ -4542,7 +4541,7 @@ fn thread_view_inner(
                                                 format!("{}\n{}", item.text, cur)
                                             };
                                             draft.set(next_text.clone());
-                                            ui.chats.drafts_by_thread.update(|m| {
+                                            ui.chats.composer.drafts_by_thread.update(|m| {
                                                 if next_text.is_empty() {
                                                     m.remove(&tid_edit);
                                                 } else {
@@ -4758,7 +4757,7 @@ fn thread_view_inner(
                                             &cmd_name,
                                         );
                                         draft.set(updated.clone());
-                                        ui.chats.drafts_by_thread.update(|m| {
+                                        ui.chats.composer.drafts_by_thread.update(|m| {
                                             if updated.is_empty() {
                                                 m.remove(&tid_cmd);
                                             } else {
@@ -4856,7 +4855,7 @@ fn thread_view_inner(
                                             &num_str,
                                         );
                                         draft.set(updated.clone());
-                                        ui.chats.drafts_by_thread.update(|m| {
+                                        ui.chats.composer.drafts_by_thread.update(|m| {
                                             if updated.is_empty() {
                                                 m.remove(&tid_task);
                                             } else {
@@ -4926,7 +4925,7 @@ fn thread_view_inner(
                                             &handle_insert,
                                         );
                                         draft.set(updated.clone());
-                                        ui.chats.drafts_by_thread.update(|m| {
+                                        ui.chats.composer.drafts_by_thread.update(|m| {
                                             if updated.is_empty() {
                                                 m.remove(&tid_agent);
                                             } else {
@@ -5267,7 +5266,7 @@ fn thread_view_inner(
                             .on_change(move |v: &str| {
                                 let owned = v.to_owned();
                                 draft.set(owned.clone());
-                                ui.chats.drafts_by_thread.update(|m| {
+                                ui.chats.composer.drafts_by_thread.update(|m| {
                                     if owned.is_empty() {
                                         m.remove(&tid_draft);
                                     } else {

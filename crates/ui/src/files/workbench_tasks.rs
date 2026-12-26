@@ -618,6 +618,34 @@ fn task_worktree_target(row: &TaskRowModel) -> WorkbenchWorktreeTarget {
     }
 }
 
+/// Reactive filter, scope, pagination, and group-collapse controller for the Workbench Tasks list.
+#[derive(Clone, Copy)]
+struct TasksViewState {
+    filter_query: Signal<String>,
+    filter_mode: Signal<TaskFilter>,
+    bot_show_all_project: Signal<bool>,
+    visible_limit: Signal<usize>,
+    collapsed_groups: Signal<[bool; 4]>,
+    chat_list_override: Signal<bool>,
+}
+
+impl TasksViewState {
+    fn new(chat_list_override: Signal<bool>) -> Self {
+        Self {
+            filter_query: signal(String::new()),
+            filter_mode: signal(TaskFilter::All),
+            bot_show_all_project: signal(false),
+            visible_limit: signal(PAGE_SIZE),
+            collapsed_groups: signal([false; 4]),
+            chat_list_override,
+        }
+    }
+
+    fn reset_pagination(self) {
+        self.visible_limit.set(PAGE_SIZE);
+    }
+}
+
 pub(super) fn workbench_tasks(
     ui: Ui,
     focused_task: Memo<Option<String>>,
@@ -625,21 +653,16 @@ pub(super) fn workbench_tasks(
 ) -> impl IntoElement {
     let on_chats = computed(move || ui.focused_pane().page.get() == "chats");
     let ctx = computed(move || resolve_workbench_project(ui));
-
-    let filter_query = signal(String::new());
-    let filter_mode = signal(TaskFilter::All);
-    let bot_show_all_project = signal(false);
-    let visible_limit = signal(PAGE_SIZE);
-    let collapsed_groups = signal([false; 4]);
+    let view_state = TasksViewState::new(chat_list_override);
 
     // Reset pagination when context/filters change.
     let reset_key = computed(move || {
         (
             ctx.get(),
             on_chats.get(),
-            filter_mode.get(),
-            bot_show_all_project.get(),
-            filter_query.get(),
+            view_state.filter_mode.get(),
+            view_state.bot_show_all_project.get(),
+            view_state.filter_query.get(),
         )
     });
     let last_reset_key = stored(reset_key.get_untracked());
@@ -647,7 +670,7 @@ pub(super) fn workbench_tasks(
         let next = reset_key.get();
         if last_reset_key.with(|prev| *prev != next) {
             last_reset_key.replace(next);
-            visible_limit.set(PAGE_SIZE);
+            view_state.reset_pagination();
         }
     });
 
@@ -693,9 +716,9 @@ pub(super) fn workbench_tasks(
 
     let list_model = computed(move || -> Option<TasksListModel> {
         let chats_mode = on_chats.get();
-        let query = filter_query.get().trim().to_ascii_lowercase();
-        let mode = filter_mode.get();
-        let show_all_in_bot = bot_show_all_project.get();
+        let query = view_state.filter_query.get().trim().to_ascii_lowercase();
+        let mode = view_state.filter_mode.get();
+        let show_all_in_bot = view_state.bot_show_all_project.get();
         let linked = linked_card_ids.get();
         let pane = ui.focused_pane();
         let tid = if chats_mode {
@@ -948,338 +971,329 @@ pub(super) fn workbench_tasks(
                 return workbench_project_picker(ui).into_element();
             }
 
-            render_tasks_list(
-                ui,
-                list_model,
-                filter_query,
-                filter_mode,
-                bot_show_all_project,
-                visible_limit,
-                collapsed_groups,
-                chat_list_override,
-            )
-            .into_element()
+            view_state.render_list(ui, list_model).into_element()
         }))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_tasks_list(
-    ui: Ui,
-    list_model: Memo<Option<TasksListModel>>,
-    filter_query: Signal<String>,
-    filter_mode: Signal<TaskFilter>,
-    bot_show_all_project: Signal<bool>,
-    visible_limit: Signal<usize>,
-    collapsed_groups: Signal<[bool; 4]>,
-    chat_list_override: Signal<bool>,
-) -> impl IntoElement {
-    let filter_pill = move |text_lbl: &'static str, mode: TaskFilter| {
-        press_target()
-            .h(px(22.))
-            .px_1p5()
-            .rounded(px(4.))
-            .flex_shrink_0()
-            .items_center()
-            .justify_center()
-            .bg(move || {
-                if filter_mode.get() == mode {
-                    SELECTED
-                } else {
-                    CLEAR
-                }
-            })
-            .hover(|s| s.bg(INSET))
-            .focus(|s| s.border_1().border_color(ACCENT))
-            .on_press(move || filter_mode.set(mode))
-            .child(
-                text(text_lbl)
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(move || {
-                        if filter_mode.get() == mode {
-                            TEXT
-                        } else {
-                            MUTED
-                        }
-                    }),
-            )
-    };
-
-    // 32px Micro-Toolbar
-    let toolbar = view()
-        .w_full()
-        .h(px(32.))
-        .px_2()
-        .flex_shrink_0()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .border_b_1()
-        .border_color(BORDER)
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(64.))
+impl TasksViewState {
+    fn render_list(self, ui: Ui, list_model: Memo<Option<TasksListModel>>) -> impl IntoElement {
+        let TasksViewState {
+            filter_query,
+            filter_mode,
+            bot_show_all_project,
+            visible_limit,
+            collapsed_groups,
+            chat_list_override,
+        } = self;
+        let filter_pill = move |text_lbl: &'static str, mode: TaskFilter| {
+            press_target()
                 .h(px(22.))
                 .px_1p5()
                 .rounded(px(4.))
-                .bg(INSET)
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(
-                    icon_tinted(Icon::Search, MUTED)
-                        .w(px(11.))
-                        .h(px(11.))
-                        .flex_shrink_0(),
-                )
-                .child(
-                    bound_field(
-                        move || filter_query.get(),
-                        move |next| {
-                            if filter_query.with_untracked(|cur| cur != next) {
-                                filter_query.set(next.to_owned());
-                            }
-                        },
-                        "Filter tasks…",
-                    )
-                    .h(px(20.))
-                    .px_0()
-                    .py_0()
-                    .bg(CLEAR)
-                    .border_color(CLEAR)
-                    .text_size(px(11.5))
-                    .flex_1()
-                    .min_w(px(0.)),
-                )
-                .child(when(
-                    move || !filter_query.get().is_empty(),
-                    move || {
-                        press_target()
-                            .w(px(16.))
-                            .h(px(16.))
-                            .rounded(px(3.))
-                            .items_center()
-                            .justify_center()
-                            .hover(|s| s.bg(CARD_HOVER))
-                            .accessibility_label("Clear filter")
-                            .on_press(move || filter_query.set(String::new()))
-                            .child(icon_tinted(Icon::Close, MUTED).w(px(10.)).h(px(10.)))
-                    },
-                )),
-        )
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_0p5()
                 .flex_shrink_0()
-                .child(filter_pill("All", TaskFilter::All))
-                .child(filter_pill("Active", TaskFilter::Active))
-                .child(filter_pill("Needs", TaskFilter::Needs)),
-        )
-        .child(when(
-            move || list_model.with(|m| m.as_ref().is_some_and(|x| x.show_bot_scope_toggle)),
-            move || {
-                press_target()
+                .items_center()
+                .justify_center()
+                .bg(move || {
+                    if filter_mode.get() == mode {
+                        SELECTED
+                    } else {
+                        CLEAR
+                    }
+                })
+                .hover(|s| s.bg(INSET))
+                .focus(|s| s.border_1().border_color(ACCENT))
+                .on_press(move || filter_mode.set(mode))
+                .child(
+                    text(text_lbl)
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(move || {
+                            if filter_mode.get() == mode {
+                                TEXT
+                            } else {
+                                MUTED
+                            }
+                        }),
+                )
+        };
+
+        // 32px Micro-Toolbar
+        let toolbar = view()
+            .w_full()
+            .h(px(32.))
+            .px_2()
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .border_b_1()
+            .border_color(BORDER)
+            .child(
+                view()
+                    .flex_1()
+                    .min_w(px(64.))
                     .h(px(22.))
                     .px_1p5()
                     .rounded(px(4.))
-                    .flex_shrink_0()
+                    .bg(INSET)
+                    .flex_row()
                     .items_center()
-                    .justify_center()
-                    .bg(move || {
-                        if bot_show_all_project.get() {
-                            SELECTED
-                        } else {
-                            CLEAR
-                        }
-                    })
-                    .hover(|s| s.bg(INSET))
-                    .focus(|s| s.border_1().border_color(ACCENT))
-                    .tooltip(hint_tooltip("Show all project tasks"))
-                    .on_press(move || bot_show_all_project.update(|v| *v = !*v))
+                    .gap_1()
                     .child(
-                        text("Project")
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(move || {
-                                if bot_show_all_project.get() {
-                                    ACCENT
-                                } else {
-                                    MUTED
-                                }
-                            }),
+                        icon_tinted(Icon::Search, MUTED)
+                            .w(px(11.))
+                            .h(px(11.))
+                            .flex_shrink_0(),
                     )
-            },
-        ))
-        .child(compact_icon_button(Icon::Plus, "New task", move || {
-            let pane = ui.focused_pane();
-            let target_pid = list_model
-                .with_untracked(|m| m.as_ref().and_then(|x| x.project_id.clone()))
-                .or_else(|| sidebar::resolved_project_id_untracked(ui));
-            batch(move || {
-                pane.new_card();
-                if let Some(pid) = target_pid {
-                    pane.card_target.set(pid);
-                }
-            });
-        }));
-
-    view()
-        .flex_1()
-        .w_full()
-        .min_h(px(0.))
-        .min_w(px(0.))
-        .overflow_hidden()
-        .flex_col()
-        .child(toolbar)
-        .child(
-            scroll()
-                .flex_1()
-                .w_full()
-                .min_h(px(0.))
-                .min_w(px(0.))
-                .child(dynamic(move || {
-                    let Some(m) = list_model.get() else {
-                        return view().into_element();
-                    };
-                    if m.total_count == 0 {
-                        return view()
-                            .w_full()
-                            .min_w(px(0.))
-                            .p_5()
-                            .items_center()
-                            .child(muted("No tasks").text_size(px(12.5)))
-                            .into_element();
-                    }
-
-                    let limit = visible_limit.get();
-                    let collapsed = collapsed_groups.get();
-                    let show_project = m.show_project_badge;
-
-                    let mut remaining_budget = limit;
-                    let mut shown_count = 0usize;
-                    let mut group_slices: Vec<(TaskGroup, usize, bool, Vec<TaskRowModel>)> =
-                        Vec::new();
-                    for g in TaskGroup::ALL {
-                        let bucket = &m.groups[g as usize];
-                        if bucket.is_empty() {
-                            continue;
-                        }
-                        let is_collapsed = collapsed[g as usize];
-                        let total_in_group = bucket.len();
-                        let rows = if is_collapsed || remaining_budget == 0 {
-                            Vec::new()
-                        } else {
-                            let take = total_in_group.min(remaining_budget);
-                            remaining_budget = remaining_budget.saturating_sub(take);
-                            shown_count += take;
-                            bucket[..take].to_vec()
-                        };
-                        group_slices.push((g, total_in_group, is_collapsed, rows));
-                    }
-                    let hidden_more = m.total_count.saturating_sub(
-                        group_slices
-                            .iter()
-                            .filter(|(_, _, is_col, _)| !*is_col)
-                            .map(|(_, _, _, r)| r.len())
-                            .sum::<usize>()
-                            + group_slices
-                                .iter()
-                                .filter(|(_, _, is_col, _)| *is_col)
-                                .map(|(_, total, _, _)| *total)
-                                .sum::<usize>(),
-                    );
-                    let _ = shown_count;
-
-                    let mut container = view().w_full().min_w(px(0.)).flex_col();
-                    for (group, group_total, is_collapsed, rows) in group_slices {
-                        let g_idx = group as usize;
-                        let chevron = if is_collapsed { "▸" } else { "▾" };
-                        let header_color = match group {
-                            TaskGroup::NeedsYou => ATTENTION,
-                            TaskGroup::Running => ACCENT,
-                            TaskGroup::InReview => HIGHLIGHT,
-                            TaskGroup::Backlog => MUTED,
-                        };
-                        container = container.child(
+                    .child(
+                        bound_field(
+                            move || filter_query.get(),
+                            move |next| {
+                                if filter_query.with_untracked(|cur| cur != next) {
+                                    filter_query.set(next.to_owned());
+                                }
+                            },
+                            "Filter tasks…",
+                        )
+                        .h(px(20.))
+                        .px_0()
+                        .py_0()
+                        .bg(CLEAR)
+                        .border_color(CLEAR)
+                        .text_size(px(11.5))
+                        .flex_1()
+                        .min_w(px(0.)),
+                    )
+                    .child(when(
+                        move || !filter_query.get().is_empty(),
+                        move || {
                             press_target()
-                                .w_full()
-                                .h(px(26.))
-                                .px_2p5()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .border_b_1()
-                                .border_color(BORDER)
-                                .hover(|s| s.bg(INSET))
-                                .focus(|s| s.border_1().border_color(ACCENT))
-                                .on_press(move || {
-                                    collapsed_groups.update(|arr| arr[g_idx] = !arr[g_idx]);
-                                })
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            text(chevron)
-                                                .text_size(px(10.5))
-                                                .text_color(header_color),
-                                        )
-                                        .child(
-                                            text(group.label())
-                                                .text_size(px(10.5))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(header_color),
-                                        ),
-                                )
-                                .child(
-                                    muted(group_total.to_string())
-                                        .font_family(MONO_FONT)
-                                        .tabular_nums()
-                                        .text_size(px(10.5)),
-                                ),
-                        );
-
-                        if !is_collapsed && !rows.is_empty() {
-                            container = container.child(view().w_full().min_w(px(0.)).child(each(
-                                move || rows.clone(),
-                                |r| r.id.clone(),
-                                move |row, _| {
-                                    dynamic(move || {
-                                        render_task_row(
-                                            ui,
-                                            row.get(),
-                                            show_project,
-                                            chat_list_override,
-                                        )
-                                        .into_element()
-                                    })
-                                },
-                            )));
-                        }
-                    }
-
-                    if hidden_more > 0 {
-                        container = container.child(
-                            view()
-                                .w_full()
-                                .py_2()
+                                .w(px(16.))
+                                .h(px(16.))
+                                .rounded(px(3.))
                                 .items_center()
                                 .justify_center()
-                                .child(compact_action(
-                                    format!("Show more ({hidden_more})"),
-                                    Variant::Quiet,
-                                    move |_| visible_limit.update(|n| *n += PAGE_SIZE),
-                                )),
-                        );
+                                .hover(|s| s.bg(CARD_HOVER))
+                                .accessibility_label("Clear filter")
+                                .on_press(move || filter_query.set(String::new()))
+                                .child(icon_tinted(Icon::Close, MUTED).w(px(10.)).h(px(10.)))
+                        },
+                    )),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_0p5()
+                    .flex_shrink_0()
+                    .child(filter_pill("All", TaskFilter::All))
+                    .child(filter_pill("Active", TaskFilter::Active))
+                    .child(filter_pill("Needs", TaskFilter::Needs)),
+            )
+            .child(when(
+                move || list_model.with(|m| m.as_ref().is_some_and(|x| x.show_bot_scope_toggle)),
+                move || {
+                    press_target()
+                        .h(px(22.))
+                        .px_1p5()
+                        .rounded(px(4.))
+                        .flex_shrink_0()
+                        .items_center()
+                        .justify_center()
+                        .bg(move || {
+                            if bot_show_all_project.get() {
+                                SELECTED
+                            } else {
+                                CLEAR
+                            }
+                        })
+                        .hover(|s| s.bg(INSET))
+                        .focus(|s| s.border_1().border_color(ACCENT))
+                        .tooltip(hint_tooltip("Show all project tasks"))
+                        .on_press(move || bot_show_all_project.update(|v| *v = !*v))
+                        .child(
+                            text("Project")
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(move || {
+                                    if bot_show_all_project.get() {
+                                        ACCENT
+                                    } else {
+                                        MUTED
+                                    }
+                                }),
+                        )
+                },
+            ))
+            .child(compact_icon_button(Icon::Plus, "New task", move || {
+                let pane = ui.focused_pane();
+                let target_pid = list_model
+                    .with_untracked(|m| m.as_ref().and_then(|x| x.project_id.clone()))
+                    .or_else(|| sidebar::resolved_project_id_untracked(ui));
+                batch(move || {
+                    pane.new_card();
+                    if let Some(pid) = target_pid {
+                        pane.card_target.set(pid);
                     }
+                });
+            }));
 
-                    container.into_element()
-                })),
-        )
+        view()
+            .flex_1()
+            .w_full()
+            .min_h(px(0.))
+            .min_w(px(0.))
+            .overflow_hidden()
+            .flex_col()
+            .child(toolbar)
+            .child(
+                scroll()
+                    .flex_1()
+                    .w_full()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .child(dynamic(move || {
+                        let Some(m) = list_model.get() else {
+                            return view().into_element();
+                        };
+                        if m.total_count == 0 {
+                            return view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .p_5()
+                                .items_center()
+                                .child(muted("No tasks").text_size(px(12.5)))
+                                .into_element();
+                        }
+
+                        let limit = visible_limit.get();
+                        let collapsed = collapsed_groups.get();
+                        let show_project = m.show_project_badge;
+
+                        let mut remaining_budget = limit;
+                        let mut shown_count = 0usize;
+                        let mut group_slices: Vec<(TaskGroup, usize, bool, Vec<TaskRowModel>)> =
+                            Vec::new();
+                        for g in TaskGroup::ALL {
+                            let bucket = &m.groups[g as usize];
+                            if bucket.is_empty() {
+                                continue;
+                            }
+                            let is_collapsed = collapsed[g as usize];
+                            let total_in_group = bucket.len();
+                            let rows = if is_collapsed || remaining_budget == 0 {
+                                Vec::new()
+                            } else {
+                                let take = total_in_group.min(remaining_budget);
+                                remaining_budget = remaining_budget.saturating_sub(take);
+                                shown_count += take;
+                                bucket[..take].to_vec()
+                            };
+                            group_slices.push((g, total_in_group, is_collapsed, rows));
+                        }
+                        let hidden_more = m.total_count.saturating_sub(
+                            group_slices
+                                .iter()
+                                .filter(|(_, _, is_col, _)| !*is_col)
+                                .map(|(_, _, _, r)| r.len())
+                                .sum::<usize>()
+                                + group_slices
+                                    .iter()
+                                    .filter(|(_, _, is_col, _)| *is_col)
+                                    .map(|(_, total, _, _)| *total)
+                                    .sum::<usize>(),
+                        );
+                        let _ = shown_count;
+
+                        let mut container = view().w_full().min_w(px(0.)).flex_col();
+                        for (group, group_total, is_collapsed, rows) in group_slices {
+                            let g_idx = group as usize;
+                            let chevron = if is_collapsed { "▸" } else { "▾" };
+                            let header_color = match group {
+                                TaskGroup::NeedsYou => ATTENTION,
+                                TaskGroup::Running => ACCENT,
+                                TaskGroup::InReview => HIGHLIGHT,
+                                TaskGroup::Backlog => MUTED,
+                            };
+                            container = container.child(
+                                press_target()
+                                    .w_full()
+                                    .h(px(26.))
+                                    .px_2p5()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .border_b_1()
+                                    .border_color(BORDER)
+                                    .hover(|s| s.bg(INSET))
+                                    .focus(|s| s.border_1().border_color(ACCENT))
+                                    .on_press(move || {
+                                        collapsed_groups.update(|arr| arr[g_idx] = !arr[g_idx]);
+                                    })
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .child(
+                                                text(chevron)
+                                                    .text_size(px(10.5))
+                                                    .text_color(header_color),
+                                            )
+                                            .child(
+                                                text(group.label())
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(header_color),
+                                            ),
+                                    )
+                                    .child(
+                                        muted(group_total.to_string())
+                                            .font_family(MONO_FONT)
+                                            .tabular_nums()
+                                            .text_size(px(10.5)),
+                                    ),
+                            );
+
+                            if !is_collapsed && !rows.is_empty() {
+                                container =
+                                    container.child(view().w_full().min_w(px(0.)).child(each(
+                                        move || rows.clone(),
+                                        |r| r.id.clone(),
+                                        move |row, _| {
+                                            dynamic(move || {
+                                                render_task_row(
+                                                    ui,
+                                                    row.get(),
+                                                    show_project,
+                                                    chat_list_override,
+                                                )
+                                                .into_element()
+                                            })
+                                        },
+                                    )));
+                            }
+                        }
+
+                        if hidden_more > 0 {
+                            container = container.child(
+                                view()
+                                    .w_full()
+                                    .py_2()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(compact_action(
+                                        format!("Show more ({hidden_more})"),
+                                        Variant::Quiet,
+                                        move |_| visible_limit.update(|n| *n += PAGE_SIZE),
+                                    )),
+                            );
+                        }
+
+                        container.into_element()
+                    })),
+            )
+    }
 }
 
 fn render_task_row(

@@ -130,7 +130,12 @@ pub(super) fn render_approval_action_buttons(
         options
     };
     let aid_busy = action_id.clone();
-    let busy = computed(move || ui.chats.resolving_actions.with(|s| s.contains(&aid_busy)));
+    let busy = computed(move || {
+        ui.chats
+            .actions_and_folds
+            .resolving_actions
+            .with(|s| s.contains(&aid_busy))
+    });
     let mut btn_row = view().flex_row().flex_wrap().items_center().gap_1p5();
     for opt in effective_options {
         let aid = action_id.clone();

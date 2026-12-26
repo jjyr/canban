@@ -121,7 +121,7 @@ pub fn CanbanWeb() -> impl IntoElement {
                 let selected_tid = ui.chats.selected_thread.get_untracked();
                 let mut restored_selected_draft: Option<String> = None;
                 let mut chat_changed = false;
-                let mut current_map = ui.chats.drafts_by_thread.get_untracked();
+                let mut current_map = ui.chats.composer.drafts_by_thread.get_untracked();
                 for (tid, text) in chat_drafts {
                     if text.is_empty() {
                         continue;
@@ -137,7 +137,7 @@ pub fn CanbanWeb() -> impl IntoElement {
                     }
                 }
                 if chat_changed {
-                    let _ = ui.chats.drafts_by_thread.try_set(current_map);
+                    let _ = ui.chats.composer.drafts_by_thread.try_set(current_map);
                 }
                 if let Some(text) = restored_selected_draft
                     && ui.chats.draft.get_untracked().is_empty()
@@ -210,10 +210,9 @@ pub fn CanbanWeb() -> impl IntoElement {
                     .acp_runtimes
                     .with_untracked(|cur| cur.loaded && cur.error.is_empty());
                 if !already_live {
-                    if ui.chats.acp_runtimes_owner_host.get_untracked().is_none()
-                        && owner_host.is_some()
+                    if ui.chats.catalog.owner_host.get_untracked().is_none() && owner_host.is_some()
                     {
-                        let _ = ui.chats.acp_runtimes_owner_host.try_set(owner_host);
+                        let _ = ui.chats.catalog.owner_host.try_set(owner_host);
                     }
                     let _ = ui.chats.acp_runtimes.try_set(parsed);
                 }
@@ -248,7 +247,7 @@ pub fn CanbanWeb() -> impl IntoElement {
 
     // Debounced (300ms) session-scoped persistence for chat & card drafts.
     effect(move || {
-        let raw_chat = ui.chats.drafts_by_thread.get();
+        let raw_chat = ui.chats.composer.drafts_by_thread.get();
         let _draft_epoch = ui.draft_epoch.get();
         if phase.get() != AuthPhase::Authenticated {
             return;
@@ -264,7 +263,7 @@ pub fn CanbanWeb() -> impl IntoElement {
     // Debounced (300ms) session-scoped persistence for loaded ACP runtimes metadata.
     effect(move || {
         let primary = ui.chats.acp_runtimes.get();
-        let owner_host = ui.chats.acp_runtimes_owner_host.get();
+        let owner_host = ui.chats.catalog.owner_host.get();
         let by_host = ui.chats.acp_runtimes_by_host.get();
         if phase.get() != AuthPhase::Authenticated {
             return;
@@ -314,7 +313,7 @@ pub fn CanbanWeb() -> impl IntoElement {
         ui.pending_remote_project.replace(None);
         let _ = state.board_stage.try_set(String::new());
         let _ = ui.chats.draft.try_set(String::new());
-        let _ = ui.chats.drafts_by_thread.try_set(BTreeMap::new());
+        let _ = ui.chats.composer.drafts_by_thread.try_set(BTreeMap::new());
         let _ = ui.drafts.try_with(|all| all.clear());
         if let Some(n) = ui.draft_epoch.try_get() {
             let _ = ui.draft_epoch.try_set(n.wrapping_add(1));
@@ -323,7 +322,7 @@ pub fn CanbanWeb() -> impl IntoElement {
             .chats
             .acp_runtimes
             .try_set(crate::chats::state::AcpRuntimesState::default());
-        let _ = ui.chats.acp_runtimes_owner_host.try_set(None);
+        let _ = ui.chats.catalog.owner_host.try_set(None);
         let _ = ui.chats.acp_runtimes_by_host.try_set(BTreeMap::new());
     });
 
@@ -447,6 +446,7 @@ pub fn CanbanWeb() -> impl IntoElement {
         } else if !active && was == Lifecycle::Active {
             let chat_drafts: BTreeMap<String, String> = ui
                 .chats
+                .composer
                 .drafts_by_thread
                 .get_untracked()
                 .into_iter()

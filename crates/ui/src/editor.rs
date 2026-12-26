@@ -33,32 +33,6 @@ pub fn body(
     auto_focus: bool,
     submit: impl Fn() + 'static,
 ) -> (MarkdownInput, impl IntoElement) {
-    body_with_mentions_focused(ui, text, project, active, height, auto_focus, submit, None)
-}
-
-pub fn body_with_mentions(
-    ui: Ui,
-    text: Signal<String>,
-    project: Memo<String>,
-    active: Memo<bool>,
-    height: Signal<f32>,
-    submit: impl Fn() + 'static,
-    on_mention: Option<std::rc::Rc<dyn Fn(String)>>,
-) -> (MarkdownInput, impl IntoElement) {
-    body_with_mentions_focused(ui, text, project, active, height, false, submit, on_mention)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn body_with_mentions_focused(
-    ui: Ui,
-    text: Signal<String>,
-    project: Memo<String>,
-    active: Memo<bool>,
-    height: Signal<f32>,
-    auto_focus: bool,
-    submit: impl Fn() + 'static,
-    on_mention: Option<std::rc::Rc<dyn Fn(String)>>,
-) -> (MarkdownInput, impl IntoElement) {
     let editor = MarkdownInput::new();
     configure_editor(ui, editor, active, submit);
     let focus_ticket = stored(ui.editor_focus.get_untracked());
@@ -91,7 +65,6 @@ fn body_with_mentions_focused(
         text,
         project,
         crate::references::ReferenceFormat::Markdown,
-        on_mention,
     );
     let body = editor.render_with_preview(text, source, false, height, move || {
         reader(ui, move || text.get()).into_element()
@@ -105,7 +78,6 @@ fn body_with_mentions_focused(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn title(
     ui: Ui,
     text: Signal<String>,
@@ -114,7 +86,6 @@ pub fn title(
     auto_focus: bool,
     disabled: impl Fn() -> bool + 'static,
     submit: impl Fn() + 'static,
-    on_mention: Option<std::rc::Rc<dyn Fn(String)>>,
 ) -> (MarkdownInput, impl IntoElement) {
     let disabled = std::rc::Rc::new(disabled);
     let editor = MarkdownInput::new();
@@ -141,7 +112,6 @@ pub fn title(
         text,
         project,
         crate::references::ReferenceFormat::PlainText,
-        on_mention,
     );
     let field = editor.render_line(source, move || disabled());
     (
