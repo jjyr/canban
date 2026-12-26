@@ -944,8 +944,6 @@ fn schedule_triggers_banner(ctx: Ctx) -> impl IntoElement {
         move || {
             panel()
                 .gap_2()
-                .border_1()
-                .border_color(BORDER)
                 .child(
                     view()
                         .flex_row()
@@ -1045,93 +1043,74 @@ fn stage_canvas(ctx: Ctx) -> AnyElement {
 
     view()
         .w_full()
-        .pt_3()
         .gap_3()
-        .border_t_1()
-        .border_color(BORDER)
         .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    view().gap_0p5().min_w(px(0.)).child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_2()
-                            .child(icon_tinted(Icon::Trigger, ACCENT).w(px(15.)).h(px(15.)))
-                            .child(label("Stages").font_weight(FontWeight::SEMIBOLD))
-                            .child(muted("·"))
-                            .child(
-                                label(move || graph.with(|g| g.workflow_name.clone()))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .truncate(),
-                            )
-                            .child(when(
-                                move || graph.with(|g| g.workflow_enabled),
-                                move || status("Active", Tone::Success),
-                            ))
-                            .child(when(
-                                move || graph.with(|g| !g.workflow_enabled),
-                                move || status("Disabled", Tone::Neutral),
-                            ))
-                            .child(muted(move || {
-                                graph.with(|g| {
-                                    format!("{} stages · {} steps", g.lanes.len(), g.step_count)
-                                })
-                            })),
-                    ),
+            toolbar_strip()
+                .top_border()
+                .borderless()
+                .border_color(BORDER)
+                .wrap()
+                .padding_x(0.)
+                .padding_y(SPACE_MD)
+                .left_gap(SPACE_SM)
+                .right_gap(SPACE_SM)
+                .left(icon_tinted(Icon::Trigger, ACCENT).w(px(15.)).h(px(15.)))
+                .left(label("Stages").font_weight(FontWeight::SEMIBOLD))
+                .left(muted("·"))
+                .left(
+                    label(move || graph.with(|g| g.workflow_name.clone()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate(),
                 )
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .child(compact_action(
-                            "+ Add schedule",
-                            Variant::Secondary,
-                            move |_| {
-                                let sel = state.selected.get_untracked();
-                                crate::schedules::add_schedule_rule_to_file(ctx.ui, &sel);
-                            },
-                        ))
-                        .child(when(
+                .left(when(
+                    move || graph.with(|g| g.workflow_enabled),
+                    move || status("Active", Tone::Success),
+                ))
+                .left(when(
+                    move || graph.with(|g| !g.workflow_enabled),
+                    move || status("Disabled", Tone::Neutral),
+                ))
+                .left(muted(move || {
+                    graph.with(|g| format!("{} stages · {} steps", g.lanes.len(), g.step_count))
+                }))
+                .right(compact_action(
+                    "+ Add schedule",
+                    Variant::Secondary,
+                    move |_| {
+                        let sel = state.selected.get_untracked();
+                        crate::schedules::add_schedule_rule_to_file(ctx.ui, &sel);
+                    },
+                ))
+                .right(when(
+                    move || {
+                        ctx.graph
+                            .with(|g| g.workflow_max_reworks.is_some_and(|n| n > 0))
+                    },
+                    move || {
+                        compact_action(
                             move || {
-                                ctx.graph
-                                    .with(|g| g.workflow_max_reworks.is_some_and(|n| n > 0))
+                                let n = ctx.graph.with(|g| g.workflow_max_reworks.unwrap_or(0));
+                                format!("Max {n} reworks")
                             },
-                            move || {
-                                compact_action(
-                                    move || {
-                                        let n =
-                                            ctx.graph.with(|g| g.workflow_max_reworks.unwrap_or(0));
-                                        format!("Max {n} reworks")
-                                    },
-                                    Variant::Quiet,
-                                    move |_| ctx.env_dialog.set(Some(String::new())),
-                                )
-                            },
-                        ))
-                        .child(compact_action(
-                            move || {
-                                ctx.graph.with(|g| {
-                                    if g.workflow_env.is_empty() {
-                                        "Env…".to_owned()
-                                    } else {
-                                        format!("Env ({})…", g.workflow_env.len())
-                                    }
-                                })
-                            },
-                            Variant::Secondary,
+                            Variant::Quiet,
                             move |_| ctx.env_dialog.set(Some(String::new())),
-                        ))
-                        .child(add_stage),
-                ),
+                        )
+                    },
+                ))
+                .right(compact_action(
+                    move || {
+                        ctx.graph.with(|g| {
+                            if g.workflow_env.is_empty() {
+                                "Env…".to_owned()
+                            } else {
+                                format!("Env ({})…", g.workflow_env.len())
+                            }
+                        })
+                    },
+                    Variant::Secondary,
+                    move |_| ctx.env_dialog.set(Some(String::new())),
+                ))
+                .right(add_stage),
         )
         .child(when(
             move || !ctx.error.get().is_empty(),
@@ -1147,7 +1126,7 @@ fn drop_line(ctx: Ctx, lane: String, after: Option<String>) -> impl IntoElement 
             !ctx.drag.dragging.get().is_empty()
                 && ctx.drag.target.get() == Some((lane.clone(), after.clone()))
         },
-        move || view().h(px(3.)).w_full().rounded(px(2.)).bg(ACCENT),
+        move || view().h(px(3.)).w_full().rounded_full().bg(ACCENT),
     )
 }
 
@@ -1475,7 +1454,7 @@ fn step_card(ctx: Ctx, node: ReadSignal<StepModel>, lane_id: String) -> impl Int
     let handle = view()
         .px_0p5()
         .py_1()
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .cursor_pointer()
         .hover(|s| s.bg(INSET))
         .label("Drag to reorder or move to another stage")
@@ -1601,11 +1580,16 @@ fn step_card(ctx: Ctx, node: ReadSignal<StepModel>, lane_id: String) -> impl Int
                     move || node.with(|n| n.pills.clone()),
                     |p| p.clone(),
                     move |pill, _| {
-                        view().px_1p5().py_0p5().rounded(px(4.)).bg(INSET).child(
-                            label(move || pill.get())
-                                .text_size(px(11.))
-                                .text_color(MUTED),
-                        )
+                        view()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded(px(RADIUS_SM))
+                            .bg(INSET)
+                            .child(
+                                label(move || pill.get())
+                                    .text_size(px(11.))
+                                    .text_color(MUTED),
+                            )
                     },
                 ))
             },

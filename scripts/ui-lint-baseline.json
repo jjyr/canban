@@ -161,9 +161,9 @@
       "raw_rounded": 5
     },
     "crates/ui/src/files/workbench_annotations.rs": {
-      "border_1": 11,
+      "border_1": 9,
       "border_width": 0,
-      "raw_rounded": 10
+      "raw_rounded": 0
     },
     "crates/ui/src/files/workbench_shell.rs": {
       "border_1": 9,
@@ -280,11 +280,6 @@
       "border_width": 0,
       "raw_rounded": 9
     },
-    "crates/ui/src/mobile/diff.rs": {
-      "border_1": 0,
-      "border_width": 0,
-      "raw_rounded": 5
-    },
     "crates/ui/src/mobile/file_preview.rs": {
       "border_1": 0,
       "border_width": 0,
@@ -346,9 +341,9 @@
       "raw_rounded": 1
     },
     "crates/ui/src/review/diff.rs": {
-      "border_1": 14,
+      "border_1": 12,
       "border_width": 0,
-      "raw_rounded": 13
+      "raw_rounded": 0
     },
     "crates/ui/src/review/git_ops.rs": {
       "border_1": 5,
@@ -356,9 +351,9 @@
       "raw_rounded": 3
     },
     "crates/ui/src/review/sidebar.rs": {
-      "border_1": 11,
+      "border_1": 8,
       "border_width": 0,
-      "raw_rounded": 7
+      "raw_rounded": 0
     },
     "crates/ui/src/review/submit.rs": {
       "border_1": 4,
@@ -421,9 +416,9 @@
       "raw_rounded": 1
     },
     "crates/ui/src/workflows/studio.rs": {
-      "border_1": 3,
+      "border_1": 2,
       "border_width": 0,
-      "raw_rounded": 3
+      "raw_rounded": 0
     }
   }
 }

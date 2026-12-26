@@ -878,7 +878,7 @@ fn render_inline_file_composer_body(
                 .w_full()
                 .h(px(62.))
                 .min_w(px(0.))
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .bg(BACKGROUND)
                 .border_1()
                 .border_color(move || if focused.get() { ACCENT } else { BORDER })
@@ -1010,20 +1010,13 @@ fn render_inline_saved_comment(
                     None => s.w_full(),
                 },
             )
-            .flex_row()
-            .bg(SURFACE)
-            .border_t_1()
-            .border_b_1()
-            .border_color(BORDER)
-            .child(view().w(px(2.)).flex_shrink_0().bg(ACCENT))
             .child(
-                view()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .flex_col()
-                    .gap_1()
-                    .px_2p5()
-                    .py_1p5()
+                accent_rail_row(Tone::Info)
+                    .rail_color(ACCENT)
+                    .bg(SURFACE)
+                    .top_border()
+                    .border_color(BORDER)
+                    .padding(10.0, 6.0)
                     .child(
                         view()
                             .w_full()
@@ -1049,7 +1042,7 @@ fn render_inline_saved_comment(
                                         view()
                                             .px_1p5()
                                             .py_0p5()
-                                            .rounded(px(3.))
+                                            .rounded(px(RADIUS_SM))
                                             .bg(SELECTED)
                                             .flex_shrink_0()
                                             .child(
@@ -1437,7 +1430,7 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                             press_target()
                                 .h(px(22.))
                                 .px_1p5()
-                                .rounded(px(4.))
+                                .rounded(px(RADIUS_SM))
                                 .items_center()
                                 .justify_center()
                                 .bg(CLEAR)
@@ -1547,7 +1540,7 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                                                     .min_w(px(0.))
                                                     .h(px(20.))
                                                     .px_0p5()
-                                                    .rounded(px(3.))
+                                                    .rounded(px(RADIUS_SM))
                                                     .items_start()
                                                     .justify_center()
                                                     .hover(|s| s.bg(INSET))
@@ -1580,7 +1573,7 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                                                 press_target()
                                                     .h(px(20.))
                                                     .px_1()
-                                                    .rounded(px(3.))
+                                                    .rounded(px(RADIUS_SM))
                                                     .items_center()
                                                     .justify_center()
                                                     .hover(|s| s.bg(INSET))
@@ -1603,7 +1596,7 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                                                 press_target()
                                                     .w(px(20.))
                                                     .h(px(20.))
-                                                    .rounded(px(3.))
+                                                    .rounded(px(RADIUS_SM))
                                                     .items_center()
                                                     .justify_center()
                                                     .hover(|s| s.bg(INSET))
@@ -1823,13 +1816,10 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                         }
 
                         col = col.child(
-                            view()
-                                .w_full()
-                                .min_w(px(0.))
-                                .flex_row()
-                                .border_b_1()
+                            accent_rail_row(Tone::Info)
+                                .rail_color(ACCENT)
                                 .border_color(BORDER)
-                                .child(view().w(px(2.)).flex_shrink_0().bg(ACCENT))
+                                .padding(0.0, 0.0)
                                 .child(row_body),
                         );
                     }
@@ -2378,225 +2368,142 @@ pub(super) fn workbench_annotation_bar(
                     ActiveDrawer::None => view().into_element(),
                 }))
                 .child(
-                    view()
-                        .w_full()
-                        .min_w(px(0.))
-                        .h(px(32.))
-                        .px_2()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap_1()
+                    toolbar_strip()
+                        .height(32.)
+                        .padding_x(SPACE_SM)
+                        .padding_y(0.)
+                        .gap(SPACE_XS)
+                        .left_gap(SPACE_XS)
+                        .right_gap(SPACE_XS)
+                        .borderless()
                         // Left: [● blocker dot] N note(s) ▴ [● sync dot]
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .gap_1()
+                        .left(
+                            press_target()
+                                .h(px(24.))
+                                .px_1p5()
+                                .rounded(px(RADIUS_SM))
                                 .min_w(px(0.))
                                 .flex_shrink(1.0)
-                                .child(
-                                    press_target()
-                                        .h(px(24.))
-                                        .px_1p5()
-                                        .rounded(px(4.))
-                                        .min_w(px(0.))
-                                        .flex_shrink(1.0)
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1()
-                                        .bg(move || if notes_open.get() { SELECTED } else { CLEAR })
-                                        .hover(|s| s.bg(INSET))
-                                        .focus(|s| s.border_1().border_color(ACCENT))
-                                        .expanded(move || Some(notes_open.get()))
-                                        .accessibility_label("Toggle notes drawer")
-                                        .on_press(move || {
-                                            let next = !notes_open.get_untracked();
-                                            batch(move || {
-                                                let _ = notes_open.try_set(next);
-                                                if next {
-                                                    let _ = picker_open.try_set(false);
-                                                    st.submit_open.set(false);
-                                                }
-                                            });
-                                        })
-                                        .child(when(
-                                            move || {
-                                                st.pending_comments.with(|list| {
-                                                    list.iter()
-                                                        .any(PendingInlineComment::is_blocker)
-                                                })
-                                            },
-                                            move || {
-                                                view()
-                                                    .w(px(6.))
-                                                    .h(px(6.))
-                                                    .rounded(px(3.))
-                                                    .bg(DANGER)
-                                                    .flex_shrink_0()
-                                            },
-                                        ))
-                                        .child(
-                                            label(move || {
-                                                let count = st.pending_comments.with(|list| {
-                                                    list.iter().filter(|c| c.is_included()).count()
-                                                });
-                                                let open = notes_open.get();
-                                                let chevron = if open { "▾" } else { "▴" };
-                                                if count == 0
-                                                    && !st
-                                                        .submit_summary
-                                                        .with(|s| s.trim().is_empty())
-                                                {
-                                                    format!("Summary {chevron}")
-                                                } else {
-                                                    format!(
-                                                        "{count} note{} {chevron}",
-                                                        if count == 1 { "" } else { "s" },
-                                                    )
-                                                }
-                                            })
-                                            .text_size(px(11.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || {
-                                                if notes_open.get() { ACCENT } else { TEXT }
-                                            })
-                                            .truncate()
-                                            .min_w(px(0.)),
-                                        ),
-                                )
-                                .child(when(
-                                    move || ui.is_method_pending("review.draft.set"),
-                                    move || {
-                                        view()
-                                            .w(px(5.))
-                                            .h(px(5.))
-                                            .rounded(px(3.))
-                                            .bg(MUTED)
-                                            .flex_shrink_0()
-                                    },
-                                )),
-                        )
-                        // Right: [⎘] icon-only Copy | [Send/Queue ▾]
-                        .child(
-                            view()
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
-                                .flex_shrink_0()
-                                .child(copy_icon_button(
-                                    "Copy notes for Agent",
-                                    "Copy Markdown",
-                                    24.0,
-                                    13.0,
-                                    INSET,
-                                    Placement::Top,
+                                .bg(move || if notes_open.get() { SELECTED } else { CLEAR })
+                                .hover(|s| s.bg(INSET))
+                                .focus(|s| s.border_1().border_color(ACCENT))
+                                .expanded(move || Some(notes_open.get()))
+                                .accessibility_label("Toggle notes drawer")
+                                .on_press(move || {
+                                    let next = !notes_open.get_untracked();
+                                    batch(move || {
+                                        let _ = notes_open.try_set(next);
+                                        if next {
+                                            let _ = picker_open.try_set(false);
+                                            st.submit_open.set(false);
+                                        }
+                                    });
+                                })
+                                .child(when(
                                     move || {
-                                        copy_workbench_annotations(ui);
+                                        st.pending_comments.with(|list| {
+                                            list.iter().any(PendingInlineComment::is_blocker)
+                                        })
+                                    },
+                                    move || {
+                                        view()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded_full()
+                                            .bg(DANGER)
+                                            .flex_shrink_0()
                                     },
                                 ))
-                                // Split Send/Queue button (joined flat pair, zero nested borders)
                                 .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .flex_shrink_0()
-                                        .rounded(px(4.))
-                                        .overflow_hidden()
-                                        .bg(ACCENT_FILL)
-                                        .child(
-                                            view()
-                                                .flex_shrink_0()
-                                                .tooltip(
-                                                    hint_tooltip(move || {
-                                                        default_target_tip_memo.get()
-                                                    })
-                                                    .placement(Placement::Top),
-                                                )
-                                                .child(
-                                                    press_target()
-                                                        .h(px(24.))
-                                                        .px_2()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .bg(ACCENT_FILL)
-                                                        .hover(|s| s.opacity(0.9))
-                                                        .focus(|s| {
-                                                            s.border_1().border_color(ON_ACCENT)
-                                                        })
-                                                        .accessibility_label(
-                                                            "Send notes to conversation",
-                                                        )
-                                                        .on_press(move || {
-                                                            send_workbench_annotations(ui, None);
-                                                        })
-                                                        .child(
-                                                            text(move || {
-                                                                if active_card_running.get() {
-                                                                    "Queue"
-                                                                } else {
-                                                                    "Send"
-                                                                }
-                                                            })
-                                                            .text_size(px(11.5))
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(ON_ACCENT),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            view()
-                                                .w(px(1.))
-                                                .h(px(14.))
-                                                .bg(ON_ACCENT)
-                                                .opacity(0.25)
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            view()
-                                                .flex_shrink_0()
-                                                .tooltip(
-                                                    hint_tooltip("Choose destination")
-                                                        .placement(Placement::Top),
-                                                )
-                                                .child(
-                                                    press_target()
-                                                        .w(px(20.))
-                                                        .h(px(24.))
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .bg(ACCENT_FILL)
-                                                        .hover(|s| s.opacity(0.9))
-                                                        .focus(|s| {
-                                                            s.border_1().border_color(ON_ACCENT)
-                                                        })
-                                                        .has_popup(true)
-                                                        .expanded(move || Some(picker_open.get()))
-                                                        .accessibility_label(
-                                                            "Choose conversation to send notes",
-                                                        )
-                                                        .on_press(move || {
-                                                            let next = !picker_open.get_untracked();
-                                                            batch(move || {
-                                                                let _ = picker_open.try_set(next);
-                                                                if next {
-                                                                    let _ =
-                                                                        notes_open.try_set(false);
-                                                                    st.submit_open.set(false);
-                                                                }
-                                                            });
-                                                        })
-                                                        .child(
-                                                            icon_tinted(
-                                                                Icon::ChevronDown,
-                                                                ON_ACCENT,
-                                                            )
-                                                            .w(px(11.))
-                                                            .h(px(11.)),
-                                                        ),
-                                                ),
-                                        ),
+                                    label(move || {
+                                        let count = st.pending_comments.with(|list| {
+                                            list.iter().filter(|c| c.is_included()).count()
+                                        });
+                                        let open = notes_open.get();
+                                        let chevron = if open { "▾" } else { "▴" };
+                                        if count == 0
+                                            && !st.submit_summary.with(|s| s.trim().is_empty())
+                                        {
+                                            format!("Summary {chevron}")
+                                        } else {
+                                            format!(
+                                                "{count} note{} {chevron}",
+                                                if count == 1 { "" } else { "s" },
+                                            )
+                                        }
+                                    })
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(
+                                        move || {
+                                            if notes_open.get() { ACCENT } else { TEXT }
+                                        },
+                                    )
+                                    .truncate()
+                                    .min_w(px(0.)),
                                 ),
+                        )
+                        .left(when(
+                            move || ui.is_method_pending("review.draft.set"),
+                            move || {
+                                view()
+                                    .w(px(5.))
+                                    .h(px(5.))
+                                    .rounded_full()
+                                    .bg(MUTED)
+                                    .flex_shrink_0()
+                            },
+                        ))
+                        // Right: [⎘] icon-only Copy | [Send/Queue ▾]
+                        .right(copy_icon_button(
+                            "Copy notes for Agent",
+                            "Copy Markdown",
+                            24.0,
+                            13.0,
+                            INSET,
+                            Placement::Top,
+                            move || {
+                                copy_workbench_annotations(ui);
+                            },
+                        ))
+                        .right(
+                            split_action_button("Send", Variant::Primary, move |_| {
+                                send_workbench_annotations(ui, None);
+                            })
+                            .compact()
+                            .height(24.)
+                            .radius(RADIUS_SM)
+                            .dynamic_label(move || {
+                                if active_card_running.get() {
+                                    "Queue".into()
+                                } else {
+                                    "Send".into()
+                                }
+                            })
+                            .primary_a11y("Send notes to conversation")
+                            .primary_tooltip(
+                                move || default_target_tip_memo.get().into(),
+                                Placement::Top,
+                            )
+                            .chevron_icon()
+                            .menu_tooltip("Choose destination", Placement::Top)
+                            .menu_expanded(move || Some(picker_open.get()))
+                            .menu(
+                                "Choose conversation to send notes",
+                                move |_| {
+                                    let next = !picker_open.get_untracked();
+                                    batch(move || {
+                                        let _ = picker_open.try_set(next);
+                                        if next {
+                                            let _ = notes_open.try_set(false);
+                                            st.submit_open.set(false);
+                                        }
+                                    });
+                                },
+                            ),
                         ),
                 )
         },

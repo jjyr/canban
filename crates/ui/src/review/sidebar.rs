@@ -68,7 +68,7 @@ fn compact_icon_action_button(
                 .h(px(22.))
                 .items_center()
                 .justify_center()
-                .rounded(px(4.))
+                .rounded(px(RADIUS_SM))
                 .bg(CLEAR)
                 .hover(|s| s.bg(INSET))
                 .focus(|s| s.border_1().border_color(ACCENT))
@@ -89,7 +89,7 @@ fn compact_toggle_pill(
         .px_1p5()
         .flex_row()
         .items_center()
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .bg(move || if active.get() { SELECTED } else { CLEAR })
         .hover(|s| s.bg(INSET))
         .focus(|s| s.border_1().border_color(ACCENT))
@@ -269,7 +269,7 @@ fn render_commits(ui: Ui) -> impl IntoElement {
     let trigger = canban_ui_kit::press_target()
         .px_1p5()
         .py_0p5()
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .border_1()
         .border_color(BORDER)
         .bg(INSET)
@@ -468,7 +468,7 @@ fn sidebar_row(
         .min_h(px(28.))
         .px_2()
         .py_1()
-        .rounded(px(5.))
+        .rounded(px(RADIUS_SM))
         .flex_row()
         .items_center()
         .justify_between()
@@ -510,7 +510,7 @@ fn sidebar_commit_row(
                 .min_h(px(27.))
                 .px_2()
                 .py_0p5()
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .flex_row()
                 .items_center()
                 .gap_1p5()
@@ -1320,7 +1320,7 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
                             .min_w(px(16.))
                             .h(px(15.))
                             .px_1()
-                            .rounded(px(3.))
+                            .rounded(px(RADIUS_SM))
                             .bg(INSET)
                             .items_center()
                             .justify_center()
@@ -1368,39 +1368,22 @@ pub fn render_compact_top_bar(ui: Ui) -> impl IntoElement {
         .border_color(BORDER)
         .bg(SURFACE)
         .child(
-            view()
-                .w_full()
-                .min_w(px(0.))
-                .overflow_hidden()
-                .h(px(32.))
-                .px_2()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_1()
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .overflow_hidden()
-                        .flex_row()
-                        .items_center()
-                        .gap_0p5()
-                        .child(working_btn)
-                        .child(branch_btn)
-                        .child(commits_btn)
-                        .child(compare_btn),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_0p5()
-                        .flex_shrink_0()
-                        .child(files_btn)
-                        .child(fold_all_btn)
-                        .child(render_refresh_with_density(ui, LayoutDensity::Compact)),
-                ),
+            toolbar_strip()
+                .height(32.)
+                .padding_x(SPACE_SM)
+                .padding_y(0.)
+                .gap(SPACE_XS)
+                .left_gap(2.)
+                .right_gap(2.)
+                .clip()
+                .borderless()
+                .left(working_btn)
+                .left(branch_btn)
+                .left(commits_btn)
+                .left(compare_btn)
+                .right(files_btn)
+                .right(fold_all_btn)
+                .right(render_refresh_with_density(ui, LayoutDensity::Compact)),
         )
         .child(render_compare_controls_row(ui, LayoutDensity::Compact))
 }
@@ -1901,70 +1884,19 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
 
     let mut right_controls = view().flex_row().flex_wrap().items_center().gap_1p5();
 
-    if let Some((prof, started_at)) = model.active_review {
+    if model.active_review.is_some() || (c.active() && !c.resolved()) {
         // In-place live Reviewing morph (XF-P0-2: zero layout shift, no extra progress strip).
-        let cid_cancel = c.id.clone();
-        let author_lbl = prof.clone();
-        right_controls = right_controls.child(
-            view()
-                .h(px(26.))
-                .rounded(px(RADIUS))
-                .flex_row()
-                .items_center()
-                .bg(SELECTED)
-                .border_1()
-                .border_color(BORDER_SUBTLE)
-                .child(
-                    view()
-                        .px_2()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(live_dot(ACCENT))
-                        .child(
-                            label(move || {
-                                let elapsed = started_at
-                                    .map(|t| {
-                                        format!(
-                                            " · {}",
-                                            crate::components::activity::compact_duration(
-                                                ui.runtime_clock.get().saturating_sub(t)
-                                            )
-                                        )
-                                    })
-                                    .unwrap_or_default();
-                                if author_lbl.trim().is_empty() {
-                                    format!("Reviewing{elapsed}")
-                                } else {
-                                    format!("Reviewing · {author_lbl}{elapsed}")
-                                }
-                            })
-                            .text_size(px(11.5))
-                            .text_color(ACCENT)
-                            .tabular_nums(),
-                        ),
-                )
-                .child(
-                    canban_ui_kit::press_target()
-                        .h_full()
-                        .px_1p5()
-                        .border_l_1()
-                        .border_color(BORDER_SUBTLE)
-                        .flex_row()
-                        .items_center()
-                        .hover(|s| s.bg(CARD_HOVER))
-                        .accessibility_label("Cancel Ask Reviewer")
-                        .on_press(move |_: &()| {
-                            super::cancel_ask_reviewer(ui, &cid_cancel, None);
-                        })
-                        .child(icon_tinted(Icon::Close, MUTED).w(px(11.)).h(px(11.))),
-                ),
-        );
-    } else if c.active() && !c.resolved() {
+        let is_reviewing = model.active_review.is_some();
+        let (author_lbl, started_at) = model
+            .active_review
+            .clone()
+            .unwrap_or_else(|| (String::new(), None));
         let cid_quick = c.id.clone();
         let cid_menu = c.id.clone();
+        let cid_cancel = c.id.clone();
         let default_pref = super::resolved_default_reviewer_target(ui, Some(&c.id));
         let default_label = super::reviewer_target_display_label(ui, &default_pref);
+        let default_label_dyn = default_label.clone();
         let task_running = ui.snapshot.with_untracked(|s| {
             s.terminals.iter().any(|t| {
                 t.agent
@@ -1981,128 +1913,118 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
             })
         });
         right_controls = right_controls.child(
-            view()
-                .h(px(26.))
-                .rounded(px(RADIUS))
-                .flex_row()
-                .items_center()
-                .bg(INSET)
-                .border_1()
-                .border_color(BORDER)
-                .child(
-                    canban_ui_kit::press_target()
-                        .h_full()
-                        .px_2()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .hover(|s| s.bg(CARD_HOVER))
-                        .disabled(move || ui.is_method_pending("review.ask"))
-                        .accessibility_label(format!("Ask Reviewer ({default_label})"))
-                        .on_press(move |_: &()| {
-                            super::ask_reviewer(ui, &cid_quick, None, None);
+            split_action_button("Ask Reviewer", Variant::Secondary, move |_| {
+                super::ask_reviewer(ui, &cid_quick, None, None);
+            })
+            .compact()
+            .height(26.)
+            .radius(RADIUS)
+            .bg(INSET)
+            .icon(Icon::Eye)
+            .icon_color(ACCENT)
+            .primary_a11y(format!("Ask Reviewer ({default_label})"))
+            .dynamic_label(move || {
+                if ui.is_method_pending("review.ask") {
+                    "Starting…".into()
+                } else {
+                    format!("Ask Reviewer · {default_label_dyn}").into()
+                }
+            })
+            .dynamic_running(
+                move || {
+                    let elapsed = started_at
+                        .map(|t| {
+                            format!(
+                                " · {}",
+                                crate::components::activity::compact_duration(
+                                    ui.runtime_clock.get().saturating_sub(t)
+                                )
+                            )
                         })
-                        .child(icon_tinted(Icon::Eye, ACCENT).w(px(12.)).h(px(12.)))
-                        .child(
-                            label(move || {
-                                if ui.is_method_pending("review.ask") {
-                                    "Starting…".to_owned()
-                                } else {
-                                    format!("Ask Reviewer · {default_label}")
-                                }
-                            })
-                            .text_size(px(11.5))
-                            .text_color(TEXT),
-                        ),
-                )
-                .child(
-                    canban_ui_kit::press_target()
-                        .h_full()
-                        .px_1p5()
-                        .border_l_1()
-                        .border_color(BORDER)
-                        .flex_row()
-                        .items_center()
-                        .hover(|s| s.bg(CARD_HOVER))
-                        .disabled(move || ui.is_method_pending("review.ask"))
-                        .accessibility_label("Choose reviewer")
-                        .on_press(move |_: &()| {
-                            let mut items: Vec<nsh_core::element::desktop::MenuItem> = Vec::new();
-                            let bots = ui.bots.get_untracked();
-                            let enabled_bots: Vec<_> =
-                                bots.into_iter().filter(|b| b.enabled).collect();
-                            if !enabled_bots.is_empty() {
-                                for b in enabled_bots {
-                                    let cid_b = cid_menu.clone();
-                                    let is_codex = b.acp_agent.eq_ignore_ascii_case("codex");
-                                    let blocked = task_running && !is_codex;
-                                    let title = if let Some(ref m) = b.model {
-                                        format!("@{} · {m}", b.slug)
-                                    } else {
-                                        format!("@{}", b.slug)
-                                    };
-                                    let pref = canban_types::ReviewerTargetPref {
-                                        kind: "bot".to_owned(),
-                                        id: b.id.clone(),
-                                        model: None,
-                                        reasoning_effort: None,
-                                    };
-                                    let mut item = nsh_core::element::desktop::MenuItem::new(title)
-                                        .on_select(move || {
-                                            super::ask_reviewer(
-                                                ui,
-                                                &cid_b,
-                                                Some(pref.clone()),
-                                                None,
-                                            );
-                                        });
-                                    if blocked {
-                                        item = item.disabled(true);
-                                    }
-                                    items.push(item);
-                                }
-                                items.push(nsh_core::element::desktop::MenuItem::separator());
-                            }
-                            let runtimes: Vec<String> = ui.runtimes.with_untracked(|profiles| {
-                                profiles
-                                    .iter()
-                                    .filter(|r| r.enabled && !r.is_identity())
-                                    .map(|r| r.id.clone())
-                                    .collect()
+                        .unwrap_or_default();
+                    if author_lbl.trim().is_empty() {
+                        format!("Reviewing{elapsed}").into()
+                    } else {
+                        format!("Reviewing · {author_lbl}{elapsed}").into()
+                    }
+                },
+                move || is_reviewing,
+            )
+            .running_live_dot()
+            .disabled(move || ui.is_method_pending("review.ask"))
+            .on_cancel("Cancel Ask Reviewer", move |_| {
+                super::cancel_ask_reviewer(ui, &cid_cancel, None);
+            })
+            .chevron_icon()
+            .menu("Choose reviewer", move |_| {
+                let mut items: Vec<nsh_core::element::desktop::MenuItem> = Vec::new();
+                let bots = ui.bots.get_untracked();
+                let enabled_bots: Vec<_> = bots.into_iter().filter(|b| b.enabled).collect();
+                if !enabled_bots.is_empty() {
+                    for b in enabled_bots {
+                        let cid_b = cid_menu.clone();
+                        let is_codex = b.acp_agent.eq_ignore_ascii_case("codex");
+                        let blocked = task_running && !is_codex;
+                        let title = if let Some(ref m) = b.model {
+                            format!("@{} · {m}", b.slug)
+                        } else {
+                            format!("@{}", b.slug)
+                        };
+                        let pref = canban_types::ReviewerTargetPref {
+                            kind: "bot".to_owned(),
+                            id: b.id.clone(),
+                            model: None,
+                            reasoning_effort: None,
+                        };
+                        let mut item =
+                            nsh_core::element::desktop::MenuItem::new(title).on_select(move || {
+                                super::ask_reviewer(ui, &cid_b, Some(pref.clone()), None);
                             });
-                            for rt_id in runtimes {
-                                let cid_r = cid_menu.clone();
-                                let is_codex = rt_id.eq_ignore_ascii_case("codex");
-                                let blocked = task_running && !is_codex;
-                                let disp = crate::sessions::runtime_display_label(&rt_id);
-                                let title = if task_rt.as_deref() == Some(rt_id.as_str()) {
-                                    format!("{disp} · Task")
-                                } else {
-                                    disp
-                                };
-                                let pref = canban_types::ReviewerTargetPref {
-                                    kind: "runtime".to_owned(),
-                                    id: rt_id,
-                                    model: None,
-                                    reasoning_effort: None,
-                                };
-                                let mut item = nsh_core::element::desktop::MenuItem::new(title)
-                                    .on_select(move || {
-                                        super::ask_reviewer(ui, &cid_r, Some(pref.clone()), None);
-                                    });
-                                if blocked {
-                                    item = item.disabled(true);
-                                }
-                                items.push(item);
-                            }
-                            if !items.is_empty() {
-                                ui.spawn(async move {
-                                    let _ = nsh_core::element::desktop::popup_menu(items).await;
-                                });
-                            }
-                        })
-                        .child(icon_tinted(Icon::ChevronDown, MUTED).w(px(11.)).h(px(11.))),
-                ),
+                        if blocked {
+                            item = item.disabled(true);
+                        }
+                        items.push(item);
+                    }
+                    items.push(nsh_core::element::desktop::MenuItem::separator());
+                }
+                let runtimes: Vec<String> = ui.runtimes.with_untracked(|profiles| {
+                    profiles
+                        .iter()
+                        .filter(|r| r.enabled && !r.is_identity())
+                        .map(|r| r.id.clone())
+                        .collect()
+                });
+                for rt_id in runtimes {
+                    let cid_r = cid_menu.clone();
+                    let is_codex = rt_id.eq_ignore_ascii_case("codex");
+                    let blocked = task_running && !is_codex;
+                    let disp = crate::sessions::runtime_display_label(&rt_id);
+                    let title = if task_rt.as_deref() == Some(rt_id.as_str()) {
+                        format!("{disp} · Task")
+                    } else {
+                        disp
+                    };
+                    let pref = canban_types::ReviewerTargetPref {
+                        kind: "runtime".to_owned(),
+                        id: rt_id,
+                        model: None,
+                        reasoning_effort: None,
+                    };
+                    let mut item =
+                        nsh_core::element::desktop::MenuItem::new(title).on_select(move || {
+                            super::ask_reviewer(ui, &cid_r, Some(pref.clone()), None);
+                        });
+                    if blocked {
+                        item = item.disabled(true);
+                    }
+                    items.push(item);
+                }
+                if !items.is_empty() {
+                    ui.spawn(async move {
+                        let _ = nsh_core::element::desktop::popup_menu(items).await;
+                    });
+                }
+            }),
         );
     }
 
@@ -2111,34 +2033,20 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
     {
         let is_remote = model.is_remote;
         right_controls = right_controls.child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_0p5()
-                .p_0p5()
-                .rounded(px(6.))
-                .bg(SURFACE)
-                .border_1()
-                .border_color(BORDER)
-                .child(compact_action(
+            segmented()
+                .child(compact_segment(
                     "Local",
-                    if !is_remote {
-                        Variant::Primary
-                    } else {
-                        Variant::Quiet
-                    },
+                    None,
+                    move || !is_remote,
                     move |_| {
                         st.mode.set("card_local".into());
                         refresh_active_diff(ui, false);
                     },
                 ))
-                .child(compact_action(
+                .child(compact_segment(
                     format!("PR #{pr_num}"),
-                    if is_remote {
-                        Variant::Primary
-                    } else {
-                        Variant::Quiet
-                    },
+                    None,
+                    move || is_remote,
                     move |_| {
                         st.mode.set("github_pr".into());
                         refresh_active_diff(ui, false);
@@ -2332,14 +2240,14 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
         .bg(INSET)
         .gap_1p5()
         .child(
-            view()
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(left_info)
-                .child(right_controls),
+            toolbar_strip()
+                .borderless()
+                .wrap()
+                .padding_x(0.)
+                .padding_y(0.)
+                .gap(SPACE_SM)
+                .left(left_info)
+                .right(right_controls),
         )
         .child(when(
             move || st.delivery_customize.get(),

@@ -446,7 +446,7 @@ pub(super) fn file_status_badge(code: &str, conflicted: bool) -> View {
         .w(px(16.))
         .h(px(16.))
         .flex_shrink_0()
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .bg(bg_col)
         .items_center()
         .justify_center()
@@ -480,7 +480,7 @@ pub(super) fn inline_fold_button(ui: Ui, key: String, title: String) -> impl Int
                     .h(px(18.))
                     .items_center()
                     .justify_center()
-                    .rounded(px(4.))
+                    .rounded(px(RADIUS_SM))
                     .bg(CLEAR)
                     .hover(|s| s.bg(INSET))
                     .focus(|s| s.border_1().border_color(ACCENT))
@@ -569,7 +569,7 @@ pub(super) fn render_file_row(
                         .min_w(px(16.))
                         .h(px(16.))
                         .px_1()
-                        .rounded(px(4.))
+                        .rounded(px(RADIUS_SM))
                         .bg(INSET)
                         .items_center()
                         .justify_center()
@@ -588,7 +588,7 @@ pub(super) fn render_file_row(
         .w_full()
         .min_h(px(24.))
         .px_1()
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .flex_row()
         .items_center()
         .justify_between()
@@ -619,7 +619,7 @@ pub(super) fn render_file_row(
         .pl_1p5()
         .pr_1()
         .py_0p5()
-        .rounded(px(6.))
+        .rounded(px(RADIUS_MD))
         .flex_row()
         .items_center()
         .gap_1()
@@ -669,7 +669,7 @@ pub(super) fn render_all_files_row(
                 .pl_2p5()
                 .pr_2()
                 .py_1()
-                .rounded(px(6.))
+                .rounded(px(RADIUS_MD))
                 .flex_row()
                 .items_center()
                 .justify_between()
@@ -1024,17 +1024,11 @@ fn code_content(
             let short_anchor = &anchor_sha[..anchor_sha.len().min(7)];
             let short_live = &drift_sha[..drift_sha.len().min(7)];
             let cid_for_rerun = ui.card.get();
-            view()
-                .p_2p5()
-                .rounded(px(RADIUS))
-                .border_1()
-                .border_color(ATTENTION)
-                .bg(ATTENTION_SURFACE)
-                .flex_row()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
+            accent_rail_row(Tone::Attention)
+                .tinted()
+                .top_border()
+                .border_color(BORDER)
+                .padding(10.0, 8.0)
                 .child(
                     view()
                         .flex_row()
@@ -1049,7 +1043,7 @@ fn code_content(
                             .text_color(ATTENTION),
                         ),
                 )
-                .child(
+                .trailing(
                     view()
                         .flex_row()
                         .items_center()
@@ -1093,7 +1087,7 @@ fn code_content(
                             .gap_2()
                             .px_2()
                             .py_1()
-                            .rounded(px(4.))
+                            .rounded(px(RADIUS_SM))
                             .bg(INSET)
                             .hover(|s| s.bg(CARD_HOVER))
                             .on_press(move |_: &()| {
@@ -1521,7 +1515,7 @@ fn compact_file_action_button(
         .h(px(22.))
         .items_center()
         .justify_center()
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .bg(CLEAR)
         .hover(|s| s.bg(INSET))
         .focus(|s| s.border_1().border_color(ACCENT))
@@ -1710,7 +1704,7 @@ fn render_file_header(
                     .min_w(px(16.))
                     .h(px(16.))
                     .px_1()
-                    .rounded(px(4.))
+                    .rounded(px(RADIUS_SM))
                     .bg(INSET)
                     .items_center()
                     .justify_center()
@@ -2515,7 +2509,7 @@ impl<'a> DiffBodyRenderer<'a> {
             .items_center()
             .justify_between()
             .px_0p5()
-            .rounded(px(3.))
+            .rounded(px(RADIUS_SM))
             .bg(if in_active_range { SELECTED } else { CLEAR })
             .hover(|s| s.bg(CARD_HOVER))
             .focus(|s| s.border_1().border_color(ACCENT))
@@ -2739,7 +2733,7 @@ impl<'a> DiffBodyRenderer<'a> {
                             .h(px(26.))
                             .items_center()
                             .justify_center()
-                            .rounded(px(5.))
+                            .rounded(px(RADIUS_SM))
                             .bg(CLEAR)
                             .hover(|s| s.bg(INSET))
                             .focus(|s| s.border_1().border_color(ACCENT))
@@ -2856,7 +2850,7 @@ impl<'a> DiffBodyRenderer<'a> {
     }
 }
 
-fn render_pending_comment_card(ui: Ui, item: &PendingInlineComment) -> View {
+fn render_pending_comment_card(ui: Ui, item: &PendingInlineComment) -> AnyElement {
     render_pending_comment_card_with_jump(ui, item, None)
 }
 
@@ -2864,7 +2858,7 @@ fn render_pending_comment_card_with_jump(
     ui: Ui,
     item: &PendingInlineComment,
     jump_key: Option<String>,
-) -> View {
+) -> AnyElement {
     let st = ui.review_state;
     let item_id = item.id.clone();
     let toggle_id = item.id.clone();
@@ -2877,14 +2871,14 @@ fn render_pending_comment_card_with_jump(
     // Locked XF-P0-1 visual contract:
     // Human = ACCENT on INSET; Blocker = DANGER on DANGER_FILL; Nit = ATTENTION on INSET;
     // Dismissed = BORDER_SUBTLE at 0.45 opacity.
-    let (bar_color, row_bg) = if !is_included {
-        (BORDER_SUBTLE, INSET)
+    let (tone, bar_color, row_bg) = if !is_included {
+        (Tone::Neutral, BORDER_SUBTLE, INSET)
     } else if item.severity == Some(canban_types::ReviewSeverity::Blocker) {
-        (DANGER, DANGER_FILL)
+        (Tone::Danger, DANGER, DANGER_FILL)
     } else if item.severity == Some(canban_types::ReviewSeverity::Nit) {
-        (ATTENTION, INSET)
+        (Tone::Attention, ATTENTION, INSET)
     } else {
-        (ACCENT, INSET)
+        (Tone::Info, ACCENT, INSET)
     };
 
     let mut actions = view().flex_row().items_center().gap_1();
@@ -2924,7 +2918,7 @@ fn render_pending_comment_card_with_jump(
         .child(
             canban_ui_kit::press_target()
                 .p_0p5()
-                .rounded(px(4.))
+                .rounded(px(RADIUS_SM))
                 .hover(|s| s.bg(CARD_HOVER))
                 .accessibility_label("Remove comment")
                 .on_press(move |_: &()| {
@@ -2943,7 +2937,7 @@ fn render_pending_comment_card_with_jump(
         canban_ui_kit::press_target()
             .w(px(15.))
             .h(px(15.))
-            .rounded(px(3.))
+            .rounded(px(RADIUS_SM))
             .border_1()
             .border_color(if is_included { bar_color } else { BORDER })
             .bg(if is_included { SELECTED } else { CLEAR })
@@ -3016,11 +3010,13 @@ fn render_pending_comment_card_with_jump(
         );
     }
 
-    let content_col = view()
-        .flex_1()
-        .min_w(px(0.))
-        .flex_col()
-        .gap_1()
+    // Flat hierarchy, zero nested borders (1px top/bottom hairline + 2px left accent rail).
+    let mut row = accent_rail_row(tone)
+        .rail_color(bar_color)
+        .bg(row_bg)
+        .top_border()
+        .border_color(BORDER)
+        .padding(10.0, 6.0)
         .child(
             view()
                 .flex_row()
@@ -3036,19 +3032,10 @@ fn render_pending_comment_card_with_jump(
                 move |e: &nsh_base::TextViewLinkPressEvent| crate::links::open(ui, &e.url),
             ),
         );
-
-    // Flat hierarchy, zero nested borders (1px top/bottom hairline + 2px left accent rail).
-    let row = view()
-        .w_full()
-        .min_w(px(0.))
-        .flex_row()
-        .border_t_1()
-        .border_b_1()
-        .border_color(BORDER)
-        .bg(row_bg)
-        .child(view().w(px(2.)).flex_shrink_0().bg(bar_color))
-        .child(content_col.px_2p5().py_1p5());
-    if is_included { row } else { row.opacity(0.45) }
+    if !is_included {
+        row = row.opacity(0.45);
+    }
+    row.into_element()
 }
 
 fn commit_inline_composer(ui: Ui, target: &LineTarget) {
@@ -3428,16 +3415,17 @@ fn remote_pr_comment_editor(ui: Ui, comment_id: u64, pr_target: Option<Value>) -
         )
 }
 
-fn remote_pr_comment_delete_confirm(ui: Ui, comment_id: u64, pr_target: Option<Value>) -> View {
+fn remote_pr_comment_delete_confirm(
+    ui: Ui,
+    comment_id: u64,
+    pr_target: Option<Value>,
+) -> AnyElement {
     let st = ui.review_state;
-    view()
-        .gap_2()
-        .px_2p5()
-        .py_1p5()
-        .rounded(px(RADIUS))
-        .border_1()
-        .border_color(DANGER)
-        .bg(DANGER_SURFACE)
+    accent_rail_row(Tone::Danger)
+        .tinted()
+        .top_border()
+        .border_color(BORDER)
+        .padding(10.0, 6.0)
         .child(
             view()
                 .flex_row()
@@ -3551,6 +3539,7 @@ fn remote_pr_comment_delete_confirm(ui: Ui, comment_id: u64, pr_target: Option<V
             move || !st.remote_delete_error.get().is_empty(),
             move || notice(move || st.remote_delete_error.get(), Tone::Danger),
         ))
+        .into_element()
 }
 
 /// Both file navigation and Changes dispatch this exact per-patch fold action.
