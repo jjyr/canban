@@ -538,9 +538,8 @@ impl SyncDurabilityOracle {
             let mut client_projects: BTreeSet<(String, String)> = BTreeSet::new();
             for proj in &merged.projects {
                 let host_id = merged
-                    .entity_hosts
-                    .get(&proj.id)
-                    .map(String::as_str)
+                    .client
+                    .host_for(&proj.id)
                     .or_else(|| canban_types::split_qualified_host_id(&proj.id).map(|(h, _)| h))
                     .unwrap_or("local");
                 let norm_host = normalize_client_host_id(host_id);
@@ -551,9 +550,8 @@ impl SyncDurabilityOracle {
             let mut client_cards: BTreeMap<(String, String), i64> = BTreeMap::new();
             for card in &merged.cards {
                 let host_id = merged
-                    .entity_hosts
-                    .get(&card.id)
-                    .map(String::as_str)
+                    .client
+                    .host_for(&card.id)
                     .or_else(|| canban_types::split_qualified_host_id(&card.id).map(|(h, _)| h))
                     .unwrap_or("local");
                 let norm_host = normalize_client_host_id(host_id);

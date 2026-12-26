@@ -692,7 +692,7 @@ fn quick_open_shows_host_names_on_duplicate_and_unique_multi_host_entries() {
         ..Default::default()
     });
     local.register_host_entities("local");
-    local.host_summaries.insert(
+    local.client.host_summaries.insert(
         "local".into(),
         HostSummary {
             id: "local".into(),

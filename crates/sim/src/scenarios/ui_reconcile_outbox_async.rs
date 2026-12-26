@@ -256,6 +256,7 @@ pub(super) fn transient_refresh_and_mutation_decoupling_regressions(
 
     // 3. `host_connection_status_for_target` & `offline_banner_hosts` checks (WebUI vs native).
     let local_base = snap
+        .client
         .host_summaries
         .get("local")
         .cloned()
@@ -610,10 +611,12 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
     let mut live_merged = world.client_merged_snapshot()?;
     ensure!(
         live_merged
+            .client
             .host_summaries
             .get("local")
             .is_some_and(|h| h.is_local && h.connection.is_connected())
             && live_merged
+                .client
                 .host_summaries
                 .get("remote-a")
                 .is_some_and(|h| !h.is_local && h.connection.is_connected()),
@@ -623,6 +626,7 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
         .chat_threads
         .push(make_thread("t-remote", "Remote Orig", 1));
     live_merged
+        .client
         .entity_hosts
         .insert("t-remote".into(), "remote-a".into());
 
@@ -639,6 +643,7 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
     // is still stale ("Remote Orig") -> MUST preserve "Remote A"!
     let mut remote_heartbeat_snap = live_merged.clone();
     remote_heartbeat_snap
+        .client
         .host_summaries
         .get_mut("remote-a")
         .unwrap()
@@ -657,6 +662,7 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
     // Case ii: `remote-a.last_synced_at == None` -> MUST preserve "Remote A"!
     let mut remote_none_sync = live_merged.clone();
     remote_none_sync
+        .client
         .host_summaries
         .get_mut("remote-a")
         .unwrap()
@@ -674,7 +680,10 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
 
     // Case iii: `remote-a` absent from `host_summaries` -> MUST preserve "Remote A"!
     let mut remote_missing_summary = live_merged.clone();
-    remote_missing_summary.host_summaries.remove("remote-a");
+    remote_missing_summary
+        .client
+        .host_summaries
+        .remove("remote-a");
     remote_cw.reconcile_at(&mut remote_missing_summary, Some(after_remote_epoch));
     ensure!(
         remote_missing_summary
@@ -711,6 +720,7 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
     let after_offline_epoch = offline_cw.write_epoch();
     let mut offline_local_snap = base_snap.clone();
     offline_local_snap
+        .client
         .host_summaries
         .get_mut("local")
         .unwrap()
@@ -729,7 +739,7 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
         "offline local snapshot must fail closed and preserve committed write"
     );
     let mut remote_only_snap = live_merged.clone();
-    remote_only_snap.host_summaries.remove("local");
+    remote_only_snap.client.host_summaries.remove("local");
     remote_only_snap
         .chat_threads
         .push(make_thread("t-rename", "Original Title", 2));
@@ -823,9 +833,8 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
             .remote_write_gen("remote-a")
             .context("expected remote-a remote_write_gen")?;
         let covered0 = initial_remote_snap
-            .host_snapshot_watermarks
-            .get("remote-a")
-            .copied()
+            .client
+            .snapshot_watermark("remote-a")
             .context("connected remote-a must expose host_snapshot_watermarks")?;
         ensure!(
             covered0 == w0,
@@ -933,9 +942,8 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
             "raw cached snapshot after pre-write Refresh #1 must still hold 'Remote Orig'"
         );
         let covered_after_inflight = snap_after_inflight
-            .host_snapshot_watermarks
-            .get("remote-a")
-            .copied()
+            .client
+            .snapshot_watermark("remote-a")
             .unwrap_or(u64::MAX);
         ensure!(
             covered_after_inflight < w1,
@@ -979,6 +987,7 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
         //     - remote-a sends a real `PushFrame::Heartbeat` (15s interval), advancing
         //       `HostSummary.last_synced_at`.
         let last_synced_before_hb = snap_after_inflight
+            .client
             .host_summaries
             .get("remote-a")
             .and_then(|h| h.last_synced_at)
@@ -986,12 +995,14 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
         world.advance(Duration::from_millis(16_000))?;
         let mut snap_after_hb = world.client_merged_snapshot()?;
         let last_synced_after_hb = snap_after_hb
+            .client
             .host_summaries
             .get("remote-a")
             .and_then(|h| h.last_synced_at)
             .unwrap_or(0);
         ensure!(
             snap_after_hb
+                .client
                 .host_summaries
                 .get("remote-a")
                 .is_some_and(|h| h.connection.is_connected())
@@ -1000,9 +1011,8 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
         );
         ensure!(
             snap_after_hb
-                .host_snapshot_watermarks
-                .get("remote-a")
-                .copied()
+                .client
+                .snapshot_watermark("remote-a")
                 .unwrap_or(u64::MAX)
                 < w1,
             "real PushFrame::Heartbeat must NOT advance host_snapshot_watermarks"
@@ -1028,6 +1038,7 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
         world.advance(Duration::from_millis(600))?;
         let mut snap_after_runtime = world.client_merged_snapshot()?;
         let last_synced_after_rt = snap_after_runtime
+            .client
             .host_summaries
             .get("remote-a")
             .and_then(|h| h.last_synced_at)
@@ -1041,9 +1052,8 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
         );
         ensure!(
             snap_after_runtime
-                .host_snapshot_watermarks
-                .get("remote-a")
-                .copied()
+                .client
+                .snapshot_watermark("remote-a")
                 .unwrap_or(u64::MAX)
                 < w1,
             "real refresh_host_runtime_async must NOT advance host_snapshot_watermarks"
@@ -1075,9 +1085,8 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
 
         let post_write_snap = world.client_merged_snapshot()?;
         let covered_after_post = post_write_snap
-            .host_snapshot_watermarks
-            .get("remote-a")
-            .copied()
+            .client
+            .snapshot_watermark("remote-a")
             .unwrap_or(0);
         ensure!(
             covered_after_post >= w1,
@@ -1090,6 +1099,7 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
         //     - Missing `host_snapshot_watermarks["remote-a"]` MUST NOT drop write.
         let mut offline_remote_snap = post_write_snap.clone();
         offline_remote_snap
+            .client
             .host_summaries
             .get_mut("remote-a")
             .unwrap()
@@ -1109,7 +1119,10 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
         );
 
         let mut missing_summary_snap = post_write_snap.clone();
-        missing_summary_snap.host_summaries.remove("remote-a");
+        missing_summary_snap
+            .client
+            .host_summaries
+            .remove("remote-a");
         real_remote_cw.reconcile_at(&mut missing_summary_snap, Some(post_remote_write_epoch));
         ensure!(
             missing_summary_snap
@@ -1122,7 +1135,10 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
         );
 
         let mut missing_wm_snap = post_write_snap.clone();
-        missing_wm_snap.host_snapshot_watermarks.remove("remote-a");
+        missing_wm_snap
+            .client
+            .host_snapshot_watermarks
+            .remove("remote-a");
         real_remote_cw.reconcile_at(&mut missing_wm_snap, Some(post_remote_write_epoch));
         ensure!(
             missing_wm_snap

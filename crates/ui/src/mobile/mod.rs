@@ -588,8 +588,8 @@ impl MobileState {
                 let name = ui
                     .snapshot
                     .with(|s| {
-                        s.host_summaries
-                            .get(&host_id)
+                        s.client
+                            .summary_for_host(&host_id)
                             .map(|h| h.name.trim().to_owned())
                             .filter(|n| !n.is_empty())
                     })
@@ -829,14 +829,7 @@ pub fn mobile_hosts(ui: Ui) -> Vec<HostSummary> {
     if !direct.is_empty() {
         return direct;
     }
-    let mut from_snap: Vec<HostSummary> = ui
-        .snapshot
-        .with(|s| s.host_summaries.values().cloned().collect());
-    from_snap.sort_by(|a, b| {
-        b.is_local
-            .cmp(&a.is_local)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    let from_snap: Vec<HostSummary> = ui.snapshot.with(|s| s.client.sorted_host_summaries());
     from_snap
 }
 

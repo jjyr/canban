@@ -303,9 +303,7 @@ fn apply_one(snapshot: &mut Snapshot, host_id: &str, op: &Mutation) {
             if !snapshot.cards.iter().any(|c| c.id == op.card_id)
                 && let Ok(card) = build_offline_card(op, snapshot)
             {
-                snapshot
-                    .entity_hosts
-                    .insert(card.id.clone(), host_id.to_owned());
+                snapshot.client.record_entity_host(card.id.clone(), host_id);
                 snapshot.cards.push(card);
             }
         }
@@ -424,8 +422,8 @@ fn apply_one(snapshot: &mut Snapshot, host_id: &str, op: &Mutation) {
             let thread = build_synthetic_chat_thread(op);
             if !snapshot.chat_threads.iter().any(|t| t.id == thread.id) {
                 snapshot
-                    .entity_hosts
-                    .insert(thread.id.clone(), host_id.to_owned());
+                    .client
+                    .record_entity_host(thread.id.clone(), host_id);
                 snapshot.chat_threads.push(summary_from_thread(&thread));
             }
         }
@@ -560,7 +558,7 @@ pub fn apply(snapshot: &mut Snapshot, host_id: &str, ops: &[Mutation]) {
         apply_one(snapshot, host_id, op);
     }
     for (card_id, mark) in compute_pending_sync(ops) {
-        snapshot.pending_sync.insert(card_id, mark);
+        snapshot.client.pending_sync.insert(card_id, mark);
     }
 }
 

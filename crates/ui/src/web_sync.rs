@@ -1490,7 +1490,7 @@ impl WebSyncEngine {
             .last_synced_at_ms
             .or(self.snapshot_cached_at_ms)
             .or(self.health.snapshot_cached_at_ms);
-        for host in projected.host_summaries.values_mut() {
+        for host in projected.client.host_summaries.values_mut() {
             if host.is_local || host.id == self.host_id {
                 if pending > 0 {
                     host.pending_mutations = host.pending_mutations.saturating_add(pending);
@@ -1513,7 +1513,7 @@ impl WebSyncEngine {
 
     /// Projects `server_snapshot` with pending outbox mutations AND overlays live web network
     /// health (`effective_rtt_ms`, `last_synced_at`, `cached_at`, `next_retry_at`, and
-    /// `Offline`/`Connecting` WebSocket state) onto `projected.host_summaries`.
+    /// `Offline`/`Connecting` WebSocket state) onto `projected.client.host_summaries`.
     pub fn project_snapshot_with_health(
         &self,
         server_snapshot: &Snapshot,
@@ -1523,7 +1523,7 @@ impl WebSyncEngine {
         now_ms: u64,
     ) -> Snapshot {
         let mut projected = self.project_snapshot(server_snapshot);
-        for host in projected.host_summaries.values_mut() {
+        for host in projected.client.host_summaries.values_mut() {
             if host.is_local || host.id == self.host_id {
                 self.overlay_host_health(host, ws_connected, ws_conn, ws_retry_at, now_ms, false);
             }

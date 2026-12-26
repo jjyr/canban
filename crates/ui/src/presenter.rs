@@ -3120,9 +3120,7 @@ impl Ui {
 }
 
 fn snapshot_summaries(snapshot: &Snapshot) -> Vec<HostSummary> {
-    let mut summaries: Vec<_> = snapshot.host_summaries.values().cloned().collect();
-    summaries.sort_by_key(|s| !s.is_local);
-    summaries
+    snapshot.client.sorted_host_summaries()
 }
 pub fn dispatch(ui: Ui, method: &'static str, params: Value) {
     dispatch_then(ui, method, params, |_| {});

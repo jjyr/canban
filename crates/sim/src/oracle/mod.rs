@@ -754,11 +754,11 @@ pub(super) fn entity_belongs_to_host(snap: &Snapshot, id: &str, host_id: &str) -
     if let Some((h, _)) = canban_types::split_qualified_host_id(id) {
         return normalize_client_host_id(h) == target;
     }
-    if snap.entity_hosts.is_empty() {
+    if snap.client.entity_hosts.is_empty() {
         return true;
     }
-    snap.entity_hosts
-        .get(id)
+    snap.client
+        .host_for(id)
         .map(|h| normalize_client_host_id(h) == target)
         .unwrap_or(target == "local")
 }

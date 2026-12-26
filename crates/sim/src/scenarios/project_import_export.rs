@@ -736,7 +736,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 merged
                     .projects
                     .iter()
-                    .find(|p| merged.entity_hosts.get(&p.id).map(String::as_str) == Some(host))
+                    .find(|p| merged.client.host_for(&p.id) == Some(host))
                     .expect("missing host project copy")
                     .id
                     .clone()
@@ -752,7 +752,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     .cards
                     .iter()
                     .find(|c| {
-                        merged.entity_hosts.get(&c.id).map(String::as_str) == Some(host)
+                        merged.client.host_for(&c.id) == Some(host)
                             && unqualified_entity_id(&c.id) == raw_id
                     })
                     .expect("missing host card copy")
@@ -774,7 +774,7 @@ pub fn run(seed: u64) -> Result<u64> {
             let pb2 = m2
                 .projects
                 .iter()
-                .find(|p| m2.entity_hosts.get(&p.id).map(String::as_str) == Some("remote-b"))
+                .find(|p| m2.client.host_for(&p.id) == Some("remote-b"))
                 .unwrap()
                 .id
                 .clone();
@@ -782,7 +782,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 m2.cards
                     .iter()
                     .find(|c| {
-                        m2.entity_hosts.get(&c.id).map(String::as_str) == Some("remote-b")
+                        m2.client.host_for(&c.id) == Some("remote-b")
                             && unqualified_entity_id(&c.id) == raw_id
                     })
                     .unwrap()
@@ -1209,8 +1209,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     .schedule_states
                     .iter()
                     .find(|s| {
-                        m1.entity_hosts.get(&s.id).map(String::as_str) == Some(h)
-                            && s.rule_id == "bundle_cron_active"
+                        m1.client.host_for(&s.id) == Some(h) && s.rule_id == "bundle_cron_active"
                     })
                     .with_context(|| {
                         format!("ui-client merged snapshot missing bundle_cron_active for {h}")
@@ -1228,10 +1227,7 @@ pub fn run(seed: u64) -> Result<u64> {
             let find_b_sched = |rule: &str| -> Result<String> {
                 m2.schedule_states
                     .iter()
-                    .find(|s| {
-                        m2.entity_hosts.get(&s.id).map(String::as_str) == Some("remote-b")
-                            && s.rule_id == rule
-                    })
+                    .find(|s| m2.client.host_for(&s.id) == Some("remote-b") && s.rule_id == rule)
                     .map(|s| s.id.clone())
                     .with_context(|| format!("ui-client-2 missing remote-b schedule rule {rule}"))
             };
@@ -2082,9 +2078,9 @@ pub fn run(seed: u64) -> Result<u64> {
                 new_c.number == 0
                     && new_c.revision == 0
                     && new_c.stage == "backlog"
-                    && merged.pending_sync.get(&off_cid) == Some(&SyncMark::Pending),
+                    && merged.client.sync_mark(&off_cid) == Some(SyncMark::Pending),
                 "Offline CreateCard projection mismatch: card={new_c:?} marks={:?}",
-                merged.pending_sync
+                merged.client.pending_sync
             );
             let proj_c = merged
                 .cards
@@ -2096,7 +2092,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     && proj_c.stage == "develop"
                     && proj_c.resolved()
                     && proj_c.revision == sync_proj_base_rev
-                    && merged.pending_sync.get(&sync_proj_cid) == Some(&SyncMark::Pending),
+                    && merged.client.sync_mark(&sync_proj_cid) == Some(SyncMark::Pending),
                 "Offline Update/Move/Resolve projection mismatch: {proj_c:?}"
             );
             let off_preview = world.client_call(

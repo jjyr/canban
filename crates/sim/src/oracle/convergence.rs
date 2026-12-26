@@ -387,13 +387,13 @@ pub fn assert_host_converged(
     merged: &Snapshot,
     conflict_cards: &BTreeSet<(String, String)>,
 ) -> Result<()> {
-    let owner_of = |entity_id: &str| -> &str {
-        merged
-            .entity_hosts
-            .get(entity_id)
-            .map(String::as_str)
-            .unwrap_or("local")
-    };
+    ensure!(
+        server_snap.client.is_empty(),
+        "[{host_id}] server-emitted Snapshot leaked non-empty client metadata: {:?}",
+        server_snap.client
+    );
+    let owner_of =
+        |entity_id: &str| -> &str { merged.client.host_for(entity_id).unwrap_or("local") };
 
     // 1. Projects convergence.
     let srv_projects: BTreeMap<&str, &canban_types::Project> = server_snap
@@ -622,7 +622,7 @@ pub fn assert_host_converged(
     );
 
     // 7. Empty `pending_sync` for all non-conflict cards owned by `host_id`.
-    for (cid, mark) in &merged.pending_sync {
+    for (cid, mark) in &merged.client.pending_sync {
         if owner_of(cid) != host_id {
             continue;
         }

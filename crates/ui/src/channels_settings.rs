@@ -104,12 +104,10 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                 .channel_accounts
                 .iter()
                 .map(|acc| {
-                    let direct = snap.host_of(&acc.id);
-                    let acc_host = if direct != "local" || snap.entity_hosts.contains_key(&acc.id) {
-                        direct
-                    } else {
-                        snap.host_of(&acc.default_bot_id)
-                    };
+                    let acc_host = snap
+                        .client
+                        .resolve_host(&acc.id)
+                        .unwrap_or_else(|| snap.host_of(&acc.default_bot_id));
                     let host_name = is_multi_host
                         .then(|| chat_state::resolve_host_display_name(snap, &hosts, acc_host))
                         .filter(|s| !s.trim().is_empty());
@@ -126,12 +124,10 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                 .iter()
                 .filter(|p| p.status == PairingStatus::Pending)
                 .map(|p| {
-                    let direct = snap.host_of(&p.id);
-                    let pair_host = if direct != "local" || snap.entity_hosts.contains_key(&p.id) {
-                        direct
-                    } else {
-                        snap.host_of(&p.account_id)
-                    };
+                    let pair_host = snap
+                        .client
+                        .resolve_host(&p.id)
+                        .unwrap_or_else(|| snap.host_of(&p.account_id));
                     let host_name = is_multi_host
                         .then(|| chat_state::resolve_host_display_name(snap, &hosts, pair_host))
                         .filter(|s| !s.trim().is_empty());
@@ -170,7 +166,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                 .map(|h| (h.id.clone(), h.is_offline()))
                 .collect()
         });
-        let _snap_hosts = ui.snapshot.with(|s| s.host_summaries.len());
+        let _snap_hosts = ui.snapshot.with(|s| s.client.host_summaries.len());
         channel_state::resolved_settings_host(ui)
     });
 

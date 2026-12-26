@@ -227,8 +227,8 @@ fn blocked_reason_when_no_target(ui: Ui, checkout: Option<&WorkbenchCheckoutTarg
                         .map(|h| h.name.trim())
                         .filter(|n| !n.is_empty())
                         .or_else(|| {
-                            snap.host_summaries
-                                .get(host_id)
+                            snap.client
+                                .summary_for_host(host_id)
                                 .map(|h| h.name.trim())
                                 .filter(|n| !n.is_empty())
                         })

@@ -630,7 +630,12 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Verify startup restore & PendingRemoteRestore against live pure-remote snapshot.
         let s1_restarted = world.client_merged_snapshot_on("ui-client")?;
-        let live_hosts: Vec<_> = s1_restarted.host_summaries.values().cloned().collect();
+        let live_hosts: Vec<_> = s1_restarted
+            .client
+            .host_summaries
+            .values()
+            .cloned()
+            .collect();
         let connecting_hosts: Vec<_> = live_hosts
             .iter()
             .cloned()

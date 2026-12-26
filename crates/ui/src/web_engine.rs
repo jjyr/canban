@@ -2470,15 +2470,8 @@ impl<H: WebHost> WebClientEngine<H> {
             }
             st.cached_snapshot = Some(snapshot.clone());
             st.ws.mark_resynced(now);
-            if !snapshot.host_summaries.is_empty() {
-                let mut hosts: Vec<HostSummary> =
-                    snapshot.host_summaries.values().cloned().collect();
-                hosts.sort_by(|a, b| {
-                    b.is_local
-                        .cmp(&a.is_local)
-                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                });
-                st.cached_hosts = hosts;
+            if !snapshot.client.host_summaries.is_empty() {
+                st.cached_hosts = snapshot.client.sorted_host_summaries();
             }
             if !snapshot.chat_threads.is_empty() {
                 let valid_ids: BTreeSet<String> =

@@ -562,6 +562,7 @@ fn ordered_global_hosts(s: &Snapshot) -> Vec<String> {
     hosts.push("local".to_owned());
 
     let mut remotes: Vec<(&str, &str)> = s
+        .client
         .host_summaries
         .iter()
         .filter(|(id, _)| id.as_str() != "local")
@@ -2189,13 +2190,10 @@ fn bot_schedules_section(ui: Ui) -> impl IntoElement {
                 .bot_schedules
                 .iter()
                 .map(|sc| {
-                    let direct_host = snap.host_of(&sc.id);
-                    let sched_host =
-                        if direct_host != "local" || snap.entity_hosts.contains_key(&sc.id) {
-                            direct_host
-                        } else {
-                            snap.host_of(&sc.bot_id)
-                        };
+                    let sched_host = snap
+                        .client
+                        .resolve_host(&sc.id)
+                        .unwrap_or_else(|| snap.host_of(&sc.bot_id));
                     let bare = crate::chats::state::strip_host_prefix(&sc.bot_id);
                     let bare_is_main =
                         bare.eq_ignore_ascii_case("main") || bare.eq_ignore_ascii_case("chief");
@@ -4035,7 +4033,7 @@ mod tests {
             updated_at: now_ms,
         });
         local.register_host_entities("local");
-        local.host_summaries.insert(
+        local.client.host_summaries.insert(
             "local".into(),
             HostSummary {
                 id: "local".into(),

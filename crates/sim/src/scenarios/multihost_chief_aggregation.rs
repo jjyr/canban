@@ -387,6 +387,7 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
         ..Default::default()
     };
     single_snap
+        .client
         .host_summaries
         .insert("local".to_owned(), local_host.clone());
     let single_proj =
@@ -434,24 +435,33 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
         ..Default::default()
     };
     for h in &hosts {
-        base_snap.host_summaries.insert(h.id.clone(), h.clone());
+        base_snap
+            .client
+            .host_summaries
+            .insert(h.id.clone(), h.clone());
     }
     base_snap
+        .client
         .entity_hosts
         .insert(MAIN_BOT_ID.to_owned(), "local".to_owned());
     base_snap
+        .client
         .entity_hosts
         .insert(MAIN_THREAD_ID.to_owned(), "local".to_owned());
     base_snap
+        .client
         .entity_hosts
         .insert(remote_a_main_id.clone(), "remote-a".to_owned());
     base_snap
+        .client
         .entity_hosts
         .insert(remote_a_main_tid.clone(), "remote-a".to_owned());
     base_snap
+        .client
         .entity_hosts
         .insert(remote_b_main_id.clone(), "remote-b".to_owned());
     base_snap
+        .client
         .entity_hosts
         .insert(remote_b_main_tid.clone(), "remote-b".to_owned());
 
@@ -490,7 +500,8 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
         remote_custom.slug = "remote-a-spec".to_owned();
         remote_custom.name = "Remote Reviewer".to_owned();
         remote_custom.builtin = false;
-        s.entity_hosts
+        s.client
+            .entity_hosts
             .insert(remote_custom.id.clone(), "remote-a".to_owned());
         s.bots.push(remote_custom);
         let proj = ui_chat_state::collect_multihost_bots(&s, &hosts, "");
@@ -570,7 +581,8 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
             created_at: now_ms,
             updated_at: now_ms,
         };
-        s.entity_hosts
+        s.client
+            .entity_hosts
             .insert(binding.id.clone(), "remote-a".to_owned());
         s.channel_bindings.push(binding.clone());
         assert_none_promoted("disabled_channel_binding", &s, "")?;
@@ -600,7 +612,9 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
             created_at: now_ms,
             updated_at: now_ms,
         };
-        s.entity_hosts.insert(acc.id.clone(), "remote-a".to_owned());
+        s.client
+            .entity_hosts
+            .insert(acc.id.clone(), "remote-a".to_owned());
         s.channel_accounts.push(acc.clone());
         assert_none_promoted("disabled_channel_account", &s, "")?;
         acc.enabled = true;
@@ -620,7 +634,8 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
             0,
             true,
         );
-        s.entity_hosts
+        s.client
+            .entity_hosts
             .insert(ext_archived.id.clone(), "remote-a".to_owned());
         s.chat_threads.push(ext_archived);
         assert_none_promoted("archived_external_thread", &s, "")?;
@@ -646,7 +661,8 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
             created_at: now_ms,
             updated_at: now_ms,
         };
-        s.entity_hosts
+        s.client
+            .entity_hosts
             .insert(sched.id.clone(), "remote-a".to_owned());
         s.bot_schedules.push(sched.clone());
         assert_none_promoted("disabled_bot_schedule", &s, "")?;
@@ -704,7 +720,9 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
             PendingActionStatus::Resolved,
             now_ms,
         );
-        s.entity_hosts.insert(act.id.clone(), "remote-a".to_owned());
+        s.client
+            .entity_hosts
+            .insert(act.id.clone(), "remote-a".to_owned());
         s.pending_actions.push(act.clone());
         assert_none_promoted("resolved_pending_action", &s, "")?;
         act.status = PendingActionStatus::Open;
@@ -728,14 +746,16 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
             },
             now_ms,
         );
-        s.host_summaries
+        s.client
+            .host_summaries
             .insert("remote-b".to_owned(), offline_host.clone());
         let mut offline_custom = Bot::default_main(now_ms, "pi");
         offline_custom.id = "bot-remote-b-cached".to_owned();
         offline_custom.slug = "remote-b-cached".to_owned();
         offline_custom.name = "GPU Trainer".to_owned();
         offline_custom.builtin = false;
-        s.entity_hosts
+        s.client
+            .entity_hosts
             .insert(offline_custom.id.clone(), "remote-b".to_owned());
         s.bots.push(offline_custom);
         let mut hosts_offline = hosts.clone();
@@ -836,9 +856,11 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
         false,
     );
     iso_snap
+        .client
         .entity_hosts
         .insert(local_ext.id.clone(), "local".to_owned());
     iso_snap
+        .client
         .entity_hosts
         .insert(ra_ext.id.clone(), "remote-a".to_owned());
 
@@ -856,6 +878,7 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
         updated_at: now_ms,
     };
     iso_snap
+        .client
         .entity_hosts
         .insert(ra_binding.id.clone(), "remote-a".to_owned());
 
@@ -878,6 +901,7 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
         updated_at: now_ms,
     };
     iso_snap
+        .client
         .entity_hosts
         .insert(ra_account.id.clone(), "remote-a".to_owned());
 
@@ -897,6 +921,7 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
         updated_at: now_ms,
     };
     iso_snap
+        .client
         .entity_hosts
         .insert(local_sched.id.clone(), "local".to_owned());
 
@@ -919,9 +944,11 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
         now_ms,
     );
     iso_snap
+        .client
         .entity_hosts
         .insert(ra_pairing_act.id.clone(), "remote-a".to_owned());
     iso_snap
+        .client
         .entity_hosts
         .insert(local_act.id.clone(), "local".to_owned());
 
@@ -1016,14 +1043,17 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
     {
         let mut local_busy = base_snap.clone();
         local_busy
+            .client
             .entity_hosts
             .insert(local_ext.id.clone(), "local".to_owned());
         local_busy.chat_threads.push(local_ext);
         local_busy
+            .client
             .entity_hosts
             .insert(local_sched.id.clone(), "local".to_owned());
         local_busy.bot_schedules.push(local_sched);
         local_busy
+            .client
             .entity_hosts
             .insert(local_act.id.clone(), "local".to_owned());
         local_busy.pending_actions.push(local_act);
@@ -1041,9 +1071,11 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
         ra_custom.builtin = false;
         let ra_custom_tid = bot_thread_id(&ra_custom.id);
         csnap
+            .client
             .entity_hosts
             .insert(ra_custom.id.clone(), "remote-a".to_owned());
         csnap
+            .client
             .entity_hosts
             .insert(ra_custom_tid.clone(), "remote-a".to_owned());
         csnap.bots.push(ra_custom.clone());
@@ -1067,6 +1099,7 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
             false,
         );
         csnap
+            .client
             .entity_hosts
             .insert(ra_ext_count.id.clone(), "remote-a".to_owned());
         csnap.chat_threads.push(ra_ext_count.clone());
@@ -1089,6 +1122,7 @@ fn verify_multihost_bot_projection_and_isolation(seed: u64) -> Result<()> {
             true,
         );
         csnap
+            .client
             .entity_hosts
             .insert(archived_ext.id.clone(), "remote-a".to_owned());
         csnap.chat_threads.push(archived_ext);
@@ -1236,9 +1270,11 @@ fn RedTeamUiProbe(props: RedTeamUiProbeProps) -> impl IntoElement {
     let host_b = make_sim_host_summary("remote-b", "Host B", false, connected, now_ms);
     let mut initial = Snapshot::default();
     initial
+        .client
         .host_summaries
         .insert("remote-a".to_owned(), host_a.clone());
     initial
+        .client
         .host_summaries
         .insert("remote-b".to_owned(), host_b.clone());
     batch(move || {
@@ -1291,9 +1327,11 @@ fn RedTeamUiProbe(props: RedTeamUiProbeProps) -> impl IntoElement {
                     );
                     let mut next_snap = ui.snapshot.get_untracked();
                     next_snap
+                        .client
                         .host_summaries
                         .insert("remote-a".to_owned(), offline_a.clone());
                     next_snap
+                        .client
                         .host_summaries
                         .insert("remote-b".to_owned(), online_b.clone());
                     batch(move || {
@@ -1344,9 +1382,12 @@ fn RedTeamUiProbe(props: RedTeamUiProbeProps) -> impl IntoElement {
                         )],
                         ..Default::default()
                     };
-                    base.entity_hosts
+                    base.client
+                        .entity_hosts
                         .insert("bot-shared-1".to_owned(), "local".to_owned());
-                    base.entity_hosts.insert(local_tid, "local".to_owned());
+                    base.client
+                        .entity_hosts
+                        .insert(local_tid, "local".to_owned());
                     ui.snapshot.set(base.clone());
 
                     let mut remote_bot = Bot::default_main(now_ms, "codex");
@@ -1467,25 +1508,31 @@ fn verify_red_team_multihost_regressions(seed: u64) -> Result<()> {
             ],
             ..Default::default()
         };
-        snap.host_summaries.insert(
+        snap.client.host_summaries.insert(
             "local".to_owned(),
             make_sim_host_summary("local", "This Mac", true, connected(), now_ms),
         );
-        snap.host_summaries.insert(
+        snap.client.host_summaries.insert(
             "remote-a".to_owned(),
             make_sim_host_summary("remote-a", "devpc", false, connected(), now_ms),
         );
-        snap.entity_hosts
+        snap.client
+            .entity_hosts
             .insert("proj-local".to_owned(), "local".to_owned());
-        snap.entity_hosts
+        snap.client
+            .entity_hosts
             .insert(ra_proj_id.clone(), "remote-a".to_owned());
-        snap.entity_hosts
+        snap.client
+            .entity_hosts
             .insert(MAIN_BOT_ID.to_owned(), "local".to_owned());
-        snap.entity_hosts
+        snap.client
+            .entity_hosts
             .insert("bot-local-only".to_owned(), "local".to_owned());
-        snap.entity_hosts
+        snap.client
+            .entity_hosts
             .insert(ra_main.id.clone(), "remote-a".to_owned());
-        snap.entity_hosts
+        snap.client
+            .entity_hosts
             .insert(ra_custom.id.clone(), "remote-a".to_owned());
 
         let range = nsh_base::editor::EditorRange::new(
@@ -2603,7 +2650,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 .count();
             let has_conv = merged.chat_threads.iter().any(|t| {
                 canban_types::unqualified_entity_id(&t.id) == remote_a_thread_id_raw
-                    && merged.entity_hosts.get(&t.id).map(String::as_str) == Some("remote-a")
+                    && merged.client.entity_hosts.get(&t.id).map(String::as_str) == Some("remote-a")
             });
             Ok(enabled_mains == 3 && has_conv)
         })?;

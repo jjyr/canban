@@ -203,7 +203,9 @@ fn build_snapshot() -> Snapshot {
         "last_synced_at": NOW_MS - 1_000,
     }))
     .expect("host summary fixture");
-    snap.host_summaries.insert("local".to_owned(), host_summary);
+    snap.client
+        .host_summaries
+        .insert("local".to_owned(), host_summary);
     snap.projects.push(Project {
         id: "proj-1".to_owned(),
         name: "Canban".to_owned(),
@@ -1331,7 +1333,7 @@ fn DesktopOrchProbe(props: DesktopOrchProbeProps) -> impl IntoElement {
     {
         bot.acp_agent = "codex".to_owned();
     }
-    let hosts = snap.host_summaries.values().cloned().collect();
+    let hosts = snap.client.host_summaries.values().cloned().collect();
 
     batch(move || {
         ui.runtime_clock.set(NOW_MS);
@@ -1483,7 +1485,7 @@ fn MobileOrchProbe(props: MobileOrchProbeProps) -> impl IntoElement {
         snap.pending_actions
             .retain(|a| a.thread_id != SWARM_THREAD_ID);
     }
-    let hosts = snap.host_summaries.values().cloned().collect();
+    let hosts = snap.client.host_summaries.values().cloned().collect();
     let push_tid = props.push_chat_thread.get_untracked();
     batch(move || {
         ui.runtime_clock.set(NOW_MS);
@@ -2611,9 +2613,12 @@ fn HardeningProbe(_props: HardeningProbeProps) -> impl IntoElement {
     let host_b_tid = canban_types::qualify_host_id("host-b", "thread:bot:main");
     let mut snap = build_snapshot();
     // Register remote host-a & host-b threads with colliding bare thread_id ("thread:bot:main")!
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(host_a_tid.clone(), "host-a".to_owned());
-    snap.entity_hosts.insert(host_b_tid, "host-b".to_owned());
+    snap.client
+        .entity_hosts
+        .insert(host_b_tid, "host-b".to_owned());
     ui.snapshot.set(snap);
 
     let ui_race = ui;
@@ -3402,7 +3407,7 @@ fn verify_session_scoped_workbench_and_codex_subagents(trace: &mut EventTrace) -
         ui.chats.selected_thread.set(SWARM_THREAD_ID.to_owned());
         ui.chats.acp_runtimes.set(build_runtimes_state());
         ui.snapshot.set(snap_init.clone());
-        let hosts: Vec<HostSummary> = snap_init.host_summaries.values().cloned().collect();
+        let hosts: Vec<HostSummary> = snap_init.client.host_summaries.values().cloned().collect();
         ui.apply_hosts(hosts);
         // Pin swarm & open Workbench directly on Swarm tab so we verify swarm_pinned=true
         // NEVER forces Swarm tab visibility or leaks across sessions.

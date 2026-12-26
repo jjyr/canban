@@ -97,16 +97,18 @@ impl EntityOwnershipIndex {
         canban_types::qualify_remote_value_ids(val, host_id, &eh);
     }
 
-    /// Reconciles `acknowledged_owners` into `merged.entity_hosts` and refreshes the live table.
+    /// Reconciles `acknowledged_owners` into `merged.client.entity_hosts` and refreshes the live table.
     pub(crate) fn sync_from_merged_snapshot(&self, merged: &mut Snapshot) {
         self.acknowledged_owners.lock().unwrap().retain(|id, host| {
-            if merged.entity_hosts.contains_key(id) || !merged.host_summaries.contains_key(host) {
+            if merged.client.entity_hosts.contains_key(id)
+                || !merged.client.host_summaries.contains_key(host)
+            {
                 return false;
             }
-            merged.entity_hosts.insert(id.clone(), host.clone());
+            merged.client.entity_hosts.insert(id.clone(), host.clone());
             true
         });
-        *self.entity_hosts.write().unwrap() = merged.entity_hosts.clone();
+        *self.entity_hosts.write().unwrap() = merged.client.entity_hosts.clone();
     }
 
     /// Returns a point-in-time clone of the live `entity_hosts` map for runtime-state merging.
@@ -428,7 +430,7 @@ fn entity_id_candidates<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
 }
 
 fn snapshot_contains_entity(snap: &Snapshot, id: &str) -> bool {
-    snap.entity_hosts.contains_key(id)
+    snap.client.entity_hosts.contains_key(id)
         || snap.projects.iter().any(|p| p.id == id)
         || snap.cards.iter().any(|c| c.id == id)
         || snap.terminals.iter().any(|t| t.id == id)

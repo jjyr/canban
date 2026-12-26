@@ -552,11 +552,7 @@ impl RuntimeWorkflowOracle {
                 per_host.entry(host).or_default().terminals.push(t.clone());
             }
             for cs in &merged.configuration_sessions {
-                let host = merged
-                    .entity_hosts
-                    .get(&cs.id)
-                    .cloned()
-                    .unwrap_or_else(|| "local".into());
+                let host = merged.client.host_for(&cs.id).unwrap_or("local").to_owned();
                 per_host
                     .entry(host)
                     .or_default()
@@ -564,11 +560,7 @@ impl RuntimeWorkflowOracle {
                     .push(cs.clone());
             }
             for mb in &merged.merge_batches {
-                let host = merged
-                    .entity_hosts
-                    .get(&mb.id)
-                    .cloned()
-                    .unwrap_or_else(|| "local".into());
+                let host = merged.client.host_for(&mb.id).unwrap_or("local").to_owned();
                 per_host
                     .entry(host)
                     .or_default()
@@ -579,11 +571,7 @@ impl RuntimeWorkflowOracle {
                 let host = if !sr.host_id.is_empty() {
                     sr.host_id.clone()
                 } else {
-                    merged
-                        .entity_hosts
-                        .get(&sr.id)
-                        .cloned()
-                        .unwrap_or_else(|| "local".into())
+                    merged.client.host_for(&sr.id).unwrap_or("local").to_owned()
                 };
                 per_host
                     .entry(host)
@@ -594,9 +582,9 @@ impl RuntimeWorkflowOracle {
 
             for s in &merged.acp_sessions {
                 let host = merged
-                    .entity_hosts
-                    .get(&s.id)
-                    .cloned()
+                    .client
+                    .host_for(&s.id)
+                    .map(str::to_owned)
                     .or_else(|| {
                         canban_types::split_qualified_host_id(&s.id).map(|(h, _)| h.to_owned())
                     })

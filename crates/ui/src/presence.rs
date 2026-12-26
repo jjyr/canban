@@ -303,8 +303,8 @@ mod tests {
     #[test]
     fn resolve_presence_covers_card_split_collapsed_terminals_narrow_and_blur() {
         let mut s = Snapshot::default();
-        s.entity_hosts.insert("card-1".into(), "remote-a".into());
-        s.entity_hosts.insert("term-2".into(), "remote-b".into());
+        s.client.record_entity_host("card-1", "remote-a");
+        s.client.record_entity_host("term-2", "remote-b");
 
         // Card open protects the Card's presence.
         assert_eq!(

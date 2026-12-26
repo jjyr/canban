@@ -2740,7 +2740,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let mut stripped_snap = fresh_snap.clone();
         // Strip `host_summaries` and remove `remote-a`'s threads so this simulates a true first
         // message to a remote Bot before `snapshot.host_summaries` or `chat_threads` has it!
-        stripped_snap.host_summaries.clear();
+        stripped_snap.client.host_summaries.clear();
         stripped_snap
             .chat_threads
             .retain(|t| !t.id.starts_with("host::remote-a::"));

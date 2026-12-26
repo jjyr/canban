@@ -163,7 +163,7 @@ impl CardTileModel {
                         .collect();
                     (attention_tooltip, specs, running)
                 };
-            let sync_mark = snapshot.pending_sync.get(&card.id).cloned();
+            let sync_mark = snapshot.client.sync_mark(&card.id);
             if let Some(mark) = sync_mark {
                 let (label, tone) = crate::hosts::sync_chip_spec(mark);
                 status_specs.insert(0, (label.to_owned(), tone, false));

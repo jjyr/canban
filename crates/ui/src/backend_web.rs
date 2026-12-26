@@ -1115,15 +1115,9 @@ pub async fn bootstrap_cached_session() -> Option<(CachedWebSession, Option<Snap
 
         if eng.cached_hosts().is_empty()
             && let Some(ref raw_snap) = st.sync.last_server_snapshot
-            && !raw_snap.host_summaries.is_empty()
+            && !raw_snap.client.host_summaries.is_empty()
         {
-            let mut hosts: Vec<HostSummary> = raw_snap.host_summaries.values().cloned().collect();
-            hosts.sort_by(|a, b| {
-                b.is_local
-                    .cmp(&a.is_local)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            });
-            eng.set_cached_hosts(hosts);
+            eng.set_cached_hosts(raw_snap.client.sorted_host_summaries());
         }
         let projected = st
             .sync
@@ -2082,14 +2076,8 @@ pub async fn merged_snapshot_if_changed() -> Result<Option<Snapshot>> {
         eng.mark_ws_resynced();
         st.sync.mark_resynced(sync_now);
         let dirty = st.mark_slot_persist_dirty(SyncSlot::Snapshot);
-        if !snapshot.host_summaries.is_empty() {
-            let mut hosts: Vec<HostSummary> = snapshot.host_summaries.values().cloned().collect();
-            hosts.sort_by(|a, b| {
-                b.is_local
-                    .cmp(&a.is_local)
-                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            });
-            eng.set_cached_hosts(hosts);
+        if !snapshot.client.host_summaries.is_empty() {
+            eng.set_cached_hosts(snapshot.client.sorted_host_summaries());
         }
         (
             Some(project_snapshot_with_health(&st, &snapshot, sync_now)),
@@ -2825,16 +2813,9 @@ fn spawn_sync_slot_loader(
                             let eng = engine();
                             if eng.cached_hosts().is_empty()
                                 && let Some(ref snap) = st.sync.last_server_snapshot
-                                && !snap.host_summaries.is_empty()
+                                && !snap.client.host_summaries.is_empty()
                             {
-                                let mut hosts: Vec<HostSummary> =
-                                    snap.host_summaries.values().cloned().collect();
-                                hosts.sort_by(|a, b| {
-                                    b.is_local.cmp(&a.is_local).then_with(|| {
-                                        a.name.to_lowercase().cmp(&b.name.to_lowercase())
-                                    })
-                                });
-                                eng.set_cached_hosts(hosts);
+                                eng.set_cached_hosts(snap.client.sorted_host_summaries());
                             }
                         } else if st.sync.last_server_snapshot.is_none() {
                             dirty |= st.mark_slot_persist_dirty(SyncSlot::Snapshot);

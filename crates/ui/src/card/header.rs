@@ -1126,7 +1126,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
 
     let sync_mark_model = computed(move || {
         let c = ui.current_card()?;
-        ui.snapshot.with(|s| s.pending_sync.get(&c.id).copied())
+        ui.snapshot.with(|s| s.client.sync_mark(&c.id))
     });
 
     let workspace_model = computed(move || {

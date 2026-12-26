@@ -723,8 +723,9 @@ impl SimWebUiBackend {
         let is_offline = *self.offline.lock().unwrap();
         let now_ms = self.world_now_ms.load(Ordering::SeqCst);
         let mut base = eng.last_server_snapshot.clone().unwrap_or_default();
-        if base.host_summaries.is_empty() {
-            base.host_summaries
+        if base.client.host_summaries.is_empty() {
+            base.client
+                .host_summaries
                 .insert(self.host_id.clone(), self.raw_server_host_summary(&base));
         }
         let (ws_conn, ws_retry_at) = Self::ws_connection_state(&eng, is_offline, now_ms);
@@ -762,8 +763,8 @@ impl SimWebUiBackend {
         let base = eng.last_server_snapshot.clone().unwrap_or_default();
         let (ws_conn, ws_retry_at) = Self::ws_connection_state(&eng, is_offline, now_ms);
         let mut host = base
-            .host_summaries
-            .get(&self.host_id)
+            .client
+            .summary_for_host(&self.host_id)
             .cloned()
             .unwrap_or_else(|| self.raw_server_host_summary(&base));
         eng.overlay_host_health(&mut host, !is_offline, &ws_conn, ws_retry_at, now_ms, true);

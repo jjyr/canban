@@ -1941,8 +1941,9 @@ pub(crate) fn create_card_sheet_body(
                 }))
                 .unwrap();
                 ui.snapshot.update(|s| {
-                    if !target_host.is_empty() && target_host != "local" {
-                        s.entity_hosts.insert(card_id.clone(), target_host.clone());
+                    if target_host != "local" {
+                        s.client
+                            .record_entity_host(card_id.clone(), target_host.clone());
                     }
                     s.cards.push(optimistic_card);
                 });

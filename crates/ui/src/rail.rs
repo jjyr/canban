@@ -615,13 +615,12 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
             if matched_ext_ids.contains(&t.id) {
                 continue;
             }
-            let th = snap.host_of(&t.id);
-            let thread_host = if th != "local" || snap.entity_hosts.contains_key(&t.id) {
+            let thread_host = if let Some(th) = snap.client.resolve_host(&t.id) {
                 th
             } else if let Some(ext) = t.external_channel.as_ref() {
                 snap.host_of(&ext.bound_bot_id)
             } else {
-                th
+                "local"
             };
             let row = build_external_group_row(snap, t);
             if let Some(target_bot) = bots

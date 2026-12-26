@@ -824,12 +824,12 @@ pub(crate) fn resolve_created_remote_entity_id<'a>(
         return trimmed.to_owned();
     }
     let qualified = canban_types::qualify_host_id(target_host, trimmed);
-    if snap.entity_hosts.get(&qualified).map(String::as_str) == Some(target_host) {
+    if snap.client.host_for(&qualified) == Some(target_host) {
         return qualified;
     }
     let collides_other_host = snap
-        .entity_hosts
-        .get(trimmed)
+        .client
+        .host_for(trimmed)
         .is_some_and(|owner| owner != target_host)
         || existing_ids
             .into_iter()
@@ -952,7 +952,8 @@ fn hydrate_qualified_bot_response(
     {
         if let Some(bot) = created_bot {
             if !target_host.is_empty() {
-                snap.entity_hosts
+                snap.client
+                    .entity_hosts
                     .entry(bot.id.clone())
                     .or_insert_with(|| target_host.to_owned());
             }
@@ -962,7 +963,8 @@ fn hydrate_qualified_bot_response(
         }
         if let Some(th) = created_thread {
             if !target_host.is_empty() {
-                snap.entity_hosts
+                snap.client
+                    .entity_hosts
                     .entry(th.id.clone())
                     .or_insert_with(|| target_host.to_owned());
             }
@@ -1143,14 +1145,9 @@ pub fn switch_drawer_tab(ui: Ui, tab: DrawerTab) {
 fn resolve_bot_target_host(ui: Ui, bot_id: &str, draft_target_host: &str) -> String {
     let trimmed_bid = bot_id.trim();
     if !trimmed_bid.is_empty() {
-        let from_snap = ui.snapshot.with_untracked(|s| {
-            let h = s.host_of(trimmed_bid);
-            if h != "local" || s.entity_hosts.contains_key(trimmed_bid) {
-                Some(h.to_owned())
-            } else {
-                None
-            }
-        });
+        let from_snap = ui
+            .snapshot
+            .with_untracked(|s| s.client.resolve_host(trimmed_bid).map(str::to_owned));
         if let Some(h) = from_snap {
             return h;
         }
@@ -1190,7 +1187,7 @@ fn resolve_schedule_target_host(ui: Ui, schedule_id: &str) -> String {
         }
         if ui
             .snapshot
-            .with_untracked(|s| s.entity_hosts.contains_key(trimmed))
+            .with_untracked(|s| s.client.entity_hosts.contains_key(trimmed))
         {
             return from_snap;
         }

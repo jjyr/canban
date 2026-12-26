@@ -355,10 +355,9 @@ fn remote_host_display_name_and_offline_tooltip() {
         }))
         .unwrap(),
     );
-    s.entity_hosts.insert("local-p".into(), "local".into());
-    s.entity_hosts
-        .insert("remote-p".into(), "home-linux".into());
-    s.host_summaries.insert(
+    s.client.record_entity_host("local-p", "local");
+    s.client.record_entity_host("remote-p", "home-linux");
+    s.client.host_summaries.insert(
         "home-linux".into(),
         HostSummary {
             id: "home-linux".into(),

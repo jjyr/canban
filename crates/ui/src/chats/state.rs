@@ -1010,7 +1010,7 @@ pub fn offline_remote_host_error(ui: Ui, host_id: &str) -> Option<String> {
         .with_untracked(|hs| hs.iter().find(|h| h.id == host_id).cloned())
         .or_else(|| {
             ui.snapshot
-                .with_untracked(|s| s.host_summaries.get(host_id).cloned())
+                .with_untracked(|s| s.client.summary_for_host(host_id).cloned())
         })?;
     if !summary.is_local && summary.is_offline() {
         let display = if summary.name.trim().is_empty() {
@@ -1076,10 +1076,8 @@ pub fn create_conversation(ui: Ui, project_id: String) {
             created_at: now_ms,
         };
         if let Some(mut snap) = ui.snapshot.try_get() {
-            if !target_host.is_empty() {
-                snap.entity_hosts
-                    .insert(thread_id.clone(), target_host.clone());
-            }
+            snap.client
+                .record_entity_host(thread_id.clone(), target_host.clone());
             snap.chat_threads.push(summary);
             let _ = ui.snapshot.try_set(snap);
         }
@@ -1123,7 +1121,8 @@ pub fn create_conversation(ui: Ui, project_id: String) {
                 if let Some(th) = created
                     && let Some(mut snap) = ui.snapshot.try_get()
                 {
-                    snap.entity_hosts
+                    snap.client
+                        .entity_hosts
                         .entry(th.id.clone())
                         .or_insert_with(|| target_host.clone());
                     if !snap.chat_threads.iter().any(|t| t.id == th.id) {
@@ -2213,7 +2212,7 @@ pub fn resolve_chat_delta_thread_key(
     let has_qualified = selected_thread == qualified
         || cached_threads.contains_key(&qualified)
         || snapshot.chat_threads.iter().any(|t| t.id == qualified)
-        || snapshot.entity_hosts.contains_key(&qualified);
+        || snapshot.client.entity_hosts.contains_key(&qualified);
     if has_qualified {
         return qualified;
     }
@@ -2221,9 +2220,9 @@ pub fn resolve_chat_delta_thread_key(
     let has_unqualified_for_host = if unqualified_in_snapshot {
         snapshot.host_of(tid) == host_id
     } else {
-        snapshot.entity_hosts.get(tid).map(String::as_str) == Some(host_id)
+        snapshot.client.host_for(tid) == Some(host_id)
             || ((selected_thread == tid || cached_threads.contains_key(tid))
-                && !snapshot.entity_hosts.contains_key(tid)
+                && !snapshot.client.entity_hosts.contains_key(tid)
                 && !is_main_thread_id(tid))
     };
     if has_unqualified_for_host {

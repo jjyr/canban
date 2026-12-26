@@ -3608,13 +3608,17 @@ fn SidebarNewProjectProbe(props: SidebarNewProjectProbeProps) -> impl IntoElemen
     };
 
     let mut snap = Snapshot::default();
-    snap.host_summaries
+    snap.client
+        .host_summaries
         .insert("local".into(), local_host.clone());
-    snap.host_summaries
+    snap.client
+        .host_summaries
         .insert("devpc".into(), devpc_host.clone());
-    snap.host_summaries
+    snap.client
+        .host_summaries
         .insert("gpu-box".into(), gpu_box_host.clone());
-    snap.host_summaries
+    snap.client
+        .host_summaries
         .insert("build-box".into(), build_box_host.clone());
     snap.projects.push(project("canban", "canban"));
     ui.hosts
@@ -3667,7 +3671,7 @@ fn SidebarNewProjectProbe(props: SidebarNewProjectProbeProps) -> impl IntoElemen
                         .on_press(move |_: &()| {
                             ui.hosts.update(|list| list.retain(|h| h.id != "devpc"));
                             ui.snapshot.update(|s| {
-                                s.host_summaries.remove("devpc");
+                                s.client.host_summaries.remove("devpc");
                             });
                         }),
                 ),

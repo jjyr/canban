@@ -623,11 +623,7 @@ pub fn entries(s: &Snapshot) -> Vec<Entry> {
             .as_ref()
             .and_then(|id| s.cards.iter().find(|c| &c.id == id))
             .cloned();
-        let direct_host = s
-            .entity_hosts
-            .get(&t.id)
-            .map(String::as_str)
-            .filter(|h| !h.is_empty());
+        let direct_host = s.client.host_for(&t.id);
         let resolved_terminal_host = direct_host.unwrap_or_else(|| s.terminal_host(&t.id));
         let in_managed_worktree = location.as_ref().is_some_and(|loc| {
             loc.worktree_id

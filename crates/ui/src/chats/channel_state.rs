@@ -209,14 +209,9 @@ pub fn active_drawer_host(ui: Ui) -> String {
         )
     });
     if !bot_id.is_empty() {
-        let from_snap = ui.snapshot.with_untracked(|s| {
-            let h = s.host_of(&bot_id);
-            if h != "local" || s.entity_hosts.contains_key(&bot_id) {
-                Some(h.to_owned())
-            } else {
-                None
-            }
-        });
+        let from_snap = ui
+            .snapshot
+            .with_untracked(|s| s.client.resolve_host(&bot_id).map(str::to_owned));
         if let Some(h) = from_snap {
             return h;
         }
@@ -250,8 +245,7 @@ fn operating_host_fallback(ui: Ui) -> String {
 fn resolve_target_host(ui: Ui, entity_id: Option<&str>) -> String {
     if let Some(id) = entity_id.map(str::trim).filter(|s| !s.is_empty()) {
         let resolved = ui.snapshot.with_untracked(|s| {
-            let direct = s.host_of(id);
-            if direct != "local" || s.entity_hosts.contains_key(id) {
+            if let Some(direct) = s.client.resolve_host(id) {
                 return Some(direct.to_owned());
             }
             if let Some(b) = s.channel_bindings.iter().find(|b| b.id == id) {

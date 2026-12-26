@@ -412,7 +412,10 @@ fn build_fixture_at(scale: usize, now_ms: u64, project_id: &str, root: &str) -> 
     host_summaries.insert("local".into(), local_host);
 
     Snapshot {
-        host_summaries,
+        client: canban_types::ClientSnapshotMeta {
+            host_summaries,
+            ..Default::default()
+        },
         projects: vec![proj1, proj2],
         cards,
         card_summaries,

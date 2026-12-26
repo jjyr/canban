@@ -563,7 +563,7 @@ impl MultiHostClient {
                 failpoints.clone(),
             );
             if slot.cache.has_cached_data() {
-                for (k, v) in &slot.cache.snapshot().entity_hosts {
+                for (k, v) in &slot.cache.snapshot().client.entity_hosts {
                     initial_entity_hosts.insert(k.clone(), v.clone());
                 }
             }
@@ -1493,7 +1493,7 @@ impl MultiHostClient {
                     },
                     None,
                 );
-                let entities = slot.cache.snapshot().entity_hosts.clone();
+                let entities = slot.cache.snapshot().client.entity_hosts.clone();
                 let summary = slot.summary(now_ms);
                 self.persist_locked(&guard)?;
                 (hid, summary, entities)
@@ -1536,7 +1536,7 @@ impl MultiHostClient {
                     },
                     None,
                 );
-                let entities = slot.cache.snapshot().entity_hosts.clone();
+                let entities = slot.cache.snapshot().client.entity_hosts.clone();
                 let summary = slot.summary(now_ms);
                 guard.insert(hid.clone(), slot);
                 self.persist_locked(&guard)?;
@@ -1726,7 +1726,7 @@ impl MultiHostClient {
                     },
                     None,
                 );
-                let entities = slot.cache.snapshot().entity_hosts.clone();
+                let entities = slot.cache.snapshot().client.entity_hosts.clone();
                 let sum = slot.summary(now_ms);
                 guard.insert(hid.clone(), slot);
                 self.persist_locked(&guard)?;
@@ -1899,7 +1899,7 @@ impl MultiHostClient {
 
     /// Returns the monotonic completed-mutation generation for a remote host slot,
     /// used by `CommittedWrites` to stamp remote receipts against exact per-host
-    /// full-snapshot causality watermarks (`Snapshot::host_snapshot_watermarks`).
+    /// full-snapshot causality watermarks (`ClientSnapshotMeta::host_snapshot_watermarks`).
     pub fn remote_write_gen(&self, host_id: &str) -> Option<u64> {
         if host_id.is_empty() || host_id == "local" {
             return None;
@@ -1982,6 +1982,7 @@ impl MultiHostClient {
                 Some((local_active, local_projects, now_ms));
             combined.register_host_entities("local");
             combined
+                .client
                 .host_summaries
                 .insert("local".into(), self.local_summary(local.as_ref()));
             combined
@@ -2040,10 +2041,14 @@ impl MultiHostClient {
             if let Some(remote_snap) = snap_opt {
                 merged.merge_remote_snapshot(remote_snap, summary);
             } else {
-                merged.host_summaries.insert(host_id.clone(), summary);
+                merged
+                    .client
+                    .host_summaries
+                    .insert(host_id.clone(), summary);
             }
             if connected {
                 merged
+                    .client
                     .host_snapshot_watermarks
                     .insert(host_id, covered_write_gen);
             }
@@ -3670,7 +3675,7 @@ impl MultiHostClient {
                 },
                 Some(started_write_gen),
             );
-            let entities = slot.cache.snapshot().entity_hosts.clone();
+            let entities = slot.cache.snapshot().client.entity_hosts.clone();
             if persist_needed {
                 let _ = self.persist_locked(&hguard);
             }
@@ -3926,7 +3931,7 @@ impl MultiHostClient {
                 Some(refresh_token.started_write_gen()),
             );
             let conn_gen = slot.conn.conn_gen();
-            let entities = slot.cache.snapshot().entity_hosts.clone();
+            let entities = slot.cache.snapshot().client.entity_hosts.clone();
             if persist_needed {
                 let _ = self.persist_locked(&guard);
             }

@@ -196,11 +196,12 @@ fn comment_snapshot(snapshot: &canban_types::Snapshot, id: &str) -> canban_types
         if let Some(summary) = snapshot.card_summaries.get(id) {
             frame.card_summaries.insert(id.to_owned(), summary.clone());
         }
-        frame
-            .entity_hosts
-            .insert(id.to_owned(), snapshot.card_host(id).to_owned());
+        frame.client.record_entity_host(id, snapshot.card_host(id));
     }
-    frame.host_summaries.clone_from(&snapshot.host_summaries);
+    frame
+        .client
+        .host_summaries
+        .clone_from(&snapshot.client.host_summaries);
     frame
 }
 

@@ -641,7 +641,7 @@ impl HostCacheCausality {
         self.cached.snapshot.apply_runtime_state(rt);
         self.cached.state_hash = None;
         let active_agents = count_active_agents(&self.cached.snapshot, now_ms);
-        if let Some(summary) = self.cached.snapshot.host_summaries.get_mut(host_id) {
+        if let Some(summary) = self.cached.snapshot.client.host_summaries.get_mut(host_id) {
             summary.active_agents = active_agents;
         }
         canban_notifications::reconcile_runtime_reminders_at(&mut self.cached.snapshot, now_ms);
@@ -1505,7 +1505,7 @@ impl RemoteHostSlot {
         }
         let outcome = self.apply_state(update, Some(token.started_write_gen()));
         let updated_entities = (!outcome.stale_rejected && outcome.emitted_topic.is_some())
-            .then(|| self.cache.snapshot().entity_hosts.clone());
+            .then(|| self.cache.snapshot().client.entity_hosts.clone());
         RefreshApplyOutcome {
             emitted_topic: outcome.emitted_topic,
             updated_entities,

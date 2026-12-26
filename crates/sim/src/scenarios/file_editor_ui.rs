@@ -1519,6 +1519,7 @@ pub(super) fn verify(now: u64, seed: u64, snapshot: &Snapshot, file: Value) -> R
     for i in 0..3 {
         let mut update = snapshot.clone();
         update
+            .client
             .host_summaries
             .get_mut("remote-a")
             .context("remote file host")?
@@ -1709,7 +1710,7 @@ fn WorkbenchProbe(props: WorkbenchProbeProps) -> impl IntoElement {
                     );
                     let ctx = make_shell_context(&id, &project_id, &cwd, card_id.as_deref());
                     ui.snapshot.update(|s| {
-                        s.entity_hosts.insert(id.clone(), "local".into());
+                        s.client.entity_hosts.insert(id.clone(), "local".into());
                         s.terminals.push(entry);
                         s.terminal_contexts.push(ctx);
                     });
@@ -1850,7 +1851,10 @@ impl WorkbenchSession {
             "shell-b",
             "shell-card-1",
         ] {
-            wb_snapshot.entity_hosts.insert(id.into(), "local".into());
+            wb_snapshot
+                .client
+                .entity_hosts
+                .insert(id.into(), "local".into());
         }
 
         let snapshot_val = serde_json::to_value(&wb_snapshot)?;
@@ -2144,7 +2148,7 @@ fn DesktopChatLinksProbe(props: DesktopChatLinksProbeProps) -> impl IntoElement 
     let ui = Ui::with_clock(move || now);
     let snapshot: Snapshot =
         serde_json::from_value(props.snapshot.get_untracked()).expect("chat links snapshot");
-    let hosts: Vec<HostSummary> = snapshot.host_summaries.values().cloned().collect();
+    let hosts: Vec<HostSummary> = snapshot.client.host_summaries.values().cloned().collect();
     let messages_by_thread: BTreeMap<String, Vec<ChatMessage>> =
         serde_json::from_value(props.messages_by_thread.get_untracked())
             .expect("chat links messages");
@@ -2310,7 +2314,7 @@ fn MobileChatLinksProbe(props: MobileChatLinksProbeProps) -> impl IntoElement {
     let state = MobileState::new();
     let snapshot: Snapshot =
         serde_json::from_value(props.snapshot.get_untracked()).expect("mobile links snapshot");
-    let hosts: Vec<HostSummary> = snapshot.host_summaries.values().cloned().collect();
+    let hosts: Vec<HostSummary> = snapshot.client.host_summaries.values().cloned().collect();
     let messages: Vec<ChatMessage> =
         serde_json::from_value(props.messages.get_untracked()).expect("mobile links messages");
     let thread_id = props.thread_id.get_untracked();
@@ -2465,7 +2469,7 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
     let local_only_tid = "thread:bot:local-only".to_owned();
 
     let mut snap = Snapshot::default();
-    snap.host_summaries.insert(
+    snap.client.host_summaries.insert(
         "local".into(),
         HostSummary {
             id: "local".into(),
@@ -2492,7 +2496,7 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
             next_retry_at: None,
         },
     );
-    snap.host_summaries.insert(
+    snap.client.host_summaries.insert(
         "remote-a".into(),
         HostSummary {
             id: "remote-a".into(),
@@ -2519,7 +2523,7 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
             next_retry_at: None,
         },
     );
-    snap.host_summaries.insert(
+    snap.client.host_summaries.insert(
         "remote-b".into(),
         HostSummary {
             id: "remote-b".into(),
@@ -2565,9 +2569,11 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
     }))?;
     snap.projects.push(remote_project);
     snap.projects.push(remote_project_b);
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_proj_id.clone(), "remote-a".into());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_proj_b_id.clone(), "remote-a".into());
 
     let remote_main_bot = Bot {
@@ -2658,13 +2664,17 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
     snap.bots.push(remote_proj_bot.clone());
     snap.bots.push(remote_proj_b_bot.clone());
     snap.bots.push(local_main_bot.clone());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_main_bot.id.clone(), "remote-a".into());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_proj_bot.id.clone(), "remote-a".into());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_proj_b_bot.id.clone(), "remote-a".into());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(local_main_bot.id.clone(), "local".into());
 
     let make_thread =
@@ -2730,17 +2740,23 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
         None,
         "Local Only",
     ));
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_general_tid.clone(), "remote-a".into());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_proj_tid.clone(), "remote-a".into());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_proj_b_tid.clone(), "remote-a".into());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_sub_tid.clone(), "remote-a".into());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(local_general_tid.clone(), "local".into());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(local_only_tid.clone(), "local".into());
 
     // Attach an ACP session with a custom worktree cwd to `remote_sub_tid`.
@@ -2761,7 +2777,8 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
         created_at: now,
         updated_at: now,
     });
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_sub_acp_id, "remote-a".into());
 
     let remote_general_msg = ChatMessage {

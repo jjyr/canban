@@ -3705,7 +3705,7 @@ pub fn compute_dashboard_scoped<Tz: TimeZone>(
         });
     };
     ensure_host(&mut host_map, "local");
-    for hid in snapshot.host_summaries.keys() {
+    for hid in snapshot.client.host_summaries.keys() {
         ensure_host(&mut host_map, hid);
     }
     let mut host_projects: BTreeMap<String, Vec<(String, u64, usize, usize)>> = BTreeMap::new();
@@ -6048,7 +6048,7 @@ mod tests {
         let mut local = Snapshot::default();
         local.projects.push(sample_project("fiber", "fiber"));
         local.register_host_entities("local");
-        local.host_summaries.insert(
+        local.client.host_summaries.insert(
             "local".into(),
             HostSummary {
                 id: "local".into(),

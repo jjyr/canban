@@ -724,73 +724,77 @@ impl Snapshot {
             }
         }
         for p in &self.projects {
-            self.entity_hosts.insert(p.id.clone(), h.clone());
+            self.client.entity_hosts.insert(p.id.clone(), h.clone());
         }
         for c in &self.cards {
-            self.entity_hosts.insert(c.id.clone(), h.clone());
+            self.client.entity_hosts.insert(c.id.clone(), h.clone());
         }
         for t in &self.terminals {
-            self.entity_hosts.insert(t.id.clone(), h.clone());
+            self.client.entity_hosts.insert(t.id.clone(), h.clone());
         }
         for w in &self.worktrees {
-            self.entity_hosts.insert(w.id.clone(), h.clone());
+            self.client.entity_hosts.insert(w.id.clone(), h.clone());
         }
         for r in &self.workflow_runs {
-            self.entity_hosts.insert(r.id.clone(), h.clone());
+            self.client.entity_hosts.insert(r.id.clone(), h.clone());
         }
         for s in &self.workflow_sources {
-            self.entity_hosts.insert(s.id.clone(), h.clone());
+            self.client.entity_hosts.insert(s.id.clone(), h.clone());
         }
         for r in &self.workflow_revisions {
-            self.entity_hosts.insert(r.id.clone(), h.clone());
+            self.client.entity_hosts.insert(r.id.clone(), h.clone());
         }
         for cs in &self.configuration_sessions {
-            self.entity_hosts.insert(cs.id.clone(), h.clone());
+            self.client.entity_hosts.insert(cs.id.clone(), h.clone());
         }
         for mb in &self.merge_batches {
-            self.entity_hosts.insert(mb.id.clone(), h.clone());
+            self.client.entity_hosts.insert(mb.id.clone(), h.clone());
         }
         for st in &self.schedule_states {
-            self.entity_hosts.insert(st.id.clone(), h.clone());
+            self.client.entity_hosts.insert(st.id.clone(), h.clone());
         }
         for sr in &self.scheduled_runs {
-            self.entity_hosts.insert(sr.id.clone(), h.clone());
+            self.client.entity_hosts.insert(sr.id.clone(), h.clone());
         }
         for gi in &self.github_issues {
-            self.entity_hosts.insert(gi.id.clone(), h.clone());
+            self.client.entity_hosts.insert(gi.id.clone(), h.clone());
         }
         for cr in &self.card_reads {
-            self.entity_hosts.insert(cr.id.clone(), h.clone());
+            self.client.entity_hosts.insert(cr.id.clone(), h.clone());
         }
         for rem in &self.reminders {
-            self.entity_hosts.insert(rem.id.clone(), h.clone());
+            self.client.entity_hosts.insert(rem.id.clone(), h.clone());
         }
         for rep in &self.reports {
-            self.entity_hosts.insert(rep.id.clone(), h.clone());
+            self.client.entity_hosts.insert(rep.id.clone(), h.clone());
         }
         for note in &self.notes {
-            self.entity_hosts.insert(note.id.clone(), h.clone());
+            self.client.entity_hosts.insert(note.id.clone(), h.clone());
         }
         for notice in &self.notices {
-            self.entity_hosts.insert(notice.id.clone(), h.clone());
+            self.client
+                .entity_hosts
+                .insert(notice.id.clone(), h.clone());
         }
         for art in &self.artifacts {
-            self.entity_hosts.insert(art.id.clone(), h.clone());
+            self.client.entity_hosts.insert(art.id.clone(), h.clone());
         }
         for conv in &self.conversations {
-            self.entity_hosts.insert(conv.id.clone(), h.clone());
+            self.client.entity_hosts.insert(conv.id.clone(), h.clone());
         }
         for q in &self.questions {
-            self.entity_hosts.insert(q.id.clone(), h.clone());
+            self.client.entity_hosts.insert(q.id.clone(), h.clone());
         }
         for ne in &self.note_events {
-            self.entity_hosts.insert(ne.id.clone(), h.clone());
+            self.client.entity_hosts.insert(ne.id.clone(), h.clone());
         }
         for rd in &self.review_drafts {
-            self.entity_hosts.insert(rd.card_id.clone(), h.clone());
+            self.client
+                .entity_hosts
+                .insert(rd.card_id.clone(), h.clone());
         }
         for sub in &self.event_subscriptions {
-            self.entity_hosts.insert(sub.id.clone(), h.clone());
+            self.client.entity_hosts.insert(sub.id.clone(), h.clone());
         }
         for pa in &mut self.pending_actions {
             if pa.host_id.is_empty() || (pa.host_id == "local" && host_id != "local") {
@@ -798,28 +802,28 @@ impl Snapshot {
             }
         }
         for b in &self.bots {
-            self.entity_hosts.insert(b.id.clone(), h.clone());
+            self.client.entity_hosts.insert(b.id.clone(), h.clone());
         }
         for bs in &self.bot_schedules {
-            self.entity_hosts.insert(bs.id.clone(), h.clone());
+            self.client.entity_hosts.insert(bs.id.clone(), h.clone());
         }
         for t in &self.chat_threads {
-            self.entity_hosts.insert(t.id.clone(), h.clone());
+            self.client.entity_hosts.insert(t.id.clone(), h.clone());
         }
         for pa in &self.pending_actions {
-            self.entity_hosts.insert(pa.id.clone(), h.clone());
+            self.client.entity_hosts.insert(pa.id.clone(), h.clone());
         }
         for s in &self.acp_sessions {
-            self.entity_hosts.insert(s.id.clone(), h.clone());
+            self.client.entity_hosts.insert(s.id.clone(), h.clone());
         }
         for ca in &self.channel_accounts {
-            self.entity_hosts.insert(ca.id.clone(), h.clone());
+            self.client.entity_hosts.insert(ca.id.clone(), h.clone());
         }
         for cb in &self.channel_bindings {
-            self.entity_hosts.insert(cb.id.clone(), h.clone());
+            self.client.entity_hosts.insert(cb.id.clone(), h.clone());
         }
         for cp in &self.channel_pairings {
-            self.entity_hosts.insert(cp.id.clone(), h.clone());
+            self.client.entity_hosts.insert(cp.id.clone(), h.clone());
         }
     }
 
@@ -829,7 +833,7 @@ impl Snapshot {
         let host_id = summary.id.clone();
         let host_offline = summary.is_offline();
         remote.register_host_entities(&host_id);
-        self.host_summaries.insert(host_id.clone(), summary);
+        self.client.host_summaries.insert(host_id.clone(), summary);
 
         let existing_projects: HashSet<String> =
             self.projects.iter().map(|p| p.id.clone()).collect();
@@ -924,7 +928,8 @@ impl Snapshot {
                 project_map.insert(p.id, q.clone());
                 p.id = q;
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(p.id.clone())
                 .or_insert_with(|| host_id.clone());
             if !existing_projects.contains(&p.id) {
@@ -951,7 +956,8 @@ impl Snapshot {
                 worktree_map.insert(w.id, q.clone());
                 w.id = q;
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(w.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.worktrees.push(w);
@@ -969,7 +975,8 @@ impl Snapshot {
                 workflow_revision_map.insert(wr.id, q.clone());
                 wr.id = q;
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(wr.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.workflow_revisions.push(wr);
@@ -986,7 +993,8 @@ impl Snapshot {
                 workflow_source_map.insert(ws.id, q.clone());
                 ws.id = q;
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(ws.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.workflow_sources.push(ws);
@@ -1067,7 +1075,8 @@ impl Snapshot {
 
         for c in &self.cards {
             if !existing_cards.contains(&c.id) || card_map.values().any(|v| v == &c.id) {
-                self.entity_hosts
+                self.client
+                    .entity_hosts
                     .entry(c.id.clone())
                     .or_insert_with(|| host_id.clone());
             }
@@ -1078,7 +1087,8 @@ impl Snapshot {
             remap_opt(&mut r.card_id, &card_map);
             remap_opt(&mut r.terminal_id, &terminal_map);
             remap_string(&mut r.id, &workflow_run_map);
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(r.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.workflow_runs.push(r);
@@ -1091,7 +1101,8 @@ impl Snapshot {
             remap_string(&mut ss.project_id, &project_map);
             remap_string(&mut ss.id, &schedule_map);
             remap_opt(&mut ss.last_run_id, &scheduled_run_map);
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(ss.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.schedule_states.push(ss);
@@ -1107,7 +1118,8 @@ impl Snapshot {
             remap_opt(&mut sr.workflow_run_id, &workflow_run_map);
             remap_opt(&mut sr.terminal_id, &terminal_map);
             remap_string(&mut sr.id, &scheduled_run_map);
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(sr.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.scheduled_runs.push(sr);
@@ -1122,7 +1134,8 @@ impl Snapshot {
                 remap_opt(&mut a.workflow_run_id, &workflow_run_map);
                 remap_opt(&mut a.terminal, &terminal_map);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(t.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.terminals.push(t);
@@ -1146,7 +1159,8 @@ impl Snapshot {
         for mut cs in remote.configuration_sessions {
             remap_string(&mut cs.project_id, &project_map);
             remap_string(&mut cs.id, &config_session_map);
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(cs.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.configuration_sessions.push(cs);
@@ -1160,7 +1174,8 @@ impl Snapshot {
                 remap_string(&mut item.workflow_run_id, &workflow_run_map);
             }
             remap_string(&mut mb.id, &merge_batch_map);
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(mb.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.merge_batches.push(mb);
@@ -1172,7 +1187,8 @@ impl Snapshot {
             if existing_card_reads.contains(&cr.id) {
                 cr.id = qualify_host_id(&host_id, &cr.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(cr.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.card_reads.push(cr);
@@ -1183,7 +1199,8 @@ impl Snapshot {
             if existing_github_issues.contains(&gi.id) {
                 gi.id = qualify_host_id(&host_id, &gi.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(gi.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.github_issues.push(gi);
@@ -1200,7 +1217,8 @@ impl Snapshot {
             if existing_reminders.contains(&rem.id) {
                 rem.id = qualify_host_id(&host_id, &rem.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(rem.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.reminders.push(rem);
@@ -1220,7 +1238,8 @@ impl Snapshot {
             if existing_reports.contains(&rep.id) {
                 rep.id = qualify_host_id(&host_id, &rep.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(rep.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.reports.push(rep);
@@ -1236,7 +1255,8 @@ impl Snapshot {
                 note_map.insert(note.id, q.clone());
                 note.id = q;
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(note.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.notes.push(note);
@@ -1248,7 +1268,8 @@ impl Snapshot {
             if existing_notices.contains(&notice.id) {
                 notice.id = qualify_host_id(&host_id, &notice.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(notice.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.notices.push(notice);
@@ -1260,7 +1281,8 @@ impl Snapshot {
             if existing_artifacts.contains(&art.id) {
                 art.id = qualify_host_id(&host_id, &art.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(art.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.artifacts.push(art);
@@ -1272,7 +1294,8 @@ impl Snapshot {
             if existing_conversations.contains(&conv.id) {
                 conv.id = qualify_host_id(&host_id, &conv.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(conv.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.conversations.push(conv);
@@ -1285,7 +1308,8 @@ impl Snapshot {
             if existing_questions.contains(&q.id) {
                 q.id = qualify_host_id(&host_id, &q.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(q.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.questions.push(q);
@@ -1298,7 +1322,8 @@ impl Snapshot {
             if existing_note_events.contains(&ne.id) {
                 ne.id = qualify_host_id(&host_id, &ne.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(ne.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.note_events.push(ne);
@@ -1309,7 +1334,8 @@ impl Snapshot {
             if existing_review_drafts.contains(&rd.card_id) {
                 continue;
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(rd.card_id.clone())
                 .or_insert_with(|| host_id.clone());
             self.review_drafts.push(rd);
@@ -1326,9 +1352,9 @@ impl Snapshot {
             }
         }
 
-        for (mut cid, mark) in remote.pending_sync {
+        for (mut cid, mark) in remote.client.pending_sync {
             remap_string(&mut cid, &card_map);
-            self.pending_sync.entry(cid).or_insert(mark);
+            self.client.pending_sync.entry(cid).or_insert(mark);
         }
 
         for (mut k, v) in remote.github_sync {
@@ -1358,7 +1384,8 @@ impl Snapshot {
             if existing_event_subscriptions.contains(&sub.id) {
                 sub.id = qualify_host_id(&host_id, &sub.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(sub.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.event_subscriptions.push(sub);
@@ -1382,7 +1409,8 @@ impl Snapshot {
                 bot_map.insert(b.id, q.clone());
                 b.id = q;
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(b.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.bots.push(b);
@@ -1396,7 +1424,8 @@ impl Snapshot {
                 ThreadOwner::Resource(r) => remap_resource_ref(r),
             }
             remap_string(&mut t.id, &chat_thread_map);
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(t.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.chat_threads.push(t);
@@ -1413,7 +1442,8 @@ impl Snapshot {
                 acp_session_map.insert(s.id, q.clone());
                 s.id = q;
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(s.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.acp_sessions.push(s);
@@ -1434,7 +1464,8 @@ impl Snapshot {
             if existing_pending_actions.contains(&pa.id) {
                 pa.id = qualify_host_id(&host_id, &pa.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(pa.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.pending_actions.push(pa);
@@ -1446,7 +1477,8 @@ impl Snapshot {
             if existing_bot_schedules.contains(&bs.id) {
                 bs.id = qualify_host_id(&host_id, &bs.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(bs.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.bot_schedules.push(bs);
@@ -1460,7 +1492,8 @@ impl Snapshot {
                 ca.id = qualify_host_id(&host_id, &ca.id);
                 channel_account_map.insert(orig_id, ca.id.clone());
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(ca.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.channel_accounts.push(ca);
@@ -1472,7 +1505,8 @@ impl Snapshot {
             if existing_channel_bindings.contains(&cb.id) {
                 cb.id = qualify_host_id(&host_id, &cb.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(cb.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.channel_bindings.push(cb);
@@ -1483,7 +1517,8 @@ impl Snapshot {
             if existing_channel_pairings.contains(&cp.id) {
                 cp.id = qualify_host_id(&host_id, &cp.id);
             }
-            self.entity_hosts
+            self.client
+                .entity_hosts
                 .entry(cp.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.channel_pairings.push(cp);
@@ -1491,19 +1526,7 @@ impl Snapshot {
     }
 
     pub fn host_of<'a>(&'a self, entity_id: &str) -> &'a str {
-        if let Some((h, _)) = split_qualified_host_id(entity_id) {
-            if h == "local" {
-                return "local";
-            }
-            if let Some((k, _)) = self.host_summaries.get_key_value(h) {
-                return k.as_str();
-            }
-        }
-        self.entity_hosts
-            .get(entity_id)
-            .map(String::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("local")
+        self.client.resolve_host(entity_id).unwrap_or("local")
     }
 
     pub fn project_host<'a>(&'a self, project_id: &str) -> &'a str {
@@ -1571,14 +1594,14 @@ impl Snapshot {
     }
 
     pub fn card_host<'a>(&'a self, card_id: &str) -> &'a str {
-        if let Some(h) = self.entity_hosts.get(card_id).filter(|s| !s.is_empty()) {
-            return h.as_str();
+        if let Some(h) = self.client.host_for(card_id) {
+            return h;
         }
         if let Some((h, _)) = split_qualified_host_id(card_id) {
             if h == "local" {
                 return "local";
             }
-            if let Some((k, _)) = self.host_summaries.get_key_value(h) {
+            if let Some((k, _)) = self.client.host_summaries.get_key_value(h) {
                 return k.as_str();
             }
         }
@@ -1589,14 +1612,14 @@ impl Snapshot {
     }
 
     pub fn terminal_host<'a>(&'a self, terminal_id: &str) -> &'a str {
-        if let Some(h) = self.entity_hosts.get(terminal_id).filter(|s| !s.is_empty()) {
-            return h.as_str();
+        if let Some(h) = self.client.host_for(terminal_id) {
+            return h;
         }
         if let Some((h, _)) = split_qualified_host_id(terminal_id) {
             if h == "local" {
                 return "local";
             }
-            if let Some((k, _)) = self.host_summaries.get_key_value(h) {
+            if let Some((k, _)) = self.client.host_summaries.get_key_value(h) {
                 return k.as_str();
             }
         }
@@ -1609,20 +1632,20 @@ impl Snapshot {
     }
 
     pub fn host_summary(&self, host_id: &str) -> Option<&HostSummary> {
-        self.host_summaries.get(host_id)
+        self.client.summary_for_host(host_id)
     }
 
     pub fn host_display_name<'a>(&'a self, host_id: &'a str) -> &'a str {
         if host_id.is_empty() || host_id == "local" {
             return self
-                .host_summaries
-                .get("local")
+                .client
+                .summary_for_host("local")
                 .map(|h| h.name.as_str())
                 .filter(|name| !name.is_empty())
                 .unwrap_or(LOCAL_HOST_NAME);
         }
-        self.host_summaries
-            .get(host_id)
+        self.client
+            .summary_for_host(host_id)
             .map(|h| h.name.as_str())
             .unwrap_or(host_id)
     }
@@ -1631,13 +1654,13 @@ impl Snapshot {
         if host_id.is_empty() || host_id == "local" {
             return false;
         }
-        self.host_summaries
-            .get(host_id)
+        self.client
+            .summary_for_host(host_id)
             .is_some_and(HostSummary::is_offline)
     }
 
     pub fn has_remote_hosts(&self) -> bool {
-        self.host_summaries.keys().any(|k| k != "local")
+        self.client.has_remote_hosts()
     }
 
     /// Apply a bounded runtime state refresh while preserving durable workspace state
@@ -1696,14 +1719,14 @@ impl Snapshot {
             if !next_terminal_ids.contains(old_id.as_str())
                 && !retained_non_terminal_ids.contains(old_id.as_str())
             {
-                self.entity_hosts.remove(&old_id);
+                self.client.entity_hosts.remove(&old_id);
             }
         }
         for (tid, host) in runtime.terminal_hosts {
-            self.entity_hosts.entry(tid).or_insert(host);
+            self.client.entity_hosts.entry(tid).or_insert(host);
         }
         for (host_id, active) in runtime.host_active_agents {
-            if let Some(summary) = self.host_summaries.get_mut(&host_id) {
+            if let Some(summary) = self.client.host_summaries.get_mut(&host_id) {
                 summary.active_agents = active;
             }
         }
@@ -1737,7 +1760,7 @@ impl RuntimeState {
         snapshot: Option<&Snapshot>,
     ) {
         if let Some(s) = snapshot {
-            self.merge_remote_with_owners(remote, host_id, &s.entity_hosts);
+            self.merge_remote_with_owners(remote, host_id, &s.client.entity_hosts);
         } else {
             self.merge_remote(remote, host_id);
         }

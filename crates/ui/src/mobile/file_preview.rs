@@ -63,12 +63,7 @@ pub(crate) fn resolve_chat_thread_file_scope(ui: Ui, thread_id: &str) -> (String
             .map(|(h, _)| h)
             .filter(|h| !h.is_empty())
             .map(str::to_owned)
-            .or_else(|| {
-                snap.entity_hosts
-                    .get(thread_id)
-                    .filter(|h| !h.is_empty())
-                    .cloned()
-            })
+            .or_else(|| snap.client.host_for(thread_id).map(str::to_owned))
             .or_else(|| {
                 crate::chats::state::card_for_thread(snap, thread_id)
                     .map(|c| snap.card_host(&c.id).to_owned())

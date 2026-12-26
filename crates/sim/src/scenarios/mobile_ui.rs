@@ -80,7 +80,7 @@ fn MobileProbe(props: MobileProbeProps) -> impl IntoElement {
     let index = stored(0_usize);
     let apply = move |index: usize| {
         let snapshot = frames[index].clone();
-        let hosts = snapshot.host_summaries.values().cloned().collect();
+        let hosts = snapshot.client.host_summaries.values().cloned().collect();
         batch(move || {
             ui.runtime_clock.set(now_ms);
             ui.refreshing.set(index > 0);
@@ -143,7 +143,7 @@ fn MobileChatProbe(props: MobileChatProbeProps) -> impl IntoElement {
     let index = stored(0_usize);
     let apply = move |idx: usize| {
         let snapshot = frames[idx].clone();
-        let hosts = snapshot.host_summaries.values().cloned().collect();
+        let hosts = snapshot.client.host_summaries.values().cloned().collect();
         let msgs = message_frames[idx].clone();
         let tid = thread_id.clone();
         let highwater = msgs.iter().map(|m| m.sequence).max().unwrap_or(0);
@@ -1220,7 +1220,8 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
 
     // (b) Secondary remote `<peer>::thread:bot:main` when local main bot is rendered.
     let remote_main_tid = qualify_host_id("remote-a", MAIN_THREAD_ID);
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_main_tid.clone(), "remote-a".to_owned());
     snap.chat_threads.push(make_thread(
         &remote_main_tid,
@@ -1285,12 +1286,14 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
     let mut remote_main_bot = Bot::default_main(now_ms, "codex");
     remote_main_bot.id = qualify_host_id("remote-a", MAIN_BOT_ID);
     with_remote_bot
+        .client
         .entity_hosts
         .insert(remote_main_bot.id.clone(), "remote-a".to_owned());
     with_remote_bot.bots.push(remote_main_bot);
     let mut remote_act = make_action("act-remote-main", &remote_main_tid);
     remote_act.host_id = "remote-a".to_owned();
     with_remote_bot
+        .client
         .entity_hosts
         .insert(remote_act.id.clone(), "remote-a".to_owned());
     with_remote_bot.pending_actions.push(remote_act);
@@ -1345,7 +1348,7 @@ fn verify_chats_badge_and_machine_hierarchy(now_ms: u64, template_project: &Proj
         make_host("local", "Mac Studio", true, connected()),
     ];
     for h in &hosts {
-        snap.host_summaries.insert(h.id.clone(), h.clone());
+        snap.client.host_summaries.insert(h.id.clone(), h.clone());
     }
 
     let make_project = |id: &str, name: &str| -> Project {
@@ -1564,6 +1567,7 @@ fn verify_mobile_multihost_bots_parity(now_ms: u64) -> Result<()> {
         ..Default::default()
     };
     single_snap
+        .client
         .host_summaries
         .insert("local".to_owned(), local_host.clone());
     let single_list = mobile::chats::build_bots_list(
@@ -1632,23 +1636,31 @@ fn verify_mobile_multihost_bots_parity(now_ms: u64) -> Result<()> {
         ..Default::default()
     };
     for h in &hosts {
-        snap.host_summaries.insert(h.id.clone(), h.clone());
+        snap.client.host_summaries.insert(h.id.clone(), h.clone());
     }
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(MAIN_BOT_ID.to_owned(), "local".to_owned());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(MAIN_THREAD_ID.to_owned(), "local".to_owned());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(ra_main_id.clone(), "remote-a".to_owned());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(ra_main_tid.clone(), "remote-a".to_owned());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(rb_main_id.clone(), "remote-b".to_owned());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(rb_main_tid.clone(), "remote-b".to_owned());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(ra_custom.id.clone(), "remote-a".to_owned());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(ra_custom_tid.clone(), "remote-a".to_owned());
 
     // Exact parity between `build_bots_list` and shared `collect_multihost_bots`.
@@ -1765,15 +1777,19 @@ fn verify_mobile_multihost_bots_parity(now_ms: u64) -> Result<()> {
         host_offline: false,
     };
     active_snap
+        .client
         .entity_hosts
         .insert(ra_acc.id.clone(), "remote-a".to_owned());
     active_snap
+        .client
         .entity_hosts
         .insert(ra_bind.id.clone(), "remote-a".to_owned());
     active_snap
+        .client
         .entity_hosts
         .insert(ra_ext.id.clone(), "remote-a".to_owned());
     active_snap
+        .client
         .entity_hosts
         .insert(ra_act.id.clone(), "remote-a".to_owned());
     active_snap.channel_accounts.push(ra_acc);
@@ -1859,7 +1875,7 @@ fn verify_mobile_multihost_bots_parity(now_ms: u64) -> Result<()> {
     // 6. Long-hostname + long-bot-name 390px mobile overflow check (Red-Team MINOR #1).
     let mut long_host_snap = active_snap;
     let long_host_name = "very-long-production-workstation-hostname-01.tailnet.ts.net";
-    long_host_snap.host_summaries.insert(
+    long_host_snap.client.host_summaries.insert(
         "remote-long".to_owned(),
         make_host("remote-long", long_host_name, false, connected()),
     );
@@ -1870,9 +1886,11 @@ fn verify_mobile_multihost_bots_parity(now_ms: u64) -> Result<()> {
     long_bot.builtin = false;
     let long_bot_tid = bot_thread_id(&long_bot.id);
     long_host_snap
+        .client
         .entity_hosts
         .insert(long_bot.id.clone(), "remote-long".to_owned());
     long_host_snap
+        .client
         .entity_hosts
         .insert(long_bot_tid.clone(), "remote-long".to_owned());
     long_host_snap.bots.push(long_bot.clone());
@@ -1931,8 +1949,8 @@ fn MobileChatsListProbe(props: MobileChatsListProbeProps) -> impl IntoElement {
     let state = MobileState::new();
     let snapshot: Snapshot =
         serde_json::from_value(props.snapshot.get_untracked()).expect("simulated snapshot");
-    let mut hosts: Vec<HostSummary> = snapshot.host_summaries.values().cloned().collect();
-    // Inject a disabled host into `ui.hosts` (not in `snapshot.host_summaries`) to prove mounted
+    let mut hosts: Vec<HostSummary> = snapshot.client.host_summaries.values().cloned().collect();
+    // Inject a disabled host into `ui.hosts` (not in `snapshot.client.host_summaries`) to prove mounted
     // Mobile Chats filters disabled hosts out instead of showing a dead machine/Retry/General row.
     hosts.push(HostSummary {
         id: "disabled-box".to_owned(),
@@ -1993,7 +2011,7 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
         version: String::new(),
         platform: String::new(),
     };
-    snap.host_summaries.insert(
+    snap.client.host_summaries.insert(
         "local".to_owned(),
         HostSummary {
             id: "local".to_owned(),
@@ -2015,7 +2033,7 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
             next_retry_at: None,
         },
     );
-    snap.host_summaries.insert(
+    snap.client.host_summaries.insert(
         "devpc".to_owned(),
         HostSummary {
             id: "devpc".to_owned(),
@@ -2083,13 +2101,17 @@ fn verify_mobile_chats_hierarchy_layout(now_ms: u64, template_project: &Project)
     // Use an UNQUALIFIED remote General thread ID so host routing relies strictly on `entity_hosts`
     // (mirroring real `merge_remote_snapshot` for non-colliding remote threads).
     let devpc_general_tid = "thread:conv-general-devpc".to_owned();
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert("thread:conv-general-local".to_owned(), "local".to_owned());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(devpc_general_tid.clone(), "devpc".to_owned());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert("thread:conv-proj-1".to_owned(), "devpc".to_owned());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert("thread:conv-proj-2".to_owned(), "devpc".to_owned());
 
     snap.chat_threads = vec![
@@ -2436,7 +2458,7 @@ fn MobileNewConvProbe(props: MobileNewConvProbeProps) -> impl IntoElement {
     let snapshot: Snapshot =
         serde_json::from_value(props.snapshot.get_untracked()).expect("simulated snapshot");
     let op_host_for_effect = canban_ui::chats::state::operating_host_id_from_snapshot(&snapshot);
-    let hosts = snapshot.host_summaries.values().cloned().collect();
+    let hosts = snapshot.client.host_summaries.values().cloned().collect();
     batch(move || {
         ui.runtime_clock.set(now_ms);
         ui.apply_hosts(hosts);
@@ -2504,7 +2526,7 @@ fn MobileNewConvProbe(props: MobileNewConvProbeProps) -> impl IntoElement {
 
 fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) -> Result<()> {
     let mut snap = base_snapshot.clone();
-    snap.host_summaries.insert(
+    snap.client.host_summaries.insert(
         "z-empty-remote".to_owned(),
         HostSummary {
             id: "z-empty-remote".to_owned(),
@@ -2531,7 +2553,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
             next_retry_at: None,
         },
     );
-    snap.host_summaries.insert(
+    snap.client.host_summaries.insert(
         "z-offline-b".to_owned(),
         HostSummary {
             id: "z-offline-b".to_owned(),
@@ -2558,6 +2580,7 @@ fn verify_mobile_new_conversation_flow(now_ms: u64, base_snapshot: &Snapshot) ->
     );
     let op_host = canban_ui::chats::state::operating_host_id_from_snapshot(&snap);
     let op_machine_name = snap
+        .client
         .host_summaries
         .get(&op_host)
         .map(|h| h.name.trim())
@@ -3038,7 +3061,7 @@ fn MobileNavStressProbe(props: MobileNavStressProbeProps) -> impl IntoElement {
     let state = MobileState::new();
     let snapshot: Snapshot =
         serde_json::from_value(props.snapshot.get_untracked()).expect("simulated snapshot");
-    let hosts = snapshot.host_summaries.values().cloned().collect();
+    let hosts = snapshot.client.host_summaries.values().cloned().collect();
     batch(move || {
         ui.runtime_clock.set(now_ms);
         ui.apply_hosts(hosts);
@@ -3188,7 +3211,7 @@ fn MobileSettingsProbe(props: MobileSettingsProbeProps) -> impl IntoElement {
     let state = MobileState::new();
     let snapshot: Snapshot =
         serde_json::from_value(props.snapshot.get_untracked()).expect("simulated snapshot");
-    let hosts = snapshot.host_summaries.values().cloned().collect();
+    let hosts = snapshot.client.host_summaries.values().cloned().collect();
     let mut runtimes = AcpRuntimesState::fallback_preview();
     runtimes.loaded = true;
     batch(move || {
@@ -3306,7 +3329,7 @@ fn verify_mobile_settings_layout_and_push_status(
     // 2. Mount Mobile Settings in a 390px iPhone viewport with a long host name and verify
     //    all primary sections render with zero horizontal overflow and zero overlapping rows.
     let mut snapshot = base_snapshot.clone();
-    if let Some(first_host) = snapshot.host_summaries.values_mut().next() {
+    if let Some(first_host) = snapshot.client.host_summaries.values_mut().next() {
         first_host.name =
             "production-build-workstation-with-a-very-long-hostname-for-390px-truncation".into();
     }
@@ -3499,7 +3522,7 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
         );
         let snapshot: Snapshot =
             serde_json::from_value(props.snapshot.get_untracked()).expect("board create snapshot");
-        let hosts = snapshot.host_summaries.values().cloned().collect();
+        let hosts = snapshot.client.host_summaries.values().cloned().collect();
         let pid = props.project_id.get_untracked();
         batch(move || {
             ui.runtime_clock.set(now_ms);
@@ -3547,13 +3570,18 @@ fn verify_mobile_create_card_flow(now_ms: u64, base_snapshot: &Snapshot) -> Resu
     snap.projects = vec![proj_a.clone(), proj_b.clone()];
     snap.cards.clear();
     let host_id = snap
+        .client
         .host_summaries
         .keys()
         .next()
         .cloned()
         .unwrap_or_else(|| "local".into());
-    snap.entity_hosts.insert(proj_a.id.clone(), host_id.clone());
-    snap.entity_hosts.insert(proj_b.id.clone(), host_id.clone());
+    snap.client
+        .entity_hosts
+        .insert(proj_a.id.clone(), host_id.clone());
+    snap.client
+        .entity_hosts
+        .insert(proj_b.id.clone(), host_id.clone());
 
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
     let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now_ms));
@@ -4187,7 +4215,7 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
         );
         let snapshot: Snapshot =
             serde_json::from_value(props.snapshot.get_untracked()).expect("offline composer snap");
-        let hosts = snapshot.host_summaries.values().cloned().collect();
+        let hosts = snapshot.client.host_summaries.values().cloned().collect();
         batch(move || {
             ui.runtime_clock.set(now_ms);
             ui.runtimes.set(Vec::new());
@@ -4238,7 +4266,7 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
     }
 
     let mut snap = base_snapshot.clone();
-    snap.host_summaries.clear();
+    snap.client.host_summaries.clear();
     let offline_local_host = HostSummary {
         id: "local".into(),
         name: "Local".into(),
@@ -4261,11 +4289,14 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
         sync_conflicts: 0,
         next_retry_at: None,
     };
-    snap.host_summaries
+    snap.client
+        .host_summaries
         .insert("local".into(), offline_local_host.clone());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(MAIN_THREAD_ID.to_owned(), "local".into());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(MAIN_BOT_ID.to_owned(), "local".into());
     if !snap.chat_threads.iter().any(|t| t.id == MAIN_THREAD_ID) {
         snap.chat_threads.push(ChatThreadSummary {
@@ -4391,7 +4422,8 @@ fn verify_mobile_offline_empty_acp_runtimes_composer(
         Box::new(move |ui, _| {
             ui.apply_hosts(vec![online_host_for_case2.clone()]);
             ui.snapshot.update(|s| {
-                s.host_summaries
+                s.client
+                    .host_summaries
                     .insert("local".into(), online_host_for_case2);
             });
             ui.chats.acp_runtimes.set(AcpRuntimesState {
@@ -4609,7 +4641,7 @@ fn verify_mobile_web_layout_and_safe_areas(
         );
         let snapshot: Snapshot =
             serde_json::from_value(props.snapshot.get_untracked()).expect("mobile web snapshot");
-        let hosts = snapshot.host_summaries.values().cloned().collect();
+        let hosts = snapshot.client.host_summaries.values().cloned().collect();
         let pid = props.project_id.get_untracked();
         let mut runtimes = AcpRuntimesState::fallback_preview();
         runtimes.loaded = true;
@@ -4716,6 +4748,7 @@ fn verify_mobile_web_layout_and_safe_areas(
         .context("mobile web layout probe requires a project")?;
     let pid = proj.id.clone();
     let host_id = snap
+        .client
         .host_summaries
         .keys()
         .next()
@@ -4737,7 +4770,8 @@ fn verify_mobile_web_layout_and_safe_areas(
     diff_card.delivery = None;
     diff_card.revision = 3;
     snap.cards.push(diff_card);
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(diff_card_id.clone(), host_id.clone());
 
     let wf_run = WorkflowRun {
@@ -4797,7 +4831,7 @@ fn verify_mobile_web_layout_and_safe_areas(
         external_channel: None,
         created_at: now_ms,
     });
-    snap.entity_hosts.insert(chat_tid.clone(), host_id);
+    snap.client.entity_hosts.insert(chat_tid.clone(), host_id);
 
     let diff_response = json!({
         "total_additions": 3,
@@ -5064,12 +5098,14 @@ fn verify_mobile_web_layout_and_safe_areas(
         // 2a-ii. Zero layout shift (<= 1px) across ALL 6 ambient status transitions:
         //        Connected <-> Syncing <-> Degraded <-> Reconnecting <-> Offline <-> Conflict.
         let base_host_id = snap
+            .client
             .host_summaries
             .keys()
             .next()
             .cloned()
             .unwrap_or_else(|| "local".into());
         let base_host_template = snap
+            .client
             .host_summaries
             .get(&base_host_id)
             .cloned()
@@ -5207,7 +5243,7 @@ fn verify_mobile_web_layout_and_safe_areas(
                 Box::new(move |ui, _| {
                     ui.apply_hosts(vec![h_apply.clone()]);
                     ui.snapshot.update(|s| {
-                        s.host_summaries.insert(h_id, h_apply);
+                        s.client.host_summaries.insert(h_id, h_apply);
                     });
                 }),
             )?;
@@ -5582,7 +5618,7 @@ fn verify_mobile_web_layout_and_safe_areas(
                 ui.review_state.compare_data.set(Value::Null);
                 ui.apply_hosts(vec![offline_host.clone()]);
                 ui.snapshot.update(|s| {
-                    s.host_summaries.insert(offline_hid, offline_host);
+                    s.client.host_summaries.insert(offline_hid, offline_host);
                 });
             }),
         )?;
@@ -5940,7 +5976,7 @@ fn verify_mobile_chat_ux_regressions(
         );
         ui.onboarded.set(true);
         ui.snapshot_ready.set(true);
-        let hosts: Vec<HostSummary> = snap.host_summaries.values().cloned().collect();
+        let hosts: Vec<HostSummary> = snap.client.host_summaries.values().cloned().collect();
         ui.apply_hosts(hosts);
         ui.snapshot.set(snap);
         let state = MobileState::new();
@@ -5977,7 +6013,7 @@ fn verify_mobile_chat_ux_regressions(
         t.active_acp_state = None;
         t.last_sequence = t.last_sequence.max(1);
     }
-    for h in snap.host_summaries.values_mut() {
+    for h in snap.client.host_summaries.values_mut() {
         h.connection = HostConnectionState::Connected {
             rtt_ms: 20,
             api_version: 123,
@@ -5986,6 +6022,7 @@ fn verify_mobile_chat_ux_regressions(
         };
     }
     let (host_id, online_host) = snap
+        .client
         .host_summaries
         .iter()
         .next()
@@ -6344,7 +6381,7 @@ fn verify_mobile_chat_ux_regressions(
         Box::new(move |ui, _| {
             ui.apply_hosts(vec![offline_host.clone()]);
             ui.snapshot.update(|s| {
-                s.host_summaries.insert(hid_off, offline_host);
+                s.client.host_summaries.insert(hid_off, offline_host);
                 if let Some(t) = s.chat_threads.iter_mut().find(|t| t.id == tid_idle) {
                     t.active_acp_state = None;
                 }
@@ -6366,7 +6403,7 @@ fn verify_mobile_chat_ux_regressions(
         Box::new(move |ui, _| {
             ui.apply_hosts(vec![on_host_restore.clone()]);
             ui.snapshot.update(|s| {
-                s.host_summaries.insert(hid_on, on_host_restore);
+                s.client.host_summaries.insert(hid_on, on_host_restore);
             });
         }),
     )?;
@@ -6574,7 +6611,7 @@ fn verify_mobile_tool_call_zero_flicker(
         let ui = Ui::with_clock(move || sim_clock.load(Ordering::Relaxed));
         ui.onboarded.set(true);
         ui.snapshot_ready.set(true);
-        let hosts: Vec<HostSummary> = snap.host_summaries.values().cloned().collect();
+        let hosts: Vec<HostSummary> = snap.client.host_summaries.values().cloned().collect();
         ui.apply_hosts(hosts);
         ui.snapshot.set(snap);
         let mut runtimes = AcpRuntimesState::fallback_preview();

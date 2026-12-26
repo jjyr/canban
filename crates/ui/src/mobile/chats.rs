@@ -734,10 +734,8 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
         created_at: now_ms,
     };
     ui.snapshot.update(|s| {
-        if !target_host.is_empty() {
-            s.entity_hosts
-                .insert(thread_id.clone(), target_host.clone());
-        }
+        s.client
+            .record_entity_host(thread_id.clone(), target_host.clone());
         if !s.chat_threads.iter().any(|t| t.id == thread_id) {
             s.chat_threads.push(summary);
         }
@@ -778,10 +776,8 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
                 if let Some(th) = created_thread
                     && let Some(mut snap) = ui.snapshot.try_get()
                 {
-                    if !target_host.is_empty() {
-                        snap.entity_hosts
-                            .insert(server_tid.clone(), target_host.clone());
-                    }
+                    snap.client
+                        .record_entity_host(server_tid.clone(), target_host.clone());
                     let summary = ChatThreadSummary {
                         id: server_tid.clone(),
                         owner: th.owner,
@@ -817,7 +813,7 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
                     }
                     if server_tid != optimistic_tid {
                         snap.chat_threads.retain(|t| t.id != optimistic_tid);
-                        snap.entity_hosts.remove(&optimistic_tid);
+                        snap.client.entity_hosts.remove(&optimistic_tid);
                     }
                     let _ = ui.snapshot.try_set(snap);
                 }
@@ -846,7 +842,7 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
             if turn_engine::remove_empty_thread_cache(ui, &optimistic_tid) {
                 ui.snapshot.update(|s| {
                     s.chat_threads.retain(|t| t.id != optimistic_tid);
-                    s.entity_hosts.remove(&optimistic_tid);
+                    s.client.entity_hosts.remove(&optimistic_tid);
                 });
                 let currently_on_optimistic = state.stack.with_untracked(|routes| {
                     matches!(

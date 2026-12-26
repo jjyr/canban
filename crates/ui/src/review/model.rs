@@ -1097,8 +1097,8 @@ pub fn thread_send_guard_error(
             .filter(|n| !n.is_empty())
             .or_else(|| {
                 snapshot
-                    .host_summaries
-                    .get(effective_host)
+                    .client
+                    .summary_for_host(effective_host)
                     .map(|h| h.name.trim())
                     .filter(|n| !n.is_empty())
             })

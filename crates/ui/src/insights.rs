@@ -180,7 +180,7 @@ fn collect_skipped_offline_hosts(
             out.push((h.name.clone(), h.connection.short_status().to_owned()));
         }
     }
-    for (id, h) in &snap.host_summaries {
+    for (id, h) in &snap.client.host_summaries {
         if id != "local"
             && h.is_offline()
             && !hosts.iter().any(|live| &live.id == id)
@@ -200,7 +200,7 @@ fn host_unavailable_entry(
     if let Some(h) = hosts
         .iter()
         .find(|h| h.id == host_id)
-        .or_else(|| snap.host_summaries.get(host_id))
+        .or_else(|| snap.client.summary_for_host(host_id))
     {
         (h.name.clone(), h.connection.short_status().to_owned())
     } else {
@@ -1101,13 +1101,14 @@ fn build_insights_host_picker(ui: Ui, host_label: Memo<String>) -> impl IntoElem
                 let mut opts = Vec::new();
                 opts.push(
                     PickerOption::new(ALL_HOSTS_OPTION, "All Hosts")
-                        .detail(format!("{} hosts", s.host_summaries.len().max(1)))
+                        .detail(format!("{} hosts", s.client.host_summaries.len().max(1)))
                         .icon(Icon::Server)
                         .selected(cur.is_empty()),
                 );
                 let mut hosts: Vec<(&str, &str, bool)> = Vec::new();
                 hosts.push(("local", s.host_display_name("local"), false));
                 let mut remotes: Vec<_> = s
+                    .client
                     .host_summaries
                     .iter()
                     .filter(|(id, _)| id.as_str() != "local")
@@ -3292,7 +3293,7 @@ fn render_unavailable_hosts(ui: Ui) -> Option<View> {
                 entries.push(format!("{name} ({reason})"));
             }
         }
-        for h in s.host_summaries.values().filter(|h| h.is_offline()) {
+        for h in s.client.host_summaries.values().filter(|h| h.is_offline()) {
             if seen.insert(h.name.clone()) {
                 entries.push(format!("{} ({})", h.name, h.connection.short_status()));
             }
@@ -3375,7 +3376,7 @@ fn merged_insights_profiles(ui: Ui) -> Vec<canban_types::RuntimeConfig> {
     let mut seen: BTreeSet<String> = out.iter().map(|p| p.id.clone()).collect();
     let host_ids: Vec<String> = ui
         .snapshot
-        .with(|s| s.host_summaries.keys().cloned().collect());
+        .with(|s| s.client.host_summaries.keys().cloned().collect());
     for hid in host_ids {
         for p in crate::backend::config_for_host(&hid).runtimes {
             if seen.insert(p.id.clone()) {

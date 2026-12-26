@@ -183,9 +183,9 @@ impl UiProjectionOracle {
                     "[{client_name}] duplicate Project ID {} in merged_snapshot",
                     p.id
                 );
-                if let Some(owner) = merged.entity_hosts.get(&p.id) {
+                if let Some(owner) = merged.client.host_for(&p.id) {
                     ensure!(
-                        known_hosts.contains(owner.as_str()),
+                        known_hosts.contains(owner),
                         "[{client_name}] Project {} has unknown entity_hosts owner {owner:?}",
                         p.id
                     );
@@ -222,13 +222,13 @@ impl UiProjectionOracle {
                     c.id,
                     c.project_id
                 );
-                if let Some(owner) = merged.entity_hosts.get(&c.id) {
+                if let Some(owner) = merged.client.host_for(&c.id) {
                     ensure!(
-                        known_hosts.contains(owner.as_str()),
+                        known_hosts.contains(owner),
                         "[{client_name}] Card {} has unknown entity_hosts owner {owner:?}",
                         c.id
                     );
-                    if let Some(proj_owner) = merged.entity_hosts.get(&c.project_id) {
+                    if let Some(proj_owner) = merged.client.host_for(&c.project_id) {
                         ensure!(
                             owner == proj_owner,
                             "[{client_name}] Card {} owner ({owner}) disagrees with its Project {} owner ({proj_owner})",
@@ -246,9 +246,9 @@ impl UiProjectionOracle {
                     "[{client_name}] duplicate Terminal ID {} in merged snapshot",
                     t.id
                 );
-                if let Some(owner) = merged.entity_hosts.get(&t.id) {
+                if let Some(owner) = merged.client.host_for(&t.id) {
                     ensure!(
-                        known_hosts.contains(owner.as_str()),
+                        known_hosts.contains(owner),
                         "[{client_name}] Terminal {} has unknown entity_hosts owner {owner:?}",
                         t.id
                     );
@@ -261,9 +261,9 @@ impl UiProjectionOracle {
                     "[{client_name}] duplicate WorkflowRun ID {} in merged snapshot",
                     r.id
                 );
-                if let Some(owner) = merged.entity_hosts.get(&r.id) {
+                if let Some(owner) = merged.client.host_for(&r.id) {
                     ensure!(
-                        known_hosts.contains(owner.as_str()),
+                        known_hosts.contains(owner),
                         "[{client_name}] WorkflowRun {} has unknown entity_hosts owner {owner:?}",
                         r.id
                     );
@@ -404,9 +404,8 @@ impl UiProjectionOracle {
             // 3. Monotonic revision assertion against all recorded UI write receipts.
             for c in &projected.cards {
                 let host_id = projected
-                    .entity_hosts
-                    .get(&c.id)
-                    .map(String::as_str)
+                    .client
+                    .host_for(&c.id)
                     .or_else(|| canban_types::split_qualified_host_id(&c.id).map(|(h, _)| h))
                     .unwrap_or("local");
                 let norm_host = normalize_client_host_id(host_id);
@@ -445,9 +444,8 @@ impl UiProjectionOracle {
                 .collect();
             for (cid, min_rev) in tracked_floors {
                 let host_id = projected
-                    .entity_hosts
-                    .get(&cid)
-                    .map(String::as_str)
+                    .client
+                    .host_for(&cid)
                     .or_else(|| canban_types::split_qualified_host_id(&cid).map(|(h, _)| h))
                     .unwrap_or("local");
                 let norm_host = normalize_client_host_id(host_id);
@@ -487,9 +485,8 @@ impl UiProjectionOracle {
                 let pending_comment_cards = writes.pending_comment_card_ids();
                 for cid in pending_comment_cards {
                     let host_id = projected
-                        .entity_hosts
-                        .get(&cid)
-                        .map(String::as_str)
+                        .client
+                        .host_for(&cid)
                         .or_else(|| canban_types::split_qualified_host_id(&cid).map(|(h, _)| h))
                         .unwrap_or("local");
                     let srv_name = normalize_server_host_name(host_id);
@@ -1105,9 +1102,8 @@ impl UiProjectionOracle {
 
                 if at_quiescence {
                     let host_id = merged
-                        .entity_hosts
-                        .get(&card.id)
-                        .map(String::as_str)
+                        .client
+                        .host_for(&card.id)
                         .or_else(|| canban_types::split_qualified_host_id(&card.id).map(|(h, _)| h))
                         .unwrap_or("local");
                     let norm_host = normalize_client_host_id(host_id);

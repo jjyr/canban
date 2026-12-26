@@ -68,15 +68,7 @@ pub fn effective_hosts(ui: Ui) -> Vec<HostSummary> {
     if !direct.is_empty() {
         return direct;
     }
-    let from_snapshot: Vec<HostSummary> = ui.snapshot.with(|s| {
-        let mut list: Vec<HostSummary> = s.host_summaries.values().cloned().collect();
-        list.sort_by(|a, b| {
-            b.is_local
-                .cmp(&a.is_local)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
-        list
-    });
+    let from_snapshot: Vec<HostSummary> = ui.snapshot.with(|s| s.client.sorted_host_summaries());
     if !from_snapshot.is_empty() {
         return from_snapshot;
     }
@@ -251,7 +243,7 @@ fn mark_host_connection(ui: Ui, host_id: &str, next: HostConnectionState) {
             .collect(),
     );
     ui.snapshot.update(|s| {
-        if let Some(h) = s.host_summaries.get_mut(host_id) {
+        if let Some(h) = s.client.host_summaries.get_mut(host_id) {
             h.connection = next.clone();
         }
     });
@@ -366,7 +358,7 @@ pub fn update_host_daemon(ui: Ui, summary: HostSummary) {
                     }
                 }
                 if let Some(mut snap) = ui.snapshot.try_get()
-                    && let Some(h) = snap.host_summaries.get_mut(&hid)
+                    && let Some(h) = snap.client.host_summaries.get_mut(&hid)
                     && h.is_updating()
                 {
                     h.connection = connected.clone();
@@ -1442,7 +1434,7 @@ fn finish_host_registration(
             list.push(sum.clone());
         });
         ui.snapshot.update(|s| {
-            s.host_summaries.insert(sum.id.clone(), sum);
+            s.client.host_summaries.insert(sum.id.clone(), sum);
         });
         close_overlays(ui);
         ui.notify(format!("Connected to {}", saved.name));
@@ -3240,7 +3232,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                                                 rows.retain(|x| x.id != confirm_id)
                                             });
                                             ui.snapshot.update(|s| {
-                                                s.host_summaries.remove(&confirm_id);
+                                                s.client.host_summaries.remove(&confirm_id);
                                             });
                                         }
                                     },

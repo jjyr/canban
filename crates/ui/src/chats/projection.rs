@@ -227,7 +227,7 @@ fn resolve_machine_meta(snapshot: &Snapshot, hosts: &[HostSummary], host_id: &st
     let summary = hosts
         .iter()
         .find(|h| h.id == host_id)
-        .or_else(|| snapshot.host_summaries.get(host_id));
+        .or_else(|| snapshot.client.summary_for_host(host_id));
     let is_local = host_id == "local" || summary.is_some_and(|h| h.is_local);
     let machine_name = summary
         .map(|h| h.name.trim())
@@ -356,7 +356,7 @@ where
             known_hosts.insert(id.to_owned());
         }
     }
-    for k in snapshot.host_summaries.keys() {
+    for k in snapshot.client.host_summaries.keys() {
         let id = k.trim();
         if !id.is_empty() {
             known_hosts.insert(id.to_owned());
@@ -498,16 +498,22 @@ pub fn operating_host_id(hosts: &[HostSummary], snapshot: &Snapshot) -> String {
 }
 
 pub fn operating_host_id_from_snapshot(snapshot: &Snapshot) -> String {
-    if snapshot.host_summaries.is_empty()
-        || snapshot.host_summaries.contains_key("local")
-        || snapshot.host_summaries.values().any(|h| h.is_local)
+    if snapshot.client.host_summaries.is_empty()
+        || snapshot.client.host_summaries.contains_key("local")
+        || snapshot.client.host_summaries.values().any(|h| h.is_local)
     {
         return "local".to_owned();
     }
-    if let Some(h) = snapshot.host_summaries.values().find(|h| !h.is_offline()) {
+    if let Some(h) = snapshot
+        .client
+        .host_summaries
+        .values()
+        .find(|h| !h.is_offline())
+    {
         return h.id.clone();
     }
     snapshot
+        .client
         .host_summaries
         .keys()
         .next()
@@ -543,7 +549,7 @@ pub fn is_multi_host_workspace(snapshot: &Snapshot, hosts: &[HostSummary]) -> bo
             distinct.insert(id);
         }
     }
-    for id in snapshot.host_summaries.keys() {
+    for id in snapshot.client.host_summaries.keys() {
         let id = id.trim();
         if !id.is_empty() {
             distinct.insert(id);
@@ -562,7 +568,7 @@ pub fn is_multi_host_workspace(snapshot: &Snapshot, hosts: &[HostSummary]) -> bo
 /// (local first, then remote hosts sorted alphabetically by display name, tie-breaking by host ID).
 pub fn ordered_target_hosts(snapshot: &Snapshot, hosts: &[HostSummary]) -> Vec<HostSummary> {
     let mut by_id: BTreeMap<String, HostSummary> = BTreeMap::new();
-    for (id, summary) in &snapshot.host_summaries {
+    for (id, summary) in &snapshot.client.host_summaries {
         let id = id.trim();
         if !id.is_empty() {
             by_id.insert(id.to_owned(), summary.clone());
@@ -573,7 +579,9 @@ pub fn ordered_target_hosts(snapshot: &Snapshot, hosts: &[HostSummary]) -> Vec<H
         if id.is_empty() {
             continue;
         }
-        if is_disabled_host_connection(&h.connection) && !snapshot.host_summaries.contains_key(id) {
+        if is_disabled_host_connection(&h.connection)
+            && !snapshot.client.host_summaries.contains_key(id)
+        {
             continue;
         }
         by_id.insert(id.to_owned(), h.clone());
@@ -690,8 +698,7 @@ pub(super) fn entity_host_with_fallback<'a>(
     entity_id: &str,
     fallback_refs: &[&str],
 ) -> &'a str {
-    let primary = snapshot.host_of(entity_id);
-    if primary != "local" || snapshot.entity_hosts.contains_key(entity_id) {
+    if let Some(primary) = snapshot.client.resolve_host(entity_id) {
         return primary;
     }
     for reference in fallback_refs {
@@ -704,7 +711,7 @@ pub(super) fn entity_host_with_fallback<'a>(
             return ref_host;
         }
     }
-    primary
+    "local"
 }
 
 /// Resolves the owning host ID of a `PendingAction` (preferring explicit non-local `action.host_id`,
@@ -884,7 +891,7 @@ pub fn thread_matches_bot(
     }
     let selected_host = if let Some((h, _)) = canban_types::split_qualified_host_id(selected) {
         h.to_owned()
-    } else if snapshot.entity_hosts.contains_key(selected)
+    } else if snapshot.client.entity_hosts.contains_key(selected)
         || snapshot.chat_threads.iter().any(|t| t.id == selected)
     {
         snapshot.host_of(selected).to_owned()
@@ -1284,12 +1291,11 @@ pub fn bot_for_thread(snapshot: &Snapshot, thread_id: &str) -> Option<Bot> {
         let target_host = canban_types::split_qualified_host_id(thread_id)
             .map(|(h, _)| h.to_owned())
             .unwrap_or_else(|| {
-                let by_entity = snapshot.host_of(thread_id);
-                if by_entity != "local" || snapshot.entity_hosts.contains_key(thread_id) {
-                    by_entity.to_owned()
-                } else {
-                    operating_host_id_from_snapshot(snapshot)
-                }
+                snapshot
+                    .client
+                    .resolve_host(thread_id)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| operating_host_id_from_snapshot(snapshot))
             });
         return snapshot
             .bots

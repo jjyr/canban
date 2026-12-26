@@ -709,12 +709,7 @@ pub(crate) fn chat_thread_scope(ui: Ui, thread_id: &str) -> Scope {
             .map(|(h, _)| h)
             .filter(|h| !h.is_empty())
             .map(str::to_owned)
-            .or_else(|| {
-                snap.entity_hosts
-                    .get(thread_id)
-                    .filter(|h| !h.is_empty())
-                    .cloned()
-            })
+            .or_else(|| snap.client.host_for(thread_id).map(str::to_owned))
             .or_else(|| {
                 crate::chats::state::card_for_thread(snap, thread_id)
                     .map(|c| snap.card_host(&c.id).to_owned())
@@ -878,7 +873,7 @@ fn host_summary_matches_hostname(host: &canban_types::HostSummary, hostname: &st
 fn authority_allowed_for_scope(ui: Ui, scope_host: &str, hostname: &str) -> bool {
     let mut hosts = ui.hosts.with_untracked(Clone::clone);
     ui.snapshot.with_untracked(|snap| {
-        for summary in snap.host_summaries.values() {
+        for summary in snap.client.host_summaries.values() {
             if !hosts.iter().any(|h| h.id == summary.id) {
                 hosts.push(summary.clone());
             }

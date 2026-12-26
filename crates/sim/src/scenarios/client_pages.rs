@@ -1426,6 +1426,7 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         ensure!(
             applied_rt
+                .client
                 .host_summaries
                 .get("local")
                 .is_some_and(|h| h.active_agents >= 1),
@@ -3790,6 +3791,7 @@ steps:
                     local_proj.id = remote_shared_pid.clone();
                     collision_snap.projects.push(local_proj);
                     collision_snap
+                        .client
                         .entity_hosts
                         .insert(remote_shared_pid.clone(), "remote-a".into());
                 }
@@ -3808,6 +3810,7 @@ steps:
                 }))?;
                 collision_snap.terminals.push(remote_term);
                 collision_snap
+                    .client
                     .entity_hosts
                     .insert(remote_cfg_tid, "remote-a".into());
                 let baseline_local =
@@ -4338,6 +4341,7 @@ steps:
             //      identity changed` against the local AppServer.
             let remote_agent_tid = "host::remote-a::c-shared:developer".to_owned();
             local_snap
+                .client
                 .entity_hosts
                 .insert(remote_agent_tid.clone(), "remote-a".into());
             local_snap.conversations.push(serde_json::from_value(json!({
@@ -5136,14 +5140,15 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
         .context("base snapshot must contain at least one project")?
         .clone();
     snap.projects.clear();
-    snap.entity_hosts.clear();
-    snap.host_summaries.retain(|k, _| k == "local");
+    snap.client.entity_hosts.clear();
+    snap.client.host_summaries.retain(|k, _| k == "local");
 
     let mut local_proj = template.clone();
     local_proj.id = "local-proj".into();
     local_proj.name = "Local Proj".into();
     snap.projects.push(local_proj);
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert("local-proj".into(), "local".into());
 
     let remote_a_id = canban_types::qualify_host_id("remote-a", "proj-a");
@@ -5151,9 +5156,10 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
     remote_a_proj.id = remote_a_id.clone();
     remote_a_proj.name = "Remote A Proj".into();
     snap.projects.push(remote_a_proj);
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_a_id.clone(), "remote-a".into());
-    snap.host_summaries.insert(
+    snap.client.host_summaries.insert(
         "remote-a".into(),
         canban_types::HostSummary {
             transport_label: "tcp".into(),
@@ -5810,8 +5816,10 @@ fn verify_usage_lifecycle_ui(now_ms: u64, seed: u64, base_snapshot: &Snapshot) -
                 proj.id = remote_b_for_snap.clone();
                 proj.name = "Remote B Proj".into();
                 s.projects.push(proj);
-                s.entity_hosts.insert(remote_b_for_snap, "remote-b".into());
-                s.host_summaries.insert(
+                s.client
+                    .entity_hosts
+                    .insert(remote_b_for_snap, "remote-b".into());
+                s.client.host_summaries.insert(
                     "remote-b".into(),
                     canban_types::HostSummary {
                         transport_label: "tcp".into(),

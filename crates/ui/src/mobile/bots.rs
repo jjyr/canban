@@ -2690,8 +2690,7 @@ fn resolve_entity_host(ui: Ui, entity_id: Option<&str>) -> String {
         if let Some(eid) = entity_id
             && !eid.trim().is_empty()
         {
-            let direct = s.host_of(eid);
-            if direct != "local" || s.entity_hosts.contains_key(eid) {
+            if let Some(direct) = s.client.resolve_host(eid) {
                 return direct.to_owned();
             }
             if let Some((host, _)) = canban_types::split_qualified_host_id(eid)

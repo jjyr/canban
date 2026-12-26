@@ -990,12 +990,15 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
     remote_proj.id = remote_proj_id.clone();
     remote_proj.name = "RemoteApp".into();
     snap.projects.push(remote_proj);
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(local_proj_id.clone(), "local".into());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_proj_id.clone(), "devpc".into());
 
     let local_host = snap
+        .client
         .host_summaries
         .get("local")
         .cloned()
@@ -1024,7 +1027,8 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
         sync_conflicts: 0,
         next_retry_at: None,
     };
-    snap.host_summaries
+    snap.client
+        .host_summaries
         .insert("devpc".into(), devpc_host_online.clone());
 
     let make_thread = |thread_id: &str, conv_id: &str, project_id: &str, title: &str| ChatThread {
@@ -1304,7 +1308,7 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
                 ui.pending.get_untracked(),
                 ui.chats.selected_thread.get_untracked(),
                 snap.chat_threads.iter().any(|t| t.id == "thread-devpc-1"),
-                snap.entity_hosts.get("thread-devpc-1").cloned(),
+                snap.client.entity_hosts.get("thread-devpc-1").cloned(),
                 ui.operation_error.get_untracked(),
             )
         })?
@@ -1342,7 +1346,7 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
         let snap = ui.snapshot.get_untracked();
         (
             snap.chat_threads.iter().any(|t| t.id == "thread-devpc-1"),
-            snap.entity_hosts.get("thread-devpc-1").cloned(),
+            snap.client.entity_hosts.get("thread-devpc-1").cloned(),
         )
     })?;
     ensure!(
@@ -1646,7 +1650,7 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
         external_channel: None,
         created_at: now_ms.saturating_sub(10_000),
     };
-    // Include a disabled remote host in `ui.hosts` (absent from `snap.host_summaries`) to prove
+    // Include a disabled remote host in `ui.hosts` (absent from `snap.client.host_summaries`) to prove
     // Desktop sidebar omits disabled hosts instead of leaking a dead machine / Retry / General row.
     let disabled_box_host = HostSummary {
         id: "disabled-box".into(),
@@ -1685,10 +1689,12 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
         s.act(move |ui| {
             ui.hosts.set(hosts);
             ui.snapshot.update(|snap| {
-                snap.host_summaries.insert("empty-box".into(), eb_summary);
-                snap.entity_hosts.insert(dgs_tid, "devpc".into());
-                snap.entity_hosts.insert(card_id, "devpc".into());
-                snap.entity_hosts.insert(batch_id, "devpc".into());
+                snap.client
+                    .host_summaries
+                    .insert("empty-box".into(), eb_summary);
+                snap.client.entity_hosts.insert(dgs_tid, "devpc".into());
+                snap.client.entity_hosts.insert(card_id, "devpc".into());
+                snap.client.entity_hosts.insert(batch_id, "devpc".into());
                 snap.cards.push(devpc_gen_card);
                 snap.merge_batches.push(devpc_gen_batch);
                 snap.chat_threads.push(dgs_row);
@@ -1761,7 +1767,7 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
     // Archive model + blank-name host fallback check for remote General threads.
     {
         let mut archive_snap = s.read(|ui| ui.snapshot.get_untracked())?;
-        archive_snap.host_summaries.insert(
+        archive_snap.client.host_summaries.insert(
             "blank-host".into(),
             HostSummary {
                 id: "blank-host".into(),
@@ -1784,12 +1790,15 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
             },
         );
         archive_snap
+            .client
             .entity_hosts
             .insert("thread-arch-local".into(), "local".into());
         archive_snap
+            .client
             .entity_hosts
             .insert("thread-arch-devpc".into(), "devpc".into());
         archive_snap
+            .client
             .entity_hosts
             .insert("thread-arch-blank".into(), "blank-host".into());
         let mk_arch = |tid: &str, cid: &str, title: &str| ChatThreadSummary {
@@ -1947,7 +1956,7 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
             (
                 !ui.is_creating_conversation(&egs),
                 ui.chats.selected_thread.get_untracked(),
-                snap.entity_hosts.get(&tid).cloned(),
+                snap.client.entity_hosts.get(&tid).cloned(),
             )
         })?
     };
@@ -1972,7 +1981,7 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
             let snap = ui.snapshot.get_untracked();
             (
                 snap.chat_threads.iter().any(|t| t.id == tid),
-                snap.entity_hosts.get(&tid).cloned(),
+                snap.client.entity_hosts.get(&tid).cloned(),
             )
         })?
     };
@@ -2114,7 +2123,8 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
         s.act(move |ui| {
             ui.hosts.set(hosts);
             ui.snapshot.update(|snap| {
-                snap.host_summaries
+                snap.client
+                    .host_summaries
                     .insert("devpc".into(), devpc_host_offline);
             });
             ui.operation_error.set(String::new());
@@ -2230,7 +2240,8 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
             (
                 ui.is_creating_conversation(&dgs),
                 ui.chats.selected_thread.get_untracked(),
-                snap.entity_hosts
+                snap.client
+                    .entity_hosts
                     .get("thread:conv-devpc-general-offline-1")
                     .cloned(),
                 ui.operation_error.get_untracked(),
@@ -2278,7 +2289,8 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
         s.act(move |ui| {
             ui.hosts.set(hosts);
             ui.snapshot.update(|snap| {
-                snap.host_summaries
+                snap.client
+                    .host_summaries
                     .insert("devpc".into(), devpc_host_auth_failed);
             });
             ui.operation_error.set(String::new());
@@ -2343,12 +2355,15 @@ pub(super) fn mobile_conversation_create_feedback_and_concurrency(
     remote_proj.id = remote_proj_id.clone();
     remote_proj.name = "MobileRemote".into();
     snap.projects.push(remote_proj);
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(local_proj_id.clone(), "local".into());
-    snap.entity_hosts
+    snap.client
+        .entity_hosts
         .insert(remote_proj_id.clone(), "devpc".into());
 
     let local_host = snap
+        .client
         .host_summaries
         .get("local")
         .cloned()
@@ -2377,7 +2392,8 @@ pub(super) fn mobile_conversation_create_feedback_and_concurrency(
         sync_conflicts: 0,
         next_retry_at: None,
     };
-    snap.host_summaries
+    snap.client
+        .host_summaries
         .insert("devpc".into(), devpc_host_online.clone());
 
     let make_thread = |thread_id: &str, conv_id: &str, project_id: &str, title: &str| ChatThread {
@@ -2413,7 +2429,7 @@ pub(super) fn mobile_conversation_create_feedback_and_concurrency(
             let (has_opt, host) = match &route {
                 Some(mobile::MobileRoute::Chat { thread_id }) => (
                     snap.chat_threads.iter().any(|t| t.id == *thread_id),
-                    snap.entity_hosts.get(thread_id).cloned(),
+                    snap.client.entity_hosts.get(thread_id).cloned(),
                 ),
                 _ => (false, None),
             };
@@ -2580,7 +2596,7 @@ pub(super) fn mobile_conversation_create_feedback_and_concurrency(
                     .iter()
                     .filter(|t| t.id == rtid && t.title == "Mobile Devpc Chat")
                     .count(),
-                snap.entity_hosts.get(&rtid).cloned(),
+                snap.client.entity_hosts.get(&rtid).cloned(),
             )
         })?
     };
@@ -2634,7 +2650,7 @@ pub(super) fn mobile_conversation_create_feedback_and_concurrency(
             let snap = ui.snapshot.get_untracked();
             (
                 snap.chat_threads.iter().any(|t| t.id == ftid),
-                snap.entity_hosts.contains_key(&ftid),
+                snap.client.entity_hosts.contains_key(&ftid),
                 st.stack.get_untracked(),
                 ui.operation_error.get_untracked(),
             )
@@ -2769,7 +2785,7 @@ pub(super) fn mobile_conversation_create_feedback_and_concurrency(
             let snap = ui.snapshot.get_untracked();
             (
                 !snap.chat_threads.iter().any(|t| t.id == rtid)
-                    && !snap.entity_hosts.contains_key(&rtid),
+                    && !snap.client.entity_hosts.contains_key(&rtid),
                 matches!(
                     st.stack.get_untracked().last(),
                     Some(mobile::MobileRoute::Chat { thread_id }) if thread_id == &ltid
@@ -2800,7 +2816,9 @@ pub(super) fn mobile_conversation_create_feedback_and_concurrency(
         ms.act(move |ui, _| {
             ui.hosts.set(hosts);
             ui.snapshot.update(|snap| {
-                snap.host_summaries.insert("devpc".into(), devpc_offline);
+                snap.client
+                    .host_summaries
+                    .insert("devpc".into(), devpc_offline);
             });
             ui.operation_error.set(String::new());
         })?;
@@ -2845,7 +2863,8 @@ pub(super) fn mobile_conversation_create_feedback_and_concurrency(
                 snap.chat_threads
                     .iter()
                     .any(|t| t.id == "thread:conv-mobile-offline-1"),
-                snap.entity_hosts
+                snap.client
+                    .entity_hosts
                     .get("thread:conv-mobile-offline-1")
                     .cloned(),
                 st.stack.get_untracked().last().cloned(),
@@ -2907,7 +2926,8 @@ pub(super) fn mobile_conversation_create_feedback_and_concurrency(
             let snap = ui.snapshot.get_untracked();
             (
                 ui.is_creating_conversation(&dgs),
-                snap.entity_hosts
+                snap.client
+                    .entity_hosts
                     .get("thread:conv-mobile-devpc-general-offline-1")
                     .cloned(),
                 st.stack.get_untracked().last().cloned(),

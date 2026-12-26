@@ -106,14 +106,11 @@ fn build_schedules_model(ui: Ui) -> SchedulesModel {
             .schedule_states
             .iter()
             .map(|st| {
-                let host_id = {
-                    let direct = s.host_of(&st.id);
-                    if direct != "local" || s.entity_hosts.contains_key(&st.id) {
-                        direct.to_owned()
-                    } else {
-                        s.project_host(&st.project_id).to_owned()
-                    }
-                };
+                let host_id = s
+                    .client
+                    .resolve_host(&st.id)
+                    .unwrap_or_else(|| s.project_host(&st.project_id))
+                    .to_owned();
                 let host_name = chat_state::resolve_host_display_name(s, &hosts, &host_id);
                 ScheduleRowModel {
                     id: st.id.clone(),
@@ -139,14 +136,11 @@ fn build_schedules_model(ui: Ui) -> SchedulesModel {
             .bot_schedules
             .iter()
             .map(|sc| {
-                let sched_host = {
-                    let direct = s.host_of(&sc.id);
-                    if direct != "local" || s.entity_hosts.contains_key(&sc.id) {
-                        direct.to_owned()
-                    } else {
-                        s.host_of(&sc.bot_id).to_owned()
-                    }
-                };
+                let sched_host = s
+                    .client
+                    .resolve_host(&sc.id)
+                    .unwrap_or_else(|| s.host_of(&sc.bot_id))
+                    .to_owned();
                 let bare_bid = strip_host_prefix(&sc.bot_id);
                 let matched_bot = s
                     .bots
@@ -360,8 +354,9 @@ fn new_schedule_sheet_body(
                 updated_at: now_ms,
             };
             ui.snapshot.update(|s| {
-                if !target_host.is_empty() && target_host != "local" {
-                    s.entity_hosts.insert(sched.id.clone(), target_host.clone());
+                if target_host != "local" {
+                    s.client
+                        .record_entity_host(sched.id.clone(), target_host.clone());
                 }
                 s.bot_schedules.push(sched);
             });

@@ -38,8 +38,7 @@ fn resolve_target_host(ui: Ui, entity_id: Option<&str>) -> String {
     let hosts = ui.hosts.get_untracked();
     ui.snapshot.with_untracked(|s| {
         if let Some(eid) = entity_id.map(str::trim).filter(|s| !s.is_empty()) {
-            let direct = s.host_of(eid);
-            if direct != "local" || s.entity_hosts.contains_key(eid) {
+            if let Some(direct) = s.client.resolve_host(eid) {
                 return direct.to_owned();
             }
             if let Some((host, _)) = canban_types::split_qualified_host_id(eid)

@@ -322,7 +322,7 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
         let card: &Card = s.cards.iter().find(|c| c.id == card_id)?;
         let host_id = s.card_host(&card.id).to_owned();
         let host_offline = s.is_host_offline(&host_id);
-        let sync_mark = s.pending_sync.get(&card.id).cloned();
+        let sync_mark = s.client.sync_mark(&card.id);
         let human_reason = card
             .human_gate
             .as_ref()

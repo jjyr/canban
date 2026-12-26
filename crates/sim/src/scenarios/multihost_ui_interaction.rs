@@ -2016,7 +2016,9 @@ pub fn run(seed: u64) -> Result<u64> {
             }
             ui.hosts.set(hosts);
             ui.snapshot.update(|snap| {
-                snap.host_summaries.insert("devpc".into(), conflict_host);
+                snap.client
+                    .host_summaries
+                    .insert("devpc".into(), conflict_host);
             });
         })?;
         let conflict_ambient_rect = assert_ambient_44x44(&ms.mounted, "root-conflict", 1)?;

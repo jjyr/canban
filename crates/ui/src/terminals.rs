@@ -384,7 +384,7 @@ pub fn fallback_after_close(
         }
     };
     push_host("local");
-    for hid in s.host_summaries.keys() {
+    for hid in s.client.host_summaries.keys() {
         push_host(hid);
     }
     for p in &s.projects {
@@ -528,7 +528,7 @@ fn gallery_create_entry(ui: Ui, params: Value) -> String {
             .with_untracked(|rows| location_hint(s, rows, &params, &saved, host))
     });
     ui.snapshot.update(|s| {
-        s.entity_hosts.insert(id.clone(), host.into());
+        s.client.record_entity_host(id.clone(), host);
         s.terminals.push(saved);
         if let Some(hint) = hint {
             s.terminal_contexts.push(hint);
@@ -657,7 +657,7 @@ fn launch(ui: Ui, mut params: Value) {
             .filter(|h| !h.is_empty() && *h != "local")
         {
             ui.snapshot.update(|s| {
-                s.entity_hosts.insert(id.clone(), hid.to_owned());
+                s.client.record_entity_host(id.clone(), hid);
             });
         }
         if let Some(name) = custom_name {

@@ -2368,7 +2368,7 @@ fn MobilePerfApp(props: MobilePerfAppProps) -> impl IntoElement {
     );
     let initial: Snapshot =
         serde_json::from_value(props.initial_snapshot.get_untracked()).expect("initial snapshot");
-    let hosts: Vec<HostSummary> = initial.host_summaries.values().cloned().collect();
+    let hosts: Vec<HostSummary> = initial.client.host_summaries.values().cloned().collect();
     batch(move || {
         ui.onboarded.set(true);
         ui.window_size.set((412.0, 915.0));

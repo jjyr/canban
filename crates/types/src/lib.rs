@@ -1343,10 +1343,18 @@ pub enum SyncAction {
     UseEdited { fields: BTreeMap<String, String> },
 }
 
+/// Client-only overlay metadata carried alongside a [`Snapshot`].
+///
+/// # Invariants
+/// - `AppServer` (`app.state`) ALWAYS emits an empty/default `ClientSnapshotMeta`; all maps are
+///   skipped on serialization when empty, keeping server wire payloads byte-for-byte identical.
+/// - Multi-host clients (`MultiHostClient::merged_snapshot`), offline outbox projection
+///   (`canban_sync::project::apply`), and WebUI hydration populate these maps locally.
+/// - Flattened on [`Snapshot`] via `#[serde(flatten)]` so top-level JSON wire keys
+///   (`entity_hosts`, `host_summaries`, `host_snapshot_watermarks`, `pending_sync`) remain 100%
+///   backward-compatible across desktop, mobile, and WebUI clients.
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
-pub struct Snapshot {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub github_sync: BTreeMap<String, GitHubSyncStatus>,
+pub struct ClientSnapshotMeta {
     /// Client-side host ownership (`entity_id -> host_id`) populated when merging remote hosts.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub entity_hosts: BTreeMap<String, String>,
@@ -1359,6 +1367,91 @@ pub struct Snapshot {
     /// causally guaranteed to be included in that host's cached full `app.state` snapshot.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub host_snapshot_watermarks: BTreeMap<String, u64>,
+    /// Client-only bounded sync status markers per Card ID.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_sync: BTreeMap<String, SyncMark>,
+}
+
+impl ClientSnapshotMeta {
+    /// Returns `true` when all client overlay maps are empty (the invariant for server-emitted
+    /// `Snapshot` values).
+    pub fn is_empty(&self) -> bool {
+        self.entity_hosts.is_empty()
+            && self.host_summaries.is_empty()
+            && self.host_snapshot_watermarks.is_empty()
+            && self.pending_sync.is_empty()
+    }
+
+    /// Returns the directly recorded non-empty owning host ID for `entity_id`, if any.
+    pub fn host_for(&self, entity_id: &str) -> Option<&str> {
+        self.entity_hosts
+            .get(entity_id)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Resolves the known owning host ID for `entity_id` from either a `host::<host_id>::<raw_id>`
+    /// prefix matching a known host summary (or `"local"`) or an explicit `entity_hosts` entry.
+    /// Returns `None` when the entity has no recorded host ownership in this overlay.
+    pub fn resolve_host<'a>(&'a self, entity_id: &str) -> Option<&'a str> {
+        if let Some((h, _)) = split_qualified_host_id(entity_id) {
+            if h == "local" {
+                return Some("local");
+            }
+            if let Some((k, _)) = self.host_summaries.get_key_value(h) {
+                return Some(k.as_str());
+            }
+        }
+        self.host_for(entity_id)
+    }
+
+    /// Records explicit host ownership for `entity_id` when `host_id` is non-empty.
+    pub fn record_entity_host(&mut self, entity_id: impl Into<String>, host_id: impl Into<String>) {
+        let host = host_id.into();
+        if !host.is_empty() {
+            self.entity_hosts.insert(entity_id.into(), host);
+        }
+    }
+
+    /// Returns the connection summary for `host_id`, if present.
+    pub fn summary_for_host(&self, host_id: &str) -> Option<&HostSummary> {
+        self.host_summaries.get(host_id)
+    }
+
+    /// Returns `true` when at least one non-local host summary is present.
+    pub fn has_remote_hosts(&self) -> bool {
+        self.host_summaries.keys().any(|k| k != "local")
+    }
+
+    /// Returns cloned host summaries sorted with local host(s) first, then by lowercase name.
+    pub fn sorted_host_summaries(&self) -> Vec<HostSummary> {
+        let mut list: Vec<HostSummary> = self.host_summaries.values().cloned().collect();
+        list.sort_by(|a, b| {
+            b.is_local
+                .cmp(&a.is_local)
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        list
+    }
+
+    /// Returns the client-side sync status marker for `card_id`, if any.
+    pub fn sync_mark(&self, card_id: &str) -> Option<SyncMark> {
+        self.pending_sync.get(card_id).copied()
+    }
+
+    /// Returns the causal full-snapshot write generation watermark for `host_id`, if present.
+    pub fn snapshot_watermark(&self, host_id: &str) -> Option<u64> {
+        self.host_snapshot_watermarks.get(host_id).copied()
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct Snapshot {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub github_sync: BTreeMap<String, GitHubSyncStatus>,
+    /// Client-only overlay metadata (always empty on server-emitted snapshots; flattened on wire).
+    #[serde(flatten)]
+    pub client: ClientSnapshotMeta,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub workflow_runs: Vec<WorkflowRun>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1422,9 +1515,6 @@ pub struct Snapshot {
     /// Bounded ephemeral auto-reclaim / presence-lease status per managed terminal.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reclaim_status: Vec<TerminalReclaimStatus>,
-    /// Client-only bounded sync status markers per Card ID.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub pending_sync: BTreeMap<String, SyncMark>,
     /// Global variables and secret metadata (never plaintext secrets), synced across hosts.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub global_env: BTreeMap<String, EnvEntryMeta>,

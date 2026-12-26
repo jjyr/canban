@@ -691,7 +691,7 @@ pub(crate) fn enabled_usage_providers_tracked(ui: Ui) -> [bool; 3] {
         })
     } else {
         let _ = ui.hosts.with(Vec::len);
-        let _ = ui.snapshot.with(|s| s.host_summaries.len());
+        let _ = ui.snapshot.with(|s| s.client.host_summaries.len());
         let _ = ui.all_runtimes.with(Vec::len);
         let runtimes = ui.config_for_host(&usage_host).runtimes;
         ["codex", "claude", "agy"]

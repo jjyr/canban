@@ -642,6 +642,7 @@ pub fn create_modal(ui: Ui) -> impl IntoElement {
                                                     let has_remote = s.has_remote_hosts();
                                                     let mut host_ids = vec!["local".to_owned()];
                                                     let mut remotes: Vec<(&str, &str)> = s
+                                                        .client
                                                         .host_summaries
                                                         .iter()
                                                         .filter(|(id, _)| id.as_str() != "local")

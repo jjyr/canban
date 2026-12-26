@@ -249,16 +249,16 @@ impl CommittedWrites {
                 return false;
             };
             let connected_remote = snapshot
-                .host_summaries
-                .get(effective_host)
+                .client
+                .summary_for_host(effective_host)
                 .is_some_and(|summary| !summary.is_local && summary.connection.is_connected());
             if !connected_remote {
                 return false;
             }
             return snapshot
-                .host_snapshot_watermarks
-                .get(effective_host)
-                .is_some_and(|&covered_gen| covered_gen >= write_gen);
+                .client
+                .snapshot_watermark(effective_host)
+                .is_some_and(|covered_gen| covered_gen >= write_gen);
         }
         let Some(fetch_epoch) = fetch_started_write_epoch else {
             return false;
@@ -266,9 +266,9 @@ impl CommittedWrites {
         if stamp.epoch >= fetch_epoch {
             return false;
         }
-        match snapshot.host_summaries.get("local") {
+        match snapshot.client.summary_for_host("local") {
             Some(summary) => summary.is_local && summary.connection.is_connected(),
-            None => snapshot.host_summaries.is_empty(),
+            None => snapshot.client.host_summaries.is_empty(),
         }
     }
 
@@ -557,7 +557,7 @@ impl CommittedWrites {
     /// Records a server-confirmed write receipt along with an optional per-remote-host
     /// monotonic mutation generation from `MultiHostClient::remote_write_gen(host)` so
     /// remote equality-reconciled receipts reconcile cleanly against
-    /// `Snapshot::host_snapshot_watermarks` while failing closed when `None`.
+    /// `ClientSnapshotMeta::host_snapshot_watermarks` while failing closed when `None`.
     pub fn record_with_remote_gen(
         &mut self,
         method: &str,
@@ -982,8 +982,8 @@ impl CommittedWrites {
                 snapshot.terminals.push(terminal.clone());
             }
             snapshot
-                .entity_hosts
-                .insert(terminal.id.clone(), host.clone());
+                .client
+                .record_entity_host(terminal.id.clone(), host.clone());
         }
         for (tid, (name, _)) in &self.terminal_renames {
             if let Some(existing) = snapshot.terminals.iter_mut().find(|t| &t.id == tid) {
@@ -1017,7 +1017,7 @@ impl CommittedWrites {
                 snapshot.cards.push(card.clone());
             }
             let host = snapshot.project_host(&card.project_id).to_owned();
-            snapshot.entity_hosts.insert(card.id.clone(), host);
+            snapshot.client.record_entity_host(card.id.clone(), host);
         }
         if !self.removed_cards.is_empty() {
             for card in &mut snapshot.cards {
@@ -1084,7 +1084,9 @@ impl CommittedWrites {
             if !snapshot.worktrees.iter().any(|w| w.id == wt.id) {
                 snapshot.worktrees.push(wt.clone());
             }
-            snapshot.entity_hosts.insert(wt.id.clone(), host.clone());
+            snapshot
+                .client
+                .record_entity_host(wt.id.clone(), host.clone());
         }
         for session in self.configuration_sessions.values() {
             if let Some(existing) = snapshot
@@ -1145,11 +1147,9 @@ impl CommittedWrites {
             } else {
                 snapshot.chat_threads.push(thread.clone());
             }
-            if !stamp.host.is_empty() {
-                snapshot
-                    .entity_hosts
-                    .insert(thread.id.clone(), stamp.host.clone());
-            }
+            snapshot
+                .client
+                .record_entity_host(thread.id.clone(), stamp.host.clone());
         }
         for (tid, &seq) in &self.chat_read_cursors {
             if let Some(existing) = snapshot.chat_threads.iter_mut().find(|t| &t.id == tid)
@@ -1220,9 +1220,9 @@ impl CommittedWrites {
             } else {
                 snapshot.bots.push(bot.clone());
             }
-            if !host.is_empty() {
-                snapshot.entity_hosts.insert(bot.id.clone(), host.clone());
-            }
+            snapshot
+                .client
+                .record_entity_host(bot.id.clone(), host.clone());
         }
         if !self.deleted_bot_schedules.is_empty() {
             snapshot
@@ -1237,9 +1237,9 @@ impl CommittedWrites {
             } else {
                 snapshot.bot_schedules.push(sched.clone());
             }
-            if !host.is_empty() {
-                snapshot.entity_hosts.insert(sched.id.clone(), host.clone());
-            }
+            snapshot
+                .client
+                .record_entity_host(sched.id.clone(), host.clone());
         }
         for action in self.pending_actions.values() {
             if let Some(existing) = snapshot
@@ -1275,9 +1275,9 @@ impl CommittedWrites {
             } else {
                 snapshot.channel_accounts.push(acc.clone());
             }
-            if !host.is_empty() {
-                snapshot.entity_hosts.insert(acc.id.clone(), host.clone());
-            }
+            snapshot
+                .client
+                .record_entity_host(acc.id.clone(), host.clone());
         }
         if !self.deleted_channel_bindings.is_empty() {
             snapshot
@@ -1296,11 +1296,9 @@ impl CommittedWrites {
             } else {
                 snapshot.channel_bindings.push(binding.clone());
             }
-            if !host.is_empty() {
-                snapshot
-                    .entity_hosts
-                    .insert(binding.id.clone(), host.clone());
-            }
+            snapshot
+                .client
+                .record_entity_host(binding.id.clone(), host.clone());
         }
         for pairing in self.channel_pairings.values() {
             if let Some(existing) = snapshot
@@ -1360,8 +1358,8 @@ impl CommittedWrites {
                 snapshot.terminals.push(terminal.clone());
             }
             snapshot
-                .entity_hosts
-                .insert(terminal.id.clone(), host.clone());
+                .client
+                .record_entity_host(terminal.id.clone(), host.clone());
         }
         for (tid, (name, _)) in &self.terminal_renames {
             if let Some(existing) = snapshot.terminals.iter_mut().find(|t| &t.id == tid) {
@@ -1848,11 +1846,9 @@ fn push_synthesized_thread_summary<'a>(
         external_channel: None,
         created_at,
     });
-    if !host_to_record.is_empty() {
-        snapshot
-            .entity_hosts
-            .insert(thread_id.to_owned(), host_to_record);
-    }
+    snapshot
+        .client
+        .record_entity_host(thread_id.to_owned(), host_to_record);
     snapshot.chat_threads.last_mut()
 }
 

@@ -599,7 +599,7 @@ pub fn run(seed: u64) -> Result<u64> {
             merged.host_of(&local_gen_tid),
             merged.host_of(&remote_gen_tid),
         );
-        let merged_hosts: Vec<_> = merged.host_summaries.values().cloned().collect();
+        let merged_hosts: Vec<_> = merged.client.host_summaries.values().cloned().collect();
         let mut gen_by_host: std::collections::BTreeMap<String, Vec<String>> =
             std::collections::BTreeMap::new();
         for t in &merged.chat_threads {
