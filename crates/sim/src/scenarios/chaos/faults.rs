@@ -5,9 +5,9 @@
 //! [`ArchiveProjectState`]) so invalid boolean/option combinations are unrepresentable.
 
 use super::{
-    ChaosFault, ChaosFeature, ChaosOp, ChaosProfile, ChaosRunner, GH_REPO, RPC_READ_TIMEOUT_MS,
-    SECONDARY_CLIENT, TrackedCard, check_expected_chaos_err, host_is_connected, is_offline_queued,
-    server_key, strip_host_id,
+    ChaosActiveFaults, ChaosFault, ChaosFeature, ChaosOp, ChaosOpDomain, ChaosProfile, ChaosRunner,
+    GH_REPO, RPC_READ_TIMEOUT_MS, SECONDARY_CLIENT, TrackedCard, host_is_connected,
+    is_offline_queued, server_key, strip_host_id,
 };
 use crate::{
     fault_scope::FaultScope,
@@ -309,8 +309,7 @@ impl ChaosRunner<'_> {
                                 herdr.set_offline(true);
                                 // Trigger a real Herdr-dependent RPC over `MultiHostClient` so offline error fires.
                                 let r = if world.client_named(PRIMARY_CLIENT).is_some() {
-                                    check_expected_chaos_err(
-                                        "terminal.create(herdr_offline)",
+                                    self.check_chaos_err(
                                         world.client_call(
                                             "terminal.create",
                                             json!({
@@ -320,6 +319,12 @@ impl ChaosRunner<'_> {
                                             }),
                                             Some(&host_pid),
                                         ),
+                                        world,
+                                        "terminal.create(herdr_offline)",
+                                        ChaosOpDomain::Terminal,
+                                        Some(PRIMARY_CLIENT),
+                                        Some(&host),
+                                        ChaosActiveFaults::herdr(),
                                     )?
                                 } else {
                                     None
@@ -382,8 +387,7 @@ impl ChaosRunner<'_> {
                                 herdr.inject_next_run_fault(fault.clone());
                                 // Immediately launch a shell terminal over `MultiHostClient` so
                                 // `terminal.run` executes and consumes the armed RunFault!
-                                let res = check_expected_chaos_err(
-                                    "terminal.create(run_fault)",
+                                let res = self.check_chaos_err(
                                     world.client_call(
                                         "terminal.create",
                                         json!({
@@ -393,6 +397,12 @@ impl ChaosRunner<'_> {
                                         }),
                                         Some(&host_pid),
                                     ),
+                                    world,
+                                    "terminal.create(run_fault)",
+                                    ChaosOpDomain::Terminal,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&host),
+                                    ChaosActiveFaults::herdr(),
                                 )?;
                                 world.advance(Duration::from_millis(200))?;
                                 let terms_after = herdr.terminal_addresses().len();
@@ -499,8 +509,7 @@ impl ChaosRunner<'_> {
                                     let kills_before = herdr.killed_terminals().len();
                                     crate::trace::record_fault_armed("herdr.hang_kill");
                                     herdr.set_hang_kill(&addr, true);
-                                    let _ = check_expected_chaos_err(
-                                        "terminal.end(hang_kill)",
+                                    let _ = self.check_chaos_err(
                                         world.client_call(
                                             "terminal.end",
                                             json!({
@@ -509,6 +518,12 @@ impl ChaosRunner<'_> {
                                             }),
                                             Some(&pid),
                                         ),
+                                        world,
+                                        "terminal.end(hang_kill)",
+                                        ChaosOpDomain::Terminal,
+                                        Some(PRIMARY_CLIENT),
+                                        Some(&host),
+                                        ChaosActiveFaults::herdr(),
                                     )?;
                                     world.advance(Duration::from_millis(120))?;
                                     herdr.set_hang_kill(&addr, false);
@@ -780,9 +795,14 @@ impl ChaosRunner<'_> {
                                     },
                                 );
                                 let h = spawn_probe(world)?;
-                                check_expected_chaos_err(
-                                    "stream_fault.chunk",
+                                self.check_chaos_err(
                                     world.await_call(h, 60_000),
+                                    world,
+                                    "stream_fault.chunk",
+                                    ChaosOpDomain::StreamProbe,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&target),
+                                    ChaosActiveFaults::transport(),
                                 )?;
                                 world.stream_fault_policy().clear_for_host(&target);
                                 if crate::trace::coverage_hit_count("net.fault.read_chunk") > before
@@ -804,9 +824,14 @@ impl ChaosRunner<'_> {
                                     },
                                 );
                                 let h = spawn_probe(world)?;
-                                check_expected_chaos_err(
-                                    "stream_fault.write_rst",
+                                self.check_chaos_err(
                                     world.await_call(h, 15_000),
+                                    world,
+                                    "stream_fault.write_rst",
+                                    ChaosOpDomain::StreamProbe,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&target),
+                                    ChaosActiveFaults::transport(),
                                 )?;
                                 world.stream_fault_policy().clear_for_host(&target);
                                 if crate::trace::coverage_hit_count("net.fault.write_rst") > before
@@ -828,9 +853,14 @@ impl ChaosRunner<'_> {
                                     },
                                 );
                                 let h = spawn_probe(world)?;
-                                check_expected_chaos_err(
-                                    "stream_fault.read_rst",
+                                self.check_chaos_err(
                                     world.await_call(h, 15_000),
+                                    world,
+                                    "stream_fault.read_rst",
+                                    ChaosOpDomain::StreamProbe,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&target),
+                                    ChaosActiveFaults::transport(),
                                 )?;
                                 world.stream_fault_policy().clear_for_host(&target);
                                 if crate::trace::coverage_hit_count("net.fault.read_rst") > before {
@@ -851,9 +881,14 @@ impl ChaosRunner<'_> {
                                     },
                                 );
                                 let h = spawn_probe(world)?;
-                                check_expected_chaos_err(
-                                    "stream_fault.read_eof",
+                                self.check_chaos_err(
                                     world.await_call(h, 15_000),
+                                    world,
+                                    "stream_fault.read_eof",
+                                    ChaosOpDomain::StreamProbe,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&target),
+                                    ChaosActiveFaults::transport(),
                                 )?;
                                 world.stream_fault_policy().clear_for_host(&target);
                                 if crate::trace::coverage_hit_count("net.fault.read_eof") > before {
@@ -884,9 +919,14 @@ impl ChaosRunner<'_> {
                                 });
                                 world.advance(Duration::from_millis(240))?;
                                 world.stream_fault_policy().clear_for_host(&target);
-                                check_expected_chaos_err(
-                                    "stream_fault.stall_reads",
+                                self.check_chaos_err(
                                     world.await_call(h, 60_000),
+                                    world,
+                                    "stream_fault.stall_reads",
+                                    ChaosOpDomain::StreamProbe,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&target),
+                                    ChaosActiveFaults::transport(),
                                 )?;
                                 if crate::trace::coverage_hit_count("net.fault.read_blackhole")
                                     > before
@@ -915,9 +955,14 @@ impl ChaosRunner<'_> {
                                 });
                                 world.advance(Duration::from_millis(240))?;
                                 world.stream_fault_policy().clear_for_host(&target);
-                                check_expected_chaos_err(
-                                    "stream_fault.stall_writes",
+                                self.check_chaos_err(
                                     world.await_call(h, 60_000),
+                                    world,
+                                    "stream_fault.stall_writes",
+                                    ChaosOpDomain::StreamProbe,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&target),
+                                    ChaosActiveFaults::transport(),
                                 )?;
                                 if crate::trace::coverage_hit_count("net.fault.write_blackhole")
                                     > before
@@ -1053,9 +1098,14 @@ impl ChaosRunner<'_> {
                             ),
                         };
 
-                        let first_res = check_expected_chaos_err(
-                            "storage_fault.write",
+                        let first_res = self.check_chaos_err(
                             world.client_call(method, client_params.clone(), Some(&pid)),
+                            world,
+                            "storage_fault.write",
+                            ChaosOpDomain::StorageProbe,
+                            Some(PRIMARY_CLIENT),
+                            Some(&host),
+                            ChaosActiveFaults::storage(),
                         )?;
                         faults.clear();
 
@@ -1088,9 +1138,14 @@ impl ChaosRunner<'_> {
                                 );
                             }
                             if first_res.is_none() {
-                                let retry_res = check_expected_chaos_err(
-                                    "storage_fault.retry",
+                                let retry_res = self.check_chaos_err(
                                     world.client_call(method, client_params, Some(&pid)),
+                                    world,
+                                    "storage_fault.retry",
+                                    ChaosOpDomain::StorageProbe,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&host),
+                                    ChaosActiveFaults::default(),
                                 )?;
                                 if let Some(val) = retry_res {
                                     let acked = !is_offline_queued(&val);
@@ -1282,9 +1337,14 @@ impl ChaosRunner<'_> {
 
                         // Other active faults can still affect this host. The end-of-run
                         // natural gate checks recovery once all faults have been repaired.
-                        check_expected_chaos_err(
-                            "half_open_blackhole.probe",
+                        self.check_chaos_err(
                             world.await_call(h, 60_000),
+                            world,
+                            "half_open_blackhole.probe",
+                            ChaosOpDomain::StreamProbe,
+                            Some(PRIMARY_CLIENT),
+                            Some(&target),
+                            ChaosActiveFaults::transport(),
                         )?;
                         if blackhole_fired {
                             crate::trace::record_fault_fired("net.half_open_blackhole");
@@ -1310,8 +1370,7 @@ impl ChaosRunner<'_> {
                                 "chaos-bundle-{seed}-{tag}.canban.tar.zst"
                             ))?;
                             let path_str = path.to_string_lossy().into_owned();
-                            if let Some(exp) = check_expected_chaos_err(
-                                "project.export",
+                            if let Some(exp) = self.check_chaos_err(
                                 world.client_call(
                                     "project.export",
                                     json!({
@@ -1322,6 +1381,12 @@ impl ChaosRunner<'_> {
                                     }),
                                     Some(b_pid),
                                 ),
+                                world,
+                                "project.export",
+                                ChaosOpDomain::ProjectBundle,
+                                Some(PRIMARY_CLIENT),
+                                Some(&self.faults.bundle.src_host),
+                                ChaosActiveFaults::default(),
                             )? && exp["exported"].as_bool() == Some(true)
                                 && path.exists()
                             {
@@ -1345,8 +1410,7 @@ impl ChaosRunner<'_> {
                             {
                                 let imp_dir =
                                     world.project_dir(&format!("chaos-bundle-imp-{tag}"))?;
-                                if let Some(imp) = check_expected_chaos_err(
-                                    "project.import",
+                                if let Some(imp) = self.check_chaos_err(
                                     world.client_call(
                                         "project.import",
                                         json!({
@@ -1358,6 +1422,12 @@ impl ChaosRunner<'_> {
                                         }),
                                         None,
                                     ),
+                                    world,
+                                    "project.import",
+                                    ChaosOpDomain::ProjectBundle,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(dst_host),
+                                    ChaosActiveFaults::default(),
                                 )? && imp["imported"].as_bool() == Some(true)
                                 {
                                     self.faults.bundle.imported_hosts.insert(dst_host.clone());
@@ -1369,8 +1439,7 @@ impl ChaosRunner<'_> {
                                     "chaos-bundle-init-{seed}-{tag}.canban.tar.zst"
                                 ))?;
                                 let path_str = path.to_string_lossy().into_owned();
-                                if let Some(exp) = check_expected_chaos_err(
-                                    "project.export(auto)",
+                                if let Some(exp) = self.check_chaos_err(
                                     world.client_call(
                                         "project.export",
                                         json!({
@@ -1381,6 +1450,12 @@ impl ChaosRunner<'_> {
                                         }),
                                         Some(b_pid),
                                     ),
+                                    world,
+                                    "project.export(auto)",
+                                    ChaosOpDomain::ProjectBundle,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&self.faults.bundle.src_host),
+                                    ChaosActiveFaults::default(),
                                 )? && exp["exported"].as_bool() == Some(true)
                                 {
                                     self.faults.bundle.exported_path = Some(path_str);
@@ -1393,8 +1468,7 @@ impl ChaosRunner<'_> {
                             if let Some(ref b_path) = self.faults.bundle.exported_path {
                                 let dup_dir =
                                     world.project_dir(&format!("chaos-bundle-dup-{tag}"))?;
-                                let _ = check_expected_chaos_err(
-                                    "project.import(duplicate)",
+                                let _ = self.check_chaos_err(
                                     world.client_call(
                                         "project.import",
                                         json!({
@@ -1406,6 +1480,12 @@ impl ChaosRunner<'_> {
                                         }),
                                         None,
                                     ),
+                                    world,
+                                    "project.import(duplicate)",
+                                    ChaosOpDomain::ProjectBundle,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&self.faults.bundle.src_host),
+                                    ChaosActiveFaults::default(),
                                 )?;
                                 world.hit("chaos.bundle_ops");
                             }
@@ -1444,8 +1524,7 @@ impl ChaosRunner<'_> {
                                     FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB,
                                     FailpointAction::FailOnce(format!("chaos-fp1-{seed}-{tag}")),
                                 );
-                                let res = check_expected_chaos_err(
-                                    "fp1.terminal.create",
+                                let res = self.check_chaos_err(
                                     world.client_call(
                                         "terminal.create",
                                         json!({
@@ -1456,24 +1535,35 @@ impl ChaosRunner<'_> {
                                         }),
                                         Some(&pid),
                                     ),
+                                    world,
+                                    "fp1.terminal.create",
+                                    ChaosOpDomain::Terminal,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&host),
+                                    ChaosActiveFaults::failpoint(),
                                 )?;
                                 let fp1_fired = fp1.finish();
                                 if let Some(val) = res
                                     && !is_offline_queued(&val)
                                     && let Some(tid) = val["id"].as_str()
                                 {
-                                    let _ = check_expected_chaos_err(
-                                            "fp1.terminal.close",
-                                            world.client_call(
-                                                "terminal.close",
-                                                json!({
-                                                    "host_id": host,
-                                                    "terminal_id": tid,
-                                                    "request_key": format!("chaos-fp1-close-{seed}-{tag}"),
-                                                }),
-                                                Some(&pid),
-                                            ),
-                                        )?;
+                                    let _ = self.check_chaos_err(
+                                        world.client_call(
+                                            "terminal.close",
+                                            json!({
+                                                "host_id": host,
+                                                "terminal_id": tid,
+                                                "request_key": format!("chaos-fp1-close-{seed}-{tag}"),
+                                            }),
+                                            Some(&pid),
+                                        ),
+                                        world,
+                                        "fp1.terminal.close",
+                                        ChaosOpDomain::Terminal,
+                                        Some(PRIMARY_CLIENT),
+                                        Some(&host),
+                                        ChaosActiveFaults::default(),
+                                    )?;
                                 }
                                 if fp1_fired {
                                     world.hit("chaos.failpoint_herdr_terminal_run");
@@ -1555,8 +1645,7 @@ impl ChaosRunner<'_> {
                                             "chaos-fp2-{seed}-{tag}"
                                         )),
                                     );
-                                    let res = check_expected_chaos_err(
-                                        "fp2.comment.add",
+                                    let res = self.check_chaos_err(
                                         world.client_call(
                                             "comment.add",
                                             json!({
@@ -1568,6 +1657,12 @@ impl ChaosRunner<'_> {
                                             }),
                                             Some(&self.wf.wf_pid),
                                         ),
+                                        world,
+                                        "fp2.comment.add",
+                                        ChaosOpDomain::Comment,
+                                        Some(PRIMARY_CLIENT),
+                                        Some(&self.wf.wf_host),
+                                        ChaosActiveFaults::failpoint(),
                                     )?;
                                     let _ = world.wait_until(3_000, |_| Ok(fp2.fired()));
                                     let fp2_fired = fp2.finish();
@@ -1671,8 +1766,7 @@ impl ChaosRunner<'_> {
                                         &format!("feat(fp3): chaos pr {tag}"),
                                     ) {
                                         world.github.set_branch_head(gh_repo, &branch, &head);
-                                        if let Some(prev) = check_expected_chaos_err(
-                                            "fp3.review.preview",
+                                        if let Some(prev) = self.check_chaos_err(
                                             world.client_call(
                                                 "review.preview",
                                                 json!({
@@ -1681,6 +1775,12 @@ impl ChaosRunner<'_> {
                                                 }),
                                                 Some(&self.wf.wf_pid),
                                             ),
+                                            world,
+                                            "fp3.review.preview",
+                                            ChaosOpDomain::ReviewPr,
+                                            Some(PRIMARY_CLIENT),
+                                            Some(&self.wf.wf_host),
+                                            ChaosActiveFaults::default(),
                                         )? && prev["merge_allowed"] == true
                                             && let Some(token) = prev["token"].as_str()
                                             && let Some(fresh_rev) = world
@@ -1700,25 +1800,29 @@ impl ChaosRunner<'_> {
                                                     "chaos-fp3-{seed}-{tag}"
                                                 )),
                                             );
-                                            let pub_res = check_expected_chaos_err(
-                                                    "fp3.github.pr.publish",
-                                                    world.client_call(
-                                                        "github.pr.publish",
-                                                        json!({
-                                                            "host_id": self.wf.wf_host,
-                                                            "card_id": q_cid,
-                                                            "revision": fresh_rev,
-                                                            "token": token,
-                                                            "request_key": format!("chaos-fp3-pr-{seed}-{tag}"),
-                                                        }),
-                                                        Some(&self.wf.wf_pid),
-                                                    ),
-                                                )?;
+                                            let pub_res = self.check_chaos_err(
+                                                world.client_call(
+                                                    "github.pr.publish",
+                                                    json!({
+                                                        "host_id": self.wf.wf_host,
+                                                        "card_id": q_cid,
+                                                        "revision": fresh_rev,
+                                                        "token": token,
+                                                        "request_key": format!("chaos-fp3-pr-{seed}-{tag}"),
+                                                    }),
+                                                    Some(&self.wf.wf_pid),
+                                                ),
+                                                world,
+                                                "fp3.github.pr.publish",
+                                                ChaosOpDomain::ReviewPr,
+                                                Some(PRIMARY_CLIENT),
+                                                Some(&self.wf.wf_host),
+                                                ChaosActiveFaults::failpoint(),
+                                            )?;
                                             let fp3_fired = fp3.finish();
                                             if pub_res.is_some() {
                                                 self.wf.published_pr_branches.insert(branch);
-                                                let _ = check_expected_chaos_err(
-                                                    "fp3.github.pr.refresh",
+                                                let _ = self.check_chaos_err(
                                                     world.client_call(
                                                         "github.pr.refresh",
                                                         json!({
@@ -1727,6 +1831,12 @@ impl ChaosRunner<'_> {
                                                         }),
                                                         Some(&self.wf.wf_pid),
                                                     ),
+                                                    world,
+                                                    "fp3.github.pr.refresh",
+                                                    ChaosOpDomain::ReviewPr,
+                                                    Some(PRIMARY_CLIENT),
+                                                    Some(&self.wf.wf_host),
+                                                    ChaosActiveFaults::default(),
                                                 )?;
                                             }
                                             if fp3_fired {
@@ -1780,13 +1890,18 @@ impl ChaosRunner<'_> {
                                         )),
                                     );
                                     // [B-WORKER] Local @merger worker reports merge batch completion to its host AppServer.
-                                    let first = check_expected_chaos_err(
-                                        "fp4.batch.report",
+                                    let first = self.check_chaos_err(
                                         world.server_call(
                                             &self.wf.wf_host,
                                             "batch.report",
                                             params.clone(),
                                         ),
+                                        world,
+                                        "fp4.batch.report",
+                                        ChaosOpDomain::DeliveryWorktree,
+                                        None,
+                                        Some(&self.wf.wf_host),
+                                        ChaosActiveFaults::failpoint(),
                                     )?;
                                     let fp4_fired = fp4.finish();
                                     self.oracle.record_request_key_attempt(
@@ -1797,13 +1912,18 @@ impl ChaosRunner<'_> {
                                     );
                                     if first.is_none() {
                                         // [B-WORKER] Local @merger worker idempotent retry of batch.report.
-                                        let retry = check_expected_chaos_err(
-                                            "fp4.batch.report.retry",
+                                        let retry = self.check_chaos_err(
                                             world.server_call(
                                                 &self.wf.wf_host,
                                                 "batch.report",
                                                 params,
                                             ),
+                                            world,
+                                            "fp4.batch.report.retry",
+                                            ChaosOpDomain::DeliveryWorktree,
+                                            None,
+                                            Some(&self.wf.wf_host),
+                                            ChaosActiveFaults::default(),
                                         )?;
                                         self.oracle.record_request_key_attempt(
                                             &self.wf.wf_host,
@@ -1882,18 +2002,24 @@ impl ChaosRunner<'_> {
                                                 "chaos-fp5-{seed}-{tag}"
                                             )),
                                         );
-                                        let _ = check_expected_chaos_err(
-                                                "fp5.outbox.card.create",
-                                                world.client_call(
-                                                    "card.create",
-                                                    json!({
-                                                        "project_id": target_pid,
-                                                        "title": format!("Chaos FP5 Torn {tag}"),
-                                                        "request_key": format!("chaos-fp5-{seed}-{tag}"),
-                                                    }),
-                                                    Some(&target_pid),
-                                                ),
-                                            )?;
+                                        let _ = self.check_chaos_err(
+                                            world.client_call(
+                                                "card.create",
+                                                json!({
+                                                    "project_id": target_pid,
+                                                    "title": format!("Chaos FP5 Torn {tag}"),
+                                                    "request_key": format!("chaos-fp5-{seed}-{tag}"),
+                                                }),
+                                                Some(&target_pid),
+                                            ),
+                                            world,
+                                            "fp5.outbox.card.create",
+                                            ChaosOpDomain::Card,
+                                            Some(PRIMARY_CLIENT),
+                                            Some(&target),
+                                            ChaosActiveFaults::failpoint()
+                                                .union(ChaosActiveFaults::transport()),
+                                        )?;
                                         let fp5_fired = fp5.finish();
                                         // Bounce primary client to quarantine torn `.outbox.json`.
                                         self.oracle.reset_ui_shadow_client(PRIMARY_CLIENT);
@@ -1947,7 +2073,18 @@ impl ChaosRunner<'_> {
                 // [B-ADMIN] Server-side host revocation of paired desktop device.
                 let res =
                     world.server_call(&auth_host, "device.revoke", json!({ "device_id": dev_id }));
-                if check_expected_chaos_err("device.revoke", res)?.is_some() {
+                if self
+                    .check_chaos_err(
+                        res,
+                        world,
+                        "device.revoke",
+                        ChaosOpDomain::AuthAndWeb,
+                        None,
+                        Some(&auth_host),
+                        ChaosActiveFaults::auth(),
+                    )?
+                    .is_some()
+                {
                     self.faults.auth = AuthSessionState::Revoked {
                         host: auth_host.clone(),
                     };
@@ -1964,9 +2101,14 @@ impl ChaosRunner<'_> {
                         });
                     }
                     self.oracle.check_auth_failed_zero_dials(world)?;
-                    let _ = check_expected_chaos_err(
-                        "project.list(revoked)",
+                    let _ = self.check_chaos_err(
                         world.client_call("project.list", json!({ "host_id": auth_host }), None),
+                        world,
+                        "project.list(revoked)",
+                        ChaosOpDomain::ProjectBundle,
+                        Some(PRIMARY_CLIENT),
+                        Some(&auth_host),
+                        ChaosActiveFaults::auth(),
                     )?;
                     self.oracle.check_auth_failed_zero_dials(world)?;
                 } else {
@@ -1985,8 +2127,15 @@ impl ChaosRunner<'_> {
                 world.stream_fault_policy().clear_for_host(&auth_host);
                 let repair_res = pair_host_on_primary_client(world, &auth_host)
                     .map(|dev_id| json!({ "device_id": dev_id }));
-                if let Some(val) = check_expected_chaos_err("auth.re_pair", repair_res)?
-                    && let Some(new_dev_id) = val["device_id"].as_str()
+                if let Some(val) = self.check_chaos_err(
+                    repair_res,
+                    world,
+                    "auth.re_pair",
+                    ChaosOpDomain::AuthAndWeb,
+                    Some(PRIMARY_CLIENT),
+                    Some(&auth_host),
+                    ChaosActiveFaults::auth().union(ChaosActiveFaults::transport()),
+                )? && let Some(new_dev_id) = val["device_id"].as_str()
                 {
                     self.faults.auth = AuthSessionState::Paired {
                         host: auth_host,
@@ -2021,36 +2170,46 @@ impl ChaosRunner<'_> {
             ArchiveProjectState::Active(mut info) => {
                 let srv_name = server_key(&info.host);
                 if archive {
-                    let arch_ok = check_expected_chaos_err(
-                        "project.archive",
-                        world.client_call(
+                    let arch_ok = self
+                        .check_chaos_err(
+                            world.client_call(
+                                "project.archive",
+                                json!({ "project_id": info.qualified_pid }),
+                                Some(&info.qualified_pid),
+                            ),
+                            world,
                             "project.archive",
-                            json!({ "project_id": info.qualified_pid }),
-                            Some(&info.qualified_pid),
-                        ),
-                    )?
-                    .is_some();
+                            ChaosOpDomain::ProjectBundle,
+                            Some(PRIMARY_CLIENT),
+                            Some(&info.host),
+                            ChaosActiveFaults::default(),
+                        )?
+                        .is_some();
                     let gone_on_srv = world
                         .server(srv_name)
                         .and_then(|s| s.snapshot().ok())
                         .is_some_and(|snap| !snap.projects.iter().any(|p| p.id == info.raw_pid));
                     if arch_ok || gone_on_srv {
                         self.oracle.clear_committed_project(srv_name, &info.raw_pid);
-                        let _ = check_expected_chaos_err(
-                            "project.archived.list",
+                        let _ = self.check_chaos_err(
                             world.client_call(
                                 "project.archived.list",
                                 json!({ "host_id": info.host }),
                                 None,
                             ),
+                            world,
+                            "project.archived.list",
+                            ChaosOpDomain::ProjectBundle,
+                            Some(PRIMARY_CLIENT),
+                            Some(&info.host),
+                            ChaosActiveFaults::default(),
                         )?;
                         ArchiveProjectState::Archived(info)
                     } else {
                         ArchiveProjectState::Active(info)
                     }
                 } else {
-                    if let Some(res) = check_expected_chaos_err(
-                        "note.save",
+                    if let Some(res) = self.check_chaos_err(
                         world.client_call(
                             "note.save",
                             json!({
@@ -2060,6 +2219,12 @@ impl ChaosRunner<'_> {
                             }),
                             Some(&info.qualified_pid),
                         ),
+                        world,
+                        "note.save",
+                        ChaosOpDomain::ProjectBundle,
+                        Some(PRIMARY_CLIENT),
+                        Some(&info.host),
+                        ChaosActiveFaults::default(),
                     )? && let Some(nid) = res["id"].as_str()
                     {
                         let raw_nid = strip_host_id(nid);
@@ -2082,15 +2247,21 @@ impl ChaosRunner<'_> {
             }
             ArchiveProjectState::Archived(info) => {
                 let srv_name = server_key(&info.host);
-                let rest_ok = check_expected_chaos_err(
-                    "project.restore",
-                    world.client_call(
+                let rest_ok = self
+                    .check_chaos_err(
+                        world.client_call(
+                            "project.restore",
+                            json!({ "host_id": info.host, "project_id": info.raw_pid }),
+                            None,
+                        ),
+                        world,
                         "project.restore",
-                        json!({ "host_id": info.host, "project_id": info.raw_pid }),
-                        None,
-                    ),
-                )?
-                .is_some();
+                        ChaosOpDomain::ProjectBundle,
+                        Some(PRIMARY_CLIENT),
+                        Some(&info.host),
+                        ChaosActiveFaults::default(),
+                    )?
+                    .is_some();
                 let back_on_srv = world
                     .server(srv_name)
                     .and_then(|s| s.snapshot().ok())

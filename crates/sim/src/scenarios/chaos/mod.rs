@@ -51,133 +51,622 @@ pub(super) const WEB_CHAOS_THEMES: [&str; 6] = [
     "one-dark",
 ];
 
-pub(super) fn check_expected_chaos_err(op: &str, res: Result<Value>) -> Result<Option<Value>> {
-    match res {
-        Ok(val) => Ok(Some(val)),
-        Err(err) => {
-            let msg = format!("{err:#}").to_ascii_lowercase();
-            let expected = [
-                "offline",
-                "unavailable",
-                "connecting",
-                "reconnecting",
-                "partition",
-                "disconnected",
-                "not connected",
-                "connection",
-                "timed out",
-                "timeout",
-                "broken pipe",
-                "reset by peer",
-                "unexpected eof",
-                "closed",
-                "unreachable",
-                "not reachable",
-                "channel",
-                "auth_failed",
-                "revoked",
-                "unauthorized",
-                "re-authentication",
+/// Operation domain used to scope expected domain precondition/race errors in Chaos DST.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChaosOpDomain {
+    Card,
+    Comment,
+    Terminal,
+    Workflow,
+    DeliveryWorktree,
+    ReviewPr,
+    GitHubSync,
+    Schedule,
+    AgentSession,
+    Draft,
+    Subscription,
+    ProjectBundle,
+    EnvAndMisc,
+    AuthAndWeb,
+    StreamProbe,
+    StorageProbe,
+}
+
+/// Active operational fault conditions that plausibly explain operational errors for a call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ChaosActiveFaults {
+    pub(super) transport: bool,
+    pub(super) auth: bool,
+    pub(super) storage: bool,
+    pub(super) failpoint: bool,
+    pub(super) herdr: bool,
+    pub(super) github: bool,
+}
+
+impl ChaosActiveFaults {
+    pub(super) const fn transport() -> Self {
+        Self {
+            transport: true,
+            auth: false,
+            storage: false,
+            failpoint: false,
+            herdr: false,
+            github: false,
+        }
+    }
+
+    pub(super) const fn auth() -> Self {
+        Self {
+            transport: false,
+            auth: true,
+            storage: false,
+            failpoint: false,
+            herdr: false,
+            github: false,
+        }
+    }
+
+    pub(super) const fn storage() -> Self {
+        Self {
+            transport: false,
+            auth: false,
+            storage: true,
+            failpoint: false,
+            herdr: false,
+            github: false,
+        }
+    }
+
+    pub(super) const fn failpoint() -> Self {
+        Self {
+            transport: false,
+            auth: false,
+            storage: false,
+            failpoint: true,
+            herdr: false,
+            github: false,
+        }
+    }
+
+    pub(super) const fn herdr() -> Self {
+        Self {
+            transport: false,
+            auth: false,
+            storage: false,
+            failpoint: false,
+            herdr: true,
+            github: false,
+        }
+    }
+
+    pub(super) const fn github() -> Self {
+        Self {
+            transport: false,
+            auth: false,
+            storage: false,
+            failpoint: false,
+            herdr: false,
+            github: true,
+        }
+    }
+
+    pub(super) const fn union(self, other: Self) -> Self {
+        Self {
+            transport: self.transport || other.transport,
+            auth: self.auth || other.auth,
+            storage: self.storage || other.storage,
+            failpoint: self.failpoint || other.failpoint,
+            herdr: self.herdr || other.herdr,
+            github: self.github || other.github,
+        }
+    }
+}
+
+/// Structured classification result for an accepted Chaos DST error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ChaosErrClass {
+    OperationalTransport,
+    OperationalAuth,
+    OperationalStorage,
+    OperationalFailpoint,
+    OperationalHerdr,
+    OperationalGitHub,
+    DomainPrecondition,
+}
+
+impl ChaosErrClass {
+    pub(super) const fn coverage_key(self) -> &'static str {
+        match self {
+            Self::OperationalTransport => "chaos.err_classified.transport",
+            Self::OperationalAuth => "chaos.err_classified.auth",
+            Self::OperationalStorage => "chaos.err_classified.storage",
+            Self::OperationalFailpoint => "chaos.err_classified.failpoint",
+            Self::OperationalHerdr => "chaos.err_classified.herdr",
+            Self::OperationalGitHub => "chaos.err_classified.github",
+            Self::DomainPrecondition => "chaos.err_classified.domain",
+        }
+    }
+}
+
+/// Context for classifying a Chaos DST error against active faults and op-specific domain rules.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ChaosErrContext<'a> {
+    pub(super) op: &'a str,
+    pub(super) domain: ChaosOpDomain,
+    pub(super) faults: ChaosActiveFaults,
+}
+
+fn contains_any(msg: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| msg.contains(needle))
+}
+
+fn matches_failpoint_err(msg: &str) -> bool {
+    contains_any(
+        msg,
+        &[
+            "failpoint",
+            "outbox.mid_write_truncate",
+            "herdr.after_terminal_run_before_db_commit",
+            "herdr.after_send_before_db_commit",
+            "github.after_pr_write_before_db_commit",
+            "git.after_push_before_batch_finalize",
+        ],
+    )
+}
+
+fn matches_storage_err(msg: &str) -> bool {
+    contains_any(
+        msg,
+        &[
+            "sqlite_busy",
+            "database is locked",
+            "sqlite_ioerr",
+            "disk i/o error",
+        ],
+    )
+}
+
+fn matches_auth_err(msg: &str) -> bool {
+    contains_any(
+        msg,
+        &[
+            "auth_failed",
+            "revoked",
+            "unauthorized",
+            "re-authentication",
+            "401",
+        ],
+    )
+}
+
+fn matches_github_err(msg: &str) -> bool {
+    contains_any(
+        msg,
+        &[
+            "simulated github",
+            "github http 403",
+            "github http 409",
+            "github http 422",
+            "github http 429",
+            "github http 500",
+            "github http 503",
+            "http 403",
+            "http 409",
+            "http 422",
+            "http 429",
+            "http 500",
+            "http 503",
+            "rate limit",
+            "github api rate limit",
+        ],
+    )
+}
+
+fn matches_herdr_err(msg: &str) -> bool {
+    contains_any(
+        msg,
+        &[
+            "simulated herdr",
+            "herdr core is offline",
+            "herdr core went offline",
+            "herdr core is unavailable",
+            "original herdr core is unavailable",
+            "herdr terminal.get:",
+            "herdr terminal.read:",
+            "herdr terminal.send:",
+            "herdr terminal.kill:",
+            "herdr terminal.run:",
+            "herdr is offline",
+            "herdr offline",
+            "herdr unavailable",
+            "terminal has no core binding",
+            "terminal has no runtime binding",
+            "terminal has no card agent run",
+            "agent has no terminal",
+            "caller terminal",
+            "caller runtime",
+            "caller directory",
+            "simulated_pty_lost",
+            "terminal finished",
+            "not live",
+            "no live",
+            "live terminal",
+        ],
+    )
+}
+
+fn matches_transport_err(msg: &str) -> bool {
+    contains_any(
+        msg,
+        &[
+            "offline",
+            "unavailable",
+            "connecting",
+            "reconnecting",
+            "partition",
+            "disconnected",
+            "not connected",
+            "connection refused",
+            "connection reset",
+            "connection closed",
+            "connection aborted",
+            "connection lost",
+            "connection error",
+            "timed out",
+            "timeout",
+            "broken pipe",
+            "reset by peer",
+            "unexpected eof",
+            "early eof",
+            "unreachable",
+            "not reachable",
+            "transport closed",
+            "connection is closed",
+            "closed multiplexed rpc stream",
+            "requires a connection to the remote host",
+            "stream closed",
+            "channel closed",
+            "socket closed",
+            "peer closed",
+            "yamux",
+            "cursor_stale",
+        ],
+    )
+}
+
+fn matches_domain_err(domain: ChaosOpDomain, msg: &str) -> bool {
+    match domain {
+        ChaosOpDomain::Card => contains_any(
+            msg,
+            &[
                 "revision",
                 "stale",
                 "conflict",
-                "draft_conflict",
-                "sqlite_busy",
-                "database is locked",
-                "sqlite_ioerr",
-                "disk i/o error",
-                "failpoint",
-                "outbox.mid_write_truncate",
-                "herdr.after_terminal_run_before_db_commit",
-                "herdr.after_send_before_db_commit",
-                "github.after_pr_write_before_db_commit",
-                "git.after_push_before_batch_finalize",
-                "archived",
-                "removed",
+                "archived or removed",
+                "is archived",
                 "restore the card before",
                 "restore the task before",
-                "review_already_running",
-                "review_concurrency_limit",
-                "review_blocked_task_active",
-                "terminal has no core binding",
-                "terminal has no runtime binding",
-                "terminal has no card agent run",
-                "agent has no terminal",
-                "original herdr core is unavailable",
-                "caller terminal",
-                "caller runtime",
-                "caller directory",
-                "already adopted",
-                "not live",
-                "provider conversation changed",
+                "resolved cards do not",
+                "resolved cards cannot",
+                "cannot be reopened",
+                "drop target changed",
+                "placed before itself",
+                "unknown card",
+                "card not found",
+                "unknown project",
+                "project not found",
+                "already archived",
+                "already resolved",
+                "not resolved",
+            ],
+        ),
+        ChaosOpDomain::Comment => contains_any(
+            msg,
+            &[
+                "revision",
+                "stale",
+                "conflict",
+                "archived or removed",
+                "is archived",
+                "restore the card before",
+                "restore the task before",
+                "unknown card",
+                "card not found",
+                "unknown project",
+                "project not found",
                 "already replied",
                 "end the previous agent",
-                "not retryable",
-                "not found",
-                "unknown card",
+                "already has an active",
+            ],
+        ),
+        ChaosOpDomain::Terminal => contains_any(
+            msg,
+            &[
                 "unknown terminal",
-                "unknown workflow",
+                "terminal not found",
                 "unknown project",
+                "project not found",
+                "project is archived",
+                "already ended",
+                "already stopped",
+                "already closed",
+                "terminal finished",
+            ],
+        ),
+        ChaosOpDomain::Workflow => contains_any(
+            msg,
+            &[
+                "unknown workflow",
+                "resolved cards do not",
+                "unknown card",
+                "card not found",
+                "unknown terminal",
+                "terminal not found",
+                "unknown project",
+                "project not found",
                 "already active",
                 "already has an active",
                 "already running",
                 "already completed",
                 "already stopped",
                 "already ended",
-                "already exists",
-                "already merged",
+                "not active",
+                "not waiting",
+                "workflow run is not",
+                "revision",
+                "stale",
+                "conflict",
+                "archived or removed",
+                "is archived",
+                "restore the card before",
+                "restore the task before",
                 "resolve the existing human decision",
                 "human review must be approved",
                 "resolve the existing pr delivery",
-                "resolved cards do not",
-                "resolved cards cannot",
-                "cannot be reopened",
-                "drop target changed",
-                "placed before itself",
+                "end the previous agent",
+                "terminal finished",
+            ],
+        ),
+        ChaosOpDomain::DeliveryWorktree => contains_any(
+            msg,
+            &[
+                "batch is not",
+                "batch test command",
+                "already completed",
+                "already merged",
+                "already exists",
+                "no worktree",
+                "worktree not found",
+                "unknown worktree",
+                "worktree already exists",
+                "worktree is dirty",
+                "cherry-pick",
+                "unresolved",
+                "merge conflict",
+                "nothing to merge",
+                "no commits",
+                "unknown project",
+                "project not found",
+            ],
+        ),
+        ChaosOpDomain::ReviewPr => contains_any(
+            msg,
+            &[
+                "review_already_running",
+                "review_concurrency_limit",
+                "review_blocked_task_active",
                 "review is stale",
                 "merge unavailable",
                 "no commits",
                 "nothing to merge",
                 "no worktree",
-                "worktree",
-                "pull request",
-                "not linked",
+                "worktree not found",
                 "has no branch",
+                "not linked",
+                "already merged",
+                "already exists",
+                "already has an active",
+                "already running",
+                "resolve the existing human decision",
+                "human review must be approved",
+                "resolve the existing pr delivery",
+                "archived or removed",
+                "is archived",
+                "restore the card before",
+                "restore the task before",
+                "revision",
+                "stale",
+                "conflict",
+                "unknown card",
+                "card not found",
+                "pull request already exists",
+                "no pull request",
+                "pull request is not",
+                "pull request is already",
+                "not mergeable",
+                "live terminal",
+                "end the previous agent",
+            ],
+        ),
+        ChaosOpDomain::GitHubSync => contains_any(
+            msg,
+            &[
+                "unknown project",
+                "project not found",
+                "project is archived",
+                "not linked",
+                "paused",
+                "already syncing",
+            ],
+        ),
+        ChaosOpDomain::Schedule => contains_any(
+            msg,
+            &[
+                "schedule is disabled",
+                "unknown schedule",
+                "schedule not found",
+                "unknown workflow",
+                "unknown project",
+                "project not found",
+                "already running",
+                "already active",
+            ],
+        ),
+        ChaosOpDomain::AgentSession => contains_any(
+            msg,
+            &[
+                "already active",
+                "already has an active",
+                "already running",
+                "already adopted",
+                "end the previous agent",
+                "provider conversation changed",
+                "archived or removed",
+                "is archived",
+                "restore the card before",
+                "restore the task before",
+                "unknown card",
+                "card not found",
+            ],
+        ),
+        ChaosOpDomain::Draft => contains_any(
+            msg,
+            &[
+                "draft_conflict",
+                "revision",
+                "stale",
+                "conflict",
+                "unknown project",
+                "project not found",
+            ],
+        ),
+        ChaosOpDomain::Subscription => contains_any(
+            msg,
+            &[
                 "only failed deliveries can be retried",
                 "only pending",
-                "not waiting",
-                "not active",
-                "workflow run is not",
-                "batch is not",
-                "batch test command",
-                "live terminal",
-                "unresolved",
-                "cherry-pick",
-                "schedule is disabled",
-                "terminal finished",
-                "finished",
-                "rate limit",
-                "403",
-                "409",
-                "422",
-                "429",
-                "500",
-                "503",
-                "simulated github",
-                "simulated herdr",
-                "herdr",
-                "no live",
-                "cursor_stale",
-            ]
-            .iter()
-            .any(|needle| msg.contains(needle));
-            if expected {
+                "not retryable",
+                "unknown subscription",
+                "subscription not found",
+                "delivery not found",
+                "unknown card",
+                "card not found",
+                "archived or removed",
+                "already acked",
+            ],
+        ),
+        ChaosOpDomain::ProjectBundle => contains_any(
+            msg,
+            &[
+                "already exists",
+                "already archived",
+                "not archived",
+                "project is archived",
+                "unknown project",
+                "project not found",
+                "duplicate",
+            ],
+        ),
+        ChaosOpDomain::EnvAndMisc => contains_any(msg, &["unknown project", "project not found"]),
+        ChaosOpDomain::AuthAndWeb => contains_any(
+            msg,
+            &[
+                "unknown device",
+                "device not found",
+                "unknown session",
+                "session not found",
+                "already revoked",
+                "not found",
+            ],
+        ),
+        ChaosOpDomain::StreamProbe => contains_any(
+            msg,
+            &[
+                "archived or removed",
+                "is archived",
+                "unknown card",
+                "card not found",
+                "unknown project",
+                "project not found",
+            ],
+        ),
+        ChaosOpDomain::StorageProbe => contains_any(
+            msg,
+            &[
+                "draft_conflict",
+                "revision",
+                "stale",
+                "conflict",
+                "archived or removed",
+                "is archived",
+                "unknown card",
+                "card not found",
+                "unknown project",
+                "project not found",
+            ],
+        ),
+    }
+}
+
+pub(super) fn classify_chaos_err(ctx: &ChaosErrContext<'_>, msg: &str) -> Option<ChaosErrClass> {
+    if ctx.faults.failpoint && matches_failpoint_err(msg) {
+        return Some(ChaosErrClass::OperationalFailpoint);
+    }
+    if ctx.faults.storage && matches_storage_err(msg) {
+        return Some(ChaosErrClass::OperationalStorage);
+    }
+    if ctx.faults.auth && matches_auth_err(msg) {
+        return Some(ChaosErrClass::OperationalAuth);
+    }
+    if ctx.faults.github && matches_github_err(msg) {
+        return Some(ChaosErrClass::OperationalGitHub);
+    }
+    if ctx.faults.herdr && matches_herdr_err(msg) {
+        return Some(ChaosErrClass::OperationalHerdr);
+    }
+    if ctx.faults.transport && matches_transport_err(msg) {
+        return Some(ChaosErrClass::OperationalTransport);
+    }
+    if matches_domain_err(ctx.domain, msg) {
+        return Some(ChaosErrClass::DomainPrecondition);
+    }
+    None
+}
+
+pub(super) fn check_expected_chaos_err_ctx(
+    world: Option<&SimWorld>,
+    ctx: &ChaosErrContext<'_>,
+    res: Result<Value>,
+) -> Result<Option<Value>> {
+    match res {
+        Ok(val) => Ok(Some(val)),
+        Err(err) => {
+            let msg = format!("{err:#}").to_ascii_lowercase();
+            if let Some(class) = classify_chaos_err(ctx, &msg) {
+                if let Some(w) = world {
+                    w.hit(class.coverage_key());
+                }
                 Ok(None)
             } else {
-                bail!("Unexpected non-operational error during chaos op `{op}`: {err:#}");
+                bail!(
+                    "Unexpected non-operational error during chaos op `{}` (domain={:?}, active_faults={:?}): {err:#}",
+                    ctx.op,
+                    ctx.domain,
+                    ctx.faults
+                );
             }
         }
     }
+}
+
+/// Compatibility wrapper used by `web_client` (`web.pair.create` / `web.session.revoke`).
+pub(super) fn check_expected_chaos_err(op: &str, res: Result<Value>) -> Result<Option<Value>> {
+    let ctx = ChaosErrContext {
+        op,
+        domain: ChaosOpDomain::AuthAndWeb,
+        faults: ChaosActiveFaults::transport().union(ChaosActiveFaults::auth()),
+    };
+    check_expected_chaos_err_ctx(None, &ctx, res)
 }
 
 /// Run the randomized Chaos DST scenario for `(seed, ops)`.
@@ -344,6 +833,117 @@ impl<'a> ChaosRunner<'a> {
         })
     }
 
+    pub(super) fn active_faults_for(
+        &self,
+        world: &SimWorld,
+        client_id: Option<&str>,
+        target_host: Option<&str>,
+        domain: ChaosOpDomain,
+        extra: ChaosActiveFaults,
+    ) -> ChaosActiveFaults {
+        let stream_fault_on = |h: &str| {
+            world.stream_fault_policy().effective_config(Some(h))
+                != crate::net::StreamFaultConfig::default()
+        };
+        // Profiles that arm connectivity-affecting injectors can leave transient reconnect
+        // windows after repair, so transport-class errors stay plausible for those profiles.
+        let connectivity_profile = [
+            ChaosFault::Partitions,
+            ChaosFault::Crashes,
+            ChaosFault::ClientBounce,
+            ChaosFault::Stream,
+            ChaosFault::HalfOpenBlackhole,
+            ChaosFault::Auth,
+            ChaosFault::DualWriteFailpoints,
+        ]
+        .into_iter()
+        .any(|f| self.profile.has_fault(f));
+        let transport = extra.transport
+            || connectivity_profile
+            || match (client_id, target_host) {
+                (Some(cid), Some(host)) => {
+                    world.client_named(cid).is_none()
+                        || world.server(server_key(host)).is_none()
+                        || !host_is_connected(world, cid, host)
+                        || (host != "local"
+                            && (self.faults.partitioned_remotes.contains(host)
+                                || world.link_has_active_net_fault(cid, server_key(host))
+                                || self.profile.base_fail_rate > 0.0
+                                || stream_fault_on(host)))
+                }
+                (Some(cid), None) => {
+                    world.client_named(cid).is_none()
+                        || !self.faults.partitioned_remotes.is_empty()
+                        || self.profile.base_fail_rate > 0.0
+                        || self.core.all_hosts.iter().any(|h| {
+                            world.server(server_key(h)).is_none()
+                                || !host_is_connected(world, cid, h)
+                                || world.link_has_active_net_fault(cid, server_key(h))
+                                || stream_fault_on(h)
+                        })
+                }
+                (None, Some(host)) => world.server(server_key(host)).is_none(),
+                (None, None) => false,
+            };
+
+        let auth = extra.auth
+            || match target_host {
+                Some(host) => self.faults.auth.is_host_revoked(host),
+                None => self.faults.auth.is_revoked(),
+            };
+
+        let herdr = extra.herdr
+            || match target_host {
+                Some(host) => self.faults.offline_herdr_hosts.contains(host),
+                None => !self.faults.offline_herdr_hosts.is_empty(),
+            }
+            || (matches!(
+                domain,
+                ChaosOpDomain::Terminal
+                    | ChaosOpDomain::Workflow
+                    | ChaosOpDomain::ReviewPr
+                    | ChaosOpDomain::AgentSession
+                    | ChaosOpDomain::Comment
+            ) && self.profile.has_fault(ChaosFault::Herdr));
+
+        let github = extra.github
+            || (matches!(domain, ChaosOpDomain::GitHubSync | ChaosOpDomain::ReviewPr)
+                && (self.profile.has_fault(ChaosFault::GitHub)
+                    || world
+                        .server(server_key(&self.wf.gh_host))
+                        .is_some_and(|s| s.github_rate_limit_blocked_until(s.now_ms()).is_some())));
+
+        ChaosActiveFaults {
+            transport,
+            auth,
+            storage: extra.storage,
+            failpoint: extra.failpoint,
+            herdr,
+            github,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_chaos_err(
+        &self,
+        res: Result<Value>,
+        world: &SimWorld,
+        op: &str,
+        domain: ChaosOpDomain,
+        client_id: Option<&str>,
+        target_host: Option<&str>,
+        extra: ChaosActiveFaults,
+    ) -> Result<Option<Value>> {
+        match res {
+            Ok(val) => Ok(Some(val)),
+            Err(err) => {
+                let faults = self.active_faults_for(world, client_id, target_host, domain, extra);
+                let ctx = ChaosErrContext { op, domain, faults };
+                check_expected_chaos_err_ctx(Some(world), &ctx, Err(err))
+            }
+        }
+    }
+
     fn dispatch_op(&mut self, world: &mut SimWorld, step_idx: usize, op: &ChaosOp) -> Result<()> {
         match op {
             ChaosOp::HerdrFault { .. }
@@ -388,8 +988,7 @@ impl<'a> ChaosRunner<'a> {
                     &self.core.host_projects[*host_idx % self.core.host_projects.len()];
                 let rkey = format!("chaos-card-{seed}-{tag}");
                 let card_title = format!("Chaos Card #{tag}");
-                if let Some(res) = check_expected_chaos_err(
-                    "card.create",
+                if let Some(res) = self.check_chaos_err(
                     world.client_call(
                         "card.create",
                         canban_ui::with_ui_projection(
@@ -403,6 +1002,12 @@ impl<'a> ChaosRunner<'a> {
                         ),
                         Some(pid),
                     ),
+                    world,
+                    "card.create",
+                    ChaosOpDomain::Card,
+                    Some(PRIMARY_CLIENT),
+                    Some(host.as_str()),
+                    ChaosActiveFaults::default(),
                 )? && let Some(cid) = res["id"].as_str()
                 {
                     let srv_name = server_key(host);
@@ -458,8 +1063,7 @@ impl<'a> ChaosRunner<'a> {
                     *card_pick,
                 ) {
                     let rev = lookup_card_rev(world, &cid);
-                    if let Some(res) = check_expected_chaos_err(
-                        "card.update",
+                    if let Some(res) = self.check_chaos_err(
                         world.client_call(
                             "card.update",
                             canban_ui::with_ui_projection(
@@ -473,6 +1077,12 @@ impl<'a> ChaosRunner<'a> {
                             ),
                             Some(&pid),
                         ),
+                        world,
+                        "card.update",
+                        ChaosOpDomain::Card,
+                        Some(PRIMARY_CLIENT),
+                        Some(&host),
+                        ChaosActiveFaults::default(),
                     )? && !is_offline_queued(&res)
                     {
                         self.oracle
@@ -557,13 +1167,18 @@ impl<'a> ChaosRunner<'a> {
                         && stream_cfg.extra_read_latency_ms == 0
                         && stream_cfg.extra_write_latency_ms == 0;
                     let t0_move = world.now_ms();
-                    if let Some(res) = check_expected_chaos_err(
-                        "card.move",
+                    if let Some(res) = self.check_chaos_err(
                         world.client_call(
                             "card.move",
                             canban_ui::with_ui_projection("card.move", params),
                             Some(&pid),
                         ),
+                        world,
+                        "card.move",
+                        ChaosOpDomain::Card,
+                        Some(PRIMARY_CLIENT),
+                        Some(&host),
+                        ChaosActiveFaults::default(),
                     )? && !is_offline_queued(&res)
                     {
                         if host_healthy_for_latency {
@@ -631,8 +1246,7 @@ impl<'a> ChaosRunner<'a> {
                                 && stream_cfg.extra_read_latency_ms == 0
                                 && stream_cfg.extra_write_latency_ms == 0;
                         let t0_arch = world.now_ms();
-                        let archive_res = check_expected_chaos_err(
-                            "card.archive",
+                        let archive_res = self.check_chaos_err(
                             world.client_call(
                                 "card.archive",
                                 canban_ui::with_ui_projection(
@@ -641,6 +1255,12 @@ impl<'a> ChaosRunner<'a> {
                                 ),
                                 Some(&pid),
                             ),
+                            world,
+                            "card.archive",
+                            ChaosOpDomain::Card,
+                            Some(PRIMARY_CLIENT),
+                            Some(&host),
+                            ChaosActiveFaults::default(),
                         )?;
                         if let Some(ref res) = archive_res
                             && !is_offline_queued(res)
@@ -701,13 +1321,18 @@ impl<'a> ChaosRunner<'a> {
                             (b.clone(), json!({ "card_id": cid, "body": b }))
                         }
                     };
-                    if let Some(res) = check_expected_chaos_err(
-                        "comment.add",
+                    if let Some(res) = self.check_chaos_err(
                         world.client_call(
                             "comment.add",
                             canban_ui::with_ui_projection("comment.add", params),
                             Some(&pid),
                         ),
+                        world,
+                        "comment.add",
+                        ChaosOpDomain::Comment,
+                        Some(PRIMARY_CLIENT),
+                        Some(&host),
+                        ChaosActiveFaults::default(),
                     )? {
                         if !is_offline_queued(&res) {
                             self.oracle.record_ui_write_receipt(
@@ -738,27 +1363,31 @@ impl<'a> ChaosRunner<'a> {
                 }
             }
             ChaosOp::ListCards { host_idx } => {
-                let (_host, pid) =
+                let (host, pid) =
                     &self.core.host_projects[*host_idx % self.core.host_projects.len()];
-                let _ = check_expected_chaos_err(
-                    "card.list",
+                let _ = self.check_chaos_err(
                     world.client_call(
                         "card.list",
                         json!({ "project_id": pid, "limit": 5 }),
                         Some(pid),
                     ),
+                    world,
+                    "card.list",
+                    ChaosOpDomain::Card,
+                    Some(PRIMARY_CLIENT),
+                    Some(host.as_str()),
+                    ChaosActiveFaults::default(),
                 )?;
                 world.hit("chaos.card_list");
             }
             ChaosOp::ReadTimeline { card_pick } => {
-                if let Some((_host, pid, cid)) = pick_active_card(
+                if let Some((host, pid, cid)) = pick_active_card(
                     world,
                     PRIMARY_CLIENT,
                     &self.core.cards,
                     &self.core.archived_cards,
                     *card_pick,
-                ) && let Some(val) = check_expected_chaos_err(
-                    "timeline.list",
+                ) && let Some(val) = self.check_chaos_err(
                     world.client_call(
                         "timeline.list",
                         canban_ui::with_ui_projection(
@@ -767,6 +1396,12 @@ impl<'a> ChaosRunner<'a> {
                         ),
                         Some(&pid),
                     ),
+                    world,
+                    "timeline.list",
+                    ChaosOpDomain::Card,
+                    Some(PRIMARY_CLIENT),
+                    Some(&host),
+                    ChaosActiveFaults::default(),
                 )? {
                     let parsed = canban_ui::presenter::parse_timeline_page(&val);
                     let mut tl_state = canban_ui::presenter::CardTimelineState::default();
@@ -811,7 +1446,15 @@ impl<'a> ChaosRunner<'a> {
                             InvariantOracle::assert_card_complete_and_readable(world, &cid, &pid)
                                 .map(|_| Value::Null);
                         if self.faults.auth.is_host_revoked(&host) {
-                            let _ = check_expected_chaos_err("open_card(revoked)", res)?;
+                            let _ = self.check_chaos_err(
+                                res,
+                                world,
+                                "open_card(revoked)",
+                                ChaosOpDomain::Card,
+                                Some(PRIMARY_CLIENT),
+                                Some(&host),
+                                ChaosActiveFaults::auth(),
+                            )?;
                         } else {
                             let _ = res?;
                         }
@@ -821,13 +1464,18 @@ impl<'a> ChaosRunner<'a> {
             ChaosOp::CreateShellTerminal { host_idx, tag } => {
                 let (host, pid) =
                     &self.core.host_projects[*host_idx % self.core.host_projects.len()];
-                if let Some(res) = check_expected_chaos_err(
-                    "terminal.create",
+                if let Some(res) = self.check_chaos_err(
                     world.client_call(
                         "terminal.create",
                         json!({ "project_id": pid, "name": format!("Chaos Shell {tag}") }),
                         Some(pid),
                     ),
+                    world,
+                    "terminal.create",
+                    ChaosOpDomain::Terminal,
+                    Some(PRIMARY_CLIENT),
+                    Some(host.as_str()),
+                    ChaosActiveFaults::default(),
                 )? && let Some(tid) = res["id"].as_str()
                 {
                     if !is_offline_queued(&res) {
@@ -861,7 +1509,7 @@ impl<'a> ChaosRunner<'a> {
             ChaosOp::EndShellTerminal { term_pick } => {
                 if !self.core.shell_terms.is_empty() {
                     let idx = *term_pick % self.core.shell_terms.len();
-                    let (_host, pid, tid) = self.core.shell_terms.remove(idx);
+                    let (host, pid, tid) = self.core.shell_terms.remove(idx);
                     let snap = world.client_merged_snapshot()?;
                     let rows = canban_ui::terminals::entries(&snap);
                     if rows.iter().any(|e| e.saved.id == tid) {
@@ -872,13 +1520,18 @@ impl<'a> ChaosRunner<'a> {
                             &tid,
                         )?;
                     }
-                    let _ = check_expected_chaos_err(
-                        "terminal.end",
+                    let _ = self.check_chaos_err(
                         world.client_call(
                             "terminal.end",
                             json!({ "terminal_id": tid }),
                             Some(&pid),
                         ),
+                        world,
+                        "terminal.end",
+                        ChaosOpDomain::Terminal,
+                        Some(PRIMARY_CLIENT),
+                        Some(&host),
+                        ChaosActiveFaults::default(),
                     )?;
                 }
             }
@@ -904,8 +1557,7 @@ impl<'a> ChaosRunner<'a> {
                     let expected_plain = EnvEntryMeta::Plain {
                         value: format!("val-{tag}"),
                     };
-                    if let Some(res) = check_expected_chaos_err(
-                        "env.save",
+                    if let Some(res) = self.check_chaos_err(
                         world.client_call(
                             "env.save",
                             json!({
@@ -915,6 +1567,12 @@ impl<'a> ChaosRunner<'a> {
                             }),
                             None,
                         ),
+                        world,
+                        "env.save",
+                        ChaosOpDomain::EnvAndMisc,
+                        Some(PRIMARY_CLIENT),
+                        Some("local"),
+                        ChaosActiveFaults::default(),
                     )? {
                         if !is_offline_queued(&res) {
                             self.oracle.record_ui_write_receipt(
@@ -938,15 +1596,20 @@ impl<'a> ChaosRunner<'a> {
                             );
                         }
                     }
-                    let _ = check_expected_chaos_err(
-                        "env.sync",
+                    let _ = self.check_chaos_err(
                         world.client_sync_global_env_now().map(|()| Value::Null),
+                        world,
+                        "env.sync",
+                        ChaosOpDomain::EnvAndMisc,
+                        Some(PRIMARY_CLIENT),
+                        None,
+                        ChaosActiveFaults::default(),
                     )?;
                     world.hit("chaos.env_save");
                 }
             }
             ChaosOp::ViewerPresence { card_pick, attach } => {
-                if let Some((_host, pid, cid)) = pick_active_card(
+                if let Some((host, pid, cid)) = pick_active_card(
                     world,
                     PRIMARY_CLIENT,
                     &self.core.cards,
@@ -966,17 +1629,27 @@ impl<'a> ChaosRunner<'a> {
                             "terminal_id": null,
                         })
                     };
-                    let _ = check_expected_chaos_err(
-                        "viewer.presence",
+                    let _ = self.check_chaos_err(
                         world.client_call("viewer.presence", payload, Some(&pid)),
+                        world,
+                        "viewer.presence",
+                        ChaosOpDomain::Card,
+                        Some(PRIMARY_CLIENT),
+                        Some(&host),
+                        ChaosActiveFaults::default(),
                     )?;
                     world.hit("chaos.viewer_presence");
                 }
             }
             ChaosOp::NotificationsReadAll => {
-                let _ = check_expected_chaos_err(
-                    "notifications.read_all",
+                let _ = self.check_chaos_err(
                     world.client_call("notifications.read_all", json!({}), None),
+                    world,
+                    "notifications.read_all",
+                    ChaosOpDomain::EnvAndMisc,
+                    Some(PRIMARY_CLIENT),
+                    None,
+                    ChaosActiveFaults::default(),
                 )?;
             }
             ChaosOp::MultiClientRace {
@@ -1039,13 +1712,23 @@ impl<'a> ChaosRunner<'a> {
                                 Some(&target_pid),
                             )?;
                             world.advance(Duration::from_millis(20))?;
-                            let r1 = check_expected_chaos_err(
-                                "race.c1.card.create",
+                            let r1 = self.check_chaos_err(
                                 world.await_call(h1, 60_000),
+                                world,
+                                "race.c1.card.create",
+                                ChaosOpDomain::Card,
+                                Some(PRIMARY_CLIENT),
+                                Some(&target_host),
+                                ChaosActiveFaults::default(),
                             )?;
-                            let r2 = check_expected_chaos_err(
-                                "race.c2.card.create",
+                            let r2 = self.check_chaos_err(
                                 world.await_call(h2, 60_000),
+                                world,
+                                "race.c2.card.create",
+                                ChaosOpDomain::Card,
+                                Some(SECONDARY_CLIENT),
+                                Some(&target_host),
+                                ChaosActiveFaults::default(),
                             )?;
                             for (creator, res_opt) in [(PRIMARY_CLIENT, r1), (SECONDARY_CLIENT, r2)]
                             {
@@ -1129,9 +1812,14 @@ impl<'a> ChaosRunner<'a> {
                                 Some(&pid),
                             )?;
                             world.advance(Duration::from_millis(20))?;
-                            if let Some(res1) = check_expected_chaos_err(
-                                "race.c1.card.update",
+                            if let Some(res1) = self.check_chaos_err(
                                 world.await_call(h1, 60_000),
+                                world,
+                                "race.c1.card.update",
+                                ChaosOpDomain::Card,
+                                Some(PRIMARY_CLIENT),
+                                Some(&host),
+                                ChaosActiveFaults::default(),
                             )? && !is_offline_queued(&res1)
                             {
                                 self.oracle
@@ -1143,9 +1831,14 @@ impl<'a> ChaosRunner<'a> {
                                     &res1,
                                 );
                             }
-                            if let Some(res2) = check_expected_chaos_err(
-                                "race.c2.card.update",
+                            if let Some(res2) = self.check_chaos_err(
                                 world.await_call(h2, 60_000),
+                                world,
+                                "race.c2.card.update",
+                                ChaosOpDomain::Card,
+                                Some(SECONDARY_CLIENT),
+                                Some(&host),
+                                ChaosActiveFaults::default(),
                             )? && !is_offline_queued(&res2)
                             {
                                 self.oracle.observe_write_receipt(
@@ -1188,9 +1881,14 @@ impl<'a> ChaosRunner<'a> {
                                 Some(&pid),
                             )?;
                             world.advance(Duration::from_millis(20))?;
-                            if let Some(res1) = check_expected_chaos_err(
-                                "race.c1.card.move",
+                            if let Some(res1) = self.check_chaos_err(
                                 world.await_call(h1, 60_000),
+                                world,
+                                "race.c1.card.move",
+                                ChaosOpDomain::Card,
+                                Some(PRIMARY_CLIENT),
+                                Some(&host),
+                                ChaosActiveFaults::default(),
                             )? && !is_offline_queued(&res1)
                             {
                                 self.oracle
@@ -1202,9 +1900,14 @@ impl<'a> ChaosRunner<'a> {
                                     &res1,
                                 );
                             }
-                            if let Some(res2) = check_expected_chaos_err(
-                                "race.c2.card.move",
+                            if let Some(res2) = self.check_chaos_err(
                                 world.await_call(h2, 60_000),
+                                world,
+                                "race.c2.card.move",
+                                ChaosOpDomain::Card,
+                                Some(SECONDARY_CLIENT),
+                                Some(&host),
+                                ChaosActiveFaults::default(),
                             )? && !is_offline_queued(&res2)
                             {
                                 self.oracle.observe_write_receipt(
@@ -1239,13 +1942,23 @@ impl<'a> ChaosRunner<'a> {
                                 Some(&pid),
                             )?;
                             world.advance(Duration::from_millis(20))?;
-                            let r1 = check_expected_chaos_err(
-                                "race.c1.comment.add",
+                            let r1 = self.check_chaos_err(
                                 world.await_call(h1, 60_000),
+                                world,
+                                "race.c1.comment.add",
+                                ChaosOpDomain::Comment,
+                                Some(PRIMARY_CLIENT),
+                                Some(&host),
+                                ChaosActiveFaults::default(),
                             )?;
-                            let r2 = check_expected_chaos_err(
-                                "race.c2.comment.add",
+                            let r2 = self.check_chaos_err(
                                 world.await_call(h2, 60_000),
+                                world,
+                                "race.c2.comment.add",
+                                ChaosOpDomain::Comment,
+                                Some(SECONDARY_CLIENT),
+                                Some(&host),
+                                ChaosActiveFaults::default(),
                             )?;
                             let raw_cid = strip_host_id(&cid);
                             if let Some(evs) = world.server(&host).and_then(|s| s.events().ok()) {
@@ -1298,13 +2011,23 @@ impl<'a> ChaosRunner<'a> {
                                 Some(&pid),
                             )?;
                             world.advance(Duration::from_millis(20))?;
-                            let _ = check_expected_chaos_err(
-                                "race.c1.update_vs_archive",
+                            let _ = self.check_chaos_err(
                                 world.await_call(h1, 60_000),
+                                world,
+                                "race.c1.update_vs_archive",
+                                ChaosOpDomain::Card,
+                                Some(PRIMARY_CLIENT),
+                                Some(&host),
+                                ChaosActiveFaults::default(),
                             )?;
-                            let arch_res = check_expected_chaos_err(
-                                "race.c2.card.archive",
+                            let arch_res = self.check_chaos_err(
                                 world.await_call(h2, 60_000),
+                                world,
+                                "race.c2.card.archive",
+                                ChaosOpDomain::Card,
+                                Some(SECONDARY_CLIENT),
+                                Some(&host),
+                                ChaosActiveFaults::default(),
                             )?;
                             if let Some(ref res) = arch_res
                                 && !is_offline_queued(res)
@@ -1350,8 +2073,7 @@ impl<'a> ChaosRunner<'a> {
                     match kind % 4 {
                         0 | 1 => {
                             // Create or update draft at expected revision.
-                            if let Some(saved) = check_expected_chaos_err(
-                                "draft.save",
+                            if let Some(saved) = self.check_chaos_err(
                                 world.client_call(
                                     "draft.save",
                                     json!({
@@ -1365,6 +2087,12 @@ impl<'a> ChaosRunner<'a> {
                                     }),
                                     Some(&pid),
                                 ),
+                                world,
+                                "draft.save",
+                                ChaosOpDomain::Draft,
+                                Some(PRIMARY_CLIENT),
+                                Some(&host),
+                                ChaosActiveFaults::default(),
                             )? {
                                 if let Some(new_rev) = saved["revision"].as_u64() {
                                     self.core.draft_revs.insert(key, new_rev);
@@ -1382,8 +2110,7 @@ impl<'a> ChaosRunner<'a> {
                                     json!({ "title": format!("Stale Draft {tag}") }),
                                 )
                             };
-                            if let Some(saved) = check_expected_chaos_err(
-                                "draft.save(conflict_or_tombstone)",
+                            if let Some(saved) = self.check_chaos_err(
                                 world.client_call(
                                     "draft.save",
                                     json!({
@@ -1394,6 +2121,12 @@ impl<'a> ChaosRunner<'a> {
                                     }),
                                     Some(&pid),
                                 ),
+                                world,
+                                "draft.save(conflict_or_tombstone)",
+                                ChaosOpDomain::Draft,
+                                Some(PRIMARY_CLIENT),
+                                Some(&host),
+                                ChaosActiveFaults::default(),
                             )? && let Some(new_rev) = saved["revision"].as_u64()
                             {
                                 self.core.draft_revs.insert(key, new_rev);
@@ -1402,15 +2135,21 @@ impl<'a> ChaosRunner<'a> {
                         }
                         _ => {
                             // `draft.list`
-                            if check_expected_chaos_err(
-                                "draft.list",
-                                world.client_call(
+                            if self
+                                .check_chaos_err(
+                                    world.client_call(
+                                        "draft.list",
+                                        json!({ "host_id": host }),
+                                        Some(&pid),
+                                    ),
+                                    world,
                                     "draft.list",
-                                    json!({ "host_id": host }),
-                                    Some(&pid),
-                                ),
-                            )?
-                            .is_some()
+                                    ChaosOpDomain::Draft,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&host),
+                                    ChaosActiveFaults::default(),
+                                )?
+                                .is_some()
                             {
                                 world.hit("chaos.draft_ops");
                             }
@@ -1434,8 +2173,7 @@ impl<'a> ChaosRunner<'a> {
                                 &self.core.archived_cards,
                                 *card_pick,
                             ) && self.core.tracked_subs.len() < 6
-                                && let Some(sub) = check_expected_chaos_err(
-                                    "subscription.save",
+                                && let Some(sub) = self.check_chaos_err(
                                     world.client_call(
                                         "subscription.save",
                                         json!({
@@ -1450,6 +2188,12 @@ impl<'a> ChaosRunner<'a> {
                                         }),
                                         Some(&pid),
                                     ),
+                                    world,
+                                    "subscription.save",
+                                    ChaosOpDomain::Subscription,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&host),
+                                    ChaosActiveFaults::default(),
                                 )?
                                 && let Some(sid) = sub["id"].as_str()
                             {
@@ -1459,34 +2203,46 @@ impl<'a> ChaosRunner<'a> {
                         }
                         1 => {
                             // `subscription.list` on `self.wf.wf_host`.
-                            if check_expected_chaos_err(
-                                "subscription.list",
-                                world.client_call(
+                            if self
+                                .check_chaos_err(
+                                    world.client_call(
+                                        "subscription.list",
+                                        json!({ "host_id": self.wf.wf_host }),
+                                        Some(&self.wf.wf_pid),
+                                    ),
+                                    world,
                                     "subscription.list",
-                                    json!({ "host_id": self.wf.wf_host }),
-                                    Some(&self.wf.wf_pid),
-                                ),
-                            )?
-                            .is_some()
+                                    ChaosOpDomain::Subscription,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&self.wf.wf_host),
+                                    ChaosActiveFaults::default(),
+                                )?
+                                .is_some()
                             {
                                 world.hit("chaos.subscription_ops");
                             }
                         }
                         2 => {
                             // `event.list` on `self.wf.wf_host`.
-                            if check_expected_chaos_err(
-                                "event.list",
-                                world.client_call(
+                            if self
+                                .check_chaos_err(
+                                    world.client_call(
+                                        "event.list",
+                                        json!({
+                                            "host_id": self.wf.wf_host,
+                                            "after": 0,
+                                            "limit": 50,
+                                        }),
+                                        Some(&self.wf.wf_pid),
+                                    ),
+                                    world,
                                     "event.list",
-                                    json!({
-                                        "host_id": self.wf.wf_host,
-                                        "after": 0,
-                                        "limit": 50,
-                                    }),
-                                    Some(&self.wf.wf_pid),
-                                ),
-                            )?
-                            .is_some()
+                                    ChaosOpDomain::Subscription,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&self.wf.wf_host),
+                                    ChaosActiveFaults::default(),
+                                )?
+                                .is_some()
                             {
                                 world.hit("chaos.subscription_ops");
                             }
@@ -1497,13 +2253,18 @@ impl<'a> ChaosRunner<'a> {
                                 let (host, pid, sid) = self.core.tracked_subs
                                     [*card_pick % self.core.tracked_subs.len()]
                                 .clone();
-                                if let Some(deliv) = check_expected_chaos_err(
-                                    "subscription.deliveries",
+                                if let Some(deliv) = self.check_chaos_err(
                                     world.client_call(
                                         "subscription.deliveries",
                                         json!({ "host_id": host, "subscription_id": sid }),
                                         Some(&pid),
                                     ),
+                                    world,
+                                    "subscription.deliveries",
+                                    ChaosOpDomain::Subscription,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&host),
+                                    ChaosActiveFaults::default(),
                                 )? {
                                     world.hit("chaos.subscription_ops");
                                     if let Some(pending_id) = deliv.as_array().and_then(|arr| {
@@ -1511,8 +2272,7 @@ impl<'a> ChaosRunner<'a> {
                                             .find(|d| d["state"] == "pending")
                                             .and_then(|d| d["id"].as_str())
                                     }) {
-                                        let _ = check_expected_chaos_err(
-                                            "subscription.ack",
+                                        let _ = self.check_chaos_err(
                                             world.client_call(
                                                 "subscription.ack",
                                                 json!({
@@ -1521,6 +2281,12 @@ impl<'a> ChaosRunner<'a> {
                                                 }),
                                                 Some(&pid),
                                             ),
+                                            world,
+                                            "subscription.ack",
+                                            ChaosOpDomain::Subscription,
+                                            Some(PRIMARY_CLIENT),
+                                            Some(&host),
+                                            ChaosActiveFaults::default(),
                                         )?;
                                     }
                                 }
@@ -1533,21 +2299,25 @@ impl<'a> ChaosRunner<'a> {
                                 let (host, pid, sid) = self.core.tracked_subs
                                     [*card_pick % self.core.tracked_subs.len()]
                                 .clone();
-                                if let Some(deliv) = check_expected_chaos_err(
-                                    "subscription.deliveries(retry_scan)",
+                                if let Some(deliv) = self.check_chaos_err(
                                     world.client_call(
                                         "subscription.deliveries",
                                         json!({ "host_id": host, "subscription_id": sid }),
                                         Some(&pid),
                                     ),
+                                    world,
+                                    "subscription.deliveries(retry_scan)",
+                                    ChaosOpDomain::Subscription,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&host),
+                                    ChaosActiveFaults::default(),
                                 )? {
                                     if let Some(failed_id) = deliv.as_array().and_then(|arr| {
                                         arr.iter()
                                             .find(|d| d["state"] == "failed")
                                             .and_then(|d| d["id"].as_str())
                                     }) {
-                                        let _ = check_expected_chaos_err(
-                                            "subscription.retry",
+                                        let _ = self.check_chaos_err(
                                             world.client_call(
                                                 "subscription.retry",
                                                 json!({
@@ -1556,19 +2326,24 @@ impl<'a> ChaosRunner<'a> {
                                                 }),
                                                 Some(&pid),
                                             ),
+                                            world,
+                                            "subscription.retry",
+                                            ChaosOpDomain::Subscription,
+                                            Some(PRIMARY_CLIENT),
+                                            Some(&host),
+                                            ChaosActiveFaults::default(),
                                         )?;
                                     }
                                     world.hit("chaos.subscription_ops");
                                 }
-                            } else if let Some((_host, pid, cid)) = pick_active_card(
+                            } else if let Some((host, pid, cid)) = pick_active_card(
                                 world,
                                 PRIMARY_CLIENT,
                                 &self.core.cards,
                                 &self.core.archived_cards,
                                 *card_pick,
                             ) {
-                                let _ = check_expected_chaos_err(
-                                    "comment.add(sub_seed)",
+                                let _ = self.check_chaos_err(
                                     world.client_call(
                                         "comment.add",
                                         json!({
@@ -1577,6 +2352,12 @@ impl<'a> ChaosRunner<'a> {
                                         }),
                                         Some(&pid),
                                     ),
+                                    world,
+                                    "comment.add(sub_seed)",
+                                    ChaosOpDomain::Comment,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&host),
+                                    ChaosActiveFaults::default(),
                                 )?;
                             }
                         }
@@ -1644,9 +2425,14 @@ impl<'a> ChaosRunner<'a> {
                             ),
                         )
                     };
-                    if let Some(res) = check_expected_chaos_err(
-                        method,
+                    if let Some(res) = self.check_chaos_err(
                         world.client_call(method, params, Some(pid)),
+                        world,
+                        method,
+                        ChaosOpDomain::Card,
+                        Some(PRIMARY_CLIENT),
+                        Some(host),
+                        ChaosActiveFaults::default(),
                     )? && !is_offline_queued(&res)
                     {
                         self.oracle
@@ -1671,8 +2457,7 @@ impl<'a> ChaosRunner<'a> {
                     let rev = lookup_card_rev(world, &cid);
                     let profs = ["developer", "codex", "reviewer"];
                     let assignee = profs[*profile_idx % profs.len()];
-                    if let Some(res) = check_expected_chaos_err(
-                        "card.update",
+                    if let Some(res) = self.check_chaos_err(
                         world.client_call(
                             "card.update",
                             canban_ui::with_ui_projection(
@@ -1685,6 +2470,12 @@ impl<'a> ChaosRunner<'a> {
                             ),
                             Some(&pid),
                         ),
+                        world,
+                        "card.update",
+                        ChaosOpDomain::Card,
+                        Some(PRIMARY_CLIENT),
+                        Some(&host),
+                        ChaosActiveFaults::default(),
                     )? && !is_offline_queued(&res)
                     {
                         ensure!(
@@ -1711,8 +2502,7 @@ impl<'a> ChaosRunner<'a> {
                     *card_pick,
                 ) {
                     let rev = lookup_card_rev(world, &cid);
-                    if let Some(res) = check_expected_chaos_err(
-                        "card.update",
+                    if let Some(res) = self.check_chaos_err(
                         world.client_call(
                             "card.update",
                             canban_ui::with_ui_projection(
@@ -1725,6 +2515,12 @@ impl<'a> ChaosRunner<'a> {
                             ),
                             Some(&pid),
                         ),
+                        world,
+                        "card.update",
+                        ChaosOpDomain::Card,
+                        Some(PRIMARY_CLIENT),
+                        Some(&host),
+                        ChaosActiveFaults::default(),
                     )? && !is_offline_queued(&res)
                     {
                         self.oracle
@@ -1753,8 +2549,7 @@ impl<'a> ChaosRunner<'a> {
                     None
                 };
                 let route_pid = target_pid.as_deref().unwrap_or(&self.wf.gh_pid);
-                let _ = check_expected_chaos_err(
-                    "app.focus",
+                let _ = self.check_chaos_err(
                     world.client_call(
                         "app.focus",
                         json!({
@@ -1763,6 +2558,12 @@ impl<'a> ChaosRunner<'a> {
                         }),
                         Some(route_pid),
                     ),
+                    world,
+                    "app.focus",
+                    ChaosOpDomain::EnvAndMisc,
+                    Some(PRIMARY_CLIENT),
+                    None,
+                    ChaosActiveFaults::default(),
                 )?;
                 world.hit("chaos.app_focus");
             }
