@@ -1207,6 +1207,7 @@ impl MobileComposerDock {
                         nsh_base::input()
                             .element_ref(&composer_input_ref)
                             .app_class("canban-composer-ta")
+                            .label("Chat message")
                             .value(move || draft.get())
                             .on_change(move |v: &str| {
                                 let owned = v.to_owned();

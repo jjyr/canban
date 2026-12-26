@@ -888,6 +888,63 @@
       }
     }, true);
   }
+  function hardenComposerTextarea(ta) {
+    if (!(ta instanceof HTMLTextAreaElement)) return;
+    if (!ta.closest(".canban-composer-ta")) return;
+    if (ta.getAttribute("autocomplete") !== "canban-chat-message") {
+      ta.setAttribute("autocomplete", "canban-chat-message");
+    }
+    if (ta.getAttribute("name") !== "chat-message") {
+      ta.setAttribute("name", "chat-message");
+    }
+    if (ta.getAttribute("inputmode") !== "text") {
+      ta.setAttribute("inputmode", "text");
+    }
+    if (ta.getAttribute("data-1p-ignore") !== "true") {
+      ta.setAttribute("data-1p-ignore", "true");
+    }
+    if (ta.getAttribute("data-lpignore") !== "true") {
+      ta.setAttribute("data-lpignore", "true");
+    }
+    if (ta.getAttribute("data-bwignore") !== "true") {
+      ta.setAttribute("data-bwignore", "true");
+    }
+    if (ta.getAttribute("data-form-type") !== "other") {
+      ta.setAttribute("data-form-type", "other");
+    }
+  }
+  if (appEl && typeof MutationObserver === "function") {
+    const composerAutofillObserver = new MutationObserver((mutations) => {
+      for (const m of mutations) {
+        if (m.type === "attributes") {
+          hardenComposerTextarea(m.target);
+        } else if (m.type === "childList") {
+          for (const node of m.addedNodes) {
+            if (!(node instanceof Element)) continue;
+            if (node instanceof HTMLTextAreaElement) {
+              hardenComposerTextarea(node);
+            } else if (node.querySelectorAll) {
+              for (const ta of node.querySelectorAll(".canban-composer-ta textarea")) {
+                hardenComposerTextarea(ta);
+              }
+            }
+          }
+        }
+      }
+    });
+    composerAutofillObserver.observe(appEl, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["autocomplete"],
+    });
+    for (const ta of appEl.querySelectorAll(".canban-composer-ta textarea")) {
+      hardenComposerTextarea(ta);
+    }
+  }
+  document.addEventListener("focusin", (e) => {
+    hardenComposerTextarea(e.target);
+  }, true);
 
   function isDarkHex(hex) {
     if (typeof hex !== "string" || !/^#[0-9a-fA-F]{3,8}$/.test(hex)) return true;
