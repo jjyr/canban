@@ -109,14 +109,46 @@ enum RpcCallError {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SyncSlot {
-    Outbox,
-    Cache,
-    Snapshot,
-    Drafts,
-    AcpRuntimes,
+    Outbox = 0,
+    Cache = 1,
+    Snapshot = 2,
+    Drafts = 3,
+    AcpRuntimes = 4,
 }
 
 impl SyncSlot {
+    const COUNT: usize = 5;
+    const ALL: [Self; Self::COUNT] = [
+        Self::Outbox,
+        Self::Cache,
+        Self::Snapshot,
+        Self::Drafts,
+        Self::AcpRuntimes,
+    ];
+    /// Persistence drain priority: Outbox first (never dropped), then Snapshot,
+    /// Drafts, AcpRuntimes, and finally ReadCache.
+    const PERSIST_PRIORITY: [Self; Self::COUNT] = [
+        Self::Outbox,
+        Self::Snapshot,
+        Self::Drafts,
+        Self::AcpRuntimes,
+        Self::Cache,
+    ];
+
+    const fn index(self) -> usize {
+        self as usize
+    }
+
+    /// Whether a slot may be persisted before its initial IndexedDB load finishes.
+    ///
+    /// `Snapshot` is authoritative from the live server, so persisting a fresh server
+    /// snapshot before initial hydration finishes avoids losing it on reload. All other
+    /// slots MUST finish loading first so an in-memory write never clobbers unhydrated
+    /// IndexedDB entries.
+    const fn allows_persist_before_load(self) -> bool {
+        matches!(self, Self::Snapshot)
+    }
+
     fn storage_key(self) -> &'static str {
         match self {
             Self::Outbox => WEB_OUTBOX_STORAGE_KEY,
@@ -125,6 +157,45 @@ impl SyncSlot {
             Self::Drafts => WEB_DRAFTS_STORAGE_KEY,
             Self::AcpRuntimes => WEB_ACP_RUNTIMES_STORAGE_KEY,
         }
+    }
+}
+
+/// Mutually exclusive hydration phase for a persisted [`SyncSlot`].
+///
+/// Encoding hydration as a 3-state enum eliminates impossible `loaded && loading`
+/// combinations by construction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SlotLoadPhase {
+    #[default]
+    Unloaded,
+    Loading,
+    Loaded,
+}
+
+/// Unified hydration + persistence dirty-tracking lifecycle for a single [`SyncSlot`].
+///
+/// Invariants:
+/// - `phase` transitions `Unloaded -> Loading -> Loaded` (reverting `Loading -> Unloaded`
+///   if a loader is cancelled/aborted, and resetting to `(Unloaded, false)` on session reset).
+/// - A slot is eligible to drain to IndexedDB iff `dirty` AND
+///   (`phase == Loaded` or `slot.allows_persist_before_load()`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SlotLifecycle {
+    phase: SlotLoadPhase,
+    dirty: bool,
+}
+
+impl SlotLifecycle {
+    fn is_loaded(self) -> bool {
+        self.phase == SlotLoadPhase::Loaded
+    }
+
+    fn is_unloaded(self) -> bool {
+        self.phase == SlotLoadPhase::Unloaded
+    }
+
+    fn is_persist_ready(self, slot: SyncSlot) -> bool {
+        self.dirty && (self.is_loaded() || slot.allows_persist_before_load())
     }
 }
 
@@ -139,7 +210,7 @@ impl Drop for SyncLoadGuard {
             if let Ok(mut st) = s.try_borrow_mut()
                 && st.session_gen == self.session_gen
             {
-                st.set_slot_loading(self.slot, false);
+                st.abort_slot_load(self.slot);
                 if self.slot == SyncSlot::Outbox {
                     for waiter in st.outbox_load_waiters.drain(..) {
                         let _ = waiter.send(());
@@ -227,22 +298,8 @@ struct WebState {
     session_gen: u64,
     flush_gen: u64,
     next_rpc_id: u64,
-    outbox_loaded: bool,
-    outbox_loading: bool,
+    slots: [SlotLifecycle; SyncSlot::COUNT],
     outbox_load_waiters: Vec<oneshot::Sender<()>>,
-    cache_loaded: bool,
-    cache_loading: bool,
-    snapshot_loaded: bool,
-    snapshot_loading: bool,
-    drafts_loaded: bool,
-    drafts_loading: bool,
-    acp_runtimes_loaded: bool,
-    acp_runtimes_loading: bool,
-    outbox_persist_dirty: bool,
-    cache_persist_dirty: bool,
-    snapshot_persist_dirty: bool,
-    drafts_persist_dirty: bool,
-    acp_runtimes_persist_dirty: bool,
     drafts_persist_timer_gen: u64,
     drafts_persist_timer: Option<CancelOnDrop>,
     acp_runtimes_persist_timer_gen: u64,
@@ -269,52 +326,82 @@ struct WebState {
 }
 
 impl WebState {
-    fn set_slot_loading(&mut self, slot: SyncSlot, loading: bool) {
-        match slot {
-            SyncSlot::Outbox => self.outbox_loading = loading,
-            SyncSlot::Cache => self.cache_loading = loading,
-            SyncSlot::Snapshot => self.snapshot_loading = loading,
-            SyncSlot::Drafts => self.drafts_loading = loading,
-            SyncSlot::AcpRuntimes => self.acp_runtimes_loading = loading,
+    fn slot(&self, slot: SyncSlot) -> SlotLifecycle {
+        self.slots[slot.index()]
+    }
+
+    fn slot_mut(&mut self, slot: SyncSlot) -> &mut SlotLifecycle {
+        &mut self.slots[slot.index()]
+    }
+
+    fn is_slot_loaded(&self, slot: SyncSlot) -> bool {
+        self.slot(slot).is_loaded()
+    }
+
+    fn is_slot_dirty(&self, slot: SyncSlot) -> bool {
+        self.slot(slot).dirty
+    }
+
+    /// Transitions `Unloaded -> Loading`, returning `true` iff a loader should be spawned.
+    fn begin_slot_load(&mut self, slot: SyncSlot) -> bool {
+        let entry = self.slot_mut(slot);
+        if entry.is_unloaded() {
+            entry.phase = SlotLoadPhase::Loading;
+            true
+        } else {
+            false
         }
     }
 
-    fn slot_loaded_and_loading(&self, slot: SyncSlot) -> (bool, bool) {
-        match slot {
-            SyncSlot::Outbox => (self.outbox_loaded, self.outbox_loading),
-            SyncSlot::Cache => (self.cache_loaded, self.cache_loading),
-            SyncSlot::Snapshot => (self.snapshot_loaded, self.snapshot_loading),
-            SyncSlot::Drafts => (self.drafts_loaded, self.drafts_loading),
-            SyncSlot::AcpRuntimes => (self.acp_runtimes_loaded, self.acp_runtimes_loading),
+    /// Reverts an in-progress `Loading` slot back to `Unloaded` (leaving `Loaded` untouched).
+    fn abort_slot_load(&mut self, slot: SyncSlot) {
+        let entry = self.slot_mut(slot);
+        if entry.phase == SlotLoadPhase::Loading {
+            entry.phase = SlotLoadPhase::Unloaded;
         }
+    }
+
+    fn abort_all_slot_loads(&mut self) {
+        for slot in SyncSlot::ALL {
+            self.abort_slot_load(slot);
+        }
+    }
+
+    fn complete_slot_load(&mut self, slot: SyncSlot) {
+        self.slot_mut(slot).phase = SlotLoadPhase::Loaded;
+    }
+
+    fn reset_all_slots(&mut self) {
+        self.slots = [SlotLifecycle::default(); SyncSlot::COUNT];
+    }
+
+    fn has_persist_ready_slot(&self) -> bool {
+        SyncSlot::PERSIST_PRIORITY
+            .iter()
+            .any(|&slot| self.slot(slot).is_persist_ready(slot))
+    }
+
+    fn take_next_persist_slot(&mut self) -> Option<SyncSlot> {
+        for slot in SyncSlot::PERSIST_PRIORITY {
+            let entry = self.slot_mut(slot);
+            if entry.is_persist_ready(slot) {
+                entry.dirty = false;
+                return Some(slot);
+            }
+        }
+        None
     }
 
     fn mark_slot_persist_dirty(&mut self, slot: SyncSlot) -> bool {
         if !engine().is_authenticated() {
             return false;
         }
-        match slot {
-            SyncSlot::Outbox if self.outbox_loaded => {
-                self.outbox_persist_dirty = true;
-                true
-            }
-            SyncSlot::Cache if self.cache_loaded => {
-                self.cache_persist_dirty = true;
-                true
-            }
-            SyncSlot::Snapshot => {
-                self.snapshot_persist_dirty = true;
-                true
-            }
-            SyncSlot::Drafts if self.drafts_loaded => {
-                self.drafts_persist_dirty = true;
-                true
-            }
-            SyncSlot::AcpRuntimes if self.acp_runtimes_loaded => {
-                self.acp_runtimes_persist_dirty = true;
-                true
-            }
-            _ => false,
+        let entry = self.slot_mut(slot);
+        if entry.is_loaded() || slot.allows_persist_before_load() {
+            entry.dirty = true;
+            true
+        } else {
+            false
         }
     }
 }
@@ -503,13 +590,7 @@ async fn persist_slot_with_quota_eviction(
 fn kick_storage_persist() {
     let start_gen = STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if !engine().is_authenticated()
-            || st.persist_worker_running
-            || !(st.outbox_persist_dirty
-                || st.snapshot_persist_dirty
-                || (st.drafts_persist_dirty && st.drafts_loaded)
-                || (st.acp_runtimes_persist_dirty && st.acp_runtimes_loaded)
-                || (st.cache_persist_dirty && st.cache_loaded))
+        if !engine().is_authenticated() || st.persist_worker_running || !st.has_persist_ready_slot()
         {
             return None;
         }
@@ -531,25 +612,15 @@ fn kick_storage_persist() {
                     st.persist_worker_running = false;
                     return None;
                 }
-                if st.outbox_persist_dirty && st.outbox_loaded {
-                    st.outbox_persist_dirty = false;
-                    return Some((SyncSlot::Outbox, st.sync.export_outbox_json()));
-                }
-                if st.snapshot_persist_dirty {
-                    st.snapshot_persist_dirty = false;
-                    return Some((SyncSlot::Snapshot, st.sync.export_snapshot_json()));
-                }
-                if st.drafts_persist_dirty && st.drafts_loaded {
-                    st.drafts_persist_dirty = false;
-                    return Some((SyncSlot::Drafts, st.sync.export_drafts_json()));
-                }
-                if st.acp_runtimes_persist_dirty && st.acp_runtimes_loaded {
-                    st.acp_runtimes_persist_dirty = false;
-                    return Some((SyncSlot::AcpRuntimes, st.sync.export_acp_runtimes_json()));
-                }
-                if st.cache_persist_dirty && st.cache_loaded {
-                    st.cache_persist_dirty = false;
-                    return Some((SyncSlot::Cache, st.sync.export_cache_json()));
+                if let Some(slot) = st.take_next_persist_slot() {
+                    let payload = match slot {
+                        SyncSlot::Outbox => st.sync.export_outbox_json(),
+                        SyncSlot::Snapshot => st.sync.export_snapshot_json(),
+                        SyncSlot::Drafts => st.sync.export_drafts_json(),
+                        SyncSlot::AcpRuntimes => st.sync.export_acp_runtimes_json(),
+                        SyncSlot::Cache => st.sync.export_cache_json(),
+                    };
+                    return Some((slot, payload));
                 }
                 st.persist_worker_running = false;
                 None
@@ -633,7 +704,7 @@ pub fn flush_drafts_persist_now() {
         if !engine().is_authenticated() {
             return (false, had_pending);
         }
-        let dirty = if had_pending.is_some() || st.drafts_persist_dirty {
+        let dirty = if had_pending.is_some() || st.is_slot_dirty(SyncSlot::Drafts) {
             st.mark_slot_persist_dirty(SyncSlot::Drafts)
         } else {
             false
@@ -800,24 +871,10 @@ fn reset_sync_for_session(
     st.acp_runtimes_persist_timer_gen = st.acp_runtimes_persist_timer_gen.wrapping_add(1);
     let old_acp_timer = st.acp_runtimes_persist_timer.take();
     st.sync.reset_for_session(next_session);
-    st.outbox_loaded = false;
-    st.outbox_loading = false;
+    st.reset_all_slots();
     for waiter in st.outbox_load_waiters.drain(..) {
         let _ = waiter.send(());
     }
-    st.cache_loaded = false;
-    st.cache_loading = false;
-    st.snapshot_loaded = false;
-    st.snapshot_loading = false;
-    st.drafts_loaded = false;
-    st.drafts_loading = false;
-    st.acp_runtimes_loaded = false;
-    st.acp_runtimes_loading = false;
-    st.outbox_persist_dirty = false;
-    st.cache_persist_dirty = false;
-    st.snapshot_persist_dirty = false;
-    st.drafts_persist_dirty = false;
-    st.acp_runtimes_persist_dirty = false;
     st.persist_worker_running = false;
     st.flush_running = false;
     st.flush_wake_tx = None;
@@ -884,11 +941,7 @@ pub fn set_authenticated(status: &WebSessionStatus) {
         } else if auth_changed {
             st.session_gen = st.session_gen.wrapping_add(1);
             st.sync.session_id = next_session;
-            st.outbox_loading = false;
-            st.cache_loading = false;
-            st.snapshot_loading = false;
-            st.drafts_loading = false;
-            st.acp_runtimes_loading = false;
+            st.abort_all_slot_loads();
             for waiter in st.outbox_load_waiters.drain(..) {
                 let _ = waiter.send(());
             }
@@ -939,14 +992,8 @@ pub async fn bootstrap_cached_session() -> Option<(CachedWebSession, Option<Snap
         if let Some(name) = cached.host_name.clone().filter(|n| !n.trim().is_empty()) {
             st.sync.host_name = name;
         }
-        for slot in [
-            SyncSlot::Outbox,
-            SyncSlot::Cache,
-            SyncSlot::Snapshot,
-            SyncSlot::Drafts,
-            SyncSlot::AcpRuntimes,
-        ] {
-            st.set_slot_loading(slot, true);
+        for slot in SyncSlot::ALL {
+            st.begin_slot_load(slot);
         }
         st.session_gen
     });
@@ -1008,16 +1055,9 @@ pub async fn bootstrap_cached_session() -> Option<(CachedWebSession, Option<Snap
         {
             return (None, false, false);
         }
-        st.outbox_loading = false;
-        st.outbox_loaded = true;
-        st.cache_loading = false;
-        st.cache_loaded = true;
-        st.snapshot_loading = false;
-        st.snapshot_loaded = true;
-        st.drafts_loading = false;
-        st.drafts_loaded = true;
-        st.acp_runtimes_loading = false;
-        st.acp_runtimes_loaded = true;
+        for slot in SyncSlot::ALL {
+            st.complete_slot_load(slot);
+        }
 
         let mut needs_persist = false;
         let mut hydrated_any = false;
@@ -1723,7 +1763,7 @@ pub async fn auth_logout() -> Result<()> {
 async fn ensure_outbox_loaded() {
     let rx_opt = STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if !engine().is_authenticated() || st.outbox_loaded {
+        if !engine().is_authenticated() || st.is_slot_loaded(SyncSlot::Outbox) {
             return None;
         }
         let (tx, rx) = oneshot::channel();
@@ -2730,8 +2770,8 @@ fn spawn_sync_slot_loader(
             if st.session_gen != captured_session_gen {
                 return (false, false, false, None);
             }
-            st.set_slot_loading(slot, false);
             if !engine().is_authenticated() || st.sync.session_id != expected_session {
+                st.abort_slot_load(slot);
                 if slot == SyncSlot::Outbox {
                     for waiter in st.outbox_load_waiters.drain(..) {
                         let _ = waiter.send(());
@@ -2739,6 +2779,7 @@ fn spawn_sync_slot_loader(
                 }
                 return (false, false, false, None);
             }
+            st.complete_slot_load(slot);
             let mut hydrated = false;
             let mut dirty = false;
             let mut should_flush = false;
@@ -2746,7 +2787,6 @@ fn spawn_sync_slot_loader(
 
             match slot {
                 SyncSlot::Outbox => {
-                    st.outbox_loaded = true;
                     if let Some(raw) = raw_opt {
                         if st.sync.import_outbox_json(&raw) {
                             hydrated = !st.sync.outbox.is_empty();
@@ -2765,7 +2805,6 @@ fn spawn_sync_slot_loader(
                     topic = Some("application");
                 }
                 SyncSlot::Cache => {
-                    st.cache_loaded = true;
                     if let Some(raw) = raw_opt {
                         if st.sync.import_cache_json(&raw) {
                             hydrated = !st.sync.reads.is_empty();
@@ -2779,7 +2818,6 @@ fn spawn_sync_slot_loader(
                     topic = Some("chat");
                 }
                 SyncSlot::Snapshot => {
-                    st.snapshot_loaded = true;
                     if let Some(raw) = raw_opt {
                         if st.sync.import_snapshot_json(&raw, now) {
                             hydrated = true;
@@ -2805,7 +2843,6 @@ fn spawn_sync_slot_loader(
                     topic = Some("application");
                 }
                 SyncSlot::Drafts => {
-                    st.drafts_loaded = true;
                     let had_in_memory =
                         !st.sync.chat_drafts.is_empty() || !st.sync.card_drafts.is_empty();
                     if let Some(raw) = raw_opt {
@@ -2816,12 +2853,11 @@ fn spawn_sync_slot_loader(
                             dirty |= st.mark_slot_persist_dirty(SyncSlot::Drafts);
                         }
                     }
-                    if had_in_memory || st.drafts_persist_dirty {
+                    if had_in_memory || st.is_slot_dirty(SyncSlot::Drafts) {
                         dirty |= st.mark_slot_persist_dirty(SyncSlot::Drafts);
                     }
                 }
                 SyncSlot::AcpRuntimes => {
-                    st.acp_runtimes_loaded = true;
                     let had_in_memory = st.sync.acp_runtimes_primary.is_some()
                         || !st.sync.acp_runtimes_by_host.is_empty();
                     if let Some(raw) = raw_opt {
@@ -2832,7 +2868,7 @@ fn spawn_sync_slot_loader(
                             dirty |= st.mark_slot_persist_dirty(SyncSlot::AcpRuntimes);
                         }
                     }
-                    if had_in_memory || st.acp_runtimes_persist_dirty {
+                    if had_in_memory || st.is_slot_dirty(SyncSlot::AcpRuntimes) {
                         dirty |= st.mark_slot_persist_dirty(SyncSlot::AcpRuntimes);
                     }
                 }
@@ -2870,16 +2906,8 @@ fn init_sync_storage() {
         let session_gen = st.session_gen;
         let sid = st.sync.session_id.clone();
         let mut list = Vec::new();
-        for slot in [
-            SyncSlot::Outbox,
-            SyncSlot::Cache,
-            SyncSlot::Snapshot,
-            SyncSlot::Drafts,
-            SyncSlot::AcpRuntimes,
-        ] {
-            let (loaded, loading) = st.slot_loaded_and_loading(slot);
-            if !loaded && !loading {
-                st.set_slot_loading(slot, true);
+        for slot in SyncSlot::ALL {
+            if st.begin_slot_load(slot) {
                 list.push((slot, sid.clone(), session_gen));
             }
         }
@@ -2942,7 +2970,7 @@ pub fn flush_outbox() {
         if !engine().is_authenticated() || is_offline_now() {
             return FlushStart::Skip;
         }
-        if !st.outbox_loaded {
+        if !st.is_slot_loaded(SyncSlot::Outbox) {
             return FlushStart::NeedLoad;
         }
         if st.sync.outbox.is_empty() {
@@ -3001,7 +3029,7 @@ pub fn flush_outbox() {
                     if st.session_gen != captured_session_gen
                         || st.flush_gen != captured_flush_gen
                         || !engine().is_authenticated()
-                        || !st.outbox_loaded
+                        || !st.is_slot_loaded(SyncSlot::Outbox)
                         || is_offline_now()
                     {
                         return Vec::new();
@@ -3028,7 +3056,7 @@ pub fn flush_outbox() {
                     }
                     if !auth_revoked
                         && engine().is_authenticated()
-                        && st.outbox_loaded
+                        && st.is_slot_loaded(SyncSlot::Outbox)
                         && !is_offline_now()
                         && !st.sync.outbox.is_empty()
                         && st.sync.has_queued_ops()

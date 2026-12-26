@@ -1,5 +1,15 @@
-//! Read-your-writes while a background (possibly cached remote) snapshot catches up.
-//! Only server-confirmed replies enter this overlay; failed submissions never do.
+//! Atomic UI snapshot projection & read-your-writes overlay.
+//!
+//! [`SnapshotProjection`] owns the three coupled projection layers:
+//! 1. `base_snapshot`: clean pre-optimistic snapshot retained **iff** `!in_flight.is_empty()`
+//!    so failed or cancelled optimistic writes roll back cleanly without waiting for a server
+//!    round-trip.
+//! 2. [`CommittedWrites`]: server-acknowledged write receipts awaiting reconciliation against
+//!    a causally newer authoritative snapshot (failed submissions never enter this layer).
+//! 3. [`InFlightMutations`]: t=0ms optimistic mutation overlays pending RPC settlement.
+//!
+//! Every transition preserves the strict layering order:
+//! `authoritative base -> committed writes -> in-flight optimistic overlay`.
 use canban_types::{
     AcpSessionState, Bot, BotSchedule, Card, CardRead, CardResolution, ChannelAccountSummary,
     ChannelBinding, ChatMessage, ChatThreadSummary, ConfigurationSession, EnvEntryMeta, Event,
@@ -1781,7 +1791,74 @@ pub struct InFlightMutations {
     entries: Vec<InFlightMutation>,
 }
 
-fn ensure_thread_summary_mut<'a>(
+enum SynthesizedThreadSeed<'a> {
+    Bot(&'a Bot, String),
+    Card(&'a Card),
+}
+
+fn push_synthesized_thread_summary<'a>(
+    snapshot: &'a mut Snapshot,
+    thread_id: &str,
+    host_to_record: String,
+    seed: SynthesizedThreadSeed<'_>,
+) -> Option<&'a mut ChatThreadSummary> {
+    let (owner, scope_id, bot_id, title, created_at) = match seed {
+        SynthesizedThreadSeed::Bot(bot, title) => (
+            ThreadOwner::Bot {
+                bot_id: bot.id.clone(),
+            },
+            None,
+            Some(bot.id.clone()),
+            title,
+            bot.created_at,
+        ),
+        SynthesizedThreadSeed::Card(card) => (
+            ThreadOwner::Resource(ResourceRef::new(
+                "card",
+                card.id.clone(),
+                Some(card.project_id.clone()),
+            )),
+            Some(card.project_id.clone()),
+            None,
+            card.title.clone(),
+            card.created_at,
+        ),
+    };
+    snapshot.chat_threads.push(ChatThreadSummary {
+        id: thread_id.to_owned(),
+        owner,
+        scope_id,
+        bot_id,
+        title,
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: false,
+        last_message_at: created_at,
+        last_sequence: 0,
+        last_read_sequence: 0,
+        unread_count: 0,
+        has_unread_error: false,
+        last_error: None,
+        last_preview: None,
+        archived: false,
+        active_acp_state: None,
+        active_orchestration: None,
+        external_channel: None,
+        created_at,
+    });
+    if !host_to_record.is_empty() {
+        snapshot
+            .entity_hosts
+            .insert(thread_id.to_owned(), host_to_record);
+    }
+    snapshot.chat_threads.last_mut()
+}
+
+/// Authoritative thread-summary lookup with lazy optimistic synthesis for Bot primary
+/// threads and Task (`thread:card:*`) threads not yet present in `snapshot.chat_threads`.
+pub(crate) fn ensure_thread_summary_mut<'a>(
     snapshot: &'a mut Snapshot,
     thread_id: &str,
 ) -> Option<&'a mut ChatThreadSummary> {
@@ -1794,21 +1871,26 @@ fn ensure_thread_summary_mut<'a>(
     };
     let expected_host = host_opt.unwrap_or("local");
 
-    // Match main-thread alias (`thread:main` vs `thread:bot:main`) on the same host if already present.
-    let is_main_alias = bare_id == MAIN_THREAD_ID || bare_id == "thread:main";
+    // Match main-thread aliases (`thread:main`, `thread:bot:main`, `thread:bot:chief`) on
+    // the same host if already present.
+    let is_main_alias = bare_id == MAIN_THREAD_ID
+        || bare_id == "thread:main"
+        || bare_id == crate::chats::state::LEGACY_CHIEF_THREAD_ID;
     if is_main_alias
         && let Some(pos) = snapshot.chat_threads.iter().position(|t| {
             let t_bare = canban_types::split_qualified_host_id(&t.id)
                 .map(|(_, b)| b)
                 .unwrap_or(t.id.as_str());
-            (t_bare == MAIN_THREAD_ID || t_bare == "thread:main")
+            (t_bare == MAIN_THREAD_ID
+                || t_bare == "thread:main"
+                || t_bare == crate::chats::state::LEGACY_CHIEF_THREAD_ID)
                 && snapshot.host_of(&t.id) == expected_host
         })
     {
         return snapshot.chat_threads.get_mut(pos);
     }
 
-    // Lazily materialize a Bot primary thread summary for optimistic projection.
+    // Lazily materialize a Bot primary thread summary for optimistic / gallery projection.
     if is_main_alias || bare_id.starts_with("thread:bot:") {
         let wanted_bare_bot = if is_main_alias {
             MAIN_BOT_ID
@@ -1831,97 +1913,42 @@ fn ensure_thread_summary_mut<'a>(
                     b_bare == wanted_bare_bot
                 }
             })
-            .cloned();
+            .cloned()
+            .or_else(|| crate::chats::state::bot_for_thread(snapshot, thread_id));
         if let Some(bot) = bot {
-            let title = if bot.name.trim().is_empty() {
-                "Bot".to_owned()
-            } else {
-                bot.name.clone()
-            };
+            let title = crate::chats::state::bot_display_name(&bot);
             let host_to_record = snapshot.host_of(&bot.id).to_owned();
-            snapshot.chat_threads.push(ChatThreadSummary {
-                id: thread_id.to_owned(),
-                owner: ThreadOwner::Bot {
-                    bot_id: bot.id.clone(),
-                },
-                scope_id: None,
-                bot_id: Some(bot.id),
-                title,
-                acp_agent: None,
-                acp_model: None,
-                reasoning_effort: None,
-                orchestrator: None,
-                pinned: false,
-                last_message_at: bot.created_at,
-                last_sequence: 0,
-                last_read_sequence: 0,
-                unread_count: 0,
-                has_unread_error: false,
-                last_error: None,
-                last_preview: None,
-                archived: false,
-                active_acp_state: None,
-                active_orchestration: None,
-                external_channel: None,
-                created_at: bot.created_at,
-            });
-            if !host_to_record.is_empty() {
-                snapshot
-                    .entity_hosts
-                    .insert(thread_id.to_owned(), host_to_record);
-            }
-            return snapshot.chat_threads.last_mut();
+            return push_synthesized_thread_summary(
+                snapshot,
+                thread_id,
+                host_to_record,
+                SynthesizedThreadSeed::Bot(&bot, title),
+            );
         }
     }
 
-    // Lazily materialize a Task (`thread:card:*`) thread summary for optimistic projection.
+    // Lazily materialize a Task (`thread:card:*`) thread summary for optimistic / gallery projection.
     if let Some(bare_card_id) = bare_id.strip_prefix("thread:card:") {
         let card = snapshot
             .cards
             .iter()
             .find(|c| {
-                let c_bare = canban_types::split_qualified_host_id(&c.id)
-                    .map(|(_, bare)| bare)
-                    .unwrap_or(c.id.as_str());
-                c_bare == bare_card_id && snapshot.card_host(&c.id) == expected_host
+                c.removed_at.is_none() && {
+                    let c_bare = canban_types::split_qualified_host_id(&c.id)
+                        .map(|(_, bare)| bare)
+                        .unwrap_or(c.id.as_str());
+                    c_bare == bare_card_id && snapshot.card_host(&c.id) == expected_host
+                }
             })
             .cloned();
         if let Some(card) = card {
             let host_to_record = snapshot.card_host(&card.id).to_owned();
-            snapshot.chat_threads.push(ChatThreadSummary {
-                id: thread_id.to_owned(),
-                owner: ThreadOwner::Resource(ResourceRef::new(
-                    "card",
-                    card.id,
-                    Some(card.project_id.clone()),
-                )),
-                scope_id: Some(card.project_id),
-                bot_id: None,
-                title: card.title,
-                acp_agent: None,
-                acp_model: None,
-                reasoning_effort: None,
-                orchestrator: None,
-                pinned: false,
-                last_message_at: card.created_at,
-                last_sequence: 0,
-                last_read_sequence: 0,
-                unread_count: 0,
-                has_unread_error: false,
-                last_error: None,
-                last_preview: None,
-                archived: false,
-                active_acp_state: None,
-                active_orchestration: None,
-                external_channel: None,
-                created_at: card.created_at,
-            });
-            if !host_to_record.is_empty() {
-                snapshot
-                    .entity_hosts
-                    .insert(thread_id.to_owned(), host_to_record);
-            }
-            return snapshot.chat_threads.last_mut();
+            return push_synthesized_thread_summary(
+                snapshot,
+                thread_id,
+                host_to_record,
+                SynthesizedThreadSeed::Card(&card),
+            );
         }
     }
 
@@ -2287,6 +2314,211 @@ impl InFlightMutations {
                 }
             }
         }
+    }
+}
+
+/// Snapshot of the three UI-visible in-flight indicators derived atomically from
+/// [`SnapshotProjection`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InFlightSnapshot {
+    pub entities: BTreeSet<String>,
+    pub mutating_entities: BTreeSet<String>,
+    pub count: usize,
+}
+
+/// Output of a [`SnapshotProjection`] transition that adds or settles an in-flight mutation.
+pub struct InFlightTransition {
+    pub op_id: u64,
+    pub signals: InFlightSnapshot,
+    pub projected: Option<Snapshot>,
+}
+
+/// Output of reconciling an authoritative server snapshot or runtime slice through
+/// [`SnapshotProjection`].
+///
+/// Retains `reconciled_base` only when active in-flight overlays caused `projected` to diverge
+/// from the reconciled pre-optimistic base (zero extra clone in the common quiescent case).
+pub struct AppliedSnapshot {
+    reconciled_base: Option<Snapshot>,
+    pub projected: Snapshot,
+}
+
+impl AppliedSnapshot {
+    /// Clean post-reconcile snapshot prior to any active in-flight optimistic overlays.
+    pub fn reconciled_base(&self) -> &Snapshot {
+        self.reconciled_base.as_ref().unwrap_or(&self.projected)
+    }
+}
+
+/// Deep owner of the three coupled UI snapshot projection layers:
+/// `base_snapshot`, [`CommittedWrites`], and [`InFlightMutations`].
+///
+/// Enforced invariants across every transition:
+/// 1. **Base residency**: `base_snapshot.is_some() == !in_flight.is_empty()`.
+///    `base_snapshot` is captured on the `0 -> 1` in-flight transition, kept updated
+///    with committed writes and authoritative server snapshots while in-flight mutations
+///    exist, reprojected before clearing on the `1 -> 0` transition, and cleared to `None`
+///    once no in-flight mutations remain.
+/// 2. **Layering order**: displayed state is always
+///    `authoritative base -> committed writes -> in-flight optimistic overlay`.
+/// 3. **Signal lockstep**: every mutation to `in_flight` returns a consistent
+///    [`InFlightSnapshot`] + optional reprojected [`Snapshot`] so the reactive layer
+///    applies them outside the store borrow with zero re-entrancy risk.
+#[derive(Default, Debug)]
+pub struct SnapshotProjection {
+    committed: CommittedWrites,
+    in_flight: InFlightMutations,
+    base_snapshot: Option<Snapshot>,
+}
+
+impl SnapshotProjection {
+    pub fn write_epoch(&self) -> u64 {
+        self.committed.write_epoch()
+    }
+
+    pub fn committed(&self) -> &CommittedWrites {
+        &self.committed
+    }
+
+    /// Scoped access to `committed` for card-timeline page reconciliation/overlay
+    /// (`apply_tail_page`, `apply_incremental_page`, `apply_older_page`, `apply_around_page`),
+    /// which only updates per-card comment receipts and never alters `base_snapshot` or
+    /// `in_flight`.
+    pub(crate) fn reconcile_card_timeline<R>(
+        &mut self,
+        f: impl FnOnce(&mut CommittedWrites) -> R,
+    ) -> R {
+        f(&mut self.committed)
+    }
+
+    pub fn record_card_reads(&mut self, reads: &[CardRead]) {
+        self.committed.record_card_reads(reads);
+    }
+
+    pub fn record_terminal_hint(&mut self, hint: TerminalContext) {
+        self.committed.record_terminal_hint(hint);
+    }
+
+    pub fn record_committed_write(
+        &mut self,
+        method: &str,
+        reply: &Value,
+        host: &str,
+        remote_write_gen: Option<u64>,
+    ) {
+        self.committed
+            .record_with_remote_gen(method, reply, host, remote_write_gen);
+    }
+
+    /// Reconciles an authoritative full server snapshot against `committed`, updates
+    /// `base_snapshot` iff in-flight mutations are active, and applies any active
+    /// in-flight overlays.
+    pub fn apply_server_snapshot(
+        &mut self,
+        mut snapshot: Snapshot,
+        fetch_started_write_epoch: Option<u64>,
+    ) -> AppliedSnapshot {
+        self.committed
+            .reconcile_at(&mut snapshot, fetch_started_write_epoch);
+        self.commit_base_and_overlay(snapshot)
+    }
+
+    /// Applies a lightweight runtime state slice onto the clean pre-optimistic base
+    /// (falling back to `current_displayed` when no in-flight mutations are active),
+    /// reconciles `committed`, and preserves active in-flight overlays.
+    pub fn apply_runtime_state(
+        &mut self,
+        current_displayed: &Snapshot,
+        apply: impl FnOnce(&Snapshot, &mut CommittedWrites) -> Option<Snapshot>,
+    ) -> Option<AppliedSnapshot> {
+        let base = self.base_snapshot.as_ref().unwrap_or(current_displayed);
+        let next_base = apply(base, &mut self.committed)?;
+        Some(self.commit_base_and_overlay(next_base))
+    }
+
+    /// Registers a t=0ms optimistic mutation, capturing `current_snapshot` as the rollback
+    /// base on the `0 -> 1` transition and returning updated in-flight signals + projected
+    /// snapshot.
+    pub fn begin_in_flight(
+        &mut self,
+        current_snapshot: &Snapshot,
+        entity_id: impl Into<String>,
+        kind: InFlightMutationKind,
+    ) -> InFlightTransition {
+        if self.in_flight.is_empty() {
+            self.base_snapshot = Some(current_snapshot.clone());
+        }
+        let op_id = self.in_flight.begin(entity_id, kind);
+        InFlightTransition {
+            op_id,
+            signals: self.in_flight_snapshot(),
+            projected: self.reproject_from_base(),
+        }
+    }
+
+    /// Settles `op_id`, reprojects from `base_snapshot` (applying any newly committed writes
+    /// and remaining in-flight overlays), and clears `base_snapshot` once no in-flight
+    /// mutations remain.
+    pub fn finish_in_flight(&mut self, op_id: u64) -> InFlightTransition {
+        self.in_flight.finish(op_id);
+        let projected = self.reproject_from_base();
+        if self.in_flight.is_empty() {
+            self.base_snapshot = None;
+        }
+        InFlightTransition {
+            op_id,
+            signals: self.in_flight_snapshot(),
+            projected,
+        }
+    }
+
+    /// Overlays `committed` writes onto `base_snapshot` (if in-flight mutations are active)
+    /// and reprojects with active in-flight overlays, or overlays directly onto a clone of
+    /// `current_snapshot` when quiescent.
+    pub fn overlay_committed(&mut self, current_snapshot: &Snapshot) -> Snapshot {
+        if let Some(base) = self.base_snapshot.as_mut() {
+            self.committed.overlay(base);
+            let mut projected = base.clone();
+            self.in_flight.overlay(&mut projected);
+            projected
+        } else {
+            let mut projected = current_snapshot.clone();
+            self.committed.overlay(&mut projected);
+            projected
+        }
+    }
+
+    fn commit_base_and_overlay(&mut self, mut snapshot: Snapshot) -> AppliedSnapshot {
+        if self.in_flight.is_empty() {
+            self.base_snapshot = None;
+            AppliedSnapshot {
+                reconciled_base: None,
+                projected: snapshot,
+            }
+        } else {
+            let base = snapshot.clone();
+            self.base_snapshot = Some(base.clone());
+            self.in_flight.overlay(&mut snapshot);
+            AppliedSnapshot {
+                reconciled_base: Some(base),
+                projected: snapshot,
+            }
+        }
+    }
+
+    fn in_flight_snapshot(&self) -> InFlightSnapshot {
+        InFlightSnapshot {
+            entities: self.in_flight.pending_entity_ids(),
+            mutating_entities: self.in_flight.mutating_entity_ids(),
+            count: self.in_flight.len(),
+        }
+    }
+
+    fn reproject_from_base(&self) -> Option<Snapshot> {
+        let mut projected = self.base_snapshot.clone()?;
+        self.committed.overlay(&mut projected);
+        self.in_flight.overlay(&mut projected);
+        Some(projected)
     }
 }
 

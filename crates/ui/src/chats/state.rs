@@ -4260,77 +4260,6 @@ pub fn update_bot_orchestrator(ui: Ui, bot_id: String, orchestrator: Option<Orch
     });
 }
 
-fn ensure_local_thread_summary_mut<'a>(
-    snap: &'a mut Snapshot,
-    tid: &str,
-) -> Option<&'a mut ChatThreadSummary> {
-    if let Some(pos) = snap.chat_threads.iter().position(|t| t.id == tid) {
-        return snap.chat_threads.get_mut(pos);
-    }
-    if let Some(card) = card_for_thread(snap, tid).cloned() {
-        snap.chat_threads.push(ChatThreadSummary {
-            id: tid.to_owned(),
-            owner: ThreadOwner::Resource(ResourceRef::new(
-                "card",
-                card.id,
-                Some(card.project_id.clone()),
-            )),
-            scope_id: Some(card.project_id),
-            bot_id: None,
-            title: card.title,
-            acp_agent: None,
-            acp_model: None,
-            reasoning_effort: None,
-            orchestrator: None,
-            pinned: false,
-            last_message_at: card.created_at,
-            last_sequence: 0,
-            last_read_sequence: 0,
-            unread_count: 0,
-            has_unread_error: false,
-            last_error: None,
-            last_preview: None,
-            archived: false,
-            active_acp_state: None,
-            active_orchestration: None,
-            external_channel: None,
-            created_at: card.created_at,
-        });
-        return snap.chat_threads.last_mut();
-    }
-    if let Some(bot) = bot_for_thread(snap, tid) {
-        let title = bot_display_name(&bot);
-        snap.chat_threads.push(ChatThreadSummary {
-            id: tid.to_owned(),
-            owner: ThreadOwner::Bot {
-                bot_id: bot.id.clone(),
-            },
-            scope_id: None,
-            bot_id: Some(bot.id),
-            title,
-            acp_agent: None,
-            acp_model: None,
-            reasoning_effort: None,
-            orchestrator: None,
-            pinned: false,
-            last_message_at: bot.created_at,
-            last_sequence: 0,
-            last_read_sequence: 0,
-            unread_count: 0,
-            has_unread_error: false,
-            last_error: None,
-            last_preview: None,
-            archived: false,
-            active_acp_state: None,
-            active_orchestration: None,
-            external_channel: None,
-            created_at: bot.created_at,
-        });
-        return snap.chat_threads.last_mut();
-    }
-    None
-}
-
 pub fn update_conversation_orchestrator(
     ui: Ui,
     thread_id: String,
@@ -4352,7 +4281,9 @@ pub fn update_conversation_orchestrator(
     }
     if !ui.has_rpc_dispatcher() {
         if let Some(mut snap) = ui.snapshot.try_get() {
-            if let Some(th) = ensure_local_thread_summary_mut(&mut snap, &thread_id) {
+            if let Some(th) =
+                crate::presenter::submission::ensure_thread_summary_mut(&mut snap, &thread_id)
+            {
                 th.orchestrator = normalized;
             }
             let _ = ui.snapshot.try_set(snap);
@@ -4398,7 +4329,9 @@ pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: O
     }
     if !ui.has_rpc_dispatcher() {
         if let Some(mut snap) = ui.snapshot.try_get() {
-            if let Some(th) = ensure_local_thread_summary_mut(&mut snap, &thread_id) {
+            if let Some(th) =
+                crate::presenter::submission::ensure_thread_summary_mut(&mut snap, &thread_id)
+            {
                 th.reasoning_effort = normalized;
             }
             let _ = ui.snapshot.try_set(snap);
@@ -5113,7 +5046,9 @@ pub fn update_conversation(
         let acp_model = acp_model.clone();
         move || {
             if let Some(mut snap) = ui.snapshot.try_get() {
-                if let Some(th) = ensure_local_thread_summary_mut(&mut snap, &tid) {
+                if let Some(th) =
+                    crate::presenter::submission::ensure_thread_summary_mut(&mut snap, &tid)
+                {
                     if let Some(ref t) = trimmed_title {
                         th.title = t.clone();
                     }

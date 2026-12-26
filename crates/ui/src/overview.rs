@@ -155,9 +155,7 @@ pub fn mark_all_read(ui: Ui, project_scope: Option<String>) {
         json!({"project_id": project_scope}),
         move |res| match res {
             Ok(_) => {
-                let _ = ui
-                    .committed_writes
-                    .try_with(|w| w.record_card_reads(&updated_reads));
+                ui.record_card_reads(&updated_reads);
                 guard.finish(true, None);
                 ui.notify("Marked updates read");
             }

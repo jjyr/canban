@@ -392,9 +392,7 @@ pub struct Ui {
     pub env_sync_epoch: Signal<u64>,
     pub card_timelines: Signal<BTreeMap<String, CardTimelineState>>,
     pub(crate) card_timeline_lru: Stored<Vec<String>>,
-    pub(crate) committed_writes: Stored<submission::CommittedWrites>,
-    pub(crate) in_flight_mutations: Stored<submission::InFlightMutations>,
-    pub(crate) base_snapshot: Stored<Option<Snapshot>>,
+    pub(crate) projection: Stored<submission::SnapshotProjection>,
     pub in_flight_entities: Signal<BTreeSet<String>>,
     pub in_flight_mutating_entities: Signal<BTreeSet<String>>,
     pub in_flight_count: Signal<usize>,
@@ -538,6 +536,15 @@ impl Drop for InFlightGuard {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Atomic Snapshot Projection Boundary
+//
+// All snapshot reconciliation, committed-write overlays, and t=0ms in-flight
+// optimistic mutations flow through `self.projection` (`SnapshotProjection`).
+// Every reactive signal write (`snapshot`, `in_flight_*`, `settled_turns`) runs
+// AFTER the `Stored<SnapshotProjection>` borrow is released so downstream
+// effects can never trigger re-entrant `RefCell` borrows.
+// ---------------------------------------------------------------------------
 impl Ui {
     /// Apply a server snapshot without losing writes acknowledged since it was
     /// read (including remote hosts whose cached state has not caught up yet),
@@ -548,69 +555,56 @@ impl Ui {
 
     /// Causality-aware variant of [`Self::accept_snapshot`] taking the
     /// `CommittedWrites::write_epoch` captured before the snapshot fetch started.
-    pub fn accept_snapshot_at(
-        self,
-        mut snapshot: Snapshot,
-        fetch_started_write_epoch: Option<u64>,
-    ) {
-        if self
-            .committed_writes
-            .try_with(|writes| writes.reconcile_at(&mut snapshot, fetch_started_write_epoch))
-            .is_some()
+    pub fn accept_snapshot_at(self, snapshot: Snapshot, fetch_started_write_epoch: Option<u64>) {
+        if let Some(projected) = self.apply_server_snapshot_at(snapshot, fetch_started_write_epoch)
         {
-            let projected = self.commit_base_and_overlay(snapshot);
             self.snapshot.try_set(projected);
         }
     }
 
     pub fn committed_write_epoch(self) -> u64 {
-        self.committed_writes
-            .try_with(|writes| writes.write_epoch())
+        self.projection
+            .try_with(|proj| proj.write_epoch())
             .unwrap_or(0)
     }
 
-    pub(crate) fn commit_base_and_overlay(self, mut snapshot: Snapshot) -> Snapshot {
-        crate::chats::state::reconcile_settled_turns_with_snapshot(self, &snapshot);
-        let has_in_flight = self
-            .in_flight_mutations
-            .try_with(|m| !m.is_empty())
-            .unwrap_or(false);
-        if has_in_flight {
-            let _ = self
-                .base_snapshot
-                .try_with(|slot| *slot = Some(snapshot.clone()));
-            let _ = self
-                .in_flight_mutations
-                .try_with(|m| m.overlay(&mut snapshot));
-        } else {
-            let _ = self.base_snapshot.try_with(|slot| *slot = None);
-        }
-        snapshot
+    pub(crate) fn record_card_reads(self, reads: &[CardRead]) {
+        let _ = self
+            .projection
+            .try_with(|proj| proj.record_card_reads(reads));
     }
 
-    fn sync_in_flight_signals(self) {
-        if let Some((entities, mutating, count)) = self
-            .in_flight_mutations
-            .try_with(|m| (m.pending_entity_ids(), m.mutating_entity_ids(), m.len()))
-        {
-            let _ = self.in_flight_entities.try_set(entities);
-            let _ = self.in_flight_mutating_entities.try_set(mutating);
-            let _ = self.in_flight_count.try_set(count);
+    pub(crate) fn apply_server_snapshot_at(
+        self,
+        snapshot: Snapshot,
+        fetch_started_write_epoch: Option<u64>,
+    ) -> Option<Snapshot> {
+        let applied = self
+            .projection
+            .try_with(|proj| proj.apply_server_snapshot(snapshot, fetch_started_write_epoch))?;
+        crate::chats::state::reconcile_settled_turns_with_snapshot(self, applied.reconciled_base());
+        Some(applied.projected)
+    }
+
+    fn apply_in_flight_transition(self, transition: submission::InFlightTransition) {
+        let _ = self.in_flight_entities.try_set(transition.signals.entities);
+        let _ = self
+            .in_flight_mutating_entities
+            .try_set(transition.signals.mutating_entities);
+        let _ = self.in_flight_count.try_set(transition.signals.count);
+        if let Some(projected) = transition.projected {
+            let _ = self.snapshot.try_set(projected);
         }
     }
 
-    fn reproject_snapshot(self) {
-        let Some(base) = self.base_snapshot.try_with(|b| b.clone()).flatten() else {
-            return;
-        };
-        let mut projected = base;
-        let _ = self
-            .committed_writes
-            .try_with(|writes| writes.overlay(&mut projected));
-        let _ = self
-            .in_flight_mutations
-            .try_with(|m| m.overlay(&mut projected));
-        let _ = self.snapshot.try_set(projected);
+    fn overlay_committed_projection(self) {
+        let projected = self.snapshot.with_untracked(|current| {
+            self.projection
+                .try_with(|proj| proj.overlay_committed(current))
+        });
+        if let Some(projected) = projected {
+            let _ = self.snapshot.try_set(projected);
+        }
     }
 
     pub fn is_entity_pending(self, entity_id: &str) -> bool {
@@ -643,20 +637,15 @@ impl Ui {
         entity_id: impl Into<String>,
         kind: submission::InFlightMutationKind,
     ) -> u64 {
-        let was_empty = self
-            .in_flight_mutations
-            .try_with(|m| m.is_empty())
-            .unwrap_or(true);
-        if was_empty {
-            let current = self.snapshot.get_untracked();
-            let _ = self.base_snapshot.try_with(|slot| *slot = Some(current));
-        }
-        let op_id = self
-            .in_flight_mutations
-            .try_with(|m| m.begin(entity_id, kind))
-            .unwrap_or(0);
-        self.sync_in_flight_signals();
-        self.reproject_snapshot();
+        let transition = self.snapshot.with_untracked(|current| {
+            self.projection
+                .try_with(|proj| proj.begin_in_flight(current, entity_id, kind))
+        });
+        let Some(transition) = transition else {
+            return 0;
+        };
+        let op_id = transition.op_id;
+        self.apply_in_flight_transition(transition);
         op_id
     }
 
@@ -678,17 +667,11 @@ impl Ui {
             }
             return;
         }
-        let now_empty = self
-            .in_flight_mutations
-            .try_with(|m| {
-                m.finish(op_id);
-                m.is_empty()
-            })
-            .unwrap_or(true);
-        self.sync_in_flight_signals();
-        self.reproject_snapshot();
-        if now_empty {
-            let _ = self.base_snapshot.try_with(|slot| *slot = None);
+        if let Some(transition) = self
+            .projection
+            .try_with(|proj| proj.finish_in_flight(op_id))
+        {
+            self.apply_in_flight_transition(transition);
         }
         if !ok && let Some(msg) = failure_notice {
             self.notify_error(msg);
@@ -697,26 +680,14 @@ impl Ui {
 
     pub fn record_committed_write(self, method: &'static str, reply: &Value, host: &str) {
         let remote_write_gen = self.remote_write_gen(host);
-        let _ = self.committed_writes.try_with(|writes| {
-            writes.record_with_remote_gen(method, reply, host, remote_write_gen)
+        let projected = self.snapshot.with_untracked(|current| {
+            self.projection.try_with(|proj| {
+                proj.record_committed_write(method, reply, host, remote_write_gen);
+                proj.overlay_committed(current)
+            })
         });
-        let has_base = self
-            .base_snapshot
-            .try_with(|b| b.is_some())
-            .unwrap_or(false);
-        if has_base {
-            let _ = self.committed_writes.try_with(|writes| {
-                let _ = self.base_snapshot.try_with(|slot| {
-                    if let Some(base) = slot.as_mut() {
-                        writes.overlay(base);
-                    }
-                });
-            });
-            self.reproject_snapshot();
-        } else {
-            let _ = self.committed_writes.try_with(|writes| {
-                self.snapshot.update(|snapshot| writes.overlay(snapshot));
-            });
+        if let Some(projected) = projected {
+            let _ = self.snapshot.try_set(projected);
         }
     }
 
@@ -725,28 +696,28 @@ impl Ui {
         runtime: RuntimeState,
         fetch_started_write_epoch: Option<u64>,
     ) -> bool {
-        let current = self
-            .base_snapshot
-            .try_with(|b| b.clone())
-            .flatten()
-            .unwrap_or_else(|| self.snapshot.get_untracked());
         let now_ms = self.now_ms();
-        let Some(next_base) = self
-            .committed_writes
-            .try_with(|writes| {
-                apply_runtime_state_to_snapshot_with_epoch(
-                    &current,
-                    runtime,
-                    writes,
-                    now_ms,
-                    fetch_started_write_epoch,
-                )
+        let Some(applied) = self
+            .snapshot
+            .with_untracked(|displayed| {
+                self.projection.try_with(|proj| {
+                    proj.apply_runtime_state(displayed, |base, writes| {
+                        apply_runtime_state_to_snapshot_with_epoch(
+                            base,
+                            runtime,
+                            writes,
+                            now_ms,
+                            fetch_started_write_epoch,
+                        )
+                    })
+                })
             })
             .flatten()
         else {
             return false;
         };
-        let next = self.commit_base_and_overlay(next_base);
+        crate::chats::state::reconcile_settled_turns_with_snapshot(self, applied.reconciled_base());
+        let next = applied.projected;
         let summaries = self.resolved_host_summaries(&next);
         let different = self.snapshot.with_untracked(|old| old != &next);
         let hosts_changed =
@@ -1622,9 +1593,7 @@ impl Ui {
             env_sync_epoch: signal(0),
             card_timelines: signal(BTreeMap::new()),
             card_timeline_lru: stored(Vec::new()),
-            committed_writes: stored(Default::default()),
-            in_flight_mutations: stored(Default::default()),
-            base_snapshot: stored(None),
+            projection: stored(Default::default()),
             in_flight_entities: signal(BTreeSet::new()),
             in_flight_mutating_entities: signal(BTreeSet::new()),
             in_flight_count: signal(0),
@@ -2116,7 +2085,8 @@ impl Ui {
         if card_id.is_empty() {
             return;
         }
-        self.committed_writes.with(|writes| {
+        self.projection.with(|proj| {
+            let writes = proj.committed();
             self.card_timelines.update(|timelines| {
                 let entry = timelines.entry(card_id.to_owned()).or_default();
                 writes.overlay_card_events(card_id, &mut entry.events);
@@ -2156,19 +2126,21 @@ impl Ui {
                 .or_else(|| self.cached_read("timeline.list", &raw_params));
             let hydrated_from_cache = if let Some(val) = cached_val {
                 let parsed = parse_timeline_page(&val);
-                self.committed_writes.with(|writes| {
-                    self.card_timelines.update(|m| {
-                        let state = m.entry(card_id.clone()).or_default();
-                        apply_tail_page(
-                            state,
-                            parsed.events,
-                            parsed.highwater,
-                            parsed.has_more_before,
-                            parsed.oldest_sequence,
-                            writes,
-                            &card_id,
-                        );
-                        self.touch_and_evict_card_timelines(m, &card_id);
+                self.projection.with(|proj| {
+                    proj.reconcile_card_timeline(|writes| {
+                        self.card_timelines.update(|m| {
+                            let state = m.entry(card_id.clone()).or_default();
+                            apply_tail_page(
+                                state,
+                                parsed.events,
+                                parsed.highwater,
+                                parsed.has_more_before,
+                                parsed.oldest_sequence,
+                                writes,
+                                &card_id,
+                            );
+                            self.touch_and_evict_card_timelines(m, &card_id);
+                        });
                     });
                 });
                 if let Some(target_seq) = self.card_event.get_untracked() {
@@ -2218,19 +2190,21 @@ impl Ui {
                 match res {
                     Ok(val) => {
                         let parsed = parse_timeline_page(&val);
-                        self.committed_writes.with(|writes| {
-                            self.card_timelines.update(|m| {
-                                let state = m.entry(cid.clone()).or_default();
-                                apply_tail_page(
-                                    state,
-                                    parsed.events,
-                                    parsed.highwater,
-                                    parsed.has_more_before,
-                                    parsed.oldest_sequence,
-                                    writes,
-                                    &cid,
-                                );
-                                self.touch_and_evict_card_timelines(m, &cid);
+                        self.projection.with(|proj| {
+                            proj.reconcile_card_timeline(|writes| {
+                                self.card_timelines.update(|m| {
+                                    let state = m.entry(cid.clone()).or_default();
+                                    apply_tail_page(
+                                        state,
+                                        parsed.events,
+                                        parsed.highwater,
+                                        parsed.has_more_before,
+                                        parsed.oldest_sequence,
+                                        writes,
+                                        &cid,
+                                    );
+                                    self.touch_and_evict_card_timelines(m, &cid);
+                                });
                             });
                         });
                         if let Some(target_seq) = self.card_event.get_untracked() {
@@ -2280,17 +2254,19 @@ impl Ui {
                 match res {
                     Ok(val) => {
                         let parsed = parse_timeline_page(&val);
-                        self.committed_writes.with(|writes| {
-                            self.card_timelines.update(|m| {
-                                let state = m.entry(cid.clone()).or_default();
-                                apply_incremental_page(
-                                    state,
-                                    parsed.events,
-                                    parsed.highwater,
-                                    writes,
-                                    &cid,
-                                );
-                                self.touch_and_evict_card_timelines(m, &cid);
+                        self.projection.with(|proj| {
+                            proj.reconcile_card_timeline(|writes| {
+                                self.card_timelines.update(|m| {
+                                    let state = m.entry(cid.clone()).or_default();
+                                    apply_incremental_page(
+                                        state,
+                                        parsed.events,
+                                        parsed.highwater,
+                                        writes,
+                                        &cid,
+                                    );
+                                    self.touch_and_evict_card_timelines(m, &cid);
+                                });
                             });
                         });
                     }
@@ -2349,18 +2325,20 @@ impl Ui {
             match res {
                 Ok(val) => {
                     let parsed = parse_timeline_page(&val);
-                    self.committed_writes.with(|writes| {
-                        self.card_timelines.update(|m| {
-                            let state = m.entry(cid.clone()).or_default();
-                            apply_older_page(
-                                state,
-                                parsed.events,
-                                parsed.has_more_before,
-                                parsed.oldest_sequence,
-                                writes,
-                                &cid,
-                            );
-                            self.touch_and_evict_card_timelines(m, &cid);
+                    self.projection.with(|proj| {
+                        proj.reconcile_card_timeline(|writes| {
+                            self.card_timelines.update(|m| {
+                                let state = m.entry(cid.clone()).or_default();
+                                apply_older_page(
+                                    state,
+                                    parsed.events,
+                                    parsed.has_more_before,
+                                    parsed.oldest_sequence,
+                                    writes,
+                                    &cid,
+                                );
+                                self.touch_and_evict_card_timelines(m, &cid);
+                            });
                         });
                     });
                 }
@@ -2407,17 +2385,19 @@ impl Ui {
             match res {
                 Ok(val) => {
                     let parsed = parse_timeline_page(&val);
-                    self.committed_writes.with(|writes| {
-                        self.card_timelines.update(|m| {
-                            let state = m.entry(cid.clone()).or_default();
-                            apply_around_page(
-                                state,
-                                parsed.events,
-                                parsed.has_more_before,
-                                writes,
-                                &cid,
-                            );
-                            self.touch_and_evict_card_timelines(m, &cid);
+                    self.projection.with(|proj| {
+                        proj.reconcile_card_timeline(|writes| {
+                            self.card_timelines.update(|m| {
+                                let state = m.entry(cid.clone()).or_default();
+                                apply_around_page(
+                                    state,
+                                    parsed.events,
+                                    parsed.has_more_before,
+                                    writes,
+                                    &cid,
+                                );
+                                self.touch_and_evict_card_timelines(m, &cid);
+                            });
                         });
                     });
                 }
@@ -2749,12 +2729,15 @@ pub fn refresh(ui: Ui) {
                     });
                 }
             }
-            Ok(Ok(Some((mut snapshot, config, summaries, saved_project)))) => {
+            Ok(Ok(Some((snapshot, config, summaries, saved_project)))) => {
                 crate::backend::commit_snapshot_hash(snapshot.state_hash.clone());
                 let _span = canban_profiler::Span::new("ui.apply");
-                ui.committed_writes
-                    .with(|writes| writes.reconcile_at(&mut snapshot, Some(fetch_write_epoch)));
-                let snapshot = ui.commit_base_and_overlay(snapshot);
+                let Some(snapshot) = ui.apply_server_snapshot_at(snapshot, Some(fetch_write_epoch))
+                else {
+                    finish_pull_refresh(waiters);
+                    finish_refresh(ui);
+                    return;
+                };
                 if ui.notification_resync.replace(false) {
                     ui.notification_delivery
                         .with(|t| t.baseline(&canban_notifications::sound_items(&snapshot)));
@@ -3239,13 +3222,13 @@ fn dispatch_complete_inner(
                 batch(|| {
                     if !config_only {
                         ui.snapshot_epoch.update(|v| *v += 1);
-                        ui.committed_writes.with(|writes| {
-                            writes.record_with_remote_gen(
+                        ui.projection.with(|proj| {
+                            proj.record_committed_write(
                                 method,
                                 &value,
                                 &target_host,
                                 remote_write_gen,
-                            )
+                            );
                         });
                     }
                     #[cfg(not(target_arch = "wasm32"))]
@@ -3263,8 +3246,8 @@ fn dispatch_complete_inner(
                             })
                         })
                     {
-                        ui.committed_writes
-                            .with(|writes| writes.record_terminal_hint(hint));
+                        ui.projection
+                            .with(|proj| proj.record_terminal_hint(hint));
                     }
                     if config_only {
                         match method {
@@ -3287,36 +3270,20 @@ fn dispatch_complete_inner(
                             }
                             _ => {}
                         }
-                    } else if let Some((mut snapshot, config)) = refreshed.filter(|_| !stale) {
+                    } else if let Some((snapshot, config)) = refreshed.filter(|_| !stale) {
                         crate::backend::commit_snapshot_hash(snapshot.state_hash.clone());
-                        ui.committed_writes
-                            .with(|writes| writes.reconcile_at(&mut snapshot, fetch_write_epoch));
-                        let snapshot = ui.commit_base_and_overlay(snapshot);
-                        let summaries = ui.resolved_host_summaries(&snapshot);
-                        if !summaries.is_empty() {
-                            ui.apply_hosts(summaries);
+                        if let Some(snapshot) =
+                            ui.apply_server_snapshot_at(snapshot, fetch_write_epoch)
+                        {
+                            let summaries = ui.resolved_host_summaries(&snapshot);
+                            if !summaries.is_empty() {
+                                ui.apply_hosts(summaries);
+                            }
+                            ui.apply_config(&config);
+                            ui.snapshot.set(snapshot);
                         }
-                        ui.apply_config(&config);
-                        ui.snapshot.set(snapshot);
                     } else if immediate || refresh_failed || value["optimistic_online"] == true {
-                        let has_base = ui
-                            .base_snapshot
-                            .try_with(|b| b.is_some())
-                            .unwrap_or(false);
-                        if has_base {
-                            ui.committed_writes.with(|writes| {
-                                let _ = ui.base_snapshot.try_with(|slot| {
-                                    if let Some(base) = slot.as_mut() {
-                                        writes.overlay(base);
-                                    }
-                                });
-                            });
-                            ui.reproject_snapshot();
-                        } else {
-                            ui.committed_writes.with(|writes| {
-                                ui.snapshot.update(|snapshot| writes.overlay(snapshot));
-                            });
-                        }
+                        ui.overlay_committed_projection();
                     }
                     ui.runtime_clock.set(ui.now_ms());
                 });

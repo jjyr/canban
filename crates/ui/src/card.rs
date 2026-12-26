@@ -289,9 +289,7 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
             if let Ok(value) = result
                 && let Ok(read) = serde_json::from_value::<canban_types::CardRead>(value)
             {
-                let _ = ui
-                    .committed_writes
-                    .try_with(|w| w.record_card_reads(&[read]));
+                ui.record_card_reads(&[read]);
                 guard.finish(true, None);
             } else {
                 guard.finish(false, None);
