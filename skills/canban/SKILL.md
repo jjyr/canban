@@ -113,7 +113,7 @@ Expected JSON schema for `review_draft.json`:
 
 ## Efficient RPC & CLI Usage
 
-CLI and RPC defaults are Agent-first: compact summaries, explicit `--fields` / `--full` expansion (mutually exclusive; `--human` only pretty-prints), keyset pagination on `card.list` / `timeline.list`, and idempotent `request_key` write receipts. See [`docs/agent-response-contract.md`](../../docs/agent-response-contract.md) for the full contract.
+CLI and RPC defaults are Agent-first: compact summaries, explicit `--fields` / `--full` expansion (mutually exclusive; `--human` only pretty-prints), keyset pagination on `card.list` / `timeline.list`, and idempotent `request_key` write receipts. See [`crates/cli/src/main.rs`](../../crates/cli/src/main.rs) and [`docs/development.md`](../../docs/development.md).
 
 ```sh
 "$CANBAN_CLI" snapshot

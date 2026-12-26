@@ -50,7 +50,7 @@ fn format_expiry_countdown(expires_at: u64, now_ms: u64) -> String {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-const CF_SETUP_GUIDE_URL: &str = "https://github.com/jjyr/canban/blob/main/docs/mobile-web.md#3-cloudflare-named-tunnel-mobile-webui";
+const CF_SETUP_GUIDE_URL: &str = "https://canban.dev/docs/remote-hosts/";
 #[cfg(not(target_arch = "wasm32"))]
 const CF_INSTALL_URL: &str =
     "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/";

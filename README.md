@@ -97,7 +97,7 @@ curl -fsSL https://canban.dev/install.sh | bash -s -- --headless
 
 ### Mobile Web App (iOS Safari &amp; Android Chrome)
 
-Start the built-in web gateway and scan the QR code from your phone (works locally, over **Tailscale Serve**, or via an optional **Cloudflare Named Tunnel** HTTPS hostname—both can run simultaneously—and supports **Add to Home Screen**; see [Cloudflare Tunnel Guide](docs/mobile-web.md#3-cloudflare-named-tunnel-mobile-webui)):
+Start the built-in web gateway and scan the QR code from your phone (works locally, over **Tailscale Serve**, or via an optional **Cloudflare Named Tunnel** HTTPS hostname—both can run simultaneously—and supports **Add to Home Screen**; see [Remote Hosts & Mobile Web Guide](https://canban.dev/docs/remote-hosts/)):
 
 ```bash
 canban web start

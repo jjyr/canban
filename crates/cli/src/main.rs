@@ -136,7 +136,7 @@ enum Cmd {
         #[command(subcommand)]
         command: ServiceCmd,
     },
-    /// Call a public operation with JSON parameters. See docs/agent-response-contract.md.
+    /// Call a public operation with JSON parameters. See docs/development.md and crates/app-server/src/commands.rs.
     Call {
         method: String,
         #[arg(default_value = "{}")]

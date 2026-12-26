@@ -97,7 +97,7 @@ curl -fsSL https://canban.dev/install.sh | bash -s -- --headless
 
 ### 移动端 Web App（iOS Safari &amp; Android Chrome）
 
-启动内置 Web 网关并在手机扫码配对（支持局域网、**Tailscale Serve** 或可选的 **Cloudflare Named Tunnel** HTTPS 域名——两者可同时运行——并支持「添加到主屏幕」；详见 [Cloudflare Tunnel 配置文档](docs/mobile-web.md#3-cloudflare-named-tunnel-mobile-webui)）：
+启动内置 Web 网关并在手机扫码配对（支持局域网、**Tailscale Serve** 或可选的 **Cloudflare Named Tunnel** HTTPS 域名——两者可同时运行——并支持「添加到主屏幕」；详见 [远程主机与移动端 Web 文档](https://canban.dev/zh/docs/remote-hosts/)）：
 
 ```bash
 canban web start
