@@ -163,7 +163,7 @@ impl BoardDrag {
         };
         effect(move || {
             ui.index.with(|_| ());
-            ui.card_status.with(|_| ());
+            ui.views.card_status.with(|_| ());
             ui.github.filters.with(|_| ());
             ui.github.gh_status.with(|_| ());
             ui.merging_cards.with(|_| ());
@@ -616,7 +616,7 @@ impl BoardDrag {
         }
     }
     pub fn register(self, stage: &str, reference: ElementRef, scroll: ElementRef) {
-        let position = self.ui.scrolls.with(|m| {
+        let position = self.ui.layout.scrolls.with(|m| {
             m.get(&format!("board:{}:{stage}", self.project_id.get()))
                 .copied()
                 .unwrap_or_default()
@@ -784,6 +784,7 @@ impl BoardDrag {
         if !can_start_drag(
             self.phase.get_untracked(),
             self.ui
+                .sync_state
                 .pending_methods
                 .with_untracked(|m| m.contains("card.move")),
         ) {

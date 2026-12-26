@@ -636,7 +636,8 @@ pub fn sync_git_target(ui: Ui, target: GitSyncTarget) {
     }
     let key = target.sync_key();
     if ui
-        .terminal_git_syncing
+        .terminals
+        .git_syncing
         .with_untracked(|set| set.contains(&key))
     {
         return;
@@ -700,7 +701,7 @@ pub fn sync_git_target(ui: Ui, target: GitSyncTarget) {
         return;
     }
 
-    ui.terminal_git_syncing.update(|set| {
+    ui.terminals.git_syncing.update(|set| {
         set.insert(key.clone());
     });
     ui.status
@@ -736,9 +737,9 @@ pub fn sync_git_target(ui: Ui, target: GitSyncTarget) {
         let result = ui
             .call_in_window("git.sync", params, project_for_route)
             .await;
-        if let Some(mut set) = ui.terminal_git_syncing.try_get() {
+        if let Some(mut set) = ui.terminals.git_syncing.try_get() {
             set.remove(&key);
-            let _ = ui.terminal_git_syncing.try_set(set);
+            let _ = ui.terminals.git_syncing.try_set(set);
         }
         let _ = ui.review_state.read_cache.try_with(|cache| {
             cache.invalidate_checkout(
@@ -893,7 +894,7 @@ fn create_modal(ui: Ui) -> impl IntoElement {
                     return;
                 }
                 ui.overlays.worktree_modal.set(None);
-                ui.terminal_focus.update(|n| *n += 1);
+                ui.terminals.focus.update(|n| *n += 1);
             };
 
             let submit = move || {
@@ -1414,7 +1415,7 @@ fn promote_modal(ui: Ui) -> impl IntoElement {
 
             let close_modal = move || {
                 ui.overlays.worktree_promote.set(None);
-                ui.terminal_focus.update(|n| *n += 1);
+                ui.terminals.focus.update(|n| *n += 1);
             };
 
             let submit = move || {
@@ -1543,7 +1544,7 @@ fn remove_confirm_modal(ui: Ui) -> impl IntoElement {
                 .unwrap_or_else(|| "worktree".into());
             let close_modal = move || {
                 ui.overlays.worktree_remove_confirm.set(None);
-                ui.terminal_focus.update(|n| *n += 1);
+                ui.terminals.focus.update(|n| *n += 1);
             };
             nsh_base::dialog()
                 .animation(canban_ui_kit::motion::modal)

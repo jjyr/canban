@@ -988,9 +988,9 @@ pub fn execute(ui: Ui, id: &str) {
         "forward" => crate::navigation::go(ui, true),
         "new-card" => ui.new_card(),
         "create-card" if ui.page.get_untracked() == "new-card" => {
-            ui.card_submit.update(|n| *n += 1)
+            ui.draft_submit.card_submit.update(|n| *n += 1)
         }
-        "save-card" => ui.task_submit.update(|n| *n += 1),
+        "save-card" => ui.draft_submit.task_submit.update(|n| *n += 1),
         "quick-open" => ui.show_search(false),
         "shortcuts" => {
             ui.utility_bar.popup.set(String::new());
@@ -1495,7 +1495,7 @@ pub fn execute(ui: Ui, id: &str) {
         }
         "interrupt-terminal" => {
             let active_id = ui.files.shell_terminal_id.get_untracked();
-            let entry = ui.terminal_entries.with_untracked(|rows| {
+            let entry = ui.terminals.entries.with_untracked(|rows| {
                 rows.iter()
                     .find(|e| e.saved.id == active_id && e.listed() && e.saved.agent.is_none())
                     .or_else(|| rows.iter().find(|e| e.listed() && e.saved.agent.is_none()))
@@ -1582,7 +1582,7 @@ pub(crate) fn pane_bindings(ui: Ui) {
                     ..Default::default()
                 },
                 move |_| {
-                    ui.card_submit.update(|n| *n += 1);
+                    ui.draft_submit.card_submit.update(|n| *n += 1);
                 },
             );
         }
@@ -1620,8 +1620,8 @@ pub fn bindings(ui: Ui) {
                     && (ui.overlays.quick_open.get_untracked()
                         || !ui.utility_bar.popup.get_untracked().is_empty()
                         || ui.overlays.native_modal.get_untracked()
-                        || ui.terminal_rename.get_untracked().is_some()
-                        || ui.terminal_close_confirm.get_untracked().is_some()
+                        || ui.terminals.rename.get_untracked().is_some()
+                        || ui.terminals.close_confirm.get_untracked().is_some()
                         || ui.overlays.worktree_modal.get_untracked().is_some()
                         || ui.overlays.worktree_promote.get_untracked().is_some()
                         || ui
@@ -1696,8 +1696,8 @@ pub fn bindings(ui: Ui) {
             if !ui.overlays.quick_open.get_untracked()
                 && ui.utility_bar.popup.get_untracked().is_empty()
                 && !ui.overlays.native_modal.get_untracked()
-                && ui.terminal_rename.get_untracked().is_none()
-                && ui.terminal_close_confirm.get_untracked().is_none()
+                && ui.terminals.rename.get_untracked().is_none()
+                && ui.terminals.close_confirm.get_untracked().is_none()
                 && ui.overlays.worktree_modal.get_untracked().is_none()
                 && ui.overlays.worktree_promote.get_untracked().is_none()
                 && ui

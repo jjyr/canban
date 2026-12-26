@@ -26,7 +26,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
             })
             .into_element()
         },
-        ui.board_width,
+        ui.layout.board_width,
         full,
         requested,
         move || ui.dismiss_workspace_pane(),

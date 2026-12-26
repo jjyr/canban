@@ -104,11 +104,13 @@ pub fn output_panel(ui: Ui) -> impl IntoElement {
                 .justify_between()
                 .child(label("Output / report"))
                 .child(action("Clear", Variant::Quiet, move |_| {
-                    ui.output_request.set(ui.output_request.get_untracked() + 1);
-                    ui.output.set(String::new());
+                    ui.output_review
+                        .output_request
+                        .set(ui.output_review.output_request.get_untracked() + 1);
+                    ui.output_review.output.set(String::new());
                 })),
         )
-        .child(nsh_base::text_view().markdown(move || Some(ui.output.get().into())))
+        .child(nsh_base::text_view().markdown(move || Some(ui.output_review.output.get().into())))
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub mod workflow;

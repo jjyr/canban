@@ -587,7 +587,7 @@ pub fn after_archive(ui: Ui, archived_project_id: &str) {
         ui.card.set(String::new());
         ui.card_standalone.set(false);
         ui.card_terminal_focused.set(false);
-        ui.new_draft.set(String::new());
+        ui.draft_submit.new_draft.set(String::new());
         ui.clear_output();
         ui.drafts.with(|map| {
             map.remove(&format!("new-card:{archived_pid}"));
@@ -633,7 +633,7 @@ pub fn archive_confirm_modal(ui: Ui) -> impl IntoElement {
             });
             let close_modal = move || {
                 ui.overlays.project_archive_confirm.set(None);
-                ui.terminal_focus.update(|n| *n += 1);
+                ui.terminals.focus.update(|n| *n += 1);
             };
             let card_word = if card_count == 1 { "Card" } else { "Cards" };
             nsh_base::dialog()
@@ -782,7 +782,7 @@ pub fn restore_project_modal(ui: Ui) -> impl IntoElement {
 
             let close_modal = move || {
                 ui.overlays.project_restore_modal.set(None);
-                ui.terminal_focus.update(|n| *n += 1);
+                ui.terminals.focus.update(|n| *n += 1);
             };
 
             nsh_base::dialog()

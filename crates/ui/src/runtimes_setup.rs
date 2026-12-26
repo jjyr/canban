@@ -91,25 +91,25 @@ pub fn canban_skill_onboarding_section(ui: Ui) -> SectionGroup {
     .child(canban_skill_box(ui))
 }
 
-/// Refresh `ui.agent_catalog` on the effective configuration host.
+/// Refresh `ui.catalog_sync.catalog` on the effective configuration host.
 pub fn refresh_catalog(ui: Ui) {
     let host_id = ui.effective_config_host();
     refresh_catalog_for_host(ui, &host_id);
 }
 
-/// Refresh `ui.agent_catalog` for a specific `canband` host (`"local"` or remote `host_id`).
+/// Refresh `ui.catalog_sync.catalog` for a specific `canband` host (`"local"` or remote `host_id`).
 pub fn refresh_catalog_for_host(ui: Ui, host_id: &str) {
     refresh_catalog_for_host_inner(ui, host_id, false);
 }
 
-/// Force-refresh `ui.agent_catalog` on the effective configuration host (`force_refresh: true`),
+/// Force-refresh `ui.catalog_sync.catalog` on the effective configuration host (`force_refresh: true`),
 /// clearing cached CLI model probes so newly released models are discovered immediately.
 pub fn force_refresh_catalog(ui: Ui) {
     let host_id = ui.effective_config_host();
     force_refresh_catalog_for_host(ui, &host_id);
 }
 
-/// Force-refresh `ui.agent_catalog` for a specific `canband` host (`force_refresh: true`).
+/// Force-refresh `ui.catalog_sync.catalog` for a specific `canband` host (`force_refresh: true`).
 pub fn force_refresh_catalog_for_host(ui: Ui, host_id: &str) {
     refresh_catalog_for_host_inner(ui, host_id, true);
 }
@@ -182,7 +182,7 @@ fn refresh_catalog_for_host_inner(ui: Ui, host_id: &str, force_refresh: bool) {
                     apply_op_to_catalog(&mut val, op, None);
                 }
                 sync_catalog_agents_with_profiles(&mut val, &cur_profiles);
-                let _ = ui.agent_catalog.try_set(val);
+                let _ = ui.catalog_sync.catalog.try_set(val);
             }
             Ok(Err(e)) => {
                 let _ = ui.operation_error.try_set(format!("{e:#}"));
@@ -718,13 +718,14 @@ fn apply_op_to_profiles(
 }
 
 pub(crate) fn dispatch_agents_save(ui: Ui, payload: Value, on_ok: impl FnOnce(&Config) + 'static) {
-    let raw_cat = ui.agent_catalog.get_untracked();
+    let raw_cat = ui.catalog_sync.catalog.get_untracked();
     if !crate::backend::is_connected() {
         ui.update_runtimes(|all, def| apply_op_to_profiles(all, def, &payload, &raw_cat));
-        ui.agent_catalog
+        ui.catalog_sync
+            .catalog
             .update(|cat| apply_op_to_catalog(cat, &payload, None));
         let cfg = Config {
-            default_agent: ui.default_agent.get_untracked(),
+            default_agent: ui.scheduler_prefs.default_agent.get_untracked(),
             onboarded: ui.onboarded.get_untracked(),
             runtimes: ui.all_runtimes.get_untracked(),
             ..Default::default()
@@ -736,7 +737,7 @@ pub(crate) fn dispatch_agents_save(ui: Ui, payload: Value, on_ok: impl FnOnce(&C
         return;
     }
     let prev_all = ui.all_runtimes.get_untracked();
-    let prev_def = ui.default_agent.get_untracked();
+    let prev_def = ui.scheduler_prefs.default_agent.get_untracked();
     let prev_onboarded = ui.onboarded.get_untracked();
     let prev_cat = raw_cat.clone();
 
@@ -749,7 +750,8 @@ pub(crate) fn dispatch_agents_save(ui: Ui, payload: Value, on_ok: impl FnOnce(&C
             .try_with(|list| list.push((next_epoch, payload.clone())));
     }
     ui.update_runtimes(|all, def| apply_op_to_profiles(all, def, &payload, &raw_cat));
-    ui.agent_catalog
+    ui.catalog_sync
+        .catalog
         .update(|cat| apply_op_to_catalog(cat, &payload, None));
 
     let payload_for_cb = payload.clone();
@@ -757,7 +759,8 @@ pub(crate) fn dispatch_agents_save(ui: Ui, payload: Value, on_ok: impl FnOnce(&C
         Ok(val) => {
             let cfg = serde_json::from_value::<Config>(val)
                 .unwrap_or_else(|_| crate::config_for_host(&ui.effective_config_host()));
-            ui.agent_catalog
+            ui.catalog_sync
+                .catalog
                 .update(|cat| apply_op_to_catalog(cat, &payload_for_cb, Some(&cfg)));
             on_ok(&cfg);
         }
@@ -768,7 +771,7 @@ pub(crate) fn dispatch_agents_save(ui: Ui, payload: Value, on_ok: impl FnOnce(&C
                     *def = prev_def;
                 });
                 ui.onboarded.set(prev_onboarded);
-                ui.agent_catalog.set(prev_cat);
+                ui.catalog_sync.catalog.set(prev_cat);
             });
         }
     });
@@ -840,7 +843,7 @@ fn fallback_catalog_entries(all_profiles: &[RuntimeConfig]) -> Vec<Value> {
 }
 
 fn catalog_agents(ui: Ui) -> Vec<Value> {
-    let catalog = ui.agent_catalog.get();
+    let catalog = ui.catalog_sync.catalog.get();
     if let Some(arr) = catalog["agents"].as_array() {
         return arr.clone();
     }
@@ -2265,7 +2268,9 @@ fn agent_tile(
 
 /// Dedicated Onboarding & Re-runnable Agent Setup screen (`page == "agent-setup"`).
 pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
-    if ui.agent_catalog.with_untracked(Value::is_null) || !ui.catalog_sync.loading.get_untracked() {
+    if ui.catalog_sync.catalog.with_untracked(Value::is_null)
+        || !ui.catalog_sync.loading.get_untracked()
+    {
         refresh_catalog(ui);
     }
 
@@ -2376,7 +2381,7 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                         ))
                         .child(dynamic(move || {
                             let rows = catalog_agents(ui);
-                            let probing = ui.agent_catalog.with(Value::is_null)
+                            let probing = ui.catalog_sync.catalog.with(Value::is_null)
                                 && ui.catalog_sync.loading.get();
                             let installed: Vec<Value> = rows
                                 .iter()
@@ -2518,7 +2523,7 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                                             let next_ep = ui.catalog_sync.config_epoch.get_untracked() + 1;
                                             ui.catalog_sync.config_epoch.set(next_ep);
                                             if let Ok(cfg) = serde_json::from_value::<Config>(val) {
-                                                ui.agent_catalog.update(|cat| {
+                                                ui.catalog_sync.catalog.update(|cat| {
                                                     if cat.is_null() {
                                                         return;
                                                     }
@@ -2650,7 +2655,9 @@ fn agent_env_toggle_button(
 
 /// Global Settings section for machine-level CLI Runtimes (`agy`, `codex`, `claude`, `pi`, …).
 pub fn global_settings_section(ui: Ui) -> impl IntoElement {
-    if ui.agent_catalog.with_untracked(Value::is_null) || !ui.catalog_sync.loading.get_untracked() {
+    if ui.catalog_sync.catalog.with_untracked(Value::is_null)
+        || !ui.catalog_sync.loading.get_untracked()
+    {
         refresh_catalog(ui);
     }
 
@@ -2878,7 +2885,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
             .child(dynamic(move || {
                 let rows = catalog_agents(ui);
                 let all_profs = ui.all_runtimes.get();
-                let cat_val = ui.agent_catalog.get();
+                let cat_val = ui.catalog_sync.catalog.get();
                 let probing = cat_val.is_null() && ui.catalog_sync.loading.get();
                 let active_custom_model = custom_editor.target.get();
                 let active_command = cmd_editor.target.get();

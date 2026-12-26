@@ -1713,7 +1713,7 @@ pub fn render_card_delivery_banner(ui: Ui) -> impl IntoElement {
         };
         let default_prof = if c.active() && !c.resolved() && active_review.is_none() {
             let _ = ui.snapshot.with(|s| s.default_acp_agent.clone());
-            let _ = ui.default_agent.get();
+            let _ = ui.scheduler_prefs.default_agent.get();
             crate::sessions::default_profile(ui)
         } else {
             String::new()

@@ -848,7 +848,7 @@ fn render_narrative(
                                             if !crate::backend::is_connected() {
                                                 let card_id = confirm_card.clone();
                                                 let cid = confirm_cid.clone();
-                                                ui.card_timelines.update(|timelines| {
+                                                ui.timelines.entries.update(|timelines| {
                                                     if let Some(st) = timelines.get_mut(&card_id)
                                                         && let Some(ev) = st
                                                             .events
@@ -946,7 +946,7 @@ fn render_narrative(
                             body.set(updated.clone());
                             let card_id = save_card.clone();
                             let cid = save_cid.clone();
-                            ui.card_timelines.update(|timelines| {
+                            ui.timelines.entries.update(|timelines| {
                                 if let Some(st) = timelines.get_mut(&card_id)
                                     && let Some(ev) = st.events.iter_mut().find(|e| e.id == cid)
                                 {

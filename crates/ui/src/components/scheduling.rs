@@ -6,7 +6,7 @@ use serde_json::json;
 
 pub fn summary(ui: Ui) -> impl IntoElement {
     muted(move || {
-        let max_agents = ui.max_agents.get();
+        let max_agents = ui.scheduler_prefs.max_agents.get();
         let (active, queued) = ui.snapshot.with(|snapshot| {
             (
                 crate::backend::active_agent_count(snapshot),
@@ -21,7 +21,7 @@ pub fn summary(ui: Ui) -> impl IntoElement {
                     .count(),
             )
         });
-        let (idle, need_you) = ui.overview_rows.with(|rows| {
+        let (idle, need_you) = ui.views.overview_rows.with(|rows| {
             (
                 rows.iter().filter(|r| r.group == "Idle").count(),
                 rows.iter().filter(|r| r.actionable()).count(),
@@ -34,19 +34,19 @@ pub fn summary(ui: Ui) -> impl IntoElement {
 }
 
 pub fn settings(ui: Ui) -> impl IntoElement {
-    let max_draft = signal(ui.max_agents.get_untracked().to_string());
-    let idle_draft = signal(ui.idle_minutes.get_untracked().to_string());
+    let max_draft = signal(ui.scheduler_prefs.max_agents.get_untracked().to_string());
+    let idle_draft = signal(ui.scheduler_prefs.idle_minutes.get_untracked().to_string());
     let error = signal(String::new());
     let tracked_host = stored(ui.settings_host.get_untracked());
     let last_synced = stored((
-        ui.max_agents.get_untracked(),
-        ui.idle_minutes.get_untracked(),
+        ui.scheduler_prefs.max_agents.get_untracked(),
+        ui.scheduler_prefs.idle_minutes.get_untracked(),
     ));
 
     effect(move || {
         let cur_host = ui.settings_host.get();
-        let max_v = ui.max_agents.get();
-        let idle_v = ui.idle_minutes.get();
+        let max_v = ui.scheduler_prefs.max_agents.get();
+        let idle_v = ui.scheduler_prefs.idle_minutes.get();
         if tracked_host.get() != cur_host || last_synced.get() != (max_v, idle_v) {
             tracked_host.replace(cur_host);
             last_synced.replace((max_v, idle_v));
@@ -64,24 +64,25 @@ pub fn settings(ui: Ui) -> impl IntoElement {
         max_draft.set(next_max.to_string());
         idle_draft.set(next_idle.to_string());
         error.set(String::new());
-        if next_max == ui.max_agents.get_untracked() && next_idle == ui.idle_minutes.get_untracked()
+        if next_max == ui.scheduler_prefs.max_agents.get_untracked()
+            && next_idle == ui.scheduler_prefs.idle_minutes.get_untracked()
         {
             return;
         }
         if !crate::backend::is_connected() {
             last_synced.replace((next_max, next_idle));
-            ui.max_agents.set(next_max);
-            ui.idle_minutes.set(next_idle);
+            ui.scheduler_prefs.max_agents.set(next_max);
+            ui.scheduler_prefs.idle_minutes.set(next_idle);
             return;
         }
         if ui.is_method_pending("scheduler.configure") {
             return;
         }
-        let prev_max = ui.max_agents.get_untracked();
-        let prev_idle = ui.idle_minutes.get_untracked();
+        let prev_max = ui.scheduler_prefs.max_agents.get_untracked();
+        let prev_idle = ui.scheduler_prefs.idle_minutes.get_untracked();
         last_synced.replace((next_max, next_idle));
-        ui.max_agents.set(next_max);
-        ui.idle_minutes.set(next_idle);
+        ui.scheduler_prefs.max_agents.set(next_max);
+        ui.scheduler_prefs.idle_minutes.set(next_idle);
         dispatch_complete(
             ui,
             "scheduler.configure",
@@ -92,8 +93,8 @@ pub fn settings(ui: Ui) -> impl IntoElement {
                 }
                 Err(e) => {
                     last_synced.replace((prev_max, prev_idle));
-                    ui.max_agents.set(prev_max);
-                    ui.idle_minutes.set(prev_idle);
+                    ui.scheduler_prefs.max_agents.set(prev_max);
+                    ui.scheduler_prefs.idle_minutes.set(prev_idle);
                     let _ = max_draft.try_set(prev_max.to_string());
                     let _ = idle_draft.try_set(prev_idle.to_string());
                     let _ = error.try_set(e);
@@ -127,13 +128,13 @@ pub fn settings(ui: Ui) -> impl IntoElement {
             .parse::<usize>()
             .ok()
             .filter(|n| *n > 0)
-            .unwrap_or_else(|| ui.max_agents.get_untracked());
+            .unwrap_or_else(|| ui.scheduler_prefs.max_agents.get_untracked());
         let next = (cur as isize + delta).max(1) as usize;
         let idle_val = idle_draft
             .get_untracked()
             .trim()
             .parse::<u64>()
-            .unwrap_or_else(|_| ui.idle_minutes.get_untracked());
+            .unwrap_or_else(|_| ui.scheduler_prefs.idle_minutes.get_untracked());
         commit(next, idle_val);
     };
 
@@ -142,7 +143,7 @@ pub fn settings(ui: Ui) -> impl IntoElement {
             .get_untracked()
             .trim()
             .parse::<u64>()
-            .unwrap_or_else(|_| ui.idle_minutes.get_untracked());
+            .unwrap_or_else(|_| ui.scheduler_prefs.idle_minutes.get_untracked());
         let next = (cur as i64 + delta).max(0) as u64;
         let max_val = max_draft
             .get_untracked()
@@ -150,7 +151,7 @@ pub fn settings(ui: Ui) -> impl IntoElement {
             .parse::<usize>()
             .ok()
             .filter(|n| *n > 0)
-            .unwrap_or_else(|| ui.max_agents.get_untracked());
+            .unwrap_or_else(|| ui.scheduler_prefs.max_agents.get_untracked());
         commit(max_val, next);
     };
 

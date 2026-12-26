@@ -394,9 +394,10 @@ impl UtilityBarState {
     }
 }
 
-/// Crate-internal runtime agent catalog synchronization state and queued config operations.
+/// Crate-internal runtime agent catalog payload, synchronization state, and queued config operations.
 #[derive(Clone, Copy)]
 pub(crate) struct AgentCatalogSync {
+    pub(crate) catalog: Signal<Value>,
     pub(crate) loading: Signal<bool>,
     pub(crate) config_epoch: Signal<u64>,
     pub(crate) catalog_epoch: Signal<u64>,
@@ -408,6 +409,7 @@ pub(crate) struct AgentCatalogSync {
 impl AgentCatalogSync {
     fn new() -> Self {
         Self {
+            catalog: signal(Value::Null),
             loading: signal(false),
             config_epoch: signal(0),
             catalog_epoch: signal(0),
@@ -465,10 +467,11 @@ impl ArchiveViewState {
     }
 }
 
-/// Diagnostics panel payload, active log source, and loading flag.
+/// Diagnostics panel payload, logs payload, active log source, and loading flag.
 #[derive(Clone, Copy)]
 pub(crate) struct DiagnosticsUiState {
     pub(crate) data: Signal<Value>,
+    pub(crate) logs: Signal<Value>,
     pub(crate) log_source: Signal<String>,
     pub(crate) loading: Signal<bool>,
 }
@@ -477,13 +480,14 @@ impl DiagnosticsUiState {
     fn new() -> Self {
         Self {
             data: signal(Value::Null),
+            logs: signal(Value::Null),
             log_source: signal("server".into()),
             loading: signal(false),
         }
     }
 }
 
-/// Multi-host reconnect epochs, paired devices preview, and sync queue preview.
+/// Multi-host reconnect epochs, paired devices preview, sync queue preview, and LAN/Tailscale discovery.
 #[derive(Clone, Copy)]
 pub(crate) struct HostPreviewState {
     /// Per-remote-host reconnect epoch bumped whenever a remote host transitions back
@@ -491,6 +495,8 @@ pub(crate) struct HostPreviewState {
     pub(crate) connect_epochs: Signal<BTreeMap<String, u64>>,
     pub(crate) paired_devices: Signal<Option<PairedDevicesPreview>>,
     pub(crate) sync: Signal<Vec<SyncItemView>>,
+    pub(crate) discovery: Signal<DiscoveryCatalog>,
+    pub(crate) discovery_loading: Signal<bool>,
 }
 
 impl HostPreviewState {
@@ -499,6 +505,331 @@ impl HostPreviewState {
             connect_epochs: signal(BTreeMap::new()),
             paired_devices: signal(None),
             sync: signal(Vec::new()),
+            discovery: signal(DiscoveryCatalog::default()),
+            discovery_loading: signal(false),
+        }
+    }
+}
+
+/// Paired read-only identity and memoized snapshot projection for a mounted Card view
+/// (retained during exit animations so both stay in lockstep).
+#[derive(Clone, Copy)]
+pub(crate) struct CardViewMount {
+    pub(crate) id: Signal<String>,
+    pub(crate) card: Memo<Option<Card>>,
+}
+
+/// Crate-internal terminal drawer, rename/close dialogs, active close/sync sets, and entries memo.
+#[derive(Clone, Copy)]
+pub(crate) struct TerminalUiState {
+    pub(crate) focus: Signal<u64>,
+    pub(crate) rename: Signal<Option<String>>,
+    pub(crate) close_confirm: Signal<Option<String>>,
+    pub(crate) closing: Signal<BTreeSet<String>>,
+    pub(crate) git_syncing: Signal<BTreeSet<String>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) entries: Memo<Vec<crate::terminals::Entry>>,
+    pub(crate) card_context: Signal<String>,
+    pub(crate) sidebar: Signal<bool>,
+    pub(crate) width: Signal<f32>,
+    pub(crate) recent: Stored<BTreeMap<String, String>>,
+}
+
+impl TerminalUiState {
+    fn new(
+        #[cfg(not(target_arch = "wasm32"))] entries: Memo<Vec<crate::terminals::Entry>>,
+    ) -> Self {
+        Self {
+            focus: signal(0),
+            rename: signal(None),
+            close_confirm: signal(None),
+            closing: signal(BTreeSet::new()),
+            git_syncing: signal(BTreeSet::new()),
+            #[cfg(not(target_arch = "wasm32"))]
+            entries,
+            card_context: signal(String::new()),
+            sidebar: signal(true),
+            width: signal(260.),
+            recent: stored(BTreeMap::new()),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn for_pane(self) -> Self {
+        Self {
+            focus: signal(0),
+            rename: signal(None),
+            close_confirm: signal(None),
+            card_context: signal(String::new()),
+            sidebar: signal(false),
+            width: signal(230.),
+            ..self
+        }
+    }
+}
+
+/// New-card draft identity, submission counters, and editor focus trigger.
+#[derive(Clone, Copy)]
+pub(crate) struct CardDraftSubmitState {
+    pub(crate) new_draft: Signal<String>,
+    pub(crate) draft_epoch: Signal<u64>,
+    pub(crate) draft_status: Signal<u64>,
+    pub(crate) card_target: Signal<String>,
+    pub(crate) card_submit: Signal<u64>,
+    pub(crate) task_submit: Signal<u64>,
+    pub(crate) editor_focus: Signal<u64>,
+}
+
+impl CardDraftSubmitState {
+    fn new() -> Self {
+        Self {
+            new_draft: signal(String::new()),
+            draft_epoch: signal(0),
+            draft_status: signal(0),
+            card_target: signal(String::new()),
+            card_submit: signal(0),
+            task_submit: signal(0),
+            editor_focus: signal(0),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn for_pane(self) -> Self {
+        Self {
+            new_draft: signal(String::new()),
+            card_target: signal(String::new()),
+            card_submit: signal(0),
+            task_submit: signal(0),
+            editor_focus: signal(0),
+            ..self
+        }
+    }
+}
+
+/// Derived reactive memos computed from `snapshot` and pane selection.
+#[derive(Clone, Copy)]
+pub(crate) struct SnapshotDerivedViews {
+    pub(crate) card_status: Memo<Rc<BTreeMap<String, crate::index::CardStatusDigest>>>,
+    pub(crate) link_lookup: Memo<Rc<crate::index::LinkLookup>>,
+    pub(crate) known_tags: Memo<Rc<crate::index::KnownTagsIndex>>,
+    pub(crate) overview_rows: Memo<Rc<Vec<canban_notifications::OverviewRow>>>,
+    pub(crate) sound_items: Memo<Vec<String>>,
+    pub(crate) reminder_counts: Memo<BTreeMap<String, canban_notifications::ReminderCount>>,
+    pub(crate) active_card: Memo<Option<Card>>,
+    pub(crate) active_project: Memo<Option<Project>>,
+    pub(crate) github_account: Memo<GitHubAccount>,
+}
+
+impl SnapshotDerivedViews {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn for_pane(
+        self,
+        snapshot: Signal<Snapshot>,
+        project: Signal<String>,
+        card: Signal<String>,
+    ) -> Self {
+        Self {
+            active_card: computed(move || {
+                let id = card.get();
+                snapshot.with(|s| s.cards.iter().find(|c| c.id == id).cloned())
+            }),
+            active_project: computed(move || {
+                let id = project.get();
+                snapshot.with(|s| s.projects.iter().find(|p| p.id == id).cloned())
+            }),
+            ..self
+        }
+    }
+}
+
+/// Pane-local layout geometry, focus flags, and per-route scroll offsets.
+#[derive(Clone, Copy)]
+pub(crate) struct PaneLayoutState {
+    pub(crate) scrolls: Stored<BTreeMap<String, Point<Points>>>,
+    pub(crate) expanded: Signal<bool>,
+    pub(crate) focused_card: Signal<bool>,
+    pub(crate) board_width: Signal<f32>,
+    pub(crate) card_terminal_width: Signal<f32>,
+}
+
+impl PaneLayoutState {
+    fn new() -> Self {
+        Self {
+            scrolls: stored(BTreeMap::new()),
+            expanded: signal(false),
+            focused_card: signal(false),
+            board_width: signal(700.0),
+            card_terminal_width: signal(520.0),
+        }
+    }
+}
+
+/// Window-shared snapshot projection engine and entity-level in-flight mutation sets.
+#[derive(Clone, Copy)]
+pub(crate) struct OptimisticProjectionState {
+    pub(crate) projection: Stored<submission::SnapshotProjection>,
+    pub(crate) in_flight_entities: Signal<BTreeSet<String>>,
+    pub(crate) in_flight_mutating_entities: Signal<BTreeSet<String>>,
+}
+
+impl OptimisticProjectionState {
+    fn new() -> Self {
+        Self {
+            projection: stored(Default::default()),
+            in_flight_entities: signal(BTreeSet::new()),
+            in_flight_mutating_entities: signal(BTreeSet::new()),
+        }
+    }
+}
+
+/// Window-shared command concurrency, coalesced refresh queue, and sync epochs.
+#[derive(Clone, Copy)]
+pub(crate) struct RefreshCommandState {
+    pub(crate) pending_methods: Signal<BTreeSet<&'static str>>,
+    pub(crate) pending_concurrent: Stored<usize>,
+    pub(crate) refresh_pending: Signal<RefreshPending>,
+    pub(crate) pull_refresh_waiters: Stored<Vec<Signal<bool>>>,
+    pub(crate) env_sync_epoch: Signal<u64>,
+    pub(crate) activity_flush_seq: Signal<u64>,
+}
+
+impl RefreshCommandState {
+    fn new() -> Self {
+        Self {
+            pending_methods: signal(BTreeSet::new()),
+            pending_concurrent: stored(0),
+            refresh_pending: signal(RefreshPending::None),
+            pull_refresh_waiters: stored(Vec::new()),
+            env_sync_epoch: signal(0),
+            activity_flush_seq: signal(0),
+        }
+    }
+}
+
+/// Window-shared app update status payload and check/install busy flags.
+#[derive(Clone, Copy)]
+pub(crate) struct UpdateUiState {
+    pub(crate) data: Signal<Value>,
+    pub(crate) loading: Signal<bool>,
+    pub(crate) busy: Signal<bool>,
+}
+
+impl UpdateUiState {
+    fn new() -> Self {
+        Self {
+            data: signal(json!({"build":crate::backend::build_info(),"state":{}})),
+            loading: signal(false),
+            busy: signal(false),
+        }
+    }
+}
+
+/// Window-shared bounded LRU cache for paginated card timelines.
+#[derive(Clone, Copy)]
+pub(crate) struct CardTimelineCache {
+    pub(crate) entries: Signal<BTreeMap<String, CardTimelineState>>,
+    pub(crate) lru: Stored<Vec<String>>,
+}
+
+impl CardTimelineCache {
+    fn new() -> Self {
+        Self {
+            entries: signal(BTreeMap::new()),
+            lru: stored(Vec::new()),
+        }
+    }
+}
+
+/// Window-shared installed font catalog and loading state.
+#[derive(Clone, Copy)]
+pub(crate) struct FontCatalogState {
+    #[cfg(feature = "native-client")]
+    pub(crate) installed: Signal<Option<canban_terminal::InstalledFonts>>,
+    #[cfg(not(feature = "native-client"))]
+    pub(crate) installed: Signal<Option<InstalledFonts>>,
+    pub(crate) loading: Signal<bool>,
+}
+
+impl FontCatalogState {
+    fn new() -> Self {
+        Self {
+            installed: {
+                #[cfg(feature = "native-client")]
+                {
+                    signal(canban_terminal::try_installed_fonts())
+                }
+                #[cfg(not(feature = "native-client"))]
+                {
+                    signal(None)
+                }
+            },
+            loading: signal(false),
+        }
+    }
+}
+
+/// Pane-local run output drawer and review preview request epochs.
+#[derive(Clone, Copy)]
+pub(crate) struct OutputReviewState {
+    pub(crate) output: Signal<String>,
+    pub(crate) output_observed_at: Signal<Option<u64>>,
+    pub(crate) output_request: Signal<u64>,
+    pub(crate) review_request: Signal<u64>,
+}
+
+impl OutputReviewState {
+    fn new() -> Self {
+        Self {
+            output: signal(String::new()),
+            output_observed_at: signal(None),
+            output_request: signal(0),
+            review_request: signal(0),
+        }
+    }
+}
+
+/// Window-shared desktop notification delivery tracker and resync flag.
+#[derive(Clone, Copy)]
+pub(crate) struct NotificationSyncState {
+    pub(crate) delivery: Stored<canban_notifications::DeliveryTracker>,
+    pub(crate) resync: Stored<bool>,
+}
+
+impl NotificationSyncState {
+    fn new() -> Self {
+        Self {
+            delivery: stored(Default::default()),
+            resync: stored(true),
+        }
+    }
+}
+
+/// Per-pane mirror of host scheduler and terminal environment preferences.
+#[derive(Clone, Copy)]
+pub(crate) struct HostSchedulerPrefs {
+    pub(crate) default_agent: Signal<String>,
+    pub(crate) max_agents: Signal<usize>,
+    pub(crate) idle_minutes: Signal<u64>,
+    pub(crate) terminal_env_mode: Signal<HostTerminalEnvMode>,
+}
+
+impl HostSchedulerPrefs {
+    fn from_config(cfg: &Config) -> Self {
+        Self {
+            default_agent: signal(cfg.default_agent.clone()),
+            max_agents: signal(cfg.scheduler.max_agents),
+            idle_minutes: signal(cfg.scheduler.idle_minutes),
+            terminal_env_mode: signal(cfg.terminal_env_mode),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn for_pane(self) -> Self {
+        Self {
+            default_agent: signal(self.default_agent.get_untracked()),
+            max_agents: signal(self.max_agents.get_untracked()),
+            idle_minutes: signal(self.idle_minutes.get_untracked()),
+            terminal_env_mode: signal(self.terminal_env_mode.get_untracked()),
         }
     }
 }
@@ -530,16 +861,8 @@ pub struct Ui {
     /// Optional host adapter for the reusable Board drop intent (Gallery uses local fixtures).
     #[cfg(not(target_arch = "wasm32"))]
     pub board_move: Stored<Option<crate::board::DropHandler>>,
-    pub new_draft: Signal<String>,
-    pub draft_epoch: Signal<u64>,
-    pub draft_status: Signal<u64>,
-    pub card_target: Signal<String>,
-    pub card_submit: Signal<u64>,
-    pub update: Signal<Value>,
-    pub update_loading: Signal<bool>,
-    pub update_busy: Signal<bool>,
-    pub task_submit: Signal<u64>,
-    pub editor_focus: Signal<u64>,
+    pub(crate) draft_submit: CardDraftSubmitState,
+    pub(crate) app_update: UpdateUiState,
     pub(crate) utility_bar: UtilityBarState,
     #[cfg(not(target_arch = "wasm32"))]
     pub agent_popover: crate::components::agent_popover::AgentPopoverState,
@@ -548,61 +871,37 @@ pub struct Ui {
     pub usage_loading: Signal<bool>,
     pub terminal_selection: Signal<String>,
     pub terminal_tabs: Signal<Vec<String>>,
-    pub terminal_focus: Signal<u64>,
-    pub terminal_rename: Signal<Option<String>>,
-    pub terminal_close_confirm: Signal<Option<String>>,
-    pub closing_terminals: Signal<BTreeSet<String>>,
-    pub terminal_git_syncing: Signal<BTreeSet<String>>,
-    #[cfg(not(target_arch = "wasm32"))]
-    pub terminal_entries: Memo<Vec<crate::terminals::Entry>>,
+    pub(crate) terminals: TerminalUiState,
     pub operation_error: Signal<String>,
     pub backend_notice: Signal<String>,
     #[cfg(not(target_arch = "wasm32"))]
     pub history: Signal<crate::navigation::History>,
     pub card_standalone: Signal<bool>,
     pub card_tab: Signal<String>,
-    pub terminal_card_context: Signal<String>,
-    pub terminal_sidebar: Signal<bool>,
-    pub terminal_width: Signal<f32>,
     pub search_query: Signal<String>,
     pub local_tags: Signal<BTreeSet<String>>,
     pub(crate) caches: UiCaches,
     pub snapshot: Signal<Snapshot>,
     pub snapshot_ready: Signal<bool>,
     pub index: Memo<Rc<crate::index::SnapshotIndex>>,
-    pub card_status: Memo<Rc<BTreeMap<String, crate::index::CardStatusDigest>>>,
-    pub link_lookup: Memo<Rc<crate::index::LinkLookup>>,
-    pub known_tags: Memo<Rc<crate::index::KnownTagsIndex>>,
-    pub overview_rows: Memo<Rc<Vec<canban_notifications::OverviewRow>>>,
+    pub(crate) views: SnapshotDerivedViews,
     pub reminders: Memo<Vec<canban_notifications::Reminder>>,
-    pub sound_items: Memo<Vec<String>>,
-    pub reminder_counts: Memo<BTreeMap<String, canban_notifications::ReminderCount>>,
-    pub active_card: Memo<Option<Card>>,
-    pub card_view_card: Option<Memo<Option<Card>>>,
-    pub active_project: Memo<Option<Project>>,
-    pub github_account: Memo<GitHubAccount>,
     pub bots: Memo<Vec<Bot>>,
-    pub notification_delivery: Stored<canban_notifications::DeliveryTracker>,
-    pub notification_resync: Stored<bool>,
+    pub(crate) notifications: NotificationSyncState,
     pub runtimes: Signal<Vec<RuntimeConfig>>,
     pub all_runtimes: Signal<Vec<RuntimeConfig>>,
-    pub default_agent: Signal<String>,
     pub onboarded: Signal<bool>,
-    pub agent_catalog: Signal<Value>,
     pub(crate) catalog_sync: AgentCatalogSync,
-    pub max_agents: Signal<usize>,
-    pub idle_minutes: Signal<u64>,
-    pub terminal_env_mode: Signal<HostTerminalEnvMode>,
+    pub(crate) scheduler_prefs: HostSchedulerPrefs,
     pub(crate) overview: OverviewState,
-    pub terminal_recent: Stored<BTreeMap<String, String>>,
     pub card_event: Signal<Option<u64>>,
     pub project: Signal<String>,
     pub(crate) pending_remote_project:
         Stored<Option<crate::projects::selection::PendingRemoteRestore>>,
     pub(crate) archive: ArchiveViewState,
     pub card: Signal<String>,
-    /// Read-only identity of a mounted Card, retained during its exit animation.
-    pub card_view: Option<Signal<String>>,
+    /// Read-only identity and card memo of a mounted Card, retained during its exit animation.
+    pub(crate) card_view: Option<CardViewMount>,
     pub request: Signal<String>,
     pub page: Signal<String>,
     pub settings_section: Signal<String>,
@@ -610,8 +909,7 @@ pub struct Ui {
     pub toast: Signal<String>,
     pub toast_epoch: Signal<u64>,
     pub pending: Signal<bool>,
-    pub pending_methods: Signal<BTreeSet<&'static str>>,
-    pub(crate) pending_concurrent: Stored<usize>,
+    pub(crate) sync_state: RefreshCommandState,
     /// Cards with a UI-initiated merge operation currently in flight.
     pub merging_cards: Signal<BTreeSet<String>>,
     /// Periodic wall-clock timestamp (ms) updated on a slow timer for non-realtime elapsed badges.
@@ -621,46 +919,25 @@ pub struct Ui {
     pub utility_clock: Signal<u64>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) dwell: Stored<crate::activity::DwellMachine>,
-    pub activity_flush_seq: Signal<u64>,
     pub refreshing: Signal<bool>,
-    pub(crate) refresh_pending: Signal<RefreshPending>,
-    pub(crate) pull_refresh_waiters: Stored<Vec<Signal<bool>>>,
     pub snapshot_epoch: Signal<u64>,
-    pub env_sync_epoch: Signal<u64>,
-    pub card_timelines: Signal<BTreeMap<String, CardTimelineState>>,
-    pub(crate) card_timeline_lru: Stored<Vec<String>>,
-    pub(crate) projection: Stored<submission::SnapshotProjection>,
-    pub in_flight_entities: Signal<BTreeSet<String>>,
-    pub in_flight_mutating_entities: Signal<BTreeSet<String>>,
+    pub(crate) timelines: CardTimelineCache,
+    pub(crate) optimistic: OptimisticProjectionState,
     pub in_flight_count: Signal<usize>,
-    pub output: Signal<String>,
-    pub output_observed_at: Signal<Option<u64>>,
-    pub output_request: Signal<u64>,
+    pub(crate) output_review: OutputReviewState,
     pub review: Signal<Option<ReviewPreview>>,
-    pub review_request: Signal<u64>,
     pub drafts: Stored<BTreeMap<String, Draft>>,
-    pub scrolls: Stored<BTreeMap<String, Point<Points>>>,
     pub window_size: Signal<(f32, f32)>,
     pub narrow: Signal<bool>,
-    pub expanded: Signal<bool>,
-    pub focused_card: Signal<bool>,
-    pub board_width: Signal<f32>,
-    pub card_terminal_width: Signal<f32>,
+    pub(crate) layout: PaneLayoutState,
     pub card_terminal_focused: Signal<bool>,
     pub hosts: Signal<Vec<HostSummary>>,
     pub(crate) host_previews: HostPreviewState,
     pub settings_host: Signal<String>,
     pub new_project_host: Signal<Option<String>>,
     pub new_project_return_page: Signal<Option<String>>,
-    #[cfg(feature = "native-client")]
-    pub installed_fonts: Signal<Option<canban_terminal::InstalledFonts>>,
-    #[cfg(not(feature = "native-client"))]
-    pub installed_fonts: Signal<Option<InstalledFonts>>,
-    pub installed_fonts_loading: Signal<bool>,
+    pub(crate) fonts: FontCatalogState,
     pub(crate) diagnostics_ui: DiagnosticsUiState,
-    pub diagnostics_logs: Signal<Value>,
-    pub discovery: Signal<DiscoveryCatalog>,
-    pub discovery_loading: Signal<bool>,
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PairedDevicesPreview {
@@ -783,13 +1060,15 @@ impl Ui {
     }
 
     pub fn committed_write_epoch(self) -> u64 {
-        self.projection
+        self.optimistic
+            .projection
             .try_with(|proj| proj.write_epoch())
             .unwrap_or(0)
     }
 
     pub(crate) fn record_card_reads(self, reads: &[CardRead]) {
         let _ = self
+            .optimistic
             .projection
             .try_with(|proj| proj.record_card_reads(reads));
     }
@@ -800,6 +1079,7 @@ impl Ui {
         fetch_started_write_epoch: Option<u64>,
     ) -> Option<Snapshot> {
         let applied = self
+            .optimistic
             .projection
             .try_with(|proj| proj.apply_server_snapshot(snapshot, fetch_started_write_epoch))?;
         crate::chats::state::reconcile_settled_turns_with_snapshot(self, applied.reconciled_base());
@@ -807,8 +1087,12 @@ impl Ui {
     }
 
     fn apply_in_flight_transition(self, transition: submission::InFlightTransition) {
-        let _ = self.in_flight_entities.try_set(transition.signals.entities);
         let _ = self
+            .optimistic
+            .in_flight_entities
+            .try_set(transition.signals.entities);
+        let _ = self
+            .optimistic
             .in_flight_mutating_entities
             .try_set(transition.signals.mutating_entities);
         let _ = self.in_flight_count.try_set(transition.signals.count);
@@ -819,7 +1103,8 @@ impl Ui {
 
     fn overlay_committed_projection(self) {
         let projected = self.snapshot.with_untracked(|current| {
-            self.projection
+            self.optimistic
+                .projection
                 .try_with(|proj| proj.overlay_committed(current))
         });
         if let Some(projected) = projected {
@@ -828,23 +1113,28 @@ impl Ui {
     }
 
     pub fn is_entity_pending(self, entity_id: &str) -> bool {
-        self.in_flight_entities.with(|s| s.contains(entity_id))
+        self.optimistic
+            .in_flight_entities
+            .with(|s| s.contains(entity_id))
     }
 
     pub fn is_entity_pending_untracked(self, entity_id: &str) -> bool {
-        self.in_flight_entities
+        self.optimistic
+            .in_flight_entities
             .with_untracked(|s| s.contains(entity_id))
     }
 
     /// Whether a non-read mutation (excluding passive `NotificationsRead` /
     /// `NotificationsReadAll` / `ThreadMarkRead`) is currently in flight for `entity_id`.
     pub fn is_entity_mutating(self, entity_id: &str) -> bool {
-        self.in_flight_mutating_entities
+        self.optimistic
+            .in_flight_mutating_entities
             .with(|s| s.contains(entity_id))
     }
 
     pub fn is_entity_mutating_untracked(self, entity_id: &str) -> bool {
-        self.in_flight_mutating_entities
+        self.optimistic
+            .in_flight_mutating_entities
             .with_untracked(|s| s.contains(entity_id))
     }
 
@@ -858,7 +1148,8 @@ impl Ui {
         kind: submission::InFlightMutationKind,
     ) -> u64 {
         let transition = self.snapshot.with_untracked(|current| {
-            self.projection
+            self.optimistic
+                .projection
                 .try_with(|proj| proj.begin_in_flight(current, entity_id, kind))
         });
         let Some(transition) = transition else {
@@ -888,6 +1179,7 @@ impl Ui {
             return;
         }
         if let Some(transition) = self
+            .optimistic
             .projection
             .try_with(|proj| proj.finish_in_flight(op_id))
         {
@@ -901,7 +1193,7 @@ impl Ui {
     pub fn record_committed_write(self, method: &'static str, reply: &Value, host: &str) {
         let remote_write_gen = self.remote_write_gen(host);
         let projected = self.snapshot.with_untracked(|current| {
-            self.projection.try_with(|proj| {
+            self.optimistic.projection.try_with(|proj| {
                 proj.record_committed_write(method, reply, host, remote_write_gen);
                 proj.overlay_committed(current)
             })
@@ -920,7 +1212,7 @@ impl Ui {
         let Some(applied) = self
             .snapshot
             .with_untracked(|displayed| {
-                self.projection.try_with(|proj| {
+                self.optimistic.projection.try_with(|proj| {
                     proj.apply_runtime_state(displayed, |base, writes| {
                         apply_runtime_state_to_snapshot_with_epoch(
                             base,
@@ -958,35 +1250,44 @@ impl Ui {
 
     pub fn apply_config(self, cfg: &Config) {
         let unchanged = self
+            .scheduler_prefs
             .default_agent
             .with_untracked(|v| v == &cfg.default_agent)
             && self.onboarded.get_untracked() == cfg.onboarded
             && self.all_runtimes.with_untracked(|v| v == &cfg.runtimes)
-            && self.max_agents.get_untracked() == cfg.scheduler.max_agents
-            && self.idle_minutes.get_untracked() == cfg.scheduler.idle_minutes
-            && self.terminal_env_mode.get_untracked() == cfg.terminal_env_mode;
+            && self.scheduler_prefs.max_agents.get_untracked() == cfg.scheduler.max_agents
+            && self.scheduler_prefs.idle_minutes.get_untracked() == cfg.scheduler.idle_minutes
+            && self.scheduler_prefs.terminal_env_mode.get_untracked() == cfg.terminal_env_mode;
         if unchanged {
             return;
         }
         batch(move || {
-            self.default_agent.set(cfg.default_agent.clone());
+            self.scheduler_prefs
+                .default_agent
+                .set(cfg.default_agent.clone());
             self.onboarded.set(cfg.onboarded);
             self.all_runtimes.set(cfg.runtimes.clone());
             self.runtimes
                 .set(ordered_enabled_runtimes(&cfg.runtimes, &cfg.default_agent));
-            self.max_agents.set(cfg.scheduler.max_agents);
-            self.idle_minutes.set(cfg.scheduler.idle_minutes);
-            self.terminal_env_mode.set(cfg.terminal_env_mode);
+            self.scheduler_prefs
+                .max_agents
+                .set(cfg.scheduler.max_agents);
+            self.scheduler_prefs
+                .idle_minutes
+                .set(cfg.scheduler.idle_minutes);
+            self.scheduler_prefs
+                .terminal_env_mode
+                .set(cfg.terminal_env_mode);
         });
     }
 
     pub(crate) fn update_runtimes(self, f: impl FnOnce(&mut Vec<RuntimeConfig>, &mut String)) {
         let mut all = self.all_runtimes.get_untracked();
-        let mut def = self.default_agent.get_untracked();
+        let mut def = self.scheduler_prefs.default_agent.get_untracked();
         f(&mut all, &mut def);
         let enabled = ordered_enabled_runtimes(&all, &def);
         batch(move || {
-            self.default_agent.set(def);
+            self.scheduler_prefs.default_agent.set(def);
             self.all_runtimes.set(all);
             self.runtimes.set(enabled);
         });
@@ -1068,10 +1369,11 @@ impl Ui {
     }
     pub fn clear_output(self) {
         batch(move || {
-            self.output_request
-                .set(self.output_request.get_untracked() + 1);
-            self.output.set(String::new());
-            self.output_observed_at.set(None);
+            self.output_review
+                .output_request
+                .set(self.output_review.output_request.get_untracked() + 1);
+            self.output_review.output.set(String::new());
+            self.output_review.output_observed_at.set(None);
         });
     }
     pub fn new_card(self) {
@@ -1083,8 +1385,12 @@ impl Ui {
             #[cfg(not(target_arch = "wasm32"))]
             self.agent_popover.close();
             self.overlays.quick_open.set(false);
-            self.new_draft.set(format!("new-card:{}", id()));
-            self.card_target.set(self.project.get_untracked());
+            self.draft_submit
+                .new_draft
+                .set(format!("new-card:{}", id()));
+            self.draft_submit
+                .card_target
+                .set(self.project.get_untracked());
             self.navigate("new-card");
         });
     }
@@ -1131,8 +1437,9 @@ impl Ui {
                 self.new_project_return_page.set(None);
             }
             self.clear_output();
-            self.review_request
-                .set(self.review_request.get_untracked() + 1);
+            self.output_review
+                .review_request
+                .set(self.output_review.review_request.get_untracked() + 1);
             self.page.set(dest);
         });
     }
@@ -1172,8 +1479,8 @@ impl Ui {
             || !self.utility_bar.popup.get_untracked().is_empty()
             || self.chats.popovers.acp_picker_open.get_untracked()
             || self.review_state.repository_picker.get_untracked()
-            || self.terminal_rename.get_untracked().is_some()
-            || self.terminal_close_confirm.get_untracked().is_some()
+            || self.terminals.rename.get_untracked().is_some()
+            || self.terminals.close_confirm.get_untracked().is_some()
             || self.review_state.discard_confirm.get_untracked().is_some();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1194,8 +1501,8 @@ impl Ui {
             || !self.utility_bar.popup.get().is_empty()
             || self.chats.popovers.acp_picker_open.get()
             || self.review_state.repository_picker.get()
-            || self.terminal_rename.get().is_some()
-            || self.terminal_close_confirm.get().is_some()
+            || self.terminals.rename.get().is_some()
+            || self.terminals.close_confirm.get().is_some()
             || self.review_state.discard_confirm.get().is_some();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1650,6 +1957,22 @@ impl Ui {
         let github_account = computed(move || snapshot.with(|s| s.github.clone()));
         let bots = computed(move || snapshot.with(|s| s.bots.clone()));
         let utility_clock = signal(initial_now / 1000);
+        let local_cfg = crate::backend::config_for_host("local");
+        let views = SnapshotDerivedViews {
+            card_status,
+            link_lookup,
+            known_tags,
+            overview_rows,
+            sound_items,
+            reminder_counts,
+            active_card,
+            active_project,
+            github_account,
+        };
+        let terminals = TerminalUiState::new(
+            #[cfg(not(target_arch = "wasm32"))]
+            terminal_entries,
+        );
         Self {
             owner: Owner::current(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1674,16 +1997,8 @@ impl Ui {
             review_state: crate::review::State::new(),
             #[cfg(not(target_arch = "wasm32"))]
             board_move: stored(None),
-            new_draft: signal(String::new()),
-            draft_epoch: signal(0),
-            draft_status: signal(0),
-            card_target: signal(String::new()),
-            card_submit: signal(0),
-            update: signal(json!({"build":crate::backend::build_info(),"state":{}})),
-            update_loading: signal(false),
-            update_busy: signal(false),
-            task_submit: signal(0),
-            editor_focus: signal(0),
+            draft_submit: CardDraftSubmitState::new(),
+            app_update: UpdateUiState::new(),
             utility_bar: UtilityBarState::new(),
             #[cfg(not(target_arch = "wasm32"))]
             agent_popover: crate::components::agent_popover::AgentPopoverState::new(),
@@ -1692,69 +2007,36 @@ impl Ui {
             usage_loading: signal(false),
             terminal_selection: signal(String::new()),
             terminal_tabs: signal(Vec::new()),
-            terminal_focus: signal(0),
-            terminal_rename: signal(None),
-            terminal_close_confirm: signal(None),
-            closing_terminals: signal(BTreeSet::new()),
-            terminal_git_syncing: signal(BTreeSet::new()),
-            #[cfg(not(target_arch = "wasm32"))]
-            terminal_entries,
+            terminals,
             operation_error: signal(String::new()),
             backend_notice: signal(String::new()),
             #[cfg(not(target_arch = "wasm32"))]
             history: signal(crate::navigation::History::default()),
             card_standalone: signal(false),
             card_tab: signal(String::new()),
-            terminal_card_context: signal(String::new()),
-            terminal_sidebar: signal(true),
-            terminal_width: signal(260.),
             snapshot,
             snapshot_ready: signal(false),
             index,
-            card_status,
-            link_lookup,
-            known_tags,
-            overview_rows,
+            views,
             reminders,
-            sound_items,
-            reminder_counts,
-            active_card,
-            card_view_card: None,
-            active_project,
-            github_account,
             bots,
-            notification_delivery: stored(Default::default()),
-            notification_resync: stored(true),
+            notifications: NotificationSyncState::new(),
             pending_remote_project: stored(None),
             search_query: signal(String::new()),
             local_tags,
             caches: UiCaches::new(),
-            idle_minutes: signal(
-                crate::backend::config_for_host("local")
-                    .scheduler
-                    .idle_minutes,
-            ),
             overview: OverviewState::new(),
-            terminal_recent: stored(BTreeMap::new()),
             #[cfg(not(target_arch = "wasm32"))]
             dwell: stored(Default::default()),
-            activity_flush_seq: signal(0),
             card_event: signal(None),
-            max_agents: signal(
-                crate::backend::config_for_host("local")
-                    .scheduler
-                    .max_agents,
-            ),
-            terminal_env_mode: signal(crate::backend::config_for_host("local").terminal_env_mode),
-            runtimes: signal({
-                let cfg = crate::backend::config_for_host("local");
-                ordered_enabled_runtimes(&cfg.runtimes, &cfg.default_agent)
-            }),
-            all_runtimes: signal(crate::backend::config_for_host("local").runtimes),
-            default_agent: signal(crate::backend::config_for_host("local").default_agent),
-            onboarded: signal(crate::backend::config_for_host("local").onboarded),
-            agent_catalog: signal(Value::Null),
+            runtimes: signal(ordered_enabled_runtimes(
+                &local_cfg.runtimes,
+                &local_cfg.default_agent,
+            )),
+            all_runtimes: signal(local_cfg.runtimes.clone()),
+            onboarded: signal(local_cfg.onboarded),
             catalog_sync: AgentCatalogSync::new(),
+            scheduler_prefs: HostSchedulerPrefs::from_config(&local_cfg),
             project,
             archive: ArchiveViewState::new(),
             card,
@@ -1766,57 +2048,30 @@ impl Ui {
             toast: signal(String::new()),
             toast_epoch: signal(0),
             pending: signal(false),
-            pending_methods: signal(BTreeSet::new()),
-            pending_concurrent: stored(0),
+            sync_state: RefreshCommandState::new(),
             merging_cards: signal(BTreeSet::new()),
             runtime_clock: signal(initial_now),
             clock,
             utility_clock,
             refreshing: signal(false),
-            refresh_pending: signal(RefreshPending::None),
-            pull_refresh_waiters: stored(Vec::new()),
             snapshot_epoch: signal(0),
-            env_sync_epoch: signal(0),
-            card_timelines: signal(BTreeMap::new()),
-            card_timeline_lru: stored(Vec::new()),
-            projection: stored(Default::default()),
-            in_flight_entities: signal(BTreeSet::new()),
-            in_flight_mutating_entities: signal(BTreeSet::new()),
+            timelines: CardTimelineCache::new(),
+            optimistic: OptimisticProjectionState::new(),
             in_flight_count: signal(0),
-            output: signal(String::new()),
-            output_observed_at: signal(None),
-            output_request: signal(0),
+            output_review: OutputReviewState::new(),
             review: signal(None),
-            review_request: signal(0),
             drafts: stored(crate::drafts::persistence::initial()),
-            scrolls: stored(BTreeMap::new()),
             window_size: signal((0.0, 0.0)),
             narrow: signal(false),
-            expanded: signal(false),
-            focused_card: signal(false),
-            board_width: signal(700.0),
-            card_terminal_width: signal(520.0),
+            layout: PaneLayoutState::new(),
             card_terminal_focused: signal(false),
             hosts: signal(crate::host_summaries()),
             host_previews: HostPreviewState::new(),
             settings_host: signal("local".into()),
             new_project_host: signal(None),
             new_project_return_page: signal(None),
-            installed_fonts: {
-                #[cfg(feature = "native-client")]
-                {
-                    signal(canban_terminal::try_installed_fonts())
-                }
-                #[cfg(not(feature = "native-client"))]
-                {
-                    signal(None)
-                }
-            },
-            installed_fonts_loading: signal(false),
+            fonts: FontCatalogState::new(),
             diagnostics_ui: DiagnosticsUiState::new(),
-            diagnostics_logs: signal(Value::Null),
-            discovery: signal(DiscoveryCatalog::default()),
-            discovery_loading: signal(false),
         }
     }
 
@@ -1832,14 +2087,7 @@ impl Ui {
             files: self.files.for_pane(),
             project,
             card,
-            active_card: computed(move || {
-                let id = card.get();
-                snapshot.with(|s| s.cards.iter().find(|c| c.id == id).cloned())
-            }),
-            active_project: computed(move || {
-                let id = project.get();
-                snapshot.with(|s| s.projects.iter().find(|p| p.id == id).cloned())
-            }),
+            views: self.views.for_pane(snapshot, project, card),
             github: crate::github::Browser::new(),
             chats: self.chats.for_pane(),
             insights: crate::insights::State::new(),
@@ -1848,19 +2096,10 @@ impl Ui {
             review_state: crate::review::State::new(),
             page: signal("chats".into()),
             history: signal(Default::default()),
-            new_draft: signal(String::new()),
-            card_target: signal(String::new()),
-            card_submit: signal(0),
-            task_submit: signal(0),
-            editor_focus: signal(0),
+            draft_submit: self.draft_submit.for_pane(),
             terminal_selection: signal(String::new()),
             terminal_tabs: signal(Vec::new()),
-            terminal_focus: signal(0),
-            terminal_rename: signal(None),
-            terminal_close_confirm: signal(None),
-            terminal_sidebar: signal(false),
-            terminal_width: signal(230.),
-            terminal_card_context: signal(String::new()),
+            terminals: self.terminals.for_pane(),
             card_standalone: signal(false),
             card_tab: signal(String::new()),
             card_event: signal(None),
@@ -1872,25 +2111,15 @@ impl Ui {
             settings_host: signal("local".into()),
             new_project_host: signal(None),
             new_project_return_page: signal(None),
-            output: signal(String::new()),
-            output_observed_at: signal(None),
-            output_request: signal(0),
+            output_review: OutputReviewState::new(),
             review: signal(None),
-            review_request: signal(0),
-            scrolls: stored(BTreeMap::new()),
             window_size: signal((0., 0.)),
             narrow: signal(false),
-            expanded: signal(false),
-            focused_card: signal(false),
-            board_width: signal(700.),
-            card_terminal_width: signal(520.),
+            layout: PaneLayoutState::new(),
             card_terminal_focused: signal(false),
             runtimes: signal(self.runtimes.get_untracked()),
             all_runtimes: signal(self.all_runtimes.get_untracked()),
-            default_agent: signal(self.default_agent.get_untracked()),
-            max_agents: signal(self.max_agents.get_untracked()),
-            idle_minutes: signal(self.idle_minutes.get_untracked()),
-            terminal_env_mode: signal(self.terminal_env_mode.get_untracked()),
+            scheduler_prefs: self.scheduler_prefs.for_pane(),
             onboarded: signal(self.onboarded.get_untracked()),
             ..self
         }
@@ -1898,7 +2127,7 @@ impl Ui {
     pub fn location(self) -> Location {
         Location {
             new_draft: if self.page.get_untracked() == "new-card" {
-                self.new_draft.get_untracked()
+                self.draft_submit.new_draft.get_untracked()
             } else {
                 String::new()
             },
@@ -1954,7 +2183,10 @@ impl Ui {
                     .update(|n| *n = n.wrapping_add(1));
             }
             "card" | "new" => {
-                focused.editor_focus.update(|n| *n = n.wrapping_add(1));
+                focused
+                    .draft_submit
+                    .editor_focus
+                    .update(|n| *n = n.wrapping_add(1));
             }
             _ => {}
         }
@@ -2009,23 +2241,26 @@ impl Ui {
         });
         self.prefetch_active_reports();
     }
+    pub(crate) fn with_card_view(self, id: Signal<String>, card: Memo<Option<Card>>) -> Self {
+        Self {
+            card_view: Some(CardViewMount { id, card }),
+            ..self
+        }
+    }
+
     pub fn card_id(self) -> String {
         self.card_view
-            .and_then(|id| id.try_get())
+            .and_then(|view| view.id.try_get())
             .unwrap_or_else(|| self.card.get())
     }
     pub fn current_card(self) -> Option<Card> {
-        if let Some(memo) = self.card_view_card {
-            return memo.try_get().flatten();
+        if let Some(view) = self.card_view {
+            return view.card.try_get().flatten();
         }
-        if let Some(id_sig) = self.card_view {
-            let cid = id_sig.try_get()?;
-            return self.index.with(|idx| idx.cards.get(&cid).cloned());
-        }
-        self.active_card.get()
+        self.views.active_card.get()
     }
     pub fn current_project(self) -> Option<Project> {
-        self.active_project.get()
+        self.views.active_project.get()
     }
     pub fn parse_markdown_cached(self, source: &str) -> nsh_base::text_view::Document {
         if source.len() <= MAX_CACHED_MARKDOWN_BYTES {
@@ -2144,7 +2379,7 @@ impl Ui {
             .with_untracked(|idx| idx.cards.get(&id).map(|c| c.project_id.clone()));
         #[cfg(not(target_arch = "wasm32"))]
         let default_tab = {
-            let recent = self.terminal_recent.with(|m| m.get(&id).cloned());
+            let recent = self.terminals.recent.with(|m| m.get(&id).cloned());
             untracked(|| {
                 crate::terminals::default_card_terminal_for_ui(self, &id, recent.as_deref())
             })
@@ -2153,7 +2388,7 @@ impl Ui {
         #[cfg(target_arch = "wasm32")]
         let default_tab = String::new();
         if !default_tab.is_empty() {
-            self.terminal_recent.with(|m| {
+            self.terminals.recent.with(|m| {
                 m.insert(id.clone(), default_tab.clone());
             });
         }
@@ -2176,26 +2411,28 @@ impl Ui {
                     && matches!(self.page.get_untracked().as_str(), "card" | "review"),
             );
             self.review.set(None);
-            self.review_request
-                .set(self.review_request.get_untracked() + 1);
+            self.output_review
+                .review_request
+                .set(self.output_review.review_request.get_untracked() + 1);
             if let Some(project) = project {
                 self.project.set(project);
             }
             self.card_tab.set(default_tab);
             self.card.set(id);
-            self.expanded.set(false);
-            self.focused_card.set(false);
-            self.output.set(String::new());
-            self.output_observed_at.set(None);
-            self.output_request
-                .set(self.output_request.get_untracked() + 1);
+            self.layout.expanded.set(false);
+            self.layout.focused_card.set(false);
+            self.output_review.output.set(String::new());
+            self.output_review.output_observed_at.set(None);
+            self.output_review
+                .output_request
+                .set(self.output_review.output_request.get_untracked() + 1);
             self.page.set("card".into());
         });
         self.ensure_card_timeline(timeline_id);
     }
 
     pub fn card_timeline_events(self, card_id: &str) -> Rc<Vec<Event>> {
-        self.card_timelines.with(|timelines| {
+        self.timelines.entries.with(|timelines| {
             Rc::new(
                 timelines
                     .get(card_id)
@@ -2206,12 +2443,13 @@ impl Ui {
     }
 
     pub fn card_timeline_state(self, card_id: &str) -> CardTimelineState {
-        self.card_timelines
+        self.timelines
+            .entries
             .with(|timelines| timelines.get(card_id).cloned().unwrap_or_default())
     }
 
     fn touch_card_timeline_lru(self, card_id: &str) {
-        self.card_timeline_lru.with(|lru| {
+        self.timelines.lru.with(|lru| {
             if let Some(pos) = lru.iter().position(|id| id == card_id) {
                 lru.remove(pos);
             }
@@ -2225,7 +2463,7 @@ impl Ui {
         card_id: &str,
     ) {
         let pinned = self.card.get_untracked();
-        self.card_timeline_lru.with(|lru| {
+        self.timelines.lru.with(|lru| {
             if let Some(pos) = lru.iter().position(|id| id == card_id) {
                 lru.remove(pos);
             }
@@ -2259,9 +2497,9 @@ impl Ui {
         if card_id.is_empty() {
             return;
         }
-        self.projection.with(|proj| {
+        self.optimistic.projection.with(|proj| {
             let writes = proj.committed();
-            self.card_timelines.update(|timelines| {
+            self.timelines.entries.update(|timelines| {
                 let entry = timelines.entry(card_id.to_owned()).or_default();
                 writes.overlay_card_events(card_id, &mut entry.events);
                 cap_card_timeline_events(entry);
@@ -2282,7 +2520,8 @@ impl Ui {
             return;
         }
         let existing = self
-            .card_timelines
+            .timelines
+            .entries
             .with_untracked(|m| m.get(&card_id).cloned())
             .unwrap_or_default();
         if existing.loading {
@@ -2300,9 +2539,9 @@ impl Ui {
                 .or_else(|| self.cached_read("timeline.list", &raw_params));
             let hydrated_from_cache = if let Some(val) = cached_val {
                 let parsed = parse_timeline_page(&val);
-                self.projection.with(|proj| {
+                self.optimistic.projection.with(|proj| {
                     proj.reconcile_card_timeline(|writes| {
-                        self.card_timelines.update(|m| {
+                        self.timelines.entries.update(|m| {
                             let state = m.entry(card_id.clone()).or_default();
                             apply_tail_page(
                                 state,
@@ -2318,7 +2557,7 @@ impl Ui {
                     });
                 });
                 if let Some(target_seq) = self.card_event.get_untracked() {
-                    let needs_around = self.card_timelines.with_untracked(|m| {
+                    let needs_around = self.timelines.entries.with_untracked(|m| {
                         m.get(&card_id).is_some_and(|st| {
                             st.oldest_seq.is_some_and(|oldest| target_seq < oldest)
                                 && !st.loading_older
@@ -2345,7 +2584,7 @@ impl Ui {
                     return;
                 }
             } else {
-                self.card_timelines.update(|m| {
+                self.timelines.entries.update(|m| {
                     m.entry(card_id.clone()).or_default().loading = true;
                     self.touch_and_evict_card_timelines(m, &card_id);
                 });
@@ -2364,9 +2603,9 @@ impl Ui {
                 match res {
                     Ok(val) => {
                         let parsed = parse_timeline_page(&val);
-                        self.projection.with(|proj| {
+                        self.optimistic.projection.with(|proj| {
                             proj.reconcile_card_timeline(|writes| {
-                                self.card_timelines.update(|m| {
+                                self.timelines.entries.update(|m| {
                                     let state = m.entry(cid.clone()).or_default();
                                     apply_tail_page(
                                         state,
@@ -2382,7 +2621,7 @@ impl Ui {
                             });
                         });
                         if let Some(target_seq) = self.card_event.get_untracked() {
-                            let needs_around = self.card_timelines.with_untracked(|m| {
+                            let needs_around = self.timelines.entries.with_untracked(|m| {
                                 m.get(&cid).is_some_and(|st| {
                                     st.oldest_seq.is_some_and(|oldest| target_seq < oldest)
                                         && !st.loading_older
@@ -2394,7 +2633,7 @@ impl Ui {
                         }
                     }
                     _ => {
-                        self.card_timelines.update(|m| {
+                        self.timelines.entries.update(|m| {
                             if let Some(st) = m.get_mut(&cid) {
                                 st.loading = false;
                             }
@@ -2411,7 +2650,7 @@ impl Ui {
             .with_untracked(|idx| idx.last_event_by_card.get(&card_id).copied().unwrap_or(0));
         if snapshot_last_seq > existing.highwater {
             let after_seq = existing.highwater;
-            self.card_timelines.update(|m| {
+            self.timelines.entries.update(|m| {
                 m.entry(card_id.clone()).or_default().loading = true;
                 self.touch_and_evict_card_timelines(m, &card_id);
             });
@@ -2428,9 +2667,9 @@ impl Ui {
                 match res {
                     Ok(val) => {
                         let parsed = parse_timeline_page(&val);
-                        self.projection.with(|proj| {
+                        self.optimistic.projection.with(|proj| {
                             proj.reconcile_card_timeline(|writes| {
-                                self.card_timelines.update(|m| {
+                                self.timelines.entries.update(|m| {
                                     let state = m.entry(cid.clone()).or_default();
                                     apply_incremental_page(
                                         state,
@@ -2445,7 +2684,7 @@ impl Ui {
                         });
                     }
                     _ => {
-                        self.card_timelines.update(|m| {
+                        self.timelines.entries.update(|m| {
                             if let Some(st) = m.get_mut(&cid) {
                                 st.loading = false;
                             }
@@ -2470,7 +2709,8 @@ impl Ui {
             return;
         }
         let existing = self
-            .card_timelines
+            .timelines
+            .entries
             .with_untracked(|m| m.get(&card_id).cloned())
             .unwrap_or_default();
         let Some(before_seq) = existing.oldest_seq else {
@@ -2482,7 +2722,7 @@ impl Ui {
         let project_id = self
             .index
             .with_untracked(|idx| idx.cards.get(&card_id).map(|c| c.project_id.clone()));
-        self.card_timelines.update(|m| {
+        self.timelines.entries.update(|m| {
             m.entry(card_id.clone()).or_default().loading_older = true;
             self.touch_and_evict_card_timelines(m, &card_id);
         });
@@ -2499,9 +2739,9 @@ impl Ui {
             match res {
                 Ok(val) => {
                     let parsed = parse_timeline_page(&val);
-                    self.projection.with(|proj| {
+                    self.optimistic.projection.with(|proj| {
                         proj.reconcile_card_timeline(|writes| {
-                            self.card_timelines.update(|m| {
+                            self.timelines.entries.update(|m| {
                                 let state = m.entry(cid.clone()).or_default();
                                 apply_older_page(
                                     state,
@@ -2517,7 +2757,7 @@ impl Ui {
                     });
                 }
                 _ => {
-                    self.card_timelines.update(|m| {
+                    self.timelines.entries.update(|m| {
                         if let Some(st) = m.get_mut(&cid) {
                             st.loading_older = false;
                         }
@@ -2532,7 +2772,8 @@ impl Ui {
             return;
         }
         let existing = self
-            .card_timelines
+            .timelines
+            .entries
             .with_untracked(|m| m.get(&card_id).cloned())
             .unwrap_or_default();
         if existing.loading_older {
@@ -2542,7 +2783,7 @@ impl Ui {
             .index
             .with_untracked(|idx| idx.cards.get(&card_id).map(|c| c.project_id.clone()));
         let after_seq = target_seq.saturating_sub(20);
-        self.card_timelines.update(|m| {
+        self.timelines.entries.update(|m| {
             m.entry(card_id.clone()).or_default().loading_older = true;
             self.touch_and_evict_card_timelines(m, &card_id);
         });
@@ -2559,9 +2800,9 @@ impl Ui {
             match res {
                 Ok(val) => {
                     let parsed = parse_timeline_page(&val);
-                    self.projection.with(|proj| {
+                    self.optimistic.projection.with(|proj| {
                         proj.reconcile_card_timeline(|writes| {
-                            self.card_timelines.update(|m| {
+                            self.timelines.entries.update(|m| {
                                 let state = m.entry(cid.clone()).or_default();
                                 apply_around_page(
                                     state,
@@ -2576,7 +2817,7 @@ impl Ui {
                     });
                 }
                 _ => {
-                    self.card_timelines.update(|m| {
+                    self.timelines.entries.update(|m| {
                         if let Some(st) = m.get_mut(&cid) {
                             st.loading_older = false;
                         }
@@ -2587,7 +2828,7 @@ impl Ui {
     }
     pub fn open_card_with_terminal(self, card_id: String, conversation: Option<String>) {
         if let Some(conv) = &conversation {
-            self.terminal_recent.with(|recent| {
+            self.terminals.recent.with(|recent| {
                 recent.insert(card_id.clone(), conv.clone());
             });
             self.terminal_tabs.update(|tabs| {
@@ -2637,7 +2878,7 @@ impl Ui {
         crate::navigation::go(self, false);
     }
     pub fn is_method_pending(self, method: &'static str) -> bool {
-        self.pending_methods.with(|s| s.contains(method))
+        self.sync_state.pending_methods.with(|s| s.contains(method))
     }
     pub fn is_creating_conversation(self, project_id: &str) -> bool {
         crate::chats::state::is_creating_conversation(self, project_id)
@@ -2783,8 +3024,8 @@ fn runtime_references_unknown_entity(snapshot: &Snapshot, runtime: &RuntimeState
 
 fn finish_refresh(ui: Ui) {
     ui.refreshing.set(false);
-    let next = ui.refresh_pending.get_untracked();
-    ui.refresh_pending.set(RefreshPending::None);
+    let next = ui.sync_state.refresh_pending.get_untracked();
+    ui.sync_state.refresh_pending.set(RefreshPending::None);
     match next {
         RefreshPending::Full => refresh(ui),
         RefreshPending::Runtime => refresh_runtime(ui),
@@ -2797,7 +3038,8 @@ pub(crate) fn refresh_from_pull(ui: Ui, feedback: Signal<bool>) {
         return;
     }
     feedback.set(true);
-    ui.pull_refresh_waiters
+    ui.sync_state
+        .pull_refresh_waiters
         .with(|waiters| waiters.push(feedback));
     refresh(ui);
 }
@@ -2833,10 +3075,10 @@ fn on_refresh_recovered(ui: Ui) {
 
 pub fn refresh(ui: Ui) {
     if ui.refreshing.get_untracked() {
-        ui.refresh_pending.set(RefreshPending::Full);
+        ui.sync_state.refresh_pending.set(RefreshPending::Full);
         return;
     }
-    let waiters = ui.pull_refresh_waiters.replace(Vec::new());
+    let waiters = ui.sync_state.pull_refresh_waiters.replace(Vec::new());
     if !ui.is_backend_connected() && !ui.has_snapshot_fetcher() {
         ui.status
             .set("Gallery preview: no AppServer connected".into());
@@ -2844,7 +3086,7 @@ pub fn refresh(ui: Ui) {
         return;
     }
     ui.refreshing.set(true);
-    ui.refresh_pending.set(RefreshPending::None);
+    ui.sync_state.refresh_pending.set(RefreshPending::None);
     let epoch = ui.snapshot_epoch.get_untracked();
     let fetch_write_epoch = ui.committed_write_epoch();
     let restore_project = ui.project.get_untracked().is_empty();
@@ -2877,7 +3119,7 @@ pub fn refresh(ui: Ui) {
         .await);
         if ui.snapshot_epoch.get_untracked() != epoch {
             crate::backend::clear_snapshot_hash();
-            ui.pull_refresh_waiters
+            ui.sync_state.pull_refresh_waiters
                 .with(|pending| pending.extend(waiters));
             ui.refreshing.set(false);
             refresh(ui);
@@ -2913,8 +3155,8 @@ pub fn refresh(ui: Ui) {
                     finish_refresh(ui);
                     return;
                 };
-                if ui.notification_resync.replace(false) {
-                    ui.notification_delivery
+                if ui.notifications.resync.replace(false) {
+                    ui.notifications.delivery
                         .with(|t| t.baseline(&canban_notifications::sound_items(&snapshot)));
                 }
                 let different = ui.snapshot.with_untracked(|old| old != &snapshot);
@@ -3038,7 +3280,7 @@ pub fn refresh_runtime(ui: Ui) {
         return;
     }
     if ui.refreshing.get_untracked() {
-        ui.refresh_pending.update(|pending| {
+        ui.sync_state.refresh_pending.update(|pending| {
             if *pending == RefreshPending::None {
                 *pending = RefreshPending::Runtime;
             }
@@ -3049,14 +3291,14 @@ pub fn refresh_runtime(ui: Ui) {
         return;
     }
     ui.refreshing.set(true);
-    ui.refresh_pending.set(RefreshPending::None);
+    ui.sync_state.refresh_pending.set(RefreshPending::None);
     let epoch = ui.snapshot_epoch.get_untracked();
     let fetch_write_epoch = ui.committed_write_epoch();
     ui.spawn(async move {
         let result: Result<anyhow::Result<Option<RuntimeState>>, &'static str> =
             Ok(ui.merged_runtime_state_async().await);
         if ui.snapshot_epoch.get_untracked() != epoch {
-            ui.refresh_pending.update(|pending| {
+            ui.sync_state.refresh_pending.update(|pending| {
                 if *pending == RefreshPending::None {
                     *pending = RefreshPending::Runtime;
                 }
@@ -3068,11 +3310,11 @@ pub fn refresh_runtime(ui: Ui) {
             Ok(Ok(Some(runtime))) => {
                 on_refresh_recovered(ui);
                 if !ui.accept_runtime_state_at(runtime, Some(fetch_write_epoch)) {
-                    ui.refresh_pending.set(RefreshPending::Full);
+                    ui.sync_state.refresh_pending.set(RefreshPending::Full);
                 }
             }
             Ok(Ok(None)) => {
-                ui.refresh_pending.set(RefreshPending::Full);
+                ui.sync_state.refresh_pending.set(RefreshPending::Full);
             }
             Ok(Err(e)) => {
                 let msg = format!("{e:#}");
@@ -3082,7 +3324,7 @@ pub fn refresh_runtime(ui: Ui) {
                         .refresh_needs_recovery
                         .try_with(|slot| *slot = true);
                 } else {
-                    ui.refresh_pending.set(RefreshPending::Full);
+                    ui.sync_state.refresh_pending.set(RefreshPending::Full);
                 }
             }
             Err(e) => {
@@ -3146,7 +3388,7 @@ pub fn dispatch_complete(
     dispatch_complete_inner(ui, method, params, true, after);
 }
 
-/// Dispatch an RPC without acquiring the global per-method lock in `ui.pending_methods`.
+/// Dispatch an RPC without acquiring the global per-method lock in `ui.sync_state.pending_methods`.
 /// Callers must enforce their own per-scope deduplication.
 pub fn dispatch_complete_concurrent(
     ui: Ui,
@@ -3172,13 +3414,14 @@ impl DispatchLockGuard {
         }
         self.released = true;
         if self.lock_method {
-            if let Some(mut methods) = self.ui.pending_methods.try_get() {
+            if let Some(mut methods) = self.ui.sync_state.pending_methods.try_get() {
                 methods.remove(self.method);
-                let _ = self.ui.pending_methods.try_set(methods);
+                let _ = self.ui.sync_state.pending_methods.try_set(methods);
             }
         } else {
             let _ = self
                 .ui
+                .sync_state
                 .pending_concurrent
                 .try_with(|n| *n = n.saturating_sub(1));
         }
@@ -3190,11 +3433,13 @@ impl DispatchLockGuard {
         }
         let still_pending = self
             .ui
+            .sync_state
             .pending_methods
             .try_get()
             .is_some_and(|s| !s.is_empty())
             || self
                 .ui
+                .sync_state
                 .pending_concurrent
                 .try_with(|n| *n > 0)
                 .unwrap_or(false);
@@ -3217,7 +3462,12 @@ fn dispatch_complete_inner(
     lock_method: bool,
     after: impl FnOnce(Result<Value, String>) + 'static,
 ) {
-    if lock_method && ui.pending_methods.with_untracked(|s| s.contains(method)) {
+    if lock_method
+        && ui
+            .sync_state
+            .pending_methods
+            .with_untracked(|s| s.contains(method))
+    {
         after(Err("This operation is already in progress".into()));
         return;
     }
@@ -3226,11 +3476,11 @@ fn dispatch_complete_inner(
         return;
     }
     if lock_method {
-        ui.pending_methods.update(|s| {
+        ui.sync_state.pending_methods.update(|s| {
             s.insert(method);
         });
     } else {
-        ui.pending_concurrent.with(|n| *n += 1);
+        ui.sync_state.pending_concurrent.with(|n| *n += 1);
     }
     let merging_card = matches!(
         method,
@@ -3401,7 +3651,7 @@ fn dispatch_complete_inner(
                 batch(|| {
                     if !config_only {
                         ui.snapshot_epoch.update(|v| *v += 1);
-                        ui.projection.with(|proj| {
+                        ui.optimistic.projection.with(|proj| {
                             proj.record_committed_write(
                                 method,
                                 &value,
@@ -3414,7 +3664,7 @@ fn dispatch_complete_inner(
                     if let Some(params) = terminal_launch.as_ref()
                         && let Ok(terminal) = serde_json::from_value(value.clone())
                         && let Some(hint) = ui.snapshot.with_untracked(|s| {
-                            ui.terminal_entries.with_untracked(|rows| {
+                            ui.terminals.entries.with_untracked(|rows| {
                                 crate::terminals::location_hint(
                                     s,
                                     rows,
@@ -3425,7 +3675,7 @@ fn dispatch_complete_inner(
                             })
                         })
                     {
-                        ui.projection
+                        ui.optimistic.projection
                             .with(|proj| proj.record_terminal_hint(hint));
                     }
                     if config_only {
@@ -3439,8 +3689,8 @@ fn dispatch_complete_inner(
                                 if let Ok(settings) =
                                     serde_json::from_value::<SchedulerSettings>(value.clone())
                                 {
-                                    ui.max_agents.set(settings.max_agents);
-                                    ui.idle_minutes.set(settings.idle_minutes);
+                                    ui.scheduler_prefs.max_agents.set(settings.max_agents);
+                                    ui.scheduler_prefs.idle_minutes.set(settings.idle_minutes);
                                 }
                             }
                             "utilities.configure" | "utilities.awake" => {
@@ -3819,9 +4069,9 @@ fn enabled_bot_targets(bots: &[canban_types::Bot]) -> Vec<RuntimeConfig> {
 }
 
 pub fn load_text(ui: Ui, method: &'static str, params: Value) {
-    let generation = ui.output_request.get_untracked() + 1;
-    ui.output_request.set(generation);
-    ui.output.set("Loading…".into());
+    let generation = ui.output_review.output_request.get_untracked() + 1;
+    ui.output_review.output_request.set(generation);
+    ui.output_review.output.set("Loading…".into());
     if !ui.is_backend_connected() {
         ui.status
             .set("Gallery preview: no AppServer connected".into());
@@ -3832,19 +4082,21 @@ pub fn load_text(ui: Ui, method: &'static str, params: Value) {
         let result: Result<anyhow::Result<Value>, &'static str> = Ok(ui
             .call_routed_async(method, params, Some(active_project.as_str()))
             .await);
-        if ui.output_request.get_untracked() != generation {
+        if ui.output_review.output_request.get_untracked() != generation {
             return;
         }
-        ui.output_observed_at.set(if method == "overview.preview" {
-            result
-                .as_ref()
-                .ok()
-                .and_then(|r| r.as_ref().ok())
-                .and_then(|v| v["observed_at"].as_u64())
-        } else {
-            None
-        });
-        ui.output.set(match result {
+        ui.output_review
+            .output_observed_at
+            .set(if method == "overview.preview" {
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|v| v["observed_at"].as_u64())
+            } else {
+                None
+            });
+        ui.output_review.output.set(match result {
             Ok(Ok(v)) if method == "overview.preview" => format!(
                 "{} · {}\n\n{}",
                 v["source"].as_str().unwrap_or("Execution context"),

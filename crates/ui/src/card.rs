@@ -98,11 +98,7 @@ pub fn at(ui: Ui, id: String) -> impl IntoElement {
         ui.snapshot
             .with(|s| s.cards.iter().find(|c| c.id == cid).cloned())
     });
-    screen(Ui {
-        card_view: Some(view_id),
-        card_view_card: Some(view_card),
-        ..ui
-    })
+    screen(ui.with_card_view(view_id, view_card))
 }
 #[cfg(not(target_arch = "wasm32"))]
 struct EmbeddedHeader {
@@ -124,11 +120,7 @@ pub fn embedded_task_panel(
             .with(|s| s.cards.iter().find(|c| c.id == cid).cloned())
     });
     screen_inner(
-        Ui {
-            card_view: Some(view_id),
-            card_view_card: Some(view_card),
-            ..ui
-        },
+        ui.with_card_view(view_id, view_card),
         Some(EmbeddedHeader { on_back, on_expand }),
     )
 }
@@ -214,7 +206,7 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
                 .copied()
                 .unwrap_or(0)
         });
-        let timeline_seq = ui.card_timelines.with(|timelines| {
+        let timeline_seq = ui.timelines.entries.with(|timelines| {
             timelines
                 .get(&mark_read_card)
                 .and_then(|st| st.events.iter().map(|e| e.sequence).max())
@@ -304,7 +296,8 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
     let viewport_height = stored(0f32);
     let reminder_card = card.id.clone();
     let unread_updates = computed(move || {
-        ui.reminder_counts
+        ui.views
+            .reminder_counts
             .with(|all| all.get(&reminder_card).map(|n| n.unread).unwrap_or(0))
     });
     effect(move || {
@@ -342,7 +335,8 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
             && ui.card_tab.get_untracked().is_empty()
         {
             let recent = ui
-                .terminal_recent
+                .terminals
+                .recent
                 .with(|m| m.get(&live_watch_card).cloned());
             if let Some(first) = untracked(|| {
                 crate::terminals::default_card_terminal_for_ui(

@@ -2530,7 +2530,7 @@ pub(crate) fn sync_conflicts_sheet_body(ui: Ui) -> impl IntoElement {
 pub(crate) fn diagnostics_sheet_body(ui: Ui, host_id: String) -> impl IntoElement {
     let model = computed(move || {
         let diag = ui.diagnostics_ui.data.get();
-        let logs = ui.diagnostics_logs.get();
+        let logs = ui.diagnostics_ui.logs.get();
         let loading = ui.diagnostics_ui.loading.get();
         (diag, logs, loading)
     });

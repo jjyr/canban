@@ -1,6 +1,6 @@
 //! Right Workbench `Tasks` Command Center: unified high-density list + embedded Task detail.
 //!
-//! Computes row models from `ui.index` + `ui.card_status` (avoiding O(N*M) snapshot scans),
+//! Computes row models from `ui.index` + `ui.views.card_status` (avoiding O(N*M) snapshot scans),
 //! decouples chat card links from streaming tokens, and binds `[Diff]` / `[>_]` directly
 //! to each Task's worktree inside the Right Workbench.
 use super::sidebar::{
@@ -302,10 +302,10 @@ pub(crate) fn render_task_status_icon(status: TaskStatusIcon) -> View {
         .child(icon_tinted(status.icon, color).w(px(13.)).h(px(13.)))
 }
 
-/// Fast O(N_project_cards) check using `ui.index` + `ui.card_status` for the Row 1 `Tasks` tab dot.
+/// Fast O(N_project_cards) check using `ui.index` + `ui.views.card_status` for the Row 1 `Tasks` tab dot.
 pub(super) fn project_has_attention_tasks(ui: Ui, project_id: &str) -> bool {
     ui.index.with(|idx| {
-        ui.card_status.with(|cs| {
+        ui.views.card_status.with(|cs| {
             idx.cards.values().any(|c| {
                 c.project_id == project_id
                     && c.removed_at.is_none()
@@ -767,7 +767,7 @@ pub(super) fn workbench_tasks(
         let show_project_badge = target_pid.is_none();
 
         let rows: Vec<TaskRowModel> = ui.index.with(|idx| {
-            ui.card_status.with(|cs| {
+            ui.views.card_status.with(|cs| {
                 ui.merging_cards.with(|merging_ids| {
                     let project_names: BTreeMap<&str, String> = ui.snapshot.with_untracked(|s| {
                         idx.projects
@@ -1133,7 +1133,7 @@ impl TasksViewState {
                 batch(move || {
                     pane.new_card();
                     if let Some(pid) = target_pid {
-                        pane.card_target.set(pid);
+                        pane.draft_submit.card_target.set(pid);
                     }
                 });
             }));

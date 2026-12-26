@@ -108,7 +108,8 @@ pub(super) fn live_terminal(
 pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> impl IntoElement {
     let tid_lookup = terminal_id.clone();
     let entry_memo = computed(move || {
-        ui.terminal_entries
+        ui.terminals
+            .entries
             .with(|rows| rows.iter().find(|e| e.saved.id == tid_lookup).cloned())
     });
     let host_offline = computed(move || {
@@ -476,11 +477,12 @@ pub(crate) fn create_terminal_sheet_body(ui: Ui, state: MobileState) -> impl Int
                 }
                 if !crate::backend::is_connected() {
                     let before: std::collections::BTreeSet<String> = ui
-                        .terminal_entries
+                        .terminals
+                        .entries
                         .with_untracked(|rows| rows.iter().map(|e| e.saved.id.clone()).collect());
                     crate::terminals::launch_custom(ui, params);
                     state.close_sheet();
-                    if let Some(created) = ui.terminal_entries.with_untracked(|rows| {
+                    if let Some(created) = ui.terminals.entries.with_untracked(|rows| {
                         rows.iter()
                             .find(|e| !before.contains(&e.saved.id))
                             .map(|e| e.saved.id.clone())

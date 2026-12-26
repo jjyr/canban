@@ -1125,7 +1125,7 @@ pub fn agent_panel(ui: Ui) -> impl IntoElement {
     let state = ui.workflows;
     let prompt_editor = component_ref::<nsh_base::Editor>();
     let default_prof = computed(move || {
-        let _ = (ui.default_agent.get(), ui.runtimes.get());
+        let _ = (ui.scheduler_prefs.default_agent.get(), ui.runtimes.get());
         crate::sessions::default_profile(ui)
     });
     spawn(async move {

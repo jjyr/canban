@@ -572,13 +572,13 @@ fn split_wait(wait: Option<&RuntimeWait>) -> (Option<String>, Option<String>) {
 }
 
 fn build_inspector_model(ui: Ui, card_id: &str, card_number: u64) -> InspectorModel {
-    let card_status = ui.card_status.get();
+    let card_status = ui.views.card_status.get();
     let running_badges = card_status
         .get(card_id)
         .map(|d| d.running.clone())
         .unwrap_or_default();
     let multi_host = ui.hosts.with(|h| h.len() > 1);
-    let live_entries: Vec<crate::terminals::Entry> = ui.terminal_entries.with(|rows| {
+    let live_entries: Vec<crate::terminals::Entry> = ui.terminals.entries.with(|rows| {
         rows.iter()
             .filter(|e| crate::terminals::is_card_live_entry(e, card_id))
             .cloned()

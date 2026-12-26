@@ -90,13 +90,13 @@ pub fn watch(ui: Ui) {
     effect(move || {
         let _ = (
             ui.page.get(),
-            ui.new_draft.get(),
+            ui.draft_submit.new_draft.get(),
             ui.project.get(),
             ui.card.get(),
             ui.request.get(),
             ui.terminal_selection.get(),
             ui.card_standalone.get(),
-            ui.terminal_card_context.get(),
+            ui.terminals.card_context.get(),
             ui.review_state.repository.get(),
         );
         let ticket = generation.get_untracked() + 1;
@@ -154,26 +154,26 @@ pub fn go(ui: Ui, forward: bool) {
         ui.overlays.quick_open.set(false);
         ui.utility_bar.popup.set(String::new());
         ui.agent_popover.close();
-        ui.terminal_close_confirm.set(None);
+        ui.terminals.close_confirm.set(None);
         ui.clear_output();
-        ui.review_request.update(|n| *n += 1);
-        ui.expanded.set(false);
-        ui.focused_card.set(false);
+        ui.output_review.review_request.update(|n| *n += 1);
+        ui.layout.expanded.set(false);
+        ui.layout.focused_card.set(false);
         if target.page == "new-card" {
             if let Some(project) = ui
                 .drafts
                 .with(|all| all.get(&target.new_draft).map(|d| d.project_id.clone()))
             {
-                ui.card_target.set(project);
+                ui.draft_submit.card_target.set(project);
             }
-            ui.new_draft.set(target.new_draft);
+            ui.draft_submit.new_draft.set(target.new_draft);
         }
         ui.project.set(target.project);
         if repository_changed {
             crate::review::bind_repository(ui, target.repository);
         }
         let default_card_tab = if target.page == "card" && !target.card.is_empty() {
-            let recent = ui.terminal_recent.with(|m| m.get(&target.card).cloned());
+            let recent = ui.terminals.recent.with(|m| m.get(&target.card).cloned());
             crate::terminals::default_card_terminal(
                 &ui.snapshot.get_untracked(),
                 &target.card,
@@ -198,10 +198,10 @@ pub fn go(ui: Ui, forward: bool) {
         ui.card.set(target.card);
         ui.request.set(target.request);
         ui.card_standalone.set(target.standalone);
-        ui.terminal_card_context.set(target.terminal_card);
+        ui.terminals.card_context.set(target.terminal_card);
         ui.terminal_selection.set(target.terminal);
         ui.page.set(target.page);
-        ui.terminal_focus.update(|n| *n += 1);
+        ui.terminals.focus.update(|n| *n += 1);
     });
     if restore_git {
         crate::review::load_refs_and_compare(ui, false);

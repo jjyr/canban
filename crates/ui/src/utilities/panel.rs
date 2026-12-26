@@ -13,7 +13,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                         let choices = computed(move || {
                             let query = ui.utility_bar.query.get().to_lowercase();
                             let all = show_all.get();
-                            let catalog = ui.installed_fonts.get();
+                            let catalog = ui.fonts.installed.get();
                             let current = ui.utility_bar.data.with(|v| {
                                 v["preferences"]["terminal_font_family"]
                                     .as_str()
@@ -81,7 +81,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                             },
                             move || close(ui),
                             move || {
-                                if let Some(catalog) = ui.installed_fonts.get() {
+                                if let Some(catalog) = ui.fonts.installed.get() {
                                     format!(
                                         "Search {} installed monospaced fonts…",
                                         catalog.monospaced.len()
@@ -91,7 +91,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                                 }
                             },
                             dynamic(move || {
-                                let Some(catalog) = ui.installed_fonts.get() else {
+                                let Some(catalog) = ui.fonts.installed.get() else {
                                     return loading_indicator(
                                         "Scanning installed system font families…",
                                     )
@@ -142,7 +142,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                                     title: p.name.clone(),
                                     detail: p.directory.clone(),
                                     icon: Icon::Projects,
-                                    selected: ui.card_target.get() == p.id,
+                                    selected: ui.draft_submit.card_target.get() == p.id,
                                 })
                                 .collect()
                         })
@@ -152,7 +152,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                         ui.utility_bar.query,
                         choices,
                         move |id| {
-                            ui.card_target.set(id);
+                            ui.draft_submit.card_target.set(id);
                             close(ui);
                         },
                         move || close(ui),

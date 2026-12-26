@@ -1099,8 +1099,8 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         let scope = valid_scope.get();
         let scope_opt = scope.as_deref();
         ui.snapshot.with(|s| {
-            ui.overview_rows.with(|all_rows| {
-                ui.terminal_entries.with(|entries| {
+            ui.views.overview_rows.with(|all_rows| {
+                ui.terminals.entries.with(|entries| {
                     let actionable_count = all_rows
                         .iter()
                         .filter(|r| {
@@ -1132,7 +1132,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
     });
     let header_chips = computed(move || -> Option<Vec<(String, String)>> {
         ui.snapshot.with(|s| {
-            ui.terminal_entries.with(|entries| {
+            ui.terminals.entries.with(|entries| {
                 let has_global = entries.iter().any(|e| {
                     e.listed()
                         && e.project_id
@@ -1514,9 +1514,9 @@ fn activity_panel(
 ) -> impl IntoElement {
     let model = computed(move || {
         let raw_scope = project_scope.get();
-        let all_rows = ui.overview_rows.get();
-        let entries = ui.terminal_entries.get();
-        let counts = ui.reminder_counts.get();
+        let all_rows = ui.views.overview_rows.get();
+        let entries = ui.terminals.entries.get();
+        let counts = ui.views.reminder_counts.get();
         let items = ui.reminders.get();
         let profiles = ui.runtimes.get();
         let idx = ui.index.get();

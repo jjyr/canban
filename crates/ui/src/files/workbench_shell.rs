@@ -168,8 +168,8 @@ pub(super) fn active_shell_count(ui: Ui, checkout: Option<&WorkbenchCheckoutTarg
     store.origins.with(|origins| {
         store.retained_exited.with(|retained| {
             dismissed.with(|dismissed_set| {
-                ui.closing_terminals.with(|closing| {
-                    ui.terminal_entries.with(|entries| {
+                ui.terminals.closing.with(|closing| {
+                    ui.terminals.entries.with(|entries| {
                         entries
                             .iter()
                             .filter(|e| {
@@ -201,8 +201,8 @@ fn workbench_shell_ids_untracked(ui: Ui) -> Vec<String> {
     store.origins.with_untracked(|origins| {
         store.retained_exited.with_untracked(|retained| {
             dismissed.with_untracked(|dismissed_set| {
-                ui.closing_terminals.with_untracked(|closing| {
-                    ui.terminal_entries.with_untracked(|entries| {
+                ui.terminals.closing.with_untracked(|closing| {
+                    ui.terminals.entries.with_untracked(|entries| {
                         entries
                             .iter()
                             .filter(|e| {
@@ -261,7 +261,8 @@ fn dismiss_exited_shell(ui: Ui, id: &str, update_selection: bool) {
     }
     let store = shell_store(ui);
     let entry = ui
-        .terminal_entries
+        .terminals
+        .entries
         .with_untracked(|rows| rows.iter().find(|e| e.saved.id == id).cloned());
     if let Some(ref e) = entry {
         evict_entry_session(e);
@@ -290,7 +291,8 @@ fn close_shell_tab(ui: Ui, id: &str, force_immediate: bool) {
         return;
     }
     let entry = ui
-        .terminal_entries
+        .terminals
+        .entries
         .with_untracked(|rows| rows.iter().find(|e| e.saved.id == id).cloned());
     let Some(entry) = entry else {
         dismiss_exited_shell(ui, id, true);
@@ -320,7 +322,8 @@ fn close_all_checkout_shells(ui: Ui) {
     let mut first_running: Option<String> = None;
     for id in ids {
         let entry = ui
-            .terminal_entries
+            .terminals
+            .entries
             .with_untracked(|rows| rows.iter().find(|e| e.saved.id == id).cloned());
         match entry {
             None => dismiss_exited_shell(ui, &id, true),
@@ -419,7 +422,8 @@ fn resolve_origin_for_shell_id(ui: Ui, id: &str) -> ShellOriginCheckout {
         return origin;
     }
     if let Some(entry) = ui
-        .terminal_entries
+        .terminals
+        .entries
         .with_untracked(|rows| rows.iter().find(|e| e.saved.id == id).cloned())
         && let Some(origin) = infer_origin_for_entry(ui, &entry)
     {
@@ -534,8 +538,8 @@ fn create_shell_in_target(
                         s.insert(new_id.clone());
                     });
                     let _ = ui.files.shell_terminal_id.try_set(new_id);
-                    if let Some(n) = ui.terminal_focus.try_get() {
-                        let _ = ui.terminal_focus.try_set(n.wrapping_add(1));
+                    if let Some(n) = ui.terminals.focus.try_get() {
+                        let _ = ui.terminals.focus.try_set(n.wrapping_add(1));
                     }
                 });
                 if let Some((old_id, was_ended)) = replace_shell_id.clone() {
@@ -566,7 +570,7 @@ fn clear_shell(ui: Ui, id: &str) {
             "submit": false,
         }),
     );
-    ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+    ui.terminals.focus.update(|n| *n = n.wrapping_add(1));
 }
 
 fn interrupt_shell(ui: Ui, id: &str) {
@@ -574,7 +578,7 @@ fn interrupt_shell(ui: Ui, id: &str) {
         return;
     }
     dispatch(ui, "terminal.interrupt", json!({ "terminal_id": id }));
-    ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+    ui.terminals.focus.update(|n| *n = n.wrapping_add(1));
 }
 
 fn send_cd_back(ui: Ui, id: &str, checkout_root: &str) {
@@ -590,7 +594,7 @@ fn send_cd_back(ui: Ui, id: &str, checkout_root: &str) {
             "submit": true,
         }),
     );
-    ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+    ui.terminals.focus.update(|n| *n = n.wrapping_add(1));
 }
 
 fn duplicate_shell(ui: Ui, id: &str) {
@@ -600,7 +604,7 @@ fn duplicate_shell(ui: Ui, id: &str) {
 
 fn restart_shell(ui: Ui, id: &str) {
     let origin = resolve_origin_for_shell_id(ui, id);
-    let was_ended = ui.terminal_entries.with_untracked(|rows| {
+    let was_ended = ui.terminals.entries.with_untracked(|rows| {
         rows.iter()
             .find(|e| e.saved.id == id)
             .is_none_or(crate::terminals::Entry::ended)
@@ -630,7 +634,7 @@ fn jump_to_running_shell(ui: Ui, entry: &crate::terminals::Entry) {
     batch(move || {
         ui.files.shell_terminal_id.set(next_id);
         ui.files.sidebar_focused.set(true);
-        ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+        ui.terminals.focus.update(|n| *n = n.wrapping_add(1));
     });
 }
 
@@ -701,8 +705,8 @@ fn build_shell_overflow_menu_items(
 
     items.push(MenuItem::separator());
     let live_shells: Vec<crate::terminals::Entry> =
-        ui.closing_terminals.with_untracked(|closing| {
-            ui.terminal_entries.with_untracked(|entries| {
+        ui.terminals.closing.with_untracked(|closing| {
+            ui.terminals.entries.with_untracked(|entries| {
                 entries
                     .iter()
                     .filter(|e| {
@@ -808,7 +812,7 @@ pub(crate) fn cycle_shell(ui: Ui, forward: bool) {
     batch(move || {
         ui.files.shell_terminal_id.set(next_id);
         ui.files.sidebar_focused.set(true);
-        ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+        ui.terminals.focus.update(|n| *n = n.wrapping_add(1));
     });
 }
 
@@ -819,7 +823,7 @@ pub(crate) fn select_shell_index(ui: Ui, index: usize) {
         batch(move || {
             ui.files.shell_terminal_id.set(target_id);
             ui.files.sidebar_focused.set(true);
-            ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+            ui.terminals.focus.update(|n| *n = n.wrapping_add(1));
         });
     }
 }
@@ -837,9 +841,9 @@ pub(super) fn workbench_shell(ui: Ui) -> impl IntoElement {
 
     // Synchronize origin checkout records, last exit codes, and exited-state retention.
     effect(move || {
-        let closing_snapshot = ui.closing_terminals.get();
+        let closing_snapshot = ui.terminals.closing.get();
         let dismissed_snapshot = dismissed.get();
-        let entries_snapshot = ui.terminal_entries.get();
+        let entries_snapshot = ui.terminals.entries.get();
         let mut present_ids = BTreeSet::new();
         let mut new_live = Vec::new();
         let mut new_origins = Vec::new();
@@ -934,8 +938,8 @@ pub(super) fn workbench_shell(ui: Ui) -> impl IntoElement {
             store.retained_exited.with(|retained| {
                 store.last_exit_codes.with(|exit_codes| {
                     dismissed.with(|dismissed_set| {
-                        ui.closing_terminals.with(|closing| {
-                            ui.terminal_entries.with(|entries| {
+                        ui.terminals.closing.with(|closing| {
+                            ui.terminals.entries.with(|entries| {
                                 entries
                                     .iter()
                                     .filter(|e| {
@@ -1055,7 +1059,8 @@ pub(super) fn workbench_shell(ui: Ui) -> impl IntoElement {
         if id.is_empty() {
             return None;
         }
-        ui.terminal_entries
+        ui.terminals
+            .entries
             .with(|rows| rows.iter().find(|e| e.saved.id == id).cloned())
     });
 
@@ -1137,7 +1142,7 @@ pub(super) fn workbench_shell(ui: Ui) -> impl IntoElement {
 
     #[cfg(feature = "native-client")]
     let focus_req = move || canban_terminal::FocusRequest {
-        ticket: ui.terminal_focus.get(),
+        ticket: ui.terminals.focus.get(),
         enabled: ui.files.sidebar_open.get()
             && ui.files.sidebar_focused.get()
             && ui.files.workbench_tab.get() == WorkbenchTab::Shell
@@ -1347,7 +1352,8 @@ pub(super) fn workbench_shell(ui: Ui) -> impl IntoElement {
                                                     batch(move || {
                                                         ui.files.shell_terminal_id.set(next_id);
                                                         ui.files.sidebar_focused.set(true);
-                                                        ui.terminal_focus
+                                                        ui.terminals
+                                                            .focus
                                                             .update(|n| *n = n.wrapping_add(1));
                                                     });
                                                 })

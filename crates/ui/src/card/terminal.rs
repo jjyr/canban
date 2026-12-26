@@ -19,13 +19,14 @@ pub fn toggle(ui: Ui) {
     let Some(card) = ui.current_card() else {
         return;
     };
-    let existing_shell = ui.terminal_entries.with_untracked(|entries| {
+    let existing_shell = ui.terminals.entries.with_untracked(|entries| {
         entries.iter().find_map(|e| {
             (e.listed()
                 && e.saved.agent.is_none()
                 && e.project_id.as_deref() == Some(card.project_id.as_str())
                 && !ui
-                    .closing_terminals
+                    .terminals
+                    .closing
                     .with_untracked(|c| c.contains(&e.saved.id)))
             .then(|| e.saved.id.clone())
         })

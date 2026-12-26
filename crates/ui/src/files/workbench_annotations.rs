@@ -2085,10 +2085,12 @@ pub(super) fn workbench_annotation_bar(
     let submit_ui = Ui {
         project: submit_project,
         card: submit_card,
-        active_project: submit_active_project,
-        active_card: submit_active_card,
+        views: crate::presenter::SnapshotDerivedViews {
+            active_project: submit_active_project,
+            active_card: submit_active_card,
+            ..ui.views
+        },
         card_view: None,
-        card_view_card: None,
         review_state: st,
         ..ui
     };

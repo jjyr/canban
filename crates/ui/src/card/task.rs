@@ -7,7 +7,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
         .current_card()
         .is_some_and(|c| c.github_issue().is_some());
     let id = untracked(|| ui.card_id());
-    let seen = stored(ui.task_submit.get_untracked());
+    let seen = stored(ui.draft_submit.task_submit.get_untracked());
     let task_surface_active = computed(move || {
         let page = ui.page.get();
         let in_card_or_review = matches!(page.as_str(), "card" | "review")
@@ -34,7 +34,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     effect({
         let id = id.clone();
         move || {
-            let ticket = ui.task_submit.get();
+            let ticket = ui.draft_submit.task_submit.get();
             if seen.replace(ticket) != ticket
                 && editing.get_untracked()
                 && task_surface_active.get_untracked()
@@ -60,7 +60,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                     when: nsh_core::keymap::When::Always,
                     ..Default::default()
                 },
-                move |_| ui.task_submit.update(|n| *n += 1),
+                move |_| ui.draft_submit.task_submit.update(|n| *n += 1),
             );
             on_key_with(
                 "escape",
@@ -138,7 +138,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                     current,
                     false,
                     move || github,
-                    move || ui.task_submit.update(|n| *n += 1),
+                    move || ui.draft_submit.task_submit.update(|n| *n += 1),
                 );
                 let (editor, body_view) = crate::editor::body(
                     ui,
@@ -147,7 +147,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                     current,
                     height,
                     true,
-                    move || ui.task_submit.update(|n| *n += 1),
+                    move || ui.draft_submit.task_submit.update(|n| *n += 1),
                 );
                 editor.on_paste_files({
                     let card = id.clone();
@@ -181,7 +181,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                             .gap_2()
                             .child(
                                 compact_action("Save", Variant::Primary, move |_| {
-                                    ui.task_submit.update(|n| *n += 1)
+                                    ui.draft_submit.task_submit.update(|n| *n += 1)
                                 })
                                 .disabled(move || {
                                     card_syncing.get()

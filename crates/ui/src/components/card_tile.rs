@@ -90,20 +90,24 @@ impl CardTileModel {
                 )
             };
             if tracked {
-                ui.terminal_entries.with(extract)
+                ui.terminals.entries.with(extract)
             } else {
-                ui.terminal_entries.with_untracked(extract)
+                ui.terminals.entries.with_untracked(extract)
             }
         };
         #[cfg(target_arch = "wasm32")]
         let (has_terminal, terminal_tint, ephemeral_agents) = (false, MUTED, Vec::new());
         let (idx, card_status, known_index) = if tracked {
-            (ui.index.get(), ui.card_status.get(), ui.known_tags.get())
+            (
+                ui.index.get(),
+                ui.views.card_status.get(),
+                ui.views.known_tags.get(),
+            )
         } else {
             (
                 ui.index.get_untracked(),
-                ui.card_status.get_untracked(),
-                ui.known_tags.get_untracked(),
+                ui.views.card_status.get_untracked(),
+                ui.views.known_tags.get_untracked(),
             )
         };
         let assemble = move |snapshot: &Snapshot| {
@@ -255,7 +259,8 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
     let _ = sync_mark;
     let reminder_id = card.id.clone();
     let count = computed(move || {
-        ui.reminder_counts
+        ui.views
+            .reminder_counts
             .with(|all| all.get(&reminder_id).copied().unwrap_or_default())
     });
     let selected_id = card.id.clone();

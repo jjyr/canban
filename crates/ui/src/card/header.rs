@@ -25,6 +25,7 @@ pub(crate) fn next_stage_for_ui(ui: Ui, card: &canban_types::Card) -> Option<can
         .index
         .with_untracked(|idx| idx.projects.get(&card.project_id).cloned());
     let snapshot_merging = ui
+        .views
         .card_status
         .with_untracked(|cs| cs.get(&card.id).is_some_and(|st| st.is_merging));
     let ui_merging = ui
@@ -50,6 +51,7 @@ pub(crate) fn advance_stage(ui: Ui) {
         .index
         .with_untracked(|idx| idx.projects.get(&card.project_id).cloned());
     let snapshot_merging = ui
+        .views
         .card_status
         .with_untracked(|cs| cs.get(&card.id).is_some_and(|st| st.is_merging));
     let ui_merging = ui
@@ -577,7 +579,8 @@ pub fn render_compact(
     let status_icon_model = computed(move || {
         let c = ui.current_card()?;
         let ui_merging = ui.merging_cards.with(|ids| ids.contains(&c.id));
-        ui.card_status
+        ui.views
+            .card_status
             .with(|cs| crate::files::sidebar::task_status_icon(&c, cs.get(&c.id), ui_merging))
     });
     let attention_strip_model = computed(move || -> Option<CompactAttentionStrip> {
@@ -627,6 +630,7 @@ pub fn render_compact(
             });
         }
         let digest_att = ui
+            .views
             .card_status
             .with(|cs| cs.get(&c.id).and_then(|st| st.attention_tooltip.clone()));
         digest_att.map(|msg| CompactAttentionStrip {
@@ -668,6 +672,7 @@ pub fn render_compact(
             });
 
         let snapshot_merging = ui
+            .views
             .card_status
             .with(|cs| cs.get(&c.id).is_some_and(|st| st.is_merging));
         let ui_merging = ui.merging_cards.with(|ids| ids.contains(&c.id));
@@ -1094,6 +1099,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             return false;
         }
         let snapshot_merging = ui
+            .views
             .card_status
             .with(|cs| cs.get(&c.id).is_some_and(|s| s.is_merging));
         let ui_merging = ui.merging_cards.with(|ids| ids.contains(&c.id));
@@ -1270,6 +1276,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
         let review_mode = is_review.get();
         let merging = is_merging.get();
         let has_running_agent = ui
+            .views
             .card_status
             .with(|cs| cs.get(&c.id).is_some_and(|s| !s.running.is_empty()));
         let (project, review_draft) = ui.index.with(|idx| {

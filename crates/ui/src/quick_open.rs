@@ -53,8 +53,8 @@ fn contextual_commands(ui: Ui, raw_query: &str) -> Vec<(usize, SearchChoice)> {
     let cmd_query = trimmed.strip_prefix('>').unwrap_or(trimmed).trim();
     let mut dynamic_cmds = Vec::<DynamicCommand>::new();
 
-    let update = ui.update.get();
-    if crate::updates::can_install_value(&update) && !ui.update_busy.get() {
+    let update = ui.app_update.data.get();
+    if crate::updates::can_install_value(&update) && !ui.app_update.busy.get() {
         let ver = crate::updates::available_version(&update).unwrap_or("update");
         if update["state"]["phase"] == "error" {
             dynamic_cmds.push(DynamicCommand {
@@ -581,7 +581,8 @@ pub fn activate(ui: Ui, row: Candidate) {
         }
         Target::Agent(id) | Target::Terminal(id) => {
             let entry = ui
-                .terminal_entries
+                .terminals
+                .entries
                 .with_untracked(|rows| rows.iter().find(|e| e.saved.id == id).cloned());
             if let Some(entry) = entry {
                 if entry.saved.agent.is_none() && entry.listed() {

@@ -364,11 +364,13 @@ fn row(ui: Ui, state: BoardDrag, card: ReadSignal<Card>) -> impl IntoElement {
             let c = card.get();
             let ui_merging = ui.merging_cards.with(|ids| ids.contains(&c.id));
             let base_merging = ui
+                .views
                 .card_status
                 .with(|cs| cs.get(&c.id).is_some_and(|st| st.is_merging));
             let replies = ui.index.with(|idx| idx.reply_count(&c.id));
             let merging = base_merging || (c.active() && !c.resolved() && ui_merging);
             let count = ui
+                .views
                 .reminder_counts
                 .with(|all| all.get(&c.id).map(|n| n.total).unwrap_or(0));
             let mut label = format!("Card #{} {}", c.number, c.title);

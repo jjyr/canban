@@ -427,13 +427,13 @@ fn pane_screen(ui: Ui, root_window_size: Signal<(f32, f32)>) -> View {
     });
     // Unify non-standalone desktop Task previews into the single Right Workbench
     // (`Task` tab) so Board never stacks a second slide-over Card drawer beside it.
-    let last_terminal_focus = stored(ui.terminal_focus.get_untracked());
+    let last_terminal_focus = stored(ui.terminals.focus.get_untracked());
     effect(move || {
         let page = ui.page.get();
         let card = ui.card.get();
         let standalone = ui.card_standalone.get();
         let narrow = ui.narrow.get();
-        let term_focus = ui.terminal_focus.get_untracked();
+        let term_focus = ui.terminals.focus.get_untracked();
         let prev_term_focus = last_terminal_focus.replace(term_focus);
         if page == "card" && !card.is_empty() && !standalone && !narrow {
             let keep_shell = term_focus != prev_term_focus

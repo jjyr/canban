@@ -39,8 +39,8 @@ pub fn init(ui: Ui) {
     let pending = stored(BTreeSet::<String>::new());
     let scheduled = stored(false);
     effect(move || {
-        let items = ui.sound_items.get();
-        let new = ui.notification_delivery.with(|t| t.observe(&items));
+        let items = ui.views.sound_items.get();
+        let new = ui.notifications.delivery.with(|t| t.observe(&items));
         if new.is_empty() {
             return;
         }
@@ -57,6 +57,7 @@ pub fn init(ui: Ui) {
                 scheduled.replace(false);
                 let ids = pending.replace(BTreeSet::new());
                 let remains = ui
+                    .views
                     .sound_items
                     .with_untracked(|items| items.iter().any(|id| ids.contains(id)));
                 if remains && sound_enabled(ui) {
@@ -144,7 +145,7 @@ impl Reader {
                 }
                 let sequence = ui.snapshot.with_untracked(|s| {
                     let through = canban_notifications::read_sequence(s, &card);
-                    ui.card_timelines.with_untracked(|timelines| {
+                    ui.timelines.entries.with_untracked(|timelines| {
                         let card_events = timelines
                             .get(&card)
                             .map(|st| st.events.as_slice())

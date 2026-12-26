@@ -164,8 +164,8 @@ pub fn CanbanWeb() -> impl IntoElement {
                         }
                     }
                 });
-                if card_changed && let Some(n) = ui.draft_epoch.try_get() {
-                    let _ = ui.draft_epoch.try_set(n.wrapping_add(1));
+                if card_changed && let Some(n) = ui.draft_submit.draft_epoch.try_get() {
+                    let _ = ui.draft_submit.draft_epoch.try_set(n.wrapping_add(1));
                 }
             }
 
@@ -238,7 +238,9 @@ pub fn CanbanWeb() -> impl IntoElement {
         }
         hydrate_cached_drafts_and_runtimes();
         ui.chats.epoch.update(|v| *v = v.wrapping_add(1));
-        ui.review_request.update(|v| *v = v.wrapping_add(1));
+        ui.output_review
+            .review_request
+            .update(|v| *v = v.wrapping_add(1));
         let open_card = ui.card.get_untracked();
         if !open_card.is_empty() {
             ui.ensure_card_timeline(open_card);
@@ -248,7 +250,7 @@ pub fn CanbanWeb() -> impl IntoElement {
     // Debounced (300ms) session-scoped persistence for chat & card drafts.
     effect(move || {
         let raw_chat = ui.chats.composer.drafts_by_thread.get();
-        let _draft_epoch = ui.draft_epoch.get();
+        let _draft_epoch = ui.draft_submit.draft_epoch.get();
         if phase.get() != AuthPhase::Authenticated {
             return;
         }
@@ -315,8 +317,8 @@ pub fn CanbanWeb() -> impl IntoElement {
         let _ = ui.chats.draft.try_set(String::new());
         let _ = ui.chats.composer.drafts_by_thread.try_set(BTreeMap::new());
         let _ = ui.drafts.try_with(|all| all.clear());
-        if let Some(n) = ui.draft_epoch.try_get() {
-            let _ = ui.draft_epoch.try_set(n.wrapping_add(1));
+        if let Some(n) = ui.draft_submit.draft_epoch.try_get() {
+            let _ = ui.draft_submit.draft_epoch.try_set(n.wrapping_add(1));
         }
         let _ = ui
             .chats

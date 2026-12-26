@@ -148,7 +148,7 @@ pub fn open_tab(ui: Ui, tab: WorkbenchTab) {
         ui.files.sidebar_open.set(true);
         ui.files.sidebar_focused.set(true);
         if tab == WorkbenchTab::Shell {
-            ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+            ui.terminals.focus.update(|n| *n = n.wrapping_add(1));
         }
     });
 }
@@ -188,7 +188,7 @@ pub fn open_worktree_tab(ui: Ui, target: WorkbenchWorktreeTarget, tab: Workbench
         ui.files.sidebar_open.set(true);
         ui.files.sidebar_focused.set(true);
         if tab == WorkbenchTab::Shell {
-            ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+            ui.terminals.focus.update(|n| *n = n.wrapping_add(1));
         }
     });
 }
@@ -206,7 +206,7 @@ pub fn open_worker_worktree_tab(ui: Ui, worker: WorkbenchWorkerWorktree, tab: Wo
         ui.files.sidebar_open.set(true);
         ui.files.sidebar_focused.set(true);
         if tab == WorkbenchTab::Shell {
-            ui.terminal_focus.update(|n| *n = n.wrapping_add(1));
+            ui.terminals.focus.update(|n| *n = n.wrapping_add(1));
         }
     });
 }
@@ -2056,6 +2056,7 @@ pub(crate) fn sync_workbench_git(
         return;
     }
     if ui
+        .sync_state
         .pending_methods
         .with_untracked(|s| s.contains("git.sync"))
     {
@@ -2081,7 +2082,7 @@ pub(crate) fn sync_workbench_git(
         None
     };
 
-    ui.pending_methods.update(|s| {
+    ui.sync_state.pending_methods.update(|s| {
         s.insert("git.sync");
     });
     ui.status
@@ -2114,9 +2115,9 @@ pub(crate) fn sync_workbench_git(
         let result = ui
             .call_in_window("git.sync", params, project_for_route)
             .await;
-        if let Some(mut s) = ui.pending_methods.try_get() {
+        if let Some(mut s) = ui.sync_state.pending_methods.try_get() {
             s.remove("git.sync");
-            let _ = ui.pending_methods.try_set(s);
+            let _ = ui.sync_state.pending_methods.try_set(s);
         }
         let _ = ui.review_state.read_cache.try_with(|cache| {
             cache.invalidate_checkout(

@@ -225,14 +225,78 @@ struct OutboxFlushGuard {
     flush_gen: u64,
 }
 
+/// Mutually exclusive outbox replay loop state, ensuring a wake channel exists
+/// if and only if a flush task is active.
+#[derive(Default)]
+enum OutboxFlushState {
+    #[default]
+    Idle,
+    Running(UnboundedSender<FlushSignal>),
+}
+
+/// Mutually exclusive Web Push VAPID public key prefetch lifecycle
+/// (`Unloaded -> Prefetching -> Ready`), making `Ready && Prefetching` impossible.
+#[derive(Default)]
+enum VapidKeyState {
+    #[default]
+    Unloaded,
+    Prefetching,
+    Ready(String),
+}
+
+impl VapidKeyState {
+    fn cached_key(&self) -> Option<String> {
+        match self {
+            Self::Ready(key) => Some(key.clone()),
+            Self::Unloaded | Self::Prefetching => None,
+        }
+    }
+}
+
+/// Reactive signal lazily materialized in the root owner while retaining updates
+/// received before mount so cached value and live signal can never drift.
+struct DeferredSignal<T: Copy> {
+    signal: Option<Signal<T>>,
+    value: T,
+}
+
+impl<T: Copy + Default> Default for DeferredSignal<T> {
+    fn default() -> Self {
+        Self {
+            signal: None,
+            value: T::default(),
+        }
+    }
+}
+
+impl<T: Copy + 'static> DeferredSignal<T> {
+    fn set_value(&mut self, next: T) -> Option<Signal<T>> {
+        self.value = next;
+        self.signal
+    }
+
+    fn live_signal_or_initial(&self) -> std::result::Result<Signal<T>, T> {
+        self.signal
+            .filter(|sig| untracked(|| sig.try_get()).is_some())
+            .ok_or(self.value)
+    }
+
+    fn attach_if_missing(&mut self, sig: Option<Signal<T>>) {
+        self.signal = self.signal.or(sig);
+    }
+
+    fn signal(&self) -> Option<Signal<T>> {
+        self.signal
+    }
+}
+
 impl Drop for OutboxFlushGuard {
     fn drop(&mut self) {
         let _ = STATE.try_with(|s| {
             if let Ok(mut st) = s.try_borrow_mut()
                 && st.flush_gen == self.flush_gen
             {
-                st.flush_running = false;
-                st.flush_wake_tx = None;
+                st.outbox_flush = OutboxFlushState::Idle;
             }
         });
     }
@@ -291,8 +355,7 @@ struct WebState {
     ws_banner_visible: Option<Signal<bool>>,
     proxy_auth_required: Option<Signal<bool>>,
     reconnect_epoch: Option<Signal<u64>>,
-    cache_hydrated_epoch: Option<Signal<u64>>,
-    cache_hydrated_epoch_value: u64,
+    cache_hydrated_epoch: DeferredSignal<u64>,
     ws_deferred_resync_timer_gen: u64,
     sync: WebSyncEngine,
     session_gen: u64,
@@ -305,8 +368,7 @@ struct WebState {
     acp_runtimes_persist_timer_gen: u64,
     acp_runtimes_persist_timer: Option<CancelOnDrop>,
     persist_worker_running: bool,
-    flush_running: bool,
-    flush_wake_tx: Option<UnboundedSender<FlushSignal>>,
+    outbox_flush: OutboxFlushState,
     outbox_retry_timer_gen: u64,
     auth_listener: Option<Rc<dyn Fn()>>,
     push_installed: bool,
@@ -315,14 +377,11 @@ struct WebState {
     push_error: Option<Signal<String>>,
     push_test_status: Option<Signal<String>>,
     push_test_seq: u64,
-    vapid_public_key: Option<String>,
-    vapid_prefetching: bool,
+    vapid_key: VapidKeyState,
     navigate_listener: Option<Rc<dyn Fn(String)>>,
     pending_navigate_url: Option<String>,
-    sw_update_ready: Option<Signal<bool>>,
-    sw_update_ready_value: bool,
-    pwa_installable: Option<Signal<bool>>,
-    pwa_installable_value: bool,
+    sw_update_ready: DeferredSignal<bool>,
+    pwa_installable: DeferredSignal<bool>,
 }
 
 impl WebState {
@@ -854,8 +913,7 @@ fn clear_sync_runtime_caches(st: &mut WebState) {
     st.sync.last_server_snapshot = None;
     st.sync.snapshot_cached_at_ms = None;
     st.sync.health.snapshot_cached_at_ms = None;
-    st.vapid_public_key = None;
-    st.vapid_prefetching = false;
+    st.vapid_key = VapidKeyState::Unloaded;
 }
 
 fn reset_sync_for_session(
@@ -876,8 +934,7 @@ fn reset_sync_for_session(
         let _ = waiter.send(());
     }
     st.persist_worker_running = false;
-    st.flush_running = false;
-    st.flush_wake_tx = None;
+    st.outbox_flush = OutboxFlushState::Idle;
     st.projection_dirty = false;
     st.outbox_retry_timer_gen = st.outbox_retry_timer_gen.wrapping_add(1);
     for key in [
@@ -2178,17 +2235,12 @@ fn ensure_reconnect_epoch_signal() -> Signal<u64> {
 }
 
 fn ensure_cache_hydrated_epoch_signal() -> Signal<u64> {
-    let existing = STATE.with(|s| {
-        let st = s.borrow();
-        st.cache_hydrated_epoch
-            .filter(|sig| untracked(|| sig.try_get()).is_some())
-            .ok_or(st.cache_hydrated_epoch_value)
-    });
+    let existing = STATE.with(|s| s.borrow().cache_hydrated_epoch.live_signal_or_initial());
     match existing {
         Ok(sig) => sig,
         Err(initial) => {
             let sig = run_in_root_owner(|| signal(initial));
-            STATE.with(|s| s.borrow_mut().cache_hydrated_epoch = Some(sig));
+            STATE.with(|s| s.borrow_mut().cache_hydrated_epoch.signal = Some(sig));
             sig
         }
     }
@@ -2247,8 +2299,8 @@ pub fn init_ws_signals() {
 fn bump_cache_hydrated_epoch() {
     let (sig, next) = STATE.with(|s| {
         let mut st = s.borrow_mut();
-        st.cache_hydrated_epoch_value = st.cache_hydrated_epoch_value.wrapping_add(1);
-        (st.cache_hydrated_epoch, st.cache_hydrated_epoch_value)
+        let next = st.cache_hydrated_epoch.value.wrapping_add(1);
+        (st.cache_hydrated_epoch.set_value(next), next)
     });
     if let Some(sig) = sig {
         let _ = sig.try_set(next);
@@ -2957,16 +3009,12 @@ pub fn flush_outbox() {
         if st.sync.outbox.is_empty() {
             return FlushStart::Skip;
         }
-        if st.flush_running {
-            return st
-                .flush_wake_tx
-                .clone()
-                .map_or(FlushStart::Skip, FlushStart::WakeRunning);
+        if let OutboxFlushState::Running(tx) = &st.outbox_flush {
+            return FlushStart::WakeRunning(tx.clone());
         }
         let (sig_tx, sig_rx) = unbounded_channel::<FlushSignal>();
-        st.flush_running = true;
         st.flush_gen = st.flush_gen.wrapping_add(1);
-        st.flush_wake_tx = Some(sig_tx.clone());
+        st.outbox_flush = OutboxFlushState::Running(sig_tx.clone());
         FlushStart::Run {
             session_gen: st.session_gen,
             flush_gen: st.flush_gen,
@@ -3055,8 +3103,7 @@ pub fn flush_outbox() {
                             return false;
                         }
                     }
-                    st.flush_running = false;
-                    st.flush_wake_tx = None;
+                    st.outbox_flush = OutboxFlushState::Idle;
                     true
                 });
                 if finished {
@@ -3294,10 +3341,10 @@ pub fn install_push_bridge() {
             st.push_busy.is_none(),
             st.push_error.is_none(),
             st.push_test_status.is_none(),
-            st.sw_update_ready.is_none(),
-            st.sw_update_ready_value,
-            st.pwa_installable.is_none(),
-            st.pwa_installable_value,
+            st.sw_update_ready.signal().is_none(),
+            st.sw_update_ready.value,
+            st.pwa_installable.signal().is_none(),
+            st.pwa_installable.value,
             already,
         )
     });
@@ -3318,8 +3365,8 @@ pub fn install_push_bridge() {
             st.push_busy = st.push_busy.or(created.1);
             st.push_error = st.push_error.or(created.2);
             st.push_test_status = st.push_test_status.or(created.3);
-            st.sw_update_ready = st.sw_update_ready.or(created.4);
-            st.pwa_installable = st.pwa_installable.or(created.5);
+            st.sw_update_ready.attach_if_missing(created.4);
+            st.pwa_installable.attach_if_missing(created.5);
         });
     }
     if already {
@@ -3446,11 +3493,7 @@ pub fn install_push_bridge() {
             .get("ready")
             .and_then(Value::as_bool)
             .unwrap_or(true);
-        let sig = STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            st.sw_update_ready_value = ready;
-            st.sw_update_ready
-        });
+        let sig = STATE.with(|s| s.borrow_mut().sw_update_ready.set_value(ready));
         if let Some(sig) = sig {
             let _ = sig.try_set(ready);
         }
@@ -3461,11 +3504,7 @@ pub fn install_push_bridge() {
             .get("available")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let sig = STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            st.pwa_installable_value = available;
-            st.pwa_installable
-        });
+        let sig = STATE.with(|s| s.borrow_mut().pwa_installable.set_value(available));
         if let Some(sig) = sig {
             let _ = sig.try_set(available);
         }
@@ -3475,7 +3514,7 @@ pub fn install_push_bridge() {
 pub fn sw_update_ready() -> bool {
     install_push_bridge();
     STATE
-        .with(|s| s.borrow().sw_update_ready)
+        .with(|s| s.borrow().sw_update_ready.signal())
         .map(|sig| sig.get())
         .unwrap_or(false)
 }
@@ -3483,7 +3522,7 @@ pub fn sw_update_ready() -> bool {
 pub fn pwa_installable() -> bool {
     install_push_bridge();
     STATE
-        .with(|s| s.borrow().pwa_installable)
+        .with(|s| s.borrow().pwa_installable.signal())
         .map(|sig| sig.get())
         .unwrap_or(false)
 }
@@ -3492,11 +3531,7 @@ pub fn prompt_pwa_install() {
     install_push_bridge();
     spawn_root(async move {
         let _ = host_call("canban:pwa:prompt_install", json!({})).await;
-        let sig = STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            st.pwa_installable_value = false;
-            st.pwa_installable
-        });
+        let sig = STATE.with(|s| s.borrow_mut().pwa_installable.set_value(false));
         if let Some(sig) = sig {
             let _ = sig.try_set(false);
         }
@@ -3553,8 +3588,8 @@ pub fn request_push_status() {
     host_post("canban:push:status", json!({}));
     let should_prefetch = STATE.with(|s| {
         let mut st = s.borrow_mut();
-        if engine().is_authenticated() && st.vapid_public_key.is_none() && !st.vapid_prefetching {
-            st.vapid_prefetching = true;
+        if engine().is_authenticated() && matches!(st.vapid_key, VapidKeyState::Unloaded) {
+            st.vapid_key = VapidKeyState::Prefetching;
             true
         } else {
             false
@@ -3574,9 +3609,11 @@ pub fn request_push_status() {
                 });
             STATE.with(|s| {
                 let mut st = s.borrow_mut();
-                st.vapid_prefetching = false;
-                if let Some(key) = fetched {
-                    st.vapid_public_key = Some(key);
+                if matches!(st.vapid_key, VapidKeyState::Prefetching) {
+                    st.vapid_key = match fetched {
+                        Some(key) => VapidKeyState::Ready(key),
+                        None => VapidKeyState::Unloaded,
+                    };
                 }
             });
         });
@@ -3594,7 +3631,7 @@ pub fn enable_web_push() {
     set_push_busy_val(true);
     set_push_error_val("");
     set_push_test_status_val("");
-    let cached_vapid = STATE.with(|s| s.borrow().vapid_public_key.clone());
+    let cached_vapid = STATE.with(|s| s.borrow().vapid_key.cached_key());
     host_post(
         "canban:push:subscribe",
         json!({ "vapid_public_key": cached_vapid }),

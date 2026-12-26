@@ -153,7 +153,7 @@ pub fn refresh_diagnostics(ui: Ui) {
     if !crate::backend::is_connected() {
         let (st, lg) = fixture_diagnostics(&host_id);
         ui.diagnostics_ui.data.set(st);
-        ui.diagnostics_logs.set(lg);
+        ui.diagnostics_ui.logs.set(lg);
         return;
     }
     if ui.diagnostics_ui.loading.get_untracked() {
@@ -187,10 +187,10 @@ pub fn refresh_diagnostics(ui: Ui) {
             }
             match lg_res {
                 Ok(v) => {
-                    let _ = ui.diagnostics_logs.try_set(v);
+                    let _ = ui.diagnostics_ui.logs.try_set(v);
                 }
                 Err(e) => {
-                    let _ = ui.diagnostics_logs.try_set(json!({
+                    let _ = ui.diagnostics_ui.logs.try_set(json!({
                         "exists": false,
                         "text": format!("Unable to read logs: {e:#}")
                     }));
@@ -216,7 +216,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
         if last_inspected.get() != cur {
             last_inspected.replace(cur);
             ui.diagnostics_ui.data.set(Value::Null);
-            ui.diagnostics_logs.set(Value::Null);
+            ui.diagnostics_ui.logs.set(Value::Null);
             refresh_diagnostics(ui);
         } else if ui.diagnostics_ui.data.with_untracked(Value::is_null) {
             refresh_diagnostics(ui);
@@ -255,7 +255,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                     let report = json!({
                         "host_id": ui.settings_host.get_untracked(),
                         "diagnostics": ui.diagnostics_ui.data.get_untracked(),
-                        "logs": ui.diagnostics_logs.get_untracked(),
+                        "logs": ui.diagnostics_ui.logs.get_untracked(),
                     });
                     if let Ok(pretty) = serde_json::to_string_pretty(&report) {
                         copy_text(ui, pretty);
@@ -623,7 +623,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
         stack = stack.child(tc_group);
 
         // Group 3: Live Log Tail (borderless header + single-border log box)
-        let log_val = ui.diagnostics_logs.get();
+        let log_val = ui.diagnostics_ui.logs.get();
         let cur_src = {
             let s = ui.diagnostics_ui.log_source.get();
             if s.is_empty() { "server".to_owned() } else { s }

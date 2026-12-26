@@ -598,7 +598,7 @@ pub(crate) fn global_env_section(ui: Ui) -> impl IntoElement {
             },
         ))
         .child(dynamic(move || {
-            let _ = ui.env_sync_epoch.get();
+            let _ = ui.sync_state.env_sync_epoch.get();
             let _ = ui.snapshot_epoch.get();
             let _ = ui.hosts.get();
             let is_dirty = env_dirty.get();
@@ -642,7 +642,7 @@ pub(crate) fn global_env_section(ui: Ui) -> impl IntoElement {
                         Ok(Err(e)) => sync_error.set(format!("{e:#}")),
                         Err(e) => sync_error.set(format!("Sync trigger failed: {e}")),
                     }
-                    ui.env_sync_epoch.update(|v| *v += 1);
+                    ui.sync_state.env_sync_epoch.update(|v| *v += 1);
                 });
             })
             .into_element()
@@ -685,7 +685,7 @@ fn terminal_section(ui: Ui) -> impl IntoElement {
 
     let save_mode = move |mode: HostTerminalEnvMode| {
         if ui.is_method_pending("config.agents.save")
-            || ui.terminal_env_mode.get_untracked() == mode
+            || ui.scheduler_prefs.terminal_env_mode.get_untracked() == mode
         {
             return;
         }
@@ -698,7 +698,7 @@ fn terminal_section(ui: Ui) -> impl IntoElement {
             }),
             move |res| match res {
                 Ok(_) => {
-                    ui.terminal_env_mode.set(mode);
+                    ui.scheduler_prefs.terminal_env_mode.set(mode);
                     save_error.try_set(String::new());
                 }
                 Err(e) => {
@@ -790,7 +790,7 @@ fn terminal_section(ui: Ui) -> impl IntoElement {
                     compact_segment(
                         "Inherit Shell Env",
                         None,
-                        move || ui.terminal_env_mode.get() == HostTerminalEnvMode::Inherit,
+                        move || ui.scheduler_prefs.terminal_env_mode.get() == HostTerminalEnvMode::Inherit,
                         move |_| save_mode(HostTerminalEnvMode::Inherit),
                     )
                     .disabled(move || ui.is_method_pending("config.agents.save")),
@@ -799,7 +799,7 @@ fn terminal_section(ui: Ui) -> impl IntoElement {
                     compact_segment(
                         "Minimal (PATH only)",
                         None,
-                        move || ui.terminal_env_mode.get() == HostTerminalEnvMode::Minimal,
+                        move || ui.scheduler_prefs.terminal_env_mode.get() == HostTerminalEnvMode::Minimal,
                         move |_| save_mode(HostTerminalEnvMode::Minimal),
                     )
                     .disabled(move || ui.is_method_pending("config.agents.save")),
@@ -881,8 +881,8 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         if last_host.get() != cur {
             last_host.replace(cur);
             ui.diagnostics_ui.data.set(serde_json::Value::Null);
-            ui.diagnostics_logs.set(serde_json::Value::Null);
-            ui.agent_catalog.set(serde_json::Value::Null);
+            ui.diagnostics_ui.logs.set(serde_json::Value::Null);
+            ui.catalog_sync.catalog.set(serde_json::Value::Null);
         }
     });
 
@@ -1099,7 +1099,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
 fn github_section(ui: Ui) -> impl IntoElement {
     let model = computed(move || {
         let gh = ui.github.gh_status.get();
-        let app = ui.github_account.get();
+        let app = ui.views.github_account.get();
         let gh_connected = gh["state"].as_str() == Some("connected");
         let gh_login = gh["login"]
             .as_str()

@@ -92,7 +92,7 @@ pub fn document(ui: Ui, key: String, initial: Draft) -> Signal<Draft> {
         put(ui, key.clone(), value);
     });
     effect(move || {
-        let _ = ui.draft_epoch.get();
+        let _ = ui.draft_submit.draft_epoch.get();
         if let Some(external) = ui.drafts.with(|all| all.get(&sync_key).cloned())
             && external != draft.get_untracked()
         {
@@ -181,20 +181,22 @@ pub fn put(ui: Ui, key: String, mut draft: Draft) {
     ui.drafts.with(|all| {
         all.insert(key, draft);
     });
-    ui.draft_epoch.update(|n| *n += 1);
+    ui.draft_submit.draft_epoch.update(|n| *n += 1);
 }
 pub fn remove(ui: Ui, key: &str) {
     ui.drafts.with(|all| {
         all.remove(key);
     });
     persistence::queue(key, Value::Null);
-    ui.draft_epoch.update(|n| *n += 1);
+    ui.draft_submit.draft_epoch.update(|n| *n += 1);
 }
 pub fn scroll_position(ui: Ui, key: &str) -> Point<Points> {
-    ui.scrolls.with(|m| m.get(key).copied().unwrap_or_default())
+    ui.layout
+        .scrolls
+        .with(|m| m.get(key).copied().unwrap_or_default())
 }
 pub fn capture_scroll(ui: Ui, key: String, e: &ScrollEvent) {
-    ui.scrolls.with(|m| {
+    ui.layout.scrolls.with(|m| {
         m.insert(key, e.offset);
     });
 }

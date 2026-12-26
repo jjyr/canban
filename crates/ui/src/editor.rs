@@ -35,9 +35,9 @@ pub fn body(
 ) -> (MarkdownInput, impl IntoElement) {
     let editor = MarkdownInput::new();
     configure_editor(ui, editor, active, submit);
-    let focus_ticket = stored(ui.editor_focus.get_untracked());
+    let focus_ticket = stored(ui.draft_submit.editor_focus.get_untracked());
     effect(move || {
-        let ticket = ui.editor_focus.get();
+        let ticket = ui.draft_submit.editor_focus.get();
         if focus_ticket.replace(ticket) != ticket && active.get_untracked() {
             spawn(async move {
                 next_frame().await;
@@ -133,7 +133,7 @@ pub fn draft_status(ui: Ui, key: String, _draft: Signal<Draft>) -> impl IntoElem
     let error_key = key.clone();
     when(
         move || {
-            let _ = ui.draft_status.get();
+            let _ = ui.draft_submit.draft_status.get();
             !persistence::status(&visible_key).is_empty()
         },
         move || {
@@ -146,12 +146,12 @@ pub fn draft_status(ui: Ui, key: String, _draft: Signal<Draft>) -> impl IntoElem
                 .items_center()
                 .gap_2()
                 .child(muted(move || {
-                    let _ = ui.draft_status.get();
+                    let _ = ui.draft_submit.draft_status.get();
                     persistence::status(&status_key)
                 }))
                 .child(when(
                     move || {
-                        let _ = ui.draft_status.get();
+                        let _ = ui.draft_submit.draft_status.get();
                         persistence::status(&error_key).starts_with("Draft not saved:")
                     },
                     move || {
@@ -180,7 +180,7 @@ pub fn expand(ui: Ui) -> impl IntoElement {
             move || ui.narrow.get(),
             move |_| {
                 ui.card_standalone.update(|v| *v = !*v);
-                ui.editor_focus.update(|n| *n += 1);
+                ui.draft_submit.editor_focus.update(|n| *n += 1);
             },
         )
         .into_element()

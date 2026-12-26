@@ -115,7 +115,7 @@ pub fn account(ui: Ui) -> impl IntoElement {
                     .gap_6()
                     .pb_6()
                     .child(dynamic(move || {
-                        let app_auth = ui.github_account.get();
+                        let app_auth = ui.views.github_account.get();
                         let gh = ui.github.gh_status.get();
                         let app_login = app_auth
                             .login

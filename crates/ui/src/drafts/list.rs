@@ -15,7 +15,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 .max_w(px(1000.)),
         )
         .child(scroll().flex_1().min_h(px(0.)).child(dynamic(move || {
-            let _ = ui.draft_epoch.get();
+            let _ = ui.draft_submit.draft_epoch.get();
             let query = query.get().to_lowercase();
             let mut drafts = ui.drafts.with(|all| {
                 all.iter()
@@ -81,8 +81,10 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                         Variant::Primary,
                                         move |_| {
                                             if new {
-                                                ui.new_draft.set(open_key.clone());
-                                                ui.card_target.set(d.project_id.clone());
+                                                ui.draft_submit.new_draft.set(open_key.clone());
+                                                ui.draft_submit
+                                                    .card_target
+                                                    .set(d.project_id.clone());
                                                 if ui.snapshot.with_untracked(|s| {
                                                     s.projects.iter().any(|p| p.id == d.project_id)
                                                 }) {

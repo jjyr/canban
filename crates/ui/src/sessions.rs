@@ -38,7 +38,7 @@ pub fn default_profile(ui: Ui) -> String {
     }) {
         return rt;
     }
-    let def = ui.default_agent.get_untracked();
+    let def = ui.scheduler_prefs.default_agent.get_untracked();
     let trimmed = def.trim();
     if !trimmed.is_empty() && !is_legacy_role_id(trimmed) {
         trimmed.to_owned()

@@ -102,7 +102,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                     move || {
                         compact_action(
                             move || {
-                                let _ = ui.draft_epoch.get();
+                                let _ = ui.draft_submit.draft_epoch.get();
                                 let count = ui.drafts.with(|all| {
                                     all.iter()
                                         .filter(|(key, draft)| draft.has_content(key))

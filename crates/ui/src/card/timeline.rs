@@ -358,7 +358,7 @@ fn execution(ui: Ui, reading: Reading, terminal_id: String) -> impl IntoElement 
                 ))
                 .child(crate::components::run_panel(ui, run))
                 .child(when(
-                    move || !ui.output.get().is_empty(),
+                    move || !ui.output_review.output.get().is_empty(),
                     move || crate::components::output_panel(ui),
                 ))
                 .into_element()
@@ -469,7 +469,7 @@ pub(super) fn render(ui: Ui, reading: Reading) -> impl IntoElement {
                         .element_ref(&target)
                         .on_layout(move |_: &Bounds<Points>| {
                             let wants_jump = ui.card_event.get_untracked() == Some(sequence);
-                            let has_unread = ui.reminder_counts.with_untracked(|m| {
+                            let has_unread = ui.views.reminder_counts.with_untracked(|m| {
                                 m.get(&ui.card_id()).is_some_and(|c| c.total > 0)
                             });
                             if !wants_jump && !has_unread {

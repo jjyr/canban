@@ -19,12 +19,12 @@ pub fn active_workbench_shell(ui: Ui) -> String {
 }
 
 pub(crate) fn open_shell_in_workbench(ui: Ui, id: String) {
-    if id.is_empty() || ui.closing_terminals.with_untracked(|c| c.contains(&id)) {
+    if id.is_empty() || ui.terminals.closing.with_untracked(|c| c.contains(&id)) {
         return;
     }
     batch(|| {
         ui.files.shell_terminal_id.set(id);
-        ui.terminal_focus.update(|v| *v += 1);
+        ui.terminals.focus.update(|v| *v += 1);
     });
     crate::files::sidebar::open_tab(ui, crate::files::sidebar::WorkbenchTab::Shell);
 }
@@ -51,7 +51,7 @@ fn terminal_pane_bounds(ui: Ui, for_card_split: bool) -> Option<(f32, f32)> {
 
     let avail_w = (window_size.0 - RAIL_W).max(0.0);
     let (pane_w, pane_h) = if for_card_split {
-        let card_terminal_width = ui.card_terminal_width.get_untracked();
+        let card_terminal_width = ui.layout.card_terminal_width.get_untracked();
         let pane_w = if narrow {
             avail_w
         } else {
@@ -60,8 +60,8 @@ fn terminal_pane_bounds(ui: Ui, for_card_split: bool) -> Option<(f32, f32)> {
         let pane_h = (window_size.1 - TOP_CHROME_H - CARD_TAB_H - UTILITY_BAR_H).max(0.0);
         (pane_w, pane_h)
     } else {
-        let terminal_sidebar = ui.terminal_sidebar.get_untracked();
-        let terminal_width = ui.terminal_width.get_untracked();
+        let terminal_sidebar = ui.terminals.sidebar.get_untracked();
+        let terminal_width = ui.terminals.width.get_untracked();
         let sidebar_w = if !narrow && terminal_sidebar {
             terminal_width.clamp(190.0, 544.0_f32.min((avail_w - 300.0).max(190.0)))
         } else {
@@ -207,7 +207,7 @@ pub(crate) fn open_rename_dialog(ui: Ui, id: String) {
     if id.is_empty() {
         return;
     }
-    ui.terminal_rename.set(Some(id));
+    ui.terminals.rename.set(Some(id));
 }
 
 pub fn watch(ui: Ui) {
@@ -234,8 +234,8 @@ pub fn watch(ui: Ui) {
         }
     });
     let listed = computed(move || {
-        ui.closing_terminals.with(|closing| {
-            ui.terminal_entries.with(|rows| {
+        ui.terminals.closing.with(|closing| {
+            ui.terminals.entries.with(|rows| {
                 rows.iter()
                     .filter(|e| e.listed() && !closing.contains(&e.saved.id))
                     .map(|e| e.saved.id.clone())
@@ -248,15 +248,15 @@ pub fn watch(ui: Ui) {
             return;
         }
         let ids = listed.get();
-        if let Some(confirm_id) = ui.terminal_close_confirm.get_untracked()
+        if let Some(confirm_id) = ui.terminals.close_confirm.get_untracked()
             && !ids.contains(&confirm_id)
         {
-            ui.terminal_close_confirm.set(None);
+            ui.terminals.close_confirm.set(None);
         }
         let active_card_tab = ui.card_tab.get();
         if !active_card_tab.is_empty() && !ids.contains(&active_card_tab) {
             let cid = ui.card.get_untracked();
-            let recent = ui.terminal_recent.with(|m| m.get(&cid).cloned());
+            let recent = ui.terminals.recent.with(|m| m.get(&cid).cloned());
             let next = untracked(|| default_card_terminal_for_ui(ui, &cid, recent.as_deref()))
                 .unwrap_or_default();
             if next.is_empty() {
@@ -273,7 +273,7 @@ pub fn current(ui: Ui) -> Option<Entry> {
     if sel.is_empty() {
         return None;
     }
-    ui.terminal_entries.with(|rows| {
+    ui.terminals.entries.with(|rows| {
         rows.iter()
             .find(|e| e.saved.id == sel && e.listed())
             .cloned()
@@ -422,8 +422,8 @@ pub fn card_live_entries_for_ui(ui: Ui, card_id: &str) -> Vec<Entry> {
     if card_id.is_empty() {
         return Vec::new();
     }
-    ui.closing_terminals.with(|closing| {
-        ui.terminal_entries.with(|rows| {
+    ui.terminals.closing.with(|closing| {
+        ui.terminals.entries.with(|rows| {
             rows.iter()
                 .filter(|e| is_card_live_entry(e, card_id) && !closing.contains(&e.saved.id))
                 .cloned()
@@ -472,12 +472,12 @@ pub fn default_card_terminal_for_ui(ui: Ui, card_id: &str, recent: Option<&str>)
 
 pub(crate) fn select_card_tab(ui: Ui, card_id: &str, terminal_id: String) {
     if !card_id.is_empty() && !terminal_id.is_empty() {
-        ui.terminal_recent.with(|m| {
+        ui.terminals.recent.with(|m| {
             m.insert(card_id.to_owned(), terminal_id.clone());
         });
     }
     ui.card_tab.set(terminal_id);
-    ui.terminal_focus.update(|v| *v += 1);
+    ui.terminals.focus.update(|v| *v += 1);
 }
 
 fn gallery_create_entry(ui: Ui, params: Value) -> String {
@@ -524,7 +524,8 @@ fn gallery_create_entry(ui: Ui, params: Value) -> String {
     };
     let host = params["host_id"].as_str().unwrap_or("local");
     let hint = ui.snapshot.with_untracked(|s| {
-        ui.terminal_entries
+        ui.terminals
+            .entries
             .with_untracked(|rows| location_hint(s, rows, &params, &saved, host))
     });
     ui.snapshot.update(|s| {
@@ -549,7 +550,7 @@ pub fn open_card_quick(ui: Ui, card_id: &str) {
     if ui.page.get_untracked() != "card" || ui.card.get_untracked() != card.id {
         ui.open_card(card.id.clone());
     }
-    let recent = ui.terminal_recent.with(|m| m.get(&card.id).cloned());
+    let recent = ui.terminals.recent.with(|m| m.get(&card.id).cloned());
     if let Some(id) = untracked(|| default_card_terminal_for_ui(ui, &card.id, recent.as_deref())) {
         select_card_tab(ui, &card.id, id.clone());
         open_shell_in_workbench(ui, id);
@@ -679,11 +680,11 @@ fn launch(ui: Ui, mut params: Value) {
 }
 
 pub fn close_entry(ui: Ui, id: &str) {
-    if id.is_empty() || ui.closing_terminals.with_untracked(|c| c.contains(id)) {
+    if id.is_empty() || ui.terminals.closing.with_untracked(|c| c.contains(id)) {
         return;
     }
     let needs_confirm = ui.snapshot.with_untracked(|s| {
-        ui.terminal_entries.with_untracked(|rows| {
+        ui.terminals.entries.with_untracked(|rows| {
             rows.iter()
                 .find(|e| e.saved.id == id)
                 .and_then(|e| e.close_confirm_reason(s))
@@ -691,7 +692,7 @@ pub fn close_entry(ui: Ui, id: &str) {
         })
     });
     if needs_confirm {
-        ui.terminal_close_confirm.set(Some(id.to_owned()));
+        ui.terminals.close_confirm.set(Some(id.to_owned()));
         return;
     }
     close_entry_confirmed(ui, id);
@@ -715,13 +716,14 @@ pub(crate) struct OptimisticCloseContext {
 }
 
 pub(crate) fn begin_optimistic_close(ui: Ui, id: &str) -> Option<OptimisticCloseContext> {
-    if id.is_empty() || ui.closing_terminals.with_untracked(|c| c.contains(id)) {
+    if id.is_empty() || ui.terminals.closing.with_untracked(|c| c.contains(id)) {
         return None;
     }
     mark_workbench_shell_dismissed(ui, id);
-    ui.terminal_close_confirm.set(None);
+    ui.terminals.close_confirm.set(None);
     let entry = ui
-        .terminal_entries
+        .terminals
+        .entries
         .with_untracked(|rows| rows.iter().find(|e| e.saved.id == id).cloned());
     if let Some(ref e) = entry
         && let Some(b) = e.binding()
@@ -738,14 +740,14 @@ pub(crate) fn begin_optimistic_close(ui: Ui, id: &str) -> Option<OptimisticClose
         .filter(|cid| !cid.is_empty());
 
     batch(|| {
-        ui.closing_terminals.update(|c| {
+        ui.terminals.closing.update(|c| {
             c.insert(id.to_owned());
         });
         if ui.files.shell_terminal_id.get_untracked() == id {
             ui.files.shell_terminal_id.set(String::new());
         }
         if let Some(ref cid) = was_card_tab_for {
-            let recent = ui.terminal_recent.with(|m| m.get(cid).cloned());
+            let recent = ui.terminals.recent.with(|m| m.get(cid).cloned());
             let next = untracked(|| default_card_terminal_for_ui(ui, cid, recent.as_deref()))
                 .unwrap_or_default();
             if next.is_empty() {
@@ -773,7 +775,7 @@ pub(crate) fn finish_optimistic_close(
                 ui.snapshot.update(|s| {
                     mark_entry_finished_in_snapshot(s, &ctx.id);
                 });
-                ui.closing_terminals.update(|c| {
+                ui.terminals.closing.update(|c| {
                     c.remove(&ctx.id);
                 });
             });
@@ -790,7 +792,7 @@ pub(crate) fn finish_optimistic_close(
 
 fn rollback_optimistic_close(ui: Ui, ctx: &OptimisticCloseContext, message: String) {
     batch(|| {
-        ui.closing_terminals.update(|c| {
+        ui.terminals.closing.update(|c| {
             c.remove(&ctx.id);
         });
         if let Some(ref cid) = ctx.was_card_tab_for
@@ -811,7 +813,7 @@ pub fn close_entry_confirmed(ui: Ui, id: &str) {
     }
     if !ui.has_rpc_dispatcher() {
         mark_workbench_shell_dismissed(ui, id);
-        ui.terminal_close_confirm.set(None);
+        ui.terminals.close_confirm.set(None);
         ui.snapshot.update(|s| {
             mark_entry_finished_in_snapshot(s, id);
         });
@@ -900,8 +902,8 @@ pub fn bindings(ui: Ui) {
         if !active_side
             || !on_workbench_shell
             || ui.overlays.quick_open.get()
-            || ui.terminal_rename.get().is_some()
-            || ui.terminal_close_confirm.get().is_some()
+            || ui.terminals.rename.get().is_some()
+            || ui.terminals.close_confirm.get().is_some()
             || ui.overlays.worktree_modal.get().is_some()
             || ui.overlays.worktree_promote.get().is_some()
             || ui.overlays.worktree_remove_confirm.get().is_some()
@@ -1089,11 +1091,12 @@ pub(crate) fn location_hint(
 
 pub fn rename_dialog(ui: Ui) -> impl IntoElement {
     when(
-        move || ui.terminal_rename.get().is_some(),
+        move || ui.terminals.rename.get().is_some(),
         move || {
-            let id = ui.terminal_rename.get_untracked().unwrap();
+            let id = ui.terminals.rename.get_untracked().unwrap();
             let initial = ui
-                .terminal_entries
+                .terminals
+                .entries
                 .with_untracked(|rows| {
                     rows.iter()
                         .find(|e| e.saved.id == id)
@@ -1112,8 +1115,8 @@ pub fn rename_dialog(ui: Ui) -> impl IntoElement {
             );
             let error = signal(String::new());
             let close_rename = move || {
-                ui.terminal_rename.set(None);
-                ui.terminal_focus.update(|n| *n += 1);
+                ui.terminals.rename.set(None);
+                ui.terminals.focus.update(|n| *n += 1);
             };
             let save = move || {
                 let next = name.get_untracked();
@@ -1236,15 +1239,17 @@ pub fn rename_dialog(ui: Ui) -> impl IntoElement {
 
 pub fn close_confirm_dialog(ui: Ui) -> impl IntoElement {
     when(
-        move || ui.terminal_close_confirm.get().is_some(),
+        move || ui.terminals.close_confirm.get().is_some(),
         move || {
             let id = ui
-                .terminal_close_confirm
+                .terminals
+                .close_confirm
                 .get_untracked()
                 .unwrap_or_default();
             let (title, subtitle, reason) = ui.snapshot.with_untracked(|s| {
                 let entry = ui
-                    .terminal_entries
+                    .terminals
+                    .entries
                     .with_untracked(|rows| rows.iter().find(|e| e.saved.id == id).cloned());
                 let title = entry
                     .as_ref()
@@ -1268,8 +1273,8 @@ pub fn close_confirm_dialog(ui: Ui) -> impl IntoElement {
                 (title, subtitle, reason)
             });
             let dismiss = move || {
-                ui.terminal_close_confirm.set(None);
-                ui.terminal_focus.update(|n| *n += 1);
+                ui.terminals.close_confirm.set(None);
+                ui.terminals.focus.update(|n| *n += 1);
             };
             let confirm_id = id.clone();
             let confirm_id_pending = id.clone();
@@ -1312,7 +1317,8 @@ pub fn close_confirm_dialog(ui: Ui) -> impl IntoElement {
                             close_entry_confirmed(ui, &confirm_id)
                         })
                         .disabled(move || {
-                            ui.closing_terminals
+                            ui.terminals
+                                .closing
                                 .with(|c| c.contains(&confirm_id_pending))
                         }),
                     ),

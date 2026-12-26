@@ -102,7 +102,7 @@ fn apply_gallery_resolve(ui: Ui, card_id: &str) {
         }
     });
     if let Some(project_id) = proj {
-        ui.card_timelines.update(|timelines| {
+        ui.timelines.entries.update(|timelines| {
             let entry = timelines.entry(card_id.to_owned()).or_default();
             let seq = entry.events.iter().map(|e| e.sequence).max().unwrap_or(0) + 1;
             entry.events.push(canban_types::Event {
@@ -137,7 +137,7 @@ fn apply_gallery_reopen(ui: Ui, card_id: &str) {
         }
     });
     if let Some(project_id) = proj {
-        ui.card_timelines.update(|timelines| {
+        ui.timelines.entries.update(|timelines| {
             let entry = timelines.entry(card_id.to_owned()).or_default();
             let seq = entry.events.iter().map(|e| e.sequence).max().unwrap_or(0) + 1;
             entry.events.push(canban_types::Event {
@@ -198,7 +198,7 @@ pub(crate) fn start(ui: Ui, card: Card) {
         }
         return;
     }
-    ui.pending_methods.update(|s| {
+    ui.sync_state.pending_methods.update(|s| {
         s.insert(PREVIEW);
     });
     ui.operation_error.set(String::new());
@@ -209,7 +209,7 @@ pub(crate) fn start(ui: Ui, card: Card) {
     ui.spawn(async move {
         let result: Result<anyhow::Result<serde_json::Value>, &'static str> =
             Ok(crate::backend::call_routed_async(PREVIEW, params, None).await);
-        ui.pending_methods.update(|s| {
+        ui.sync_state.pending_methods.update(|s| {
             s.remove(PREVIEW);
         });
         ui.status.set(String::new());

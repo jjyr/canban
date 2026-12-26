@@ -967,7 +967,7 @@ pub fn select_date(ui: Ui, date: Option<chrono::NaiveDate>) {
         return;
     }
     ui.insights.selected_date.set(date);
-    ui.scrolls.with(|s| {
+    ui.layout.scrolls.with(|s| {
         s.insert("insights:dashboard".into(), Point::default());
     });
     if let Some(scroll) = ui.insights.scroll.get_untracked() {

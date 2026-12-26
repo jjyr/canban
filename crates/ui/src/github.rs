@@ -265,8 +265,8 @@ pub fn settings(ui: Ui) -> impl IntoElement {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn new_card(ui: Ui) -> impl IntoElement {
-    let target = ui.card_target;
-    let key = ui.new_draft.get_untracked();
+    let target = ui.draft_submit.card_target;
+    let key = ui.draft_submit.new_draft.get_untracked();
     let draft = drafts::document(
         ui,
         key.clone(),
@@ -381,9 +381,9 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
             }
     });
     // Button, command help and keyboard all dispatch the same scoped form intent.
-    let seen_submit = stored(ui.card_submit.get_untracked());
+    let seen_submit = stored(ui.draft_submit.card_submit.get_untracked());
     effect(move || {
-        let ticket = ui.card_submit.get();
+        let ticket = ui.draft_submit.card_submit.get();
         if seen_submit.replace(ticket) == ticket
             || ui.page.get_untracked() != "new-card"
             || !ui.utility_bar.popup.get_untracked().is_empty()
@@ -481,7 +481,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         computed(move || active.get() && kind.get() == "local"),
         true,
         || false,
-        move || ui.card_submit.update(|n| *n += 1),
+        move || ui.draft_submit.card_submit.update(|n| *n += 1),
     );
     let (local_editor, local_view) = crate::editor::body(
         ui,
@@ -490,7 +490,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         computed(move || active.get() && kind.get() == "local"),
         height,
         false,
-        move || ui.card_submit.update(|n| *n += 1),
+        move || ui.draft_submit.card_submit.update(|n| *n += 1),
     );
     let (instructions_editor, instructions_view) = crate::editor::body(
         ui,
@@ -499,7 +499,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         computed(move || active.get() && kind.get() != "local"),
         height,
         false,
-        move || ui.card_submit.update(|n| *n += 1),
+        move || ui.draft_submit.card_submit.update(|n| *n += 1),
     );
     effect(move || {
         if !active.get() {
@@ -733,7 +733,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
                 }))
                 .child(
                     compact_action("Create", Variant::Primary, move |_| {
-                        ui.card_submit.update(|n| *n += 1);
+                        ui.draft_submit.card_submit.update(|n| *n += 1);
                     })
                     .disabled(move || !can_create.get()),
                 ),
@@ -744,7 +744,8 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
 /// the Right Workbench drawer.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn new_card_modal(ui: Ui) -> impl IntoElement {
-    let open = computed(move || (ui.page.get() == "new-card").then(|| ui.new_draft.get()));
+    let open =
+        computed(move || (ui.page.get() == "new-card").then(|| ui.draft_submit.new_draft.get()));
     dynamic(move || {
         let Some(_draft_key) = open.get() else {
             return view().into_element();

@@ -199,12 +199,12 @@ pub fn restore(ui: Ui) {
         };
         batch(move || {
             ui.project.set(saved.project);
-            ui.new_draft.set(saved.new_draft);
+            ui.draft_submit.new_draft.set(saved.new_draft);
             ui.card.set(saved.card);
             ui.request.set(saved.request);
             ui.page.set(saved.page);
             ui.card_standalone.set(saved.standalone);
-            ui.terminal_card_context.set(saved.terminal_card);
+            ui.terminals.card_context.set(saved.terminal_card);
             ui.terminal_selection.set(saved.terminal);
             ui.terminal_tabs.set(tabs.get());
             ui.archive.query.set(query.get());
@@ -226,7 +226,7 @@ pub fn init(ui: Ui) {
     refresh(ui);
     #[cfg(feature = "local-host")]
     effect(move || {
-        let v = ui.update.get();
+        let v = ui.app_update.data.get();
         let phase = v["install"]["phase"].as_str().unwrap_or("");
         if matches!(phase, "prepared" | "stopping") {
             let token = v["install"]["token"].as_str().unwrap_or("").to_owned();
@@ -294,10 +294,10 @@ pub(crate) fn apply_push(ui: Ui, v: Value) {
         v["state"]["phase"].as_str(),
         Some("downloading" | "installing")
     ) {
-        let _ = ui.update_busy.try_set(false);
+        let _ = ui.app_update.busy.try_set(false);
     }
-    if ui.update.try_get().is_some_and(|cur| cur != v) {
-        let _ = ui.update.try_set(v);
+    if ui.app_update.data.try_get().is_some_and(|cur| cur != v) {
+        let _ = ui.app_update.data.try_set(v);
     }
 }
 
@@ -305,20 +305,20 @@ pub(crate) fn refresh(ui: Ui) {
     let Some(backend) = crate::backend::get() else {
         return;
     };
-    if ui.update_loading.get_untracked() {
+    if ui.app_update.loading.get_untracked() {
         return;
     }
-    ui.update_loading.set(true);
+    ui.app_update.loading.set(true);
     ui.spawn(async move {
         let r = blocking(move || backend.call_local("update.state", json!({}))).await;
-        let _ = ui.update_loading.try_set(false);
+        let _ = ui.app_update.loading.try_set(false);
         if let Ok(Ok(v)) = r {
             apply_push(ui, v);
         }
     });
 }
 pub fn check(ui: Ui) {
-    let cur = ui.update.get_untracked();
+    let cur = ui.app_update.data.get_untracked();
     if is_busy_untracked(ui)
         || cur["disabled"] == true
         || cur["state"]["phase"] == "manual_recovery"
@@ -326,7 +326,8 @@ pub fn check(ui: Ui) {
         return;
     }
     if !crate::backend::is_connected() {
-        ui.update
+        ui.app_update
+            .data
             .update(|v| v["state"]["phase"] = json!("checking"));
         return;
     }
@@ -347,9 +348,9 @@ pub(crate) fn can_install_value(v: &Value) -> bool {
         )
 }
 fn is_busy_untracked(ui: Ui) -> bool {
-    ui.update_busy.get_untracked()
+    ui.app_update.busy.get_untracked()
         || matches!(
-            ui.update.get_untracked()["state"]["phase"].as_str(),
+            ui.app_update.data.get_untracked()["state"]["phase"].as_str(),
             Some("downloading" | "installing" | "checking")
         )
 }
@@ -368,34 +369,34 @@ fn compact_error_reason(raw: &str) -> Option<String> {
     }
 }
 pub fn install(ui: Ui) {
-    if is_busy_untracked(ui) || !can_install_value(&ui.update.get_untracked()) {
+    if is_busy_untracked(ui) || !can_install_value(&ui.app_update.data.get_untracked()) {
         return;
     }
     if !crate::backend::is_connected() {
-        ui.update.update(|v| {
+        ui.app_update.data.update(|v| {
             v["state"]["phase"] = json!("downloading");
             v["state"]["progress"] = json!(42);
             v["state"]["error"] = Value::Null;
         });
         return;
     }
-    ui.update_busy.set(true);
+    ui.app_update.busy.set(true);
     dispatch_complete(
         ui,
         "update.install",
-        json!({"version":ui.update.get_untracked()["state"]["available"]["manifest"]["version"],"ui_pid":std::process::id(),"app_id":std::env::var("CANBAN_APP_ID").unwrap_or_else(|_|"com.canban.desktop".into())}),
+        json!({"version":ui.app_update.data.get_untracked()["state"]["available"]["manifest"]["version"],"ui_pid":std::process::id(),"app_id":std::env::var("CANBAN_APP_ID").unwrap_or_else(|_|"com.canban.desktop".into())}),
         move |r| {
             if r.is_err() {
-                ui.update_busy.set(false);
+                ui.app_update.busy.set(false);
             }
             refresh(ui);
         },
     );
 }
 fn busy(ui: Ui) -> bool {
-    ui.update_busy.get()
+    ui.app_update.busy.get()
         || matches!(
-            ui.update.get()["state"]["phase"].as_str(),
+            ui.app_update.data.get()["state"]["phase"].as_str(),
             Some("downloading" | "installing" | "checking")
         )
 }
@@ -434,7 +435,7 @@ fn hint(v: &Value) -> String {
 pub fn rail(ui: Ui) -> impl IntoElement {
     when(
         move || {
-            let value = ui.update.get();
+            let value = ui.app_update.data.get();
             (value["disabled"] != true && !value["state"]["available"].is_null())
                 || value["state"]["phase"] == "manual_recovery"
         },
@@ -442,7 +443,10 @@ pub fn rail(ui: Ui) -> impl IntoElement {
             view()
                 .w(px(40.))
                 .h(px(40.))
-                .tooltip(hint_tooltip(move || hint(&ui.update.get())).placement(Placement::Right))
+                .tooltip(
+                    hint_tooltip(move || hint(&ui.app_update.data.get()))
+                        .placement(Placement::Right),
+                )
                 .child(
                     canban_ui_kit::press_target()
                         .w_full()
@@ -452,7 +456,7 @@ pub fn rail(ui: Ui) -> impl IntoElement {
                         .relative()
                         .rounded(px(RADIUS))
                         .bg(move || {
-                            if ui.update.get()["state"]["phase"] == "downloading" {
+                            if ui.app_update.data.get()["state"]["phase"] == "downloading" {
                                 SELECTED
                             } else {
                                 CLEAR
@@ -465,9 +469,9 @@ pub fn rail(ui: Ui) -> impl IntoElement {
                         .focus(|s| s.border_color(ACCENT))
                         .disabled(move || busy(ui))
                         .disabled_style(|s| s.opacity(0.72))
-                        .accessibility_label(move || Some(hint(&ui.update.get()).into()))
+                        .accessibility_label(move || Some(hint(&ui.app_update.data.get()).into()))
                         .child(dynamic(move || {
-                            let v = ui.update.get();
+                            let v = ui.app_update.data.get();
                             match v["state"]["phase"].as_str() {
                                 Some("downloading") => label(format!(
                                     "{}%",
@@ -488,12 +492,13 @@ pub fn rail(ui: Ui) -> impl IntoElement {
                             }
                         }))
                         .child(dynamic(move || {
-                            let dot_color = match ui.update.get()["state"]["phase"].as_str() {
-                                Some("downloading") => return view().into_element(),
-                                Some("error") => ATTENTION,
-                                Some("manual_recovery") => DANGER,
-                                _ => ACCENT,
-                            };
+                            let dot_color =
+                                match ui.app_update.data.get()["state"]["phase"].as_str() {
+                                    Some("downloading") => return view().into_element(),
+                                    Some("error") => ATTENTION,
+                                    Some("manual_recovery") => DANGER,
+                                    _ => ACCENT,
+                                };
                             view()
                                 .absolute()
                                 .top(px(7.))
@@ -505,7 +510,7 @@ pub fn rail(ui: Ui) -> impl IntoElement {
                                 .into_element()
                         }))
                         .on_press(move |_: &()| {
-                            if ui.update.get()["state"]["phase"] == "manual_recovery" {
+                            if ui.app_update.data.get()["state"]["phase"] == "manual_recovery" {
                                 ui.open_settings_section("updates");
                             } else {
                                 install(ui);
@@ -516,14 +521,14 @@ pub fn rail(ui: Ui) -> impl IntoElement {
     )
 }
 pub fn settings(ui: Ui) -> impl IntoElement {
-    let is_failed = computed(move || ui.update.get()["state"]["phase"] == "error");
+    let is_failed = computed(move || ui.app_update.data.get()["state"]["phase"] == "error");
     let has_available = computed(move || {
-        let v = ui.update.get();
+        let v = ui.app_update.data.get();
         v["disabled"] != true && !v["state"]["available"].is_null()
     });
     settings_section("Updates", "")
         .trailing(dynamic(move || {
-            let value = ui.update.get();
+            let value = ui.app_update.data.get();
             if value["disabled"] == true {
                 return status("Dev instance", Tone::Neutral).into_element();
             }
@@ -559,19 +564,19 @@ pub fn settings(ui: Ui) -> impl IntoElement {
             }
         }))
         .child(when(
-            move || ui.update.get()["disabled"] == true,
+            move || ui.app_update.data.get()["disabled"] == true,
             || muted("Channel updates are disabled for this development instance. Rebuild with mise run dev."),
         ))
         .child(when(
             move || {
                 matches!(
-                    ui.update.get()["state"]["phase"].as_str(),
+                    ui.app_update.data.get()["state"]["phase"].as_str(),
                     Some("checking" | "downloading" | "installing")
                 )
             },
             move || {
                 muted(move || {
-                    let value = ui.update.get();
+                    let value = ui.app_update.data.get();
                     match value["state"]["phase"].as_str().unwrap_or("") {
                         "checking" => "Checking for updates…".into(),
                         _ => hint(&value),
@@ -597,7 +602,7 @@ pub fn settings(ui: Ui) -> impl IntoElement {
                         .child(label("Current version").font_weight(FontWeight::MEDIUM))
                         .child(
                             label(move || {
-                                ui.update.get()["build"]["version"]
+                                ui.app_update.data.get()["build"]["version"]
                                     .as_str()
                                     .unwrap_or("development")
                                     .to_owned()
@@ -611,8 +616,8 @@ pub fn settings(ui: Ui) -> impl IntoElement {
                     compact_action("Check for updates", Variant::Secondary, move |_| check(ui))
                         .disabled(move || {
                             busy(ui)
-                                || ui.update.get()["disabled"] == true
-                                || ui.update.get()["state"]["phase"] == "manual_recovery"
+                                || ui.app_update.data.get()["disabled"] == true
+                                || ui.app_update.data.get()["state"]["phase"] == "manual_recovery"
                         }),
                 );
 
@@ -635,7 +640,7 @@ pub fn settings(ui: Ui) -> impl IntoElement {
                             .child(label("Available release").font_weight(FontWeight::MEDIUM))
                             .child(
                                 label(move || {
-                                    ui.update.get()["state"]["available"]["manifest"]["version"]
+                                    ui.app_update.data.get()["state"]["available"]["manifest"]["version"]
                                         .as_str()
                                         .unwrap_or("")
                                         .to_owned()
@@ -659,7 +664,7 @@ pub fn settings(ui: Ui) -> impl IntoElement {
                             })
                         };
                         btn.disabled(move || {
-                            busy(ui) || ui.update.get()["state"]["phase"] == "manual_recovery"
+                            busy(ui) || ui.app_update.data.get()["state"]["phase"] == "manual_recovery"
                         })
                         .into_element()
                     }));
@@ -669,14 +674,14 @@ pub fn settings(ui: Ui) -> impl IntoElement {
         }))
         .child(when(
             move || {
-                ui.update.get()["state"]["error"]
+                ui.app_update.data.get()["state"]["error"]
                     .as_str()
                     .is_some_and(|s| !s.trim().is_empty())
             },
             move || {
                 notice(
                     move || {
-                        ui.update.get()["state"]["error"]
+                        ui.app_update.data.get()["state"]["error"]
                             .as_str()
                             .unwrap_or("")
                             .to_owned()

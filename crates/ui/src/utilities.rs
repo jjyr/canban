@@ -9,7 +9,7 @@ use nsh_core::prelude::*;
 use serde_json::{Value, json};
 pub fn close(ui: Ui) {
     ui.utility_bar.popup.set(String::new());
-    ui.terminal_focus.update(|n| *n += 1);
+    ui.terminals.focus.update(|n| *n += 1);
 }
 pub fn open(ui: Ui, name: &str) {
     ui.overlays.quick_open.set(false);
@@ -27,7 +27,7 @@ pub fn open(ui: Ui, name: &str) {
     if opening_usage {
         usage(ui, untracked(|| host(ui)), false);
     }
-    ui.terminal_focus.update(|n| *n += 1);
+    ui.terminals.focus.update(|n| *n += 1);
 }
 pub fn host(ui: Ui) -> String {
     ui.active_project_host_tracked()
@@ -121,6 +121,7 @@ pub fn should_apply_usage_response(
 
 pub(crate) fn apply_push(ui: Ui, v: Value) {
     if ui
+        .sync_state
         .pending_methods
         .try_get()
         .is_some_and(|s| !should_apply_utilities_push(&s))
@@ -239,22 +240,22 @@ pub fn ensure_fonts_loaded(ui: Ui) {
     let _ = ui;
     #[cfg(feature = "native-client")]
     {
-        if ui.installed_fonts.with_untracked(Option::is_some) {
+        if ui.fonts.installed.with_untracked(Option::is_some) {
             return;
         }
         if let Some(cached) = canban_terminal::try_installed_fonts() {
-            ui.installed_fonts.set(Some(cached));
+            ui.fonts.installed.set(Some(cached));
             return;
         }
-        if ui.installed_fonts_loading.get_untracked() {
+        if ui.fonts.loading.get_untracked() {
             return;
         }
-        ui.installed_fonts_loading.set(true);
+        ui.fonts.loading.set(true);
         ui.spawn(async move {
             let res = blocking(canban_terminal::installed_fonts).await;
-            let _ = ui.installed_fonts_loading.try_set(false);
+            let _ = ui.fonts.loading.try_set(false);
             if let Ok(catalog) = res {
-                let _ = ui.installed_fonts.try_set(Some(catalog));
+                let _ = ui.fonts.installed.try_set(Some(catalog));
             }
         });
     }
@@ -297,7 +298,7 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
                 .gap_0p5()
                 .child(label("Font family").font_weight(FontWeight::MEDIUM))
                 .child(dynamic(move || {
-                    if let Some(catalog) = ui.installed_fonts.get() {
+                    if let Some(catalog) = ui.fonts.installed.get() {
                         muted(format!("{} installed", catalog.monospaced.len()))
                             .text_size(px(CAPTION_SIZE))
                             .into_element()

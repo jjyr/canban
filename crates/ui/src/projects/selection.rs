@@ -87,7 +87,7 @@ pub fn remember(ui: Ui) {
     let saving = signal(false);
     let queued = stored(ui.project.get_untracked());
     effect(move || {
-        let _ = ui.update.get();
+        let _ = ui.app_update.data.get();
         let _ = ui.reconnect_epoch.get();
         let id = ui.project.get();
         if id.is_empty() {

@@ -219,7 +219,7 @@ pub fn matches(ui: Ui, c: &Card) -> bool {
     if filter.tags.is_empty() {
         return true;
     }
-    let card_tags = ui.known_tags.with_untracked(|kt| {
+    let card_tags = ui.views.known_tags.with_untracked(|kt| {
         let indexed_matches = ui
             .index
             .with_untracked(|idx| idx.cards.get(&c.id) == Some(c));

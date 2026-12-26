@@ -441,11 +441,11 @@ fn reload_after_git_mutation(ui: Ui) {
 }
 
 pub fn sync_pending(ui: Ui) -> bool {
-    ui.pending_methods.with(|s| {
+    ui.sync_state.pending_methods.with(|s| {
         ["git.fetch", "git.pull", "git.push", "git.sync"]
             .iter()
             .any(|m| s.contains(m))
-    }) || ui.terminal_git_syncing.with(|s| !s.is_empty())
+    }) || ui.terminals.git_syncing.with(|s| !s.is_empty())
 }
 
 /// Git sync does not need to replace the complete application snapshot. Keep
@@ -461,7 +461,7 @@ fn run_sync(ui: Ui, method: &'static str, mut params: Value) {
     let original_cwd = ui.review_state.checkout_cwd.get_untracked();
     let original_card = ui.card.get_untracked();
     params["request_key"] = json!(canban_types::id());
-    ui.pending_methods.update(|s| {
+    ui.sync_state.pending_methods.update(|s| {
         s.insert(method);
     });
     ui.status.set(format!("{method}…"));
@@ -469,7 +469,7 @@ fn run_sync(ui: Ui, method: &'static str, mut params: Value) {
     ui.review_state.error.set(String::new());
     ui.spawn(async move {
         let result = blocking(move || crate::routed_call(method, params, Some(&project))).await;
-        ui.pending_methods.update(|s| {
+        ui.sync_state.pending_methods.update(|s| {
             s.remove(method);
         });
         // Invalidate even after navigating away; never refresh a different checkout.
@@ -577,6 +577,7 @@ fn change_status(ui: Ui, method: &'static str, params: Value) {
         _ => None,
     };
     if ui
+        .sync_state
         .pending_methods
         .with_untracked(|methods| methods.contains(method))
     {

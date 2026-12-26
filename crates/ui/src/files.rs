@@ -375,7 +375,8 @@ pub(crate) fn entry_scope(entry: &crate::terminals::Entry, use_cwd: bool) -> Sco
 
 fn terminal_scope(ui: Ui, id: &str, use_cwd: bool) -> Option<Scope> {
     let entry = ui
-        .terminal_entries
+        .terminals
+        .entries
         .with_untracked(|entries| entries.iter().find(|entry| entry.saved.id == id).cloned())?;
     Some(entry_scope(&entry, use_cwd))
 }

@@ -201,10 +201,10 @@ pub(crate) fn workspace_root() -> impl IntoElement {
     let mut draft_err_rx = drafts::persistence::subscribe_error_epoch();
     ui.spawn(async move {
         while draft_err_rx.changed().await.is_ok() {
-            let Some(cur) = ui.draft_status.try_get() else {
+            let Some(cur) = ui.draft_submit.draft_status.try_get() else {
                 break;
             };
-            let _ = ui.draft_status.try_set(cur.wrapping_add(1));
+            let _ = ui.draft_submit.draft_status.try_set(cur.wrapping_add(1));
         }
     });
     commands::bindings(ui);
@@ -260,7 +260,7 @@ pub(crate) fn workspace_root() -> impl IntoElement {
             ui.apply_config(&ui.config_for_host(&target));
             if last_cfg_host.get_untracked() != target {
                 last_cfg_host.set(target);
-                ui.agent_catalog.set(serde_json::Value::Null);
+                ui.catalog_sync.catalog.set(serde_json::Value::Null);
                 if page == "settings" || page == "agent-setup" {
                     runtimes_setup::refresh_catalog(ui);
                 }
@@ -574,7 +574,7 @@ pub fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
         return;
     }
     if plan.notification_resync {
-        ui.notification_resync.replace(true);
+        ui.notifications.resync.replace(true);
     }
     if plan.refresh_local_side_channels {
         #[cfg(not(target_arch = "wasm32"))]
@@ -634,7 +634,7 @@ pub fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
         });
     }
     if plan.bump_env_sync_epoch {
-        ui.env_sync_epoch.update(|v| *v += 1);
+        ui.sync_state.env_sync_epoch.update(|v| *v += 1);
     }
     match plan.refresh_action {
         BackendRefreshAction::None => {}

@@ -330,9 +330,12 @@ pub(crate) fn complete_insights_flush(ui: Ui, batch: Vec<PendingDwell>, ok: bool
     };
     if ok
         && recorded >= 1
-        && let Some(cur) = ui.activity_flush_seq.try_get()
+        && let Some(cur) = ui.sync_state.activity_flush_seq.try_get()
     {
-        let _ = ui.activity_flush_seq.try_set(cur.wrapping_add(1));
+        let _ = ui
+            .sync_state
+            .activity_flush_seq
+            .try_set(cur.wrapping_add(1));
     }
     if flush_more {
         flush_pending(ui);

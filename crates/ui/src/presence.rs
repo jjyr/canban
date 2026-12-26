@@ -193,8 +193,8 @@ pub fn init(ui: Ui) {
         let _ = (
             ui.window_size.get(),
             ui.narrow.get(),
-            ui.terminal_sidebar.get(),
-            ui.terminal_width.get(),
+            ui.terminals.sidebar.get(),
+            ui.terminals.width.get(),
             ui.page.get(),
         );
         let _ = ui

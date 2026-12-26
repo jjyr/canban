@@ -416,7 +416,7 @@ fn excerpt(body: &str) -> String {
 }
 fn current_project(ui: Ui) -> String {
     if ui.page.get_untracked() == "new-card" {
-        ui.card_target.get_untracked()
+        ui.draft_submit.card_target.get_untracked()
     } else {
         ui.current_card()
             .map(|c| c.project_id)
@@ -485,7 +485,7 @@ fn local_preview(ui: Ui, url: &str, title: &str) -> Preview {
                 }
             }
             Destination::Tag(tag) => {
-                let known = ui.known_tags.with_untracked(|kt| kt.global.clone());
+                let known = ui.views.known_tags.with_untracked(|kt| kt.global.clone());
                 let canonical = known
                     .get(&tag.to_lowercase())
                     .cloned()
@@ -990,16 +990,16 @@ pub fn reader(ui: Ui, body: impl Fn() -> String + 'static) -> nsh_base::TextView
     let parsed = computed(move || ui.parse_markdown_cached(&source.get()));
     let project = computed(move || {
         if ui.page.get() == "new-card" {
-            ui.card_target.get()
+            ui.draft_submit.card_target.get()
         } else {
             current_project(ui)
         }
     });
     let document = computed(move || {
         let mut document = parsed.get();
-        let lookup = ui.link_lookup.get();
+        let lookup = ui.views.link_lookup.get();
         let proj = project.get();
-        let known_tags = ui.known_tags.with(|kt| kt.for_project(Some(&proj)));
+        let known_tags = ui.views.known_tags.with(|kt| kt.for_project(Some(&proj)));
         ui.bots.with(|bots| {
             document::decorate_indexed(&mut document, &lookup, bots, &known_tags, &proj);
         });
