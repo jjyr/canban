@@ -6,7 +6,10 @@ use std::{
     sync::Mutex,
 };
 
-const MAX_TRACE_ENTRIES: usize = 512;
+const HEAD_TRACE_ENTRIES: usize = 64;
+const TAIL_TRACE_ENTRIES: usize = 512;
+const HEAD_STATE_ROWS: usize = 16;
+const TAIL_STATE_ROWS: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceEntry {
@@ -17,12 +20,25 @@ pub struct TraceEntry {
     pub detail: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StateRow {
+    pub step: u64,
+    pub virtual_ms: u64,
+    pub tag: String,
+    pub row: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct EventTrace {
     seed: u64,
     scenario: String,
     ops: Option<usize>,
-    entries: VecDeque<TraceEntry>,
+    head_entries: Vec<TraceEntry>,
+    tail_entries: VecDeque<TraceEntry>,
+    head_state_rows: Vec<StateRow>,
+    tail_state_rows: VecDeque<StateRow>,
+    total_state_rows: u64,
+    pending_state_row_tag: Option<&'static str>,
     digest: u64,
     total_events: u64,
 }
@@ -34,7 +50,12 @@ impl EventTrace {
             seed,
             scenario,
             ops: None,
-            entries: VecDeque::with_capacity(MAX_TRACE_ENTRIES),
+            head_entries: Vec::with_capacity(HEAD_TRACE_ENTRIES),
+            tail_entries: VecDeque::with_capacity(TAIL_TRACE_ENTRIES),
+            head_state_rows: Vec::with_capacity(HEAD_STATE_ROWS),
+            tail_state_rows: VecDeque::with_capacity(TAIL_STATE_ROWS),
+            total_state_rows: 0,
+            pending_state_row_tag: None,
             digest: 0xcbf2_9ce4_8422_2325,
             total_events: 0,
         };
@@ -63,8 +84,70 @@ impl EventTrace {
         self.ops
     }
 
-    pub fn entries(&self) -> &VecDeque<TraceEntry> {
-        &self.entries
+    pub fn head_entries(&self) -> &[TraceEntry] {
+        &self.head_entries
+    }
+
+    pub fn tail_entries(&self) -> &VecDeque<TraceEntry> {
+        &self.tail_entries
+    }
+
+    pub fn entries(&self) -> Vec<&TraceEntry> {
+        self.head_entries
+            .iter()
+            .chain(self.tail_entries.iter())
+            .collect()
+    }
+
+    pub fn omitted_entries(&self) -> u64 {
+        self.total_events
+            .saturating_sub((self.head_entries.len() + self.tail_entries.len()) as u64)
+    }
+
+    pub fn state_rows(&self) -> Vec<&StateRow> {
+        self.head_state_rows
+            .iter()
+            .chain(self.tail_state_rows.iter())
+            .collect()
+    }
+
+    pub fn total_state_rows(&self) -> u64 {
+        self.total_state_rows
+    }
+
+    pub fn omitted_state_rows(&self) -> u64 {
+        self.total_state_rows
+            .saturating_sub((self.head_state_rows.len() + self.tail_state_rows.len()) as u64)
+    }
+
+    /// Records a compact VOPR-style single-line cluster state matrix row in the head+tail timeline.
+    /// Does not alter the FNV-1a event `digest` so diagnostic snapshots stay side-effect-free.
+    pub fn record_state_row(
+        &mut self,
+        step: u64,
+        virtual_ms: u64,
+        tag: impl Into<String>,
+        row: impl Into<String>,
+    ) {
+        self.total_state_rows += 1;
+        let entry = StateRow {
+            step,
+            virtual_ms,
+            tag: tag.into(),
+            row: row.into(),
+        };
+        if self.head_state_rows.len() < HEAD_STATE_ROWS {
+            self.head_state_rows.push(entry);
+        } else {
+            if self.tail_state_rows.len() == TAIL_STATE_ROWS {
+                self.tail_state_rows.pop_front();
+            }
+            self.tail_state_rows.push_back(entry);
+        }
+    }
+
+    pub(crate) fn take_pending_state_row_tag(&mut self) -> Option<&'static str> {
+        self.pending_state_row_tag.take()
     }
 
     pub fn record(
@@ -95,16 +178,24 @@ impl EventTrace {
         }
         self.mix_str(category);
         self.mix_str(&detail);
-        if self.entries.len() == MAX_TRACE_ENTRIES {
-            self.entries.pop_front();
+        if category.starts_with("fault.") || category == "world.heal" || category == "quiesce.nat" {
+            self.pending_state_row_tag = Some(category);
         }
-        self.entries.push_back(TraceEntry {
+        let entry = TraceEntry {
             step,
             virtual_ms,
             actor,
             category,
             detail,
-        });
+        };
+        if self.head_entries.len() < HEAD_TRACE_ENTRIES {
+            self.head_entries.push(entry);
+        } else {
+            if self.tail_entries.len() == TAIL_TRACE_ENTRIES {
+                self.tail_entries.pop_front();
+            }
+            self.tail_entries.push_back(entry);
+        }
     }
 
     pub fn mix_u64(&mut self, value: u64) {
@@ -151,6 +242,20 @@ impl EventTrace {
         self.format_failure_with_state(reason, None)
     }
 
+    fn push_formatted_entry(out: &mut String, e: &TraceEntry) {
+        if e.actor.is_empty() {
+            out.push_str(&format!(
+                "[step={:05} t={:07}ms] {:<12} {}\n",
+                e.step, e.virtual_ms, e.category, e.detail
+            ));
+        } else {
+            out.push_str(&format!(
+                "[step={:05} t={:07}ms] [{:<12}] {:<12} {}\n",
+                e.step, e.virtual_ms, e.actor, e.category, e.detail
+            ));
+        }
+    }
+
     pub fn format_failure_with_state(&self, reason: &str, state_summary: Option<&str>) -> String {
         let mut out = String::new();
         let ops_line = self.ops.map(|o| format!("Ops: {o}\n")).unwrap_or_default();
@@ -170,31 +275,97 @@ impl EventTrace {
             out.push_str(summary.trim_end());
             out.push('\n');
         }
-        out.push_str(&format!(
-            "--- Recent Trace ({} shown of {} total events) ---\n",
-            self.entries.len(),
-            self.total_events
-        ));
-        for e in &self.entries {
-            if e.actor.is_empty() {
+        if !self.head_state_rows.is_empty() {
+            let shown_rows = self.head_state_rows.len() + self.tail_state_rows.len();
+            let omitted_rows = self.omitted_state_rows();
+            if omitted_rows == 0 {
                 out.push_str(&format!(
-                    "[step={:05} t={:07}ms] {:<12} {}\n",
-                    e.step, e.virtual_ms, e.category, e.detail
+                    "--- Cluster State Timeline ({shown_rows} shown of {} total rows) ---\n",
+                    self.total_state_rows
                 ));
             } else {
                 out.push_str(&format!(
-                    "[step={:05} t={:07}ms] [{:<12}] {:<12} {}\n",
-                    e.step, e.virtual_ms, e.actor, e.category, e.detail
+                    "--- Cluster State Timeline ({shown_rows} shown of {} total rows: head={}, omitted={omitted_rows}, tail={}) ---\n",
+                    self.total_state_rows,
+                    self.head_state_rows.len(),
+                    self.tail_state_rows.len(),
                 ));
             }
+            for row in &self.head_state_rows {
+                out.push_str(&format!(
+                    "{}  # step={:05} {}\n",
+                    row.row, row.step, row.tag
+                ));
+            }
+            if omitted_rows > 0 {
+                out.push_str(&format!(
+                    "... ({omitted_rows} middle state rows omitted) ...\n"
+                ));
+            }
+            for row in &self.tail_state_rows {
+                out.push_str(&format!(
+                    "{}  # step={:05} {}\n",
+                    row.row, row.step, row.tag
+                ));
+            }
+        }
+        let shown = self.head_entries.len() + self.tail_entries.len();
+        let omitted = self.omitted_entries();
+        if omitted == 0 {
+            out.push_str(&format!(
+                "--- Recent Trace ({shown} shown of {} total events) ---\n",
+                self.total_events
+            ));
+        } else {
+            out.push_str(&format!(
+                "--- Recent Trace ({shown} shown of {} total events: head={}, omitted={omitted}, tail={}) ---\n",
+                self.total_events,
+                self.head_entries.len(),
+                self.tail_entries.len(),
+            ));
+        }
+        for e in &self.head_entries {
+            Self::push_formatted_entry(&mut out, e);
+        }
+        if omitted > 0 {
+            out.push_str(&format!(
+                "... ({omitted} middle trace entries omitted) ...\n"
+            ));
+        }
+        for e in &self.tail_entries {
+            Self::push_formatted_entry(&mut out, e);
         }
         out
     }
 
-    /// Serializes the buffered trace entries as newline-delimited JSON for post-mortem artifacts.
+    /// Serializes the buffered head+tail trace entries as newline-delimited JSON for post-mortem
+    /// artifacts, inserting an explicit omission marker object whenever middle entries were dropped.
     pub fn to_jsonl(&self) -> String {
         let mut out = String::new();
-        for e in &self.entries {
+        for e in &self.head_entries {
+            let line = serde_json::json!({
+                "step": e.step,
+                "virtual_ms": e.virtual_ms,
+                "actor": e.actor,
+                "category": e.category,
+                "detail": e.detail,
+            });
+            out.push_str(&line.to_string());
+            out.push('\n');
+        }
+        let omitted = self.omitted_entries();
+        if omitted > 0 {
+            let marker = serde_json::json!({
+                "omitted": true,
+                "omitted_count": omitted,
+                "total_events": self.total_events,
+                "head_count": self.head_entries.len(),
+                "tail_count": self.tail_entries.len(),
+            });
+            out.push_str(&marker.to_string());
+            out.push('\n');
+        }
+        for e in &self.tail_entries {
             let line = serde_json::json!({
                 "step": e.step,
                 "virtual_ms": e.virtual_ms,

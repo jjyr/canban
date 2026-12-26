@@ -873,6 +873,7 @@ impl SimWorld {
         }
 
         world.advance(Duration::from_millis(200))?;
+        world.record_state_row("boot");
         Ok(world)
     }
 
@@ -1336,6 +1337,9 @@ impl SimWorld {
     }
 
     pub fn step_once(&mut self) -> Result<()> {
+        if let Some(tag) = self.trace.take_pending_state_row_tag() {
+            self.record_state_row(tag);
+        }
         self.sim
             .step()
             .map_err(|e| anyhow!("turmoil step error: {e}"))?;
@@ -1372,6 +1376,7 @@ impl SimWorld {
                 return Ok(());
             }
             if self.sim.elapsed() >= deadline {
+                self.record_state_row("timeout");
                 bail!(
                     "{}",
                     self.trace.format_failure_with_state(
@@ -1431,7 +1436,10 @@ where
     world.flush_wire_telemetry();
     match res {
         Ok(v) => Ok(v),
-        Err(err) => Err(world.annotate_err(err)),
+        Err(err) => {
+            world.record_state_row("failure");
+            Err(world.annotate_err(err))
+        }
     }
 }
 
