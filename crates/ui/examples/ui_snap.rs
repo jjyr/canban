@@ -2200,6 +2200,8 @@ fn SnapRoot() -> impl IntoElement {
         nsh_core::element::desktop::quit();
     });
 
+    // Deterministic captures: never grab a frame mid-transition.
+    provide_context(canban_ui_kit::motion::ReducedMotion(signal(true)));
     dynamic(move || {
         if show_gallery.get() {
             ui_kit_gallery_screen().into_element()
