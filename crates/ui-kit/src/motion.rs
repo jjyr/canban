@@ -36,6 +36,12 @@ pub fn layout(region: ElementRef, ms: f32) {
         region.animate_layout(LayoutTransition::new(LayoutCurve::EaseOut, ms));
     }
 }
+/// Mount-time fade-in for content revealed by a boolean (drawers, panels).
+pub fn enter() -> AnimatedValue {
+    let value = animated_value(if reduced() { 1. } else { 0. });
+    timing(value, 1., PANEL_IN, Easing::EaseOut);
+    value
+}
 pub fn settle_spring() -> Spring {
     Spring::from_stiffness(1600.0).damping_ratio(1.0)
 }

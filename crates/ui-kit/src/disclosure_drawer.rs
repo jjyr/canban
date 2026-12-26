@@ -169,7 +169,9 @@ impl IntoElement for DisclosureDrawer {
         }
         body = body.children(self.children);
 
+        let enter = super::motion::enter();
         view()
+            .bind_opacity(&enter)
             .w_full()
             .min_w(px(0.))
             .flex_col()

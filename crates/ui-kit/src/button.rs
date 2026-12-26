@@ -125,7 +125,7 @@ fn base(variant: Variant) -> nsh_base::ButtonElement {
         })
         .active(|s| s.opacity(0.6))
         .focus(|s| s.border_color(ACCENT))
-        .disabled_style(|s| s.opacity(0.4))
+        .disabled_style(|s| s.opacity(0.6))
 }
 
 /// Controlled toggle: the caller owns its value; pointer and keyboard share one action.
@@ -169,7 +169,7 @@ fn switch_pill(value: impl Fn() -> bool + Copy + 'static) -> View {
                 .w(px(14.))
                 .h(px(14.))
                 .rounded_full()
-                .bg(TEXT)
+                .bg(ON_ACCENT)
                 .translate_x(move || px(if value() { 14. } else { 0. })),
         )
 }

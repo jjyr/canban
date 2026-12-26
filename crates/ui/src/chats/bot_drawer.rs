@@ -104,7 +104,7 @@ fn account_status_color(status: ChannelAccountStatus) -> ThemeColor {
     }
 }
 
-pub fn bot_drawer(ui: Ui) -> impl IntoElement {
+pub fn bot_drawer(ui: Ui, presence: canban_ui_kit::motion::Presence) -> impl IntoElement {
     on_key_with(
         "escape",
         KeyOptions {
@@ -204,6 +204,8 @@ pub fn bot_drawer(ui: Ui) -> impl IntoElement {
     let channel_data = computed(move || build_drawer_channel_data(ui));
 
     view()
+        .element_ref(&presence.region)
+        .bind_opacity(&presence.opacity)
         .w(px(320.))
         .h_full()
         .flex_shrink_0()

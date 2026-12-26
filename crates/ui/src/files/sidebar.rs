@@ -389,6 +389,14 @@ pub fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
 
     let main_ref = element_ref();
     let workbench_ref = element_ref();
+    let toggled = stored((open.get_untracked(), wide.get_untracked()));
+    effect(move || {
+        let now = (open.get(), wide.get());
+        if toggled.replace(now) != now {
+            canban_ui_kit::motion::layout(main_ref, canban_ui_kit::motion::PANEL_IN);
+            canban_ui_kit::motion::layout(workbench_ref, canban_ui_kit::motion::PANEL_IN);
+        }
+    });
     let focus_gen = stored(0u64);
 
     main_ref.on_focus_in(move || {

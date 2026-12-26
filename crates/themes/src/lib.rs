@@ -236,7 +236,7 @@ impl Theme {
     /// Elevated surface step above `SURFACE` (cards, popovers, sheets).
     pub fn elevated(&self) -> u32 {
         if self.id == DEFAULT {
-            return 0x1c2230;
+            return 0x202838;
         }
         if self.id == "paper" {
             return 0xffffff;
@@ -247,7 +247,7 @@ impl Theme {
     /// Quiet hover surface for card-like interactive rows and controls.
     pub fn card_hover(&self) -> u32 {
         if self.id == DEFAULT {
-            return 0x191f2b;
+            return 0x1b2230;
         }
         if self.id == "paper" {
             return 0xeef2f6;
@@ -321,7 +321,7 @@ impl Theme {
     pub fn chrome(&self) -> [u32; 16] {
         if self.id == DEFAULT {
             return [
-                0x0d1016, 0x131720, 0x0f131b, 0xe7ecf4, 0x97a6ba, 0x283142, 0x80aaff, 0x2f63b8,
+                0x0b0e14, 0x161c28, 0x111620, 0xe7ecf4, 0x97a6ba, 0x283142, 0x80aaff, 0x2f63b8,
                 0xffffff, 0xffa39c, 0x7dd6b5, 0x1d2b40, 0xf0c679, 0x252119, 0x142620, 0x291a1d,
             ];
         }

@@ -944,13 +944,15 @@ pub fn sidebar(ui: Ui) -> impl IntoElement {
         );
     });
 
+    let open = computed(move || !ui.chats.sidebar_collapsed.get());
+    let presence = canban_ui_kit::motion::Presence::new(open);
     when(
-        move || !ui.chats.sidebar_collapsed.get(),
-        move || sidebar_body(ui),
+        move || presence.mounted.get(),
+        move || sidebar_body(ui, presence),
     )
 }
 
-fn sidebar_body(ui: Ui) -> impl IntoElement {
+fn sidebar_body(ui: Ui, presence: canban_ui_kit::motion::Presence) -> impl IntoElement {
     let model = computed(move || build_workspace_sidebar_model(ui));
     let other_bots_expanded = signal(false);
 
@@ -1081,6 +1083,8 @@ fn sidebar_body(ui: Ui) -> impl IntoElement {
         );
 
     view()
+        .element_ref(&presence.region)
+        .bind_opacity(&presence.opacity)
         .w(px(WORKSPACE_SIDEBAR_WIDTH))
         .h_full()
         .flex_shrink_0()

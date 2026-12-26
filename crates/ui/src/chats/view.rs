@@ -854,10 +854,14 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                         .child(super::message_view::message_feed(ui))
                         .child(super::composer_view::composer(ui)),
                 )
-                .child(when(
-                    move || ui.chats.drawer_open.get(),
-                    move || super::bot_drawer::bot_drawer(ui),
-                )),
+                .child({
+                    let open = computed(move || ui.chats.drawer_open.get());
+                    let presence = canban_ui_kit::motion::Presence::new(open);
+                    when(
+                        move || presence.mounted.get(),
+                        move || super::bot_drawer::bot_drawer(ui, presence),
+                    )
+                }),
         )
         .child(when(
             move || ui.chats.popovers.rename_conv_open.get(),

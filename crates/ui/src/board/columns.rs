@@ -96,25 +96,34 @@ pub(super) fn column(ui: Ui, state: BoardDrag, stage: Stage, compact: bool) -> i
                             .py_0p5()
                             .rounded_full()
                             .bg(INSET)
-                            .child(muted(move || {
-                                let visible = state.cards.with(|all| {
-                                    all.iter().filter(|c| c.stage == count_stage).count()
+                            .child(muted({
+                                let total_stage = count_stage.clone();
+                                let count_stage = count_stage.clone();
+                                let visible = computed(move || {
+                                    state.cards.with(|all| {
+                                        all.iter().filter(|c| c.stage == count_stage).count()
+                                    })
                                 });
-                                let pid = ui.project.get();
-                                let total = ui.snapshot.with(|s| {
-                                    s.cards
-                                        .iter()
-                                        .filter(|c| {
-                                            c.project_id == pid
-                                                && c.active()
-                                                && c.stage == count_stage
-                                        })
-                                        .count()
+                                let total = computed(move || {
+                                    let pid = ui.project.get();
+                                    ui.snapshot.with(|s| {
+                                        s.cards
+                                            .iter()
+                                            .filter(|c| {
+                                                c.project_id == pid
+                                                    && c.active()
+                                                    && c.stage == total_stage
+                                            })
+                                            .count()
+                                    })
                                 });
-                                if visible == total {
-                                    visible.to_string()
-                                } else {
-                                    format!("{visible} / {total}")
+                                move || {
+                                    let (visible, total) = (visible.get(), total.get());
+                                    if visible == total {
+                                        visible.to_string()
+                                    } else {
+                                        format!("{visible} / {total}")
+                                    }
                                 }
                             })),
                     ),
