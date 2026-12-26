@@ -150,7 +150,8 @@ fn profile_supports_orchestrator(profiles: &[RuntimeConfig], prof: &RuntimeConfi
 impl AppServer {
     /// Returns the instance-scoped cache of probed `agy` models for this `AppServer`.
     pub fn probed_agy_models(&self) -> Vec<ModelOption> {
-        self.probed_agy_models
+        self.model_probes
+            .probed_agy_models
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
@@ -158,10 +159,10 @@ impl AppServer {
 
     /// Invalidates instance-scoped CLI model probe caches so subsequent probes query fresh models.
     pub(crate) fn clear_model_probe_caches(&self) {
-        if let Ok(mut guard) = self.model_probe_cache.lock() {
+        if let Ok(mut guard) = self.model_probes.cache.lock() {
             guard.clear();
         }
-        if let Ok(mut guard) = self.probed_agy_models.lock() {
+        if let Ok(mut guard) = self.model_probes.probed_agy_models.lock() {
             guard.clear();
         }
     }
@@ -180,12 +181,14 @@ impl AppServer {
         unset_keys: &BTreeSet<String>,
     ) -> Vec<ModelOption> {
         let now_ms = self.now_ms();
-        if let Ok(guard) = self.model_probe_cache.lock()
+        if let Ok(guard) = self.model_probes.cache.lock()
             && let Some((ts, cached)) = guard.get(cache_key)
             && now_ms.saturating_sub(*ts) < AGENT_MODEL_CACHE_TTL_MS
             && !cached.is_empty()
         {
-            if update_agy_cache && let Ok(mut agy_guard) = self.probed_agy_models.lock() {
+            if update_agy_cache
+                && let Ok(mut agy_guard) = self.model_probes.probed_agy_models.lock()
+            {
                 *agy_guard = cached.clone();
             }
             return cached.clone();
@@ -226,17 +229,19 @@ impl AppServer {
         if let Ok(parsed) = rx.recv_timeout(timeout)
             && !parsed.is_empty()
         {
-            if update_agy_cache && let Ok(mut agy_guard) = self.probed_agy_models.lock() {
+            if update_agy_cache
+                && let Ok(mut agy_guard) = self.model_probes.probed_agy_models.lock()
+            {
                 *agy_guard = parsed.clone();
             }
-            if let Ok(mut guard) = self.model_probe_cache.lock() {
+            if let Ok(mut guard) = self.model_probes.cache.lock() {
                 guard.insert(cache_key.to_owned(), (self.now_ms(), parsed.clone()));
             }
             return parsed;
         }
 
         if update_agy_cache
-            && let Ok(agy_guard) = self.probed_agy_models.lock()
+            && let Ok(agy_guard) = self.model_probes.probed_agy_models.lock()
             && !agy_guard.is_empty()
         {
             return agy_guard.clone();
@@ -301,7 +306,7 @@ impl AppServer {
         installed_path: Option<&str>,
         profile: Option<&RuntimeConfig>,
     ) -> Vec<ModelOption> {
-        if !self.exec_runner.is_system() {
+        if !self.platform.exec_runner.is_system() {
             return entry.default_models.clone();
         }
         let resolved_probe_env = self
@@ -335,7 +340,7 @@ impl AppServer {
                 bins.push(cmd.as_str());
             }
         }
-        if self.exec_runner.is_system() {
+        if self.platform.exec_runner.is_system() {
             let max_age = if force_refresh {
                 Duration::ZERO
             } else {
@@ -343,7 +348,8 @@ impl AppServer {
             };
             canban_pty::refresh_local_shell_path_if_stale(max_age);
         }
-        let host = canban_pty::host::Host::with_runner(config.clone(), self.exec_runner.clone());
+        let host =
+            canban_pty::host::Host::with_runner(config.clone(), self.platform.exec_runner.clone());
         let (probed, probe_error) = match host.probe_binaries(&bins) {
             Ok(map) => (map, None),
             Err(e) => (BTreeMap::new(), Some(format!("{e:#}"))),
@@ -537,7 +543,7 @@ impl AppServer {
         let resolved = canban_runtimes::resolve_with_runner(
             raw.clone(),
             &self.home,
-            self.exec_runner.as_ref(),
+            self.platform.exec_runner.as_ref(),
         )?;
         Self::validate_config(&resolved)?;
         self.validate_references(&resolved)?;
@@ -556,7 +562,7 @@ impl AppServer {
         canban_context::atomic_with_durability(
             &path,
             &serde_json::to_vec_pretty(&raw)?,
-            self.fs_durability,
+            self.platform.fs_durability,
         )?;
         *self.config.write().unwrap() = resolved.clone();
         self.emit("configuration", None);

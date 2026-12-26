@@ -449,7 +449,7 @@ impl AppServer {
         ensure!(text.len() <= MAX_FILE_BYTES, "File exceeds 1 MiB");
         ensure!(!text.contains('\0'), "The file contains binary data");
 
-        let _write = self.workspace_file_writes.lock().unwrap();
+        let _write = self.gates.workspace_file_writes.lock().unwrap();
         let current = read_text(&path)?;
         let revision = digest(text.as_bytes());
         let receipt = if current.revision == revision {
@@ -467,7 +467,7 @@ impl AppServer {
                 let metadata = path.metadata()?;
                 output.set_permissions(metadata.permissions())?;
                 output.write_all(text.as_bytes())?;
-                if self.fs_durability == FsDurability::Full {
+                if self.platform.fs_durability == FsDurability::Full {
                     output.sync_all()?;
                 }
                 drop(output);
@@ -477,7 +477,7 @@ impl AppServer {
                     return Ok(WorkspaceFileSave::Changed { file: latest });
                 }
                 fs::rename(&staged, &path)?;
-                if self.fs_durability == FsDurability::Full {
+                if self.platform.fs_durability == FsDurability::Full {
                     File::open(parent)?.sync_all()?;
                 }
                 Ok(WorkspaceFileSave::Saved { revision })
@@ -524,7 +524,7 @@ impl AppServer {
         );
         let resolved = canonical_parent.join(file_name);
 
-        let _write = self.workspace_file_writes.lock().unwrap();
+        let _write = self.gates.workspace_file_writes.lock().unwrap();
         let existing_meta = match fs::symlink_metadata(&resolved) {
             Ok(_) => {
                 let followed = resolved
@@ -568,7 +568,7 @@ impl AppServer {
                 output.set_permissions(meta.permissions())?;
             }
             output.write_all(text.as_bytes())?;
-            if self.fs_durability == FsDurability::Full {
+            if self.platform.fs_durability == FsDurability::Full {
                 output.sync_all()?;
             }
             drop(output);
@@ -579,7 +579,7 @@ impl AppServer {
                 });
             }
             fs::rename(&staged, &final_path)?;
-            if self.fs_durability == FsDurability::Full {
+            if self.platform.fs_durability == FsDurability::Full {
                 File::open(publish_parent)?.sync_all()?;
             }
             Ok(WorkspaceFileSaveAs::Saved {

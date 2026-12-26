@@ -739,6 +739,7 @@ impl Drop for ActiveTurnGuard {
         }
         let abrupt_crash = self
             .server
+            .sim
             .sim_abrupt_crash
             .load(std::sync::atomic::Ordering::SeqCst);
         let graceful_stop = self.server.stopped();
@@ -1097,15 +1098,10 @@ impl AcpRuntime {
         threads
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_acquire_active_turn(
         &self,
         thread_id: &str,
-        bot_id: Option<String>,
-        delegation_chain: Vec<String>,
-        workflow_run_id: Option<String>,
-        workflow_step_key: Option<String>,
-        card_id: Option<String>,
+        scope: TurnSlotScope,
     ) -> Result<TurnCancelToken> {
         let mut active = self.active_turns.lock().unwrap();
         let live_busy = self
@@ -1123,11 +1119,11 @@ impl AcpRuntime {
             ActiveTurnContext {
                 assistant_msg_id: String::new(),
                 trigger_message_id: None,
-                bot_id,
-                delegation_chain,
-                workflow_run_id,
-                workflow_step_key,
-                card_id,
+                bot_id: scope.bot_id,
+                delegation_chain: scope.delegation_chain,
+                workflow_run_id: scope.workflow_run_id,
+                workflow_step_key: scope.workflow_step_key,
+                card_id: scope.card_id,
                 cancel: cancel.clone(),
             },
         );
@@ -1463,16 +1459,15 @@ pub(crate) fn reconcile_startup_db(db: Db<'_>, now_ms: u64) -> Result<ReconcileR
                 db.save(&card)?;
             }
         } else {
-            let _ = canban_workflow_engine::runtime::complete_cardless_agent_at(
-                db,
-                &mut run,
-                json!({
-                    "error": reason,
-                    "message": reason,
-                }),
-                "failed",
-                now_ms,
-            );
+            let _ = canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms)
+                .complete_cardless_agent(
+                    &mut run,
+                    json!({
+                        "error": reason,
+                        "message": reason,
+                    }),
+                    "failed",
+                );
         }
     }
     // Re-queue any in-flight ACP-backed `MergeBatch` (`state == "running"`, `thread_id.is_some()`)
@@ -1557,9 +1552,20 @@ fn extract_step_detail(
     .map(str::to_owned)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn upsert_subagent_part(
-    parts: &mut Vec<ChatContentPart>,
+/// Ownership metadata captured when reserving a thread's active ACP turn slot.
+#[derive(Default)]
+pub(crate) struct TurnSlotScope {
+    pub bot_id: Option<String>,
+    pub delegation_chain: Vec<String>,
+    pub workflow_run_id: Option<String>,
+    pub workflow_step_key: Option<String>,
+    pub card_id: Option<String>,
+}
+
+/// Partial update patch applied to a `ChatContentPart::Subagent` entry in a message's
+/// content parts (inserting a new subagent card if absent, or monotonically advancing
+/// status and metadata if already present).
+struct SubagentPartPatch {
     subagent_id: String,
     role: Option<String>,
     model: Option<String>,
@@ -1569,98 +1575,100 @@ fn upsert_subagent_part(
     summary: Option<String>,
     error: Option<String>,
     target_thread_id: Option<String>,
-    now_ms: u64,
-) -> usize {
-    if let Some((
-        idx,
-        ChatContentPart::Subagent {
-            role: existing_role,
-            model: existing_model,
-            status: existing_status,
-            task: existing_task,
-            latest_activity: existing_activity,
-            summary: existing_summary,
-            error: existing_error,
-            started_at,
-            finished_at,
-            target_thread_id: existing_target_thread_id,
-            ..
-        },
-    )) = parts
-        .iter_mut()
-        .enumerate()
-        .find(|(_, p)| matches!(p, ChatContentPart::Subagent { id, .. } if id == &subagent_id))
-    {
-        if let Some(r) = role.filter(|s| !s.is_empty()) {
-            *existing_role = r;
-        }
-        if model.is_some() {
-            *existing_model = model;
-        }
-        if let Some(next_status) = status
-            && !(is_terminal_subagent_status(existing_status)
-                && !is_terminal_subagent_status(&next_status))
-        {
-            *existing_status = next_status;
-        }
-        let terminal = is_terminal_subagent_status(existing_status);
-        if let Some(t) = task.filter(|s| !s.is_empty()) {
-            *existing_task = t;
-        }
-        if latest_activity.is_some() {
-            *existing_activity = latest_activity.as_deref().map(|s| {
-                canban_bots::truncate_bounded_chars(s, canban_bots::MAX_SWARM_ACTIVITY_CHARS)
+}
+
+impl SubagentPartPatch {
+    fn apply(self, parts: &mut Vec<ChatContentPart>, now_ms: u64) -> usize {
+        if let Some((
+            idx,
+            ChatContentPart::Subagent {
+                role: existing_role,
+                model: existing_model,
+                status: existing_status,
+                task: existing_task,
+                latest_activity: existing_activity,
+                summary: existing_summary,
+                error: existing_error,
+                started_at,
+                finished_at,
+                target_thread_id: existing_target_thread_id,
+                ..
+            },
+        )) = parts.iter_mut().enumerate().find(
+            |(_, p)| matches!(p, ChatContentPart::Subagent { id, .. } if id == &self.subagent_id),
+        ) {
+            if let Some(r) = self.role.filter(|s| !s.is_empty()) {
+                *existing_role = r;
+            }
+            if self.model.is_some() {
+                *existing_model = self.model;
+            }
+            if let Some(next_status) = self.status
+                && !(is_terminal_subagent_status(existing_status)
+                    && !is_terminal_subagent_status(&next_status))
+            {
+                *existing_status = next_status;
+            }
+            let terminal = is_terminal_subagent_status(existing_status);
+            if let Some(t) = self.task.filter(|s| !s.is_empty()) {
+                *existing_task = t;
+            }
+            if self.latest_activity.is_some() {
+                *existing_activity = self.latest_activity.as_deref().map(|s| {
+                    canban_bots::truncate_bounded_chars(s, canban_bots::MAX_SWARM_ACTIVITY_CHARS)
+                });
+            }
+            if self.summary.is_some() {
+                *existing_summary = self.summary;
+            }
+            if self.error.is_some() {
+                *existing_error = self.error;
+            }
+            if started_at.is_none() {
+                *started_at = Some(now_ms);
+            }
+            if terminal && finished_at.is_none() {
+                *finished_at = Some(now_ms);
+            }
+            if self.target_thread_id.is_some() {
+                *existing_target_thread_id = self.target_thread_id;
+            }
+            idx
+        } else {
+            let initial_status = self.status.unwrap_or_else(|| "running".to_owned());
+            let terminal = is_terminal_subagent_status(&initial_status);
+            let idx = parts.len();
+            parts.push(ChatContentPart::Subagent {
+                id: self.subagent_id,
+                role: self
+                    .role
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "subagent".to_owned()),
+                model: self.model,
+                status: initial_status,
+                task: self.task.unwrap_or_default(),
+                latest_activity: self.latest_activity.as_deref().map(|s| {
+                    canban_bots::truncate_bounded_chars(s, canban_bots::MAX_SWARM_ACTIVITY_CHARS)
+                }),
+                steps: Vec::new(),
+                summary: self.summary,
+                error: self.error,
+                started_at: Some(now_ms),
+                finished_at: terminal.then_some(now_ms),
+                target_thread_id: self.target_thread_id,
+                run_id: None,
+                parent_run_id: None,
+                depth: 1,
+                nested_run_count: 0,
+                swarm_id: None,
+                child_session_id: None,
+                step_count: 0,
+                has_transcript: false,
+                pending_action_id: None,
+                visibility_tier: canban_bots::SubagentVisibilityTier::Coarse,
             });
+            idx
         }
-        if summary.is_some() {
-            *existing_summary = summary;
-        }
-        if error.is_some() {
-            *existing_error = error;
-        }
-        if started_at.is_none() {
-            *started_at = Some(now_ms);
-        }
-        if terminal && finished_at.is_none() {
-            *finished_at = Some(now_ms);
-        }
-        if target_thread_id.is_some() {
-            *existing_target_thread_id = target_thread_id;
-        }
-        idx
-    } else {
-        let initial_status = status.unwrap_or_else(|| "running".to_owned());
-        let terminal = is_terminal_subagent_status(&initial_status);
-        let idx = parts.len();
-        parts.push(ChatContentPart::Subagent {
-            id: subagent_id,
-            role: role
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "subagent".to_owned()),
-            model,
-            status: initial_status,
-            task: task.unwrap_or_default(),
-            latest_activity: latest_activity.as_deref().map(|s| {
-                canban_bots::truncate_bounded_chars(s, canban_bots::MAX_SWARM_ACTIVITY_CHARS)
-            }),
-            steps: Vec::new(),
-            summary,
-            error,
-            started_at: Some(now_ms),
-            finished_at: terminal.then_some(now_ms),
-            target_thread_id,
-            run_id: None,
-            parent_run_id: None,
-            depth: 1,
-            nested_run_count: 0,
-            swarm_id: None,
-            child_session_id: None,
-            step_count: 0,
-            has_transcript: false,
-            pending_action_id: None,
-            visibility_tier: canban_bots::SubagentVisibilityTier::Coarse,
-        });
-        idx
     }
 }
 
@@ -1828,19 +1836,18 @@ pub(crate) fn apply_session_update_to_parts_with_options(
                 .iter()
                 .find(|p| matches!(p, ChatContentPart::Subagent { id, .. } if id == &subagent_id))
                 .cloned();
-            let part_index = upsert_subagent_part(
-                parts,
+            let part_index = SubagentPartPatch {
                 subagent_id,
                 role,
                 model,
-                Some(status),
+                status: Some(status),
                 task,
                 latest_activity,
                 summary,
                 error,
                 target_thread_id,
-                now_ms,
-            );
+            }
+            .apply(parts, now_ms);
             if prev_part.as_ref() == Some(&parts[part_index]) {
                 return None;
             }
@@ -2017,19 +2024,18 @@ pub(crate) fn apply_session_update_to_parts_with_options(
                     .iter()
                     .find(|p| matches!(p, ChatContentPart::Subagent { id, .. } if id == &call_id))
                     .cloned();
-                let part_index = upsert_subagent_part(
-                    parts,
-                    call_id,
+                let part_index = SubagentPartPatch {
+                    subagent_id: call_id,
                     role,
                     model,
-                    raw_status.map(str::to_owned),
+                    status: raw_status.map(str::to_owned),
                     task,
                     latest_activity,
                     summary,
                     error,
                     target_thread_id,
-                    now_ms,
-                );
+                }
+                .apply(parts, now_ms);
                 if prev_part.as_ref() == Some(&parts[part_index]) {
                     return None;
                 }
@@ -2154,6 +2160,69 @@ pub(crate) fn apply_session_update_to_parts_with_options(
             None
         }
         _ => None,
+    }
+}
+
+/// Per-turn token usage measurement persisted when an ACP turn finishes or errors.
+struct TurnTokenUsage<'a> {
+    acp_session_id: &'a str,
+    message_id: Option<&'a str>,
+    backend_kind: AcpBackendKind,
+    active_model: Option<&'a str>,
+    prompt_usage: Option<canban_types::TokenUsage>,
+    status: &'a str,
+}
+
+/// Immutable coordinates identifying an active ACP turn being finalized.
+#[derive(Clone, Copy)]
+struct TurnIdentity<'a> {
+    msg_id: &'a str,
+    thread_id: &'a str,
+    acp_session_id: &'a str,
+}
+
+/// Terminal transition state applied to an ACP turn by [`AppServer::finalize_acp_turn`].
+struct TurnFinalOutcome {
+    msg_status: ChatMessageStatus,
+    sess_state: AcpSessionState,
+    last_error: Option<String>,
+    unexpected_exit: bool,
+    preserve_merge_batch_running: bool,
+}
+
+impl TurnFinalOutcome {
+    fn interrupted() -> Self {
+        Self {
+            msg_status: ChatMessageStatus::Interrupted,
+            sess_state: AcpSessionState::Interrupted,
+            last_error: None,
+            unexpected_exit: false,
+            preserve_merge_batch_running: false,
+        }
+    }
+
+    fn completed_or_interrupted(was_cancelled: bool) -> Self {
+        if was_cancelled {
+            Self::interrupted()
+        } else {
+            Self {
+                msg_status: ChatMessageStatus::Completed,
+                sess_state: AcpSessionState::Idle,
+                last_error: None,
+                unexpected_exit: false,
+                preserve_merge_batch_running: false,
+            }
+        }
+    }
+
+    fn unexpected_failure(err: String) -> Self {
+        Self {
+            msg_status: ChatMessageStatus::Failed,
+            sess_state: AcpSessionState::Failed,
+            last_error: Some(err),
+            unexpected_exit: true,
+            preserve_merge_batch_running: false,
+        }
     }
 }
 
@@ -2312,7 +2381,7 @@ impl AppServer {
         if let Some(found) = canban_runtimes::find_local_executable_with_runner(
             &program,
             &empty_env,
-            self.exec_runner.as_ref(),
+            self.platform.exec_runner.as_ref(),
         ) {
             launch.program_override = Some(found.to_string_lossy().into_owned());
         }
@@ -2471,7 +2540,7 @@ impl AppServer {
         }
 
         let allow_system_fs =
-            self.exec_runner.is_system() && !self.acp_runtime.is_custom_transport();
+            self.platform.exec_runner.is_system() && !self.acp_runtime.is_custom_transport();
         if allow_system_fs {
             let mut cli_models: Vec<canban_runtimes::ModelOption> = Vec::new();
             if backend_kind == AcpBackendKind::Agy {
@@ -2662,24 +2731,14 @@ impl AppServer {
         outbound_target: Option<crate::channels::OutboundReplyTarget>,
     ) -> String {
         let canonical_tid = bots::canonical_thread_id(&req.thread_id).to_owned();
-        let PreparedAcpTurn {
-            assistant_msg,
-            acp_session_id,
-            backend_kind,
-            profile_id,
-            cwd,
-            bot_opt,
-            thread,
-            prev_session,
-            compacted_ctx,
-        } = prepared;
-        let assistant_msg_id = assistant_msg.id.clone();
-        self.emit_chat_delta(&thread.id, &assistant_msg);
+        let assistant_msg_id = prepared.assistant_msg.id.clone();
+        let acp_session_id = prepared.acp_session_id.clone();
+        self.emit_chat_delta(&prepared.thread.id, &prepared.assistant_msg);
         self.acp_runtime.bind_active_turn_message(
             &canonical_tid,
             &assistant_msg_id,
             req.trigger_message_id.clone(),
-            bot_opt.as_ref().map(|b| b.id.clone()),
+            prepared.bot_opt.as_ref().map(|b| b.id.clone()),
         );
         if let Some(hook) = inherited_hooks.delegation {
             self.acp_runtime
@@ -2698,11 +2757,12 @@ impl AppServer {
                     workflow_step_key: wf_step_key,
                     visit: req.workflow_visit,
                     card_id: req.card_id.clone(),
-                    bot_id: bot_opt
+                    bot_id: prepared
+                        .bot_opt
                         .as_ref()
                         .map(|b| b.id.clone())
                         .or_else(|| req.bot_id.clone()),
-                    thread_id: thread.id.clone(),
+                    thread_id: prepared.thread.id.clone(),
                 },
             );
         }
@@ -2717,7 +2777,8 @@ impl AppServer {
         }
         if let Some(target) = outbound_target {
             self.persist_pending_channel_reply_target(&assistant_msg_id, &target);
-            self.channel_runtime
+            self.channels
+                .runtime
                 .lock()
                 .unwrap()
                 .pending_reply_targets
@@ -2735,19 +2796,7 @@ impl AppServer {
         handle.spawn(async move {
             let mut turn_guard = guard;
             let res = server
-                .drive_acp_turn(
-                    req,
-                    Arc::clone(&active_msg_id_cell),
-                    acp_session_id.clone(),
-                    backend_kind,
-                    profile_id,
-                    cwd,
-                    bot_opt,
-                    thread,
-                    prev_session,
-                    compacted_ctx,
-                    cancel,
-                )
+                .drive_acp_turn(req, Arc::clone(&active_msg_id_cell), prepared, cancel)
                 .await;
             match res {
                 Ok(()) => {
@@ -2762,7 +2811,7 @@ impl AppServer {
                     }
                     // Preserve canonical graceful-shutdown (`self.stopped()`) and simulated
                     // abrupt-crash drop semantics; disarm on clean non-shutdown completion.
-                    if !server.stopped() && !server.sim_abrupt_crash.load(Ordering::SeqCst) {
+                    if !server.stopped() && !server.sim.sim_abrupt_crash.load(Ordering::SeqCst) {
                         turn_guard.disarm();
                         // Injectable DST scheduling seam: keep the task alive briefly after
                         // disarming so a back-to-back `chat.send` can start on the reused
@@ -2794,7 +2843,7 @@ impl AppServer {
         delegation_chain: Vec<String>,
         outbound_target: Option<crate::channels::OutboundReplyTarget>,
     ) -> Result<Option<String>> {
-        let handle = self.runtime_handle.lock().unwrap().clone();
+        let handle = self.workers.runtime_handle.lock().unwrap().clone();
         let Some(handle) = handle else {
             return Ok(None);
         };
@@ -2803,13 +2852,16 @@ impl AppServer {
         let _thread_guard = thread_lock.lock().unwrap();
         let cancel = self.acp_runtime.try_acquire_active_turn(
             &canonical_tid,
-            req.bot_id
-                .as_deref()
-                .map(|b| bots::canonical_bot_id(b).to_owned()),
-            delegation_chain,
-            req.workflow_run_id.clone(),
-            req.workflow_step_key.clone(),
-            req.card_id.clone(),
+            TurnSlotScope {
+                bot_id: req
+                    .bot_id
+                    .as_deref()
+                    .map(|b| bots::canonical_bot_id(b).to_owned()),
+                delegation_chain,
+                workflow_run_id: req.workflow_run_id.clone(),
+                workflow_step_key: req.workflow_step_key.clone(),
+                card_id: req.card_id.clone(),
+            },
         )?;
         struct SlotReleaseGuard<'a> {
             server: &'a AppServer,
@@ -2850,30 +2902,21 @@ impl AppServer {
         req: SessionTurnRequest,
     ) -> Result<ChatMessage> {
         let canonical_tid = bots::canonical_thread_id(&req.thread_id).to_owned();
-        let (
-            assistant_msg_id,
-            acp_session_id,
-            backend_kind,
-            profile_id,
-            cwd,
-            bot_opt,
-            thread,
-            prev_session,
-            compacted_ctx,
-            cancel,
-            mut turn_guard,
-        ) = {
+        let (assistant_msg_id, acp_session_id, prepared, cancel, mut turn_guard) = {
             let thread_lock = self.acp_runtime.thread_lock(&canonical_tid);
             let _thread_guard = thread_lock.lock().unwrap();
             let cancel = self.acp_runtime.try_acquire_active_turn(
                 &canonical_tid,
-                req.bot_id
-                    .as_deref()
-                    .map(|b| bots::canonical_bot_id(b).to_owned()),
-                Vec::new(),
-                req.workflow_run_id.clone(),
-                req.workflow_step_key.clone(),
-                req.card_id.clone(),
+                TurnSlotScope {
+                    bot_id: req
+                        .bot_id
+                        .as_deref()
+                        .map(|b| bots::canonical_bot_id(b).to_owned()),
+                    delegation_chain: Vec::new(),
+                    workflow_run_id: req.workflow_run_id.clone(),
+                    workflow_step_key: req.workflow_step_key.clone(),
+                    card_id: req.card_id.clone(),
+                },
             )?;
             struct SlotReleaseGuard<'a> {
                 server: &'a AppServer,
@@ -2896,24 +2939,14 @@ impl AppServer {
             };
             let prepared = self.prepare_acp_turn(&req)?;
             slot_guard.armed = false;
-            let PreparedAcpTurn {
-                assistant_msg,
-                acp_session_id,
-                backend_kind,
-                profile_id,
-                cwd,
-                bot_opt,
-                thread,
-                prev_session,
-                compacted_ctx,
-            } = prepared;
-            let assistant_msg_id = assistant_msg.id.clone();
-            self.emit_chat_delta(&thread.id, &assistant_msg);
+            let assistant_msg_id = prepared.assistant_msg.id.clone();
+            let acp_session_id = prepared.acp_session_id.clone();
+            self.emit_chat_delta(&prepared.thread.id, &prepared.assistant_msg);
             self.acp_runtime.bind_active_turn_message(
                 &canonical_tid,
                 &assistant_msg_id,
                 req.trigger_message_id.clone(),
-                bot_opt.as_ref().map(|b| b.id.clone()),
+                prepared.bot_opt.as_ref().map(|b| b.id.clone()),
             );
             if let (Some(wf_run_id), Some(wf_step_key)) =
                 (req.workflow_run_id.clone(), req.workflow_step_key.clone())
@@ -2925,11 +2958,12 @@ impl AppServer {
                         workflow_step_key: wf_step_key,
                         visit: req.workflow_visit,
                         card_id: req.card_id.clone(),
-                        bot_id: bot_opt
+                        bot_id: prepared
+                            .bot_opt
                             .as_ref()
                             .map(|b| b.id.clone())
                             .or_else(|| req.bot_id.clone()),
-                        thread_id: thread.id.clone(),
+                        thread_id: prepared.thread.id.clone(),
                     },
                 );
             }
@@ -2950,31 +2984,13 @@ impl AppServer {
             (
                 active_msg_id_cell,
                 acp_session_id,
-                backend_kind,
-                profile_id,
-                cwd,
-                bot_opt,
-                thread,
-                prev_session,
-                compacted_ctx,
+                prepared,
                 cancel,
                 turn_guard,
             )
         };
         if let Err(err) = self
-            .drive_acp_turn(
-                req,
-                Arc::clone(&assistant_msg_id),
-                acp_session_id.clone(),
-                backend_kind,
-                profile_id,
-                cwd,
-                bot_opt,
-                thread,
-                prev_session,
-                compacted_ctx,
-                cancel,
-            )
+            .drive_acp_turn(req, Arc::clone(&assistant_msg_id), prepared, cancel)
             .await
         {
             let cur_msg_id = assistant_msg_id
@@ -2984,7 +3000,7 @@ impl AppServer {
             self.mark_acp_turn_failed(&cur_msg_id, &acp_session_id, &err.to_string());
             return Err(err);
         }
-        if !self.stopped() && !self.sim_abrupt_crash.load(Ordering::SeqCst) {
+        if !self.stopped() && !self.sim.sim_abrupt_crash.load(Ordering::SeqCst) {
             turn_guard.disarm();
         }
         let final_msg_id = assistant_msg_id
@@ -3054,7 +3070,8 @@ impl AppServer {
         let thread = db
             .get_chat_thread(canonical_tid)?
             .with_context(|| format!("Chat thread not found: {}", req.thread_id))?;
-        let default_acp_agent = bots::resolve_default_acp_agent(config, self.exec_runner.as_ref());
+        let default_acp_agent =
+            bots::resolve_default_acp_agent(config, self.platform.exec_runner.as_ref());
         let raw_req_profile = req
             .profile_id
             .as_deref()
@@ -3356,21 +3373,24 @@ impl AppServer {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn drive_acp_turn(
         self: &Arc<Self>,
         req: SessionTurnRequest,
         active_msg_id_cell: Arc<Mutex<String>>,
-        acp_session_id: String,
-        backend_kind: AcpBackendKind,
-        profile_id: String,
-        cwd: String,
-        bot_opt: Option<Bot>,
-        thread: ChatThread,
-        prev_session: Option<AcpSessionRecord>,
-        compacted_ctx: String,
+        prepared: PreparedAcpTurn,
         cancel: TurnCancelToken,
     ) -> Result<()> {
+        let PreparedAcpTurn {
+            assistant_msg: _,
+            acp_session_id,
+            backend_kind,
+            profile_id,
+            cwd,
+            bot_opt,
+            thread,
+            prev_session,
+            compacted_ctx,
+        } = prepared;
         let assistant_msg_id = active_msg_id_cell
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -4326,14 +4346,12 @@ impl AppServer {
             if cancel.is_cancelled() {
                 cleanup_on_cancel(None, Some(&pump));
                 self.finalize_acp_turn(
-                    &assistant_msg_id,
-                    &thread.id,
-                    &acp_session_id,
-                    ChatMessageStatus::Interrupted,
-                    AcpSessionState::Interrupted,
-                    None,
-                    false,
-                    false,
+                    TurnIdentity {
+                        msg_id: &assistant_msg_id,
+                        thread_id: &thread.id,
+                        acp_session_id: &acp_session_id,
+                    },
+                    TurnFinalOutcome::interrupted(),
                 );
             } else {
                 let reason =
@@ -4397,7 +4415,7 @@ impl AppServer {
         // dispatch, transition via `StreamClosed` and fail this turn (unless stopping/crashing).
         match turn_closed_rx.try_recv() {
             Ok(err_msg) => {
-                if self.stopped() || self.sim_abrupt_crash.load(Ordering::SeqCst) {
+                if self.stopped() || self.sim.sim_abrupt_crash.load(Ordering::SeqCst) {
                     return Ok(());
                 }
                 let removed = {
@@ -4425,7 +4443,7 @@ impl AppServer {
                 return Ok(());
             }
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                if self.stopped() || self.sim_abrupt_crash.load(Ordering::SeqCst) {
+                if self.stopped() || self.sim.sim_abrupt_crash.load(Ordering::SeqCst) {
                     return Ok(());
                 }
                 let removed = {
@@ -4487,7 +4505,7 @@ impl AppServer {
             .map(|pid| {
                 let srv = Arc::clone(self);
                 let pid = pid.to_owned();
-                if self.inline_workers {
+                if self.platform.inline_workers {
                     tokio::spawn(async move { srv.capture_turn_git_snapshot(Some(&pid)) })
                 } else {
                     tokio::task::spawn_blocking(move || srv.capture_turn_git_snapshot(Some(&pid)))
@@ -4625,12 +4643,14 @@ impl AppServer {
             // (preventing instant client auto-drain from racing `active_turns` release).
             self.record_turn_token_usage(
                 &thread,
-                &acp_session_id,
-                Some(&current_msg_id),
-                backend_kind,
-                active_model_snapshot.as_deref(),
-                prompt_token_usage,
-                turn_usage_status,
+                TurnTokenUsage {
+                    acp_session_id: &acp_session_id,
+                    message_id: Some(&current_msg_id),
+                    backend_kind,
+                    active_model: active_model_snapshot.as_deref(),
+                    prompt_usage: prompt_token_usage,
+                    status: turn_usage_status,
+                },
             );
 
             let keep_parked = effects
@@ -4647,20 +4667,13 @@ impl AppServer {
             }
 
             if !has_finalize_effect {
-                let (msg_status, sess_state) = if was_cancelled {
-                    (ChatMessageStatus::Interrupted, AcpSessionState::Interrupted)
-                } else {
-                    (ChatMessageStatus::Completed, AcpSessionState::Idle)
-                };
                 self.finalize_acp_turn(
-                    &current_msg_id,
-                    &thread.id,
-                    &acp_session_id,
-                    msg_status,
-                    sess_state,
-                    None,
-                    false,
-                    false,
+                    TurnIdentity {
+                        msg_id: &current_msg_id,
+                        thread_id: &thread.id,
+                        acp_session_id: &acp_session_id,
+                    },
+                    TurnFinalOutcome::completed_or_interrupted(was_cancelled),
                 );
             }
 
@@ -4681,7 +4694,7 @@ impl AppServer {
 
             if !was_cancelled
                 && !cancel.is_cancelled()
-                && !self.sim_abrupt_crash.load(Ordering::SeqCst)
+                && !self.sim.sim_abrupt_crash.load(Ordering::SeqCst)
                 && let Some(before_handle) = git_before_task
             {
                 let srv = Arc::clone(self);
@@ -4690,7 +4703,7 @@ impl AppServer {
                 let sid = acp_session_id.clone();
                 let cancel_git = cancel.clone();
                 tokio::spawn(async move {
-                    if srv.sim_abrupt_crash.load(Ordering::SeqCst)
+                    if srv.sim.sim_abrupt_crash.load(Ordering::SeqCst)
                         || cancel_git.is_cancelled()
                         || !srv.can_attach_post_turn_git_changes(&tid, &mid, &sid)
                     {
@@ -4699,13 +4712,13 @@ impl AppServer {
                     if let Ok(git_before) = before_handle.await
                         && !git_before.is_empty()
                     {
-                        if srv.sim_abrupt_crash.load(Ordering::SeqCst)
+                        if srv.sim.sim_abrupt_crash.load(Ordering::SeqCst)
                             || cancel_git.is_cancelled()
                             || !srv.can_attach_post_turn_git_changes(&tid, &mid, &sid)
                         {
                             return;
                         }
-                        if srv.inline_workers {
+                        if srv.platform.inline_workers {
                             srv.attach_observed_git_changes_to_message(
                                 &tid,
                                 &mid,
@@ -4735,7 +4748,7 @@ impl AppServer {
             // On graceful server stop or simulated abrupt crash, return `Ok(())` so
             // `ActiveTurnGuard::drop` performs canonical shutdown (`Interrupted`, preserving
             // channel reply notices and `MergeBatch` `running`) or crash no-op recovery.
-            if self.stopped() || self.sim_abrupt_crash.load(Ordering::SeqCst) {
+            if self.stopped() || self.sim.sim_abrupt_crash.load(Ordering::SeqCst) {
                 return Ok(());
             }
             let (removed, cur_mid_err, err_model_snapshot) = {
@@ -4758,15 +4771,17 @@ impl AppServer {
             };
             self.record_turn_token_usage(
                 &thread,
-                &acp_session_id,
-                Some(&cur_mid_err),
-                backend_kind,
-                err_model_snapshot.as_deref(),
-                None,
-                if cancel.is_cancelled() {
-                    "interrupted"
-                } else {
-                    "failed"
+                TurnTokenUsage {
+                    acp_session_id: &acp_session_id,
+                    message_id: Some(&cur_mid_err),
+                    backend_kind,
+                    active_model: err_model_snapshot.as_deref(),
+                    prompt_usage: None,
+                    status: if cancel.is_cancelled() {
+                        "interrupted"
+                    } else {
+                        "failed"
+                    },
                 },
             );
             if let Some(mut old) = removed {
@@ -4927,14 +4942,18 @@ impl AppServer {
                     preserve_merge_batch_running,
                 } => {
                     self.finalize_acp_turn(
-                        &msg_id,
-                        thread_id,
-                        &acp_session_id,
-                        msg_status,
-                        session_state,
-                        error,
-                        unexpected_exit,
-                        preserve_merge_batch_running,
+                        TurnIdentity {
+                            msg_id: &msg_id,
+                            thread_id,
+                            acp_session_id: &acp_session_id,
+                        },
+                        TurnFinalOutcome {
+                            msg_status,
+                            sess_state: session_state,
+                            last_error: error,
+                            unexpected_exit,
+                            preserve_merge_batch_running,
+                        },
                     );
                 }
                 AgentEffect::FinalizeAsyncMessage {
@@ -5484,7 +5503,6 @@ impl AppServer {
 
     /// Executes an already-claimed native steer RPC asynchronously, falling back seamlessly to
     /// cancel-then-prompt (preserving all inherited hooks) if the backend rejects native steer.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_native_steer_or_fallback(
         self: &Arc<Self>,
         handle: tokio::runtime::Handle,
@@ -5665,7 +5683,7 @@ impl AppServer {
                     {
                         server
                             .acp_runtime
-                            .try_acquire_active_turn(&thread_id, None, Vec::new(), None, None, None)
+                            .try_acquire_active_turn(&thread_id, TurnSlotScope::default())
                             .ok()
                             .map(|_| FallbackSlotGuard {
                                 server: &server,
@@ -6408,17 +6426,15 @@ impl AppServer {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn record_turn_token_usage(
-        &self,
-        thread: &ChatThread,
-        acp_session_id: &str,
-        message_id: Option<&str>,
-        backend_kind: AcpBackendKind,
-        active_model: Option<&str>,
-        prompt_usage: Option<canban_types::TokenUsage>,
-        status: &str,
-    ) {
+    fn record_turn_token_usage(&self, thread: &ChatThread, record: TurnTokenUsage<'_>) {
+        let TurnTokenUsage {
+            acp_session_id,
+            message_id,
+            backend_kind,
+            active_model,
+            prompt_usage,
+            status,
+        } = record;
         let (latest_context, latest_hint) = {
             let mut map = self.acp_runtime.token_usage_state.lock().unwrap();
             let entry = map.entry(acp_session_id.to_owned()).or_default();
@@ -6478,7 +6494,7 @@ impl AppServer {
         msg_id: &str,
         acp_session_id: &str,
     ) -> bool {
-        if self.sim_abrupt_crash.load(Ordering::SeqCst) {
+        if self.sim.sim_abrupt_crash.load(Ordering::SeqCst) {
             return false;
         }
         {
@@ -6548,18 +6564,19 @@ impl AppServer {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn finalize_acp_turn(
-        &self,
-        msg_id: &str,
-        thread_id: &str,
-        acp_session_id: &str,
-        msg_status: ChatMessageStatus,
-        sess_state: AcpSessionState,
-        last_error: Option<String>,
-        unexpected_exit: bool,
-        preserve_merge_batch_running: bool,
-    ) {
+    fn finalize_acp_turn(&self, turn: TurnIdentity<'_>, outcome: TurnFinalOutcome) {
+        let TurnIdentity {
+            msg_id,
+            thread_id,
+            acp_session_id,
+        } = turn;
+        let TurnFinalOutcome {
+            msg_status,
+            sess_state,
+            last_error,
+            unexpected_exit,
+            preserve_merge_batch_running,
+        } = outcome;
         let now_ms = self.now_ms();
         self.acp_runtime
             .folded_swarm_tool_calls
@@ -6739,14 +6756,12 @@ impl AppServer {
         // MCP token revocation is strictly bound to `live_process_id` (via state machine or
         // `UninsertedProcTokenGuard`), NEVER revoked by cross-turn `acp_session_id`.
         self.finalize_acp_turn(
-            msg_id,
-            &thread_id,
-            acp_session_id,
-            ChatMessageStatus::Failed,
-            AcpSessionState::Failed,
-            Some(err_text.to_owned()),
-            true,
-            false,
+            TurnIdentity {
+                msg_id,
+                thread_id: &thread_id,
+                acp_session_id,
+            },
+            TurnFinalOutcome::unexpected_failure(err_text.to_owned()),
         );
     }
 
@@ -6804,18 +6819,20 @@ impl AppServer {
                     log(
                         db,
                         &card,
-                        "execution.reported",
-                        &actor,
-                        &summary_text,
-                        None,
-                        json!({
-                            "report_id": report.id,
-                            "state": "completed",
-                            "workflow_run_id": run.id,
-                            "step": hook.workflow_step_key,
-                            "bot_id": hook.bot_id,
-                            "thread_id": hook.thread_id,
-                        }),
+                        crate::CardEvent {
+                            kind: "execution.reported",
+                            actor: &actor,
+                            message: &summary_text,
+                            terminal_id: None,
+                            data: json!({
+                                "report_id": report.id,
+                                "state": "completed",
+                                "workflow_run_id": run.id,
+                                "step": hook.workflow_step_key,
+                                "bot_id": hook.bot_id,
+                                "thread_id": hook.thread_id,
+                            }),
+                        },
                         now_ms,
                     )?;
                     crate::workflow::reported(db, &config, &mut card, None, &report, now_ms)?;
@@ -6859,18 +6876,20 @@ impl AppServer {
                     log(
                         db,
                         &card,
-                        "execution.reported",
-                        &actor,
-                        &reason,
-                        None,
-                        json!({
-                            "report_id": report.id,
-                            "state": "failed",
-                            "workflow_run_id": run.id,
-                            "step": hook.workflow_step_key,
-                            "bot_id": hook.bot_id,
-                            "thread_id": hook.thread_id,
-                        }),
+                        crate::CardEvent {
+                            kind: "execution.reported",
+                            actor: &actor,
+                            message: &reason,
+                            terminal_id: None,
+                            data: json!({
+                                "report_id": report.id,
+                                "state": "failed",
+                                "workflow_run_id": run.id,
+                                "step": hook.workflow_step_key,
+                                "bot_id": hook.bot_id,
+                                "thread_id": hook.thread_id,
+                            }),
+                        },
                         now_ms,
                     )?;
                     if let Some(obj) = run.inputs.as_object_mut() {
@@ -6897,10 +6916,10 @@ impl AppServer {
             }
 
             // Cardless WorkflowRun (`card_id: None`)
+            let wf_tx = canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms);
             if msg_status == ChatMessageStatus::Completed {
                 let summary_text = summary.unwrap_or_default();
-                canban_workflow_engine::runtime::complete_cardless_agent_at(
-                    db,
+                wf_tx.complete_cardless_agent(
                     &mut run,
                     json!({
                         "message": summary_text,
@@ -6908,7 +6927,6 @@ impl AppServer {
                         "thread_id": hook.thread_id,
                     }),
                     "completed",
-                    now_ms,
                 )?;
             } else {
                 let reason = error
@@ -6926,8 +6944,7 @@ impl AppServer {
                 if let Some(obj) = run.inputs.as_object_mut() {
                     obj.remove("bot_dispatch");
                 }
-                canban_workflow_engine::runtime::complete_cardless_agent_at(
-                    db,
+                wf_tx.complete_cardless_agent(
                     &mut run,
                     json!({
                         "error": reason,
@@ -6936,7 +6953,6 @@ impl AppServer {
                         "thread_id": hook.thread_id,
                     }),
                     "failed",
-                    now_ms,
                 )?;
             }
             Ok(Some(None))

@@ -317,13 +317,7 @@ impl AppServer {
             .into_iter()
             .filter(|b| b.project_id == pid && b.active())
             .count()
-            + self
-                .merging_cards
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|cid| card_ids.contains(cid.as_str()))
-                .count();
+            + self.gates.count_merging(|cid| card_ids.contains(cid));
         let active_config = db
             .list::<ConfigurationSession>()?
             .into_iter()
@@ -619,16 +613,10 @@ impl AppServer {
                 .into_iter()
                 .filter(|b| b.project_id == pid && b.active())
                 .count()
-                + self
-                    .merging_cards
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|cid| {
-                        content_card_ids.contains(cid.as_str())
-                            || db.get::<Card>(cid).is_ok_and(|c| c.project_id == pid)
-                    })
-                    .count();
+                + self.gates.count_merging(|cid| {
+                    content_card_ids.contains(cid)
+                        || db.get::<Card>(cid).is_ok_and(|c| c.project_id == pid)
+                });
             let active_configs = db
                 .list::<ConfigurationSession>()?
                 .into_iter()
@@ -907,7 +895,7 @@ impl AppServer {
                 sqlite_schema: canban_storage::migrations::CURRENT,
                 include_archived,
                 created_at: self.now_ms(),
-                source_server_id: self.identity.clone(),
+                source_server_id: self.transport.identity.clone(),
                 project_id: pid.clone(),
                 project_name: project.name.clone(),
                 source_directory: project.directory.clone(),
@@ -992,7 +980,7 @@ impl AppServer {
             &data.manifest,
             &records_json,
             &data.files,
-            self.fs_durability,
+            self.platform.fs_durability,
         )?;
 
         Ok(ExportOutcome {
@@ -1007,7 +995,7 @@ impl AppServer {
         let raw_output = strp(&p, "output")?;
         let include_archived = p["include_archived"].as_bool().unwrap_or(false);
         let overwrite = p["overwrite"].as_bool().unwrap_or(false);
-        let host = Host::with_runner(self.config(), self.exec_runner.clone());
+        let host = Host::with_runner(self.config(), self.platform.exec_runner.clone());
         let output_path = expand_absolute_path(&host, raw_output, "output")?;
         let outcome =
             self.export_project_to_path(raw_pid, &output_path, include_archived, overwrite, false)?;
@@ -1220,7 +1208,7 @@ impl AppServer {
             archive_path,
             &self.home,
             &allowed_prefixes,
-            self.fs_durability,
+            self.platform.fs_durability,
         )?;
 
         let cleanup_roots = vec![
@@ -1434,7 +1422,7 @@ impl AppServer {
                         &pid,
                         &writes,
                         now_ms,
-                        self.fs_durability == canban_context::FsDurability::Full,
+                        self.platform.fs_durability == canban_context::FsDurability::Full,
                         self.vault_id_gen(),
                     )?;
                 }
@@ -1592,7 +1580,7 @@ impl AppServer {
 
     pub(super) fn import_project(&self, p: Value) -> Result<Value> {
         let raw_file = strp(&p, "file")?;
-        let host = Host::with_runner(self.config(), self.exec_runner.clone());
+        let host = Host::with_runner(self.config(), self.platform.exec_runner.clone());
         let archive_path = expand_absolute_path(&host, raw_file, "file")?;
         let target_directory = self.resolve_project_directory(&p)?;
         let name_override = p

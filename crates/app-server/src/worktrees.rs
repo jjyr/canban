@@ -171,19 +171,10 @@ impl AppServer {
                     .or_else(|| (!wt.base_branch.is_empty()).then(|| wt.base_branch.clone())),
             });
             db.save(&card)?;
-            log(
-                db,
-                &card,
-                "workspace.promoted",
-                "user",
-                &format!(
+            log(db, &card, crate::CardEvent { kind: "workspace.promoted", actor: "user", message: &format!(
                     "Promoted standalone worktree `{}` to Card #{}",
                     wt.branch, card.number
-                ),
-                None,
-                json!({"branch": wt.branch, "path": wt.path, "base_branch": wt.base_branch}),
-                now_ms,
-            )?;
+                ), terminal_id: None, data: json!({"branch": wt.branch, "path": wt.path, "base_branch": wt.base_branch}) }, now_ms)?;
             db.conn
                 .execute("DELETE FROM managed_worktrees WHERE id=?1", params![wt.id])?;
             let mut val = serde_json::to_value(card)?;

@@ -114,7 +114,7 @@ impl AppServer {
             let mut c:Card=db.get(&card.id)?;revise(&c,&p)?;
             if let Some(previous)=c.pull_request.take() && card.pull_request.as_ref().is_some_and(|p|p.merged||p.state=="closed") {c.pull_request_history.push(previous);}
             c.delivery_mode=Some(DeliveryMode::GitHubPr);c.pull_request=Some(pending.clone());c.revision+=1;db.save(&c)?;
-            log(db,&c,"github.pr_publish_started","user","Accepted reviewed changes for PR publication",None,json!({"request_key":key,"head":plan.card_head,"target":plan.target_branch}),self.now_ms())?;
+            log(db, &c, crate::CardEvent { kind: "github.pr_publish_started", actor: "user", message: "Accepted reviewed changes for PR publication", terminal_id: None, data: json!({"request_key":key,"head":plan.card_head,"target":plan.target_branch}) }, self.now_ms())?;
             execute=true;Ok(json!({"state":"unknown","message":"Publication intent saved; refresh PR state before retrying","request_key":key}))
         })?;
         if !execute {
@@ -173,11 +173,13 @@ impl AppServer {
                     log(
                         db,
                         &c,
-                        "github.pr_published",
-                        "user",
-                        "Delivery PR published",
-                        None,
-                        result.clone(),
+                        crate::CardEvent {
+                            kind: "github.pr_published",
+                            actor: "user",
+                            message: "Delivery PR published",
+                            terminal_id: None,
+                            data: result.clone(),
+                        },
                         now_ms,
                     )?;
                     result
@@ -191,11 +193,13 @@ impl AppServer {
                     log(
                         db,
                         &c,
-                        "github.pr_publish_unknown",
-                        "system",
-                        &message,
-                        None,
-                        json!({"request_key":key}),
+                        crate::CardEvent {
+                            kind: "github.pr_publish_unknown",
+                            actor: "system",
+                            message: &message,
+                            terminal_id: None,
+                            data: json!({"request_key":key}),
+                        },
                         now_ms,
                     )?;
                     json!({"state":"unknown","message":message,"request_key":key})
@@ -229,7 +233,7 @@ impl AppServer {
             .pull_request
             .as_ref()
             .context("Card has no delivery PR")?;
-        let account_generation = self.github.generation();
+        let account_generation = self.github_state.auth.generation();
         let client = self.github_client()?.refreshing();
         verify_repo_id(
             &client,
@@ -261,7 +265,7 @@ impl AppServer {
                 pending.state = "not_published".into();
                 self.store.lock().unwrap().write(|db| {
                     ensure!(
-                        self.github.generation() == account_generation,
+                        self.github_state.auth.generation() == account_generation,
                         "GitHub account changed; refresh again"
                     );
                     let mut c: Card = db.get(&card.id)?;
@@ -277,16 +281,7 @@ impl AppServer {
                         );
                         c.revision += 1;
                         db.save(&c)?;
-                        log(
-                            db,
-                            &c,
-                            "github.pr_not_found",
-                            "github",
-                            "No matching delivery PR; explicit publication is available",
-                            None,
-                            json!({}),
-                            self.now_ms(),
-                        )?;
+                        log(db, &c, crate::CardEvent { kind: "github.pr_not_found", actor: "github", message: "No matching delivery PR; explicit publication is available", terminal_id: None, data: json!({}) }, self.now_ms())?;
                     }
                     Ok(())
                 })?;
@@ -308,7 +303,7 @@ impl AppServer {
             let mut newly_merged = false;
             self.store.lock().unwrap().write(|db| {
                 ensure!(
-                    self.github.generation() == account_generation,
+                    self.github_state.auth.generation() == account_generation,
                     "GitHub account changed; discarded stale PR refresh"
                 );
                 let mut current: Card = db.get(&card.id)?;
@@ -384,16 +379,7 @@ impl AppServer {
                             current.human_gate = None;
                         }
                     }
-                    log(
-                        db,
-                        &current,
-                        "github.pr_delivered",
-                        "github",
-                        "Delivery PR merged",
-                        None,
-                        json!({"number": next.number, "commit": current.delivery.as_ref().map(|d| &d.commit)}),
-                        resolved_at,
-                    )?;
+                    log(db, &current, crate::CardEvent { kind: "github.pr_delivered", actor: "github", message: "Delivery PR merged", terminal_id: None, data: json!({"number": next.number, "commit": current.delivery.as_ref().map(|d| &d.commit)}) }, resolved_at)?;
                 } else if !next.merged && next.state == "closed" {
                     current.attention = Some("Delivery PR was closed without merging".into());
                 }
@@ -506,7 +492,7 @@ impl AppServer {
         let mut activity_emitted = false;
         self.store.lock().unwrap().write(|db| {
             ensure!(
-                self.github.generation() == account_generation,
+                self.github_state.auth.generation() == account_generation,
                 "GitHub account changed; discarded stale PR refresh"
             );
             let mut current: Card = db.get(&card.id)?;
@@ -616,7 +602,7 @@ impl AppServer {
         if !card.active() || card.resolved() {
             return Ok(());
         }
-        let account_generation = self.github.generation();
+        let account_generation = self.github_state.auth.generation();
         let client = self.github_client()?.refreshing();
         let (repository, repository_id, pr_number, pr_url, head_sha) =
             if let Some(pr) = &card.pull_request {
@@ -697,7 +683,7 @@ impl AppServer {
         let mut ci_event_emitted = false;
         self.store.lock().unwrap().write(|db| {
             ensure!(
-                self.github.generation() == account_generation,
+                self.github_state.auth.generation() == account_generation,
                 "GitHub account changed; discarded stale PR check refresh"
             );
             let mut current: Card = db.get(&card.id)?;
@@ -757,7 +743,7 @@ impl AppServer {
             .github_issue()
             .filter(|_| card.is_github_pr())
             .context("Card is not an external GitHub PR")?;
-        let account_generation = self.github.generation();
+        let account_generation = self.github_state.auth.generation();
         let client = self.github_client()?.refreshing();
         verify_repo_id(
             &client,
@@ -846,7 +832,7 @@ impl AppServer {
         if !skip_checks || !skip_activity {
             self.store.lock().unwrap().write(|db| {
                 ensure!(
-                    self.github.generation() == account_generation,
+                    self.github_state.auth.generation() == account_generation,
                     "GitHub account changed; discarded stale PR refresh"
                 );
                 let mut current: Card = db.get(&card.id)?;
@@ -976,7 +962,7 @@ impl AppServer {
         if candidates.is_empty() {
             return Ok(());
         }
-        let account_generation = self.github.generation();
+        let account_generation = self.github_state.auth.generation();
         let client = self.github_client()?.refreshing();
         ensure!(
             client.repo(&source.repository)?.id == source.repository_id,
@@ -1046,7 +1032,7 @@ impl AppServer {
             };
             let saved = self.store.lock().unwrap().write(|db| {
                 ensure!(
-                    self.github.generation() == account_generation,
+                    self.github_state.auth.generation() == account_generation,
                     "GitHub account changed; discarded stale branch PR discovery"
                 );
                 let mut current: Card = db.get(&card.id)?;
@@ -1066,19 +1052,21 @@ impl AppServer {
                 log(
                     db,
                     &current,
-                    "github.pr_linked",
-                    "github",
-                    &format!("Linked PR #{} from branch {branch}", linked.number),
-                    None,
-                    json!({
-                        "origin": "github",
-                        "repository": linked.repository,
-                        "repository_id": linked.repository_id,
-                        "number": linked.number,
-                        "url": linked.url,
-                        "branch": branch,
-                        "head": linked.head,
-                    }),
+                    crate::CardEvent {
+                        kind: "github.pr_linked",
+                        actor: "github",
+                        message: &format!("Linked PR #{} from branch {branch}", linked.number),
+                        terminal_id: None,
+                        data: json!({
+                            "origin": "github",
+                            "repository": linked.repository,
+                            "repository_id": linked.repository_id,
+                            "number": linked.number,
+                            "url": linked.url,
+                            "branch": branch,
+                            "head": linked.head,
+                        }),
+                    },
                     self.now_ms(),
                 )?;
                 Ok(true)
@@ -1102,7 +1090,7 @@ impl AppServer {
         let Some(source) = &project.github else {
             return Ok(false);
         };
-        let account_generation = self.github.generation();
+        let account_generation = self.github_state.auth.generation();
         let client = self.github_client()?.refreshing();
         ensure!(
             client.repo(&source.repository)?.id == source.repository_id,
@@ -1165,7 +1153,7 @@ impl AppServer {
         };
         let saved = self.store.lock().unwrap().write(|db| {
             ensure!(
-                self.github.generation() == account_generation,
+                self.github_state.auth.generation() == account_generation,
                 "GitHub account changed; discarded stale branch PR discovery"
             );
             let mut current: Card = db.get(&card.id)?;
@@ -1185,19 +1173,21 @@ impl AppServer {
             log(
                 db,
                 &current,
-                "github.pr_linked",
-                "github",
-                &format!("Linked PR #{} from branch {branch}", linked.number),
-                None,
-                json!({
-                    "origin": "github",
-                    "repository": linked.repository,
-                    "repository_id": linked.repository_id,
-                    "number": linked.number,
-                    "url": linked.url,
-                    "branch": branch,
-                    "head": linked.head,
-                }),
+                crate::CardEvent {
+                    kind: "github.pr_linked",
+                    actor: "github",
+                    message: &format!("Linked PR #{} from branch {branch}", linked.number),
+                    terminal_id: None,
+                    data: json!({
+                        "origin": "github",
+                        "repository": linked.repository,
+                        "repository_id": linked.repository_id,
+                        "number": linked.number,
+                        "url": linked.url,
+                        "branch": branch,
+                        "head": linked.head,
+                    }),
+                },
                 self.now_ms(),
             )?;
             Ok(true)
@@ -1220,7 +1210,7 @@ impl AppServer {
     }
 
     fn should_probe_branch_history(&self, card_id: &str, branch: &str) -> bool {
-        let mut cache = self.branch_pr_probes.lock().unwrap();
+        let mut cache = self.github_state.branch_pr_probes.lock().unwrap();
         let now_ms = self.now_ms();
         let key = (card_id.to_owned(), branch.to_owned());
         if let Some(last_ms) = cache.get(&key)
@@ -1341,11 +1331,13 @@ impl AppServer {
                     log(
                         db,
                         &current,
-                        "github.pr_delivered",
-                        "github",
-                        "Delivery PR merged",
-                        None,
-                        json!({"number":number,"commit":commit}),
+                        crate::CardEvent {
+                            kind: "github.pr_delivered",
+                            actor: "github",
+                            message: "Delivery PR merged",
+                            terminal_id: None,
+                            data: json!({"number":number,"commit":commit}),
+                        },
                         resolved_at,
                     )?;
                 }
@@ -1385,7 +1377,7 @@ impl AppServer {
         let receipt=self.mutate("github.pr.merge",&p,|db|{
             let c:Card=db.get(strp(&p,"card_id")?)?;revise(&c,&p)?;
             ensure!(c.pull_request.as_ref().is_some_and(|binding|binding.repository_id==pr.repository_id && binding.number==pr.number),"PR binding changed; refresh before merging");saved_pr=Some(pr.clone());execute=true;
-            log(db,&c,"github.pr_merge_started","user","Accepted delivery PR for GitHub merge",None,json!({"head":pr.head,"request_key":key}),self.now_ms())?;
+            log(db, &c, crate::CardEvent { kind: "github.pr_merge_started", actor: "user", message: "Accepted delivery PR for GitHub merge", terminal_id: None, data: json!({"head":pr.head,"request_key":key}) }, self.now_ms())?;
             Ok(json!({"state":"unknown","message":"Merge intent saved; refresh remote PR before retrying","request_key":key}))
         })?;
         if !execute {
@@ -1464,11 +1456,13 @@ impl AppServer {
                 log(
                     db,
                     &current,
-                    "github.pr_merged",
-                    "user",
-                    "Delivery PR merged on GitHub",
-                    None,
-                    json!({"commit":commit,"request_key":key,"number":pr.number}),
+                    crate::CardEvent {
+                        kind: "github.pr_merged",
+                        actor: "user",
+                        message: "Delivery PR merged on GitHub",
+                        terminal_id: None,
+                        data: json!({"commit":commit,"request_key":key,"number":pr.number}),
+                    },
                     resolved_at,
                 )?;
             } else {
@@ -1484,11 +1478,13 @@ impl AppServer {
                 log(
                     db,
                     &current,
-                    "github.pr_merge_attention",
-                    "system",
-                    message,
-                    None,
-                    json!({"request_key":key,"number":pr.number}),
+                    crate::CardEvent {
+                        kind: "github.pr_merge_attention",
+                        actor: "system",
+                        message,
+                        terminal_id: None,
+                        data: json!({"request_key":key,"number":pr.number}),
+                    },
                     now_ms,
                 )?;
             }
@@ -1702,28 +1698,30 @@ fn record_pr_ci_observation(
     log(
         db,
         card,
-        kind,
-        "github",
-        &message,
-        None,
-        json!({
-            "origin": "github",
-            "repository": repository,
-            "repository_id": repository_id,
-            "number": pr_number,
-            "url": pr_url,
-            "checks_url": summary.url,
-            "head_sha": summary.head_sha,
-            "branch": card.branch,
-            "stage": card.stage,
-            "state": summary.state,
-            "total": summary.total,
-            "passed": summary.passed,
-            "failed": summary.failed,
-            "running": summary.running,
-            "summary": summary_text,
-            "failed_checks": summary.failed_checks,
-        }),
+        crate::CardEvent {
+            kind,
+            actor: "github",
+            message: &message,
+            terminal_id: None,
+            data: json!({
+                "origin": "github",
+                "repository": repository,
+                "repository_id": repository_id,
+                "number": pr_number,
+                "url": pr_url,
+                "checks_url": summary.url,
+                "head_sha": summary.head_sha,
+                "branch": card.branch,
+                "stage": card.stage,
+                "state": summary.state,
+                "total": summary.total,
+                "passed": summary.passed,
+                "failed": summary.failed,
+                "running": summary.running,
+                "summary": summary_text,
+                "failed_checks": summary.failed_checks,
+            }),
+        },
         now_ms,
     )?;
     Ok(true)
@@ -1977,23 +1975,25 @@ fn record_pr_activity_updates(
         log(
             db,
             card,
-            "github.pr.updated",
-            "github",
-            &msg,
-            None,
-            json!({
-                "origin": "github",
-                "repository": repository,
-                "repository_id": repository_id,
-                "number": pr_number,
-                "url": pr_url,
-                "diff_url": diff_url,
-                "head_sha": head_sha,
-                "prev_sha": prev_sha,
-                "commits": payload.commits,
-                "stage": card.stage,
-                "self_action": self_action,
-            }),
+            crate::CardEvent {
+                kind: "github.pr.updated",
+                actor: "github",
+                message: &msg,
+                terminal_id: None,
+                data: json!({
+                    "origin": "github",
+                    "repository": repository,
+                    "repository_id": repository_id,
+                    "number": pr_number,
+                    "url": pr_url,
+                    "diff_url": diff_url,
+                    "head_sha": head_sha,
+                    "prev_sha": prev_sha,
+                    "commits": payload.commits,
+                    "stage": card.stage,
+                    "self_action": self_action,
+                }),
+            },
             now_ms,
         )?;
         emitted = true;
@@ -2008,20 +2008,22 @@ fn record_pr_activity_updates(
         log(
             db,
             card,
-            "github.pr.state_changed",
-            "github",
-            &msg,
-            None,
-            json!({
-                "origin": "github",
-                "repository": repository,
-                "repository_id": repository_id,
-                "number": pr_number,
-                "url": pr_url,
-                "state": state_key,
-                "stage": card.stage,
-                "self_action": false,
-            }),
+            crate::CardEvent {
+                kind: "github.pr.state_changed",
+                actor: "github",
+                message: &msg,
+                terminal_id: None,
+                data: json!({
+                    "origin": "github",
+                    "repository": repository,
+                    "repository_id": repository_id,
+                    "number": pr_number,
+                    "url": pr_url,
+                    "state": state_key,
+                    "stage": card.stage,
+                    "self_action": false,
+                }),
+            },
             now_ms,
         )?;
         emitted = true;
@@ -2037,20 +2039,22 @@ fn record_pr_activity_updates(
         log(
             db,
             card,
-            "github.pr.state_changed",
-            "github",
-            &msg,
-            None,
-            json!({
-                "origin": "github",
-                "repository": repository,
-                "repository_id": repository_id,
-                "number": pr_number,
-                "url": pr_url,
-                "state": state_key,
-                "stage": card.stage,
-                "self_action": false,
-            }),
+            crate::CardEvent {
+                kind: "github.pr.state_changed",
+                actor: "github",
+                message: &msg,
+                terminal_id: None,
+                data: json!({
+                    "origin": "github",
+                    "repository": repository,
+                    "repository_id": repository_id,
+                    "number": pr_number,
+                    "url": pr_url,
+                    "state": state_key,
+                    "stage": card.stage,
+                    "self_action": false,
+                }),
+            },
             now_ms,
         )?;
         emitted = true;
@@ -2071,23 +2075,25 @@ fn record_pr_activity_updates(
         log(
             db,
             card,
-            "github.pr.commented",
-            &format!("github:{author}"),
-            &format!("{author} commented on PR #{pr_number}"),
-            None,
-            json!({
-                "origin": "github",
-                "repository": repository,
-                "repository_id": repository_id,
-                "number": pr_number,
-                "comment_id": cid,
-                "kind": "issue_comment",
-                "url": url,
-                "pr_url": pr_url,
-                "stage": card.stage,
-                "self_action": self_action,
-                "occurred_at": occurred_at,
-            }),
+            crate::CardEvent {
+                kind: "github.pr.commented",
+                actor: &format!("github:{author}"),
+                message: &format!("{author} commented on PR #{pr_number}"),
+                terminal_id: None,
+                data: json!({
+                    "origin": "github",
+                    "repository": repository,
+                    "repository_id": repository_id,
+                    "number": pr_number,
+                    "comment_id": cid,
+                    "kind": "issue_comment",
+                    "url": url,
+                    "pr_url": pr_url,
+                    "stage": card.stage,
+                    "self_action": self_action,
+                    "occurred_at": occurred_at,
+                }),
+            },
             occurred_at,
         )?;
         emitted = true;
@@ -2110,25 +2116,27 @@ fn record_pr_activity_updates(
         log(
             db,
             card,
-            "github.pr.commented",
-            &format!("github:{author}"),
-            &format!("{author} commented on {path} in PR #{pr_number}"),
-            None,
-            json!({
-                "origin": "github",
-                "repository": repository,
-                "repository_id": repository_id,
-                "number": pr_number,
-                "comment_id": cid,
-                "kind": "review_comment",
-                "path": path,
-                "line": line,
-                "url": url,
-                "pr_url": pr_url,
-                "stage": card.stage,
-                "self_action": self_action,
-                "occurred_at": occurred_at,
-            }),
+            crate::CardEvent {
+                kind: "github.pr.commented",
+                actor: &format!("github:{author}"),
+                message: &format!("{author} commented on {path} in PR #{pr_number}"),
+                terminal_id: None,
+                data: json!({
+                    "origin": "github",
+                    "repository": repository,
+                    "repository_id": repository_id,
+                    "number": pr_number,
+                    "comment_id": cid,
+                    "kind": "review_comment",
+                    "path": path,
+                    "line": line,
+                    "url": url,
+                    "pr_url": pr_url,
+                    "stage": card.stage,
+                    "self_action": self_action,
+                    "occurred_at": occurred_at,
+                }),
+            },
             occurred_at,
         )?;
         emitted = true;
@@ -2174,24 +2182,26 @@ fn record_pr_activity_updates(
         log(
             db,
             card,
-            "github.pr.reviewed",
-            &format!("github:{author}"),
-            &msg,
-            None,
-            json!({
-                "origin": "github",
-                "repository": repository,
-                "repository_id": repository_id,
-                "number": pr_number,
-                "review_id": rid,
-                "state": state,
-                "has_body": has_body,
-                "url": url,
-                "pr_url": pr_url,
-                "stage": card.stage,
-                "self_action": self_action,
-                "occurred_at": occurred_at,
-            }),
+            crate::CardEvent {
+                kind: "github.pr.reviewed",
+                actor: &format!("github:{author}"),
+                message: &msg,
+                terminal_id: None,
+                data: json!({
+                    "origin": "github",
+                    "repository": repository,
+                    "repository_id": repository_id,
+                    "number": pr_number,
+                    "review_id": rid,
+                    "state": state,
+                    "has_body": has_body,
+                    "url": url,
+                    "pr_url": pr_url,
+                    "stage": card.stage,
+                    "self_action": self_action,
+                    "occurred_at": occurred_at,
+                }),
+            },
             occurred_at,
         )?;
         emitted = true;

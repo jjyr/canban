@@ -406,21 +406,50 @@ fn trim_schedule_history(db: Db<'_>, schedule_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Distinguishes scheduled cron ticks (which respect disabled gates and carry their
+/// scheduled slot timestamp) from manual invocations (which may run a disabled schedule
+/// on demand at `now_ms`).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ScheduleTriggerKind {
+    Cron { scheduled_at: u64 },
+    Manual,
+}
+
+impl ScheduleTriggerKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cron { .. } => "cron",
+            Self::Manual => "manual",
+        }
+    }
+
+    fn allow_disabled(self) -> bool {
+        matches!(self, Self::Manual)
+    }
+
+    fn scheduled_at(self, now_ms: u64) -> u64 {
+        match self {
+            Self::Cron { scheduled_at } => scheduled_at,
+            Self::Manual => now_ms,
+        }
+    }
+}
+
 /// Fires one scheduled task invocation (either cron tick or manual `schedule.trigger`),
 /// creating either a scheduled Board Card + `WorkflowRun` or a queued Cardless `ScheduledRun`
 /// (with lazy `TerminalEntry` creation when `start_step` is an `Agent` step).
-#[allow(clippy::too_many_arguments)]
 pub(super) fn fire_schedule(
     db: Db<'_>,
     home: &Path,
     config: &Config,
     schedule_id: &str,
-    scheduled_at: u64,
-    trigger_kind: &str,
-    allow_disabled_manual: bool,
+    trigger: ScheduleTriggerKind,
     now_ms: u64,
     id_gen: &dyn canban_types::IdGen,
 ) -> Result<(ScheduledRun, Option<String>)> {
+    let scheduled_at = trigger.scheduled_at(now_ms);
+    let trigger_kind = trigger.as_str();
+    let allow_disabled_manual = trigger.allow_disabled();
     let mut state: ScheduleState = db
         .get(schedule_id)
         .with_context(|| format!("Schedule not found: {schedule_id}"))?;
@@ -546,25 +575,27 @@ pub(super) fn fire_schedule(
         log(
             db,
             &card,
-            "card.created",
-            "schedule",
-            &format!(
-                "Scheduled Card created by {} ({})",
-                state.workflow_name, state.rule_id
-            ),
-            None,
-            json!({
-                "title": card.title,
-                "stage": card.stage,
-                "origin": "schedule",
-                "reason": "scheduled",
-                "schedule_id": state.id,
-                "scheduled_run_id": run_id,
-                "workflow_id": state.workflow_id,
-                "rule_id": state.rule_id,
-                "run_number": run_number,
-                "trigger_kind": trigger_kind,
-            }),
+            crate::CardEvent {
+                kind: "card.created",
+                actor: "schedule",
+                message: &format!(
+                    "Scheduled Card created by {} ({})",
+                    state.workflow_name, state.rule_id
+                ),
+                terminal_id: None,
+                data: json!({
+                    "title": card.title,
+                    "stage": card.stage,
+                    "origin": "schedule",
+                    "reason": "scheduled",
+                    "schedule_id": state.id,
+                    "scheduled_run_id": run_id,
+                    "workflow_id": state.workflow_id,
+                    "rule_id": state.rule_id,
+                    "run_number": run_number,
+                    "trigger_kind": trigger_kind,
+                }),
+            },
             now_ms,
         )?;
 
@@ -1353,7 +1384,7 @@ impl AppServer {
                             scheduled_at,
                             next_run_at,
                             tick_ms,
-                            self.id_gen.as_ref(),
+                            self.platform.id_gen.as_ref(),
                         )?;
                         changed = true;
                     }
@@ -1389,11 +1420,9 @@ impl AppServer {
                             &self.home,
                             &config,
                             &schedule_id,
-                            scheduled_at,
-                            "cron",
-                            false,
+                            ScheduleTriggerKind::Cron { scheduled_at },
                             tick_ms,
-                            self.id_gen.as_ref(),
+                            self.platform.id_gen.as_ref(),
                         ) {
                             if let Some(cid) = card_id {
                                 emitted_cards.push(cid);
@@ -1842,7 +1871,7 @@ impl AppServer {
     /// Reclaims a single terminal belonging to a cancelled Cardless `ScheduledRun`,
     /// killing its live or orphan Herdr PTY on the verified core before marking it finished.
     pub(super) fn reclaim_cancelled_scheduled_terminal(&self, tid: &str) -> bool {
-        let _gate = self.terminal_gate.lock().unwrap();
+        let _gate = self.gates.terminal.lock().unwrap();
         let rt_info = {
             let store = self.store.lock().unwrap();
             let db = store.db();
@@ -2140,7 +2169,7 @@ impl AppServer {
         else {
             return Ok(());
         };
-        let _gate = self.terminal_gate.lock().unwrap();
+        let _gate = self.gates.terminal.lock().unwrap();
         let mut cleanup_emits = (false, false, false);
         let admitted = self.store.lock().unwrap().write(|db| {
             let current = db.snapshot()?;
@@ -2363,17 +2392,22 @@ impl AppServer {
                 {
                     let now_ms = self.now_ms();
                     self.store.lock().unwrap().write(|db| {
-                        super::workflow::post_bot_message_db(
+                        let summary_title = format!("{} #{}", run.workflow_name, run.number);
+                        super::workflow::BotPostRequest {
+                            target: super::workflow::BotMessageTarget {
+                                bot_ref: Some(target_bot),
+                                project_id: Some(run.project_id.as_str()),
+                                card_id: run.card_id.as_deref(),
+                            },
+                            title: Some(&summary_title),
+                            message: &summary,
+                            embed: None,
+                            resource_ref: run_resource_ref.clone(),
+                            client_request_key: Some(format!("sched:{}:summary", run.id)),
+                        }
+                        .persist(
                             db,
-                            self.id_gen.as_ref(),
-                            Some(target_bot),
-                            Some(run.project_id.as_str()),
-                            run.card_id.as_deref(),
-                            Some(&format!("{} #{}", run.workflow_name, run.number)),
-                            &summary,
-                            None,
-                            run_resource_ref.clone(),
-                            Some(format!("sched:{}:summary", run.id)),
+                            self.platform.id_gen.as_ref(),
                             now_ms,
                         )?;
                         Ok(())
@@ -2400,17 +2434,22 @@ impl AppServer {
                     {
                         let now_ms = self.now_ms();
                         self.store.lock().unwrap().write(|db| {
-                            super::workflow::post_bot_message_db(
+                            let summary_title = format!("{} #{}", run.workflow_name, run.number);
+                            super::workflow::BotPostRequest {
+                                target: super::workflow::BotMessageTarget {
+                                    bot_ref: Some(target_bot),
+                                    project_id: Some(run.project_id.as_str()),
+                                    card_id: run.card_id.as_deref(),
+                                },
+                                title: Some(&summary_title),
+                                message: &summary,
+                                embed: None,
+                                resource_ref: run_resource_ref.clone(),
+                                client_request_key: Some(format!("sched:{}:summary", run.id)),
+                            }
+                            .persist(
                                 db,
-                                self.id_gen.as_ref(),
-                                Some(target_bot),
-                                Some(run.project_id.as_str()),
-                                run.card_id.as_deref(),
-                                Some(&format!("{} #{}", run.workflow_name, run.number)),
-                                &summary,
-                                None,
-                                run_resource_ref.clone(),
-                                Some(format!("sched:{}:summary", run.id)),
+                                self.platform.id_gen.as_ref(),
                                 now_ms,
                             )?;
                             Ok(())
@@ -2446,20 +2485,24 @@ impl AppServer {
                     };
                     let step_idx = run.steps.len();
                     self.store.lock().unwrap().write(|db| {
-                        super::workflow::post_bot_message_db(
-                            db,
-                            self.id_gen.as_ref(),
-                            target_bot,
-                            Some(run.project_id.as_str()),
-                            run.card_id.as_deref(),
-                            title.as_deref(),
+                        super::workflow::BotPostRequest {
+                            target: super::workflow::BotMessageTarget {
+                                bot_ref: target_bot,
+                                project_id: Some(run.project_id.as_str()),
+                                card_id: run.card_id.as_deref(),
+                            },
+                            title: title.as_deref(),
                             message,
-                            embed.as_ref(),
-                            run_resource_ref.clone(),
-                            Some(format!(
+                            embed: embed.as_ref(),
+                            resource_ref: run_resource_ref.clone(),
+                            client_request_key: Some(format!(
                                 "sched:{}:bot_post:{}:{}",
                                 run.id, step_id, step_idx
                             )),
+                        }
+                        .persist(
+                            db,
+                            self.platform.id_gen.as_ref(),
                             now_ms,
                         )?;
                         Ok(())
@@ -2520,21 +2563,28 @@ impl AppServer {
                             aborted_cancelled = true;
                             return Ok(());
                         }
-                        super::workflow::create_bot_ask_action_db(
-                            db,
-                            self.id_gen.as_ref(),
+                        super::workflow::BotAskRequest {
                             action_id,
-                            target_bot,
-                            Some(run.project_id.as_str()),
-                            run.card_id.as_deref(),
+                            target: super::workflow::BotMessageTarget {
+                                bot_ref: target_bot,
+                                project_id: Some(run.project_id.as_str()),
+                                card_id: run.card_id.as_deref(),
+                            },
                             title,
                             message,
                             options,
                             expires_at,
-                            SourceTrust::TrustedOwner,
-                            run_resource_ref.clone(),
+                            source_trust: SourceTrust::TrustedOwner,
+                            resource_ref: run_resource_ref.clone(),
                             payload,
-                            Some(format!("sched:{}:bot_ask:{}:{}", run.id, step_id, step_idx)),
+                            client_request_key: Some(format!(
+                                "sched:{}:bot_ask:{}:{}",
+                                run.id, step_id, step_idx
+                            )),
+                        }
+                        .persist(
+                            db,
+                            self.platform.id_gen.as_ref(),
                             now_ms,
                         )?;
                         let mut cur: ScheduledRun = db.get(&run.id)?;
@@ -2647,7 +2697,7 @@ impl AppServer {
                             unset_keys: &resolved_env.unset_keys,
                             log_path: &log_file,
                             timeout_secs,
-                            runner: self.exec_runner.as_ref(),
+                            runner: self.platform.exec_runner.as_ref(),
                         })?;
                     let duration_ms = self.now_ms().saturating_sub(step_started_at);
                     if let Ok(raw_env) = std::fs::read_to_string(&env_file)
@@ -2843,15 +2893,17 @@ impl AppServer {
                     }
                     return self.launch_cardless_agent_step(
                         run,
-                        project,
-                        &directory,
-                        &run_dir,
-                        &step_id,
+                        &CardlessStepContext {
+                            project,
+                            directory: &directory,
+                            run_dir: &run_dir,
+                            step_id: &step_id,
+                            instruction: Some(instruction.as_str()),
+                            script_notes: &script_notes,
+                        },
                         step_prof.as_deref(),
-                        Some(instruction.as_str()),
                         &shared_env,
                         step_env,
-                        &script_notes,
                     );
                 }
                 other => {
@@ -2865,21 +2917,89 @@ impl AppServer {
     }
 }
 
+struct CardlessStepContext<'a> {
+    project: Option<&'a Project>,
+    directory: &'a str,
+    run_dir: &'a Path,
+    step_id: &'a str,
+    instruction: Option<&'a str>,
+    script_notes: &'a [String],
+}
+
+impl CardlessStepContext<'_> {
+    fn render_prompt(&self, run: &ScheduledRun, profile: &RuntimeConfig) -> String {
+        let scope_line = match self.project {
+            Some(proj) => format!(
+                "You are running as scheduled Terminal Agent `{}` for Project `{}` (`{}`).",
+                profile.id, proj.name, proj.id
+            ),
+            None => format!(
+                "You are running as a host-level Global scheduled Terminal Agent `{}`.",
+                profile.id
+            ),
+        };
+        let mut out = format!(
+            "# Scheduled Task: {} (#{})\n\n\
+             {scope_line}\n\
+             This scheduled run operates directly in `{}` without creating a Kanban Card.\n\n\
+             - Schedule Rule: `{}` (`{}`)\n\
+             - Workflow: `{}` (step `{}`)\n\
+             - Trigger: `{}`\n\
+             - Run ID: `{}`\n",
+            run.workflow_name,
+            run.number,
+            self.directory,
+            run.rule_id,
+            run.cron,
+            run.workflow_id,
+            self.step_id,
+            run.trigger_kind,
+            run.id,
+        );
+        if !self.script_notes.is_empty() {
+            out.push_str("\n## Preceding Step Context\n");
+            for note in self.script_notes {
+                out.push_str("- ");
+                out.push_str(note);
+                out.push('\n');
+            }
+        }
+        out.push_str("\n## Task Instructions\n");
+        let body = self
+            .instruction
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(
+                "Execute the scheduled maintenance or inspection task described by this workflow.",
+            );
+        out.push_str(body);
+        out.push_str(
+            "\n\n## Reporting Outcome\n\
+             - If you need human confirmation or a decision before proceeding, call `report --state blocked --message '...'` (this keeps your live terminal open and notifies the user in `Needs you` so they can reply here).\n\
+             - When finished, report your final outcome via the injected CLI so Canban records the run summary and reclaims this Agent session cleanly:\n\
+             ```sh\n\
+             \"$CANBAN_CLI\" report --state <completed|blocked|failed> --message 'Concise summary' [--file \"$CANBAN_RUN_DIR/report.md\"]\n\
+             ```\n\
+             Keep temporary or report files under `$CANBAN_RUN_DIR` (`$CANBAN_RUN_DIR/report.md`).\n",
+        );
+        out
+    }
+}
+
 impl AppServer {
-    #[allow(clippy::too_many_arguments)]
     fn launch_cardless_agent_step(
         &self,
         run: &mut ScheduledRun,
-        project: Option<&Project>,
-        directory: &str,
-        run_dir: &Path,
-        step_id: &str,
+        ctx: &CardlessStepContext<'_>,
         step_prof: Option<&str>,
-        instruction: Option<&str>,
         shared_env: &BTreeMap<String, String>,
         step_env: &BTreeMap<String, String>,
-        script_notes: &[String],
     ) -> Result<()> {
+        let project = ctx.project;
+        let directory = ctx.directory;
+        let run_dir = ctx.run_dir;
+        let step_id = ctx.step_id;
+        let instruction = ctx.instruction;
         let config = self.config();
         let prof = canban_scheduler::select_in_project(
             &config,
@@ -2902,15 +3022,7 @@ impl AppServer {
             wf_env.insert(k.clone(), v.clone());
         }
 
-        let prompt = self.render_cardless_schedule_prompt(
-            project,
-            directory,
-            run,
-            &prof,
-            step_id,
-            instruction,
-            script_notes,
-        );
+        let prompt = ctx.render_prompt(run, &prof);
         canban_context::atomic(&run_dir.join("prompt.md"), prompt.as_bytes())?;
         canban_context::atomic(
             &run_dir.join("context.json"),
@@ -2953,7 +3065,7 @@ impl AppServer {
             argv[0] = canban_runtimes::executable_with_runner(
                 &argv[0],
                 &config.hc_env,
-                self.exec_runner.as_ref(),
+                self.platform.exec_runner.as_ref(),
             );
         }
 
@@ -3178,73 +3290,6 @@ impl AppServer {
             env.insert("CANBAN_STEP_ID".into(), sid.to_owned());
         }
         env
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn render_cardless_schedule_prompt(
-        &self,
-        project: Option<&Project>,
-        directory: &str,
-        run: &ScheduledRun,
-        profile: &RuntimeConfig,
-        step_id: &str,
-        instruction: Option<&str>,
-        script_notes: &[String],
-    ) -> String {
-        let scope_line = match project {
-            Some(proj) => format!(
-                "You are running as scheduled Terminal Agent `{}` for Project `{}` (`{}`).",
-                profile.id, proj.name, proj.id
-            ),
-            None => format!(
-                "You are running as a host-level Global scheduled Terminal Agent `{}`.",
-                profile.id
-            ),
-        };
-        let mut out = format!(
-            "# Scheduled Task: {} (#{})\n\n\
-             {scope_line}\n\
-             This scheduled run operates directly in `{}` without creating a Kanban Card.\n\n\
-             - Schedule Rule: `{}` (`{}`)\n\
-             - Workflow: `{}` (step `{}`)\n\
-             - Trigger: `{}`\n\
-             - Run ID: `{}`\n",
-            run.workflow_name,
-            run.number,
-            directory,
-            run.rule_id,
-            run.cron,
-            run.workflow_id,
-            step_id,
-            run.trigger_kind,
-            run.id,
-        );
-        if !script_notes.is_empty() {
-            out.push_str("\n## Preceding Step Context\n");
-            for note in script_notes {
-                out.push_str("- ");
-                out.push_str(note);
-                out.push('\n');
-            }
-        }
-        out.push_str("\n## Task Instructions\n");
-        let body = instruction
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(
-                "Execute the scheduled maintenance or inspection task described by this workflow.",
-            );
-        out.push_str(body);
-        out.push_str(
-            "\n\n## Reporting Outcome\n\
-             - If you need human confirmation or a decision before proceeding, call `report --state blocked --message '...'` (this keeps your live terminal open and notifies the user in `Needs you` so they can reply here).\n\
-             - When finished, report your final outcome via the injected CLI so Canban records the run summary and reclaims this Agent session cleanly:\n\
-             ```sh\n\
-             \"$CANBAN_CLI\" report --state <completed|blocked|failed> --message 'Concise summary' [--file \"$CANBAN_RUN_DIR/report.md\"]\n\
-             ```\n\
-             Keep temporary or report files under `$CANBAN_RUN_DIR` (`$CANBAN_RUN_DIR/report.md`).\n",
-        );
-        out
     }
 }
 
@@ -3756,11 +3801,9 @@ impl AppServer {
                         &self.home,
                         &config,
                         &schedule_id,
+                        ScheduleTriggerKind::Manual,
                         now_ms,
-                        "manual",
-                        true,
-                        now_ms,
-                        self.id_gen.as_ref(),
+                        self.platform.id_gen.as_ref(),
                     )?;
                     created_card = card_id;
                     Ok(serde_json::to_value(run)?)

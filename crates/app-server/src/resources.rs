@@ -52,18 +52,20 @@ impl AppServer {
                 .as_str()
                 .unwrap_or("application/octet-stream"),
             &bytes,
-            self.fs_durability,
+            self.platform.fs_durability,
         )?;
         self.mutate("attachment.add", p, |db| {
             db.save(&a)?;
             log(
                 db,
                 &c,
-                "attachment.added",
-                "user",
-                &a.name,
-                None,
-                json!({"artifact_id":a.id}),
+                crate::CardEvent {
+                    kind: "attachment.added",
+                    actor: "user",
+                    message: &a.name,
+                    terminal_id: None,
+                    data: json!({"artifact_id":a.id}),
+                },
                 self.now_ms(),
             )?;
             Ok(serde_json::to_value(a)?)
@@ -74,7 +76,7 @@ impl AppServer {
             p["execution"].is_null(),
             "Archiving requires an explicit user decision"
         );
-        let _gate = self.terminal_gate.lock().unwrap();
+        let _gate = self.gates.terminal.lock().unwrap();
         let card_id = strp(p, "card_id")?;
         self.mutate("card.archive.mark", p, |db| {
             let mut c: Card = db.get(card_id)?;
@@ -86,11 +88,13 @@ impl AppServer {
                 log(
                     db,
                     &c,
-                    "card.archived",
-                    "user",
-                    "Card archived",
-                    None,
-                    json!({}),
+                    crate::CardEvent {
+                        kind: "card.archived",
+                        actor: "user",
+                        message: "Card archived",
+                        terminal_id: None,
+                        data: json!({}),
+                    },
                     now_ms,
                 )?;
                 db.save(&c)?;
@@ -249,7 +253,7 @@ impl AppServer {
                 &self.home,
                 &card,
                 old,
-                self.fs_durability,
+                self.platform.fs_durability,
             )?;
         }
         let result = canban_context::pack_at_with_durability(
@@ -258,7 +262,7 @@ impl AppServer {
             &filtered,
             &card_events,
             self.now_ms(),
-            self.fs_durability,
+            self.platform.fs_durability,
         );
         match result {
             Ok(path) => {
@@ -333,11 +337,13 @@ impl AppServer {
                     log(
                         db,
                         &db.get::<Card>(card_id)?,
-                        "execution.archived",
-                        "system",
-                        "Closed Card Agent after saving its terminal history",
-                        Some(entry.id.clone()),
-                        json!({"run_number":run_number}),
+                        crate::CardEvent {
+                            kind: "execution.archived",
+                            actor: "system",
+                            message: "Closed Card Agent after saving its terminal history",
+                            terminal_id: Some(entry.id.as_str()),
+                            data: json!({"run_number":run_number}),
+                        },
                         now_ms,
                     )?;
                 }
@@ -410,7 +416,7 @@ impl AppServer {
                 &self.home,
                 &c,
                 path,
-                self.fs_durability,
+                self.platform.fs_durability,
             )?;
         }
         self.mutate("card.restore", p, |db| {
@@ -424,11 +430,13 @@ impl AppServer {
             log(
                 db,
                 &c,
-                "card.restored",
-                "user",
-                "Card restored; no execution automatically scheduled",
-                None,
-                json!({}),
+                crate::CardEvent {
+                    kind: "card.restored",
+                    actor: "user",
+                    message: "Card restored; no execution automatically scheduled",
+                    terminal_id: None,
+                    data: json!({}),
+                },
                 self.now_ms(),
             )?;
             Ok(serde_json::to_value(c)?)
@@ -532,7 +540,11 @@ impl AppServer {
             }
         };
         let path = dir.join(format!("output-{}.txt", self.next_id()));
-        canban_context::atomic_with_durability(&path, text.as_bytes(), self.fs_durability)?;
+        canban_context::atomic_with_durability(
+            &path,
+            text.as_bytes(),
+            self.platform.fs_durability,
+        )?;
         let relative = canban_context::relative(&self.home, &path)?;
         self.store.lock().unwrap().write(|db| {
             let mut current: TerminalEntry = db.get(&entry.id)?;
@@ -628,8 +640,10 @@ impl AppServer {
                 None
             };
             let actor = if is_agent {
-                let default_runtime =
-                    crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref());
+                let default_runtime = crate::bots::resolve_default_acp_agent(
+                    &config,
+                    self.platform.exec_runner.as_ref(),
+                );
                 let pid = active_entry
                     .as_ref()
                     .and_then(|t| t.agent.as_ref())
@@ -714,15 +728,17 @@ impl AppServer {
             log(
                 db,
                 &c,
-                "card.resolved",
-                &actor,
-                &event_msg,
-                active_entry.as_ref().map(|t| t.id.clone()),
-                json!({
-                    "kind": kind,
-                    "reason": reason,
-                    "resolved_at": resolved_at,
-                }),
+                crate::CardEvent {
+                    kind: "card.resolved",
+                    actor: &actor,
+                    message: &event_msg,
+                    terminal_id: active_entry.as_ref().map(|t| t.id.as_str()),
+                    data: json!({
+                        "kind": kind,
+                        "reason": reason,
+                        "resolved_at": resolved_at,
+                    }),
+                },
                 resolved_at,
             )?;
             Ok(serde_json::to_value(c)?)
@@ -761,11 +777,13 @@ impl AppServer {
             log(
                 db,
                 &c,
-                "card.reopened",
-                "user",
-                "Card reopened",
-                None,
-                json!({}),
+                crate::CardEvent {
+                    kind: "card.reopened",
+                    actor: "user",
+                    message: "Card reopened",
+                    terminal_id: None,
+                    data: json!({}),
+                },
                 self.now_ms(),
             )?;
             Ok(serde_json::to_value(c)?)

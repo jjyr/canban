@@ -10,7 +10,8 @@ pub(crate) struct Jobs {
 }
 impl AppServer {
     pub(super) fn github_sync_gate(&self, id: &str) -> Arc<Mutex<()>> {
-        self.github_jobs
+        self.github_state
+            .jobs
             .lock()
             .unwrap()
             .gates
@@ -28,7 +29,7 @@ impl AppServer {
         if source.paused && !manual {
             return Ok(());
         }
-        let mut jobs = self.github_jobs.lock().unwrap();
+        let mut jobs = self.github_state.jobs.lock().unwrap();
         if jobs.status.get(&project.id).is_some_and(|s| {
             s.generation == source.generation
                 && matches!(
@@ -50,12 +51,12 @@ impl AppServer {
             },
         );
         drop(jobs);
-        self.github_job_notify.notify_one();
+        self.github_state.job_notify.notify_one();
         self.emit("github", None);
         Ok(())
     }
     pub(super) fn github_phase(&self, project: &Project, phase: &str) {
-        let mut jobs = self.github_jobs.lock().unwrap();
+        let mut jobs = self.github_state.jobs.lock().unwrap();
         if let Some(s) = jobs.status.get_mut(&project.id)
             && project
                 .github
@@ -71,7 +72,7 @@ impl AppServer {
         for _ in 0..2 {
             self.spawn_bg(github_worker_loop(
                 Arc::downgrade(self),
-                self.github_job_notify.clone(),
+                self.github_state.job_notify.clone(),
                 self.stop_receiver(),
             ));
         }
@@ -85,14 +86,14 @@ async fn github_worker_loop(
 ) {
     while !*stop_rx.borrow() {
         let step_weak = weak.clone();
-        let inline = weak.upgrade().is_some_and(|s| s.inline_workers);
+        let inline = weak.upgrade().is_some_and(|s| s.platform.inline_workers);
         let work = move || {
             let server = step_weak.upgrade()?;
             if server.stopped() {
                 return None;
             }
             let job = {
-                let mut jobs = server.github_jobs.lock().unwrap();
+                let mut jobs = server.github_state.jobs.lock().unwrap();
                 let index = jobs
                     .pending
                     .iter()
@@ -108,7 +109,7 @@ async fn github_worker_loop(
                         .iter()
                         .any(|(id, _, _)| !jobs.running.contains(id))
                 {
-                    server.github_job_notify.notify_one();
+                    server.github_state.job_notify.notify_one();
                 }
                 claimed
             };
@@ -135,7 +136,7 @@ async fn github_worker_loop(
                 .filter(|c| c.project_id == pid && !before.iter().any(|b| b.id == c.id))
                 .collect();
             let has_more = {
-                let mut jobs = server.github_jobs.lock().unwrap();
+                let mut jobs = server.github_state.jobs.lock().unwrap();
                 jobs.running.remove(&pid);
                 if let Some(s) = jobs.status.get_mut(&pid)
                     && s.generation == generation
@@ -153,7 +154,7 @@ async fn github_worker_loop(
                     .any(|(id, _, _)| !jobs.running.contains(id))
             };
             if has_more {
-                server.github_job_notify.notify_one();
+                server.github_state.job_notify.notify_one();
             }
             server.emit("github", None);
             Some(has_more)

@@ -73,7 +73,7 @@ impl AppServer {
             }
             "github.reference.add" | "github.reference.remove" => self.github_reference(method, p),
             "github.cli.status" => {
-                if self.github_transport.is_some() {
+                if self.platform.github_transport.is_some() {
                     return Some(Ok(json!({
                         "state": "missing",
                         "installed": false,
@@ -81,8 +81,8 @@ impl AppServer {
                         "message": "GitHub CLI is disabled when a custom GitHub transport is configured",
                     })));
                 }
-                let had_identity = self.github_cli.identity().is_some();
-                match self.github_cli.identify() {
+                let had_identity = self.github_state.cli.identity().is_some();
+                match self.github_state.cli.identify() {
                     Ok(u) => {
                         let has_unlinked = self
                             .store
@@ -100,7 +100,7 @@ impl AppServer {
                             "state": "connected",
                             "installed": true,
                             "login": u.login,
-                            "account_matches": self.github.status().login.is_none_or(|login| login.eq_ignore_ascii_case(&u.login))
+                            "account_matches": self.github_state.auth.status().login.is_none_or(|login| login.eq_ignore_ascii_case(&u.login))
                         }))
                     }
                     Err(e) => {
@@ -108,7 +108,7 @@ impl AppServer {
                         Ok(json!({
                             "state": if installed { "signed_out" } else { "missing" },
                             "installed": installed,
-                            "last_login": self.github_cli.login(),
+                            "last_login": self.github_state.cli.login(),
                             "message": format!("{e:#}"),
                         }))
                     }
@@ -116,7 +116,7 @@ impl AppServer {
             }
             "github.cli.login" => (|| {
                 ensure!(
-                    self.github_transport.is_none(),
+                    self.platform.github_transport.is_none(),
                     "GitHub CLI login is disabled when a custom GitHub transport is configured"
                 );
                 ensure!(
@@ -131,12 +131,12 @@ impl AppServer {
                     "request_key": p["request_key"],
                 }))
             })(),
-            "github.cache.status" => {
-                Ok(json!({"bytes":self.github.cache.bytes()+self.github_cli.cache.bytes()}))
-            }
+            "github.cache.status" => Ok(
+                json!({"bytes":self.github_state.auth.cache.bytes()+self.github_state.cli.cache.bytes()}),
+            ),
             "github.cache.clear" => (|| {
-                self.github.cache.clear()?;
-                self.github_cli.clear()?;
+                self.github_state.auth.cache.clear()?;
+                self.github_state.cli.clear()?;
                 let legacy = self.home.join("cache/github/legacy");
                 if legacy.exists() {
                     std::fs::remove_dir_all(legacy)?;
@@ -158,8 +158,8 @@ impl AppServer {
         refresh: bool,
         notification: bool,
     ) -> Result<Response> {
-        let generation = self.github.generation();
-        let result = if self.github_transport.is_some() {
+        let generation = self.github_state.auth.generation();
+        let result = if self.platform.github_transport.is_some() {
             // Fail closed to the injected HttpTransport (e.g. DST fake GitHub) — never spawn `gh`.
             let client = self.github_client()?;
             if refresh {
@@ -168,17 +168,18 @@ impl AppServer {
                 client.response(path)
             }
         } else if notification {
-            let value = self.github_cli.response(path, refresh)?;
-            if let Some(login) = self.github.status().login {
+            let value = self.github_state.cli.response(path, refresh)?;
+            if let Some(login) = self.github_state.auth.status().login {
                 ensure!(
-                    self.github_cli
+                    self.github_state
+                        .cli
                         .login()
                         .is_some_and(|l| l.eq_ignore_ascii_case(&login)),
                     "GitHub App and gh use different accounts; align the accounts before reading notifications"
                 );
             }
             Ok(value)
-        } else if self.github.status().state == "connected" {
+        } else if self.github_state.auth.status().state == "connected" {
             let client = self.github_client()?;
             if refresh {
                 client.refreshing().response(path)
@@ -186,10 +187,10 @@ impl AppServer {
                 client.response(path)
             }
         } else {
-            self.github_cli.response(path, refresh)
+            self.github_state.cli.response(path, refresh)
         };
         ensure!(
-            self.github.generation() == generation,
+            self.github_state.auth.generation() == generation,
             "GitHub account changed; discarded stale response"
         );
         if let Ok(response) = &result {
@@ -213,14 +214,19 @@ impl AppServer {
             )
         } else {
             ensure!(matches!(kind, "issues" | "prs"), "Invalid GitHub list");
-            let login = if self.github_transport.is_some() {
-                self.github.status().login.unwrap_or_else(|| "sim".into())
-            } else {
-                self.github
+            let login = if self.platform.github_transport.is_some() {
+                self.github_state
+                    .auth
                     .status()
                     .login
-                    .or_else(|| self.github_cli.login())
-                    .or_else(|| self.github_cli.identify().ok().map(|u| u.login))
+                    .unwrap_or_else(|| "sim".into())
+            } else {
+                self.github_state
+                    .auth
+                    .status()
+                    .login
+                    .or_else(|| self.github_state.cli.login())
+                    .or_else(|| self.github_state.cli.identify().ok().map(|u| u.login))
                     .context("Sign in on the GitHub page or run gh auth login")?
             };
             let mut query = format!("is:{}", if kind == "prs" { "pr" } else { "issue" });
@@ -253,7 +259,7 @@ impl AppServer {
         };
         let response = self.github_read(&path, refresh, kind == "notifications")?;
         if kind == "notifications" {
-            let needs_baseline = self.github_notif_pr_updated.lock().unwrap().is_none();
+            let needs_baseline = self.github_state.notif_pr_updated.lock().unwrap().is_none();
             if needs_baseline
                 || (p["_background"] == true && !response.cached && !response.not_modified)
             {
@@ -340,9 +346,10 @@ impl AppServer {
                 .as_ref()
                 .and_then(|c| c.cached_response(&versioned))
                 .or_else(|| {
-                    self.github_transport
+                    self.platform
+                        .github_transport
                         .is_none()
-                        .then(|| self.github_cli.cached(&versioned))
+                        .then(|| self.github_state.cli.cached(&versioned))
                         .flatten()
                 });
             if !refresh && let Some(cached) = cached {
@@ -356,8 +363,8 @@ impl AppServer {
                 );
                 if let Some(c) = cache_client {
                     c.seed_response(&versioned, &value)
-                } else if self.github_transport.is_none() {
-                    self.github_cli.seed(&versioned, &value)
+                } else if self.platform.github_transport.is_none() {
+                    self.github_state.cli.seed(&versioned, &value)
                 }
                 value
             }
@@ -391,11 +398,13 @@ impl AppServer {
             log(
                 db,
                 &c,
-                "github.reference",
-                "user",
-                "Updated GitHub reference",
-                None,
-                json!({"reference":r}),
+                crate::CardEvent {
+                    kind: "github.reference",
+                    actor: "user",
+                    message: "Updated GitHub reference",
+                    terminal_id: None,
+                    data: json!({"reference":r}),
+                },
                 self.now_ms(),
             )?;
             Ok(serde_json::to_value(c)?)
@@ -421,7 +430,7 @@ impl AppServer {
             source.repository.eq_ignore_ascii_case(&r.repository),
             "Choose a Project connected to this repository"
         );
-        let generation = self.github.generation();
+        let generation = self.github_state.auth.generation();
         let client = self.github_client()?.refreshing();
         ensure!(
             client.repo(&r.repository)?.id == source.repository_id,
@@ -434,7 +443,7 @@ impl AppServer {
         );
         self.mutate("github.item.add", p, |db| {
             ensure!(
-                self.github.generation() == generation,
+                self.github_state.auth.generation() == generation,
                 "GitHub account changed; add again"
             );
             let current: Project = db.get(&project.id)?;
@@ -468,7 +477,7 @@ impl AppServer {
             return Ok(());
         }
         let client = self.github_client()?.refreshing();
-        let generation = self.github.generation();
+        let generation = self.github_state.auth.generation();
         let cards = self.store.lock().unwrap().db().list::<Card>()?;
         let login = self.active_github_login().unwrap_or_default();
         let sync = integration::pull_requests::fetch(&client, project, &cards, &login)?;
@@ -526,34 +535,8 @@ impl AppServer {
         &self,
         timeout: Duration,
     ) -> Result<GithubActionGateGuard<'_>> {
-        let timeout_ms = if timeout.is_zero() {
-            0
-        } else {
-            u64::try_from(timeout.as_millis())
-                .unwrap_or(u64::MAX)
-                .max(1)
-        };
-        let deadline_ms = self.now_ms().saturating_add(timeout_ms);
-        let mut busy = self.github_action_gate.0.lock().unwrap();
-        while *busy {
-            let remaining_ms = deadline_ms.saturating_sub(self.now_ms());
-            if remaining_ms == 0 {
-                bail!("Another GitHub action is pending (timed out waiting for lock)");
-            }
-            let (next_busy, wait_res) = self
-                .github_action_gate
-                .1
-                .wait_timeout(busy, Duration::from_millis(remaining_ms))
-                .unwrap();
-            busy = next_busy;
-            if wait_res.timed_out() && *busy {
-                bail!("Another GitHub action is pending (timed out waiting for lock)");
-            }
-        }
-        *busy = true;
-        Ok(GithubActionGateGuard {
-            gate: &self.github_action_gate,
-        })
+        self.github_state
+            .acquire_action_gate(self.platform.clock.as_ref(), timeout)
     }
 
     pub(super) fn github_review_publish(&self, p: &Value) -> Result<Value> {
@@ -948,19 +931,20 @@ impl AppServer {
             "Invalid notification ID"
         );
         ensure!(
-            self.github_transport.is_none(),
+            self.platform.github_transport.is_none(),
             "GitHub notification CLI actions are disabled when a custom GitHub transport is configured"
         );
-        let user = self.github_cli.identify()?;
+        let user = self.github_state.cli.identify()?;
         ensure!(
-            self.github
+            self.github_state
+                .auth
                 .status()
                 .login
                 .is_none_or(|l| l.eq_ignore_ascii_case(&user.login)),
             "GitHub App and gh use different accounts"
         );
         self.mutate(method,p,|_|Ok(json!({"state":"unknown","message":"Notification action recorded; refresh before retrying","request_key":key})))?;
-        let result = match self.github_cli.mutate(
+        let result = match self.github_state.cli.mutate(
             if method.ends_with("done") {
                 "DELETE"
             } else {
@@ -979,7 +963,8 @@ impl AppServer {
             Ok(())
         })?;
         if result["state"] == "published" {
-            self.github_cli
+            self.github_state
+                .cli
                 .notification_changed(thread, method.ends_with("done"))?;
             self.trigger_github_sync();
         }
@@ -997,7 +982,7 @@ impl AppServer {
         object.remove("refresh");
         object.insert("_operation".into(), json!(operation));
         object.insert("_used_at".into(), json!(self.now_ms()));
-        let mut warm = self.github_queries.lock().unwrap();
+        let mut warm = self.github_state.queries.lock().unwrap();
         warm.insert(key.into(), query);
         while warm.len() > 12 {
             if let Some(k) = warm
@@ -1012,7 +997,7 @@ impl AppServer {
         let _ = canban_context::atomic_with_durability(
             &path,
             &serde_json::to_vec(&*warm).unwrap_or_default(),
-            self.fs_durability,
+            self.platform.fs_durability,
         );
         #[cfg(unix)]
         {
@@ -1026,7 +1011,7 @@ impl AppServer {
         };
         let mut changed_prs: Vec<(String, u64)> = Vec::new();
         {
-            let mut slot = self.github_notif_pr_updated.lock().unwrap();
+            let mut slot = self.github_state.notif_pr_updated.lock().unwrap();
             let is_baseline = slot.is_none();
             let seen = slot.get_or_insert_with(std::collections::BTreeMap::new);
             for item in items {
@@ -1116,15 +1101,16 @@ impl AppServer {
             return;
         }
         let mut queries: Vec<_> = self
-            .github_queries
+            .github_state
+            .queries
             .lock()
             .unwrap()
             .values()
             .cloned()
             .collect();
         if queries.is_empty()
-            && self.github_transport.is_none()
-            && self.github_cli.login().is_some()
+            && self.platform.github_transport.is_none()
+            && self.github_state.cli.login().is_some()
         {
             queries.push(json!({"kind":"notifications","state":"inbox","relation":"all","page":1}));
         }

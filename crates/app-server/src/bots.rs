@@ -201,7 +201,7 @@ pub(crate) fn ensure_main_bot_in_tx(
 impl AppServer {
     pub(crate) fn default_acp_agent(&self) -> String {
         let cfg = self.config();
-        resolve_default_acp_agent(&cfg, self.exec_runner.as_ref())
+        resolve_default_acp_agent(&cfg, self.platform.exec_runner.as_ref())
     }
 
     pub(super) fn bot_list_rpc(&self, p: Value) -> Result<Value> {
@@ -741,7 +741,7 @@ impl AppServer {
             "is_primary": true,
             "retired": true,
             "force": force,
-            "server_id": self.identity,
+            "server_id": self.transport.identity,
         }))
     }
 
@@ -766,7 +766,7 @@ impl AppServer {
         canban_context::atomic_with_durability(
             &path,
             &serde_json::to_vec_pretty(&raw)?,
-            self.fs_durability,
+            self.platform.fs_durability,
         )?;
         active.default_acp_agent = Some(next_agent.clone());
         if sync_default_agent {
@@ -1029,7 +1029,7 @@ impl AppServer {
         let _ = self.acp_agent_capabilities();
         self.clear_runtime_probe_throttle();
         self.clear_model_probe_caches();
-        if self.exec_runner.is_system() {
+        if self.platform.exec_runner.is_system() {
             let _ = tokio::task::spawn_blocking(|| {
                 canban_pty::refresh_local_shell_path_if_stale(std::time::Duration::ZERO);
             })
@@ -1037,14 +1037,14 @@ impl AppServer {
         }
 
         let allow_system_fs =
-            self.exec_runner.is_system() && !self.acp_runtime.is_custom_transport();
+            self.platform.exec_runner.is_system() && !self.acp_runtime.is_custom_transport();
         let probe_one = |kind: canban_runtimes::AcpBackendKind| async move {
             let empty_env = std::collections::BTreeMap::new();
             let bin = canban_runtimes::acp_binary_for_backend(kind);
             let found_path = canban_runtimes::find_local_executable_with_runner(
                 bin,
                 &empty_env,
-                self.exec_runner.as_ref(),
+                self.platform.exec_runner.as_ref(),
             )?;
             let prog = found_path.to_string_lossy().into_owned();
             let res = self.probe_acp_runtime_now(kind, Some(prog)).await;
@@ -1151,7 +1151,7 @@ impl AppServer {
         let cached_caps = self.acp_agent_capabilities();
         let catalog = canban_runtimes::builtin_catalog();
         let allow_system_fs =
-            self.exec_runner.is_system() && !self.acp_runtime.is_custom_transport();
+            self.platform.exec_runner.is_system() && !self.acp_runtime.is_custom_transport();
         let specs = [
             (canban_runtimes::AcpBackendKind::Agy, "Antigravity (agy)"),
             (canban_runtimes::AcpBackendKind::Codex, "Codex (codex)"),
@@ -1165,7 +1165,7 @@ impl AppServer {
                 let found_path = canban_runtimes::find_local_executable_with_runner(
                     bin,
                     &empty_env,
-                    self.exec_runner.as_ref(),
+                    self.platform.exec_runner.as_ref(),
                 );
                 let installed = found_path.is_some();
                 let mut caps = cached_caps.get(id).cloned();

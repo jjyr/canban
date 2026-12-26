@@ -2422,16 +2422,13 @@ steps:
             //     skips explicitly disabled ones, and logs zero `@` prefixes on runtime IDs.
             {
                 let capture = |out: std::rc::Rc<std::cell::RefCell<(Option<String>, bool)>>| {
-                    move |_db: canban_storage::Db<'_>,
-                          cfg: &canban_types::Config,
-                          card: &mut Card,
-                          project: &canban_types::Project,
-                          stage: &canban_types::Stage,
-                          _trigger: canban_types::ExecutionTrigger,
-                          _explicit: Option<&str>,
-                          _context: Option<String>,
-                          now_ms: u64|
+                    move |card: &mut Card,
+                          dispatch: canban_workflow_engine::runtime::EnqueueDispatch<'_>|
                           -> Result<Option<canban_types::TerminalEntry>> {
+                        let cfg = dispatch.config;
+                        let project = dispatch.project;
+                        let stage = dispatch.stage;
+                        let now_ms = dispatch.now_ms;
                         let saw_in_cfg = stage
                             .profile
                             .as_deref()
@@ -2536,17 +2533,18 @@ steps:
                         "created_at": 1_000,
                         "updated_at": 1_000,
                     }))?;
-                    let ok = canban_workflow_engine::runtime::rework_conflict_at(
-                        db,
-                        &cfg_absent,
-                        &mut card_a,
-                        &mut run_a,
-                        "main",
-                        "abc123",
-                        &["src/lib.rs".into()],
-                        capture(std::rc::Rc::clone(&out_absent)),
-                        1_000,
-                    )?;
+                    let ok = canban_workflow_engine::runtime::WorkflowTx::at(db, 1_000)
+                        .rework_conflict(
+                            &cfg_absent,
+                            &mut card_a,
+                            &mut run_a,
+                            &canban_workflow_engine::runtime::MergeConflict {
+                                target_branch: "main",
+                                target_head: "abc123",
+                                files: &["src/lib.rs".into()],
+                            },
+                            capture(std::rc::Rc::clone(&out_absent)),
+                        )?;
                     ensure!(
                         ok,
                         "rework_conflict_at must succeed for default_acp_agent absent from runtimes"
@@ -2606,17 +2604,18 @@ steps:
                         "created_at": 2_000,
                         "updated_at": 2_000,
                     }))?;
-                    let ok = canban_workflow_engine::runtime::rework_conflict_at(
-                        db,
-                        &cfg_absent,
-                        &mut card_b,
-                        &mut run_b,
-                        "main",
-                        "def456",
-                        &["src/main.rs".into()],
-                        capture(std::rc::Rc::clone(&out_disabled)),
-                        2_000,
-                    )?;
+                    let ok = canban_workflow_engine::runtime::WorkflowTx::at(db, 2_000)
+                        .rework_conflict(
+                            &cfg_absent,
+                            &mut card_b,
+                            &mut run_b,
+                            &canban_workflow_engine::runtime::MergeConflict {
+                                target_branch: "main",
+                                target_head: "def456",
+                                files: &["src/main.rs".into()],
+                            },
+                            capture(std::rc::Rc::clone(&out_disabled)),
+                        )?;
                     ensure!(
                         ok,
                         "rework_conflict_at must fall back when default_acp_agent is disabled"

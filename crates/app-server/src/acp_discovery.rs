@@ -495,7 +495,7 @@ impl AppServer {
             if !self.acp_runtime.is_custom_transport() {
                 self.acp_runtime
                     .discovery
-                    .persist_capabilities(&self.home, self.fs_durability);
+                    .persist_capabilities(&self.home, self.platform.fs_durability);
             }
             self.emit("acp_runtimes", None);
         }
@@ -956,7 +956,7 @@ impl AppServer {
         ) {
             return;
         }
-        let Some(handle) = self.runtime_handle.lock().unwrap().clone() else {
+        let Some(handle) = self.workers.runtime_handle.lock().unwrap().clone() else {
             return;
         };
         let Some(server) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {

@@ -501,7 +501,7 @@ impl AcpSessionPump {
                 break;
             }
             if *stop_rx.borrow() {
-                if !self.server.sim_abrupt_crash.load(Ordering::SeqCst) {
+                if !self.server.sim.sim_abrupt_crash.load(Ordering::SeqCst) {
                     self.handle_pump_server_stop();
                 }
                 break;
@@ -513,7 +513,7 @@ impl AcpSessionPump {
                 }
                 res = stop_rx.changed() => {
                     if res.is_err() || *stop_rx.borrow() {
-                        if !self.server.sim_abrupt_crash.load(Ordering::SeqCst) {
+                        if !self.server.sim.sim_abrupt_crash.load(Ordering::SeqCst) {
                             self.handle_pump_server_stop();
                         }
                         break;
@@ -605,7 +605,7 @@ impl AcpSessionPump {
                                 }
                                 res = stop_rx.changed() => {
                                     if res.is_err() || *stop_rx.borrow() {
-                                        if !self.server.sim_abrupt_crash.load(Ordering::SeqCst) {
+                                        if !self.server.sim.sim_abrupt_crash.load(Ordering::SeqCst) {
                                             self.handle_pump_server_stop();
                                         }
                                         break;

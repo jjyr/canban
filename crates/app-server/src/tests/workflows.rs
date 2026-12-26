@@ -169,7 +169,7 @@ fn complete_remote_collection_detects_removal_without_persisting_bodies() {
             )
         })
         .unwrap();
-    app.github.cache.clear().unwrap();
+    app.github_state.auth.cache.clear().unwrap();
     app.store
         .lock()
         .unwrap()

@@ -314,14 +314,14 @@ impl AppServer {
             if let Some(card)=&source.card && !n.card_ids.contains(card){n.card_ids.push(card.clone());}
             db.save(&n)?;revision(db,&n,now_ms)?;
             let kind=if old.is_none(){"note.created"}else if old.as_ref().is_some_and(|o|o.title!=n.title){"note.renamed"}else{"note.updated"};
-            emit(db,&n,kind,format!("{} {}",if old.is_none(){"Created"}else if kind=="note.renamed"{"Renamed"}else{"Updated"},n.title),&source,json!({"previous_revision":old.as_ref().map(|o|o.revision),"links":n.links}),now_ms,self.id_gen.as_ref())?;
+            emit(db,&n,kind,format!("{} {}",if old.is_none(){"Created"}else if kind=="note.renamed"{"Renamed"}else{"Updated"},n.title),&source,json!({"previous_revision":old.as_ref().map(|o|o.revision),"links":n.links}),now_ms,self.platform.id_gen.as_ref())?;
             let previous=old.as_ref().map(|o|o.links.clone()).unwrap_or_default();
             for target in previous.iter().chain(&n.links).collect::<BTreeSet<_>>() {
                 let before=previous.contains(target);let after=n.links.contains(target);
                 if before==after {continue}
-                if let Ok(other)=db.get::<Note>(target) {emit(db,&other,if after{"note.referenced"}else{"note.unreferenced"},format!("{} {}",if after{"Referenced by"}else{"Reference removed from"},n.title),&source,json!({"source_note_id":n.id}),now_ms,self.id_gen.as_ref())?;}
+                if let Ok(other)=db.get::<Note>(target) {emit(db,&other,if after{"note.referenced"}else{"note.unreferenced"},format!("{} {}",if after{"Referenced by"}else{"Reference removed from"},n.title),&source,json!({"source_note_id":n.id}),now_ms,self.platform.id_gen.as_ref())?;}
             }
-            if let Some(card)=&source.card {let card:Card=db.get(card)?;log(db,&card,kind,&source.actor,&format!("Updated Note · {}",n.title),source.terminal_id.clone(),json!({"note_id":n.id,"revision":n.revision}),now_ms)?;}
+            if let Some(card)=&source.card {let card:Card=db.get(card)?;log(db, &card, crate::CardEvent { kind, actor: &source.actor, message: &format!("Updated Note · {}",n.title), terminal_id: source.terminal_id.as_deref(), data: json!({"note_id":n.id,"revision":n.revision}) }, now_ms)?;}
             Ok(serde_json::to_value(n)?)
         })
     }

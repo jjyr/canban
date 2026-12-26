@@ -407,7 +407,7 @@ impl AppServer {
         secret: &str,
         now_ms: u64,
     ) -> Result<String> {
-        let fs_sync = self.fs_durability == canban_context::FsDurability::Full;
+        let fs_sync = self.platform.fs_durability == canban_context::FsDurability::Full;
         let vault_id_gen = self.vault_id_gen();
         vault::put_with_sync_and_id_gen(
             conn,
@@ -496,7 +496,8 @@ impl AppServer {
         };
         validate_platform_credentials(platform, creds)?;
         let transport = self
-            .channel_transport_factory
+            .channels
+            .transport_factory
             .build("verify", platform, creds, None, None)?;
         let identity = transport.get_me()?;
         Ok(json!({
@@ -552,7 +553,8 @@ impl AppServer {
         // Optional non-mutating getMe probe before persisting to populate identity/status.
         let (bot_user_id, bot_username, status, last_error) = if should_verify {
             match self
-                .channel_transport_factory
+                .channels
+                .transport_factory
                 .build(&account_id, platform, creds, None, None)
                 .and_then(|t| t.get_me())
             {
@@ -571,7 +573,7 @@ impl AppServer {
             (None, None, ChannelAccountStatus::Disconnected, None)
         };
 
-        let fs_sync = self.fs_durability == canban_context::FsDurability::Full;
+        let fs_sync = self.platform.fs_durability == canban_context::FsDurability::Full;
         let vault_id_gen = self.vault_id_gen();
         let _ = vault::load_or_create_master_key_with_sync_and_id_gen(
             &self.home,
@@ -637,7 +639,7 @@ impl AppServer {
         })?;
         self.emit("chat", None);
         self.emit("application", None);
-        self.channel_poll_notify.notify_one();
+        self.channels.poll_notify.notify_one();
         Ok(result)
     }
 
@@ -656,7 +658,7 @@ impl AppServer {
         let now_ms = self.now_ms();
 
         if new_token.is_some() || new_app_token.is_some() || new_app_secret.is_some() {
-            let fs_sync = self.fs_durability == canban_context::FsDurability::Full;
+            let fs_sync = self.platform.fs_durability == canban_context::FsDurability::Full;
             let vault_id_gen = self.vault_id_gen();
             let _ = vault::load_or_create_master_key_with_sync_and_id_gen(
                 &self.home,
@@ -741,7 +743,7 @@ impl AppServer {
         self.invalidate_cached_channel_transport(&account_id);
         self.emit("chat", None);
         self.emit("application", None);
-        self.channel_poll_notify.notify_one();
+        self.channels.poll_notify.notify_one();
         Ok(result)
     }
 
@@ -792,7 +794,8 @@ impl AppServer {
         })?;
 
         let probe: Result<ChannelBotIdentity> = self
-            .channel_transport_factory
+            .channels
+            .transport_factory
             .build(
                 &account.id,
                 account.platform,
@@ -1154,7 +1157,8 @@ impl AppServer {
     }
 
     fn invalidate_cached_channel_transport(&self, account_id: &str) {
-        self.channel_runtime
+        self.channels
+            .runtime
             .lock()
             .unwrap()
             .cached_transports
@@ -1168,7 +1172,7 @@ impl AppServer {
     ) -> Result<Arc<dyn ChannelTransport>> {
         let fingerprint = account_transport_fingerprint(account);
         {
-            let rt = self.channel_runtime.lock().unwrap();
+            let rt = self.channels.runtime.lock().unwrap();
             if let Some(entry) = rt.cached_transports.get(&account.id)
                 && entry.platform == account.platform
                 && entry.fingerprint == fingerprint
@@ -1176,14 +1180,15 @@ impl AppServer {
                 return Ok(Arc::clone(&entry.transport));
             }
         }
-        let transport = self.channel_transport_factory.build(
+        let transport = self.channels.transport_factory.build(
             &account.id,
             account.platform,
             creds,
             account.bot_user_id.as_deref(),
             account.bot_username.as_deref(),
         )?;
-        self.channel_runtime
+        self.channels
+            .runtime
             .lock()
             .unwrap()
             .cached_transports
@@ -1627,7 +1632,7 @@ impl AppServer {
             } => {
                 self.emit("chat", None);
                 let should_send = {
-                    let mut rt = self.channel_runtime.lock().unwrap();
+                    let mut rt = self.channels.runtime.lock().unwrap();
                     let key = (account_id, peer_user_id);
                     let last = rt.pairing_reply_sent_at.get(&key).copied();
                     if last
@@ -1720,7 +1725,7 @@ impl AppServer {
     }
 
     pub(crate) fn clear_pending_channel_reply_target(&self, msg_id: &str) {
-        if let Ok(mut rt) = self.channel_runtime.lock() {
+        if let Ok(mut rt) = self.channels.runtime.lock() {
             rt.pending_reply_targets.remove(msg_id);
         }
         let key = format!("{CHANNEL_PENDING_REPLY_PREFIX}{msg_id}");
@@ -1744,14 +1749,15 @@ impl AppServer {
         new_msg_id: &str,
     ) {
         let target = {
-            let rt = self.channel_runtime.lock().unwrap();
+            let rt = self.channels.runtime.lock().unwrap();
             rt.pending_reply_targets.get(&old_msg.id).cloned()
         }
         .or_else(|| self.load_persisted_pending_channel_reply_target(&old_msg.id));
 
         if let Some(target) = target {
             self.persist_pending_channel_reply_target(new_msg_id, &target);
-            self.channel_runtime
+            self.channels
+                .runtime
                 .lock()
                 .unwrap()
                 .pending_reply_targets
@@ -1788,7 +1794,7 @@ impl AppServer {
 
     fn is_channel_delivery_acked(&self, msg_id: &str) -> bool {
         {
-            let rt = self.channel_runtime.lock().unwrap();
+            let rt = self.channels.runtime.lock().unwrap();
             if rt.acked_deliveries.contains(msg_id) {
                 return true;
             }
@@ -1803,7 +1809,8 @@ impl AppServer {
                 .is_ok()
         };
         if persisted {
-            self.channel_runtime
+            self.channels
+                .runtime
                 .lock()
                 .unwrap()
                 .record_acked_delivery(msg_id.to_owned());
@@ -1849,7 +1856,8 @@ impl AppServer {
                 Ok(())
             });
         }
-        self.channel_runtime
+        self.channels
+            .runtime
             .lock()
             .unwrap()
             .record_acked_delivery(msg_id.to_owned());
@@ -1962,7 +1970,7 @@ impl AppServer {
         }
 
         let target = {
-            let mut rt = self.channel_runtime.lock().unwrap();
+            let mut rt = self.channels.runtime.lock().unwrap();
             rt.pending_reply_targets.remove(&msg.id)
         }
         .or_else(|| self.load_persisted_pending_channel_reply_target(&msg.id))
@@ -2063,11 +2071,11 @@ impl AppServer {
 
     /// Spawns the production background channel polling loop (not used when `inline_workers` is true).
     pub(crate) fn start_channel_poller(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
-        if self.inline_workers {
+        if self.platform.inline_workers {
             return;
         }
         let weak = Arc::downgrade(self);
-        let notify = self.channel_poll_notify.clone();
+        let notify = self.channels.poll_notify.clone();
         let mut stop_rx = self.stop_receiver();
         handle.spawn(async move {
             loop {
@@ -2095,7 +2103,7 @@ impl AppServer {
                     }
                     continue;
                 }
-                let poll_res = if server.inline_workers {
+                let poll_res = if server.platform.inline_workers {
                     let res = server.poll_channels_with_timeout(20);
                     tokio::task::yield_now().await;
                     Ok(res)

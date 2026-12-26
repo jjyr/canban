@@ -137,104 +137,32 @@ pub struct AppServer {
     updates_disabled: bool,
     _service_lock: std::fs::File,
     self_weak: OnceLock<std::sync::Weak<Self>>,
-    clock: Arc<dyn canban_types::Clock>,
-    id_gen: Arc<dyn canban_types::IdGen>,
-    pty_backend: Arc<dyn canban_pty::PtyBackend>,
-    pty_backend_injected: bool,
-    github_transport: Option<Arc<dyn canban_github::HttpTransport>>,
-    inline_workers: bool,
-    exec_runner: Arc<dyn canban_exec::CommandRunner>,
-    fs_durability: canban_context::FsDurability,
-    disable_os_watchers: bool,
-    script_execution_mode: ScriptExecutionMode,
-    failpoints: Option<Arc<canban_types::Failpoints>>,
-    disable_app_subscribe: AtomicBool,
-    app_state_calls: AtomicU64,
-    runtime_state_calls: AtomicU64,
-    subscribe_rejections: AtomicU64,
-    tcp_probe_override: Mutex<Option<TcpProbeOverride>>,
-    on_batch_tests_hook: Mutex<Option<BatchTestsHook>>,
-    peer_forwarder: Mutex<Option<PeerForwarder>>,
+    platform: server_state::RuntimePlatform,
+    sim: server_state::SimHooks,
+    github_state: server_state::GithubSyncState,
+    revisions: state::RevisionBus,
+    transport: server_state::TransportAuthState,
+    gates: delivery_gates::DeliveryGates,
+    workers: server_state::WorkerCoordination,
+    context_sync: server_state::ContextSyncState,
+    channels: server_state::ChannelSubsystem,
+    model_probes: server_state::ModelProbeState,
+    started_at: u64,
     last_cardless_prune_at: AtomicU64,
-    sim_abrupt_crash: Arc<AtomicBool>,
     utilities: utilities::Utilities,
     pub home: PathBuf,
-    github: Arc<canban_github::auth::Service>,
-    github_sync_due: AtomicBool,
-    github_sync_notify: Arc<tokio::sync::Notify>,
-    github_jobs: Mutex<github::worker::Jobs>,
-    github_job_notify: Arc<tokio::sync::Notify>,
-    github_revision: Arc<AtomicU64>,
-    state_instance: String,
-    db_changes: Arc<AtomicU64>,
-    state_revision: Arc<AtomicU64>,
-    observed_at: Arc<AtomicU64>,
-    push_seq: Arc<AtomicU64>,
-    push_tx: tokio::sync::broadcast::Sender<state::PushEvent>,
-    github_cli: Arc<canban_github::cli::Service>,
-    github_queries: Mutex<std::collections::BTreeMap<String, Value>>,
-    github_notif_pr_updated: Mutex<Option<std::collections::BTreeMap<(String, u64), String>>>,
-    focused_project: Mutex<Option<(String, bool, u64)>>,
-    branch_pr_probes: Mutex<std::collections::BTreeMap<(String, String), u64>>,
-    identity: String,
-    server_keypair: Arc<canban_transport::NoiseKeypair>,
-    noise_rng: Arc<dyn canban_transport::NoiseRngFactory>,
-    device_store: Arc<auth::AuthorizedDeviceStore>,
-    pairing_codes: Arc<auth::PairingCodeStore>,
-    web_pairing: web::WebPairingStore,
-    web_presence: web::WebPresenceStore,
-    web_gateway_controller: Mutex<Option<Arc<dyn web::WebGatewayController>>>,
-    web_push_transport: Mutex<Arc<dyn web_push::WebPushTransport>>,
-    vapid_keys: Mutex<Option<Arc<web_push::VapidKeys>>>,
-    device_revocations: canban_transport::RevocationBus,
-    tailscale_devices: Arc<canban_transport::TailscaleSessionRegistry>,
-    tailscale_verifier_override: Mutex<Option<Arc<dyn canban_transport::TailscalePeerVerifier>>>,
-    desktop_api_override: Mutex<Option<u32>>,
-    started_at: u64,
-    bound_tcp: Mutex<Vec<String>>,
-    tcp_listener_stop: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
-    active_tcp_connections: Arc<AtomicUsize>,
     store: Mutex<Store>,
     config: RwLock<Config>,
     cli: PathBuf,
-    listeners: Arc<Mutex<Vec<mpsc::Sender<AppEvent>>>>,
-    stop: AtomicBool,
-    stop_tx: tokio::sync::watch::Sender<bool>,
-    stop_cond: (Mutex<bool>, std::sync::Condvar),
-    runtime_handle: Mutex<Option<tokio::runtime::Handle>>,
-    checkout_gates: delivery_gates::KeyedGateTable<delivery_gates::CheckoutGateKey>,
-    queue_gates: delivery_gates::KeyedGateTable<String>,
-    card_delivery_gates: delivery_gates::KeyedGateTable<String>,
-    github_action_gate: (Mutex<bool>, std::sync::Condvar),
-    merging_cards: Mutex<std::collections::BTreeSet<String>>,
-    terminal_gate: Mutex<()>,
-    workspace_file_writes: Mutex<()>,
     terminal_contexts: Mutex<Vec<TerminalContext>>,
     last_terminal_size: Mutex<Option<canban_pty::TerminalSize>>,
     presence: presence::PresenceTracker,
     inventory: Mutex<observation::Inventory>,
-    observer_running: AtomicBool,
-    herdr_wake: AtomicBool,
-    herdr_notify: Arc<tokio::sync::Notify>,
-    check_slots: Mutex<bool>,
-    check_signal: std::sync::Condvar,
-    runtime_wake: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    delivery_wake: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    script_wake: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    contexts: Mutex<directory::ContextQueue>,
-    context_watcher: Mutex<Option<notify::RecommendedWatcher>>,
-    context_notify: Arc<tokio::sync::Notify>,
     acp_runtime: acp_runtime::AcpRuntime,
     in_flight_control_ops: Arc<Mutex<std::collections::BTreeMap<String, String>>>,
     swarm_observation_source: Mutex<Arc<dyn canban_runtimes::SwarmObservationSource>>,
-    channel_transport_factory: Arc<dyn channels::ChannelTransportFactory>,
-    channel_poll_notify: Arc<tokio::sync::Notify>,
-    channel_runtime: Mutex<channels::ChannelRuntimeState>,
     mcp_registry: Arc<mcp::McpSessionRegistry>,
     mcp_dispatcher: Arc<canban_mcp::McpDispatcher>,
-    probed_agy_models: Mutex<Vec<canban_runtimes::ModelOption>>,
-    model_probe_cache:
-        Mutex<std::collections::BTreeMap<String, (u64, Vec<canban_runtimes::ModelOption>)>>,
     #[cfg(test)]
     pub(crate) runtime_worker_ticks: AtomicU64,
     #[cfg(test)]
@@ -258,10 +186,7 @@ pub struct Running {
 impl Drop for Running {
     fn drop(&mut self) {
         self.server.trigger_stop();
-        *self.server.runtime_handle.lock().unwrap() = None;
-        *self.server.runtime_wake.lock().unwrap() = None;
-        *self.server.delivery_wake.lock().unwrap() = None;
-        *self.server.script_wake.lock().unwrap() = None;
+        self.server.workers.clear_runtime_handles();
         if let Some(rt) = self.runtime.take() {
             if tokio::runtime::Handle::try_current().is_ok() {
                 let _ = std::thread::spawn(move || {
@@ -306,10 +231,7 @@ impl SimRunning {
 impl Drop for SimRunning {
     fn drop(&mut self) {
         self.server.trigger_stop();
-        *self.server.runtime_handle.lock().unwrap() = None;
-        *self.server.runtime_wake.lock().unwrap() = None;
-        *self.server.delivery_wake.lock().unwrap() = None;
-        *self.server.script_wake.lock().unwrap() = None;
+        self.server.workers.clear_runtime_handles();
         if !self.abrupt_crash.load(Ordering::SeqCst) {
             let _ = self.server.finish_agent_work();
         }
@@ -333,13 +255,7 @@ pub(crate) struct MergingCard<'a> {
 }
 impl Drop for MergingCard<'_> {
     fn drop(&mut self) {
-        let removed = self
-            .server
-            .merging_cards
-            .lock()
-            .unwrap()
-            .remove(&self.card_id);
-        if removed {
+        if self.server.gates.remove_merging(&self.card_id) {
             self.server.emit("review", Some(self.card_id.clone()));
         }
     }
@@ -350,13 +266,7 @@ pub(crate) struct MergingCards<'a> {
 }
 impl Drop for MergingCards<'_> {
     fn drop(&mut self) {
-        let mut guard = self.server.merging_cards.lock().unwrap();
-        let mut changed = false;
-        for id in &self.card_ids {
-            changed |= guard.remove(id);
-        }
-        drop(guard);
-        if changed {
+        if self.server.gates.remove_merging_many(&self.card_ids) {
             self.server.emit("review", None);
         }
     }
@@ -385,21 +295,17 @@ fn revise(c: &Card, p: &Value) -> Result<()> {
             .context("Expected card revision is required")?,
     )
 }
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Transaction-scoped timeline append with explicit timestamp"
-)]
-fn log(
-    db: Db<'_>,
-    c: &Card,
-    kind: &str,
-    actor: &str,
-    message: &str,
-    terminal_id: Option<String>,
-    mut data: Value,
-    now_ms: u64,
-) -> Result<()> {
-    if let Some(tid) = terminal_id
+pub(crate) struct CardEvent<'a> {
+    pub kind: &'a str,
+    pub actor: &'a str,
+    pub message: &'a str,
+    pub terminal_id: Option<&'a str>,
+    pub data: Value,
+}
+
+fn log(db: Db<'_>, c: &Card, event: CardEvent<'_>, now_ms: u64) -> Result<()> {
+    let mut data = event.data;
+    if let Some(tid) = event.terminal_id
         && let Some(obj) = data.as_object_mut()
     {
         obj.entry("terminal_id".to_owned())
@@ -408,9 +314,9 @@ fn log(
     db.append(canban_timeline::event_at(
         &c.project_id,
         &c.id,
-        kind,
-        actor,
-        message,
+        event.kind,
+        event.actor,
+        event.message,
         data,
         now_ms,
     ))?;
@@ -628,78 +534,79 @@ pub(crate) fn resolve_card(db: Db<'_>, p: &Value) -> Result<Card> {
         ),
     }
 }
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Transaction-scoped composition of routing, stage and optional mention task"
-)]
+pub(crate) struct RuntimeEnqueue<'a> {
+    pub project: &'a Project,
+    pub stage: &'a Stage,
+    pub trigger: ExecutionTrigger,
+    pub profile: RuntimeConfig,
+    pub is_explicit: bool,
+    pub instruction: Option<String>,
+}
+
 fn enqueue(
-    db: Db<'_>,
-    config: &Config,
     card: &mut Card,
-    project: &Project,
-    stage: &Stage,
-    trigger: ExecutionTrigger,
-    explicit: Option<&str>,
-    instruction: Option<String>,
-    now_ms: u64,
+    dispatch: canban_workflow_engine::runtime::EnqueueDispatch<'_>,
 ) -> Result<Option<TerminalEntry>> {
     ensure!(
         card.removed_at.is_none(),
         "Restore the removed Card before scheduling"
     );
-    if !stage.execute && explicit.is_none() {
+    if !dispatch.stage.execute && dispatch.explicit.is_none() {
         return Ok(None);
     }
     let profile = match canban_scheduler::select_for_stage_in_project(
-        config,
-        Some(project),
-        stage.profile.as_deref(),
-        explicit,
+        dispatch.config,
+        Some(dispatch.project),
+        dispatch.stage.profile.as_deref(),
+        dispatch.explicit,
     ) {
         Ok(p) => p,
         Err(e) => {
-            attention(db, card, &e.to_string(), now_ms)?;
+            attention(dispatch.db, card, &e.to_string(), dispatch.now_ms)?;
             log(
-                db,
+                dispatch.db,
                 card,
-                "scheduler.blocked",
-                "system",
-                &e.to_string(),
-                None,
-                json!({}),
-                now_ms,
+                crate::CardEvent {
+                    kind: "scheduler.blocked",
+                    actor: "system",
+                    message: &e.to_string(),
+                    terminal_id: None,
+                    data: json!({}),
+                },
+                dispatch.now_ms,
             )?;
             return Ok(None);
         }
     };
     enqueue_runtime(
-        db,
+        dispatch.db,
         card,
+        RuntimeEnqueue {
+            project: dispatch.project,
+            stage: dispatch.stage,
+            trigger: dispatch.trigger,
+            profile,
+            is_explicit: dispatch.explicit.is_some(),
+            instruction: dispatch.context,
+        },
+        dispatch.now_ms,
+    )
+}
+
+pub(crate) fn enqueue_runtime(
+    db: Db<'_>,
+    card: &mut Card,
+    req: RuntimeEnqueue<'_>,
+    now_ms: u64,
+) -> Result<Option<TerminalEntry>> {
+    let RuntimeEnqueue {
         project,
         stage,
         trigger,
         profile,
-        explicit.is_some(),
+        is_explicit,
         instruction,
-        now_ms,
-    )
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Transaction-scoped composition of resolved runtime, stage and optional mention task"
-)]
-pub(crate) fn enqueue_runtime(
-    db: Db<'_>,
-    card: &mut Card,
-    project: &Project,
-    stage: &Stage,
-    trigger: ExecutionTrigger,
-    profile: RuntimeConfig,
-    is_explicit: bool,
-    instruction: Option<String>,
-    now_ms: u64,
-) -> Result<Option<TerminalEntry>> {
+    } = req;
     ensure!(
         card.removed_at.is_none(),
         "Restore the removed Card before scheduling"
@@ -778,11 +685,13 @@ pub(crate) fn enqueue_runtime(
     log(
         db,
         card,
-        "execution.queued",
-        "system",
-        &format!("Queued {queued_label}"),
-        Some(entry.id.clone()),
-        json!({"trigger":trigger,"stage":stage.id,"run_number":run_number}),
+        crate::CardEvent {
+            kind: "execution.queued",
+            actor: "system",
+            message: &format!("Queued {queued_label}"),
+            terminal_id: Some(entry.id.as_str()),
+            data: json!({"trigger":trigger,"stage":stage.id,"run_number":run_number}),
+        },
         now_ms,
     )?;
     Ok(Some(entry))
@@ -976,61 +885,34 @@ impl AppServer {
             ),
         );
         let initial_changes = store.db().conn.total_changes();
-        let db_changes = Arc::new(AtomicU64::new(initial_changes));
-        let state_revision = Arc::new(AtomicU64::new(0));
-        let github_revision = Arc::new(AtomicU64::new(0));
-        let observed_at = Arc::new(AtomicU64::new(0));
-        let push_seq = Arc::new(AtomicU64::new(0));
-        let (push_tx, _) = tokio::sync::broadcast::channel(2048);
-        let (stop_tx, _) = tokio::sync::watch::channel(false);
-        let fs_sync = fs_durability == canban_context::FsDurability::Full;
-        let noise_rng = noise_rng.unwrap_or_else(canban_transport::system_noise_rng);
-        let server_keypair = Arc::new(canban_transport::load_or_create_server_keypair(
+        let pty_backend_injected = herdr_backend.is_some();
+        let pty_backend: Arc<dyn canban_pty::PtyBackend> = herdr_backend.unwrap_or_else(|| {
+            canban_pty::LocalPtyBackend::with_clock(format!("local-{identity}"), clock.clone())
+        });
+        let platform = server_state::RuntimePlatform {
+            clock: clock.clone(),
+            id_gen: id_gen.clone(),
+            pty_backend,
+            pty_backend_injected,
+            github_transport,
+            inline_workers,
+            exec_runner: exec_runner.clone(),
+            fs_durability,
+            disable_os_watchers,
+            script_execution_mode,
+            failpoints,
+        };
+        let sim = server_state::SimHooks::new(desktop_api_override);
+        let github_state = server_state::GithubSyncState::new(&home, clock.clone());
+        let revisions = state::RevisionBus::new(id_gen.next_id(), initial_changes);
+        revisions.install_store_commit_hook(&mut store, github_state.revision.clone());
+        let transport = server_state::TransportAuthState::open(
             &home,
-            fs_sync,
-            noise_rng.as_ref(),
-        )?);
-        let device_store = Arc::new(
-            auth::AuthorizedDeviceStore::open_with_clock(&home, clock.clone())
-                .with_id_gen(id_gen.clone())
-                .with_fs_sync(fs_sync),
-        );
-        let pairing_codes = Arc::new(
-            auth::PairingCodeStore::open_with_clock(&home, clock.clone())
-                .with_id_gen(id_gen.clone())
-                .with_fs_sync(fs_sync),
-        );
-        let device_revocations = canban_transport::RevocationBus::new();
-        let tailscale_devices = Arc::new(
-            canban_transport::TailscaleSessionRegistry::new_with_clock(clock.clone()),
-        );
-
-        let listeners = Arc::new(Mutex::new(Vec::<mpsc::Sender<AppEvent>>::new()));
-        {
-            let hook_changes = db_changes.clone();
-            let hook_github_rev = github_revision.clone();
-            let hook_push_seq = push_seq.clone();
-            let hook_push_tx = push_tx.clone();
-            let hook_listeners = listeners.clone();
-            store.set_on_commit(move |after, topic| {
-                hook_changes.store(after, Ordering::SeqCst);
-                let seq = hook_push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                let _ = hook_push_tx.send(state::PushEvent::StateChanged {
-                    seq,
-                    topic,
-                    card_id: None,
-                    github_revision: hook_github_rev.load(Ordering::SeqCst),
-                });
-                let event = AppEvent::Changed {
-                    topic,
-                    card_id: None,
-                };
-                hook_listeners
-                    .lock()
-                    .unwrap()
-                    .retain(|tx| tx.send(event.clone()).is_ok());
-            });
-        }
+            identity,
+            &platform,
+            noise_rng,
+            tailscale_verifier,
+        )?;
 
         let utilities = utilities::Utilities::new_with_options(
             &home,
@@ -1040,15 +922,10 @@ impl AppServer {
             exec_runner.clone(),
         );
         let initial_terminal_size = utilities.default_terminal_size();
-        {
-            let usage_push_seq = push_seq.clone();
-            let usage_push_tx = push_tx.clone();
-            utilities.usage.sync_initial_config(&config);
-            utilities.usage.set_on_update(move |state| {
-                let seq = usage_push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-                let _ = usage_push_tx.send(state::PushEvent::UsageChanged { seq, state });
-            });
-        }
+        utilities.usage.sync_initial_config(&config);
+        utilities
+            .usage
+            .set_on_update(revisions.usage_push_callback());
 
         let acp_transport: Arc<dyn canban_acp::AgentTransport> = acp_transport
             .unwrap_or_else(|| Arc::new(canban_acp::AcpProcessTransport::new(exec_runner.clone())));
@@ -1061,10 +938,7 @@ impl AppServer {
         let mcp_registry = Arc::new(mcp::McpSessionRegistry::new(clock.clone(), id_gen.clone()));
         let mcp_dispatcher = Arc::new(mcp::build_mcp_dispatcher());
 
-        let pty_backend_injected = herdr_backend.is_some();
-        let pty_backend: Arc<dyn canban_pty::PtyBackend> = herdr_backend.unwrap_or_else(|| {
-            canban_pty::LocalPtyBackend::with_clock(format!("local-{identity}"), clock.clone())
-        });
+        let started_at = platform.now_ms();
         let server = Arc::new(Self {
             _development: development
                 .as_ref()
@@ -1073,114 +947,32 @@ impl AppServer {
             updates_disabled,
             _service_lock: service_lock,
             self_weak: OnceLock::new(),
-            started_at: clock.now_ms(),
-            clock: clock.clone(),
-            id_gen: id_gen.clone(),
-            pty_backend,
-            pty_backend_injected,
-            github_transport,
-            inline_workers,
-            exec_runner,
-            fs_durability,
-            disable_os_watchers,
-            script_execution_mode,
-            failpoints,
-            disable_app_subscribe: AtomicBool::new(false),
-            app_state_calls: AtomicU64::new(0),
-            runtime_state_calls: AtomicU64::new(0),
-            subscribe_rejections: AtomicU64::new(0),
-            tcp_probe_override: Mutex::new(None),
-            on_batch_tests_hook: Mutex::new(None),
-            peer_forwarder: Mutex::new(None),
+            platform,
+            sim,
+            github_state,
+            revisions,
+            transport,
+            gates: delivery_gates::DeliveryGates::default(),
+            workers: server_state::WorkerCoordination::new(),
+            context_sync: server_state::ContextSyncState::new(),
+            channels: server_state::ChannelSubsystem::new(channel_transport_factory),
+            model_probes: server_state::ModelProbeState::new(),
+            started_at,
             last_cardless_prune_at: AtomicU64::new(0),
-            sim_abrupt_crash: Arc::new(AtomicBool::new(false)),
             utilities,
-            github_sync_due: AtomicBool::new(true),
-            github_sync_notify: Arc::new(tokio::sync::Notify::new()),
-            github_jobs: Mutex::new(Default::default()),
-            github_job_notify: Arc::new(tokio::sync::Notify::new()),
-            github_revision,
-            state_instance: id_gen.next_id(),
-            db_changes,
-            state_revision,
-            observed_at,
-            push_seq,
-            push_tx,
-            github_queries: Mutex::new(
-                std::fs::read(home.join("cache/github/queries.json"))
-                    .ok()
-                    .and_then(|b| serde_json::from_slice(&b).ok())
-                    .unwrap_or_default(),
-            ),
-            github_notif_pr_updated: Mutex::new(None),
-            focused_project: Mutex::new(None),
-            branch_pr_probes: Mutex::new(std::collections::BTreeMap::new()),
-            github_cli: Arc::new(canban_github::cli::Service::new_with_clock(
-                home.join("cache/github/gh"),
-                clock.clone(),
-            )),
-            github: Arc::new(canban_github::auth::Service::new_with_clock(
-                home.clone(),
-                clock,
-            )),
-            identity,
-            server_keypair,
-            noise_rng,
-            device_store,
-            pairing_codes,
-            web_pairing: web::WebPairingStore::default(),
-            web_presence: web::WebPresenceStore::default(),
-            web_gateway_controller: Mutex::new(None),
-            web_push_transport: Mutex::new(Arc::new(web_push::UreqWebPushTransport::default())),
-            vapid_keys: Mutex::new(None),
-            device_revocations,
-            tailscale_devices,
-            tailscale_verifier_override: Mutex::new(tailscale_verifier),
-            desktop_api_override: Mutex::new(desktop_api_override),
-            bound_tcp: Mutex::new(Vec::new()),
-            tcp_listener_stop: Mutex::new(None),
-            active_tcp_connections: Arc::new(AtomicUsize::new(0)),
             home,
             store: Mutex::new(store),
             config: RwLock::new(config),
             cli,
-            listeners,
-            stop: AtomicBool::new(false),
-            stop_tx,
-            stop_cond: (Mutex::new(false), std::sync::Condvar::new()),
-            runtime_handle: Mutex::new(None),
-            checkout_gates: Default::default(),
-            queue_gates: Default::default(),
-            card_delivery_gates: Default::default(),
-            github_action_gate: (Mutex::new(false), std::sync::Condvar::new()),
-            merging_cards: Mutex::new(Default::default()),
-            terminal_gate: Mutex::new(()),
-            workspace_file_writes: Mutex::new(()),
             terminal_contexts: Mutex::new(Vec::new()),
             last_terminal_size: Mutex::new(initial_terminal_size),
             presence: Default::default(),
             inventory: Mutex::new(Default::default()),
-            observer_running: AtomicBool::new(false),
-            herdr_wake: AtomicBool::new(false),
-            herdr_notify: Arc::new(tokio::sync::Notify::new()),
-            check_slots: Mutex::new(false),
-            check_signal: std::sync::Condvar::new(),
-            runtime_wake: Mutex::new(None),
-            delivery_wake: Mutex::new(None),
-            script_wake: Mutex::new(None),
-            contexts: Mutex::new(Default::default()),
-            context_watcher: Mutex::new(None),
-            context_notify: Arc::new(tokio::sync::Notify::new()),
             acp_runtime,
             in_flight_control_ops: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             swarm_observation_source: Mutex::new(swarm_observation_source),
-            channel_transport_factory,
-            channel_poll_notify: Arc::new(tokio::sync::Notify::new()),
-            channel_runtime: Mutex::new(channels::ChannelRuntimeState::default()),
             mcp_registry,
             mcp_dispatcher,
-            probed_agy_models: Mutex::new(Vec::new()),
-            model_probe_cache: Mutex::new(std::collections::BTreeMap::new()),
             #[cfg(test)]
             runtime_worker_ticks: AtomicU64::new(0),
             #[cfg(test)]
@@ -1288,67 +1080,54 @@ impl AppServer {
         Ok(())
     }
     pub fn clock(&self) -> &Arc<dyn canban_types::Clock> {
-        &self.clock
+        &self.platform.clock
     }
     pub fn now_ms(&self) -> u64 {
-        self.clock.now_ms()
+        self.platform.now_ms()
     }
     pub fn id_gen(&self) -> &Arc<dyn canban_types::IdGen> {
-        &self.id_gen
+        &self.platform.id_gen
     }
     pub(crate) fn next_id(&self) -> String {
-        self.id_gen.next_id()
+        self.platform.next_id()
     }
     pub(crate) fn next_uuid(&self) -> String {
-        self.id_gen.next_uuid().hyphenated().to_string()
+        self.platform.next_uuid()
     }
     pub fn exec_runner(&self) -> &Arc<dyn canban_exec::CommandRunner> {
-        &self.exec_runner
+        &self.platform.exec_runner
     }
     /// Returns the per-instance failpoints registry injected via [`ServerRuntimeEnv::failpoints`],
     /// or `None` in production.
     pub fn failpoints(&self) -> Option<&Arc<canban_types::Failpoints>> {
-        self.failpoints.as_ref()
+        self.platform.failpoints.as_ref()
     }
     /// Evaluates failpoint `name` with zero lock overhead when `self.failpoints` is `None`.
     #[inline]
     pub(crate) fn check_failpoint(&self, name: &str) -> Result<()> {
-        canban_types::Failpoints::check_opt(self.failpoints.as_ref(), name)
-            .map_err(|msg| anyhow::anyhow!("failpoint[{name}]: {msg}"))
+        self.platform.check_failpoint(name)
     }
     /// Returns the injected [`IdGen`] for deterministic vault key/nonce derivation under
     /// non-system runners (DST), and `None` in production so `OsRng` remains the default.
     pub(crate) fn vault_id_gen(&self) -> Option<&dyn canban_types::IdGen> {
-        if self.exec_runner.is_system() {
-            None
-        } else {
-            Some(self.id_gen.as_ref())
-        }
+        self.platform.vault_id_gen()
     }
     /// Controls whether dropping the active [`SimRunning`] guard skips graceful
     /// `finish_agent_work()` teardown to simulate an abrupt server crash in DST.
     pub fn set_abrupt_crash(&self, abrupt: bool) {
-        self.sim_abrupt_crash.store(abrupt, Ordering::SeqCst);
+        self.sim.sim_abrupt_crash.store(abrupt, Ordering::SeqCst);
     }
     pub fn db_changes(&self) -> u64 {
-        self.db_changes.load(Ordering::SeqCst)
+        self.revisions.db_changes()
     }
     pub(crate) fn pty_backend(&self) -> &Arc<dyn canban_pty::PtyBackend> {
-        &self.pty_backend
+        &self.platform.pty_backend
     }
     pub(crate) fn herdr_client(&self) -> canban_pty::Client {
-        canban_pty::Client::with_backend_and_runner(
-            self.config(),
-            Some(self.pty_backend.clone()),
-            self.exec_runner.clone(),
-        )
+        self.platform.herdr_client(self.config())
     }
     pub(crate) fn herdr_client_with_config(&self, config: Config) -> canban_pty::Client {
-        canban_pty::Client::with_backend_and_runner(
-            config,
-            Some(self.pty_backend.clone()),
-            self.exec_runner.clone(),
-        )
+        self.platform.herdr_client(config)
     }
     pub(crate) fn herdr_builtin_status(&self) -> Value {
         let core_id = self
@@ -1356,7 +1135,7 @@ impl AppServer {
             .status()
             .ok()
             .and_then(|v| v["core"]["id"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| format!("local-{}", self.identity));
+            .unwrap_or_else(|| format!("local-{}", self.transport.identity));
         json!({
             "installed": true,
             "ready": true,
@@ -1378,7 +1157,7 @@ impl AppServer {
         Ok(status)
     }
     pub fn inline_workers(&self) -> bool {
-        self.inline_workers
+        self.platform.inline_workers
     }
 
     pub(crate) async fn run_work<F, T>(&self, f: F) -> Result<T>
@@ -1386,7 +1165,7 @@ impl AppServer {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
-        if self.inline_workers {
+        if self.platform.inline_workers {
             let out = f();
             tokio::task::yield_now().await;
             Ok(out)
@@ -1395,13 +1174,13 @@ impl AppServer {
         }
     }
     pub fn stopped(&self) -> bool {
-        self.stop.load(Ordering::SeqCst)
+        self.workers.stopped()
     }
     pub(crate) fn spawn_bg<F>(&self, fut: F) -> bool
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        let handle = self.runtime_handle.lock().unwrap().clone();
+        let handle = self.workers.runtime_handle.lock().unwrap().clone();
         if let Some(handle) = handle {
             handle.spawn(fut);
             true
@@ -1413,8 +1192,8 @@ impl AppServer {
     where
         F: FnOnce() + Send + 'static,
     {
-        let handle = self.runtime_handle.lock().unwrap().clone();
-        if self.inline_workers {
+        let handle = self.workers.runtime_handle.lock().unwrap().clone();
+        if self.platform.inline_workers {
             if let Some(handle) = handle {
                 handle.spawn(async move {
                     task();
@@ -1432,12 +1211,10 @@ impl AppServer {
         }
     }
     pub fn trigger_github_sync(&self) {
-        self.github_sync_due.store(true, Ordering::SeqCst);
-        self.github_sync_notify.notify_one();
+        self.github_state.trigger_sync();
     }
     pub(crate) fn wake_herdr(&self) {
-        self.herdr_wake.store(true, Ordering::SeqCst);
-        self.herdr_notify.notify_one();
+        self.workers.wake_herdr();
     }
     pub(crate) async fn wait_or_stop(
         notify: &tokio::sync::Notify,
@@ -1469,120 +1246,94 @@ impl AppServer {
     /// `wait_stopped()` or cancelling transport tasks, so an in-flight `app.shutdown` RPC
     /// can flush its reply before runtime teardown begins.
     pub(crate) fn begin_stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        self.workers.begin_stop();
     }
     pub(crate) fn trigger_stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = self.stop_tx.send(true);
-        if let Some(tx) = self.tcp_listener_stop.lock().unwrap().take() {
-            let _ = tx.send(true);
-        }
-        {
-            let mut stopped = self.stop_cond.0.lock().unwrap();
-            *stopped = true;
-            self.stop_cond.1.notify_all();
-        }
-        self.wake_runtime();
-        self.wake_delivery();
-        self.wake_scripts();
-        self.context_notify.notify_waiters();
-        self.github_job_notify.notify_waiters();
-        self.github_sync_notify.notify_waiters();
-        self.herdr_notify.notify_waiters();
+        self.transport.stop_tcp_listeners();
+        self.workers.trigger_stop();
+        self.context_sync.notify.notify_waiters();
+        self.github_state.notify_shutdown();
     }
     pub fn wait_stopped(&self) {
-        let mut guard = self.stop_cond.0.lock().unwrap();
-        while !*guard {
-            guard = self.stop_cond.1.wait(guard).unwrap();
-        }
+        self.workers.wait_stopped();
     }
     pub fn stop_receiver(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.stop_tx.subscribe()
+        self.workers.stop_receiver()
     }
     pub fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
-        self.runtime_handle.lock().unwrap().clone()
+        self.workers.runtime_handle.lock().unwrap().clone()
     }
     pub fn subscribe_push(&self) -> tokio::sync::broadcast::Receiver<state::PushEvent> {
-        self.push_tx.subscribe()
+        self.revisions.subscribe_push()
     }
     pub fn active_tcp_count(&self) -> usize {
-        self.active_tcp_connections.load(Ordering::SeqCst)
+        self.transport.active_tcp_connections.load(Ordering::SeqCst)
     }
     pub fn set_disable_app_subscribe(&self, disabled: bool) {
-        self.disable_app_subscribe.store(disabled, Ordering::SeqCst);
+        self.sim.set_disable_app_subscribe(disabled);
     }
     pub fn app_state_call_count(&self) -> u64 {
-        self.app_state_calls.load(Ordering::SeqCst)
+        self.sim.app_state_call_count()
     }
     pub fn runtime_state_call_count(&self) -> u64 {
-        self.runtime_state_calls.load(Ordering::SeqCst)
+        self.sim.runtime_state_call_count()
     }
     pub fn subscribe_rejection_count(&self) -> u64 {
-        self.subscribe_rejections.load(Ordering::SeqCst)
+        self.sim.subscribe_rejection_count()
     }
     pub fn set_tcp_probe_override(&self, prober: Option<TcpProbeOverride>) {
-        *self.tcp_probe_override.lock().unwrap() = prober;
+        *self.sim.tcp_probe_override.lock().unwrap() = prober;
     }
     pub fn set_on_batch_tests_hook(&self, hook: Option<BatchTestsHook>) {
-        *self.on_batch_tests_hook.lock().unwrap() = hook;
+        *self.sim.on_batch_tests_hook.lock().unwrap() = hook;
     }
 
     /// Installs an optional deterministic cross-host RPC forwarder used by `canban_remote_call`
     /// in simulation tests instead of opening live network connections.
     pub fn set_peer_forwarder(&self, forwarder: Option<PeerForwarder>) {
-        *self.peer_forwarder.lock().unwrap() = forwarder;
+        *self.sim.peer_forwarder.lock().unwrap() = forwarder;
     }
 
     pub(crate) fn peer_forwarder(&self) -> Option<PeerForwarder> {
-        self.peer_forwarder.lock().unwrap().clone()
+        self.sim.peer_forwarder.lock().unwrap().clone()
     }
     pub fn endpoint(&self) -> PathBuf {
         self.home.join("app.sock")
     }
     pub fn server_id(&self) -> &str {
-        &self.identity
+        &self.transport.identity
     }
     pub fn server_pubkey(&self) -> String {
-        self.server_keypair.public_b64()
+        self.transport.server_pubkey()
     }
     pub fn server_pubkey_fingerprint(&self) -> String {
-        self.server_keypair.fingerprint()
+        self.transport.server_pubkey_fingerprint()
     }
     pub fn authorize_device_pubkey(&self, name: &str, pubkey_b64: &str) -> Result<PairedDevice> {
-        self.device_store.authorize_pubkey(name, pubkey_b64)
+        self.transport
+            .device_store
+            .authorize_pubkey(name, pubkey_b64)
     }
     pub fn create_pairing_code(&self, ttl_secs: u64) -> Result<(String, u64)> {
-        self.pairing_codes.create_code(ttl_secs)
+        self.transport.pairing_codes.create_code(ttl_secs)
     }
     pub fn revoke_device(&self, device_id: &str) -> Result<bool> {
-        let removed = self.device_store.revoke(device_id)?;
-        self.device_revocations.revoke(device_id);
-        Ok(removed)
+        self.transport.revoke_device(device_id)
     }
     pub fn paired_devices(&self) -> Vec<PairedDevice> {
-        let mut items = self.device_store.list();
-        items.extend(self.tailscale_devices.list());
-        items.sort_by(|a, b| {
-            let ka = a.last_seen_at.unwrap_or(a.created_at);
-            let kb = b.last_seen_at.unwrap_or(b.created_at);
-            kb.cmp(&ka).then_with(|| a.name.cmp(&b.name))
-        });
-        items
+        self.transport.paired_devices()
     }
     pub fn set_tailscale_verifier(
         &self,
         verifier: Option<Arc<dyn canban_transport::TailscalePeerVerifier>>,
     ) {
-        *self.tailscale_verifier_override.lock().unwrap() = verifier;
+        *self.transport.tailscale_verifier_override.lock().unwrap() = verifier;
     }
     pub fn api_version(&self) -> u32 {
-        self.desktop_api_override
-            .lock()
-            .unwrap()
-            .unwrap_or(API_VERSION)
+        self.sim.api_version()
     }
     pub fn set_desktop_api_override(&self, api: Option<u32>) {
-        *self.desktop_api_override.lock().unwrap() = api;
+        self.sim.set_desktop_api_override(api);
     }
     pub(crate) fn effective_build(&self) -> canban_updater::Build {
         let mut build = canban_updater::Build::current();
@@ -1590,79 +1341,59 @@ impl AppServer {
         build
     }
     pub fn bound_tcp_addrs(&self) -> Vec<String> {
-        self.bound_tcp.lock().unwrap().clone()
+        self.transport.bound_tcp.lock().unwrap().clone()
     }
     pub fn subscribe(&self) -> mpsc::Receiver<AppEvent> {
-        let (tx, rx) = mpsc::channel();
-        self.listeners.lock().unwrap().push(tx);
-        rx
+        self.revisions.subscribe_events()
     }
     fn emit(&self, topic: &'static str, card: Option<String>) {
         self.publish_state_change(topic, card, true);
     }
     fn publish_state_change(&self, topic: &'static str, card: Option<String>, state_changed: bool) {
-        if state_changed {
-            if topic == "configuration" {
-                self.herdr_notify.notify_one();
-            }
-            self.state_revision.fetch_add(1, Ordering::SeqCst);
+        if state_changed && topic == "configuration" {
+            self.workers.herdr_notify.notify_one();
         }
         let gh_rev = if topic == "github" {
-            self.github_revision.fetch_add(1, Ordering::SeqCst) + 1
+            self.github_state.bump_revision()
         } else {
-            self.github_revision.load(Ordering::SeqCst)
+            self.github_state.revision()
         };
-        let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.push_tx.send(state::PushEvent::StateChanged {
-            seq,
-            topic,
-            card_id: card.clone(),
-            github_revision: gh_rev,
-        });
+        self.revisions
+            .publish_state_change(topic, card, state_changed, gh_rev);
         if state_changed {
-            self.wake_runtime();
+            self.workers.wake_runtime();
         }
-        let event = AppEvent::Changed {
-            topic,
-            card_id: card,
-        };
-        self.listeners
-            .lock()
-            .unwrap()
-            .retain(|tx| tx.send(event.clone()).is_ok());
     }
     pub(crate) fn emit_update(&self) {
-        let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.push_tx.send(state::PushEvent::UpdateChanged {
-            seq,
-            state: self.update_state_payload(),
-        });
+        self.revisions
+            .send_push(|seq| state::PushEvent::UpdateChanged {
+                seq,
+                state: self.update_state_payload(),
+            });
     }
     pub fn emit_utilities(&self) {
-        let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.push_tx.send(state::PushEvent::UtilitiesChanged {
-            seq,
-            state: self.utilities.state(),
-        });
+        self.revisions
+            .send_push(|seq| state::PushEvent::UtilitiesChanged {
+                seq,
+                state: self.utilities.state(),
+            });
     }
     pub fn emit_usage_for_sim(&self, state: Value) {
-        let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self
-            .push_tx
-            .send(state::PushEvent::UsageChanged { seq, state });
+        self.revisions
+            .send_push(|seq| state::PushEvent::UsageChanged { seq, state });
     }
     pub fn emit_state_push_for_sim(&self, topic: &'static str, bump_revision: bool) {
         if bump_revision {
-            self.state_revision.fetch_add(1, Ordering::SeqCst);
+            self.revisions.bump_state_revision();
         }
-        let gh_rev = self.github_revision.load(Ordering::SeqCst);
-        let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.push_tx.send(state::PushEvent::StateChanged {
-            seq,
-            topic,
-            card_id: None,
-            github_revision: gh_rev,
-        });
+        let github_revision = self.github_state.revision();
+        self.revisions
+            .send_push(|seq| state::PushEvent::StateChanged {
+                seq,
+                topic,
+                card_id: None,
+                github_revision,
+            });
     }
     pub(crate) fn emit_chat_delta(&self, thread_id: &str, msg: &canban_bots::ChatMessage) {
         if let Ok(message) = serde_json::to_value(msg) {
@@ -1670,8 +1401,7 @@ impl AppServer {
                 "op": "full_message",
                 "message": message,
             });
-            let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let _ = self.push_tx.send(state::PushEvent::ChatDelta {
+            self.revisions.send_push(|seq| state::PushEvent::ChatDelta {
                 seq,
                 thread_id: thread_id.to_owned(),
                 patch: Some(patch),
@@ -1689,8 +1419,7 @@ impl AppServer {
             return;
         }
         if let Ok(patch_val) = serde_json::to_value(patch) {
-            let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-            let _ = self.push_tx.send(state::PushEvent::ChatDelta {
+            self.revisions.send_push(|seq| state::PushEvent::ChatDelta {
                 seq,
                 thread_id: thread_id.to_owned(),
                 patch: Some(patch_val),
@@ -1714,25 +1443,25 @@ impl AppServer {
         run_id: Option<String>,
         board_head_seq: Option<u64>,
     ) {
-        let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.push_tx.send(state::PushEvent::OrchestrationDelta {
-            seq,
-            thread_id: thread_id.to_owned(),
-            swarm_id,
-            run_id,
-            board_head_seq,
-        });
+        self.revisions
+            .send_push(|seq| state::PushEvent::OrchestrationDelta {
+                seq,
+                thread_id: thread_id.to_owned(),
+                swarm_id,
+                run_id,
+                board_head_seq,
+            });
     }
     pub(crate) fn emit_web_session_revoked(&self, session_id: &str) {
-        let seq = self.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let _ = self.push_tx.send(state::PushEvent::WebSessionRevoked {
-            seq,
-            session_id: session_id.to_owned(),
-        });
+        self.revisions
+            .send_push(|seq| state::PushEvent::WebSessionRevoked {
+                seq,
+                session_id: session_id.to_owned(),
+            });
     }
     pub(crate) fn track_merging<'a>(&'a self, card_id: &str) -> MergingCard<'a> {
         let id = card_id.to_owned();
-        if self.merging_cards.lock().unwrap().insert(id.clone()) {
+        if self.gates.insert_merging(id.clone()) {
             self.emit("review", Some(id.clone()));
         }
         MergingCard {
@@ -1741,16 +1470,7 @@ impl AppServer {
         }
     }
     pub(crate) fn track_merging_many<'a>(&'a self, card_ids: &[String]) -> MergingCards<'a> {
-        let mut added = false;
-        {
-            let mut guard = self.merging_cards.lock().unwrap();
-            for id in card_ids {
-                if guard.insert(id.clone()) {
-                    added = true;
-                }
-            }
-        }
-        if added {
+        if self.gates.insert_merging_many(card_ids) {
             self.emit("review", None);
         }
         MergingCards {
@@ -1791,21 +1511,7 @@ impl AppServer {
 
     pub fn runtime_state(&self) -> Result<RuntimeState> {
         let mut snapshot = self.store.lock().unwrap().db().admission_snapshot()?;
-        {
-            let guard = self.merging_cards.lock().unwrap();
-            if !guard.is_empty() {
-                snapshot.merging_cards = guard
-                    .iter()
-                    .filter(|id| {
-                        snapshot
-                            .cards
-                            .iter()
-                            .any(|c| &c.id == *id && c.active() && !c.resolved())
-                    })
-                    .cloned()
-                    .collect();
-            }
-        }
+        snapshot.merging_cards = self.gates.active_merging_cards(&snapshot.cards);
         self.populate_terminal_contexts(&mut snapshot);
         self.project_observation_freshness(&mut snapshot);
         self.populate_reclaim_status(&mut snapshot);
@@ -1836,22 +1542,11 @@ impl AppServer {
             let card_events = store.db().card_events()?;
             (snapshot, card_events)
         };
-        snapshot.github_sync = self.github_jobs.lock().unwrap().status.clone();
-        snapshot.github = serde_json::from_value(serde_json::to_value(self.github.status())?)?;
+        snapshot.github_sync = self.github_state.jobs.lock().unwrap().status.clone();
+        snapshot.github =
+            serde_json::from_value(serde_json::to_value(self.github_state.auth.status())?)?;
         self.project_github(&mut snapshot);
-        snapshot.merging_cards = self
-            .merging_cards
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|id| {
-                snapshot
-                    .cards
-                    .iter()
-                    .any(|c| &c.id == *id && c.active() && !c.resolved())
-            })
-            .cloned()
-            .collect();
+        snapshot.merging_cards = self.gates.active_merging_cards(&snapshot.cards);
         self.populate_terminal_contexts(&mut snapshot);
         self.project_observation_freshness(&mut snapshot);
         self.populate_reclaim_status(&mut snapshot);
@@ -2130,6 +1825,7 @@ mod resources;
 mod runtime;
 mod schedules;
 mod scripts;
+mod server_state;
 mod sessions;
 mod shell_integration;
 mod terminals;

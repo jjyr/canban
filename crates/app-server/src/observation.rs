@@ -235,7 +235,7 @@ impl AppServer {
             if changed || publish_freshness {
                 inventory.freshness_published_at = now;
             }
-            self.observed_at.store(inventory.last_at, Ordering::SeqCst);
+            self.revisions.set_observed_at(inventory.last_at);
             (changed, publish_freshness)
         };
         if changed {
@@ -255,19 +255,12 @@ impl AppServer {
     }
 
     pub fn wake_runtime(&self) {
-        if let Some(notify) = self.runtime_wake.lock().unwrap().as_ref() {
-            notify.notify_one();
-        }
-    }
-    pub(super) fn wake_delivery(&self) {
-        if let Some(notify) = self.delivery_wake.lock().unwrap().as_ref() {
-            notify.notify_one();
-        }
+        self.workers.wake_runtime();
     }
     /// Wakes the background delivery worker when the service runtime is active;
     /// runs synchronously for in-memory `AppServer::open` callers and unit tests.
     pub(crate) fn request_deliveries(&self) {
-        if let Some(notify) = self.delivery_wake.lock().unwrap().clone() {
+        if let Some(notify) = self.workers.delivery_wake.lock().unwrap().clone() {
             notify.notify_one();
         } else {
             let _ = self.pump_deliveries();
@@ -275,7 +268,7 @@ impl AppServer {
     }
     pub(super) fn runtime_inventory(&self) -> Result<(String, Vec<Value>)> {
         #[cfg(test)]
-        if !self.observer_running.load(Ordering::SeqCst) {
+        if !self.workers.observer_running.load(Ordering::SeqCst) {
             // Explicit synchronous test driver, never used by the running service.
             let client = self.herdr_client();
             let core = client.status()?["core"]["id"]
@@ -316,7 +309,7 @@ impl AppServer {
     /// Returns the currently verified Herdr Core ID from the active event subscription
     /// without a round-trip when fresh, falling back to `Client::status()`.
     pub(super) fn verified_core_id(&self) -> Result<String> {
-        if self.observer_running.load(Ordering::SeqCst) {
+        if self.workers.observer_running.load(Ordering::SeqCst) {
             let now_ms = self.now_ms();
             let state = self.inventory.lock().unwrap();
             if state.error.is_none()
@@ -359,7 +352,7 @@ impl AppServer {
         actual
     }
     fn invalidate_inventory_if_core_changed(&self, actual_core: &str) {
-        if !self.observer_running.load(Ordering::SeqCst) || actual_core.is_empty() {
+        if !self.workers.observer_running.load(Ordering::SeqCst) || actual_core.is_empty() {
             return;
         }
         let changed = {
@@ -381,15 +374,15 @@ impl AppServer {
         }
     }
     pub(super) fn start_observer(self: &Arc<Self>) {
-        self.observer_running.store(true, Ordering::SeqCst);
+        self.workers.observer_running.store(true, Ordering::SeqCst);
         let weak = Arc::downgrade(self);
-        let notify = self.herdr_notify.clone();
+        let notify = self.workers.herdr_notify.clone();
         let stop_rx = self.stop_receiver();
         self.spawn_bg(observer_loop(weak, notify, stop_rx));
     }
     pub(super) fn start_runtime(self: &Arc<Self>) {
         let runtime_notify = Arc::new(tokio::sync::Notify::new());
-        if !self.pty_backend_injected {
+        if !self.platform.pty_backend_injected {
             let activity_notify = Arc::downgrade(&runtime_notify);
             canban_pty::activity::subscribe_callback(move || {
                 if let Some(notify) = activity_notify.upgrade() {
@@ -400,11 +393,11 @@ impl AppServer {
                 }
             });
         }
-        *self.runtime_wake.lock().unwrap() = Some(runtime_notify.clone());
+        *self.workers.runtime_wake.lock().unwrap() = Some(runtime_notify.clone());
         let delivery_notify = Arc::new(tokio::sync::Notify::new());
-        *self.delivery_wake.lock().unwrap() = Some(delivery_notify.clone());
+        *self.workers.delivery_wake.lock().unwrap() = Some(delivery_notify.clone());
         let script_notify = Arc::new(tokio::sync::Notify::new());
-        *self.script_wake.lock().unwrap() = Some(script_notify.clone());
+        *self.workers.script_wake.lock().unwrap() = Some(script_notify.clone());
         self.start_observer();
         self.start_context_workers();
         self.spawn_bg(delivery_worker_loop(
@@ -438,12 +431,12 @@ async fn observer_loop(
         if server.stopped() {
             break;
         }
-        server.herdr_wake.store(false, Ordering::SeqCst);
+        server.workers.herdr_wake.store(false, Ordering::SeqCst);
         let config = server.config();
         let config_key =
             serde_json::to_vec(&json!([config.hc, config.hc_session, config.hc_env])).unwrap();
-        let backend = server.pty_backend.clone();
-        let enforce_heartbeat = server.pty_backend_injected;
+        let backend = server.platform.pty_backend.clone();
+        let enforce_heartbeat = server.platform.pty_backend_injected;
         drop(server);
 
         let result: Result<()> = {
@@ -471,9 +464,9 @@ async fn observer_loop(
                         inv.last_at = ts;
                         inv.freshness_published_at = ts;
                         inv.error = None;
-                        server.observed_at.store(inv.last_at, Ordering::SeqCst);
+                        server.revisions.set_observed_at(inv.last_at);
                     }
-                    server.contexts.lock().unwrap().reset();
+                    server.context_sync.queue.lock().unwrap().reset();
                     server.emit("terminals", None);
                     server.wake_runtime();
                     delay = 1;
@@ -525,7 +518,7 @@ async fn observer_loop(
                         } else {
                             let now_ms = server.now_ms();
                             server.inventory.lock().unwrap().last_at = now_ms;
-                            server.observed_at.store(now_ms, Ordering::SeqCst);
+                            server.revisions.set_observed_at(now_ms);
                             5_000
                         };
                         drop(server);
@@ -572,7 +565,7 @@ async fn observer_loop(
             let cfg = s.config();
             let next_key =
                 serde_json::to_vec(&json!([cfg.hc, cfg.hc_session, cfg.hc_env])).unwrap();
-            if s.herdr_wake.swap(false, Ordering::SeqCst) || next_key != config_key {
+            if s.workers.herdr_wake.swap(false, Ordering::SeqCst) || next_key != config_key {
                 woke_early = true;
                 break;
             }
@@ -604,7 +597,7 @@ async fn delivery_worker_loop(
 ) {
     while !*stop_rx.borrow() {
         let step_weak = weak.clone();
-        let inline = weak.upgrade().is_some_and(|s| s.inline_workers);
+        let inline = weak.upgrade().is_some_and(|s| s.platform.inline_workers);
         let work = move || {
             let server = step_weak.upgrade()?;
             if server.stopped() {
@@ -678,7 +671,7 @@ async fn script_worker_loop(
 ) {
     while !*stop_rx.borrow() {
         let step_weak = weak.clone();
-        let inline = weak.upgrade().is_some_and(|s| s.inline_workers);
+        let inline = weak.upgrade().is_some_and(|s| s.platform.inline_workers);
         let work = move || {
             let server = step_weak.upgrade()?;
             if server.stopped() {
@@ -727,7 +720,7 @@ async fn runtime_worker_loop(
     let mut queued = Vec::<String>::new();
     while !*stop_rx.borrow() {
         let step_weak = weak.clone();
-        let inline = weak.upgrade().is_some_and(|s| s.inline_workers);
+        let inline = weak.upgrade().is_some_and(|s| s.platform.inline_workers);
         let prev_queued = std::mem::take(&mut queued);
         let work = move || {
             let server = step_weak.upgrade()?;

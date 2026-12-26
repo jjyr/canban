@@ -377,7 +377,7 @@ impl AppServer {
                     canban_context::atomic_with_durability(
                         &self.home.join("config/desktop.json"),
                         &serde_json::to_vec_pretty(&next)?,
-                        self.fs_durability,
+                        self.platform.fs_durability,
                     )?;
                     *prefs = next;
                 }

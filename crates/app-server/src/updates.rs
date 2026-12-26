@@ -23,7 +23,7 @@ impl AppServer {
                     "Channel updates are disabled for development instances; use mise run dev to rebuild"
                 );
                 let home = self.home.clone();
-                let github = self.github.clone();
+                let github = self.github_state.auth.clone();
                 let weak = self.self_weak.get().cloned().unwrap_or_default();
                 self.spawn_blocking_bg(move || {
                     if let Err(e) = canban_updater::feed::check(&home, github.client().ok()) {
@@ -77,7 +77,7 @@ impl AppServer {
                 self.emit_update();
                 let home = self.home.clone();
                 let cli = active_cli;
-                let github = self.github.clone();
+                let github = self.github_state.auth.clone();
                 let weak = self.self_weak.get().cloned().unwrap_or_default();
                 let app_id = p["app_id"]
                     .as_str()
@@ -130,7 +130,7 @@ impl AppServer {
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
                 let current = canban_updater::Build::current();
-                let gh_client = self.github.client().ok();
+                let gh_client = self.github_state.auth.client().ok();
                 let home = self.home.clone();
                 let Some((target_ver, target_api, cli_for_restart)) = apply_daemon_update(
                     &home,
@@ -138,7 +138,7 @@ impl AppServer {
                     &current,
                     target_version.as_deref(),
                     gh_client.as_ref(),
-                    self.id_gen.as_ref(),
+                    self.platform.id_gen.as_ref(),
                 )?
                 else {
                     let api_version = self.api_version();
@@ -260,7 +260,7 @@ impl AppServer {
             Arc::downgrade(self),
             self.updates_disabled,
             self.home.clone(),
-            self.github.clone(),
+            self.github_state.auth.clone(),
             self.stop_receiver(),
         ));
     }
@@ -336,7 +336,7 @@ async fn update_checks_loop(
         && canban_updater::Build::current().allows_automatic_update_checks();
     while !*stop_rx.borrow() {
         let step_weak = weak.clone();
-        let inline = weak.upgrade().is_some_and(|s| s.inline_workers);
+        let inline = weak.upgrade().is_some_and(|s| s.platform.inline_workers);
         let step_home = home.clone();
         let step_github = github.clone();
         let prev_payload = last_active_payload.clone();

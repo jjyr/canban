@@ -522,11 +522,11 @@ pub(crate) fn build_web_push_request(
 impl AppServer {
     /// Replaces the Web Push HTTP transport (used by DST to inject deterministic fakes).
     pub fn set_web_push_transport(&self, transport: Arc<dyn WebPushTransport>) {
-        *self.web_push_transport.lock().unwrap() = transport;
+        *self.transport.web_push_transport.lock().unwrap() = transport;
     }
 
     fn ensure_vapid_keys(&self) -> Result<Arc<VapidKeys>> {
-        let mut guard = self.vapid_keys.lock().unwrap();
+        let mut guard = self.transport.vapid_keys.lock().unwrap();
         if let Some(keys) = guard.as_ref() {
             return Ok(keys.clone());
         }
@@ -572,7 +572,7 @@ impl AppServer {
             .chars()
             .take(MAX_USER_AGENT_CHARS)
             .collect();
-        let sub_id = format!("wps_{}", self.id_gen.next_id());
+        let sub_id = format!("wps_{}", self.platform.id_gen.next_id());
         let now_ms = self.now_ms();
         let sub = self.store.lock().unwrap().write(|db| {
             canban_storage::web_push::upsert(
@@ -638,14 +638,14 @@ impl AppServer {
     /// Dispatches a Web Push notification without blocking the caller RPC.
     /// In DST (`inline_workers == true`), runs synchronously for deterministic assertions.
     pub fn dispatch_web_push(&self, message: WebPushMessage) {
-        if self.inline_workers {
+        if self.platform.inline_workers {
             let _ = self.deliver_web_push_sync(&message, None, true);
             return;
         }
         let Some(server) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
             return;
         };
-        let handle = self.runtime_handle.lock().unwrap().clone();
+        let handle = self.workers.runtime_handle.lock().unwrap().clone();
         if let Some(rt) = handle {
             rt.spawn_blocking(move || {
                 let _ = server.deliver_web_push_sync(&message, None, true);
@@ -681,7 +681,7 @@ impl AppServer {
         let Ok(vapid) = self.ensure_vapid_keys() else {
             return stats;
         };
-        let transport = self.web_push_transport.lock().unwrap().clone();
+        let transport = self.transport.web_push_transport.lock().unwrap().clone();
 
         for sub in subs {
             if suppress_foreground

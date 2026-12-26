@@ -2205,7 +2205,7 @@ impl AppServer {
                 "Live agent session RPC cannot block synchronously on a CurrentThread Tokio runtime; use async dispatch"
             );
         }
-        if let Some(handle) = self.runtime_handle.lock().unwrap().clone() {
+        if let Some(handle) = self.workers.runtime_handle.lock().unwrap().clone() {
             if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
                 return handle.block_on(fut);
             }

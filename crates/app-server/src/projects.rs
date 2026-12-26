@@ -6,13 +6,13 @@ impl AppServer {
     pub(super) fn ops(&self) -> canban_workspaces::Ops {
         canban_workspaces::Ops::with_host(Host::with_runner(
             self.config(),
-            Arc::clone(&self.exec_runner),
+            Arc::clone(&self.platform.exec_runner),
         ))
     }
 
     pub(super) fn resolve_project_directory(&self, p: &Value) -> Result<String> {
         let raw_dir = strp(p, "directory")?.trim();
-        let host = Host::with_runner(self.config(), Arc::clone(&self.exec_runner));
+        let host = Host::with_runner(self.config(), Arc::clone(&self.platform.exec_runner));
         let expanded = if raw_dir == "~" {
             host.home()?
         } else if let Some(rest) = raw_dir.strip_prefix("~/") {
@@ -80,7 +80,7 @@ impl AppServer {
                 None
             }
         });
-        let account_generation = self.github.generation();
+        let account_generation = self.github_state.auth.generation();
         let linked = auto_source.is_some();
         let result = self.mutate("project.update", &p, |db| {
             let pid = super::resolve_project_id(db, strp(&p, "project_id")?)?;
@@ -104,7 +104,7 @@ impl AppServer {
                 if let Some(source) = auto_source
                     && project.github.is_none()
                     && !project.github_disconnected
-                    && self.github.generation() == account_generation
+                    && self.github_state.auth.generation() == account_generation
                 {
                     project.github = Some(source);
                 }
@@ -125,11 +125,13 @@ impl AppServer {
                     log(
                         db,
                         c,
-                        "project.updated",
-                        "user",
-                        "Project work directory updated for future executions",
-                        None,
-                        json!({"previous_directory": previous, "directory": directory}),
+                        crate::CardEvent {
+                            kind: "project.updated",
+                            actor: "user",
+                            message: "Project work directory updated for future executions",
+                            terminal_id: None,
+                            data: json!({"previous_directory": previous, "directory": directory}),
+                        },
                         self.now_ms(),
                     )?;
                 }

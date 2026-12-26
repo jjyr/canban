@@ -223,11 +223,13 @@ fn publish_scope(
                 log(
                     db,
                     &card,
-                    "workflow.stop_scheduled",
-                    "system",
-                    "Current step was removed; the run stops after it finishes",
-                    run.terminal_id.clone(),
-                    json!({"workflow_run_id":run.id,"step":run.step}),
+                    crate::CardEvent {
+                        kind: "workflow.stop_scheduled",
+                        actor: "system",
+                        message: "Current step was removed; the run stops after it finishes",
+                        terminal_id: run.terminal_id.as_deref(),
+                        data: json!({"workflow_run_id":run.id,"step":run.step}),
+                    },
                     now_ms,
                 )?;
             } else {
@@ -386,11 +388,13 @@ fn publish_scope(
                     log(
                         db,
                         &card,
-                        "card.stage_changed",
-                        "system",
-                        &format!("{from} → {} (column removed)", card.stage),
-                        None,
-                        json!({"from":from,"to":card.stage,"reason":"column_removed"}),
+                        crate::CardEvent {
+                            kind: "card.stage_changed",
+                            actor: "system",
+                            message: &format!("{from} → {} (column removed)", card.stage),
+                            terminal_id: None,
+                            data: json!({"from":from,"to":card.stage,"reason":"column_removed"}),
+                        },
                         now_ms,
                     )?;
                 }

@@ -223,7 +223,8 @@ impl AppServer {
                     .map_err(anyhow::Error::msg)
             }
             None => self
-                .checkout_gates
+                .gates
+                .checkout
                 .gate(PathBuf::from(&ctx.cwd))
                 .try_lock(action)
                 .map(Some)

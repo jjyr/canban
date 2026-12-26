@@ -1653,7 +1653,7 @@ impl AppMcpExecutor<'_> {
                     })
                     .collect();
                 Ok(McpToolCallResult::json(json!({
-                    "server_id": self.server.identity,
+                    "server_id": self.server.transport.identity,
                     "primary_host_id": Value::Null,
                     "is_primary": true,
                     "hosts": peers,
@@ -1711,7 +1711,7 @@ impl AppMcpExecutor<'_> {
                     .unwrap_or_else(|| format!("mcp-remote-{}", self.server.next_id()));
                 if host_id.trim().is_empty()
                     || host_id == "local"
-                    || host_id == self.server.identity
+                    || host_id == self.server.transport.identity
                 {
                     bail!(
                         "canban_remote_call cannot target the local host; use the domain-governed local MCP tools instead"
@@ -2626,7 +2626,7 @@ impl AppServer {
             }
             if refreshed_workspace
                 && !cancel.is_cancelled()
-                && !self.sim_abrupt_crash.load(Ordering::SeqCst)
+                && !self.sim.sim_abrupt_crash.load(Ordering::SeqCst)
             {
                 self.emit("workspaces", Some(project.id.clone()));
             }
@@ -2672,7 +2672,7 @@ fn run_git_with_runner(
     let spec = canban_exec::CommandSpec::new("git")
         .args(args.iter().copied())
         .cwd(dir);
-    server.exec_runner.run(&spec)
+    server.platform.exec_runner.run(&spec)
 }
 
 fn resolve_worktree_target(

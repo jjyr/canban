@@ -164,7 +164,11 @@ impl AppServer {
                     .join("reports")
                     .join(format!("{report_id}.md"))
             };
-            canban_context::atomic_with_durability(&path, body.as_bytes(), self.fs_durability)?;
+            canban_context::atomic_with_durability(
+                &path,
+                body.as_bytes(),
+                self.platform.fs_durability,
+            )?;
             Some(canban_context::relative(&self.home, &path)?)
         } else {
             None
@@ -228,7 +232,7 @@ impl AppServer {
                 .or_else(|| requested_profile.clone())
                 .filter(|id| !canban_types::is_legacy_role_id(id))
                 .unwrap_or_else(|| {
-                    crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref())
+                    crate::bots::resolve_default_acp_agent(&config, self.platform.exec_runner.as_ref())
                 });
             let actor = format!("agent:{profile_label}");
             let terminal_id = entry_opt.as_ref().map(|t| t.id.clone());
@@ -287,22 +291,13 @@ impl AppServer {
             let comment_already_replied = state == "completed"
                 && !comment_questions.is_empty()
                 && comment_questions.iter().all(|q| q.state == "replied");
-            log(
-                db,
-                &card,
-                "execution.reported",
-                &actor,
-                &reported_msg,
-                terminal_id.clone(),
-                json!({
+            log(db, &card, crate::CardEvent { kind: "execution.reported", actor: &actor, message: &reported_msg, terminal_id: terminal_id.as_deref(), data: json!({
                     "report_id": report.id,
                     "path": report.path,
                     "run_number": run_number,
                     "state": state,
                     "comment_replied": comment_already_replied,
-                }),
-                now_ms,
-            )?;
+                }) }, now_ms)?;
             if matches!(state, "completed" | "backlog") && is_comment {
                 let reply_msg = if state == "backlog" {
                     &reported_msg
@@ -316,16 +311,7 @@ impl AppServer {
                     q.state = "replied".into();
                     q.reply_path = report.path.clone();
                     db.save(&q)?;
-                    log(
-                        db,
-                        &card,
-                        "comment.replied",
-                        &actor,
-                        reply_msg,
-                        terminal_id.clone(),
-                        json!({"reply_to":q.comment_id,"question_id":q.id,"path":report.path,"report_id":report.id}),
-                        now_ms,
-                    )?;
+                    log(db, &card, crate::CardEvent { kind: "comment.replied", actor: &actor, message: reply_msg, terminal_id: terminal_id.as_deref(), data: json!({"reply_to":q.comment_id,"question_id":q.id,"path":report.path,"report_id":report.id}) }, now_ms)?;
                 }
             }
             let terminal_done = matches!(state, "completed" | "backlog");
@@ -444,22 +430,13 @@ impl AppServer {
                     let return_actor = canban_runtimes::display_name(&profile_label)
                         .map(str::to_owned)
                         .unwrap_or_else(|| "Task Agent".to_owned());
-                    log(
-                        db,
-                        &card,
-                        "card.stage_changed",
-                        &actor,
-                        &format!("{from} → {} (returned by {return_actor})", card.stage),
-                        terminal_id.clone(),
-                        json!({
+                    log(db, &card, crate::CardEvent { kind: "card.stage_changed", actor: &actor, message: &format!("{from} → {} (returned by {return_actor})", card.stage), terminal_id: terminal_id.as_deref(), data: json!({
                             "from": from,
                             "to": card.stage,
                             "reason": "agent_returned_backlog",
                             "terminal_id": terminal_id,
                             "workflow_run_id": active_wf_id,
-                        }),
-                        now_ms,
-                    )?;
+                        }) }, now_ms)?;
                 }
             }
             Ok(json!({

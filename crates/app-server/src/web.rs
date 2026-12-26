@@ -329,19 +329,23 @@ impl WebPresenceStore {
 
 impl AppServer {
     pub fn set_web_presence(&self, session_id: &str, foreground: bool) {
-        self.web_presence.set(session_id, foreground, self.now_ms());
+        self.transport
+            .web_presence
+            .set(session_id, foreground, self.now_ms());
     }
 
     pub fn has_foreground_web_session(&self) -> bool {
-        self.web_presence.has_foreground()
+        self.transport.web_presence.has_foreground()
     }
 
     pub fn has_foreground_web_session_id(&self, session_id: &str) -> bool {
-        self.web_presence.has_foreground_session(session_id)
+        self.transport
+            .web_presence
+            .has_foreground_session(session_id)
     }
 
     pub fn set_web_gateway_controller(&self, controller: Arc<dyn WebGatewayController>) {
-        *self.web_gateway_controller.lock().unwrap() = Some(controller);
+        *self.transport.web_gateway_controller.lock().unwrap() = Some(controller);
     }
 
     pub fn set_cloudflare_tunnel_token(&self, token: &str) -> Result<()> {
@@ -355,7 +359,7 @@ impl AppServer {
             "Cloudflare Tunnel token must not contain whitespace or control characters"
         );
         let now_ms = self.now_ms();
-        let fs_sync = self.fs_durability == canban_context::FsDurability::Full;
+        let fs_sync = self.platform.fs_durability == canban_context::FsDurability::Full;
         let vault_id_gen = self.vault_id_gen();
         let _ = canban_storage::vault::load_or_create_master_key_with_sync_and_id_gen(
             &self.home,
@@ -417,7 +421,12 @@ impl AppServer {
     pub(super) fn web_cloudflare_token_set_rpc(&self, p: Value) -> Result<Value> {
         let token = p["token"].as_str().context("token is required")?;
         self.set_cloudflare_tunnel_token(token)?;
-        let ctrl = self.web_gateway_controller.lock().unwrap().clone();
+        let ctrl = self
+            .transport
+            .web_gateway_controller
+            .lock()
+            .unwrap()
+            .clone();
         if let Some(c) = ctrl {
             c.on_cloudflare_token_changed();
         }
@@ -426,7 +435,12 @@ impl AppServer {
 
     pub(super) fn web_cloudflare_token_clear_rpc(&self) -> Result<Value> {
         self.clear_cloudflare_tunnel_token()?;
-        let ctrl = self.web_gateway_controller.lock().unwrap().clone();
+        let ctrl = self
+            .transport
+            .web_gateway_controller
+            .lock()
+            .unwrap()
+            .clone();
         if let Some(c) = ctrl {
             c.on_cloudflare_token_changed();
         }
@@ -434,7 +448,12 @@ impl AppServer {
     }
 
     pub(super) fn web_server_status_rpc(&self) -> Result<Value> {
-        let ctrl = self.web_gateway_controller.lock().unwrap().clone();
+        let ctrl = self
+            .transport
+            .web_gateway_controller
+            .lock()
+            .unwrap()
+            .clone();
         let status = match ctrl {
             Some(c) => c.status(),
             None => {
@@ -463,6 +482,7 @@ impl AppServer {
                 .map(str::to_owned),
         };
         let ctrl = self
+            .transport
             .web_gateway_controller
             .lock()
             .unwrap()
@@ -473,7 +493,12 @@ impl AppServer {
     }
 
     pub(super) fn web_server_stop_rpc(&self) -> Result<Value> {
-        let ctrl = self.web_gateway_controller.lock().unwrap().clone();
+        let ctrl = self
+            .transport
+            .web_gateway_controller
+            .lock()
+            .unwrap()
+            .clone();
         let status = match ctrl {
             Some(c) => c.stop()?,
             None => {
@@ -491,14 +516,15 @@ impl AppServer {
             .unwrap_or(DEFAULT_PAIR_TTL_SECS)
             .clamp(MIN_PAIR_TTL_SECS, MAX_PAIR_TTL_SECS);
         let now_ms = self.now_ms();
-        let (code, expires_at) = self
-            .web_pairing
-            .create(self.id_gen.as_ref(), now_ms, ttl_secs);
+        let (code, expires_at) =
+            self.transport
+                .web_pairing
+                .create(self.platform.id_gen.as_ref(), now_ms, ttl_secs);
         Ok(json!({
             "code": code,
             "expires_at": expires_at,
             "ttl_secs": ttl_secs,
-            "host_name": network::hostname_with(self.exec_runner.as_ref()),
+            "host_name": network::hostname_with(self.platform.exec_runner.as_ref()),
         }))
     }
 
@@ -521,15 +547,19 @@ impl AppServer {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let now_ms = self.now_ms();
-        match self.web_pairing.consume(code, client_ip, now_ms) {
+        match self.transport.web_pairing.consume(code, client_ip, now_ms) {
             PairConsumeOutcome::Matched => {}
             PairConsumeOutcome::Invalid => bail!("Invalid or expired pairing code"),
             PairConsumeOutcome::RateLimited { retry_after_secs } => {
                 bail!("Too many failed pairing attempts; retry in {retry_after_secs}s")
             }
         }
-        let session_id = format!("ws_{}", self.id_gen.next_id());
-        let token = format!("{}{}", self.id_gen.next_token(), self.id_gen.next_token());
+        let session_id = format!("ws_{}", self.platform.id_gen.next_id());
+        let token = format!(
+            "{}{}",
+            self.platform.id_gen.next_token(),
+            self.platform.id_gen.next_token()
+        );
         let token_hash = sha256_hex(token.as_bytes());
         let session = self.store.lock().unwrap().write(|db| {
             canban_storage::web_sessions::insert(
@@ -543,12 +573,12 @@ impl AppServer {
         Ok(json!({
             "session": session,
             "token": token,
-            "host_name": network::hostname_with(self.exec_runner.as_ref()),
+            "host_name": network::hostname_with(self.platform.exec_runner.as_ref()),
         }))
     }
 
     pub(super) fn web_session_verify_rpc(&self, p: Value) -> Result<Value> {
-        let host_name = network::hostname_with(self.exec_runner.as_ref());
+        let host_name = network::hostname_with(self.platform.exec_runner.as_ref());
         let Some(token) = p["token"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
             return Ok(json!({
                 "authenticated": false,
@@ -620,7 +650,7 @@ impl AppServer {
             Ok((ok, sid))
         })?;
         if let Some(sid) = revoked_id {
-            self.web_presence.remove(&sid);
+            self.transport.web_presence.remove(&sid);
             if revoked {
                 self.emit_web_session_revoked(&sid);
             }

@@ -12,107 +12,62 @@ pub(super) fn stop_card(
     now_ms: u64,
 ) -> Result<()> {
     crate::scripts::kill_card_scripts_db(db, client, card);
-    engine::stop_card_at(db, card, state, now_ms)
+    engine::WorkflowTx::at(db, now_ms).stop_card(card, state)
 }
 pub(super) fn initialize(db: Db<'_>, config: &Config) -> Result<()> {
     engine::initialize(db, config)
 }
 pub(super) fn reported(
     db: Db<'_>,
-    config: &Config,
+    _config: &Config,
     card: &mut Card,
     terminal: Option<&TerminalEntry>,
     report: &Report,
     now_ms: u64,
 ) -> Result<()> {
-    engine::reported_at(db, config, card, terminal, report, enqueue, now_ms)
+    engine::WorkflowTx::at(db, now_ms).reported(card, terminal, report)
 }
 pub(super) fn advance(
     db: Db<'_>,
-    config: &Config,
+    _config: &Config,
     card: &mut Card,
     terminal: Option<&TerminalEntry>,
     now_ms: u64,
 ) -> Result<()> {
-    engine::advance_at(db, config, card, terminal, enqueue, now_ms)
-}
-#[allow(clippy::too_many_arguments)]
-fn approve(
-    db: Db<'_>,
-    config: &Config,
-    card: &mut Card,
-    run: &mut WorkflowRun,
-    rework: bool,
-    feedback: Option<&str>,
-    now_ms: u64,
-) -> Result<()> {
-    engine::approve_with_feedback_at(db, config, card, run, rework, feedback, enqueue, now_ms)
-}
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Thin entry adapter forwards the captured workflow invocation"
-)]
-fn start(
-    db: Db<'_>,
-    config: &Config,
-    card: &mut Card,
-    flow: WorkflowDefinition,
-    revision: u64,
-    entry: &str,
-    event: Option<String>,
-    legacy: bool,
-    now_ms: u64,
-) -> Result<WorkflowRun> {
-    engine::start_at(
-        db, config, card, flow, revision, entry, event, legacy, enqueue, now_ms,
-    )
+    engine::WorkflowTx::at(db, now_ms).advance(card, terminal)
 }
 pub(super) fn published(db: Db<'_>, id: &str) -> Result<WorkflowRevision> {
     latest(db, id)
 }
 pub(super) fn start_event(
     db: Db<'_>,
-    config: &Config,
+    _config: &Config,
     card: &mut Card,
     w: WorkflowRevision,
     entry: &str,
     event: &str,
     now_ms: u64,
 ) -> Result<WorkflowRun> {
-    start(
-        db,
-        config,
+    engine::WorkflowTx::at(db, now_ms).start(
         card,
-        w.definition,
-        w.revision,
-        entry,
-        Some(event.into()),
-        w.workflow_id.starts_with("delivery:"),
-        now_ms,
+        engine::StartWorkflowSpec::from_revision(w, entry, Some(event.into())),
     )
 }
 pub(super) fn start_scheduled(
     db: Db<'_>,
-    config: &Config,
+    _config: &Config,
     card: &mut Card,
     w: WorkflowRevision,
     entry: &str,
     now_ms: u64,
 ) -> Result<WorkflowRun> {
-    start(
-        db,
-        config,
+    engine::WorkflowTx::at(db, now_ms).start(
         card,
-        w.definition,
-        w.revision,
-        entry,
-        None,
-        w.workflow_id.starts_with("delivery:"),
-        now_ms,
+        engine::StartWorkflowSpec::from_revision(w, entry, None),
     )
 }
 pub(super) fn reconcile(db: Db<'_>, now_ms: u64) -> Result<()> {
-    engine::reconcile_at(db, now_ms)
+    engine::WorkflowTx::at(db, now_ms).reconcile()
 }
 
 fn resolve_default_project_or_main_bot(
@@ -284,148 +239,172 @@ pub(super) fn resolve_bot_and_thread(
     resolve_card_or_bot_thread(db, bot_ref, project_id, None, now_ms)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn post_bot_message_db(
-    db: Db<'_>,
-    id_gen: &dyn canban_types::IdGen,
-    bot_ref: Option<&str>,
-    project_id: Option<&str>,
-    card_id: Option<&str>,
-    title: Option<&str>,
-    message: &str,
-    embed: Option<&Value>,
-    resource_ref: Option<ResourceRef>,
-    client_request_key: Option<String>,
-    now_ms: u64,
-) -> Result<ChatMessage> {
-    let (bot, thread) = resolve_card_or_bot_thread(db, bot_ref, project_id, card_id, now_ms)?;
-    let mut parts = Vec::new();
-    let trimmed_title = title.map(str::trim).filter(|s| !s.is_empty());
-    let trimmed_msg = message.trim();
-    let has_embed = embed.is_some_and(|v| !v.is_null());
-    if !has_embed {
-        let text = match (trimmed_title, trimmed_msg.is_empty()) {
-            (Some(t), false) => format!("**{t}**\n{trimmed_msg}"),
-            (Some(t), true) => t.to_owned(),
-            (None, _) => trimmed_msg.to_owned(),
-        };
-        parts.push(ChatContentPart::Text { text });
-    } else {
-        if !trimmed_msg.is_empty() {
-            parts.push(ChatContentPart::Text {
-                text: trimmed_msg.to_owned(),
-            });
-        }
-        if let Some(val) = embed {
-            let rich =
-                serde_json::from_value::<RichEmbed>(val.clone()).unwrap_or_else(|_| RichEmbed {
-                    kind: "workflow".into(),
-                    title: trimmed_title.unwrap_or("Workflow update").to_owned(),
-                    subtitle: None,
-                    status: None,
-                    resource_ref,
-                    fields: Vec::new(),
-                    payload: val.clone(),
-                });
-            parts.push(ChatContentPart::RichEmbed(rich));
-        }
-    }
-    let msg = ChatMessage {
-        id: id_gen.next_id(),
-        thread_id: thread.id,
-        sequence: 0,
-        client_request_key,
-        sender_kind: ChatSenderKind::Bot,
-        sender_id: bot.id,
-        profile_id: None,
-        external_sender: None,
-        parts,
-        status: ChatMessageStatus::Completed,
-        created_at: now_ms,
-        updated_at: now_ms,
-    };
-    let (saved, _) = db.append_chat_message(&msg)?;
-    Ok(saved)
+/// Routing coordinates for a bot-authored chat message or interactive action.
+#[derive(Clone, Copy)]
+pub(super) struct BotMessageTarget<'a> {
+    pub bot_ref: Option<&'a str>,
+    pub project_id: Option<&'a str>,
+    pub card_id: Option<&'a str>,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(super) fn create_bot_ask_action_db(
-    db: Db<'_>,
-    id_gen: &dyn canban_types::IdGen,
-    action_id: String,
-    bot_ref: Option<&str>,
-    project_id: Option<&str>,
-    card_id: Option<&str>,
-    title: &str,
-    message: &str,
-    options: &[BotAskOption],
-    expires_at: Option<u64>,
-    source_trust: SourceTrust,
-    resource_ref: Option<ResourceRef>,
-    payload: Value,
-    client_request_key: Option<String>,
-    now_ms: u64,
-) -> Result<(ChatMessage, PendingAction)> {
-    let (bot, thread) = resolve_card_or_bot_thread(db, bot_ref, project_id, card_id, now_ms)?;
-    let card_options: Vec<ActionCardOption> = options
-        .iter()
-        .map(|opt| ActionCardOption {
-            id: opt.id.clone(),
-            label: opt.label.clone(),
-            style: opt.style.clone(),
-        })
-        .collect();
-    let msg = ChatMessage {
-        id: id_gen.next_id(),
-        thread_id: thread.id.clone(),
-        sequence: 0,
-        client_request_key,
-        sender_kind: ChatSenderKind::Bot,
-        sender_id: bot.id.clone(),
-        profile_id: None,
-        external_sender: None,
-        parts: vec![ChatContentPart::ActionCard(ActionCard {
-            action_id: action_id.clone(),
+impl BotMessageTarget<'_> {
+    pub(super) fn resolve_thread(self, db: Db<'_>, now_ms: u64) -> Result<(Bot, ChatThread)> {
+        resolve_card_or_bot_thread(db, self.bot_ref, self.project_id, self.card_id, now_ms)
+    }
+}
+
+pub(super) struct BotPostRequest<'a> {
+    pub target: BotMessageTarget<'a>,
+    pub title: Option<&'a str>,
+    pub message: &'a str,
+    pub embed: Option<&'a Value>,
+    pub resource_ref: Option<ResourceRef>,
+    pub client_request_key: Option<String>,
+}
+
+impl BotPostRequest<'_> {
+    pub(super) fn persist(
+        self,
+        db: Db<'_>,
+        id_gen: &dyn canban_types::IdGen,
+        now_ms: u64,
+    ) -> Result<ChatMessage> {
+        let (bot, thread) = self.target.resolve_thread(db, now_ms)?;
+        let mut parts = Vec::new();
+        let trimmed_title = self.title.map(str::trim).filter(|s| !s.is_empty());
+        let trimmed_msg = self.message.trim();
+        let has_embed = self.embed.is_some_and(|v| !v.is_null());
+        if !has_embed {
+            let text = match (trimmed_title, trimmed_msg.is_empty()) {
+                (Some(t), false) => format!("**{t}**\n{trimmed_msg}"),
+                (Some(t), true) => t.to_owned(),
+                (None, _) => trimmed_msg.to_owned(),
+            };
+            parts.push(ChatContentPart::Text { text });
+        } else {
+            if !trimmed_msg.is_empty() {
+                parts.push(ChatContentPart::Text {
+                    text: trimmed_msg.to_owned(),
+                });
+            }
+            if let Some(val) = self.embed {
+                let rich = serde_json::from_value::<RichEmbed>(val.clone()).unwrap_or_else(|_| {
+                    RichEmbed {
+                        kind: "workflow".into(),
+                        title: trimmed_title.unwrap_or("Workflow update").to_owned(),
+                        subtitle: None,
+                        status: None,
+                        resource_ref: self.resource_ref,
+                        fields: Vec::new(),
+                        payload: val.clone(),
+                    }
+                });
+                parts.push(ChatContentPart::RichEmbed(rich));
+            }
+        }
+        let msg = ChatMessage {
+            id: id_gen.next_id(),
+            thread_id: thread.id,
+            sequence: 0,
+            client_request_key: self.client_request_key,
+            sender_kind: ChatSenderKind::Bot,
+            sender_id: bot.id,
+            profile_id: None,
+            external_sender: None,
+            parts,
+            status: ChatMessageStatus::Completed,
+            created_at: now_ms,
+            updated_at: now_ms,
+        };
+        let (saved, _) = db.append_chat_message(&msg)?;
+        Ok(saved)
+    }
+}
+
+pub(super) struct BotAskRequest<'a> {
+    pub action_id: String,
+    pub target: BotMessageTarget<'a>,
+    pub title: &'a str,
+    pub message: &'a str,
+    pub options: &'a [BotAskOption],
+    pub expires_at: Option<u64>,
+    pub source_trust: SourceTrust,
+    pub resource_ref: Option<ResourceRef>,
+    pub payload: Value,
+    pub client_request_key: Option<String>,
+}
+
+impl BotAskRequest<'_> {
+    pub(super) fn persist(
+        self,
+        db: Db<'_>,
+        id_gen: &dyn canban_types::IdGen,
+        now_ms: u64,
+    ) -> Result<(ChatMessage, PendingAction)> {
+        let (bot, thread) = self.target.resolve_thread(db, now_ms)?;
+        let card_options: Vec<ActionCardOption> = self
+            .options
+            .iter()
+            .map(|opt| ActionCardOption {
+                id: opt.id.clone(),
+                label: opt.label.clone(),
+                style: opt.style.clone(),
+            })
+            .collect();
+        let msg = ChatMessage {
+            id: id_gen.next_id(),
+            thread_id: thread.id.clone(),
+            sequence: 0,
+            client_request_key: self.client_request_key,
+            sender_kind: ChatSenderKind::Bot,
+            sender_id: bot.id.clone(),
+            profile_id: None,
+            external_sender: None,
+            parts: vec![ChatContentPart::ActionCard(ActionCard {
+                action_id: self.action_id.clone(),
+                kind: "bot_ask".into(),
+                title: self.title.to_owned(),
+                body: self.message.to_owned(),
+                status: "open".into(),
+                options: card_options,
+                resource_ref: self.resource_ref.clone(),
+                payload: self.payload.clone(),
+            })],
+            status: ChatMessageStatus::Completed,
+            created_at: now_ms,
+            updated_at: now_ms,
+        };
+        let (saved_msg, _) = db.append_chat_message(&msg)?;
+        let scope_id = self
+            .target
+            .project_id
+            .filter(|pid| !is_global_project_id(pid))
+            .map(str::to_owned);
+        let action = PendingAction {
+            id: self.action_id,
+            host_id: "local".into(),
             kind: "bot_ask".into(),
-            title: title.to_owned(),
-            body: message.to_owned(),
-            status: "open".into(),
-            options: card_options,
-            resource_ref: resource_ref.clone(),
-            payload: payload.clone(),
-        })],
-        status: ChatMessageStatus::Completed,
-        created_at: now_ms,
-        updated_at: now_ms,
-    };
-    let (saved_msg, _) = db.append_chat_message(&msg)?;
-    let scope_id = project_id
-        .filter(|pid| !is_global_project_id(pid))
-        .map(str::to_owned);
-    let action = PendingAction {
-        id: action_id,
-        host_id: "local".into(),
-        kind: "bot_ask".into(),
-        status: PendingActionStatus::Open,
-        thread_id: thread.id,
-        message_id: Some(saved_msg.id.clone()),
-        bot_id: Some(bot.id),
-        scope_id,
-        resource_ref,
-        acp_session_id: None,
-        source_trust,
-        title: title.to_owned(),
-        payload,
-        expires_at,
-        created_at: now_ms,
-        resolved_at: None,
-        resolved_by: None,
-        resolution_request_key: None,
-        resolution: None,
-        host_offline: false,
-    };
-    db.save_pending_action(&action)?;
-    Ok((saved_msg, action))
+            status: PendingActionStatus::Open,
+            thread_id: thread.id,
+            message_id: Some(saved_msg.id.clone()),
+            bot_id: Some(bot.id),
+            scope_id,
+            resource_ref: self.resource_ref,
+            acp_session_id: None,
+            source_trust: self.source_trust,
+            title: self.title.to_owned(),
+            payload: self.payload,
+            expires_at: self.expires_at,
+            created_at: now_ms,
+            resolved_at: None,
+            resolved_by: None,
+            resolution_request_key: None,
+            resolution: None,
+            host_offline: false,
+        };
+        db.save_pending_action(&action)?;
+        Ok((saved_msg, action))
+    }
 }
 
 pub(super) fn mark_action_card_status(
@@ -475,19 +454,22 @@ pub(super) fn materialize_workflow_run_bot_outputs(
             let title = entry["title"].as_str();
             let message = entry["message"].as_str().unwrap_or_default();
             let embed = entry.get("embed").filter(|v| !v.is_null());
-            post_bot_message_db(
-                db,
-                id_gen,
-                bot,
-                Some(run.project_id.as_str()),
-                run.card_id.as_deref(),
+            BotPostRequest {
+                target: BotMessageTarget {
+                    bot_ref: bot,
+                    project_id: Some(run.project_id.as_str()),
+                    card_id: run.card_id.as_deref(),
+                },
                 title,
                 message,
                 embed,
-                resource_ref.clone(),
-                Some(format!("wf:{}:bot_post:{}:{}:{}", run.id, step, visit, idx)),
-                now_ms,
-            )?;
+                resource_ref: resource_ref.clone(),
+                client_request_key: Some(format!(
+                    "wf:{}:bot_post:{}:{}:{}",
+                    run.id, step, visit, idx
+                )),
+            }
+            .persist(db, id_gen, now_ms)?;
         }
         if let Some(obj) = run.inputs.as_object_mut() {
             obj.remove("pending_bot_posts");
@@ -539,23 +521,23 @@ pub(super) fn materialize_workflow_run_bot_outputs(
             "default_choice": default_choice,
             "on_timeout": on_timeout,
         });
-        create_bot_ask_action_db(
-            db,
-            id_gen,
-            action_id.clone(),
-            bot.as_deref(),
-            Some(run.project_id.as_str()),
-            run.card_id.as_deref(),
-            &title,
-            &message,
-            &options,
+        BotAskRequest {
+            action_id: action_id.clone(),
+            target: BotMessageTarget {
+                bot_ref: bot.as_deref(),
+                project_id: Some(run.project_id.as_str()),
+                card_id: run.card_id.as_deref(),
+            },
+            title: &title,
+            message: &message,
+            options: &options,
             expires_at,
             source_trust,
             resource_ref,
             payload,
-            Some(format!("wf:{}:bot_ask:{}:{}", run.id, step, visit)),
-            now_ms,
-        )?;
+            client_request_key: Some(format!("wf:{}:bot_ask:{}:{}", run.id, step, visit)),
+        }
+        .persist(db, id_gen, now_ms)?;
         if let Some(ask_mut) = run
             .inputs
             .get_mut("pending_bot_ask")
@@ -602,8 +584,8 @@ impl AppServer {
                     continue;
                 };
                 let mut card: Card = db.get(card_id)?;
-                engine::admit_at(db, &config, &mut card, &mut run, enqueue, now_ms)?;
-                materialize_workflow_run_bot_outputs(db, self.id_gen.as_ref(), &mut run, now_ms)?;
+                engine::WorkflowTx::at(db, now_ms).admit(&mut card, &mut run)?;
+                materialize_workflow_run_bot_outputs(db, self.platform.id_gen.as_ref(), &mut run, now_ms)?;
                 cards.push(card.id);
             }
             Ok(cards)
@@ -633,7 +615,7 @@ impl AppServer {
                 if (has_posts || has_unmaterialized_ask)
                     && materialize_workflow_run_bot_outputs(
                         db,
-                        self.id_gen.as_ref(),
+                        self.platform.id_gen.as_ref(),
                         &mut run,
                         now_ms,
                     )?
@@ -681,7 +663,7 @@ impl AppServer {
         let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
             return Ok(false);
         };
-        if self.runtime_handle.lock().unwrap().is_none() {
+        if self.workers.runtime_handle.lock().unwrap().is_none() {
             return Ok(false);
         }
         let now_ms = self.now_ms();
@@ -883,7 +865,7 @@ impl AppServer {
                             format!("wf:{}:agent:{}:{}", run.id, step_key, run.visit)
                         };
                         let msg = ChatMessage {
-                            id: format!("msg-{}", self.id_gen.next_id()),
+                            id: format!("msg-{}", self.platform.id_gen.next_id()),
                             thread_id: card_thread_id.clone(),
                             sequence: 0,
                             client_request_key: Some(req_key),
@@ -965,7 +947,7 @@ impl AppServer {
                         };
                         if let Some(rt_id) = role_free_runtime_id {
                             let msg = ChatMessage {
-                                id: self.id_gen.next_id(),
+                                id: self.platform.id_gen.next_id(),
                                 thread_id: thread.id.clone(),
                                 sequence: 0,
                                 client_request_key: Some(bot_req_key),
@@ -983,17 +965,21 @@ impl AppServer {
                             let (saved, created) = db.append_chat_message(&msg)?;
                             (None, Some(rt_id), thread.id, saved, created)
                         } else {
-                            let saved = post_bot_message_db(
-                                db,
-                                self.id_gen.as_ref(),
-                                Some(bot.id.as_str()),
-                                Some(run.project_id.as_str()),
-                                None,
-                                Some(&title),
-                                &prompt_text,
-                                None,
+                            let saved = BotPostRequest {
+                                target: BotMessageTarget {
+                                    bot_ref: Some(bot.id.as_str()),
+                                    project_id: Some(run.project_id.as_str()),
+                                    card_id: None,
+                                },
+                                title: Some(&title),
+                                message: &prompt_text,
+                                embed: None,
                                 resource_ref,
-                                Some(bot_req_key),
+                                client_request_key: Some(bot_req_key),
+                            }
+                            .persist(
+                                db,
+                                self.platform.id_gen.as_ref(),
                                 now_ms,
                             )?;
                             if let Some(explicit_bot) = matched_bot {
@@ -1163,8 +1149,7 @@ impl AppServer {
                             let _ = db.save(&card);
                         }
                     } else {
-                        let _ = canban_workflow_engine::runtime::complete_cardless_agent_at(
-                            db,
+                        let _ = engine::WorkflowTx::at(db, fail_now).complete_cardless_agent(
                             &mut run,
                             json!({
                                 "error": err_msg,
@@ -1173,7 +1158,6 @@ impl AppServer {
                                 "thread_id": item.thread_id,
                             }),
                             "failed",
-                            fail_now,
                         );
                     }
                     Ok(())
@@ -1256,11 +1240,13 @@ impl AppServer {
                 log(
                     db,
                     &current,
-                    "workspace.prepared",
-                    "system",
-                    "Card workspace prepared",
-                    None,
-                    json!({"workspace": binding}),
+                    crate::CardEvent {
+                        kind: "workspace.prepared",
+                        actor: "system",
+                        message: "Card workspace prepared",
+                        terminal_id: None,
+                        data: json!({"workspace": binding}),
+                    },
                     self.now_ms(),
                 )?;
                 db.save(&current)?;
@@ -1419,16 +1405,13 @@ impl AppServer {
                             "This Workflow entry is disabled or is not a manual trigger"
                         );
                     }
-                    Ok(json!(start(
-                        db,
-                        &self.config(),
+                    Ok(json!(engine::WorkflowTx::at(db, self.now_ms()).start(
                         &mut card,
-                        w.definition,
-                        w.revision,
-                        strp(&p, "entry")?,
-                        None,
-                        false,
-                        self.now_ms(),
+                        engine::StartWorkflowSpec::new(
+                            w.definition,
+                            w.revision,
+                            strp(&p, "entry")?,
+                        ),
                     )?))
                 })?;
                 let _ = self.pump_workflow_bot_outputs();
@@ -1460,7 +1443,7 @@ impl AppServer {
                         db.save(&card)?;
                     } else {
                         crate::scripts::kill_run_scripts_db(db, &self.herdr_client(), &run.id);
-                        engine::stop_run_at(db, &run.id, "cancelled", self.now_ms())?;
+                        engine::WorkflowTx::at(db, self.now_ms()).stop_run(&run.id, "cancelled")?;
                     }
                     Ok(json!({"stopped":true,"live_agents_terminated":false}))
                 })?;
@@ -1493,14 +1476,13 @@ impl AppServer {
                     revise(&card, &p)?;
                     let decision = strp(&p, "decision")?;
                     ensure!(matches!(decision, "approve" | "rework"), "Invalid decision");
-                    approve(
-                        db,
-                        &self.config(),
+                    engine::WorkflowTx::at(db, self.now_ms()).approve(
                         &mut card,
                         &mut run,
-                        decision == "rework",
-                        p["feedback"].as_str(),
-                        self.now_ms(),
+                        engine::ApprovalDecision::from_flag(
+                            decision == "rework",
+                            p["feedback"].as_str(),
+                        ),
                     )?;
                     Ok(json!(run))
                 })?;
@@ -1529,7 +1511,6 @@ impl AppServer {
                     let mut card: Card = db.get(strp(&p, "card_id")?)?;
                     revise(&card, &p)?;
                     ensure!(card.active(), "Restore the Card before merging");
-                    let config = self.config();
                     if let Some(mut run) = db
                         .list::<WorkflowRun>()?
                         .into_iter()
@@ -1542,17 +1523,20 @@ impl AppServer {
                             )
                         });
                         if is_deliver && run.state == "waiting_approval" {
-                            approve(db, &config, &mut card, &mut run, false, None, self.now_ms())?;
+                            engine::WorkflowTx::at(db, self.now_ms()).approve(
+                                &mut card,
+                                &mut run,
+                                engine::ApprovalDecision::Approve,
+                            )?;
                             return Ok(json!(run));
                         }
                         if is_deliver && run.state == "waiting_delivery" {
                             let now_ms = self.now_ms();
                             if card.hold_auto_merge || run.inputs["queued_at"].as_u64().is_none() {
-                                run.inputs["queued_at"] = json!(engine::next_merge_queued_at_ms(
-                                    db,
-                                    &card.project_id,
-                                    now_ms
-                                )?);
+                                run.inputs["queued_at"] = json!(
+                                    engine::WorkflowTx::at(db, now_ms)
+                                        .next_merge_queued_at(&card.project_id)?
+                                );
                                 run.updated_at = now_ms;
                                 db.save(&run)?;
                             }
@@ -1566,7 +1550,8 @@ impl AppServer {
                         if is_deliver
                             && matches!(run.state.as_str(), "failed" | "blocked" | "waiting_agent")
                         {
-                            engine::requeue_delivery_at(db, &mut card, &mut run, self.now_ms())?;
+                            engine::WorkflowTx::at(db, self.now_ms())
+                                .requeue_delivery(&mut card, &mut run)?;
                             return Ok(json!(run));
                         }
                         bail!("Card workflow is currently active at another step");
@@ -1620,17 +1605,9 @@ impl AppServer {
                     card.attention = None;
                     card.revision += 1;
                     db.save(&card)?;
-                    let legacy = w.workflow_id.starts_with("delivery:");
-                    let run = start(
-                        db,
-                        &config,
+                    let run = engine::WorkflowTx::at(db, self.now_ms()).start(
                         &mut card,
-                        w.definition,
-                        w.revision,
-                        &step_id,
-                        None,
-                        legacy,
-                        self.now_ms(),
+                        engine::StartWorkflowSpec::from_revision(w, &step_id, None),
                     )?;
                     Ok(json!(run))
                 })?;
@@ -1674,9 +1651,13 @@ impl AppServer {
                 let mut run = run;
                 let now_ms = self.now_ms();
                 if run.state == "waiting_approval" {
-                    approve(db, &config, &mut card, &mut run, false, None, now_ms)?;
+                    engine::WorkflowTx::at(db, now_ms).approve(
+                        &mut card,
+                        &mut run,
+                        engine::ApprovalDecision::Approve,
+                    )?;
                 } else if run.step_is_deliver() {
-                    engine::requeue_delivery_at(db, &mut card, &mut run, now_ms)?;
+                    engine::WorkflowTx::at(db, now_ms).requeue_delivery(&mut card, &mut run)?;
                 } else if run.state == "failed"
                     && run.step.as_ref().is_some_and(|k| {
                         matches!(
@@ -1715,16 +1696,9 @@ impl AppServer {
                         s.project_id == card.project_id && s.enabled && s.rules.contains_key(&stage)
                     }) && let Ok(w) = published(db, &source.workflow_id)
                     {
-                        start(
-                            db,
-                            &config,
+                        engine::WorkflowTx::at(db, now_ms).start(
                             &mut card,
-                            w.definition,
-                            w.revision,
-                            &stage,
-                            None,
-                            false,
-                            now_ms,
+                            engine::StartWorkflowSpec::new(w.definition, w.revision, &stage),
                         )?;
                     }
                 }
@@ -1737,11 +1711,13 @@ impl AppServer {
                 log(
                     db,
                     &card,
-                    "workflow.approved",
-                    "user",
-                    "Human reviewed and continued the workflow",
-                    None,
-                    json!({}),
+                    crate::CardEvent {
+                        kind: "workflow.approved",
+                        actor: "user",
+                        message: "Human reviewed and continued the workflow",
+                        terminal_id: None,
+                        data: json!({}),
+                    },
                     self.now_ms(),
                 )?;
             }

@@ -154,7 +154,7 @@ impl AppServer {
 
     /// Close is a product lifecycle operation, independent of UI tab shortcuts.
     pub(super) fn close_terminal(&self, p: Value) -> Result<Value> {
-        let _gate = self.terminal_gate.lock().unwrap();
+        let _gate = self.gates.terminal.lock().unwrap();
         ensure!(
             p["execution"].is_null(),
             "Closing a terminal requires a user action"
@@ -671,11 +671,13 @@ impl AppServer {
                     log(
                         db,
                         &current,
-                        "workspace.prepared",
-                        "system",
-                        "Card workspace prepared",
-                        terminal_id,
-                        json!({"workspace":workspace}),
+                        crate::CardEvent {
+                            kind: "workspace.prepared",
+                            actor: "system",
+                            message: "Card workspace prepared",
+                            terminal_id: terminal_id.as_deref(),
+                            data: json!({"workspace":workspace}),
+                        },
                         self.now_ms(),
                     )?;
                     db.save(&current)?;
@@ -693,7 +695,7 @@ impl AppServer {
         let item = s.terminals.iter().find(|t| t.id == terminal_id)?;
         let (core, terminal) = Self::terminal_binding(&s, item)?;
         #[cfg(test)]
-        if !self.observer_running.load(Ordering::SeqCst) {
+        if !self.workers.observer_running.load(Ordering::SeqCst) {
             let client = self.herdr_client();
             if client.status().ok()?["core"]["id"] != core {
                 return None;
@@ -714,7 +716,7 @@ impl AppServer {
     }
 
     pub(super) fn create_terminal(&self, p: Value) -> Result<Value> {
-        let _gate = self.terminal_gate.lock().unwrap();
+        let _gate = self.gates.terminal.lock().unwrap();
         let explicit_size = Self::parse_terminal_size(&p["size"]);
         if let Some(sz) = explicit_size {
             self.record_terminal_size(sz, true);
@@ -741,7 +743,8 @@ impl AppServer {
             .is_some_and(|s| !s.trim().is_empty());
         let explicit_card_arg = p["card_id"].as_str().is_some_and(|s| !s.trim().is_empty())
             || super::parse_card_number(&p["card"]).is_some();
-        let host = canban_pty::host::Host::with_runner(self.config(), self.exec_runner.clone());
+        let host =
+            canban_pty::host::Host::with_runner(self.config(), self.platform.exec_runner.clone());
         let valid_dir = |path: &str| Path::new(path).is_absolute() && host.is_dir(Path::new(path));
         let inherited_dir = inherited_cwd
             .as_deref()
@@ -1040,7 +1043,7 @@ impl AppServer {
                     argv.iter()
                         .map(|v| Ok(v.as_str().context("Invalid command")?.to_owned()))
                         .collect::<Result<Vec<_>>>()?
-                } else if self.exec_runner.is_system()
+                } else if self.platform.exec_runner.is_system()
                     && let Ok(dir) = crate::shell_integration::install(&self.home)
                     && let user_zdotdir = std::env::var("ZDOTDIR").ok()
                     && let Some((hook_argv, hook_env)) =
@@ -1202,7 +1205,7 @@ impl AppServer {
             item_check.agent.is_none(),
             "Legacy PTY agent control has been removed; use agent chat"
         );
-        let _gate = self.terminal_gate.lock().unwrap();
+        let _gate = self.gates.terminal.lock().unwrap();
         let item = item_check;
         let runtime = item
             .runtime
@@ -1310,7 +1313,7 @@ impl AppServer {
             let (core, terminal) =
                 Self::terminal_binding(&s, item).context("No runtime binding")?;
             #[cfg(test)]
-            if !self.observer_running.load(Ordering::SeqCst) {
+            if !self.workers.observer_running.load(Ordering::SeqCst) {
                 let client = self.herdr_client();
                 ensure!(
                     client.status()?["core"]["id"] == core,
@@ -1367,7 +1370,7 @@ impl AppServer {
                 && value["state"] != "finished"
             {
                 #[cfg(test)]
-                if !self.observer_running.load(Ordering::SeqCst) {
+                if !self.workers.observer_running.load(Ordering::SeqCst) {
                     contexts
                         .push(self.directory_context(&snapshot, &item.id, core, terminal, value));
                 }
@@ -1531,7 +1534,7 @@ impl AppServer {
             }
         }
         if observed.is_ok() {
-            let mut q = self.contexts.lock().unwrap();
+            let mut q = self.context_sync.queue.lock().unwrap();
             q.retain_targets(&wanted);
         }
         contexts.sort_by(|a, b| a.terminal_id.cmp(&b.terminal_id));
@@ -1748,7 +1751,7 @@ mod tests {
     fn observe_terminals_keeps_card_agent_context_until_agent_is_marked_finished() {
         let dir = tempfile::tempdir().unwrap();
         let app = AppServer::open(dir.path().join("home"), PathBuf::from("/bin/echo")).unwrap();
-        app.observer_running.store(true, Ordering::SeqCst);
+        app.workers.observer_running.store(true, Ordering::SeqCst);
 
         let proj_dir = dir.path().join("project");
         let worktree_dir = dir.path().join("worktree");
@@ -1932,7 +1935,7 @@ mod tests {
             },
         )
         .unwrap();
-        app.observer_running.store(true, Ordering::SeqCst);
+        app.workers.observer_running.store(true, Ordering::SeqCst);
 
         let repo = dir.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -2034,9 +2037,9 @@ mod tests {
             .collect();
         assert_eq!(ids, vec!["a-term".to_owned(), "z-term".to_owned()]);
 
-        let rev_before = app.state_revision.load(Ordering::SeqCst);
+        let rev_before = app.revisions.state_revision();
         app.observe_terminals().unwrap();
-        let rev_after = app.state_revision.load(Ordering::SeqCst);
+        let rev_after = app.revisions.state_revision();
         assert_eq!(
             rev_before, rev_after,
             "observe_terminals must not emit spurious terminals event when contexts match"
@@ -2117,7 +2120,7 @@ mod tests {
     fn observe_terminals_tracks_shell_command_layer_and_agent_override() {
         let dir = tempfile::tempdir().unwrap();
         let app = AppServer::open(dir.path().join("home"), PathBuf::from("/bin/echo")).unwrap();
-        app.observer_running.store(true, Ordering::SeqCst);
+        app.workers.observer_running.store(true, Ordering::SeqCst);
         let entry = TerminalEntry {
             id: "shell-cmd".into(),
             conversation_id: None,

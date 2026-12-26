@@ -99,7 +99,7 @@ impl AppServer {
     }
 
     pub(super) fn diagnostics_status(&self) -> Result<Value> {
-        if self.exec_runner.is_system() {
+        if self.platform.exec_runner.is_system() {
             canban_pty::refresh_local_shell_path_if_stale(std::time::Duration::from_secs(2));
         }
         let config = self.config();
@@ -107,8 +107,8 @@ impl AppServer {
         let build = self.effective_build();
         let uptime_ms = self.now_ms().saturating_sub(self.started_at);
         let listen_cfg = network::load_listen_config(&self.home);
-        let bound_tcp = self.bound_tcp.lock().unwrap().clone();
-        let paired_devices_count = self.device_store.list().len();
+        let bound_tcp = self.transport.bound_tcp.lock().unwrap().clone();
+        let paired_devices_count = self.transport.device_store.list().len();
 
         let db_path = self.home.join("canban.sqlite");
         let wal_path = self.home.join("canban.sqlite-wal");
@@ -167,26 +167,26 @@ impl AppServer {
             "git",
             "--version",
             &config.hc_env,
-            self.exec_runner.as_ref(),
+            self.platform.exec_runner.as_ref(),
         );
         let python3 = probe_tool(
             "python3",
             "--version",
             &config.hc_env,
-            self.exec_runner.as_ref(),
+            self.platform.exec_runner.as_ref(),
         );
         let cloudflared = probe_tool(
             "cloudflared",
             "--version",
             &config.hc_env,
-            self.exec_runner.as_ref(),
+            self.platform.exec_runner.as_ref(),
         );
-        let tailscale_ip = if self.exec_runner.is_system() {
+        let tailscale_ip = if self.platform.exec_runner.is_system() {
             network::detect_tailscale_ipv4().ok()
         } else {
             None
         };
-        let service_mgr = if self.exec_runner.is_system() {
+        let service_mgr = if self.platform.exec_runner.is_system() {
             network::service_status(&self.home)
         } else {
             json!({
@@ -212,7 +212,7 @@ impl AppServer {
                 canban_runtimes::find_local_executable_with_runner(
                     &cmd_name,
                     &config.hc_env,
-                    self.exec_runner.as_ref(),
+                    self.platform.exec_runner.as_ref(),
                 )
             };
             profile_checks.push(json!({
@@ -224,16 +224,16 @@ impl AppServer {
             }));
         }
 
-        let gh = self.github.status();
+        let gh = self.github_state.auth.status();
 
         Ok(json!({
             "checked_at": self.now_ms(),
             "server": {
-                "server_id": self.identity,
+                "server_id": self.transport.identity,
                 "server_pubkey": self.server_pubkey(),
                 "server_pubkey_fingerprint": self.server_pubkey_fingerprint(),
                 "transport_encryption": canban_transport::NOISE_PATTERN,
-                "hostname": network::hostname_with(self.exec_runner.as_ref()),
+                "hostname": network::hostname_with(self.platform.exec_runner.as_ref()),
                 "pid": std::process::id(),
                 "uptime_ms": uptime_ms,
                 "home": self.home,
@@ -293,8 +293,8 @@ impl AppServer {
 
     pub(super) fn host_probe_payload(&self) -> Value {
         json!({
-            "server_id": self.identity,
-            "hostname": network::hostname_with(self.exec_runner.as_ref()),
+            "server_id": self.transport.identity,
+            "hostname": network::hostname_with(self.platform.exec_runner.as_ref()),
             "platform": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
             "version": env!("CARGO_PKG_VERSION"),
             "api_version": self.api_version(),

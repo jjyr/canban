@@ -539,14 +539,12 @@ struct ScriptOutcome<'a> {
 
 impl AppServer {
     pub(super) fn wake_scripts(&self) {
-        if let Some(notify) = self.script_wake.lock().unwrap().as_ref() {
-            notify.notify_one();
-        }
+        self.workers.wake_scripts();
     }
 
     /// Wakes the background script worker in daemon mode; runs synchronously for in-process callers.
     pub(crate) fn request_scripts(&self) {
-        if let Some(notify) = self.script_wake.lock().unwrap().clone() {
+        if let Some(notify) = self.workers.script_wake.lock().unwrap().clone() {
             notify.notify_one();
         } else {
             let _ = self.pump_scripts();
@@ -554,9 +552,10 @@ impl AppServer {
     }
 
     pub(crate) fn pump_scripts(&self) -> Result<bool> {
-        let use_herdr = match self.script_execution_mode {
+        let use_herdr = match self.platform.script_execution_mode {
             ScriptExecutionMode::Auto => {
-                self.observer_running.load(Ordering::SeqCst) && self.exec_runner.is_system()
+                self.workers.observer_running.load(Ordering::SeqCst)
+                    && self.platform.exec_runner.is_system()
             }
             ScriptExecutionMode::Inline => false,
             ScriptExecutionMode::Herdr => true,
@@ -658,11 +657,13 @@ impl AppServer {
                         log(
                             db,
                             &current,
-                            "workspace.prepared",
-                            "system",
-                            "Card workspace prepared",
-                            None,
-                            json!({"workspace": binding}),
+                            crate::CardEvent {
+                                kind: "workspace.prepared",
+                                actor: "system",
+                                message: "Card workspace prepared",
+                                terminal_id: None,
+                                data: json!({"workspace": binding}),
+                            },
                             self.now_ms(),
                         )?;
                         db.save(&current)?;
@@ -693,11 +694,11 @@ impl AppServer {
         canban_context::atomic_with_durability(
             &script_file,
             command_body.as_bytes(),
-            self.fs_durability,
+            self.platform.fs_durability,
         )?;
-        canban_context::atomic_with_durability(&env_file, b"", self.fs_durability)?;
-        canban_context::atomic_with_durability(&output_file, b"", self.fs_durability)?;
-        canban_context::atomic_with_durability(&raw_log_file, b"", self.fs_durability)?;
+        canban_context::atomic_with_durability(&env_file, b"", self.platform.fs_durability)?;
+        canban_context::atomic_with_durability(&output_file, b"", self.platform.fs_durability)?;
+        canban_context::atomic_with_durability(&raw_log_file, b"", self.platform.fs_durability)?;
 
         let protected = build_step_context_env(StepEnvContext {
             cli: &self.cli,
@@ -864,7 +865,7 @@ impl AppServer {
             canban_context::atomic_with_durability(
                 &local_log,
                 log_body.as_bytes(),
-                self.fs_durability,
+                self.platform.fs_durability,
             )?;
             let log_rel = canban_context::relative(&self.home, &local_log)?;
 
@@ -907,17 +908,16 @@ impl AppServer {
             let cid = card_opt.as_ref().map(|c| c.id.clone());
             let now_ms = self.now_ms();
 
+            let wf_tx = canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms);
             if let Some(card) = &mut card_opt {
                 if succeeded || out.continue_on_error {
-                    canban_workflow_engine::runtime::complete_script_at(
-                        db,
-                        &config,
+                    wf_tx.complete_script(
                         card,
                         &mut current_run,
-                        output_val,
-                        &exported_env,
-                        enqueue,
-                        now_ms,
+                        canban_workflow_engine::runtime::ScriptOutcome {
+                            output: output_val,
+                            exported_env: &exported_env,
+                        },
                     )?;
                 } else {
                     let code_desc = if out.timed_out {
@@ -938,26 +938,26 @@ impl AppServer {
                             out.step_id
                         )
                     };
-                    canban_workflow_engine::runtime::fail_script_at(
-                        db,
-                        &config,
+                    wf_tx.fail_script(
                         card,
                         &mut current_run,
-                        output_val,
-                        &exported_env,
-                        &summary,
-                        &detail,
-                        enqueue,
-                        now_ms,
+                        canban_workflow_engine::runtime::ScriptFailure {
+                            outcome: canban_workflow_engine::runtime::ScriptOutcome {
+                                output: output_val,
+                                exported_env: &exported_env,
+                            },
+                            summary: &summary,
+                            detail_feedback: &detail,
+                        },
                     )?;
                 }
             } else if succeeded || out.continue_on_error {
-                canban_workflow_engine::runtime::complete_cardless_script_at(
-                    db,
+                wf_tx.complete_cardless_script(
                     &mut current_run,
-                    output_val,
-                    &exported_env,
-                    now_ms,
+                    canban_workflow_engine::runtime::ScriptOutcome {
+                        output: output_val,
+                        exported_env: &exported_env,
+                    },
                 )?;
             } else {
                 let code_desc = if out.timed_out {
@@ -978,14 +978,16 @@ impl AppServer {
                         out.step_id
                     )
                 };
-                canban_workflow_engine::runtime::fail_cardless_script_at(
-                    db,
+                wf_tx.fail_cardless_script(
                     &mut current_run,
-                    output_val,
-                    &exported_env,
-                    &summary,
-                    &detail,
-                    now_ms,
+                    canban_workflow_engine::runtime::ScriptFailure {
+                        outcome: canban_workflow_engine::runtime::ScriptOutcome {
+                            output: output_val,
+                            exported_env: &exported_env,
+                        },
+                        summary: &summary,
+                        detail_feedback: &detail,
+                    },
                 )?;
             }
             Ok(Some(cid))
@@ -1422,7 +1424,7 @@ impl AppServer {
                 unset_keys: &prep.unset_keys,
                 log_path: &prep.raw_log_file,
                 timeout_secs: prep.timeout_secs,
-                runner: self.exec_runner.as_ref(),
+                runner: self.platform.exec_runner.as_ref(),
             }) {
                 Ok((exit_code, timed_out)) => {
                     self.finalize_prepared_script(&run, &step_id, &prep, "", exit_code, timed_out)?;
@@ -1452,7 +1454,6 @@ impl AppServer {
         summary: &str,
         continue_on_error: bool,
     ) -> Result<()> {
-        let config = self.config();
         let finalized: Option<Option<String>> = self.store.lock().unwrap().write(|db| {
             let mut current_run: WorkflowRun = db.get(run_id)?;
             if !current_run.active()
@@ -1480,7 +1481,7 @@ impl AppServer {
             canban_context::atomic_with_durability(
                 &local_log,
                 summary.as_bytes(),
-                self.fs_durability,
+                self.platform.fs_durability,
             )?;
             let log_rel = canban_context::relative(&self.home, &local_log)?;
             let output_val = collect_script_outputs(
@@ -1494,49 +1495,51 @@ impl AppServer {
             );
             let cid = card_opt.as_ref().map(|c| c.id.clone());
             let now_ms = self.now_ms();
+            let empty_env = BTreeMap::new();
+            let wf_tx = canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms);
             if let Some(card) = &mut card_opt {
                 if continue_on_error {
-                    canban_workflow_engine::runtime::complete_script_at(
-                        db,
-                        &config,
+                    wf_tx.complete_script(
                         card,
                         &mut current_run,
-                        output_val,
-                        &BTreeMap::new(),
-                        enqueue,
-                        now_ms,
+                        canban_workflow_engine::runtime::ScriptOutcome {
+                            output: output_val,
+                            exported_env: &empty_env,
+                        },
                     )?;
                 } else {
-                    canban_workflow_engine::runtime::fail_script_at(
-                        db,
-                        &config,
+                    wf_tx.fail_script(
                         card,
                         &mut current_run,
-                        output_val,
-                        &BTreeMap::new(),
-                        summary,
-                        summary,
-                        enqueue,
-                        now_ms,
+                        canban_workflow_engine::runtime::ScriptFailure {
+                            outcome: canban_workflow_engine::runtime::ScriptOutcome {
+                                output: output_val,
+                                exported_env: &empty_env,
+                            },
+                            summary,
+                            detail_feedback: summary,
+                        },
                     )?;
                 }
             } else if continue_on_error {
-                canban_workflow_engine::runtime::complete_cardless_script_at(
-                    db,
+                wf_tx.complete_cardless_script(
                     &mut current_run,
-                    output_val,
-                    &BTreeMap::new(),
-                    now_ms,
+                    canban_workflow_engine::runtime::ScriptOutcome {
+                        output: output_val,
+                        exported_env: &empty_env,
+                    },
                 )?;
             } else {
-                canban_workflow_engine::runtime::fail_cardless_script_at(
-                    db,
+                wf_tx.fail_cardless_script(
                     &mut current_run,
-                    output_val,
-                    &BTreeMap::new(),
-                    summary,
-                    summary,
-                    now_ms,
+                    canban_workflow_engine::runtime::ScriptFailure {
+                        outcome: canban_workflow_engine::runtime::ScriptOutcome {
+                            output: output_val,
+                            exported_env: &empty_env,
+                        },
+                        summary,
+                        detail_feedback: summary,
+                    },
                 )?;
             }
             Ok(Some(cid))

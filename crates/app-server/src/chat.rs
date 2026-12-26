@@ -758,7 +758,7 @@ impl AppServer {
                 .get()
                 .and_then(std::sync::Weak::upgrade)
                 .and_then(|srv| {
-                    let handle = self.runtime_handle.lock().unwrap().clone()?;
+                    let handle = self.workers.runtime_handle.lock().unwrap().clone()?;
                     Some((srv, handle))
                 })
         } else {
@@ -1009,7 +1009,10 @@ impl AppServer {
                     .is_err()
                     && self
                         .acp_runtime
-                        .try_acquire_active_turn(&thread_id, None, Vec::new(), None, None, None)
+                        .try_acquire_active_turn(
+                            &thread_id,
+                            crate::acp_runtime::TurnSlotScope::default(),
+                        )
                         .is_ok()
                 {
                     let _competitor_cleanup = TurnSlotGuard {
@@ -1066,13 +1069,15 @@ impl AppServer {
             self.ensure_card_worktree_for_thread(&thread_id, cwd_override.as_deref());
             let token = self.acp_runtime.try_acquire_active_turn(
                 &thread_id,
-                bot_override
-                    .as_deref()
-                    .map(|b| crate::bots::canonical_bot_id(b).to_owned()),
-                inherited_delegation_chain,
-                inherited_wf_run.clone(),
-                inherited_wf_step.clone(),
-                inherited_card_id.clone(),
+                crate::acp_runtime::TurnSlotScope {
+                    bot_id: bot_override
+                        .as_deref()
+                        .map(|b| crate::bots::canonical_bot_id(b).to_owned()),
+                    delegation_chain: inherited_delegation_chain,
+                    workflow_run_id: inherited_wf_run.clone(),
+                    workflow_step_key: inherited_wf_step.clone(),
+                    card_id: inherited_card_id.clone(),
+                },
             )?;
             slot_guard = Some(TurnSlotGuard {
                 server: self,
@@ -1791,7 +1796,6 @@ impl AppServer {
                         "bot_ask resolution requires a non-empty choice, option_id, or decision",
                     )?;
                 let now_ms = self.now_ms();
-                let config = self.config();
                 let (resumed_workflow, affected_card, resumed_schedule) =
                     self.store.lock().unwrap().write(|db| {
                         if let Some(msg_id) = action.message_id.as_deref() {
@@ -1813,23 +1817,19 @@ impl AppServer {
                             if let Ok(mut run) = db.get::<canban_types::WorkflowRun>(run_id)
                                 && run.state == "waiting_bot_ask"
                             {
+                                let wf_tx =
+                                    canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms);
                                 if let Some(card_id) = run.card_id.clone() {
                                     if let Ok(mut card) = db.get::<canban_types::Card>(&card_id) {
-                                        let mut q = super::enqueue;
-                                        canban_workflow_engine::runtime::resolve_bot_ask_card_at(
-                                            db, &config, &mut card, &mut run, choice, &mut q,
-                                            now_ms,
-                                        )?;
+                                        wf_tx.resolve_bot_ask_card(&mut card, &mut run, choice)?;
                                         affected_card = Some(card_id);
                                     }
                                 } else {
-                                    canban_workflow_engine::runtime::resolve_bot_ask_at(
-                                        db, &mut run, choice, now_ms,
-                                    )?;
+                                    wf_tx.resolve_bot_ask(&mut run, choice)?;
                                 }
                                 super::workflow::materialize_workflow_run_bot_outputs(
                                     db,
-                                    self.id_gen.as_ref(),
+                                    self.platform.id_gen.as_ref(),
                                     &mut run,
                                     now_ms,
                                 )?;

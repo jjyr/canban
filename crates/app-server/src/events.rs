@@ -210,15 +210,16 @@ pub(super) fn pump_at_with_prune_state(
                 }
                 Ok(run.id)
             } else {
-                let run = canban_workflow_engine::runtime::start_cardless_at(
-                    db,
-                    &w.project_id,
-                    w.definition,
-                    w.revision,
-                    entry,
-                    Some(d.event_id.clone()),
-                    now_ms,
-                )?;
+                let project_id = w.project_id.clone();
+                let run = canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms)
+                    .start_cardless(
+                        &project_id,
+                        canban_workflow_engine::runtime::StartWorkflowSpec::from_revision(
+                            w,
+                            entry,
+                            Some(d.event_id.clone()),
+                        ),
+                    )?;
                 Ok(run.id)
             }
         })();

@@ -446,13 +446,8 @@ impl AppServer {
                     let mut current_card: Card = db.get(&head_card_id)?;
                     let mut current_run: WorkflowRun = db.get(&head_run_id)?;
                     if current_run.state == "waiting_delivery" {
-                        canban_workflow_engine::runtime::hold_delivery_at(
-                            db,
-                            &mut current_card,
-                            &mut current_run,
-                            &reason,
-                            self.now_ms(),
-                        )?;
+                        canban_workflow_engine::runtime::WorkflowTx::at(db, self.now_ms())
+                            .hold_delivery(&mut current_card, &mut current_run, &reason)?;
                         return Ok(true);
                     }
                     Ok(false)
@@ -504,7 +499,7 @@ impl AppServer {
             })
             .collect();
         let default_acp_agent =
-            crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref());
+            crate::bots::resolve_default_acp_agent(&config, self.platform.exec_runner.as_ref());
         let batch_target_id = cfg
             .conflict_bot
             .clone()
@@ -579,7 +574,7 @@ impl AppServer {
                     batch.state = "testing".into();
                     self.store.lock().unwrap().write(|db| db.save(&batch))?;
                     self.emit("review", None);
-                    if let Some(hook) = self.on_batch_tests_hook.lock().unwrap().clone() {
+                    if let Some(hook) = self.sim.on_batch_tests_hook.lock().unwrap().clone() {
                         hook(&project.id, &worktree);
                     }
                     let log_path = self
@@ -631,16 +626,7 @@ impl AppServer {
                                     self.store.lock().unwrap().write(|db| {
                                         for (card, run) in &candidates {
                                             if let Ok(c) = db.get::<Card>(&card.id) {
-                                                log(
-                                                    db,
-                                                    &c,
-                                                    "review.merge_retry",
-                                                    "system",
-                                                    "Target branch advanced during batch delivery; retrying",
-                                                    None,
-                                                    json!({"target_branch":target_branch,"batch_id":batch_id,"workflow_run_id":run.id}),
-                                                    now_ms,
-                                                )?;
+                                                log(db, &c, crate::CardEvent { kind: "review.merge_retry", actor: "system", message: "Target branch advanced during batch delivery; retrying", terminal_id: None, data: json!({"target_branch":target_branch,"batch_id":batch_id,"workflow_run_id":run.id}) }, now_ms)?;
                                             }
                                         }
                                         Ok(())
@@ -751,7 +737,7 @@ impl AppServer {
                 return Ok(());
             }
             let rt_id = cfg.conflict_runtime.clone().unwrap_or_else(|| {
-                crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref())
+                crate::bots::resolve_default_acp_agent(&config, self.platform.exec_runner.as_ref())
             });
             if let Some(disabled_rt) = config
                 .runtimes
@@ -797,21 +783,22 @@ impl AppServer {
                 let mut run: WorkflowRun = db.get(&offending_run_id)?;
                 if run.state == "waiting_delivery" {
                     let now_ms = self.now_ms();
-                    canban_workflow_engine::runtime::hold_delivery_at(
-                        db, &mut card, &mut run, &reason, now_ms,
-                    )?;
+                    canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms)
+                        .hold_delivery(&mut card, &mut run, &reason)?;
                     log(
                         db,
                         &card,
-                        if is_conflict {
-                            "review.merge_conflict"
-                        } else {
-                            "review.batch_test_failed"
+                        crate::CardEvent {
+                            kind: if is_conflict {
+                                "review.merge_conflict"
+                            } else {
+                                "review.batch_test_failed"
+                            },
+                            actor: "system",
+                            message: &reason,
+                            terminal_id: None,
+                            data: json!({"batch_id":batch.id,"workflow_run_id":run.id}),
                         },
-                        "system",
-                        &reason,
-                        None,
-                        json!({"batch_id":batch.id,"workflow_run_id":run.id}),
                         now_ms,
                     )?;
                 }
@@ -919,26 +906,17 @@ impl AppServer {
                         "Batch test verification failed; {display_label} queued in _merge_queue"
                     )
                 };
-                log(
-                    db,
-                    &current_card,
-                    if is_conflict {
+                log(db, &current_card, crate::CardEvent { kind: if is_conflict {
                         "review.merge_conflict"
                     } else {
                         "review.batch_test_failed"
-                    },
-                    "system",
-                    &msg,
-                    None,
-                    json!({
+                    }, actor: "system", message: &msg, terminal_id: None, data: json!({
                         "batch_id": batch.id,
                         "thread_id": thread_id,
                         "failure_kind": failure_kind,
                         "conflict_card_number": batch.conflict_card_number,
                         "conflict_files": batch.conflict_files,
-                    }),
-                    now_ms,
-                )?;
+                    }) }, now_ms)?;
             }
             Ok(())
         })?;
@@ -960,7 +938,6 @@ impl AppServer {
         verb: &str,
         actor: &str,
     ) -> Result<()> {
-        let config = self.config();
         let short_id = batch.short_id().to_owned();
         let batch_id = batch.id.clone();
         let target_branch = batch.target_branch.clone();
@@ -1018,23 +995,9 @@ impl AppServer {
                 if !push_ok {
                     let reason = push_err_msg.clone().unwrap_or_default();
                     db.save(&card)?;
-                    log(
-                        db,
-                        &card,
-                        "review.upstream_sync_failed",
-                        actor,
-                        &reason,
-                        if delete_transient_row {
-                            None
-                        } else {
-                            Some(batch_id.clone())
-                        },
-                        json!({"commit":head_sha,"target_branch":target_branch,"batch_id":batch_id,"workflow_run_id":run.id}),
-                        resolved_at,
-                    )?;
-                    canban_workflow_engine::runtime::hold_delivery_at(
-                        db, &mut card, &mut run, &reason, resolved_at,
-                    )?;
+                    log(db, &card, crate::CardEvent { kind: "review.upstream_sync_failed", actor, message: &reason, terminal_id: if delete_transient_row { None } else { Some(batch_id.as_str()) }, data: json!({"commit":head_sha,"target_branch":target_branch,"batch_id":batch_id,"workflow_run_id":run.id}) }, resolved_at)?;
+                    canban_workflow_engine::runtime::WorkflowTx::at(db, resolved_at)
+                        .hold_delivery(&mut card, &mut run, &reason)?;
                 } else {
                     let synced = remote_name.is_some();
                     let msg = match (&remote_name, push_err_msg.as_deref()) {
@@ -1055,29 +1018,9 @@ impl AppServer {
                         merged_data["queued_at"] = json!(q);
                         delivery_out["queued_at"] = json!(q);
                     }
-                    log(
-                        db,
-                        &card,
-                        "review.merged",
-                        actor,
-                        &msg,
-                        if delete_transient_row {
-                            None
-                        } else {
-                            Some(batch_id.clone())
-                        },
-                        merged_data,
-                        resolved_at,
-                    )?;
-                    canban_workflow_engine::runtime::complete_delivery_at(
-                        db,
-                        &config,
-                        &mut card,
-                        &mut run,
-                        delivery_out,
-                        enqueue,
-                        resolved_at,
-                    )?;
+                    log(db, &card, crate::CardEvent { kind: "review.merged", actor, message: &msg, terminal_id: if delete_transient_row { None } else { Some(batch_id.as_str()) }, data: merged_data }, resolved_at)?;
+                    canban_workflow_engine::runtime::WorkflowTx::at(db, resolved_at)
+                        .complete_delivery(&mut card, &mut run, delivery_out)?;
                     merged_cards.push(card.id.clone());
                 }
             }
@@ -1101,7 +1044,7 @@ impl AppServer {
         let Some(server_arc) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
             return Ok(());
         };
-        if self.runtime_handle.lock().unwrap().is_none() {
+        if self.workers.runtime_handle.lock().unwrap().is_none() {
             return Ok(());
         }
         let config = self.config();
@@ -1190,7 +1133,7 @@ impl AppServer {
                 let effective_rt = if raw_target.is_empty()
                     || canban_types::is_legacy_role_id(raw_target)
                 {
-                    crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref())
+                    crate::bots::resolve_default_acp_agent(&config, self.platform.exec_runner.as_ref())
                 } else {
                     raw_target.to_owned()
                 };
@@ -1249,12 +1192,12 @@ impl AppServer {
                     (resume_prompt, existing, false)
                 } else {
                     let msg = canban_bots::ChatMessage {
-                        id: format!("msg-{}", self.id_gen.next_id()),
+                        id: format!("msg-{}", self.platform.id_gen.next_id()),
                         thread_id: thread_id.clone(),
                         sequence: 0,
                         client_request_key: Some(format!(
                             "{resume_key_prefix}{}",
-                            self.id_gen.next_id()
+                            self.platform.id_gen.next_id()
                         )),
                         sender_kind: canban_bots::ChatSenderKind::System,
                         sender_id: format!("merge_batch:{}", batch.id),
@@ -1272,7 +1215,7 @@ impl AppServer {
                 }
             } else {
                 let msg = canban_bots::ChatMessage {
-                    id: format!("msg-{}", self.id_gen.next_id()),
+                    id: format!("msg-{}", self.platform.id_gen.next_id()),
                     thread_id: thread_id.clone(),
                     sequence: 0,
                     client_request_key: Some(format!("merge_batch:{}", batch.id)),
@@ -1583,18 +1526,19 @@ impl AppServer {
                         now_ms,
                     ))?;
                 } else {
-                    canban_workflow_engine::runtime::hold_delivery_at(
-                        db, &mut card, &mut run, reason, now_ms,
-                    )?;
+                    canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms)
+                        .hold_delivery(&mut card, &mut run, reason)?;
                 }
                 log(
                     db,
                     &card,
-                    event_kind,
-                    actor,
-                    reason,
-                    Some(batch.id.clone()),
-                    json!({"batch_id":batch.id,"workflow_run_id":run.id}),
+                    crate::CardEvent {
+                        kind: event_kind,
+                        actor,
+                        message: reason,
+                        terminal_id: Some(batch.id.as_str()),
+                        data: json!({"batch_id":batch.id,"workflow_run_id":run.id}),
+                    },
                     now_ms,
                 )?;
             }
@@ -1639,24 +1583,26 @@ impl AppServer {
             if !run.active() || !run.step_is_deliver() {
                 continue;
             }
+            let wf_tx = canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms);
             if run.state == "waiting_approval" {
-                let config = self.config();
-                canban_workflow_engine::runtime::approve_with_feedback_at(
-                    db, &config, &mut card, &mut run, false, None, enqueue, now_ms,
+                wf_tx.approve(
+                    &mut card,
+                    &mut run,
+                    canban_workflow_engine::runtime::ApprovalDecision::Approve,
                 )?;
             } else {
-                canban_workflow_engine::runtime::requeue_delivery_at(
-                    db, &mut card, &mut run, now_ms,
-                )?;
+                wf_tx.requeue_delivery(&mut card, &mut run)?;
             }
             log(
                 db,
                 &card,
-                "execution.retry_queued",
-                "user",
-                "Queued in merge queue",
-                Some(entry.id.clone()),
-                json!({"terminal_id":entry.id,"workflow_run_id":run.id,"queued_for_delivery":true}),
+                crate::CardEvent {
+                    kind: "execution.retry_queued",
+                    actor: "user",
+                    message: "Queued in merge queue",
+                    terminal_id: Some(entry.id.as_str()),
+                    data: json!({"terminal_id":entry.id,"workflow_run_id":run.id,"queued_for_delivery":true}),
+                },
                 now_ms,
             )?;
             retried += 1;
@@ -1840,7 +1786,11 @@ impl AppServer {
                 .join(&batch.id)
                 .join("reports")
                 .join(format!("{report_id}.md"));
-            canban_context::atomic_with_durability(&path, body.as_bytes(), self.fs_durability)?;
+            canban_context::atomic_with_durability(
+                &path,
+                body.as_bytes(),
+                self.platform.fs_durability,
+            )?;
             Some(canban_context::relative(&self.home, &path)?)
         } else {
             None
@@ -1884,16 +1834,7 @@ impl AppServer {
                 })?;
                 for item in &batch.items {
                     if let Ok(card) = db.get::<Card>(&item.card_id) {
-                        log(
-                            db,
-                            &card,
-                            "execution.reported",
-                            &actor,
-                            &format!("working: {message}"),
-                            Some(batch.id.clone()),
-                            json!({"batch_id":batch.id,"state":"working","path":report_path}),
-                            now_ms,
-                        )?;
+                        log(db, &card, crate::CardEvent { kind: "execution.reported", actor: &actor, message: &format!("working: {message}"), terminal_id: Some(batch.id.as_str()), data: json!({"batch_id":batch.id,"state":"working","path":report_path}) }, now_ms)?;
                     }
                 }
                 Ok(())
@@ -2121,17 +2062,18 @@ impl AppServer {
                 let mut card: Card = db.get(&item.card_id)?;
                 let mut run: WorkflowRun = db.get(&item.workflow_run_id)?;
                 if run.state == "waiting_batch" {
-                    canban_workflow_engine::runtime::hold_delivery_at(
-                        db, &mut card, &mut run, reason, now_ms,
-                    )?;
+                    canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms)
+                        .hold_delivery(&mut card, &mut run, reason)?;
                     log(
                         db,
                         &card,
-                        "review.batch_evicted",
-                        actor,
-                        reason,
-                        Some(batch.id.clone()),
-                        json!({"batch_id":batch.id,"workflow_run_id":run.id}),
+                        crate::CardEvent {
+                            kind: "review.batch_evicted",
+                            actor,
+                            message: reason,
+                            terminal_id: Some(batch.id.as_str()),
+                            data: json!({"batch_id":batch.id,"workflow_run_id":run.id}),
+                        },
                         now_ms,
                     )?;
                 }
@@ -2211,23 +2153,12 @@ impl AppServer {
                     continue;
                 };
                 if run.state == "waiting_batch" {
-                    canban_workflow_engine::runtime::hold_delivery_at(
-                        db,
+                    canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms).hold_delivery(
                         &mut card,
                         &mut run,
                         "Merge batch conversation closed by user; resume or retry to queue again",
-                        now_ms,
                     )?;
-                    log(
-                        db,
-                        &card,
-                        "execution.close_requested",
-                        "user",
-                        "Merge batch conversation closed by user",
-                        None,
-                        json!({"batch_id":batch.id,"thread_id":thread_id,"workflow_run_id":run.id}),
-                        now_ms,
-                    )?;
+                    log(db, &card, crate::CardEvent { kind: "execution.close_requested", actor: "user", message: "Merge batch conversation closed by user", terminal_id: None, data: json!({"batch_id":batch.id,"thread_id":thread_id,"workflow_run_id":run.id}) }, now_ms)?;
                 }
             }
             Ok(true)
@@ -2281,21 +2212,21 @@ impl AppServer {
                 continue;
             };
             if run.state == "waiting_batch" {
-                canban_workflow_engine::runtime::hold_delivery_at(
-                    db,
+                canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms).hold_delivery(
                     &mut card,
                     &mut run,
                     "Merge batch terminal closed by user; resume or retry to queue again",
-                    now_ms,
                 )?;
                 log(
                     db,
                     &card,
-                    "execution.close_requested",
-                    "user",
-                    "Merge batch terminal closed by user",
-                    Some(batch.id.clone()),
-                    json!({"batch_id":batch.id,"workflow_run_id":run.id}),
+                    crate::CardEvent {
+                        kind: "execution.close_requested",
+                        actor: "user",
+                        message: "Merge batch terminal closed by user",
+                        terminal_id: Some(batch.id.as_str()),
+                        data: json!({"batch_id":batch.id,"workflow_run_id":run.id}),
+                    },
                     now_ms,
                 )?;
             }

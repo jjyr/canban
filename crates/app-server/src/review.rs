@@ -194,7 +194,7 @@ impl AppServer {
             let plan=self.ops().review_preview(&project,&card,p["target_branch"].as_str())?;
             ensure!(plan.token==strp(&p,"token")?,"Review is stale; refresh the diff before accepting");
             ensure!(plan.merge_allowed,"{}",plan.reason.as_deref().unwrap_or("Merge unavailable"));
-            log(db,&card,"review.merge_started","user","Accepted reviewed changes for commit/merge",None,json!({"request_key":key,"target_branch":plan.target_branch,"target_head":plan.target_head,"card_head":plan.card_head,"strategy":strategy,"token":plan.token}),self.now_ms())?;
+            log(db, &card, crate::CardEvent { kind: "review.merge_started", actor: "user", message: "Accepted reviewed changes for commit/merge", terminal_id: None, data: json!({"request_key":key,"target_branch":plan.target_branch,"target_head":plan.target_head,"card_head":plan.card_head,"strategy":strategy,"token":plan.token}) }, self.now_ms())?;
             execute=true;context=Some((card,project,plan,strategy));
             Ok(json!({"state":"unknown","request_key":key,"message":"Merge intent saved; inspect Git heads before repeating an uncertain delivery"}))
         })?;
@@ -241,15 +241,12 @@ impl AppServer {
                             })
                         {
                             completed_deliver = true;
-                            canban_workflow_engine::runtime::complete_delivery_at(
-                                db,
-                                &self.config(),
-                                &mut current,
-                                &mut active_run,
-                                json!({"state":"merged","commit":commit,"target_branch":plan.target_branch,"manual":true}),
-                                enqueue,
-                                resolved_at,
-                            )?;
+                            canban_workflow_engine::runtime::WorkflowTx::at(db, resolved_at)
+                                .complete_delivery(
+                                    &mut current,
+                                    &mut active_run,
+                                    json!({"state":"merged","commit":commit,"target_branch":plan.target_branch,"manual":true}),
+                                )?;
                         }
                     }
                     if !completed_deliver
@@ -267,12 +264,12 @@ impl AppServer {
                             )?;
                         }
                     }
-                    log(db,&current,"review.merged","user",&format!("Merged into {}",plan.target_branch),None,json!({"commit":commit,"target_branch":plan.target_branch,"request_key":key}),resolved_at)?;
+                    log(db, &current, crate::CardEvent { kind: "review.merged", actor: "user", message: &format!("Merged into {}",plan.target_branch), terminal_id: None, data: json!({"commit":commit,"target_branch":plan.target_branch,"request_key":key}) }, resolved_at)?;
                     json!({"state":"merged","commit":commit,"target_branch":plan.target_branch,"card_id":card.id})
                 }
                 Err(error)=>{
                     let message=format!("{error:#}");attention(db,&mut current,&message,now_ms)?;
-                    log(db,&current,"review.merge_failed","system",&message,None,json!({"target_branch":plan.target_branch,"request_key":key}),now_ms)?;
+                    log(db, &current, crate::CardEvent { kind: "review.merge_failed", actor: "system", message: &message, terminal_id: None, data: json!({"target_branch":plan.target_branch,"request_key":key}) }, now_ms)?;
                     json!({"state":"failed","message":message,"target_branch":plan.target_branch,"card_id":card.id})
                 }
             };
@@ -292,7 +289,7 @@ impl AppServer {
         Ok(value)
     }
     fn auto_archive_utc_offset_secs(&self) -> Option<i64> {
-        if self.exec_runner.is_system() {
+        if self.platform.exec_runner.is_system() {
             None
         } else {
             Some(0)
@@ -470,13 +467,12 @@ impl AppServer {
                     let mut current_card: Card = db.get(&card_id)?;
                     let mut current_run: WorkflowRun = db.get(&run_id)?;
                     if current_run.state == "waiting_delivery" && current_card.hold_auto_merge {
-                        canban_workflow_engine::runtime::hold_delivery_at(
-                            db,
-                            &mut current_card,
-                            &mut current_run,
-                            "Auto-merge held by user; approve or resume to merge",
-                            self.now_ms(),
-                        )?;
+                        canban_workflow_engine::runtime::WorkflowTx::at(db, self.now_ms())
+                            .hold_delivery(
+                                &mut current_card,
+                                &mut current_run,
+                                "Auto-merge held by user; approve or resume to merge",
+                            )?;
                         return Ok(true);
                     }
                     Ok(false)
@@ -629,13 +625,12 @@ impl AppServer {
                 let mut current_card: Card = db.get(&card.id)?;
                 let mut current_run: WorkflowRun = db.get(&run.id)?;
                 if current_run.state == "waiting_delivery" {
-                    canban_workflow_engine::runtime::hold_delivery_at(
-                        db,
-                        &mut current_card,
-                        &mut current_run,
-                        "Auto-merge held by user; approve or resume to merge",
-                        self.now_ms(),
-                    )?;
+                    canban_workflow_engine::runtime::WorkflowTx::at(db, self.now_ms())
+                        .hold_delivery(
+                            &mut current_card,
+                            &mut current_run,
+                            "Auto-merge held by user; approve or resume to merge",
+                        )?;
                     return Ok(true);
                 }
                 Ok(false)
@@ -652,15 +647,12 @@ impl AppServer {
                 let mut current_card: Card = db.get(&card.id)?;
                 let mut current_run: WorkflowRun = db.get(&run.id)?;
                 if current_run.state == "waiting_delivery" {
-                    canban_workflow_engine::runtime::complete_delivery_at(
-                        db,
-                        &config,
-                        &mut current_card,
-                        &mut current_run,
-                        json!({"state":"delivered","mode":"no_worktree"}),
-                        enqueue,
-                        self.now_ms(),
-                    )?;
+                    canban_workflow_engine::runtime::WorkflowTx::at(db, self.now_ms())
+                        .complete_delivery(
+                            &mut current_card,
+                            &mut current_run,
+                            json!({"state":"delivered","mode":"no_worktree"}),
+                        )?;
                     return Ok(true);
                 }
                 Ok(false)
@@ -722,13 +714,8 @@ impl AppServer {
                 let mut current_card: Card = db.get(&card.id)?;
                 let mut current_run: WorkflowRun = db.get(&run.id)?;
                 if current_run.state == "waiting_delivery" {
-                    canban_workflow_engine::runtime::hold_delivery_at(
-                        db,
-                        &mut current_card,
-                        &mut current_run,
-                        &reason,
-                        self.now_ms(),
-                    )?;
+                    canban_workflow_engine::runtime::WorkflowTx::at(db, self.now_ms())
+                        .hold_delivery(&mut current_card, &mut current_run, &reason)?;
                     return Ok(true);
                 }
                 Ok(false)
@@ -747,13 +734,8 @@ impl AppServer {
                     let mut current_card: Card = db.get(&card.id)?;
                     let mut current_run: WorkflowRun = db.get(&run.id)?;
                     if current_run.state == "waiting_delivery" {
-                        canban_workflow_engine::runtime::hold_delivery_at(
-                            db,
-                            &mut current_card,
-                            &mut current_run,
-                            &reason,
-                            self.now_ms(),
-                        )?;
+                        canban_workflow_engine::runtime::WorkflowTx::at(db, self.now_ms())
+                            .hold_delivery(&mut current_card, &mut current_run, &reason)?;
                         return Ok(true);
                     }
                     Ok(false)
@@ -790,30 +772,25 @@ impl AppServer {
                 let mut current_run: WorkflowRun = db.get(&run.id)?;
                 if current_run.state == "waiting_delivery" {
                     let now_ms = self.now_ms();
+                    let wf_tx = canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms);
                     if let Some((ref conflict_branch, ref conflict_head, ref files)) =
                         pending_conflict
-                        && canban_workflow_engine::runtime::rework_conflict_at(
-                            db,
+                        && wf_tx.rework_conflict(
                             &config,
                             &mut current_card,
                             &mut current_run,
-                            conflict_branch,
-                            conflict_head,
-                            files,
+                            &canban_workflow_engine::runtime::MergeConflict {
+                                target_branch: conflict_branch,
+                                target_head: conflict_head,
+                                files,
+                            },
                             enqueue,
-                            now_ms,
                         )?
                     {
                         dispatched_conflict = true;
                         return Ok(true);
                     }
-                    canban_workflow_engine::runtime::hold_delivery_at(
-                        db,
-                        &mut current_card,
-                        &mut current_run,
-                        &reason,
-                        now_ms,
-                    )?;
+                    wf_tx.hold_delivery(&mut current_card, &mut current_run, &reason)?;
                     return Ok(true);
                 }
                 Ok(false)
@@ -879,95 +856,45 @@ impl AppServer {
                                 "Merged locally into {}, but syncing upstream failed: {push_err:#}",
                                 plan.target_branch
                             );
-                            log(
-                                db,
-                                &current_card,
-                                "review.upstream_sync_failed",
-                                "system",
-                                &reason,
-                                None,
-                                json!({"commit":commit,"target_branch":plan.target_branch,"request_key":key,"workflow_run_id":run.id}),
-                                resolved_at,
-                            )?;
-                            canban_workflow_engine::runtime::hold_delivery_at(
-                                db,
-                                &mut current_card,
-                                &mut current_run,
-                                &reason,
-                                resolved_at,
-                            )?;
+                            log(db, &current_card, crate::CardEvent { kind: "review.upstream_sync_failed", actor: "system", message: &reason, terminal_id: None, data: json!({"commit":commit,"target_branch":plan.target_branch,"request_key":key,"workflow_run_id":run.id}) }, resolved_at)?;
+                            canban_workflow_engine::runtime::WorkflowTx::at(db, resolved_at)
+                                .hold_delivery(&mut current_card, &mut current_run, &reason)?;
                         }
                         Some(Ok(Some(remote_name))) => {
                             merged_and_completed = true;
-                            log(
-                                db,
-                                &current_card,
-                                "review.merged",
-                                "system",
-                                &format!(
+                            log(db, &current_card, crate::CardEvent { kind: "review.merged", actor: "system", message: &format!(
                                     "Auto-merged into {} and synced to {remote_name}/{}",
                                     plan.target_branch, plan.target_branch
-                                ),
-                                None,
-                                json!({"commit":commit,"target_branch":plan.target_branch,"synced_upstream":true,"remote":remote_name,"request_key":key,"workflow_run_id":run.id}),
-                                resolved_at,
-                            )?;
-                            canban_workflow_engine::runtime::complete_delivery_at(
-                                db,
-                                &config,
-                                &mut current_card,
-                                &mut current_run,
-                                json!({"state":"merged","commit":commit,"target_branch":plan.target_branch,"synced_upstream":true,"remote":remote_name}),
-                                enqueue,
-                                resolved_at,
-                            )?;
+                                ), terminal_id: None, data: json!({"commit":commit,"target_branch":plan.target_branch,"synced_upstream":true,"remote":remote_name,"request_key":key,"workflow_run_id":run.id}) }, resolved_at)?;
+                            canban_workflow_engine::runtime::WorkflowTx::at(db, resolved_at)
+                                .complete_delivery(
+                                    &mut current_card,
+                                    &mut current_run,
+                                    json!({"state":"merged","commit":commit,"target_branch":plan.target_branch,"synced_upstream":true,"remote":remote_name}),
+                                )?;
                         }
                         Some(Ok(None)) => {
                             merged_and_completed = true;
-                            log(
-                                db,
-                                &current_card,
-                                "review.merged",
-                                "system",
-                                &format!("Auto-merged into {}", plan.target_branch),
-                                None,
-                                json!({"commit":commit,"target_branch":plan.target_branch,"synced_upstream":false,"reason":"no_remote","request_key":key,"workflow_run_id":run.id}),
-                                resolved_at,
-                            )?;
-                            canban_workflow_engine::runtime::complete_delivery_at(
-                                db,
-                                &config,
-                                &mut current_card,
-                                &mut current_run,
-                                json!({"state":"merged","commit":commit,"target_branch":plan.target_branch,"synced_upstream":false,"reason":"no_remote"}),
-                                enqueue,
-                                resolved_at,
-                            )?;
+                            log(db, &current_card, crate::CardEvent { kind: "review.merged", actor: "system", message: &format!("Auto-merged into {}", plan.target_branch), terminal_id: None, data: json!({"commit":commit,"target_branch":plan.target_branch,"synced_upstream":false,"reason":"no_remote","request_key":key,"workflow_run_id":run.id}) }, resolved_at)?;
+                            canban_workflow_engine::runtime::WorkflowTx::at(db, resolved_at)
+                                .complete_delivery(
+                                    &mut current_card,
+                                    &mut current_run,
+                                    json!({"state":"merged","commit":commit,"target_branch":plan.target_branch,"synced_upstream":false,"reason":"no_remote"}),
+                                )?;
                         }
                         None => {
                             merged_and_completed = true;
-                            log(
-                                db,
-                                &current_card,
-                                "review.merged",
-                                "system",
-                                &format!(
+                            log(db, &current_card, crate::CardEvent { kind: "review.merged", actor: "system", message: &format!(
                                     "Auto-merged into {} (local only, upstream sync disabled)",
                                     plan.target_branch
-                                ),
-                                None,
-                                json!({"commit":commit,"target_branch":plan.target_branch,"synced_upstream":false,"request_key":key,"workflow_run_id":run.id}),
-                                resolved_at,
-                            )?;
-                            canban_workflow_engine::runtime::complete_delivery_at(
-                                db,
-                                &config,
-                                &mut current_card,
-                                &mut current_run,
-                                json!({"state":"merged","commit":commit,"target_branch":plan.target_branch,"synced_upstream":false}),
-                                enqueue,
-                                resolved_at,
-                            )?;
+                                ), terminal_id: None, data: json!({"commit":commit,"target_branch":plan.target_branch,"synced_upstream":false,"request_key":key,"workflow_run_id":run.id}) }, resolved_at)?;
+                            canban_workflow_engine::runtime::WorkflowTx::at(db, resolved_at)
+                                .complete_delivery(
+                                    &mut current_card,
+                                    &mut current_run,
+                                    json!({"state":"merged","commit":commit,"target_branch":plan.target_branch,"synced_upstream":false}),
+                                )?;
                         }
                     }
                 }
@@ -976,16 +903,7 @@ impl AppServer {
                     match error.downcast_ref::<DeliveryError>() {
                         // The Project branch moved under us; retry this head Card immediately.
                         Some(DeliveryError::TargetAdvanced) => {
-                            log(
-                                db,
-                                &current_card,
-                                "review.merge_retry",
-                                "system",
-                                "Target branch advanced during delivery; retrying",
-                                None,
-                                json!({"target_branch":plan.target_branch,"request_key":key,"workflow_run_id":run.id}),
-                                now_ms,
-                            )?;
+                            log(db, &current_card, crate::CardEvent { kind: "review.merge_retry", actor: "system", message: "Target branch advanced during delivery; retrying", terminal_id: None, data: json!({"target_branch":plan.target_branch,"request_key":key,"workflow_run_id":run.id}) }, now_ms)?;
                             return Ok(());
                         }
                         Some(DeliveryError::MainCheckoutBusy { reason: busy }) => {
@@ -1001,17 +919,18 @@ impl AppServer {
                             target_head,
                             files,
                             ..
-                        }) if canban_workflow_engine::runtime::rework_conflict_at(
-                            db,
-                            &config,
-                            &mut current_card,
-                            &mut current_run,
-                            target_branch,
-                            target_head,
-                            files,
-                            enqueue,
-                            now_ms,
-                        )? =>
+                        }) if canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms)
+                            .rework_conflict(
+                                &config,
+                                &mut current_card,
+                                &mut current_run,
+                                &canban_workflow_engine::runtime::MergeConflict {
+                                    target_branch,
+                                    target_head,
+                                    files,
+                                },
+                                enqueue,
+                            )? =>
                         {
                             advance_queue = false;
                             return Ok(());
@@ -1019,22 +938,11 @@ impl AppServer {
                         _ => {}
                     }
                     let reason = format!("Auto-merge failed: {error:#}");
-                    log(
-                        db,
-                        &current_card,
-                        "review.merge_failed",
-                        "system",
-                        &reason,
-                        None,
-                        json!({"target_branch":plan.target_branch,"request_key":key,"workflow_run_id":run.id}),
-                        now_ms,
-                    )?;
-                    canban_workflow_engine::runtime::hold_delivery_at(
-                        db,
+                    log(db, &current_card, crate::CardEvent { kind: "review.merge_failed", actor: "system", message: &reason, terminal_id: None, data: json!({"target_branch":plan.target_branch,"request_key":key,"workflow_run_id":run.id}) }, now_ms)?;
+                    canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms).hold_delivery(
                         &mut current_card,
                         &mut current_run,
                         &reason,
-                        now_ms,
                     )?;
                 }
             }
@@ -1440,7 +1348,7 @@ impl AppServer {
     }
 
     fn launch_review_terminal(&self, p: &Value, formatted_review: &str) -> Result<Value> {
-        let _gate = self.terminal_gate.lock().unwrap();
+        let _gate = self.gates.terminal.lock().unwrap();
         if let Some(cached) = self.cached_operation("review.send_agent", p)? {
             return Ok(cached);
         }
@@ -1452,7 +1360,7 @@ impl AppServer {
             .db()
             .get(strp(p, "project_id")?)?;
         let default_acp_agent =
-            crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref());
+            crate::bots::resolve_default_acp_agent(&config, self.platform.exec_runner.as_ref());
         let explicit_rt = p["runtime_id"]
             .as_str()
             .or_else(|| p["profile_id"].as_str())
@@ -1481,7 +1389,8 @@ impl AppServer {
                 .unwrap_or(&project.directory)
                 .to_owned()
         };
-        let host = canban_pty::host::Host::with_runner(self.config(), self.exec_runner.clone());
+        let host =
+            canban_pty::host::Host::with_runner(self.config(), self.platform.exec_runner.clone());
         ensure!(
             Path::new(&cwd).is_absolute() && host.is_dir(Path::new(&cwd)),
             "Working directory is unavailable: {cwd}"
@@ -1581,7 +1490,7 @@ impl AppServer {
                 argv[0] = canban_runtimes::executable_with_runner(
                     &argv[0],
                     &client.config.hc_env,
-                    self.exec_runner.as_ref(),
+                    self.platform.exec_runner.as_ref(),
                 );
             }
             let env = std::collections::BTreeMap::from([
@@ -2011,7 +1920,7 @@ impl AppServer {
             let proj: Project = db.get(&c.project_id)?;
             let bound = self.bound_project(&proj, &c);
             let default_acp_agent =
-                crate::bots::resolve_default_acp_agent(&config, self.exec_runner.as_ref());
+                crate::bots::resolve_default_acp_agent(&config, self.platform.exec_runner.as_ref());
             let explicit_runtime = p["runtime_id"]
                 .as_str()
                 .or_else(|| p["profile_id"].as_str())
@@ -2051,7 +1960,7 @@ impl AppServer {
         let (prepared_card, prepared_project) = if has_ready_worktree {
             (card, bound_project)
         } else {
-            let _gate = self.terminal_gate.lock().unwrap();
+            let _gate = self.gates.terminal.lock().unwrap();
             self.ensure_card_worktree(&card.id, None)?
         };
         let cwd = prepared_card
@@ -2134,12 +2043,14 @@ impl AppServer {
             let entry = enqueue_runtime(
                 db,
                 &mut current,
-                &proj,
-                stage,
-                ExecutionTrigger::Custom("diff_review".into()),
-                profile.clone(),
-                true,
-                Some(instruction),
+                RuntimeEnqueue {
+                    project: &proj,
+                    stage,
+                    trigger: ExecutionTrigger::Custom("diff_review".into()),
+                    profile: profile.clone(),
+                    is_explicit: true,
+                    instruction: Some(instruction),
+                },
                 self.now_ms(),
             )?
             .context("Agent review could not be queued")?;

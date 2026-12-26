@@ -141,7 +141,7 @@ fn project_auto_detects_github_remote_links_with_intake_off_and_respects_manual_
     }
 
     let app = AppServer::open(home, PathBuf::from("/bin/echo")).unwrap();
-    app.github.cached_client().unwrap().seed(
+    app.github_state.auth.cached_client().unwrap().seed(
         "/repos/jjyr/canban",
         json!({
             "id": 777,

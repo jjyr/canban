@@ -70,7 +70,7 @@ fn interrupted_update_check_recovers_while_live_operation_keeps_pushing_progress
     let (next_payload, _, sleep_dur) = crate::updates::update_check_step(
         &Arc::downgrade(&app),
         &home,
-        &app.github,
+        &app.github_state.auth,
         false,
         true,
         None,
@@ -109,7 +109,7 @@ fn interrupted_update_check_recovers_while_live_operation_keeps_pushing_progress
     let (next_payload, _, sleep_dur) = crate::updates::update_check_step(
         &Arc::downgrade(&app),
         &home,
-        &app.github,
+        &app.github_state.auth,
         false,
         true,
         None,
@@ -219,7 +219,7 @@ fn stale_downloading_update_recovers_on_open_update_state_and_step() {
     let (next_payload, _, sleep_dur) = crate::updates::update_check_step(
         &Arc::downgrade(&app),
         &home,
-        &app.github,
+        &app.github_state.auth,
         true,
         false,
         None,

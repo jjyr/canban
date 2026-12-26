@@ -512,7 +512,7 @@ impl AppServer {
         let entries = parse_incoming_write_entries(&p["entries"])?;
         let now_ts = self.now_ms();
         let config = self.config();
-        let fs_sync = self.fs_durability == canban_context::FsDurability::Full;
+        let fs_sync = self.platform.fs_durability == canban_context::FsDurability::Full;
         let vault_id_gen = self.vault_id_gen();
         if entries
             .values()
@@ -577,7 +577,7 @@ impl AppServer {
         for w in wire {
             records.push(env_store::GlobalEnvSyncRecord::from_wire(w)?);
         }
-        let fs_sync = self.fs_durability == canban_context::FsDurability::Full;
+        let fs_sync = self.platform.fs_durability == canban_context::FsDurability::Full;
         let vault_id_gen = self.vault_id_gen();
         if records.iter().any(|r| !r.deleted && r.kind == "secret") {
             let _ = vault::load_or_create_master_key_with_sync_and_id_gen(
@@ -637,13 +637,13 @@ impl AppServer {
             &resolved_config,
             profile.as_ref(),
             project.as_ref(),
-            self.exec_runner.as_ref(),
+            self.platform.exec_runner.as_ref(),
         )?;
         Ok(json!({ "rows": rows }))
     }
 
     pub(super) fn host_env_keys(&self) -> Result<Value> {
-        let snap = self.exec_runner.shell_env();
+        let snap = self.platform.exec_runner.shell_env();
         let keys: Vec<Value> = snap
             .vars
             .iter()

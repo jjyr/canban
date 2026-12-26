@@ -259,21 +259,22 @@ fn signature(s: &Snapshot) -> String {
 pub(super) struct CheckPermit<'a>(&'a AppServer);
 impl Drop for CheckPermit<'_> {
     fn drop(&mut self) {
-        *self.0.check_slots.lock().unwrap() = false;
-        self.0.check_signal.notify_all();
+        *self.0.workers.check_slots.lock().unwrap() = false;
+        self.0.workers.check_signal.notify_all();
     }
 }
 impl AppServer {
     pub(super) fn check(&self) -> CheckPermit<'_> {
-        let mut busy = self.check_slots.lock().unwrap();
+        let mut busy = self.workers.check_slots.lock().unwrap();
         while *busy {
-            busy = self.check_signal.wait(busy).unwrap();
+            busy = self.workers.check_signal.wait(busy).unwrap();
         }
         *busy = true;
         CheckPermit(self)
     }
     pub(super) fn browse_directory(&self, p: Value) -> Result<Value> {
-        let host = canban_pty::host::Host::with_runner(self.config(), self.exec_runner.clone());
+        let host =
+            canban_pty::host::Host::with_runner(self.config(), self.platform.exec_runner.clone());
         let raw = p["path"].as_str().map(str::trim).filter(|v| !v.is_empty());
         let path = match raw {
             Some("~") => host.home()?,
@@ -345,7 +346,7 @@ impl AppServer {
             return;
         };
         let key = cwd.to_owned();
-        let mut q = self.contexts.lock().unwrap();
+        let mut q = self.context_sync.queue.lock().unwrap();
         let digest = signature(s);
         if q.mapping.as_ref().is_none_or(|(old, _)| old != &digest) {
             // Share only association inputs. Never retain a full Timeline/report
@@ -420,7 +421,7 @@ impl AppServer {
         }
         if !fresh {
             q.pending.insert(key, job);
-            self.context_notify.notify_one();
+            self.context_sync.notify.notify_one();
         }
     }
     pub(super) fn cached_context(
@@ -443,7 +444,7 @@ impl AppServer {
             .cloned()
     }
     pub(super) fn start_context_workers(self: &Arc<Self>) {
-        let watcher = if self.disable_os_watchers {
+        let watcher = if self.platform.disable_os_watchers {
             None
         } else {
             let weak = Arc::downgrade(self);
@@ -464,7 +465,7 @@ impl AppServer {
                     let mut wake_runtime_now = false;
                     let mut wake_worker = false;
                     {
-                        let mut q = server.contexts.lock().unwrap();
+                        let mut q = server.context_sync.queue.lock().unwrap();
                         q.pending_watches.extend(cls.new_watches);
                         let now_ms = server.now_ms();
                         match cls.kind {
@@ -496,20 +497,20 @@ impl AppServer {
                         server.wake_runtime();
                     }
                     if wake_worker {
-                        server.context_notify.notify_one();
+                        server.context_sync.notify.notify_one();
                     }
                 }
             })
             .ok()
         };
-        *self.context_watcher.lock().unwrap() = watcher;
+        *self.context_sync.watcher.lock().unwrap() = watcher;
         let weak = Arc::downgrade(self);
-        let notify = self.context_notify.clone();
+        let notify = self.context_sync.notify.clone();
         let stop_rx = self.stop_receiver();
         self.spawn_bg(context_worker_loop(weak, notify, stop_rx));
     }
     pub(super) fn git_changed(&self) {
-        let mut q = self.contexts.lock().unwrap();
+        let mut q = self.context_sync.queue.lock().unwrap();
         q.generation += 1;
         q.results.clear();
         q.cache.lock().unwrap().invalidate_branches();
@@ -518,7 +519,7 @@ impl AppServer {
         self.wake_runtime();
     }
     pub(super) fn invalidate_contexts(&self) {
-        let mut q = self.contexts.lock().unwrap();
+        let mut q = self.context_sync.queue.lock().unwrap();
         q.generation += 1;
         q.results.clear();
         q.cache = Default::default();
@@ -538,7 +539,7 @@ impl AppServer {
         let key: Key = cwd.into();
         let ttl_ms = 15_000u64;
         let now_ms = self.now_ms();
-        let mut q = self.contexts.lock().unwrap();
+        let mut q = self.context_sync.queue.lock().unwrap();
         if let Some(r) = q.results.get(&key)
             && r.signature == signature(s)
             && now_ms.saturating_sub(r.at) < ttl_ms
@@ -593,7 +594,7 @@ async fn context_worker_loop(
 ) {
     while !*stop_rx.borrow() {
         let step_weak = weak.clone();
-        let inline = weak.upgrade().is_some_and(|s| s.inline_workers);
+        let inline = weak.upgrade().is_some_and(|s| s.platform.inline_workers);
         let work = move || {
             let server = step_weak.upgrade()?;
             if server.stopped() {
@@ -601,7 +602,7 @@ async fn context_worker_loop(
             }
             let mut wake_runtime = false;
             let (new_watches, next) = {
-                let mut q = server.contexts.lock().unwrap();
+                let mut q = server.context_sync.queue.lock().unwrap();
                 let pending_watches = std::mem::take(&mut q.pending_watches);
                 let new_watches = pending_watches
                     .into_iter()
@@ -630,7 +631,7 @@ async fn context_worker_loop(
                 };
                 (new_watches, next)
             };
-            register_watch_targets(&server.context_watcher, new_watches);
+            register_watch_targets(&server.context_sync.watcher, new_watches);
             let (key, job, cache) = match next {
                 Ok(work) => work,
                 Err(wait) => {
@@ -651,7 +652,7 @@ async fn context_worker_loop(
                 &mut cache.lock().unwrap(),
             );
             drop(permit);
-            let mut q = server.contexts.lock().unwrap();
+            let mut q = server.context_sync.queue.lock().unwrap();
             q.running = false;
             let mut changed = false;
             let mut to_upsert = Vec::new();
@@ -717,7 +718,7 @@ async fn context_worker_loop(
                 .next_deadline()
                 .map(|due| Duration::from_millis(due.saturating_sub(now_ms)));
             drop(q);
-            register_watch_targets(&server.context_watcher, resolved_watches);
+            register_watch_targets(&server.context_sync.watcher, resolved_watches);
             for context in to_upsert {
                 server.upsert_terminal_context(context);
             }

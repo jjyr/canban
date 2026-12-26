@@ -222,7 +222,7 @@ impl AppServer {
             {
                 continue;
             }
-            let _gate = self.terminal_gate.lock().unwrap();
+            let _gate = self.gates.terminal.lock().unwrap();
             let admitted = self.store.lock().unwrap().write(|db| {
                 let current_snap = db.admission_snapshot()?;
                 if canban_scheduler::active_count_at(&current_snap, self.now_ms())
@@ -314,7 +314,7 @@ impl AppServer {
                     argv[0] = canban_runtimes::executable_with_runner(
                         &argv[0],
                         &client.config.hc_env,
-                        self.exec_runner.as_ref(),
+                        self.platform.exec_runner.as_ref(),
                     );
                 }
                 let env = std::collections::BTreeMap::from([

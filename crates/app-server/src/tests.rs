@@ -586,7 +586,7 @@ fn pr_card_worktree_tracks_pr_branch_and_review_drafts_roundtrip_with_fallback()
         .unwrap();
 
     // Seed PR cache so `prepare_pr_card_source` sees same-repo `feat/pr-work` -> `main`.
-    app.github.cached_client().unwrap().seed(
+    app.github_state.auth.cached_client().unwrap().seed(
         "/repos/example/repo/pulls/256",
         json!({
             "id": 2560,

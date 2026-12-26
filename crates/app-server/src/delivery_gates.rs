@@ -107,6 +107,71 @@ pub(crate) fn format_checkout_busy_message(holder: Option<&str>) -> String {
     }
 }
 
+/// Cohesive lock & in-flight state owner for checkout, delivery queue, per-card delivery,
+/// active merge badges, terminal serialization, and workspace file writes.
+#[derive(Default)]
+pub(crate) struct DeliveryGates {
+    pub(crate) checkout: KeyedGateTable<CheckoutGateKey>,
+    pub(crate) queue: KeyedGateTable<String>,
+    pub(crate) card_delivery: KeyedGateTable<String>,
+    merging_cards: Mutex<std::collections::BTreeSet<String>>,
+    pub(crate) terminal: Mutex<()>,
+    pub(crate) workspace_file_writes: Mutex<()>,
+}
+
+impl DeliveryGates {
+    pub(crate) fn insert_merging(&self, card_id: String) -> bool {
+        self.merging_cards.lock().unwrap().insert(card_id)
+    }
+
+    pub(crate) fn remove_merging(&self, card_id: &str) -> bool {
+        self.merging_cards.lock().unwrap().remove(card_id)
+    }
+
+    pub(crate) fn insert_merging_many(&self, card_ids: &[String]) -> bool {
+        let mut guard = self.merging_cards.lock().unwrap();
+        let mut added = false;
+        for id in card_ids {
+            added |= guard.insert(id.clone());
+        }
+        added
+    }
+
+    pub(crate) fn remove_merging_many(&self, card_ids: &[String]) -> bool {
+        let mut guard = self.merging_cards.lock().unwrap();
+        let mut changed = false;
+        for id in card_ids {
+            changed |= guard.remove(id);
+        }
+        changed
+    }
+
+    pub(crate) fn count_merging(&self, mut pred: impl FnMut(&str) -> bool) -> usize {
+        self.merging_cards
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|cid| pred(cid.as_str()))
+            .count()
+    }
+
+    pub(crate) fn active_merging_cards(&self, cards: &[Card]) -> Vec<String> {
+        let guard = self.merging_cards.lock().unwrap();
+        if guard.is_empty() {
+            return Vec::new();
+        }
+        guard
+            .iter()
+            .filter(|id| {
+                cards
+                    .iter()
+                    .any(|c| &c.id == *id && c.active() && !c.resolved())
+            })
+            .cloned()
+            .collect()
+    }
+}
+
 impl AppServer {
     pub(crate) fn checkout_gate_key(&self, project: &Project) -> CheckoutGateKey {
         std::fs::canonicalize(&project.directory)
@@ -138,7 +203,8 @@ impl AppServer {
         holder: impl Into<String>,
     ) -> std::result::Result<GateGuard, String> {
         let key = self.checkout_gate_key(project);
-        self.checkout_gates
+        self.gates
+            .checkout
             .gate(key)
             .try_lock(holder)
             .map_err(|active| format_checkout_busy_message(active.as_deref()))
@@ -146,11 +212,12 @@ impl AppServer {
 
     pub(crate) fn lock_checkout(&self, project: &Project, holder: impl Into<String>) -> GateGuard {
         let key = self.checkout_gate_key(project);
-        self.checkout_gates.gate(key).lock(holder)
+        self.gates.checkout.gate(key).lock(holder)
     }
 
     pub(crate) fn try_lock_delivery_queue(&self, project_id: &str) -> Option<GateGuard> {
-        self.queue_gates
+        self.gates
+            .queue
             .gate(project_id.to_owned())
             .try_lock(project_id)
             .ok()
@@ -177,7 +244,8 @@ impl AppServer {
         card_id: &str,
         holder: impl Into<String>,
     ) -> Result<GateGuard> {
-        self.card_delivery_gates
+        self.gates
+            .card_delivery
             .gate(card_id.to_owned())
             .try_lock(holder)
             .map_err(|_| {

@@ -66,7 +66,7 @@ impl AppServer {
             Ok(())
         })?;
         let _ = self.reconcile_startup_state()?;
-        if self.inline_workers {
+        if self.platform.inline_workers {
             let _ = self.notify_interrupted_channel_replies();
         }
         Ok(())
@@ -80,37 +80,34 @@ impl AppServer {
     ) -> Result<SimRunning> {
         let lock = self._service_lock.try_clone()?;
         self.run_startup_recovery()?;
-        *self.runtime_handle.lock().unwrap() = Some(handle.clone());
+        *self.workers.runtime_handle.lock().unwrap() = Some(handle.clone());
         self.start_runtime();
         self.start_github_workers();
         let weak = Arc::downgrade(self);
-        let github_notify = self.github_sync_notify.clone();
+        let github_notify = self.github_state.sync_notify.clone();
         let github_stop = self.stop_receiver();
         handle.spawn(github_sync_loop(weak, github_notify, github_stop));
-        self.sim_abrupt_crash.store(false, Ordering::SeqCst);
+        self.sim.sim_abrupt_crash.store(false, Ordering::SeqCst);
         Ok(SimRunning {
             server: self.clone(),
             _lock: lock,
-            abrupt_crash: Arc::clone(&self.sim_abrupt_crash),
+            abrupt_crash: Arc::clone(&self.sim.sim_abrupt_crash),
         })
     }
 
     /// Builds the server transport configuration for accepting authenticated streams (e.g. over `turmoil`).
     pub fn transport_config(&self) -> Arc<canban_transport::ServerTransportConfig> {
-        let tailscale_verifier = self.tailscale_verifier_override.lock().unwrap().clone();
-        Arc::new(canban_transport::ServerTransportConfig {
-            home: self.home.clone(),
-            server_id: self.identity.clone(),
-            api_version: self.api_version(),
-            server_keypair: self.server_keypair.clone(),
-            noise_rng: self.noise_rng.clone(),
-            device_store: self.device_store.clone(),
-            pairing_codes: self.pairing_codes.clone(),
-            revocations: self.device_revocations.clone(),
-            active_tcp_connections: self.active_tcp_connections.clone(),
+        let tailscale_verifier = self
+            .transport
+            .tailscale_verifier_override
+            .lock()
+            .unwrap()
+            .clone();
+        self.transport.build_transport_config(
+            self.home.clone(),
+            self.api_version(),
             tailscale_verifier,
-            tailscale_devices: self.tailscale_devices.clone(),
-        })
+        )
     }
 
     /// Accepts a single authenticated async byte stream (such as a `turmoil::net::TcpStream`),
@@ -125,7 +122,7 @@ impl AppServer {
     {
         let cfg = self.transport_config();
         let stop_rx = self.stop_receiver();
-        let inline_auth = self.inline_workers;
+        let inline_auth = self.platform.inline_workers;
         let weak = Arc::downgrade(&self);
         let handler = Arc::new(move |accepted: canban_transport::AcceptedStream| {
             let weak = weak.clone();
@@ -201,7 +198,7 @@ impl AppServer {
             .thread_name("canban-app-server")
             .build()
             .context("Could not start AppServer Tokio runtime")?;
-        *self.runtime_handle.lock().unwrap() = Some(runtime.handle().clone());
+        *self.workers.runtime_handle.lock().unwrap() = Some(runtime.handle().clone());
         {
             let _guard = runtime.enter();
             let unix_listener = tokio::net::UnixListener::from_std(std_unix)?;
@@ -225,7 +222,7 @@ impl AppServer {
         let mcp_socket_path = self.spawn_mcp_socket_listener(runtime.handle())?;
         if let Err(err) = self.reconfigure_tcp_listeners(&listen_cfg) {
             self.trigger_stop();
-            *self.runtime_handle.lock().unwrap() = None;
+            *self.workers.runtime_handle.lock().unwrap() = None;
             let _ = std::fs::remove_file(&mcp_socket_path);
             return Err(err);
         }
@@ -234,7 +231,7 @@ impl AppServer {
         self.start_update_checks();
         self.start_channel_poller(runtime.handle());
         let weak = Arc::downgrade(self);
-        let github_notify = self.github_sync_notify.clone();
+        let github_notify = self.github_state.sync_notify.clone();
         let github_stop = self.stop_receiver();
         runtime.spawn(github_sync_loop(weak, github_notify, github_stop));
         Ok(Running {
@@ -252,21 +249,14 @@ impl AppServer {
         listen_cfg: &canban_types::ServerListenConfig,
     ) -> Result<Vec<String>> {
         if !listen_cfg.tcp_enabled() {
-            if let Some(prev) = self.tcp_listener_stop.lock().unwrap().take() {
-                let _ = prev.send(true);
-            }
-            self.bound_tcp.lock().unwrap().clear();
+            self.transport.stop_tcp_listeners();
+            self.transport.bound_tcp.lock().unwrap().clear();
             return Ok(Vec::new());
         }
 
         // Resolve candidate bind addresses before disturbing any active listener.
         let bind_addrs = network::resolve_bind_addrs(listen_cfg)?;
-        let had_prev = if let Some(prev) = self.tcp_listener_stop.lock().unwrap().take() {
-            let _ = prev.send(true);
-            true
-        } else {
-            false
-        };
+        let had_prev = self.transport.stop_tcp_listeners();
 
         let mut std_tcp_listeners = Vec::with_capacity(bind_addrs.len());
         let mut actual_addrs = Vec::with_capacity(bind_addrs.len());
@@ -295,39 +285,32 @@ impl AppServer {
             std_tcp_listeners.push(tcp_listener);
         }
 
-        let Some(handle) = self.runtime_handle.lock().unwrap().clone() else {
-            *self.bound_tcp.lock().unwrap() = actual_addrs.clone();
+        let Some(handle) = self.workers.runtime_handle.lock().unwrap().clone() else {
+            *self.transport.bound_tcp.lock().unwrap() = actual_addrs.clone();
             return Ok(actual_addrs);
         };
 
         let (tcp_stop_tx, tcp_stop_rx) = tokio::sync::watch::channel(self.stopped());
-        let tailscale_verifier =
-            self.tailscale_verifier_override
-                .lock()
-                .unwrap()
-                .clone()
-                .or_else(|| {
-                    (listen_cfg.trust_tailscale_self_enabled() && self.exec_runner.is_system())
-                        .then(|| {
-                            Arc::new(network::SystemTailscaleVerifier::new_with_clock(
-                                self.clock.clone(),
-                            ))
-                                as Arc<dyn canban_transport::TailscalePeerVerifier>
-                        })
-                });
-        let transport_cfg = Arc::new(canban_transport::ServerTransportConfig {
-            home: self.home.clone(),
-            server_id: self.identity.clone(),
-            api_version: self.api_version(),
-            server_keypair: self.server_keypair.clone(),
-            noise_rng: self.noise_rng.clone(),
-            device_store: self.device_store.clone(),
-            pairing_codes: self.pairing_codes.clone(),
-            revocations: self.device_revocations.clone(),
-            active_tcp_connections: self.active_tcp_connections.clone(),
+        let tailscale_verifier = self
+            .transport
+            .tailscale_verifier_override
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| {
+                (listen_cfg.trust_tailscale_self_enabled() && self.platform.exec_runner.is_system())
+                    .then(|| {
+                        Arc::new(network::SystemTailscaleVerifier::new_with_clock(
+                            self.platform.clock.clone(),
+                        ))
+                            as Arc<dyn canban_transport::TailscalePeerVerifier>
+                    })
+            });
+        let transport_cfg = self.transport.build_transport_config(
+            self.home.clone(),
+            self.api_version(),
             tailscale_verifier,
-            tailscale_devices: self.tailscale_devices.clone(),
-        });
+        );
 
         {
             let _guard = handle.enter();
@@ -354,8 +337,8 @@ impl AppServer {
             }
         }
 
-        *self.tcp_listener_stop.lock().unwrap() = Some(tcp_stop_tx);
-        *self.bound_tcp.lock().unwrap() = actual_addrs.clone();
+        self.transport
+            .install_tcp_listeners(tcp_stop_tx, actual_addrs.clone());
         Ok(actual_addrs)
     }
 }
@@ -441,8 +424,7 @@ async fn serve_stream(
         }
 
         if method == "app.subscribe" {
-            if server.disable_app_subscribe.load(Ordering::SeqCst) {
-                server.subscribe_rejections.fetch_add(1, Ordering::SeqCst);
+            if server.sim.reject_subscribe_if_disabled() {
                 let err_reply = json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Unknown operation: app.subscribe"}});
                 let _ = write_json_line_async(&mut writer, &err_reply).await;
                 return Ok(());
@@ -573,8 +555,8 @@ where
         .run_work(move || {
             (
                 srv.state_cursor(),
-                srv.identity.clone(),
-                srv.github_revision.load(Ordering::SeqCst),
+                srv.transport.identity.clone(),
+                srv.github_state.revision.load(Ordering::SeqCst),
             )
         })
         .await?;
@@ -641,7 +623,7 @@ where
                     "method": "heartbeat",
                     "params": {
                         "ts": server.now_ms(),
-                        "server_id": server.identity,
+                        "server_id": server.transport.identity,
                     }
                 }))
             }
@@ -757,7 +739,7 @@ where
                         }))
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                        let seq = server.push_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                        let seq = server.revisions.next_push_seq();
                         Some(json!({
                             "jsonrpc": "2.0",
                             "method": "event",
@@ -766,7 +748,7 @@ where
                                 "revision": server.fast_state_cursor(),
                                 "topic": "resync",
                                 "card_id": Value::Null,
-                                "github_revision": server.github_revision.load(Ordering::SeqCst),
+                                "github_revision": server.github_state.revision.load(Ordering::SeqCst),
                                 "lagged": n,
                             }
                         }))
@@ -908,7 +890,7 @@ async fn github_sync_loop(
             break;
         }
         let home = server.home.clone();
-        let inline = server.inline_workers;
+        let inline = server.platform.inline_workers;
         drop(server);
         if canban_updater::handoff::active(&home) {
             if !AppServer::wait_or_stop(&notify, &mut stop_rx, Some(Duration::from_millis(250)))
@@ -924,14 +906,14 @@ async fn github_sync_loop(
             if server.stopped() {
                 return None;
             }
-            if server.github_transport.is_none() {
-                if let Err(e) = server.github.poll() {
+            if server.platform.github_transport.is_none() {
+                if let Err(e) = server.github_state.auth.poll() {
                     eprintln!("Canban GitHub sign-in: {e}");
                 }
-                let auth_state = server.github.status().state;
+                let auth_state = server.github_state.auth.status().state;
                 if auth_state != prev_auth_state {
                     if auth_state == "connected" && !prev_auth_state.is_empty() {
-                        server.github_sync_due.store(true, Ordering::SeqCst);
+                        server.github_state.sync_due.store(true, Ordering::SeqCst);
                         server.emit("github", None);
                     }
                     prev_auth_state = auth_state;
@@ -964,7 +946,7 @@ async fn github_sync_loop(
             let mult: u64 = if low_budget { 2 } else { 1 };
             let has_clients = server.has_active_clients();
             let focus = server.active_focus();
-            let manual_due = server.github_sync_due.swap(false, Ordering::SeqCst);
+            let manual_due = server.github_state.sync_due.swap(false, Ordering::SeqCst);
 
             let mut ran_fg_sync = false;
             let mut ran_bg_sync = false;
@@ -1697,7 +1679,7 @@ async fn handle_pty_connect(
     let want_zstd = params["compression"].as_str() == Some("zstd-s2c");
     let attach_spec = params.get("attach").filter(|v| v.is_object()).cloned();
     let (target, _viewer) = if let Some(terminal) = terminal.as_ref() {
-        let core_res = if server.inline_workers {
+        let core_res = if server.platform.inline_workers {
             server.verified_core_id()
         } else {
             let srv = server.clone();
@@ -1752,7 +1734,7 @@ async fn handle_pty_connect(
             .unwrap_or(24)
             .max(1);
         let display = parse_display_facts(&spec["display"]);
-        let attach_res = if server.inline_workers {
+        let attach_res = if server.platform.inline_workers {
             backend.attach(term, cols, rows, display.as_ref())
         } else {
             let term_owned = term.to_owned();
@@ -1794,7 +1776,7 @@ async fn handle_pty_connect(
                 channel: 1,
                 want_zstd,
                 target,
-                inline_workers: server.inline_workers,
+                inline_workers: server.platform.inline_workers,
             },
         )
         .await;
@@ -1871,7 +1853,7 @@ async fn handle_pty_connect(
                 .unwrap_or(24)
                 .max(1);
             let display = parse_display_facts(&req_params["display"]);
-            let attach_res = if server.inline_workers {
+            let attach_res = if server.platform.inline_workers {
                 backend.attach(&term_name, cols, rows, display.as_ref())
             } else {
                 let attach_backend = backend.clone();
@@ -1910,7 +1892,7 @@ async fn handle_pty_connect(
                 }
             }
         } else {
-            let call_res = if server.inline_workers {
+            let call_res = if server.platform.inline_workers {
                 backend.call(method, req_params)
             } else {
                 let call_backend = backend.clone();
@@ -1942,7 +1924,7 @@ async fn handle_pty_connect(
             channel: 1,
             want_zstd: false,
             target,
-            inline_workers: server.inline_workers,
+            inline_workers: server.platform.inline_workers,
         },
     )
     .await;
@@ -2021,7 +2003,6 @@ impl AppServer {
             return Ok(false);
         }
 
-        let config = self.config();
         let (expired_any, affected_cards, touched_schedules) =
             self.store.lock().unwrap().write(|db| {
                 let mut expired_any = false;
@@ -2053,22 +2034,18 @@ impl AppServer {
                         if let Ok(mut run) = db.get::<WorkflowRun>(run_id)
                             && run.state == "waiting_bot_ask"
                         {
+                            let wf_tx = canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms);
                             if let Some(card_id) = run.card_id.clone() {
                                 if let Ok(mut card) = db.get::<Card>(&card_id) {
-                                    let mut q = enqueue;
-                                    canban_workflow_engine::runtime::timeout_bot_ask_card_at(
-                                        db, &config, &mut card, &mut run, &mut q, now_ms,
-                                    )?;
+                                    wf_tx.timeout_bot_ask_card(&mut card, &mut run)?;
                                     affected_cards.push(card_id);
                                 }
                             } else {
-                                canban_workflow_engine::runtime::timeout_bot_ask_at(
-                                    db, &mut run, now_ms,
-                                )?;
+                                wf_tx.timeout_bot_ask(&mut run)?;
                             }
                             super::workflow::materialize_workflow_run_bot_outputs(
                                 db,
-                                self.id_gen.as_ref(),
+                                self.platform.id_gen.as_ref(),
                                 &mut run,
                                 now_ms,
                             )?;
@@ -2122,7 +2099,7 @@ impl AppServer {
         let _ = self.pump_pending_action_timeouts();
         let _ = self.settle_idle_async_acp_messages();
         let _ = self.poll_active_swarm_observations();
-        if events_changed || self.delivery_wake.lock().unwrap().is_none() {
+        if events_changed || self.workers.delivery_wake.lock().unwrap().is_none() {
             self.request_deliveries();
             self.request_scripts();
         }

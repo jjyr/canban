@@ -78,7 +78,7 @@ impl AppServer {
     }
 
     fn device_list_payload(&self) -> Value {
-        let bound = self.bound_tcp.lock().unwrap().clone();
+        let bound = self.transport.bound_tcp.lock().unwrap().clone();
         let listen_cfg = network::load_listen_config(&self.home);
         json!({
             "devices": self.paired_devices(),
@@ -115,7 +115,7 @@ impl AppServer {
             }
             return Ok(value);
         }
-        if !self.inline_workers
+        if !self.platform.inline_workers
             && let Some(srv) = self.self_weak.get().and_then(std::sync::Weak::upgrade)
         {
             let method = method.to_owned();
@@ -247,10 +247,10 @@ impl AppServer {
             "runtime.state" => self.runtime_state_response(&p),
             "host.probe" => Ok(self.host_probe_payload()),
             "host.env.refresh" => {
-                let snapshot = if self.exec_runner.is_system() {
+                let snapshot = if self.platform.exec_runner.is_system() {
                     canban_exec::shell_env::refresh_local_shell_env()
                 } else {
-                    self.exec_runner.shell_env()
+                    self.platform.exec_runner.shell_env()
                 };
                 Ok(json!({
                     "ok": true,
@@ -264,7 +264,7 @@ impl AppServer {
             "env.global.sync" => self.global_env_sync(p),
             "env.preview" => self.env_preview(p),
             "host.discover" => {
-                let catalog = if self.exec_runner.is_system() {
+                let catalog = if self.platform.exec_runner.is_system() {
                     network::discover_all()
                 } else {
                     DiscoveryCatalog::default()
@@ -272,19 +272,19 @@ impl AppServer {
                 Ok(serde_json::to_value(catalog)?)
             }
             "host.discover_canban" => {
-                let probe_override = self.tcp_probe_override.lock().unwrap().clone();
-                let has_override = self.tailscale_verifier_override.lock().unwrap().is_some();
+                let probe_override = self.sim.tcp_probe_override.lock().unwrap().clone();
+                let has_override = self.transport.tailscale_verifier_override.lock().unwrap().is_some();
                 let (hosts, ts_avail) = if let Some(prober) = probe_override {
                     network::discover_canban_hosts_with_status_and_prober(
                         &self.home,
-                        &self.identity,
+                        &self.transport.identity,
                         None,
                         |addr| prober(addr),
                     )
-                } else if has_override || !self.exec_runner.is_system() {
-                    network::discover_canban_hosts_with_status(&self.home, &self.identity, None)
+                } else if has_override || !self.platform.exec_runner.is_system() {
+                    network::discover_canban_hosts_with_status(&self.home, &self.transport.identity, None)
                 } else {
-                    network::discover_canban_hosts(&self.home, &self.identity)
+                    network::discover_canban_hosts(&self.home, &self.transport.identity)
                 };
                 Ok(json!({
                     "hosts": hosts,
@@ -327,13 +327,13 @@ impl AppServer {
                         inv.records.len(),
                     )
                 };
-                let q = self.contexts.lock().unwrap();
+                let q = self.context_sync.queue.lock().unwrap();
                 Ok(
-                    json!({"core_id":core,"generation":generation,"connected":connected,"terminal_count":terminals,"context_probes":q.probes(),"pending_contexts":q.pending_count(),"check_limit":1,"checks_running":usize::from(*self.check_slots.lock().unwrap())}),
+                    json!({"core_id":core,"generation":generation,"connected":connected,"terminal_count":terminals,"context_probes":q.probes(),"pending_contexts":q.pending_count(),"check_limit":1,"checks_running":usize::from(*self.workers.check_slots.lock().unwrap())}),
                 )
             }
             "app.ping" => Ok(
-                json!({"version":env!("CARGO_PKG_VERSION"),"api_version":self.api_version(),"pid":std::process::id(),"home":self.home,"server_id":self.identity,"server_pubkey":self.server_pubkey(),"server_pubkey_fingerprint":self.server_pubkey_fingerprint(),"hostname":network::hostname_with(self.exec_runner.as_ref()),"build":self.effective_build(),"updates_disabled":self.updates_disabled}),
+                json!({"version":env!("CARGO_PKG_VERSION"),"api_version":self.api_version(),"pid":std::process::id(),"home":self.home,"server_id":self.transport.identity,"server_pubkey":self.server_pubkey(),"server_pubkey_fingerprint":self.server_pubkey_fingerprint(),"hostname":network::hostname_with(self.platform.exec_runner.as_ref()),"build":self.effective_build(),"updates_disabled":self.updates_disabled}),
             ),
             "device.list" => Ok(self.device_list_payload()),
             "device.remote_access.set" => {
@@ -371,7 +371,7 @@ impl AppServer {
                 network::save_listen_config_with_durability(
                     &self.home,
                     &listen_cfg,
-                    self.fs_durability,
+                    self.platform.fs_durability,
                 )?;
                 Ok(self.device_list_payload())
             }
@@ -382,7 +382,7 @@ impl AppServer {
                 );
                 let ttl_secs = p["ttl_secs"].as_u64().unwrap_or(300);
                 let (code, expires_at) = self.create_pairing_code(ttl_secs)?;
-                let bound = self.bound_tcp.lock().unwrap().clone();
+                let bound = self.transport.bound_tcp.lock().unwrap().clone();
                 let listen_cfg = network::load_listen_config(&self.home);
                 let non_unspec = |raw: &str| {
                     raw.parse::<std::net::SocketAddr>()
@@ -402,7 +402,7 @@ impl AppServer {
                             .map(canban_types::normalize_daemon_addr)
                     })
                     .or_else(|| {
-                        self.exec_runner
+                        self.platform.exec_runner
                             .is_system()
                             .then(|| {
                                 network::detect_tailscale_ipv4()
@@ -435,7 +435,7 @@ impl AppServer {
                 let dev = self.authorize_device_pubkey(name, pubkey)?;
                 Ok(json!({
                     "device": dev,
-                    "server_id": self.identity,
+                    "server_id": self.transport.identity,
                     "server_pubkey": self.server_pubkey(),
                     "server_pubkey_fingerprint": self.server_pubkey_fingerprint(),
                 }))
@@ -534,7 +534,7 @@ impl AppServer {
                 canban_context::atomic_with_durability(
                     &path,
                     &serde_json::to_vec_pretty(&raw)?,
-                    self.fs_durability,
+                    self.platform.fs_durability,
                 )?;
                 active.scheduler = settings.clone();
                 drop(active);
@@ -543,17 +543,17 @@ impl AppServer {
             }
 
             "config.reload" => {
-                if self.exec_runner.is_system() {
+                if self.platform.exec_runner.is_system() {
                     canban_pty::invalidate_local_shell_path_cache();
                 }
                 let (c, migration) =
-                    Self::read_config_with_runner(&self.home, self.exec_runner.as_ref())?;
+                    Self::read_config_with_runner(&self.home, self.platform.exec_runner.as_ref())?;
                 self.validate_references(&c)?;
                 Self::publish_migration_with_durability(
                     &self.home,
                     migration,
-                    self.fs_durability,
-                    self.id_gen.as_ref(),
+                    self.platform.fs_durability,
+                    self.platform.id_gen.as_ref(),
                 )?;
                 *self.config.write().unwrap() = c.clone();
                 self.emit("configuration", None);
@@ -906,7 +906,7 @@ impl AppServer {
                             &c,
                             true,
                             now_ms,
-                            self.id_gen.as_ref(),
+                            self.platform.id_gen.as_ref(),
                         )?;
                     }
                     started_stage =
@@ -950,7 +950,7 @@ impl AppServer {
                     let actor = if is_agent {
                         let default_runtime = crate::bots::resolve_default_acp_agent(
                             &config,
-                            self.exec_runner.as_ref(),
+                            self.platform.exec_runner.as_ref(),
                         );
                         let pid = active_entry
                             .as_ref()
@@ -991,16 +991,7 @@ impl AppServer {
                     .into_iter()
                     .flatten()
                     .collect();
-                    log(
-                        db,
-                        &c,
-                        "card.updated",
-                        &actor,
-                        "Card updated",
-                        active_entry.as_ref().map(|t| t.id.clone()),
-                        json!({"title":c.title,"body":c.body,"changed_fields":changed_fields,"before_revision":before.revision,"after_revision":c.revision}),
-                        now_ms,
-                    )?;
+                    log(db, &c, crate::CardEvent { kind: "card.updated", actor: &actor, message: "Card updated", terminal_id: active_entry.as_ref().map(|t| t.id.as_str()), data: json!({"title":c.title,"body":c.body,"changed_fields":changed_fields,"before_revision":before.revision,"after_revision":c.revision}) }, now_ms)?;
                     db.save(&c)?;
                     if is_agent {
                         for mut wf_run in db.list::<WorkflowRun>()?.into_iter().filter(|r| {
@@ -1052,16 +1043,7 @@ impl AppServer {
                         && canban_kanban::order::place(db, &mut c, p["before_card_id"].as_str())?
                     {
                         c.revision += 1;
-                        log(
-                            db,
-                            &c,
-                            "card.order_changed",
-                            "user",
-                            "Card reordered",
-                            None,
-                            json!({"stage":target,"before_card_id":p["before_card_id"]}),
-                            self.now_ms(),
-                        )?;
+                        log(db, &c, crate::CardEvent { kind: "card.order_changed", actor: "user", message: "Card reordered", terminal_id: None, data: json!({"stage":target,"before_card_id":p["before_card_id"]}) }, self.now_ms())?;
                         db.save(&c)?;
                     }
                     return Ok(serde_json::to_value(c)?);
@@ -1071,16 +1053,7 @@ impl AppServer {
                 // Resolved badge and skipped automation.
                 if c.resolution.is_some() && !c.merged() && p["execution"].is_null() {
                     c.resolution = None;
-                    log(
-                        db,
-                        &c,
-                        "card.reopened",
-                        "user",
-                        "Card reopened on stage move",
-                        None,
-                        json!({"from": from, "to": target}),
-                        self.now_ms(),
-                    )?;
+                    log(db, &c, crate::CardEvent { kind: "card.reopened", actor: "user", message: "Card reopened on stage move", terminal_id: None, data: json!({"from": from, "to": target}) }, self.now_ms())?;
                 }
                 // Ordinary queued work from a stage the user has left must not
                 // start later. Already-running executions are deliberately not drained.
@@ -1113,16 +1086,7 @@ impl AppServer {
                 c.human_gate = None;
                 db.save(&c)?;
                 let now_ms = self.now_ms();
-                log(
-                    db,
-                    &c,
-                    "card.stage_changed",
-                    "user",
-                    &format!("{from} → {target}"),
-                    None,
-                    json!({"from":from,"to":target,"before_card_id":p["before_card_id"]}),
-                    now_ms,
-                )?;
+                log(db, &c, crate::CardEvent { kind: "card.stage_changed", actor: "user", message: &format!("{from} → {target}"), terminal_id: None, data: json!({"from":from,"to":target,"before_card_id":p["before_card_id"]}) }, now_ms)?;
                 workflow::stop_card(db, &self.herdr_client(), &c.id, "superseded", now_ms)?;
                 stage_changed_card_id = Some(c.id.clone());
                 Ok(serde_json::to_value(c)?)
@@ -1147,24 +1111,15 @@ impl AppServer {
                     c.hold_auto_merge = hold;
                     c.revision += 1;
                     let now_ms = self.now_ms();
-                    log(
-                        db,
-                        &c,
-                        if hold {
+                    log(db, &c, crate::CardEvent { kind: if hold {
                             "card.auto_merge_held"
                         } else {
                             "card.auto_merge_resumed"
-                        },
-                        "user",
-                        if hold {
+                        }, actor: "user", message: if hold {
                             "Held automatic merge for this Card"
                         } else {
                             "Resumed automatic merge for this Card"
-                        },
-                        None,
-                        json!({"hold_auto_merge":hold}),
-                        now_ms,
-                    )?;
+                        }, terminal_id: None, data: json!({"hold_auto_merge":hold}) }, now_ms)?;
                     if !hold
                         && let Some(mut run) = db.list::<WorkflowRun>()?.into_iter().find(|r| {
                             r.card_id.as_deref() == Some(c.id.as_str())
@@ -1173,18 +1128,16 @@ impl AppServer {
                                 && matches!(r.state.as_str(), "waiting_approval" | "waiting_delivery")
                         })
                     {
+                        let wf_tx = canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms);
                         if run.state == "waiting_approval" {
-                            canban_workflow_engine::runtime::approve_with_feedback_at(
-                                db, &config, &mut c, &mut run, false, None, enqueue, now_ms,
+                            wf_tx.approve(
+                                &mut c,
+                                &mut run,
+                                canban_workflow_engine::runtime::ApprovalDecision::Approve,
                             )?;
                         } else {
-                            run.inputs["queued_at"] = json!(
-                                canban_workflow_engine::runtime::next_merge_queued_at_ms(
-                                    db,
-                                    &c.project_id,
-                                    now_ms,
-                                )?
-                            );
+                            run.inputs["queued_at"] =
+                                json!(wf_tx.next_merge_queued_at(&c.project_id)?);
                             run.updated_at = now_ms;
                             db.save(&run)?;
                         }
@@ -1231,26 +1184,17 @@ impl AppServer {
                             &card,
                             false,
                             now_ms,
-                            self.id_gen.as_ref(),
+                            self.platform.id_gen.as_ref(),
                         )?;
                     }
                 }
                 for id in &notes {
-                    crate::notes::relate_card(db, id, &card, true, now_ms, self.id_gen.as_ref())?;
+                    crate::notes::relate_card(db, id, &card, true, now_ms, self.platform.id_gen.as_ref())?;
                 }
                 card.context_notes = Some(notes.clone());
                 card.revision += 1;
                 db.save(&card)?;
-                log(
-                    db,
-                    &card,
-                    "card.context_updated",
-                    "user",
-                    "Context Note selection updated",
-                    None,
-                    json!({"note_ids":notes}),
-                    now_ms,
-                )?;
+                log(db, &card, crate::CardEvent { kind: "card.context_updated", actor: "user", message: "Context Note selection updated", terminal_id: None, data: json!({"note_ids":notes}) }, now_ms)?;
                 Ok(serde_json::to_value(card)?)
             }),
             "comment.add" => self.mutate(method, &p, |db| {
@@ -1464,16 +1408,7 @@ impl AppServer {
                     c.revision += 1;
                     db.save(&c)?;
                 }
-                log(
-                    db,
-                    &c,
-                    "attention.cleared",
-                    "user",
-                    "Attention acknowledged",
-                    None,
-                    json!({}),
-                    self.now_ms(),
-                )?;
+                log(db, &c, crate::CardEvent { kind: "attention.cleared", actor: "user", message: "Attention acknowledged", terminal_id: None, data: json!({}) }, self.now_ms())?;
                 for mut n in db
                     .list::<Notice>()?
                     .into_iter()
@@ -1567,7 +1502,7 @@ impl AppServer {
                         canban_context::digest(path.as_bytes()),
                         suffix
                     ));
-                    canban_context::atomic_with_durability(&cache, &bytes, self.fs_durability)?;
+                    canban_context::atomic_with_durability(&cache, &bytes, self.platform.fs_durability)?;
                     Ok(json!({"path":cache}))
                 }
             }

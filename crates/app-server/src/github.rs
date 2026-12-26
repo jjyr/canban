@@ -7,63 +7,80 @@ pub(super) mod worker;
 use canban_kanban::github::{self as integration, Change};
 impl AppServer {
     pub(crate) fn github_client(&self) -> Result<canban_github::Client> {
-        if let Some(transport) = &self.github_transport {
+        if let Some(transport) = &self.platform.github_transport {
             return Ok(canban_github::Client::new("sim-token".into())
-                .with_cache(self.github.cache.clone(), "github.com:sim:bot".into())
+                .with_cache(
+                    self.github_state.auth.cache.clone(),
+                    "github.com:sim:bot".into(),
+                )
                 .with_transport(transport.clone())
-                .with_rate_limit(self.github.rate_limit().clone())
-                .with_clock(self.clock.clone()));
+                .with_rate_limit(self.github_state.auth.rate_limit().clone())
+                .with_clock(self.platform.clock.clone()));
         }
-        if let Ok(client) = canban_github::Client::from_cli(self.github_cli.clone(), false) {
-            Ok(client.with_clock(self.clock.clone()))
-        } else if self.github.status().state == "connected" {
-            Ok(self.github.client()?.with_clock(self.clock.clone()))
+        if let Ok(client) = canban_github::Client::from_cli(self.github_state.cli.clone(), false) {
+            Ok(client.with_clock(self.platform.clock.clone()))
+        } else if self.github_state.auth.status().state == "connected" {
+            Ok(self
+                .github_state
+                .auth
+                .client()?
+                .with_clock(self.platform.clock.clone()))
         } else {
             Ok(
-                canban_github::Client::from_cli(self.github_cli.clone(), true)?
-                    .with_clock(self.clock.clone()),
+                canban_github::Client::from_cli(self.github_state.cli.clone(), true)?
+                    .with_clock(self.platform.clock.clone()),
             )
         }
     }
     pub(super) fn github_cached_client(&self) -> Result<canban_github::Client> {
-        if let Some(transport) = &self.github_transport {
+        if let Some(transport) = &self.platform.github_transport {
             return Ok(canban_github::Client::new("sim-token".into())
-                .with_cache(self.github.cache.clone(), "github.com:sim:bot".into())
+                .with_cache(
+                    self.github_state.auth.cache.clone(),
+                    "github.com:sim:bot".into(),
+                )
                 .with_transport(transport.clone())
-                .with_rate_limit(self.github.rate_limit().clone())
-                .with_clock(self.clock.clone()));
+                .with_rate_limit(self.github_state.auth.rate_limit().clone())
+                .with_clock(self.platform.clock.clone()));
         }
-        if let Ok(client) = canban_github::Client::from_cli(self.github_cli.clone(), false) {
-            Ok(client.with_clock(self.clock.clone()))
-        } else if self.github.status().state == "connected" {
-            Ok(self.github.cached_client()?.with_clock(self.clock.clone()))
+        if let Ok(client) = canban_github::Client::from_cli(self.github_state.cli.clone(), false) {
+            Ok(client.with_clock(self.platform.clock.clone()))
+        } else if self.github_state.auth.status().state == "connected" {
+            Ok(self
+                .github_state
+                .auth
+                .cached_client()?
+                .with_clock(self.platform.clock.clone()))
         } else {
             Ok(
-                canban_github::Client::from_cli(self.github_cli.clone(), false)?
-                    .with_clock(self.clock.clone()),
+                canban_github::Client::from_cli(self.github_state.cli.clone(), false)?
+                    .with_clock(self.platform.clock.clone()),
             )
         }
     }
     pub(crate) fn active_github_login(&self) -> Option<String> {
-        if self.github_transport.is_some() {
+        if self.platform.github_transport.is_some() {
             return self
-                .github
+                .github_state
+                .auth
                 .status()
                 .login
-                .or_else(|| self.github_cli.login());
+                .or_else(|| self.github_state.cli.login());
         }
-        self.github_cli
+        self.github_state
+            .cli
             .login()
-            .or_else(|| self.github.status().login)
+            .or_else(|| self.github_state.auth.status().login)
     }
     pub fn has_active_clients(&self) -> bool {
-        self.push_tx.receiver_count() > 0
+        self.revisions.has_push_subscribers()
     }
     pub fn active_focus(&self) -> Option<(String, bool)> {
         if !self.has_active_clients() {
             return None;
         }
-        self.focused_project
+        self.github_state
+            .focused_project
             .lock()
             .unwrap()
             .as_ref()
@@ -78,26 +95,26 @@ impl AppServer {
             .map(str::to_owned);
         let next = project_id.map(|pid| (pid, focused, self.now_ms()));
         let changed = {
-            let mut slot = self.focused_project.lock().unwrap();
+            let mut slot = self.github_state.focused_project.lock().unwrap();
             let prev_key = slot.as_ref().map(|(p, f, _)| (p.clone(), *f));
             let next_key = next.as_ref().map(|(p, f, _)| (p.clone(), *f));
             *slot = next;
             prev_key != next_key
         };
         if changed {
-            self.github_sync_notify.notify_one();
+            self.github_state.sync_notify.notify_one();
         }
         Ok(json!({ "ok": true }))
     }
     pub fn github_rate_limit(&self) -> Arc<canban_github::RateLimitState> {
-        self.github.rate_limit().clone()
+        self.github_state.auth.rate_limit().clone()
     }
     pub fn github_cli_service(&self) -> &Arc<canban_github::cli::Service> {
-        &self.github_cli
+        &self.github_state.cli
     }
     pub fn github_rate_limit_blocked_until(&self, now_ms: u64) -> Option<u64> {
-        let app = self.github.rate_limit().blocked_until_ms(now_ms);
-        let cli = self.github_cli.rate_limit().blocked_until_ms(now_ms);
+        let app = self.github_state.auth.rate_limit().blocked_until_ms(now_ms);
+        let cli = self.github_state.cli.rate_limit().blocked_until_ms(now_ms);
         match (app, cli) {
             (Some(a), Some(b)) => Some(a.max(b)),
             (Some(a), None) => Some(a),
@@ -106,8 +123,8 @@ impl AppServer {
         }
     }
     pub fn github_rate_limit_low_budget(&self, now_ms: u64) -> bool {
-        self.github.rate_limit().is_low_budget(now_ms)
-            || self.github_cli.rate_limit().is_low_budget(now_ms)
+        self.github_state.auth.rate_limit().is_low_budget(now_ms)
+            || self.github_state.cli.rate_limit().is_low_budget(now_ms)
     }
     pub(super) fn detect_project_github(
         &self,
@@ -215,7 +232,7 @@ impl AppServer {
             if next_detected == project.detected_github && auto_source.is_none() {
                 continue;
             }
-            let account_generation = self.github.generation();
+            let account_generation = self.github_state.auth.generation();
             let saved = self.store.lock().unwrap().write(|db| {
                 let mut current: Project = db.get(&project.id)?;
                 if current.directory != dir {
@@ -229,7 +246,7 @@ impl AppServer {
                 if let Some(source) = auto_source
                     && current.github.is_none()
                     && !current.github_disconnected
-                    && self.github.generation() == account_generation
+                    && self.github_state.auth.generation() == account_generation
                 {
                     current.github = Some(source);
                     dirty = true;
@@ -306,38 +323,38 @@ impl AppServer {
             return result;
         }
         match method {
-            "github.auth.status" => Ok(serde_json::to_value(self.github.status())?),
+            "github.auth.status" => Ok(serde_json::to_value(self.github_state.auth.status())?),
             "github.auth.begin" => {
                 ensure!(
-                    self.github_transport.is_none(),
+                    self.platform.github_transport.is_none(),
                     "GitHub OAuth device flow is disabled when a custom GitHub transport is configured"
                 );
-                let status = self.github.begin()?;
-                self.github_sync_notify.notify_one();
+                let status = self.github_state.auth.begin()?;
+                self.github_state.sync_notify.notify_one();
                 Ok(serde_json::to_value(status)?)
             }
             "github.auth.refresh" => {
                 ensure!(
-                    self.github_transport.is_none(),
+                    self.platform.github_transport.is_none(),
                     "GitHub OAuth refresh is disabled when a custom GitHub transport is configured"
                 );
-                self.github.refresh()?;
-                Ok(serde_json::to_value(self.github.status())?)
+                self.github_state.auth.refresh()?;
+                Ok(serde_json::to_value(self.github_state.auth.status())?)
             }
             "github.auth.cancel" => {
-                self.github.cancel();
+                self.github_state.auth.cancel();
                 Ok(json!({"cancelled":true}))
             }
             "github.auth.disconnect" => {
-                self.github.disconnect()?;
+                self.github_state.auth.disconnect()?;
                 self.emit("github", None);
                 Ok(json!({"disconnected":true}))
             }
             "github.installations" => {
-                let client = if self.github_transport.is_some() {
+                let client = if self.platform.github_transport.is_some() {
                     self.github_client()?
                 } else {
-                    self.github.client()?
+                    self.github_state.auth.client()?
                 };
                 client.get("/user/installations")
             }
@@ -352,7 +369,7 @@ impl AppServer {
                 let repo = canban_github::repository(strp(&p, "repository")?)?;
                 let intake: GitHubIntake =
                     serde_json::from_value(p.get("intake").cloned().unwrap_or(json!("all")))?;
-                let account_generation = self.github.generation();
+                let account_generation = self.github_state.auth.generation();
                 let existing = {
                     let store = self.store.lock().unwrap();
                     let pid = super::resolve_project_id(store.db(), project_id)?;
@@ -368,7 +385,7 @@ impl AppServer {
                 };
                 let result = self.mutate(method, &p, |db| {
                     ensure!(
-                        self.github.generation() == account_generation,
+                        self.github_state.auth.generation() == account_generation,
                         "GitHub account changed; connect the source again"
                     );
                     let pid = super::resolve_project_id(db, project_id)?;
@@ -432,12 +449,12 @@ impl AppServer {
                     strp(&p, "source_generation")? == source.generation,
                     "Project source changed; search again"
                 );
-                let generation = self.github.generation();
+                let generation = self.github_state.auth.generation();
                 let issues = self
                     .github_client()?
                     .references(&source.repository, strp(&p, "query")?)?;
                 ensure!(
-                    generation == self.github.generation(),
+                    generation == self.github_state.auth.generation(),
                     "GitHub account changed; search again"
                 );
                 let current: Project = self.store.lock().unwrap().db().get(&project.id)?;
@@ -501,7 +518,7 @@ impl AppServer {
                     strp(&p, "source_generation")? == source.generation,
                     "Project source changed; search again"
                 );
-                let account_generation = self.github.generation();
+                let account_generation = self.github_state.auth.generation();
                 let number = p["number"].as_u64().context("Issue number is required")?;
                 let client = self.github_client()?.refreshing();
                 let info = client.repo(&source.repository)?;
@@ -520,7 +537,7 @@ impl AppServer {
                 let mut started_stage = false;
                 let res = self.mutate(method, &p, |db| {
                     ensure!(
-                        self.github.generation() == account_generation,
+                        self.github_state.auth.generation() == account_generation,
                         "GitHub account changed; search again"
                     );
                     let current: Project = db.get(&project.id)?;
@@ -562,7 +579,7 @@ impl AppServer {
                             &card,
                             true,
                             now_ms,
-                            self.id_gen.as_ref(),
+                            self.platform.id_gen.as_ref(),
                         )?;
                     }
                     started_stage =
@@ -688,7 +705,7 @@ impl AppServer {
         if source.paused {
             return Ok(());
         }
-        let account_generation = self.github.generation();
+        let account_generation = self.github_state.auth.generation();
         let cached_client = self.github_cached_client().ok();
         let fetched = self
             .github_client()
@@ -770,7 +787,7 @@ impl AppServer {
             let now_ms = self.now_ms();
             store.write(|db| {
                 ensure!(
-                    self.github.generation() == account_generation,
+                    self.github_state.auth.generation() == account_generation,
                     "GitHub account changed; discarded stale sync"
                 );
                 integration::apply_batch_at(
