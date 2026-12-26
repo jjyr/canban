@@ -281,8 +281,10 @@ impl SessionPumpHandle {
             r = ack_rx => r,
         };
         if ack_res.is_ok() {
-            self.suppress_unsolicited_idle
-                .store(false, std::sync::atomic::Ordering::SeqCst);
+            if !cancel.is_cancelled() {
+                self.suppress_unsolicited_idle
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
             AttachTurnOutcome::Attached(closed_rx)
         } else {
             AttachTurnOutcome::PumpClosed
@@ -396,7 +398,7 @@ enum AcpPumpCmd {
 
 enum PumpMode {
     Idle { suppress_unsolicited: bool },
-    Parked,
+    Parked { suppress_on_resume: bool },
     Active(Box<ActiveTurnPumpState>),
 }
 
@@ -441,7 +443,6 @@ pub(crate) struct AcpSessionPump {
     ctx: PumpSessionContext,
     session: Arc<dyn StructuredSession>,
     session_cancel: TurnCancelToken,
-    suppress_unsolicited_idle: Arc<std::sync::atomic::AtomicBool>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<AcpPumpCmd>,
     mode: PumpMode,
     attached_completed_msg_id: Option<String>,
@@ -463,20 +464,18 @@ impl AcpSessionPump {
         tokio::sync::oneshot::Receiver<String>,
     ) {
         let session_cancel = TurnCancelToken::new();
-        let suppress_unsolicited_idle = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
         let handle = SessionPumpHandle {
             cmd_tx,
             session_cancel: session_cancel.clone(),
-            suppress_unsolicited_idle: Arc::clone(&suppress_unsolicited_idle),
+            suppress_unsolicited_idle: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         };
         let pump = Self {
             server,
             ctx,
             session,
             session_cancel,
-            suppress_unsolicited_idle,
             cmd_rx,
             mode: PumpMode::Active(Box::new(ActiveTurnPumpState {
                 assistant_msg_id,
@@ -543,7 +542,15 @@ impl AcpSessionPump {
                                 let _ = ack_tx.send((false, existing_async_msg));
                                 break;
                             }
-                            self.mode = PumpMode::Parked;
+                            let suppress_on_resume = matches!(
+                                self.mode,
+                                PumpMode::Idle {
+                                    suppress_unsolicited: true
+                                } | PumpMode::Parked {
+                                    suppress_on_resume: true
+                                }
+                            );
+                            self.mode = PumpMode::Parked { suppress_on_resume };
                             let _ = ack_tx.send((true, existing_async_msg));
                         }
                         AcpPumpCmd::AttachTurn {
@@ -555,8 +562,6 @@ impl AcpSessionPump {
                             self.ctx.acp_session_id = ctx_update.acp_session_id;
                             self.ctx.bot_id = ctx_update.bot_id;
                             self.ctx.source_trust = ctx_update.source_trust;
-                            self.suppress_unsolicited_idle
-                                .store(false, std::sync::atomic::Ordering::SeqCst);
                             self.attached_completed_msg_id = None;
                             self.mode = PumpMode::Active(state);
                             let _ = ack_tx.send(());
@@ -589,7 +594,9 @@ impl AcpSessionPump {
                                 }
                             }
                             self.attached_completed_msg_id = None;
-                            self.mode = PumpMode::Parked;
+                            self.mode = PumpMode::Parked {
+                                suppress_on_resume: false,
+                            };
                             let _ = flushed_tx.send(closed_err.is_none());
                             let resume_mode = tokio::select! {
                                 biased;
@@ -613,15 +620,11 @@ impl AcpSessionPump {
                             }
                             match resume_mode {
                                 IdleResumeMode::NormalIdle => {
-                                    self.suppress_unsolicited_idle
-                                        .store(false, std::sync::atomic::Ordering::SeqCst);
                                     self.mode = PumpMode::Idle {
                                         suppress_unsolicited: false,
                                     };
                                 }
                                 IdleResumeMode::SuppressedAfterCancel => {
-                                    self.suppress_unsolicited_idle
-                                        .store(true, std::sync::atomic::Ordering::SeqCst);
                                     self.mode = PumpMode::Idle {
                                         suppress_unsolicited: true,
                                     };
@@ -633,19 +636,14 @@ impl AcpSessionPump {
                             suppress_unsolicited,
                         } => {
                             let effective_suppress = suppress_unsolicited
-                                || self
-                                    .suppress_unsolicited_idle
-                                    .load(std::sync::atomic::Ordering::SeqCst)
                                 || matches!(
                                     self.mode,
                                     PumpMode::Idle {
                                         suppress_unsolicited: true
+                                    } | PumpMode::Parked {
+                                        suppress_on_resume: true
                                     }
                                 );
-                            if effective_suppress {
-                                self.suppress_unsolicited_idle
-                                    .store(true, std::sync::atomic::Ordering::SeqCst);
-                            }
                             self.attached_completed_msg_id = None;
                             self.mode = PumpMode::Idle {
                                 suppress_unsolicited: effective_suppress,
@@ -658,7 +656,7 @@ impl AcpSessionPump {
                         }
                     }
                 }
-                ev = self.session.next_event(), if !matches!(self.mode, PumpMode::Parked) => {
+                ev = self.session.next_event(), if !matches!(self.mode, PumpMode::Parked { .. }) => {
                     match ev {
                         Some(event) => {
                             if let Some(reason) = self.process_pump_event(None, event) {
@@ -684,7 +682,7 @@ impl AcpSessionPump {
         ev: AcpEvent,
     ) -> Option<String> {
         match &mut self.mode {
-            PumpMode::Parked => match ev {
+            PumpMode::Parked { .. } => match ev {
                 AcpEvent::Closed { reason } => {
                     Some(reason.unwrap_or_else(|| "Agent session closed".to_owned()))
                 }
@@ -906,7 +904,7 @@ impl AcpSessionPump {
                     let _ = tx.send(reason);
                 }
             }
-            PumpMode::Idle { .. } | PumpMode::Parked => {
+            PumpMode::Idle { .. } | PumpMode::Parked { .. } => {
                 handle_idle_or_parked_close(
                     &self.server,
                     &self.ctx.thread.id,
