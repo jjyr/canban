@@ -273,8 +273,10 @@ fn sanitize_log_line(line: &str, token: &str) -> String {
     }
 }
 
-/// Production [`CloudflareTunnelFactory`] launching `cloudflared tunnel --no-autoupdate run`
-/// via `canban_exec::command` with the tunnel token injected solely via `TUNNEL_TOKEN`.
+/// Production [`CloudflareTunnelFactory`] launching
+/// `cloudflared tunnel --no-autoupdate --protocol http2 run` via `canban_exec::command`
+/// with the tunnel token injected solely via `TUNNEL_TOKEN`.
+/// HTTP/2 (TCP 7844) is forced so tunnels stay resilient behind proxies/TUNs where UDP/QUIC fails.
 pub struct SystemCloudflareTunnelFactory {
     exec_runner: Arc<dyn CommandRunner>,
 }
@@ -423,7 +425,7 @@ impl CloudflareTunnelFactory for SystemCloudflareTunnelFactory {
 
         let mut cmd = canban_exec::command(&bin);
         canban_exec::strip_herdr_terminal_scope_env(&mut cmd);
-        cmd.args(["tunnel", "--no-autoupdate", "run"])
+        cmd.args(["tunnel", "--no-autoupdate", "--protocol", "http2", "run"])
             .env("TUNNEL_TOKEN", trimmed)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
