@@ -6,42 +6,40 @@ use crate::{
     connector::{ConnectionLease, HostConnector, TcpConnector},
     pairing::PairingInvite,
     preferences::ClientPreferencesStore,
-    push::{HeartbeatTimeout, PushFrame, change_topic, open_async_subscribe, state_marker},
+    push::{HeartbeatTimeout, PushFrame, open_async_subscribe, state_marker},
     session::{ApiMismatchError, SingleHostSession},
+    slot::{
+        OutboxStepCommit, RefreshedErrorState, RemoteHostSlot, StateUpdate, WakeFlags, WakeTicket,
+        count_active_agents, extract_state_hash, is_runtime_topic, parse_refreshed_snapshot,
+    },
     store::{
-        CachedHostData, CredentialHostStore, CredentialStore, HostStore, load_cache,
-        load_global_env_sync_fingerprint, load_or_create_client_keypair_with_store, outbox_path,
-        reads_dir, save_cache_with_durability, save_global_env_sync_fingerprint_with_durability,
+        CredentialHostStore, CredentialStore, HostStore, load_or_create_client_keypair_with_store,
+        outbox_path, save_global_env_sync_fingerprint_with_durability,
     },
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use canban_context::FsDurability;
 use canban_sync::{
-    Outbox, QueueDecision, ReadCache,
+    Outbox, QueueDecision,
     outbox::{Mutation, MutationKind, MutationState, UpdateBase},
     replay::{
         DrainReport, FinishOutcome, MAX_REVISION_REBUILDS_PER_DRAIN, StepAction, finish_step,
         is_drop_target_changed_error, needs_snapshot_refresh_on_error, prepare_next_step,
     },
 };
-use canban_terminal::{RemotePtyTransport, session::PtyTransport};
-use canban_transport::{
-    ClientTransport, HostKeyMismatchError, RpcError, pubkey_b64_fingerprint, system_noise_rng,
-};
+use canban_terminal::session::PtyTransport;
+use canban_transport::{ClientTransport, HostKeyMismatchError, RpcError, system_noise_rng};
 use canban_types::{
-    AppEvent, Clock, Config, DiscoveredCanbanHost, EnvEntryMeta, Failpoints,
-    GlobalEnvSyncHostFailure, GlobalEnvSyncStatus, GlobalEnvSyncSummary, HostConnectionState,
-    HostSummary, HostTransport, IdGen, RuntimeState, SavedHost, SchedulerSettings, Snapshot,
-    SyncAction, SyncItemState, SyncItemView, normalize_daemon_addr, system_clock, system_id_gen,
+    AppEvent, Clock, Config, DiscoveredCanbanHost, Failpoints, GlobalEnvSyncHostFailure,
+    GlobalEnvSyncStatus, GlobalEnvSyncSummary, HostConnectionState, HostSummary, HostTransport,
+    IdGen, RuntimeState, SavedHost, Snapshot, SyncAction, SyncItemState, SyncItemView,
+    normalize_daemon_addr, system_clock, system_id_gen,
 };
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex, OnceLock, RwLock, Weak,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, RwLock, Weak},
     time::Duration,
 };
 use tokio::sync::{Notify, broadcast, mpsc, watch};
@@ -57,25 +55,9 @@ const API_MISMATCH_RETRY_DELAY: Duration = Duration::from_secs(30);
 const LEGACY_POLL_INTERVAL: Duration = Duration::from_secs(5);
 const SUBSCRIBE_TOPICS: &[&str] = &["snapshot", "update", "utilities", "usage", "herdr"];
 
-struct AtomicFlagGuard(Arc<AtomicBool>);
-
-impl Drop for AtomicFlagGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::SeqCst);
-    }
-}
-
 fn is_unsupported_subscribe_error(err: &anyhow::Error) -> bool {
     let msg = format!("{err:#}");
     msg.contains("Unknown operation") && msg.contains("app.subscribe")
-}
-
-fn count_active_agents(s: &Snapshot, now_ms: u64) -> usize {
-    canban_scheduler::active_count_at(s, now_ms)
-}
-
-fn is_runtime_topic(topic: &str) -> bool {
-    matches!(topic, "terminals" | "reclaim")
 }
 
 fn merge_push_topic(current: &'static str, incoming: &'static str) -> &'static str {
@@ -172,179 +154,6 @@ pub enum ClientEvent {
     },
 }
 
-struct RemoteHostSlot {
-    saved: SavedHost,
-    client: Option<Arc<ClientTransport>>,
-    lease: ConnectionLease,
-    terminal: Option<Arc<RemotePtyTransport>>,
-    connection: HostConnectionState,
-    updating: bool,
-    cached: CachedHostData,
-    cache_gen: u64,
-    local_cache_gen: u64,
-    remote_write_gen: u64,
-    full_snapshot_covered_write_gen: u64,
-    home: String,
-    notice: Option<String>,
-    reconnect_count: u32,
-    heartbeat_timeouts: u64,
-    last_synced_at: Option<u64>,
-    last_marker: Value,
-    last_runtime_marker: Value,
-    next_retry_at: u64,
-    conn_gen: u64,
-    supervisor_epoch: u64,
-    supervisor_notify: Arc<Notify>,
-    refresh_requested: AtomicBool,
-    draining: Arc<tokio::sync::Mutex<()>>,
-    draining_active: Arc<AtomicBool>,
-    push_stream_active: bool,
-    last_heartbeat_at: Option<u64>,
-    subscribe_heartbeat_timeout_ms: u64,
-    consecutive_rpc_timeouts: AtomicU32,
-    outbox: Arc<Mutex<Outbox>>,
-    reads: Arc<Mutex<ReadCache>>,
-    global_env_synced_fingerprint: Option<String>,
-}
-
-impl RemoteHostSlot {
-    fn from_saved(
-        saved: SavedHost,
-        data_dir: &Path,
-        read_cache_budget: u64,
-        fs_durability: FsDurability,
-        failpoints: Option<Arc<Failpoints>>,
-    ) -> Self {
-        let mut cached = load_cache(data_dir, &saved.id).unwrap_or(CachedHostData {
-            saved_at: 0,
-            snapshot: Snapshot::default(),
-            config: Config::default(),
-            state_hash: None,
-        });
-        if cached.saved_at > 0 {
-            cached.snapshot.register_host_entities(&saved.id);
-        }
-        let cached_at = (cached.saved_at > 0).then_some(cached.saved_at);
-        let initial_conn = if saved.enabled {
-            HostConnectionState::Connecting
-        } else {
-            HostConnectionState::Offline {
-                error: "Disabled".to_owned(),
-                cached_at,
-            }
-        };
-        let outbox = Outbox::load_with_durability_and_failpoints(
-            outbox_path(data_dir, &saved.id),
-            fs_durability,
-            failpoints,
-        );
-        let reads = ReadCache::open_with_durability(
-            reads_dir(data_dir, &saved.id),
-            read_cache_budget,
-            fs_durability,
-        );
-        let global_env_synced_fingerprint = load_global_env_sync_fingerprint(data_dir, &saved.id);
-        Self {
-            saved,
-            client: None,
-            lease: ConnectionLease::none(),
-            terminal: None,
-            connection: initial_conn,
-            updating: false,
-            cached,
-            cache_gen: 0,
-            local_cache_gen: 0,
-            remote_write_gen: 0,
-            full_snapshot_covered_write_gen: 0,
-            home: String::new(),
-            notice: None,
-            reconnect_count: 0,
-            heartbeat_timeouts: 0,
-            last_synced_at: cached_at,
-            last_marker: Value::Null,
-            last_runtime_marker: Value::Null,
-            next_retry_at: 0,
-            conn_gen: 0,
-            supervisor_epoch: 0,
-            supervisor_notify: Arc::new(Notify::new()),
-            refresh_requested: AtomicBool::new(false),
-            draining: Arc::new(tokio::sync::Mutex::new(())),
-            draining_active: Arc::new(AtomicBool::new(false)),
-            push_stream_active: false,
-            last_heartbeat_at: None,
-            subscribe_heartbeat_timeout_ms: 45_000,
-            consecutive_rpc_timeouts: AtomicU32::new(0),
-            outbox: Arc::new(Mutex::new(outbox)),
-            reads: Arc::new(Mutex::new(reads)),
-            global_env_synced_fingerprint,
-        }
-    }
-
-    fn summary(&self, now_ms: u64) -> HostSummary {
-        let outbox = self.outbox.lock().unwrap();
-        let active_agents = count_active_agents(&self.cached.snapshot, now_ms);
-        let server_pubkey_fingerprint = match &self.saved.transport {
-            HostTransport::Tcp { server_pubkey, .. } => {
-                server_pubkey.as_deref().and_then(pubkey_b64_fingerprint)
-            }
-            _ => None,
-        };
-        HostSummary {
-            id: self.saved.id.clone(),
-            name: self.saved.name.clone(),
-            is_local: matches!(self.saved.transport, HostTransport::Local)
-                || self.saved.id == "local",
-            transport_label: self.saved.transport.label().to_owned(),
-            endpoint_label: self.saved.transport.endpoint_display(),
-            ssh_target: self
-                .saved
-                .ssh_target
-                .clone()
-                .or_else(|| match &self.saved.transport {
-                    HostTransport::Ssh { target, .. } => Some(target.clone()),
-                    _ => None,
-                }),
-            server_id: self.saved.server_id.clone(),
-            server_pubkey_fingerprint,
-            connection: self.connection.clone(),
-            active_agents,
-            max_agents: self.cached.config.scheduler.max_agents,
-            project_count: self.cached.snapshot.projects.len(),
-            reconnect_count: self.reconnect_count,
-            last_synced_at: self.last_synced_at.or_else(|| self.cached_at()),
-            pending_mutations: outbox.pending_count(),
-            sync_conflicts: outbox.conflict_count(),
-            next_retry_at: (self.next_retry_at > 0
-                && self.client.is_none()
-                && self.saved.enabled
-                && !is_halted_connection_state(&self.connection))
-            .then_some(self.next_retry_at),
-        }
-    }
-
-    fn cached_at(&self) -> Option<u64> {
-        (self.cached.saved_at > 0).then_some(self.cached.saved_at)
-    }
-
-    fn clear_connection(&mut self, next_state: HostConnectionState) {
-        if let Some(client) = self.client.take() {
-            client.close();
-            self.reconnect_count = self.reconnect_count.saturating_add(1);
-        }
-        self.lease = ConnectionLease::none();
-        self.terminal = None;
-        self.push_stream_active = false;
-        self.last_heartbeat_at = None;
-        self.consecutive_rpc_timeouts.store(0, Ordering::SeqCst);
-        self.refresh_requested.store(false, Ordering::SeqCst);
-        if is_halted_connection_state(&next_state) || !self.saved.enabled {
-            self.next_retry_at = 0;
-        }
-        self.connection = next_state;
-        self.conn_gen = self.conn_gen.wrapping_add(1);
-    }
-}
-
 /// Shared multi-host Canban client managing pluggable transport connections, optional built-in
 /// `"local"` primary host, Tokio push streams, offline read cache, and FIFO mutation replay across
 /// saved hosts.
@@ -384,9 +193,9 @@ impl Drop for MultiHostClient {
             let mut out = Vec::new();
             let mut leases = Vec::new();
             for slot in guard.values_mut() {
-                slot.terminal = None;
-                leases.push(std::mem::replace(&mut slot.lease, ConnectionLease::none()));
-                if let Some(c) = slot.client.take() {
+                let (client, lease) = slot.conn.detach_for_drop();
+                leases.push(lease);
+                if let Some(c) = client {
                     out.push(c);
                 }
             }
@@ -523,13 +332,6 @@ fn is_auth_error(err: &anyhow::Error) -> bool {
         || msg.contains("invalid pairing")
         || msg.contains("not authorized")
         || msg.contains("-32001")
-}
-
-fn is_halted_connection_state(conn: &HostConnectionState) -> bool {
-    matches!(
-        conn,
-        HostConnectionState::AuthFailed { .. } | HostConnectionState::KeyMismatch { .. }
-    )
 }
 
 /// Identifies transient server-side SQLite lock contention or I/O faults that should
@@ -732,297 +534,6 @@ fn snapshot_contains_entity(snap: &Snapshot, id: &str) -> bool {
         || snap.channel_pairings.iter().any(|p| p.id == id)
 }
 
-fn extract_state_hash(state_val: &Value) -> Option<String> {
-    state_val
-        .get("state_hash")
-        .and_then(Value::as_str)
-        .or_else(|| {
-            state_val
-                .get("snapshot")
-                .and_then(|s| s.get("state_hash"))
-                .and_then(Value::as_str)
-        })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
-fn parse_refreshed_snapshot(state_val: &Value, host_id: &str) -> Option<Snapshot> {
-    let snap_val = state_val.get("snapshot")?;
-    let mut snap = serde_json::from_value::<Snapshot>(snap_val.clone()).ok()?;
-    snap.register_host_entities(host_id);
-    Some(snap)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct StateCursor<'a> {
-    identity: &'a str,
-    state_instance: &'a str,
-    changes: u64,
-    state_revision: u64,
-}
-
-fn parse_state_cursor(revision: &Value) -> Option<StateCursor<'_>> {
-    let arr = revision.as_array()?;
-    if arr.len() < 4 {
-        return None;
-    }
-    let identity = arr[0].as_str().filter(|s| !s.is_empty())?;
-    let state_instance = arr[1].as_str().filter(|s| !s.is_empty())?;
-    let changes = arr[2].as_u64()?;
-    let state_revision = arr[3].as_u64()?;
-    Some(StateCursor {
-        identity,
-        state_instance,
-        changes,
-        state_revision,
-    })
-}
-
-fn cursor_changed_instance(current_revision: &Value, incoming_revision: &Value) -> bool {
-    let (Some(cur), Some(inc)) = (
-        parse_state_cursor(current_revision),
-        parse_state_cursor(incoming_revision),
-    ) else {
-        return false;
-    };
-    cur.identity != inc.identity || cur.state_instance != inc.state_instance
-}
-
-/// Returns `true` when `incoming_revision` is strictly older than `current_revision` on the
-/// same `(identity, state_instance)` (dominated in both `changes` and `state_revision`).
-fn cursor_is_strictly_older(current_revision: &Value, incoming_revision: &Value) -> bool {
-    let (Some(cur), Some(inc)) = (
-        parse_state_cursor(current_revision),
-        parse_state_cursor(incoming_revision),
-    ) else {
-        return false;
-    };
-    cur.identity == inc.identity
-        && cur.state_instance == inc.state_instance
-        && inc.changes <= cur.changes
-        && inc.state_revision <= cur.state_revision
-        && (inc.changes < cur.changes || inc.state_revision < cur.state_revision)
-}
-
-/// Returns `true` when `current_revision` already matches or strictly supersedes
-/// `target_revision` on the same server instance.
-fn cursor_already_covered_by(target_revision: &Value, current_revision: &Value) -> bool {
-    !target_revision.is_null()
-        && (*current_revision == *target_revision
-            || cursor_is_strictly_older(current_revision, target_revision))
-}
-
-fn snapshot_regresses_card_revision(current: &Snapshot, incoming: &Snapshot) -> bool {
-    if current.cards.is_empty() || incoming.cards.is_empty() {
-        return false;
-    }
-    let current_revs: std::collections::HashMap<&str, u64> = current
-        .cards
-        .iter()
-        .map(|c| (c.id.as_str(), c.revision))
-        .collect();
-    incoming.cards.iter().any(|inc| {
-        current_revs
-            .get(inc.id.as_str())
-            .is_some_and(|&cur_rev| inc.revision < cur_rev)
-    })
-}
-
-fn preserve_monotonic_card_revisions(current: &Snapshot, incoming: &mut Snapshot) {
-    if current.cards.is_empty() || incoming.cards.is_empty() {
-        return;
-    }
-    let current_cards: std::collections::HashMap<&str, &canban_types::Card> =
-        current.cards.iter().map(|c| (c.id.as_str(), c)).collect();
-    for card in &mut incoming.cards {
-        if let Some(cur) = current_cards.get(card.id.as_str())
-            && card.revision < cur.revision
-        {
-            *card = (*cur).clone();
-        }
-    }
-}
-
-/// Returns `true` when an incoming `app.state` response is stale relative to the slot's
-/// current cursor and cached snapshot on the same `(identity, state_instance)`.
-///
-/// Always returns `false` when `identity` or `state_instance` differs (server restarted or
-/// re-paired) or when either cursor is uninitialized/legacy so fresh post-restart snapshots
-/// are never rejected.
-fn is_stale_snapshot_cursor(
-    current_revision: &Value,
-    current_snapshot: &Snapshot,
-    incoming_revision: &Value,
-    incoming_snapshot: Option<&Snapshot>,
-) -> bool {
-    let (Some(cur), Some(inc)) = (
-        parse_state_cursor(current_revision),
-        parse_state_cursor(incoming_revision),
-    ) else {
-        return false;
-    };
-    if cur.identity != inc.identity || cur.state_instance != inc.state_instance {
-        return false;
-    }
-    if inc.changes < cur.changes || inc.state_revision < cur.state_revision {
-        return true;
-    }
-    if let Some(inc_snap) = incoming_snapshot
-        && snapshot_regresses_card_revision(current_snapshot, inc_snap)
-    {
-        return true;
-    }
-    false
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ApplyStateOutcome {
-    emitted_topic: Option<&'static str>,
-    stale_rejected: bool,
-    needs_resync: bool,
-    applied_full_snapshot: bool,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn apply_state_to_slot(
-    slot: &mut RemoteHostSlot,
-    data_dir: &Path,
-    state_val: &Value,
-    rtt_ms: Option<u64>,
-    probe_val: Option<&Value>,
-    preferred_topic: Option<&'static str>,
-    fallback_marker: Option<&Value>,
-    now_ms: u64,
-    fs_durability: FsDurability,
-) -> ApplyStateOutcome {
-    let unchanged = state_val["unchanged"] == true;
-    let changed =
-        !unchanged && (state_val["changed"] == true || state_val.get("snapshot").is_some());
-    let prev_marker = slot.last_marker.clone();
-    let mut next_marker = state_marker(state_val);
-    if unchanged
-        && next_marker["revision"].is_null()
-        && let Some(fb) = fallback_marker
-        && !fb["revision"].is_null()
-    {
-        next_marker = fb.clone();
-    }
-    let was_connected = matches!(slot.connection, HostConnectionState::Connected { .. });
-    let incoming_snap = if changed {
-        parse_refreshed_snapshot(state_val, &slot.saved.id)
-    } else {
-        None
-    };
-    let stale = is_stale_snapshot_cursor(
-        &slot.last_marker["revision"],
-        &slot.cached.snapshot,
-        &next_marker["revision"],
-        incoming_snap.as_ref(),
-    );
-
-    if let Some(sid) = state_val["server_id"]
-        .as_str()
-        .or_else(|| probe_val.and_then(|p| p["server_id"].as_str()))
-        && !sid.is_empty()
-    {
-        slot.saved.server_id = Some(sid.to_owned());
-    }
-    if let Some(home) = state_val["home"].as_str() {
-        slot.home = home.to_owned();
-    }
-    let prev_notice = slot.notice.clone();
-    let mut applied_snapshot = false;
-    if !stale {
-        if let Some(notice) = state_val["notice"].as_str() {
-            slot.notice = (!notice.trim().is_empty()).then(|| notice.to_owned());
-        } else if state_val.get("notice").is_some_and(Value::is_null) {
-            slot.notice = None;
-        }
-
-        if unchanged {
-            applied_snapshot = true;
-            if let Some(hash) = extract_state_hash(state_val)
-                && slot.cached.state_hash.as_deref() != Some(hash.as_str())
-            {
-                slot.cached.state_hash = Some(hash);
-                save_cache_with_durability(data_dir, &slot.saved.id, &slot.cached, fs_durability);
-            }
-        } else if changed {
-            if let Some(snap) = incoming_snap {
-                slot.cached.snapshot = snap;
-                applied_snapshot = true;
-            }
-            if let Ok(cfg) = serde_json::from_value::<Config>(state_val["config"].clone()) {
-                slot.cached.config = cfg;
-            }
-            slot.cached.state_hash =
-                extract_state_hash(state_val).or_else(|| slot.cached.snapshot.state_hash.clone());
-            slot.cache_gen = slot.cache_gen.wrapping_add(1);
-            slot.cached.saved_at = now_ms;
-            save_cache_with_durability(data_dir, &slot.saved.id, &slot.cached, fs_durability);
-        }
-    }
-
-    if let Some(probe) = probe_val {
-        let api_version = probe["api_version"].as_u64().unwrap_or(0) as u32;
-        let version = probe["build"]["version"]
-            .as_str()
-            .or_else(|| probe["version"].as_str())
-            .unwrap_or("unknown")
-            .to_owned();
-        let platform = probe["build"]["platform"]
-            .as_str()
-            .or_else(|| probe["platform"].as_str())
-            .unwrap_or("unknown")
-            .to_owned();
-        slot.connection = HostConnectionState::Connected {
-            rtt_ms: rtt_ms.unwrap_or(0),
-            api_version,
-            version,
-            platform,
-        };
-    } else if let HostConnectionState::Connected {
-        rtt_ms: ref mut prev_rtt,
-        ..
-    } = slot.connection
-        && let Some(rtt) = rtt_ms
-    {
-        *prev_rtt = rtt;
-    }
-
-    slot.last_synced_at = Some(now_ms);
-    if !stale && !next_marker["revision"].is_null() {
-        slot.last_marker = next_marker.clone();
-        slot.last_runtime_marker = next_marker.clone();
-    }
-
-    let notice_changed = !stale && slot.notice != prev_notice;
-    let emitted_topic = if !was_connected || preferred_topic == Some("resync") || notice_changed {
-        Some("resync")
-    } else if changed && !stale {
-        Some(
-            if prev_marker["github_revision"] != slot.last_marker["github_revision"] {
-                "github"
-            } else if let Some(topic) = preferred_topic {
-                topic
-            } else {
-                change_topic(true, &prev_marker, &slot.last_marker)
-            },
-        )
-    } else {
-        None
-    };
-    let needs_resync =
-        stale && !cursor_is_strictly_older(&slot.last_marker["revision"], &next_marker["revision"]);
-    ApplyStateOutcome {
-        emitted_topic,
-        stale_rejected: stale,
-        needs_resync,
-        applied_full_snapshot: !stale && applied_snapshot,
-    }
-}
-
 fn cache_and_augment_timeline(
     mut response: Value,
     method: &str,
@@ -1185,10 +696,7 @@ impl MultiHostClient {
         *self.failpoints.write().unwrap() = failpoints.clone();
         let guard = self.hosts.read().unwrap();
         for slot in guard.values() {
-            slot.outbox
-                .lock()
-                .unwrap()
-                .set_failpoints(failpoints.clone());
+            slot.sync.set_failpoints(failpoints.clone());
         }
     }
 
@@ -1203,7 +711,7 @@ impl MultiHostClient {
             .read()
             .unwrap()
             .get(host_id)
-            .map_or(0, |slot| slot.heartbeat_timeouts)
+            .map_or(0, |slot| slot.conn.heartbeat_timeouts())
     }
 
     fn build(
@@ -1239,8 +747,8 @@ impl MultiHostClient {
                 fs_durability,
                 failpoints.clone(),
             );
-            if slot.cached.saved_at > 0 {
-                for (k, v) in &slot.cached.snapshot.entity_hosts {
+            if slot.cache.has_cached_data() {
+                for (k, v) in &slot.cache.snapshot().entity_hosts {
                     initial_entity_hosts.insert(k.clone(), v.clone());
                 }
             }
@@ -1381,12 +889,12 @@ impl MultiHostClient {
         let guard = self.hosts.read().unwrap();
         let mut out = Vec::new();
         for (host_id, slot) in guard.iter() {
-            if let Some(client) = &slot.client
+            if let Some(client) = slot.conn.client()
                 && let Some(stats) = client.transport_wire_stats()
             {
                 out.push(RemoteTransportWireSnapshot {
                     host_id: host_id.clone(),
-                    conn_gen: slot.conn_gen,
+                    conn_gen: slot.conn.conn_gen(),
                     zstd_enabled: client.zstd_enabled(),
                     stats,
                 });
@@ -1406,29 +914,29 @@ impl MultiHostClient {
         let slot = guard
             .get(host_id)
             .with_context(|| format!("Unknown Canban host '{host_id}'"))?;
-        if let Some(client) = &slot.client {
-            return Ok(Arc::clone(client));
+        if let Some(client) = slot.conn.client_cloned() {
+            return Ok(client);
         }
-        if let HostConnectionState::AuthFailed { error } = &slot.connection {
+        if let HostConnectionState::AuthFailed { error } = slot.conn.state() {
             return Err(auth_failed_error(&slot.saved.name, error));
         }
-        if let HostConnectionState::KeyMismatch { error, .. } = &slot.connection {
+        if let HostConnectionState::KeyMismatch { error, .. } = slot.conn.state() {
             return Err(anyhow!("Host '{}': {error}", slot.saved.name));
         }
         bail!(
             "Host '{}' is currently unavailable ({})",
             slot.saved.name,
-            slot.connection.short_status()
+            slot.conn.state().short_status()
         )
     }
 
     fn slot_auth_failed_error(&self, host_id: &str) -> Option<anyhow::Error> {
         let guard = self.hosts.read().unwrap();
-        guard.get(host_id).and_then(|slot| match &slot.connection {
-            HostConnectionState::AuthFailed { error } if slot.client.is_none() => {
+        guard.get(host_id).and_then(|slot| match slot.conn.state() {
+            HostConnectionState::AuthFailed { error } if !slot.conn.has_client() => {
                 Some(auth_failed_error(&slot.saved.name, error))
             }
-            HostConnectionState::KeyMismatch { error, .. } if slot.client.is_none() => {
+            HostConnectionState::KeyMismatch { error, .. } if !slot.conn.has_client() => {
                 Some(anyhow!("Host '{}': {error}", slot.saved.name))
             }
             _ => None,
@@ -1443,13 +951,13 @@ impl MultiHostClient {
             .read()
             .unwrap()
             .get(host_id)
-            .is_some_and(|s| s.next_retry_at > now_ms)
+            .is_some_and(|s| s.wake.is_backed_off(now_ms))
     }
 
     /// Clears any scheduled retry backoff for `host_id` so the next probe runs immediately.
     pub fn clear_retry_backoff(&self, host_id: &str) {
         if let Some(slot) = self.hosts.write().unwrap().get_mut(host_id) {
-            slot.next_retry_at = 0;
+            slot.wake.clear_retry();
         }
     }
 
@@ -1528,19 +1036,13 @@ impl MultiHostClient {
     }
 
     fn schedule_host_retry(&self, host_id: &str, epoch: u64, delay: Duration) {
-        let deadline = self.now_ms().saturating_add(delay.as_millis() as u64);
+        let now_ms = self.now_ms();
         let changed = {
             let mut guard = self.hosts.write().unwrap();
             if let Some(slot) = guard.get_mut(host_id)
-                && slot.saved.enabled
-                && slot.supervisor_epoch == epoch
-                && slot.client.is_none()
-                && !slot.updating
-                && !is_halted_connection_state(&slot.connection)
+                && slot.can_schedule_retry(epoch)
             {
-                let prev = slot.next_retry_at;
-                slot.next_retry_at = deadline;
-                prev != deadline
+                slot.wake.schedule_retry(now_ms, delay)
             } else {
                 false
             }
@@ -1561,15 +1063,13 @@ impl MultiHostClient {
             let mut guard = self.hosts.write().unwrap();
             if let Some(slot) = guard.get_mut(host_id)
                 && slot.saved.enabled
-                && slot.supervisor_epoch == epoch
-                && slot.client.is_none()
+                && slot.conn.supervisor_epoch() == epoch
+                && !slot.conn.has_client()
                 && !slot.updating
             {
-                let had_retry = slot.next_retry_at != 0;
-                let was_connecting = matches!(slot.connection, HostConnectionState::Connecting);
-                slot.next_retry_at = 0;
-                slot.connection = HostConnectionState::Connecting;
-                had_retry || !was_connecting
+                let had_retry = slot.wake.clear_retry();
+                let state_changed = slot.conn.set_state(HostConnectionState::Connecting);
+                had_retry || state_changed
             } else {
                 false
             }
@@ -1594,18 +1094,16 @@ impl MultiHostClient {
         let Some(this) = self.upgrade_self() else {
             return;
         };
-        let (epoch, old_notify, notify) = {
+        let (epoch, old_ticket, notify) = {
             let mut guard = self.hosts.write().unwrap();
             let Some(slot) = guard.get_mut(host_id) else {
                 return;
             };
-            slot.supervisor_epoch = slot.supervisor_epoch.wrapping_add(1);
-            let next_notify = Arc::new(Notify::new());
-            let prev_notify =
-                std::mem::replace(&mut slot.supervisor_notify, Arc::clone(&next_notify));
-            (slot.supervisor_epoch, prev_notify, next_notify)
+            let epoch = slot.conn.bump_supervisor_epoch();
+            let (prev_ticket, next_notify) = slot.wake.replace_channel();
+            (epoch, prev_ticket, next_notify)
         };
-        old_notify.notify_waiters();
+        old_ticket.wake_all_waiters();
         let weak = Arc::downgrade(&this);
         let hid = host_id.to_owned();
         let shutdown_rx = self.shutdown_tx.subscribe();
@@ -1690,7 +1188,7 @@ impl MultiHostClient {
 
     /// Notifies supervisors when the host OS brings the client app back to the foreground.
     pub fn on_foreground(&self) {
-        let (notifies, changed_ids): (Vec<Arc<Notify>>, Vec<String>) = {
+        let (tickets, changed_ids): (Vec<WakeTicket>, Vec<String>) = {
             let mut guard = self.hosts.write().unwrap();
             let mut list = Vec::new();
             let mut changed = Vec::new();
@@ -1698,10 +1196,10 @@ impl MultiHostClient {
                 if !slot.saved.enabled || slot.updating {
                     continue;
                 }
-                if matches!(slot.connection, HostConnectionState::KeyMismatch { .. }) {
+                if matches!(slot.conn.state(), HostConnectionState::KeyMismatch { .. }) {
                     continue;
                 }
-                if matches!(slot.connection, HostConnectionState::AuthFailed { .. }) {
+                if matches!(slot.conn.state(), HostConnectionState::AuthFailed { .. }) {
                     let is_tailscale = matches!(
                         &slot.saved.transport,
                         HostTransport::Tcp {
@@ -1713,18 +1211,16 @@ impl MultiHostClient {
                         continue;
                     }
                 }
-                let had_retry = slot.next_retry_at != 0;
-                slot.next_retry_at = 0;
-                let state_changed = slot.client.is_none()
-                    && !matches!(slot.connection, HostConnectionState::Connecting);
-                if slot.client.is_none() {
-                    slot.connection = HostConnectionState::Connecting;
-                }
+                let had_retry = slot.wake.clear_retry();
+                let state_changed =
+                    !slot.conn.has_client() && slot.conn.set_state(HostConnectionState::Connecting);
                 if had_retry || state_changed {
                     changed.push(id.clone());
                 }
-                slot.refresh_requested.store(true, Ordering::SeqCst);
-                list.push(Arc::clone(&slot.supervisor_notify));
+                list.push(
+                    slot.wake
+                        .signal(WakeFlags::EXPLICIT_REFRESH | WakeFlags::RECONNECT),
+                );
             }
             (list, changed)
         };
@@ -1738,14 +1234,14 @@ impl MultiHostClient {
             );
         }
         self.local_wake_notify.notify_one();
-        for notify in notifies {
-            notify.notify_one();
+        for ticket in tickets {
+            ticket.wake();
         }
     }
 
     /// Wakes reconnect/resync loops for `host_id` (or all enabled hosts when `None`).
     pub fn reconnect(&self, host_id: Option<&str>) {
-        let (notifies, changed_ids): (Vec<Arc<Notify>>, Vec<String>) = {
+        let (tickets, changed_ids): (Vec<WakeTicket>, Vec<String>) = {
             let mut guard = self.hosts.write().unwrap();
             let mut list = Vec::new();
             let mut changed = Vec::new();
@@ -1756,17 +1252,17 @@ impl MultiHostClient {
                 if !slot.saved.enabled || slot.updating {
                     continue;
                 }
-                let had_retry = slot.next_retry_at != 0;
-                slot.next_retry_at = 0;
-                if slot.client.is_some() {
+                let had_retry = slot.wake.clear_retry();
+                if slot.conn.has_client() {
                     slot.clear_connection(HostConnectionState::Connecting);
                     changed.push(id.clone());
-                } else if !matches!(slot.connection, HostConnectionState::Connecting) || had_retry {
-                    slot.connection = HostConnectionState::Connecting;
+                } else if slot.conn.set_state(HostConnectionState::Connecting) || had_retry {
                     changed.push(id.clone());
                 }
-                slot.refresh_requested.store(true, Ordering::SeqCst);
-                list.push(Arc::clone(&slot.supervisor_notify));
+                list.push(
+                    slot.wake
+                        .signal(WakeFlags::RECONNECT | WakeFlags::EXPLICIT_REFRESH),
+                );
             }
             (list, changed)
         };
@@ -1782,58 +1278,52 @@ impl MultiHostClient {
         if host_id.is_none() || host_id == Some("local") {
             self.local_wake_notify.notify_one();
         }
-        for notify in notifies {
-            notify.notify_one();
+        for ticket in tickets {
+            ticket.wake();
         }
     }
 
     /// Wakes supervisor(s) without tearing down healthy connections or retrying halted hosts.
     pub fn wake_host(&self, host_id: &str) {
-        if let Some(notify) = self
+        if let Some(ticket) = self
             .hosts
             .read()
             .unwrap()
             .get(host_id)
-            .filter(|s| !is_halted_connection_state(&s.connection))
-            .map(|s| {
-                s.refresh_requested.store(true, Ordering::SeqCst);
-                Arc::clone(&s.supervisor_notify)
-            })
+            .filter(|s| !s.conn.is_halted())
+            .map(|s| s.wake.signal(WakeFlags::EXPLICIT_REFRESH))
         {
-            notify.notify_one();
+            ticket.wake();
         }
     }
 
     /// Wakes a host supervisor to retry deferred outbox mutations without requesting a
     /// redundant full `app.state` refresh when an active push stream is already live.
     fn wake_host_for_outbox_drain(&self, host_id: &str) {
-        if let Some(notify) = self
+        if let Some(ticket) = self
             .hosts
             .read()
             .unwrap()
             .get(host_id)
-            .filter(|s| !is_halted_connection_state(&s.connection))
-            .map(|s| Arc::clone(&s.supervisor_notify))
+            .filter(|s| !s.conn.is_halted())
+            .map(|s| s.wake.signal(WakeFlags::OUTBOX_DRAIN))
         {
-            notify.notify_one();
+            ticket.wake();
         }
     }
 
     /// Wakes all remote host supervisors without tearing down healthy connections or retrying halted hosts.
     pub fn wake_all(&self) {
-        let notifies: Vec<Arc<Notify>> = self
+        let tickets: Vec<WakeTicket> = self
             .hosts
             .read()
             .unwrap()
             .values()
-            .filter(|s| !is_halted_connection_state(&s.connection))
-            .map(|s| {
-                s.refresh_requested.store(true, Ordering::SeqCst);
-                Arc::clone(&s.supervisor_notify)
-            })
+            .filter(|s| !s.conn.is_halted())
+            .map(|s| s.wake.signal(WakeFlags::EXPLICIT_REFRESH))
             .collect();
-        for n in notifies {
-            n.notify_one();
+        for t in tickets {
+            t.wake();
         }
     }
 
@@ -1855,8 +1345,8 @@ impl MultiHostClient {
                 .filter(|s| {
                     s.saved.enabled
                         && !s.updating
-                        && !is_halted_connection_state(&s.connection)
-                        && (s.client.is_some() || now_ms >= s.next_retry_at)
+                        && !s.conn.is_halted()
+                        && (s.conn.has_client() || !s.wake.is_backed_off(now_ms))
                 })
                 .map(|s| s.saved.id.clone())
                 .collect()
@@ -1905,13 +1395,13 @@ impl MultiHostClient {
         let via_client = {
             let guard = self.hosts.read().unwrap();
             if let Some(hid) = via_host_id {
-                guard.get(hid).and_then(|s| s.client.clone())
+                guard.get(hid).and_then(|s| s.conn.client_cloned())
             } else {
                 guard
                     .values()
-                    .find(|s| s.connection.is_connected() && s.client.is_some())
-                    .or_else(|| guard.values().find(|s| s.client.is_some()))
-                    .and_then(|s| s.client.clone())
+                    .find(|s| s.conn.is_connected() && s.conn.has_client())
+                    .or_else(|| guard.values().find(|s| s.conn.has_client()))
+                    .and_then(|s| s.conn.client_cloned())
             }
         }
         .context("Connect to at least one Canban host before discovering Tailnet machines")?;
@@ -2044,14 +1534,13 @@ impl MultiHostClient {
                         self.fs_durability,
                         self.failpoints(),
                     );
-                    slot.connection = HostConnectionState::ApiMismatch {
+                    slot.conn.set_state(HostConnectionState::ApiMismatch {
                         server_api: mismatch.server_api,
                         app_api: mismatch.app_api,
                         version: mismatch.version.clone(),
-                    };
+                    });
                     let now_ms = self.now_ms();
-                    slot.next_retry_at =
-                        now_ms.saturating_add(API_MISMATCH_RETRY_DELAY.as_millis() as u64);
+                    slot.wake.schedule_retry(now_ms, API_MISMATCH_RETRY_DELAY);
                     let summary = slot.summary(now_ms);
                     {
                         let mut guard = self.hosts.write().unwrap();
@@ -2137,9 +1626,9 @@ impl MultiHostClient {
                 let slot = guard.get_mut(&hid).expect("existing host slot");
                 // Invalidate any in-flight supervisor dial before replacing credentials
                 // so a stale auth/network error cannot tear down this new session.
-                slot.supervisor_epoch = slot.supervisor_epoch.wrapping_add(1);
+                slot.conn.bump_supervisor_epoch();
                 slot.clear_connection(HostConnectionState::Connecting);
-                slot.next_retry_at = 0;
+                slot.wake.clear_retry();
                 slot.saved.enabled = true;
                 slot.saved.transport = saved_transport;
                 if let Some(target) = ssh_target {
@@ -2148,25 +1637,26 @@ impl MultiHostClient {
                 if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
                     slot.saved.name = name.to_owned();
                 }
-                slot.terminal = Some(Arc::new(RemotePtyTransport::new(
+                slot.conn.mark_connected(
                     Arc::clone(&transport),
+                    lease,
                     self.runtime_handle.clone(),
-                )));
-                slot.lease = lease;
-                slot.client = Some(Arc::clone(&transport));
-                let now_ms = self.now_ms();
-                apply_state_to_slot(
-                    slot,
-                    &self.config.data_dir,
-                    &state_val,
-                    Some(rtt_ms),
-                    Some(&ping_val),
-                    None,
-                    None,
-                    now_ms,
-                    self.fs_durability,
                 );
-                let entities = slot.cached.snapshot.entity_hosts.clone();
+                let now_ms = self.now_ms();
+                slot.apply_state(
+                    StateUpdate {
+                        data_dir: &self.config.data_dir,
+                        state_val: &state_val,
+                        rtt_ms: Some(rtt_ms),
+                        probe_val: Some(&ping_val),
+                        preferred_topic: None,
+                        fallback_marker: None,
+                        now_ms,
+                        fs_durability: self.fs_durability,
+                    },
+                    None,
+                );
+                let entities = slot.cache.snapshot().entity_hosts.clone();
                 let summary = slot.summary(now_ms);
                 self.persist_locked(&guard)?;
                 (hid, summary, entities)
@@ -2190,25 +1680,26 @@ impl MultiHostClient {
                     self.fs_durability,
                     self.failpoints(),
                 );
-                slot.terminal = Some(Arc::new(RemotePtyTransport::new(
+                slot.conn.mark_connected(
                     Arc::clone(&transport),
+                    lease,
                     self.runtime_handle.clone(),
-                )));
-                slot.lease = lease;
-                slot.client = Some(Arc::clone(&transport));
-                let now_ms = self.now_ms();
-                apply_state_to_slot(
-                    &mut slot,
-                    &self.config.data_dir,
-                    &state_val,
-                    Some(rtt_ms),
-                    Some(&ping_val),
-                    None,
-                    None,
-                    now_ms,
-                    self.fs_durability,
                 );
-                let entities = slot.cached.snapshot.entity_hosts.clone();
+                let now_ms = self.now_ms();
+                slot.apply_state(
+                    StateUpdate {
+                        data_dir: &self.config.data_dir,
+                        state_val: &state_val,
+                        rtt_ms: Some(rtt_ms),
+                        probe_val: Some(&ping_val),
+                        preferred_topic: None,
+                        fallback_marker: None,
+                        now_ms,
+                        fs_durability: self.fs_durability,
+                    },
+                    None,
+                );
+                let entities = slot.cache.snapshot().entity_hosts.clone();
                 let summary = slot.summary(now_ms);
                 guard.insert(hid.clone(), slot);
                 self.persist_locked(&guard)?;
@@ -2383,25 +1874,26 @@ impl MultiHostClient {
                     self.fs_durability,
                     self.failpoints(),
                 );
-                slot.terminal = Some(Arc::new(RemotePtyTransport::new(
+                slot.conn.mark_connected(
                     Arc::clone(&transport),
+                    lease,
                     self.runtime_handle.clone(),
-                )));
-                slot.lease = lease;
-                slot.client = Some(Arc::clone(&transport));
-                let now_ms = self.now_ms();
-                apply_state_to_slot(
-                    &mut slot,
-                    &self.config.data_dir,
-                    &hs.state,
-                    Some(hs.rtt_ms),
-                    Some(&hs.ping),
-                    None,
-                    None,
-                    now_ms,
-                    self.fs_durability,
                 );
-                let entities = slot.cached.snapshot.entity_hosts.clone();
+                let now_ms = self.now_ms();
+                slot.apply_state(
+                    StateUpdate {
+                        data_dir: &self.config.data_dir,
+                        state_val: &hs.state,
+                        rtt_ms: Some(hs.rtt_ms),
+                        probe_val: Some(&hs.ping),
+                        preferred_topic: None,
+                        fallback_marker: None,
+                        now_ms,
+                        fs_durability: self.fs_durability,
+                    },
+                    None,
+                );
+                let entities = slot.cache.snapshot().entity_hosts.clone();
                 let sum = slot.summary(now_ms);
                 guard.insert(hid.clone(), slot);
                 self.persist_locked(&guard)?;
@@ -2456,12 +1948,12 @@ impl MultiHostClient {
             let mut slot = guard
                 .remove(host_id)
                 .with_context(|| format!("Unknown host '{host_id}'"))?;
-            slot.supervisor_epoch = slot.supervisor_epoch.wrapping_add(1);
+            slot.conn.bump_supervisor_epoch();
             slot.clear_connection(HostConnectionState::Offline {
                 error: "Removed".to_owned(),
                 cached_at: None,
             });
-            slot.supervisor_notify.notify_one();
+            slot.wake.signal_now(WakeFlags::NONE);
             self.persist_locked(&guard)?;
             slot
         };
@@ -2511,37 +2003,40 @@ impl MultiHostClient {
         if self.local_host.is_some() {
             ensure!(host_id != "local", "Cannot disable This Mac");
         }
-        let (spawn_needed, notify) = {
+        let (spawn_needed, ticket) = {
             let mut guard = self.hosts.write().unwrap();
             let slot = guard
                 .get_mut(host_id)
                 .with_context(|| format!("Unknown host '{host_id}'"))?;
             let was_enabled = slot.saved.enabled;
             slot.saved.enabled = enabled;
-            let (spawn, n) = if enabled {
+            let (spawn, t) = if enabled {
                 if !slot.updating {
-                    slot.next_retry_at = 0;
-                    if !was_enabled && slot.client.is_none() {
-                        slot.connection = HostConnectionState::Connecting;
+                    slot.wake.clear_retry();
+                    if !was_enabled && !slot.conn.has_client() {
+                        slot.conn.set_state(HostConnectionState::Connecting);
                     }
                 }
-                (!was_enabled, Some(Arc::clone(&slot.supervisor_notify)))
+                (
+                    !was_enabled,
+                    was_enabled.then(|| slot.wake.signal(WakeFlags::NONE)),
+                )
             } else {
-                let cached_at = slot.cached_at();
-                slot.supervisor_epoch = slot.supervisor_epoch.wrapping_add(1);
+                let cached_at = slot.cache.cached_at();
+                slot.conn.bump_supervisor_epoch();
                 slot.clear_connection(HostConnectionState::Offline {
                     error: "Disabled".to_owned(),
                     cached_at,
                 });
-                (false, Some(Arc::clone(&slot.supervisor_notify)))
+                (false, Some(slot.wake.signal(WakeFlags::NONE)))
             };
             self.persist_locked(&guard)?;
-            (spawn, n)
+            (spawn, t)
         };
         if spawn_needed {
             self.spawn_supervisor(host_id);
-        } else if let Some(n) = notify {
-            n.notify_one();
+        } else if let Some(t) = ticket {
+            t.wake();
         }
         self.emit_host(
             host_id,
@@ -2580,7 +2075,7 @@ impl MultiHostClient {
             .read()
             .unwrap()
             .get(host_id)
-            .map(|slot| slot.remote_write_gen)
+            .map(|slot| slot.cache.remote_write_gen())
     }
 
     pub fn config_for_host(&self, host_id: &str) -> Config {
@@ -2591,8 +2086,8 @@ impl MultiHostClient {
         }
         let guard = self.hosts.read().unwrap();
         if let Some(slot) = guard.get(host_id) {
-            let mut cfg = slot.cached.config.clone();
-            if let Some(client) = &slot.client {
+            let mut cfg = slot.cache.config().clone();
+            if let Some(client) = slot.conn.client() {
                 cfg.relay_endpoint = Some(client.relay_endpoint());
                 cfg.relay_token = None;
             } else if self.local_host.is_some() {
@@ -2639,10 +2134,7 @@ impl MultiHostClient {
 
     pub fn terminal_transport(&self, host_id: &str) -> Option<Arc<dyn PtyTransport>> {
         let guard = self.hosts.read().unwrap();
-        guard
-            .get(host_id)
-            .and_then(|s| s.terminal.as_ref())
-            .map(|t| Arc::clone(t) as Arc<dyn PtyTransport>)
+        guard.get(host_id).and_then(|s| s.conn.terminal_transport())
     }
 
     /// Merges the built-in `"local"` host (when present) and all enabled (plus mobile offline-cached)
@@ -2672,19 +2164,20 @@ impl MultiHostClient {
                     if self.local_host.is_some() {
                         slot.saved.enabled
                     } else {
-                        slot.saved.enabled || slot.cached.saved_at > 0
+                        slot.saved.enabled || slot.cache.has_cached_data()
                     }
                 })
                 .map(|slot| {
-                    let ops = slot.outbox.lock().unwrap().ops.clone();
-                    let snap = if slot.cached.saved_at > 0
-                        || !slot.cached.snapshot.projects.is_empty()
-                        || !slot.cached.snapshot.cards.is_empty()
-                        || !slot.cached.snapshot.bots.is_empty()
-                        || !slot.cached.snapshot.chat_threads.is_empty()
-                        || !slot.cached.snapshot.pending_actions.is_empty()
+                    let ops = slot.sync.clone_ops();
+                    let cached_snap = slot.cache.snapshot();
+                    let snap = if slot.cache.has_cached_data()
+                        || !cached_snap.projects.is_empty()
+                        || !cached_snap.cards.is_empty()
+                        || !cached_snap.bots.is_empty()
+                        || !cached_snap.chat_threads.is_empty()
+                        || !cached_snap.pending_actions.is_empty()
                     {
-                        let mut s = slot.cached.snapshot.clone();
+                        let mut s = cached_snap.clone();
                         if !ops.is_empty() {
                             canban_sync::apply(&mut s, &slot.saved.id, &ops);
                         }
@@ -2702,7 +2195,7 @@ impl MultiHostClient {
                     (
                         snap,
                         slot.summary(now_ms),
-                        slot.full_snapshot_covered_write_gen,
+                        slot.cache.full_snapshot_covered_write_gen(),
                     )
                 })
                 .collect()
@@ -2760,12 +2253,13 @@ impl MultiHostClient {
                     .values()
                     .filter(|slot| slot.saved.enabled)
                     .filter_map(|slot| {
-                        let ops = slot.outbox.lock().unwrap().ops.clone();
-                        let snap = if slot.cached.saved_at > 0
-                            || !slot.cached.snapshot.projects.is_empty()
-                            || !slot.cached.snapshot.cards.is_empty()
+                        let ops = slot.sync.clone_ops();
+                        let cached_snap = slot.cache.snapshot();
+                        let snap = if slot.cache.has_cached_data()
+                            || !cached_snap.projects.is_empty()
+                            || !cached_snap.cards.is_empty()
                         {
-                            let mut s = slot.cached.snapshot.clone();
+                            let mut s = cached_snap.clone();
                             if !ops.is_empty() {
                                 canban_sync::apply(&mut s, &slot.saved.id, &ops);
                             }
@@ -2821,11 +2315,11 @@ impl MultiHostClient {
         let mut seen_ids: HashSet<String> = HashSet::new();
         let mut entity_owners: BTreeMap<String, String> = BTreeMap::new();
         for slot in guard.values() {
-            if !slot.saved.enabled && slot.cached.saved_at == 0 {
+            if !slot.saved.enabled && !slot.cache.has_cached_data() {
                 continue;
             }
-            let outbox = slot.outbox.lock().unwrap();
-            let mut host_snap = slot.cached.snapshot.clone();
+            let outbox = slot.sync.lock_outbox();
+            let mut host_snap = slot.cache.snapshot().clone();
             if !outbox.ops.is_empty() {
                 canban_sync::apply(&mut host_snap, &slot.saved.id, &outbox.ops);
             }
@@ -2963,25 +2457,19 @@ impl MultiHostClient {
             let raw_card_id = card_id_from_thread.map(canban_types::unqualified_entity_id);
             let guard = self.hosts.read().unwrap();
             for slot in guard.values() {
-                let outbox = slot.outbox.lock().unwrap();
-                let in_outbox = outbox.ops.iter().any(|m| {
-                    m.card_id == tid
-                        || canban_types::unqualified_entity_id(&m.card_id) == raw_tid
-                        || raw_card_id.is_some_and(|cid| {
-                            m.card_id == cid
-                                || canban_types::unqualified_entity_id(&m.card_id) == cid
-                        })
+                let in_outbox = slot
+                    .sync
+                    .has_thread_or_card_in_outbox(tid, raw_tid, raw_card_id);
+                let snap = slot.cache.snapshot();
+                let in_threads = snap
+                    .chat_threads
+                    .iter()
+                    .any(|t| t.id == tid || canban_types::unqualified_entity_id(&t.id) == raw_tid);
+                let in_cards = raw_card_id.is_some_and(|cid| {
+                    snap.cards
+                        .iter()
+                        .any(|c| c.id == cid || canban_types::unqualified_entity_id(&c.id) == cid)
                 });
-                let in_threads =
-                    slot.cached.snapshot.chat_threads.iter().any(|t| {
-                        t.id == tid || canban_types::unqualified_entity_id(&t.id) == raw_tid
-                    });
-                let in_cards =
-                    raw_card_id.is_some_and(|cid| {
-                        slot.cached.snapshot.cards.iter().any(|c| {
-                            c.id == cid || canban_types::unqualified_entity_id(&c.id) == cid
-                        })
-                    });
                 if in_outbox || in_threads || in_cards {
                     return slot.saved.id.clone();
                 }
@@ -3011,9 +2499,8 @@ impl MultiHostClient {
                 continue;
             }
             for slot in guard.values() {
-                let outbox = slot.outbox.lock().unwrap();
-                let in_outbox = outbox.ops.iter().any(|m| m.card_id == candidate);
-                if in_outbox || snapshot_contains_entity(&slot.cached.snapshot, candidate) {
+                let in_outbox = slot.sync.has_entity_in_outbox(candidate);
+                if in_outbox || snapshot_contains_entity(slot.cache.snapshot(), candidate) {
                     return slot.saved.id.clone();
                 }
             }
@@ -3026,8 +2513,8 @@ impl MultiHostClient {
                 return h.clone();
             }
             for slot in guard.values() {
-                if slot.cached.snapshot.projects.iter().any(|p| p.id == pid)
-                    || snapshot_contains_entity(&slot.cached.snapshot, pid)
+                let snap = slot.cache.snapshot();
+                if snap.projects.iter().any(|p| p.id == pid) || snapshot_contains_entity(snap, pid)
                 {
                     return slot.saved.id.clone();
                 }
@@ -3038,7 +2525,7 @@ impl MultiHostClient {
         }
         guard
             .values()
-            .find(|s| s.saved.enabled && s.client.is_some())
+            .find(|s| s.saved.enabled && s.conn.has_client())
             .or_else(|| guard.values().find(|s| s.saved.enabled))
             .or_else(|| guard.values().next())
             .map(|s| s.saved.id.clone())
@@ -3071,12 +2558,12 @@ impl MultiHostClient {
         let mut cached = {
             let guard = self.hosts.read().unwrap();
             let slot = guard.get(&host_id)?;
-            let outbox = slot.outbox.lock().unwrap();
-            let mut reads = slot.reads.lock().unwrap();
+            let outbox = slot.sync.lock_outbox();
+            let mut reads = slot.sync.lock_reads();
             let val = reads.get_cached(method, &clean_params, now_ms)?;
             if method == "timeline.list" {
                 let card_id = clean_params["card_id"].as_str().unwrap_or("");
-                cache_and_augment_timeline(val, method, &outbox, &slot.cached.snapshot, card_id)
+                cache_and_augment_timeline(val, method, &outbox, slot.cache.snapshot(), card_id)
             } else if method == "chat.messages.list" {
                 let thread_id = clean_params["thread_id"].as_str().unwrap_or("");
                 augment_chat_messages_with_pending(val, &outbox, thread_id)
@@ -3138,7 +2625,7 @@ impl MultiHostClient {
                     let guard = self.hosts.read().unwrap();
                     guard
                         .iter()
-                        .filter_map(|(id, slot)| Some((id.clone(), slot.client.clone()?)))
+                        .filter_map(|(id, slot)| Some((id.clone(), slot.conn.client_cloned()?)))
                         .collect()
                 };
                 for (hid, client) in remote_clients {
@@ -3201,7 +2688,7 @@ impl MultiHostClient {
                 let slot = guard
                     .get(&host_id)
                     .with_context(|| format!("Unknown host '{host_id}'"))?;
-                (slot.client.clone(), slot.conn_gen)
+                (slot.conn.client_cloned(), slot.conn.conn_gen())
             };
             if let Some(client) = client_opt {
                 match client.call_async(method, &params).await {
@@ -3277,7 +2764,7 @@ impl MultiHostClient {
                 let slot = guard
                     .get(&host_id)
                     .with_context(|| format!("Unknown host '{host_id}'"))?;
-                (slot.client.clone(), slot.conn_gen)
+                (slot.conn.client_cloned(), slot.conn.conn_gen())
             };
             if let Some(client) = client_opt {
                 match client.call_async(method, &params).await {
@@ -3289,12 +2776,12 @@ impl MultiHostClient {
                         {
                             let guard = self.hosts.read().unwrap();
                             if let Some(slot) = guard.get(&host_id) {
-                                let outbox = slot.outbox.lock().unwrap();
+                                let outbox = slot.sync.lock_outbox();
                                 val = cache_and_augment_timeline(
                                     val,
                                     method,
                                     &outbox,
-                                    &slot.cached.snapshot,
+                                    slot.cache.snapshot(),
                                     cid,
                                 );
                             }
@@ -3304,7 +2791,7 @@ impl MultiHostClient {
                         {
                             let guard = self.hosts.read().unwrap();
                             if let Some(slot) = guard.get(&host_id) {
-                                let outbox = slot.outbox.lock().unwrap();
+                                let outbox = slot.sync.lock_outbox();
                                 val = augment_chat_messages_with_pending(val, &outbox, tid);
                             }
                         }
@@ -3341,15 +2828,12 @@ impl MultiHostClient {
             let slot = guard
                 .get(&host_id)
                 .with_context(|| format!("Unknown host '{host_id}'"))?;
-            let blocked = {
-                let ob = slot.outbox.lock().unwrap();
-                canban_sync::has_pending_ops_for_entity(&ob, method, &params)
-            };
+            let blocked = slot.sync.has_pending_ops_for_entity(method, &params);
             (
                 slot.saved.name.clone(),
-                slot.connection.short_status(),
-                slot.client.clone(),
-                slot.conn_gen,
+                slot.conn.state().short_status(),
+                slot.conn.client_cloned(),
+                slot.conn.conn_gen(),
                 blocked,
             )
         };
@@ -3423,12 +2907,12 @@ impl MultiHostClient {
                 {
                     let guard = self.hosts.read().unwrap();
                     if let Some(slot) = guard.get(&host_id) {
-                        let ob = slot.outbox.lock().unwrap();
+                        let ob = slot.sync.lock_outbox();
                         if let Some(existing) = ob.ops.iter().find(|m| m.id == request_key).cloned()
                         {
                             let mut receipt = canban_sync::synthetic_receipt(
                                 &existing,
-                                &slot.cached.snapshot,
+                                slot.cache.snapshot(),
                                 &ob.ops,
                                 &host_id,
                             )?;
@@ -3535,7 +3019,7 @@ impl MultiHostClient {
         {
             let mut guard = self.hosts.write().unwrap();
             if let Some(slot) = guard.get_mut(host_id) {
-                slot.remote_write_gen = slot.remote_write_gen.saturating_add(1);
+                slot.cache.record_remote_write();
             }
         }
         let mut emitted_application = false;
@@ -3546,42 +3030,8 @@ impl MultiHostClient {
             let has_active_push = {
                 let mut guard = self.hosts.write().unwrap();
                 if let Some(slot) = guard.get_mut(host_id) {
-                    slot.cache_gen = slot.cache_gen.wrapping_add(1);
-                    slot.local_cache_gen = slot.local_cache_gen.wrapping_add(1);
-                    slot.cached.state_hash = None;
-                    match method {
-                        "config.agents.save" | "agent.setup" => {
-                            if let Ok(cfg) = serde_json::from_value::<Config>(res.clone()) {
-                                slot.cached.config = cfg;
-                            }
-                        }
-                        "scheduler.configure" => {
-                            if let Ok(settings) =
-                                serde_json::from_value::<SchedulerSettings>(res.clone())
-                            {
-                                slot.cached.config.scheduler = settings;
-                            }
-                        }
-                        "env.save" => {
-                            if let (Some(snap_key), Ok(env_meta)) = (
-                                res["snapshot_key"].as_str(),
-                                serde_json::from_value::<BTreeMap<String, EnvEntryMeta>>(
-                                    res["env"].clone(),
-                                ),
-                            ) {
-                                if env_meta.is_empty() {
-                                    slot.cached.snapshot.scoped_env.remove(snap_key);
-                                } else {
-                                    slot.cached
-                                        .snapshot
-                                        .scoped_env
-                                        .insert(snap_key.to_owned(), env_meta);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                    slot.push_stream_active
+                    slot.cache.apply_local_config_write(method, res);
+                    slot.conn.push_stream_active()
                 } else {
                     false
                 }
@@ -3684,7 +3134,7 @@ impl MultiHostClient {
                 let guard = self.hosts.read().unwrap();
                 guard
                     .get(host_id)
-                    .is_some_and(|slot| slot.push_stream_active)
+                    .is_some_and(|slot| slot.conn.push_stream_active())
             };
             if !has_active_push {
                 self.wake_host(host_id);
@@ -3811,8 +3261,8 @@ impl MultiHostClient {
                 .get(host_id)
                 .with_context(|| format!("Unknown host '{host_id}'"))?;
             let base = if kind == MutationKind::UpdateCard {
-                let mut projected = slot.cached.snapshot.clone();
-                let existing_ops = slot.outbox.lock().unwrap().ops.clone();
+                let mut projected = slot.cache.snapshot().clone();
+                let existing_ops = slot.sync.clone_ops();
                 canban_sync::apply(&mut projected, host_id, &existing_ops);
                 canban_sync::build_update_base(&projected, &card_id, &params)
             } else {
@@ -3835,10 +3285,10 @@ impl MultiHostClient {
                 created_at: self.now_ms(),
                 attempts: u32::from(sent_before_drop),
             };
-            let mut outbox = slot.outbox.lock().unwrap();
+            let mut outbox = slot.sync.lock_outbox();
             let (stored, _) = outbox.enqueue(mutation)?;
             outbox.save()?;
-            canban_sync::synthetic_receipt(&stored, &slot.cached.snapshot, &outbox.ops, host_id)
+            canban_sync::synthetic_receipt(&stored, slot.cache.snapshot(), &outbox.ops, host_id)
                 .context("Failed to compute offline synthetic receipt")?
         };
         self.record_chat_mutation_in_read_cache(host_id, kind.as_method(), &receipt);
@@ -3876,9 +3326,7 @@ impl MultiHostClient {
     async fn handle_resolve_preview_async(&self, host_id: &str, params: &Value) -> Result<Value> {
         let client_opt = {
             let guard = self.hosts.read().unwrap();
-            guard
-                .get(host_id)
-                .and_then(|s| s.client.clone().map(|c| (c, s.conn_gen)))
+            guard.get(host_id).and_then(|s| s.conn.client_with_gen())
         };
         if let Some((client, client_gen)) = client_opt {
             match client.call_async("card.resolve.preview", params).await {
@@ -3909,8 +3357,8 @@ impl MultiHostClient {
         let card_id = params["card_id"]
             .as_str()
             .context("card.resolve.preview requires card_id")?;
-        let ops = slot.outbox.lock().unwrap().ops.clone();
-        let mut snap = slot.cached.snapshot.clone();
+        let ops = slot.sync.clone_ops();
+        let mut snap = slot.cache.snapshot().clone();
         if !ops.is_empty() {
             canban_sync::apply(&mut snap, host_id, &ops);
         }
@@ -3933,7 +3381,7 @@ impl MultiHostClient {
             };
             let reads = {
                 let guard = self.hosts.read().unwrap();
-                guard.get(host_id).map(|slot| Arc::clone(&slot.reads))
+                guard.get(host_id).map(|slot| slot.sync.reads_arc())
             };
             if let Some(reads) = reads {
                 let _ = reads
@@ -3949,21 +3397,21 @@ impl MultiHostClient {
         };
         let card_id = params.get("card_id").and_then(Value::as_str);
         let card_rev = card_id.and_then(|cid| {
-            slot.cached
-                .snapshot
+            slot.cache
+                .snapshot()
                 .cards
                 .iter()
                 .find(|c| c.id == cid)
                 .map(|c| c.revision)
         });
-        let mut reads = slot.reads.lock().unwrap();
+        let mut reads = slot.sync.lock_reads();
         let _ = reads.put(method, params, val, card_id, card_rev, now_ms);
     }
 
     fn record_chat_mutation_in_read_cache(&self, host_id: &str, method: &str, reply: &Value) {
         let reads = {
             let guard = self.hosts.read().unwrap();
-            guard.get(host_id).map(|slot| Arc::clone(&slot.reads))
+            guard.get(host_id).map(|slot| slot.sync.reads_arc())
         };
         let Some(reads) = reads else {
             return;
@@ -4019,7 +3467,7 @@ impl MultiHostClient {
     ) -> bool {
         let reads = {
             let guard = self.hosts.read().unwrap();
-            guard.get(host_id).map(|slot| Arc::clone(&slot.reads))
+            guard.get(host_id).map(|slot| slot.sync.reads_arc())
         };
         let Some(reads) = reads else {
             return false;
@@ -4035,7 +3483,7 @@ impl MultiHostClient {
     fn flush_read_cache(&self, host_id: &str) {
         let reads = {
             let guard = self.hosts.read().unwrap();
-            guard.get(host_id).map(|slot| Arc::clone(&slot.reads))
+            guard.get(host_id).map(|slot| slot.sync.reads_arc())
         };
         if let Some(reads) = reads {
             let _ = reads.lock().unwrap().flush_dirty();
@@ -4044,10 +3492,8 @@ impl MultiHostClient {
 
     fn record_rpc_success(&self, host_id: &str, client_gen: u64) {
         let guard = self.hosts.read().unwrap();
-        if let Some(slot) = guard.get(host_id)
-            && slot.conn_gen == client_gen
-        {
-            slot.consecutive_rpc_timeouts.store(0, Ordering::SeqCst);
+        if let Some(slot) = guard.get(host_id) {
+            slot.conn.record_rpc_success(client_gen);
         }
     }
 
@@ -4062,14 +3508,9 @@ impl MultiHostClient {
         }
         let now_ms = self.now_ms();
         let guard = self.hosts.read().unwrap();
-        guard.get(host_id).is_some_and(|slot| {
-            slot.conn_gen == client_gen
-                && slot.push_stream_active
-                && slot.last_heartbeat_at.is_some_and(|hb| {
-                    now_ms.saturating_sub(hb) <= slot.subscribe_heartbeat_timeout_ms
-                })
-                && slot.consecutive_rpc_timeouts.fetch_add(1, Ordering::SeqCst) == 0
-        })
+        guard
+            .get(host_id)
+            .is_some_and(|slot| slot.conn.should_keep_on_rpc_timeout(client_gen, now_ms))
     }
 
     fn handle_rpc_connection_error(
@@ -4094,52 +3535,30 @@ impl MultiHostClient {
 
     fn has_pending_chat_thread_create(&self, host_id: &str, thread_id: &str) -> bool {
         let guard = self.hosts.read().unwrap();
-        let Some(slot) = guard.get(host_id) else {
-            return false;
-        };
-        slot.outbox
-            .lock()
-            .unwrap()
-            .ops
-            .iter()
-            .any(|m| m.card_id == thread_id && m.kind == MutationKind::ChatThreadCreate)
+        guard
+            .get(host_id)
+            .is_some_and(|slot| slot.sync.has_pending_chat_thread_create(thread_id))
     }
 
     fn has_pending_create(&self, host_id: &str, card_id: &str) -> bool {
         let guard = self.hosts.read().unwrap();
-        let Some(slot) = guard.get(host_id) else {
-            return false;
-        };
-        slot.outbox
-            .lock()
-            .unwrap()
-            .ops
-            .iter()
-            .any(|m| m.card_id == card_id && m.kind == MutationKind::CreateCard)
+        guard
+            .get(host_id)
+            .is_some_and(|slot| slot.sync.has_pending_create(card_id))
     }
 
     fn has_pending_card_ops(&self, host_id: &str, card_id: &str) -> bool {
         let guard = self.hosts.read().unwrap();
-        let Some(slot) = guard.get(host_id) else {
-            return false;
-        };
-        slot.outbox.lock().unwrap().ops.iter().any(|m| {
-            m.card_id == card_id
-                && matches!(
-                    m.kind,
-                    MutationKind::CreateCard
-                        | MutationKind::UpdateCard
-                        | MutationKind::MoveCard
-                        | MutationKind::ResolveCard
-                )
-        })
+        guard
+            .get(host_id)
+            .is_some_and(|slot| slot.sync.has_pending_card_ops(card_id))
     }
 
     fn projected_card_get(&self, host_id: &str, params: &Value) -> Option<Value> {
         let guard = self.hosts.read().unwrap();
         let slot = guard.get(host_id)?;
-        let outbox = slot.outbox.lock().unwrap();
-        let mut projected = slot.cached.snapshot.clone();
+        let outbox = slot.sync.lock_outbox();
+        let mut projected = slot.cache.snapshot().clone();
         canban_sync::apply(&mut projected, host_id, &outbox.ops);
         let card = if let Some(cid) = params["card_id"].as_str().filter(|s| !s.is_empty()) {
             projected.cards.into_iter().find(|c| c.id == cid)
@@ -4167,18 +3586,15 @@ impl MultiHostClient {
             let slot = guard
                 .get(host_id)
                 .with_context(|| format!("Unknown host '{host_id}'"))?;
-            let outbox = slot.outbox.lock().unwrap();
-            let mut reads = slot.reads.lock().unwrap();
+            let outbox = slot.sync.lock_outbox();
+            let mut reads = slot.sync.lock_reads();
+            let snap = slot.cache.snapshot();
             let now_ms = self.now_ms();
             if let Some(cached) = reads.get(method, &params, now_ms) {
                 if method == "timeline.list" {
                     let card_id = params["card_id"].as_str().unwrap_or("");
                     return Ok(cache_and_augment_timeline(
-                        cached,
-                        method,
-                        &outbox,
-                        &slot.cached.snapshot,
-                        card_id,
+                        cached, method, &outbox, snap, card_id,
                     ));
                 }
                 if method == "chat.messages.list" {
@@ -4197,7 +3613,7 @@ impl MultiHostClient {
                     .any(|m| m.card_id == thread_id && m.kind == MutationKind::ChatThreadCreate);
                 let pending = canban_sync::pending_chat_messages(&outbox.ops, thread_id);
                 if is_created_offline || !pending.is_empty() {
-                    let mut projected = slot.cached.snapshot.clone();
+                    let mut projected = snap.clone();
                     canban_sync::apply(&mut projected, host_id, &outbox.ops);
                     let thread_val = projected
                         .chat_threads
@@ -4219,12 +3635,8 @@ impl MultiHostClient {
                     .ops
                     .iter()
                     .any(|m| m.card_id == card_id && m.kind == MutationKind::CreateCard);
-                let in_cached_snapshot = slot.cached.snapshot.cards.iter().any(|c| c.id == card_id);
-                let pending = canban_sync::pending_comment_events(
-                    &outbox.ops,
-                    card_id,
-                    &slot.cached.snapshot,
-                );
+                let in_cached_snapshot = snap.cards.iter().any(|c| c.id == card_id);
+                let pending = canban_sync::pending_comment_events(&outbox.ops, card_id, snap);
                 if is_created_offline || !pending.is_empty() || in_cached_snapshot {
                     return Ok(cache_and_augment_timeline(
                         json!({
@@ -4238,7 +3650,7 @@ impl MultiHostClient {
                         }),
                         method,
                         &outbox,
-                        &slot.cached.snapshot,
+                        snap,
                         card_id,
                     ));
                 }
@@ -4261,10 +3673,10 @@ impl MultiHostClient {
             let Some(slot) = guard.get_mut(host_id) else {
                 return;
             };
-            if slot.updating || expected_gen.is_some_and(|g| slot.conn_gen != g) {
+            if slot.updating || expected_gen.is_some_and(|g| slot.conn.conn_gen() != g) {
                 return;
             }
-            let cached_at = slot.cached_at();
+            let cached_at = slot.cache.cached_at();
             let next_state = if !slot.saved.enabled {
                 HostConnectionState::Offline {
                     error: "Disabled".to_owned(),
@@ -4278,19 +3690,10 @@ impl MultiHostClient {
                     cached_at,
                 }
             };
-            let was_conn = slot.client.is_some();
-            let had_open_actions = slot
-                .cached
-                .snapshot
-                .pending_actions
-                .iter()
-                .any(|pa| pa.status.is_open());
-            for pa in &mut slot.cached.snapshot.pending_actions {
-                pa.host_offline = true;
-            }
-            slot.clear_connection(next_state);
+            let had_open_actions = slot.cache.mark_pending_actions_offline();
+            let was_conn = slot.clear_connection(next_state);
             if wake_supervisor && was_conn {
-                slot.supervisor_notify.notify_one();
+                slot.wake.signal_now(WakeFlags::RECONNECT);
             }
             (was_conn, had_open_actions)
         };
@@ -4333,8 +3736,8 @@ impl MultiHostClient {
             let guard = self.hosts.read().unwrap();
             guard
                 .values()
-                .filter(|s| s.saved.enabled && s.connection.is_connected())
-                .filter_map(|s| Some((s.saved.id.clone(), s.client.clone()?)))
+                .filter(|s| s.saved.enabled && s.conn.is_connected())
+                .filter_map(|s| Some((s.saved.id.clone(), s.conn.client_cloned()?)))
                 .collect()
         };
         let mut set = tokio::task::JoinSet::new();
@@ -4367,14 +3770,14 @@ impl MultiHostClient {
         let guard = self.hosts.read().unwrap();
         let mut items = Vec::new();
         for slot in guard.values() {
-            let outbox = slot.outbox.lock().unwrap();
+            let outbox = slot.sync.lock_outbox();
             for op in &outbox.ops {
                 if op.kind == MutationKind::SyncGlobalEnv {
                     continue;
                 }
                 let server_card = slot
-                    .cached
-                    .snapshot
+                    .cache
+                    .snapshot()
                     .cards
                     .iter()
                     .find(|c| c.id == op.card_id);
@@ -4445,8 +3848,8 @@ impl MultiHostClient {
             let slot = guard
                 .get(host_id)
                 .with_context(|| format!("Unknown host '{host_id}'"))?;
-            let server_cards = slot.cached.snapshot.cards.clone();
-            let mut outbox = slot.outbox.lock().unwrap();
+            let server_cards = slot.cache.snapshot().cards.clone();
+            let mut outbox = slot.sync.lock_outbox();
             match action {
                 SyncAction::Discard => {
                     let removed = outbox.remove_by_id(mutation_id)?;
@@ -4462,7 +3865,7 @@ impl MultiHostClient {
                         .filter(|m| {
                             m.kind == MutationKind::ChatThreadCreate && !m.card_id.is_empty()
                         })
-                        .map(|m| (Arc::clone(&slot.reads), m.card_id.clone()));
+                        .map(|m| (slot.sync.reads_arc(), m.card_id.clone()));
                     (removed.map(|m| m.card_id), wake, discarded_created_thread)
                 }
                 SyncAction::Retry => {
@@ -4592,7 +3995,7 @@ impl MultiHostClient {
                 .filter(|(id, slot)| {
                     slot.saved.enabled && host_ids.is_none_or(|list| list.iter().any(|x| x == *id))
                 })
-                .map(|(id, slot)| (id.clone(), slot.outbox.clone(), slot.client.is_some()))
+                .map(|(id, slot)| (id.clone(), slot.sync.outbox_arc(), slot.conn.has_client()))
                 .collect()
         };
         if targets.is_empty() {
@@ -4656,7 +4059,8 @@ impl MultiHostClient {
             let mut failed_message: Option<String> = None;
             let mut has_in_flight = false;
             let mut has_queued = false;
-            if let Ok(ob) = slot.outbox.lock() {
+            {
+                let ob = slot.sync.lock_outbox();
                 for m in &ob.ops {
                     if m.kind != MutationKind::SyncGlobalEnv {
                         continue;
@@ -4685,15 +4089,14 @@ impl MultiHostClient {
                     message,
                 });
             } else if has_in_flight
-                || (has_queued
-                    && (slot.client.is_some() || slot.draining_active.load(Ordering::SeqCst)))
+                || (has_queued && (slot.conn.has_client() || slot.sync.is_draining()))
             {
                 status.syncing_hosts.push(host_name);
             } else if has_queued {
                 status.queued_hosts.push(host_name);
             } else if local_fp
                 .as_deref()
-                .is_some_and(|fp| slot.global_env_synced_fingerprint.as_deref() != Some(fp))
+                .is_some_and(|fp| slot.cache.global_env_synced_fingerprint() != Some(fp))
             {
                 status.unsynced_hosts.push(host_name);
             } else {
@@ -4735,12 +4138,12 @@ impl MultiHostClient {
         let mut pending_hosts = Vec::new();
         let mut synced_hosts = 0;
         for slot in enabled {
-            let outbox = slot.outbox.lock().unwrap();
+            let outbox = slot.sync.lock_outbox();
             let has_pending_env = outbox
                 .ops
                 .iter()
                 .any(|m| m.kind == MutationKind::SyncGlobalEnv);
-            if has_pending_env || slot.client.is_none() {
+            if has_pending_env || !slot.conn.has_client() {
                 pending_hosts.push(slot.saved.name.clone());
             } else {
                 synced_hosts += 1;
@@ -4774,7 +4177,7 @@ impl MultiHostClient {
             let slot = guard
                 .get_mut(host_id)
                 .with_context(|| format!("Unknown Canban host '{host_id}'"))?;
-            if slot.updating || slot.connection.is_updating() {
+            if slot.updating || slot.conn.is_updating() {
                 bail!(
                     "Daemon update is already in progress on '{}'",
                     slot.saved.name
@@ -4804,16 +4207,17 @@ impl MultiHostClient {
                     let mut guard = self.client.hosts.write().unwrap();
                     if let Some(slot) = guard.get_mut(&self.host_id) {
                         slot.updating = false;
-                        slot.next_retry_at = 0;
-                        if slot.connection.is_updating() {
-                            slot.connection = if slot.saved.enabled {
+                        slot.wake.clear_retry();
+                        if slot.conn.is_updating() {
+                            let next_state = if slot.saved.enabled {
                                 HostConnectionState::Connecting
                             } else {
                                 HostConnectionState::Offline {
                                     error: "Disabled".into(),
-                                    cached_at: slot.cached_at(),
+                                    cached_at: slot.cache.cached_at(),
                                 }
                             };
+                            slot.conn.set_state(next_state);
                         }
                     }
                 }
@@ -4894,9 +4298,9 @@ impl MultiHostClient {
                     if let Some(slot) = hguard.get_mut(host_id)
                         && slot.updating
                     {
-                        slot.connection = HostConnectionState::Updating {
+                        slot.conn.set_state(HostConnectionState::Updating {
                             version: target_ver.clone(),
-                        };
+                        });
                     }
                 }
                 self.emit_host(
@@ -4917,7 +4321,7 @@ impl MultiHostClient {
                     let guard = self.hosts.read().unwrap();
                     guard
                         .get(host_id)
-                        .map(|s| (s.saved.enabled, s.remote_write_gen))
+                        .map(|s| (s.saved.enabled, s.cache.remote_write_gen()))
                         .unwrap_or((false, 0))
                 };
                 if !still_enabled {
@@ -4956,7 +4360,7 @@ impl MultiHostClient {
                                 break;
                             };
                             slot.updating = false;
-                            slot.next_retry_at = 0;
+                            slot.wake.clear_retry();
                             slot.clear_connection(HostConnectionState::Connecting);
                             let mut persist_needed = false;
                             if let HostTransport::Tcp {
@@ -4972,28 +4376,25 @@ impl MultiHostClient {
                             if let Some(sid) = hs.server_id.clone() {
                                 slot.saved.server_id = Some(sid);
                             }
-                            slot.terminal = Some(Arc::new(RemotePtyTransport::new(
+                            slot.conn.mark_connected(
                                 Arc::clone(&transport),
+                                lease,
                                 self.runtime_handle.clone(),
-                            )));
-                            slot.lease = lease;
-                            slot.client = Some(Arc::clone(&transport));
-                            let outcome = apply_state_to_slot(
-                                slot,
-                                &self.config.data_dir,
-                                &hs.state,
-                                Some(hs.rtt_ms),
-                                Some(&hs.ping),
-                                None,
-                                None,
-                                self.now_ms(),
-                                self.fs_durability,
                             );
-                            if outcome.applied_full_snapshot {
-                                slot.full_snapshot_covered_write_gen =
-                                    slot.full_snapshot_covered_write_gen.max(started_write_gen);
-                            }
-                            let entities = slot.cached.snapshot.entity_hosts.clone();
+                            slot.apply_state(
+                                StateUpdate {
+                                    data_dir: &self.config.data_dir,
+                                    state_val: &hs.state,
+                                    rtt_ms: Some(hs.rtt_ms),
+                                    probe_val: Some(&hs.ping),
+                                    preferred_topic: None,
+                                    fallback_marker: None,
+                                    now_ms: self.now_ms(),
+                                    fs_durability: self.fs_durability,
+                                },
+                                Some(started_write_gen),
+                            );
+                            let entities = slot.cache.snapshot().entity_hosts.clone();
                             if persist_needed {
                                 let _ = self.persist_locked(&hguard);
                             }
@@ -5052,15 +4453,16 @@ impl MultiHostClient {
             let mut guard = self.hosts.write().unwrap();
             if let Some(slot) = guard.get_mut(host_id) {
                 slot.updating = false;
-                slot.next_retry_at = 0;
-                slot.clear_connection(if slot.saved.enabled {
+                slot.wake.clear_retry();
+                let next_state = if slot.saved.enabled {
                     HostConnectionState::Connecting
                 } else {
                     HostConnectionState::Offline {
                         error: "Disabled".into(),
-                        cached_at: slot.cached_at(),
+                        cached_at: slot.cache.cached_at(),
                     }
-                });
+                };
+                slot.clear_connection(next_state);
             }
         }
         let _ = self.sync_one_host_once(host_id).await;
@@ -5074,10 +4476,7 @@ impl MultiHostClient {
             transport_spec,
             server_id,
             cached_at,
-            saved_at,
-            cached_state_hash,
-            last_marker,
-            started_write_gen,
+            refresh_token,
         ) = {
             let guard = self.hosts.read().unwrap();
             let slot = guard
@@ -5108,43 +4507,30 @@ impl MultiHostClient {
                 other => other.clone(),
             };
             (
-                slot.supervisor_epoch,
-                slot.conn_gen,
+                slot.conn.supervisor_epoch(),
+                slot.conn.conn_gen(),
                 slot.saved.transport.clone(),
                 spec,
                 slot.saved.server_id.clone(),
-                slot.cached_at(),
-                slot.cached.saved_at,
-                slot.cached.state_hash.clone(),
-                slot.last_marker.clone(),
-                slot.remote_write_gen,
+                slot.cache.cached_at(),
+                slot.cache.begin_refresh(),
             )
         };
         let is_current = |slot: &RemoteHostSlot| {
             !slot.updating
-                && slot.supervisor_epoch == start_epoch
-                && slot.conn_gen == start_conn_gen
+                && slot.conn.supervisor_epoch() == start_epoch
+                && slot.conn.conn_gen() == start_conn_gen
                 && slot.saved.transport == start_transport
         };
 
-        let after = if saved_at == 0 {
-            Value::Null
-        } else {
-            last_marker["revision"].clone()
-        };
-        let if_none_match = if saved_at > 0 {
-            cached_state_hash.as_deref().unwrap_or("*")
-        } else {
-            "*"
-        };
         let session = match SingleHostSession::connect_checked_async_with_clock_and_etag(
             self.connector.as_ref(),
             host_id,
             &transport_spec,
             &self.config.device_name,
             None,
-            after,
-            Some(if_none_match),
+            refresh_token.after_revision().clone(),
+            Some(refresh_token.if_none_match()),
             self.min_api_version,
             self.clock.as_ref(),
         )
@@ -5163,10 +4549,10 @@ impl MultiHostClient {
                         if let Some(slot) = guard.get_mut(host_id)
                             && is_current(slot)
                         {
-                            let prev = slot.connection.clone();
-                            slot.reconnect_count = slot.reconnect_count.saturating_add(1);
+                            let prev = slot.conn.state().clone();
+                            slot.conn.increment_reconnect_count();
                             slot.clear_connection(next_state);
-                            prev != slot.connection
+                            prev != *slot.conn.state()
                         } else {
                             false
                         }
@@ -5188,26 +4574,25 @@ impl MultiHostClient {
                         app_api: mismatch.app_api,
                         version: mismatch.version.clone(),
                     };
+                    let now_ms = self.now_ms();
                     let changed = {
                         let mut guard = self.hosts.write().unwrap();
                         if let Some(slot) = guard.get_mut(host_id)
                             && is_current(slot)
                         {
-                            let prev = slot.connection.clone();
+                            let prev = slot.conn.state().clone();
                             if slot.saved.server_id.is_none()
                                 && let Some(sid) = &mismatch.server_id
                             {
                                 slot.saved.server_id = Some(sid.clone());
                             }
-                            slot.next_retry_at = self
-                                .now_ms()
-                                .saturating_add(API_MISMATCH_RETRY_DELAY.as_millis() as u64);
-                            if slot.client.is_some() {
+                            slot.wake.schedule_retry(now_ms, API_MISMATCH_RETRY_DELAY);
+                            if slot.conn.has_client() {
                                 slot.clear_connection(next_state.clone());
                             } else {
-                                slot.connection = next_state.clone();
+                                slot.conn.set_state(next_state.clone());
                             }
-                            prev != slot.connection
+                            prev != *slot.conn.state()
                         } else {
                             false
                         }
@@ -5230,8 +4615,8 @@ impl MultiHostClient {
                     if let Some(slot) = guard.get_mut(host_id)
                         && is_current(slot)
                     {
-                        let prev = slot.connection.clone();
-                        slot.reconnect_count = slot.reconnect_count.saturating_add(1);
+                        let prev = slot.conn.state().clone();
+                        slot.conn.increment_reconnect_count();
                         let next_state = if auth {
                             HostConnectionState::AuthFailed { error: err_str }
                         } else {
@@ -5241,7 +4626,7 @@ impl MultiHostClient {
                             }
                         };
                         slot.clear_connection(next_state);
-                        prev != slot.connection
+                        prev != *slot.conn.state()
                     } else {
                         false
                     }
@@ -5293,7 +4678,7 @@ impl MultiHostClient {
                 bail!("Host '{host_id}' state changed during connect");
             }
             slot.clear_connection(HostConnectionState::Connecting);
-            slot.next_retry_at = 0;
+            slot.wake.clear_retry();
             let mut persist_needed = false;
             if let HostTransport::Tcp {
                 server_pubkey: cur_pk,
@@ -5305,29 +4690,23 @@ impl MultiHostClient {
                 *cur_pk = Some(pk);
                 persist_needed = true;
             }
-            slot.terminal = Some(Arc::new(RemotePtyTransport::new(
-                Arc::clone(&transport),
-                self.runtime_handle.clone(),
-            )));
-            slot.lease = lease;
-            slot.client = Some(Arc::clone(&transport));
-            let outcome = apply_state_to_slot(
-                slot,
-                &self.config.data_dir,
-                &hs.state,
-                Some(hs.rtt_ms),
-                Some(&hs.ping),
-                None,
-                None,
-                self.now_ms(),
-                self.fs_durability,
+            slot.conn
+                .mark_connected(Arc::clone(&transport), lease, self.runtime_handle.clone());
+            slot.apply_state(
+                StateUpdate {
+                    data_dir: &self.config.data_dir,
+                    state_val: &hs.state,
+                    rtt_ms: Some(hs.rtt_ms),
+                    probe_val: Some(&hs.ping),
+                    preferred_topic: None,
+                    fallback_marker: None,
+                    now_ms: self.now_ms(),
+                    fs_durability: self.fs_durability,
+                },
+                Some(refresh_token.started_write_gen()),
             );
-            if outcome.applied_full_snapshot {
-                slot.full_snapshot_covered_write_gen =
-                    slot.full_snapshot_covered_write_gen.max(started_write_gen);
-            }
-            let conn_gen = slot.conn_gen;
-            let entities = slot.cached.snapshot.entity_hosts.clone();
+            let conn_gen = slot.conn.conn_gen();
+            let entities = slot.cache.snapshot().entity_hosts.clone();
             if persist_needed {
                 let _ = self.persist_locked(&guard);
             }
@@ -5383,35 +4762,21 @@ impl MultiHostClient {
         {
             return Err(anyhow!(msg));
         }
-        let (after, saved_at, cached_state_hash, before_gen, before_local_gen, started_write_gen) = {
+        let refresh_token = {
             let guard = self.hosts.read().unwrap();
             let slot = guard
                 .get(host_id)
                 .with_context(|| format!("Unknown host '{host_id}'"))?;
-            (
-                slot.last_marker.clone(),
-                slot.cached.saved_at,
-                slot.cached.state_hash.clone(),
-                slot.cache_gen,
-                slot.local_cache_gen,
-                slot.remote_write_gen,
-            )
-        };
-        let req_after = if saved_at == 0 {
-            Value::Null
-        } else {
-            after["revision"].clone()
-        };
-        let if_none_match = if saved_at > 0 {
-            cached_state_hash.as_deref().unwrap_or("*")
-        } else {
-            "*"
+            slot.cache.begin_refresh()
         };
         let started_ms = self.now_ms();
         let state_val = client
             .call_async(
                 "app.state",
-                &json!({"after": req_after, "if_none_match": if_none_match}),
+                &json!({
+                    "after": refresh_token.after_revision(),
+                    "if_none_match": refresh_token.if_none_match(),
+                }),
             )
             .await?;
         if let Some(fp) = self.failpoints()
@@ -5423,61 +4788,35 @@ impl MultiHostClient {
         let finished_ms = self.now_ms();
         let rtt_ms = finished_ms.saturating_sub(started_ms);
 
-        let (emitted_topic, updated_entities, stale_inflight) = {
+        let outcome = {
             let mut guard = self.hosts.write().unwrap();
             let Some(slot) = guard.get_mut(host_id) else {
                 return Ok((false, false));
             };
-            slot.consecutive_rpc_timeouts.store(0, Ordering::SeqCst);
-            if slot.updating || !slot.saved.enabled {
-                return Ok((false, false));
-            }
-            let incoming_unchanged = state_val["unchanged"] == true;
-            let incoming_changed = !incoming_unchanged
-                && (state_val["changed"] == true || state_val.get("snapshot").is_some());
-            // Reject an in-flight `app.state` if a local non-cursor write (`config.agents.save`,
-            // `agent.setup`, `scheduler.configure`, `env.save`, or outbox write-receipt hydration)
-            // updated the cache while this RPC was in flight, or if a legacy server without a tuple
-            // cursor raced another cache write. When concurrent tuple-cursor refreshes race, defer to
-            // `apply_state_to_slot`'s cursor monotonicity check so strictly newer snapshots still
-            // apply cleanly while stale snapshots are rejected without redundant round-trips.
-            let blocked_by_local_mutation = incoming_changed
-                && (slot.local_cache_gen != before_local_gen
-                    || (slot.cache_gen != before_gen
-                        && parse_state_cursor(&state_val["revision"]).is_none()));
-            if blocked_by_local_mutation {
-                (None, None, true)
-            } else {
-                let outcome = apply_state_to_slot(
-                    slot,
-                    &self.config.data_dir,
-                    &state_val,
-                    Some(rtt_ms),
-                    None,
+            slot.apply_refreshed_state(
+                &refresh_token,
+                StateUpdate {
+                    data_dir: &self.config.data_dir,
+                    state_val: &state_val,
+                    rtt_ms: Some(rtt_ms),
+                    probe_val: None,
                     preferred_topic,
                     fallback_marker,
-                    finished_ms,
-                    self.fs_durability,
-                );
-                if outcome.applied_full_snapshot {
-                    slot.full_snapshot_covered_write_gen =
-                        slot.full_snapshot_covered_write_gen.max(started_write_gen);
-                }
-                let entities = (!outcome.stale_rejected && outcome.emitted_topic.is_some())
-                    .then(|| slot.cached.snapshot.entity_hosts.clone());
-                (outcome.emitted_topic, entities, outcome.needs_resync)
-            }
+                    now_ms: finished_ms,
+                    fs_durability: self.fs_durability,
+                },
+            )
         };
-        if let Some(entities) = updated_entities {
+        if let Some(entities) = outcome.updated_entities {
             self.replace_host_entity_owners(host_id, &entities);
         }
-        let emitted = if let Some(topic) = emitted_topic {
+        let emitted = if let Some(topic) = outcome.emitted_topic {
             self.emit_host(host_id, AppEvent::Changed { topic, card_id });
             true
         } else {
             false
         };
-        Ok((emitted, stale_inflight))
+        Ok((emitted, outcome.needs_resync))
     }
 
     async fn refresh_host_runtime_async(
@@ -5522,50 +4861,24 @@ impl MultiHostClient {
             let Some(slot) = guard.get_mut(host_id) else {
                 return Ok(());
             };
-            slot.consecutive_rpc_timeouts.store(0, Ordering::SeqCst);
-            slot.cached.snapshot.apply_runtime_state(rt);
-            slot.cached.state_hash = None;
-            let active_agents = count_active_agents(&slot.cached.snapshot, now_ms);
-            if let Some(summary) = slot.cached.snapshot.host_summaries.get_mut(host_id) {
-                summary.active_agents = active_agents;
-            }
-            canban_notifications::reconcile_runtime_reminders_at(&mut slot.cached.snapshot, now_ms);
-            slot.cached.snapshot.register_host_entities(host_id);
-            slot.last_synced_at = Some(now_ms);
-            if let HostConnectionState::Connected {
-                rtt_ms: ref mut prev_rtt,
-                ..
-            } = slot.connection
-            {
-                *prev_rtt = rtt_ms;
-            }
-            if !latest_marker["revision"].is_null()
-                && !cursor_is_strictly_older(
-                    &slot.last_runtime_marker["revision"],
-                    &latest_marker["revision"],
-                )
-            {
-                slot.last_runtime_marker = latest_marker.clone();
-            }
+            slot.conn.reset_rpc_timeouts();
+            slot.cache
+                .apply_runtime_state(host_id, rt, latest_marker, now_ms);
+            slot.conn.apply_probe_or_rtt(None, Some(rtt_ms));
         }
         self.emit_host(host_id, AppEvent::Changed { topic, card_id });
         Ok(())
     }
 
     pub async fn drain_outbox_async(&self, host_id: &str) -> Result<DrainReport> {
-        let (draining_lock, draining_active) = {
+        let drain_handle = {
             let guard = self.hosts.read().unwrap();
             let slot = guard
                 .get(host_id)
                 .with_context(|| format!("Unknown host '{host_id}'"))?;
-            (
-                Arc::clone(&slot.draining),
-                Arc::clone(&slot.draining_active),
-            )
+            slot.sync.prepare_drain()
         };
-        let _drain_guard = draining_lock.lock().await;
-        draining_active.store(true, Ordering::SeqCst);
-        let _active_guard = AtomicFlagGuard(draining_active);
+        let _drain_guard = drain_handle.acquire().await;
 
         let mut report = DrainReport::default();
         let mut blocked = BTreeSet::new();
@@ -5579,21 +4892,17 @@ impl MultiHostClient {
                 let Some(slot) = guard.get(host_id) else {
                     break;
                 };
-                if !slot.saved.enabled
-                    || slot.updating
-                    || is_halted_connection_state(&slot.connection)
-                {
+                if !slot.saved.enabled || slot.updating || slot.conn.is_halted() {
                     break;
                 }
-                let Some(client) = slot.client.clone() else {
+                let Some((client, client_gen)) = slot.conn.client_with_gen() else {
                     break;
                 };
-                let client_gen = slot.conn_gen;
                 active_client = Some(Arc::clone(&client));
-                let mut outbox = slot.outbox.lock().unwrap();
+                let mut outbox = slot.sync.lock_outbox();
                 let action = prepare_next_step(
                     &mut outbox,
-                    &slot.cached.snapshot,
+                    slot.cache.snapshot(),
                     &mut blocked,
                     &mut report,
                 );
@@ -5658,21 +4967,6 @@ impl MultiHostClient {
                     self.fs_durability,
                 );
             }
-            enum RefreshedErrorState {
-                Unchanged {
-                    marker: Value,
-                    state_hash: Option<String>,
-                    server_id: Option<String>,
-                    home: Option<String>,
-                    notice: Option<Option<String>>,
-                },
-                Full {
-                    marker: Value,
-                    snapshot: Box<Snapshot>,
-                    state_hash: Option<String>,
-                },
-            }
-
             let (is_conn_err, is_transient_storage, is_transient_busy, refreshed) = match &result {
                 Ok(_) => (false, false, false, None),
                 Err(err) => {
@@ -5686,15 +4980,13 @@ impl MultiHostClient {
                         && !transient_busy
                         && needs_snapshot_refresh_on_error(&msg);
                     let snap = if need_refresh {
-                        let cached_hash = {
+                        let if_none_match = {
                             let guard = self.hosts.read().unwrap();
-                            guard.get(host_id).and_then(|s| {
-                                (s.cached.saved_at > 0)
-                                    .then(|| s.cached.state_hash.clone())
-                                    .flatten()
-                            })
+                            guard
+                                .get(host_id)
+                                .map(|s| s.cache.etag_if_none_match())
+                                .unwrap_or_else(|| "*".to_owned())
                         };
-                        let if_none_match = cached_hash.as_deref().unwrap_or("*");
                         match client
                             .call_async("app.state", &json!({"if_none_match": if_none_match}))
                             .await
@@ -5756,8 +5048,8 @@ impl MultiHostClient {
                 let Some(slot) = guard.get_mut(host_id) else {
                     break;
                 };
-                let mut outbox = slot.outbox.lock().unwrap();
                 if (is_transient_storage || is_transient_busy) && !is_conn_err {
+                    let mut outbox = slot.sync.lock_outbox();
                     let err_msg = result
                         .as_ref()
                         .err()
@@ -5781,109 +5073,37 @@ impl MultiHostClient {
                         DrainStepOutcome::Finish(FinishOutcome::Continue)
                     }
                 } else {
-                    let mut snap = slot.cached.snapshot.clone();
-                    let mut refreshed_marker_to_apply: Option<Value> = None;
-                    let mut refreshed_hash_to_apply: Option<Option<String>> = None;
-                    let mut refreshed_new_instance = false;
-                    let refreshed_for_step = match refreshed {
-                        Some(RefreshedErrorState::Unchanged {
-                            marker,
-                            state_hash,
-                            server_id,
-                            home,
-                            notice,
-                        }) => {
-                            if let Some(sid) = server_id {
-                                slot.saved.server_id = Some(sid);
-                            }
-                            if let Some(h) = home {
-                                slot.home = h;
-                            }
-                            let stale = is_stale_snapshot_cursor(
-                                &slot.last_marker["revision"],
-                                &slot.cached.snapshot,
-                                &marker["revision"],
-                                None,
-                            );
-                            if !stale {
-                                if let Some(h) = state_hash {
-                                    slot.cached.state_hash = Some(h);
-                                }
-                                if let Some(n) = notice {
-                                    slot.notice = n;
-                                }
-                                if !marker["revision"].is_null() {
-                                    slot.last_marker = marker.clone();
-                                    slot.last_runtime_marker = marker;
-                                }
-                            }
-                            Some(slot.cached.snapshot.clone())
-                        }
-                        Some(RefreshedErrorState::Full {
-                            marker: refreshed_marker,
-                            snapshot: refreshed_snap,
-                            state_hash: refreshed_hash,
-                        }) => {
-                            let stale = is_stale_snapshot_cursor(
-                                &slot.last_marker["revision"],
-                                &slot.cached.snapshot,
-                                &refreshed_marker["revision"],
-                                Some(&refreshed_snap),
-                            );
-                            if stale {
-                                Some(slot.cached.snapshot.clone())
-                            } else {
-                                refreshed_new_instance = cursor_changed_instance(
-                                    &slot.last_marker["revision"],
-                                    &refreshed_marker["revision"],
-                                );
-                                refreshed_marker_to_apply = Some(refreshed_marker);
-                                refreshed_hash_to_apply = Some(refreshed_hash);
-                                Some(*refreshed_snap)
-                            }
-                        }
-                        None => None,
+                    let (mut snap, mut error_refresh_plan) =
+                        slot.prepare_outbox_error_refresh(refreshed);
+                    let outcome = {
+                        let mut outbox = slot.sync.lock_outbox();
+                        let outcome = finish_step(
+                            &mut outbox,
+                            &mut snap,
+                            &mutation_id,
+                            result,
+                            was_retry_same_params,
+                            is_conn_err,
+                            error_refresh_plan.refreshed_snapshot.take(),
+                            allow_rebuild,
+                            &mut blocked,
+                            &mut report,
+                        );
+                        let _ = outbox.save();
+                        outcome
                     };
-                    let outcome = finish_step(
-                        &mut outbox,
-                        &mut snap,
-                        &mutation_id,
-                        result,
-                        was_retry_same_params,
-                        is_conn_err,
-                        refreshed_for_step,
-                        allow_rebuild,
-                        &mut blocked,
-                        &mut report,
-                    );
-                    let _ = outbox.save();
-                    if is_global_env_sync && sync_succeeded {
-                        slot.global_env_synced_fingerprint = sync_fingerprint.clone();
-                    }
-                    if !refreshed_new_instance {
-                        preserve_monotonic_card_revisions(&slot.cached.snapshot, &mut snap);
-                    }
-                    snap.register_host_entities(host_id);
-                    slot.cached.snapshot = snap;
-                    slot.cache_gen = slot.cache_gen.wrapping_add(1);
-                    if let Some(marker) = refreshed_marker_to_apply {
-                        if !marker["revision"].is_null() {
-                            slot.last_marker = marker.clone();
-                            slot.last_runtime_marker = marker;
-                        }
-                        if let Some(hash) = refreshed_hash_to_apply {
-                            slot.cached.state_hash = hash;
-                        }
-                    } else if sync_succeeded {
-                        slot.local_cache_gen = slot.local_cache_gen.wrapping_add(1);
-                        slot.cached.state_hash = None;
-                    }
-                    slot.cached.saved_at = self.now_ms();
-                    save_cache_with_durability(
-                        &self.config.data_dir,
+                    slot.cache.commit_outbox_step(
                         host_id,
-                        &slot.cached,
-                        self.fs_durability,
+                        snap,
+                        error_refresh_plan,
+                        OutboxStepCommit {
+                            data_dir: &self.config.data_dir,
+                            now_ms: self.now_ms(),
+                            fs_durability: self.fs_durability,
+                            sync_succeeded,
+                            global_env_fingerprint: (is_global_env_sync && sync_succeeded)
+                                .then(|| sync_fingerprint.clone()),
+                        },
                     );
                     DrainStepOutcome::Finish(outcome)
                 }
@@ -5975,14 +5195,13 @@ impl MultiHostClient {
             let Some(slot) = guard.get(host_id) else {
                 return Ok(());
             };
-            if !slot.saved.enabled || slot.updating || is_halted_connection_state(&slot.connection)
-            {
+            if !slot.saved.enabled || slot.updating || slot.conn.is_halted() {
                 return Ok(());
             }
-            if slot.client.is_none() && now_ms < slot.next_retry_at {
+            if !slot.conn.has_client() && slot.wake.is_backed_off(now_ms) {
                 return Ok(());
             }
-            slot.client.clone().map(|c| (c, slot.conn_gen))
+            slot.conn.client_with_gen()
         };
         match existing {
             Some((c, client_gen)) => {
@@ -6284,13 +5503,9 @@ async fn run_legacy_poll_loop(
             return false;
         };
         let guard = rc.hosts.read().unwrap();
-        guard.get(host_id).is_some_and(|s| {
-            s.saved.enabled
-                && !s.updating
-                && s.supervisor_epoch == epoch
-                && s.conn_gen == conn_gen
-                && s.client.is_some()
-        })
+        guard
+            .get(host_id)
+            .is_some_and(|s| s.is_active_session(epoch, conn_gen))
     };
     while slot_active() {
         tokio::select! {
@@ -6361,10 +5576,8 @@ impl Drop for PushReaderGuard {
         self.handle.abort();
         if let Some(rc) = self.weak_client.upgrade() {
             let mut guard = rc.hosts.write().unwrap();
-            if let Some(slot) = guard.get_mut(&self.host_id)
-                && slot.conn_gen == self.conn_gen
-            {
-                slot.push_stream_active = false;
+            if let Some(slot) = guard.get_mut(&self.host_id) {
+                slot.conn.deactivate_push_stream(self.conn_gen);
             }
         }
     }
@@ -6383,7 +5596,7 @@ async fn host_supervisor_task(
         if *shutdown_rx.borrow() || weak_client.strong_count() == 0 {
             return;
         }
-        let (enabled, epoch_matches, updating, halted, next_retry_at, now_ms, existing) = {
+        let (enabled, epoch_matches, updating, halted, retry_wait, existing) = {
             let Some(rc) = weak_client.upgrade() else {
                 return;
             };
@@ -6394,14 +5607,13 @@ async fn host_supervisor_task(
             };
             (
                 slot.saved.enabled,
-                slot.supervisor_epoch == epoch,
+                slot.conn.supervisor_epoch() == epoch,
                 slot.updating,
-                is_halted_connection_state(&slot.connection),
-                slot.next_retry_at,
-                now_ms,
-                slot.client
-                    .clone()
-                    .map(|c| (c, slot.conn_gen, slot.last_marker.clone())),
+                slot.conn.is_halted(),
+                slot.wake.retry_remaining(now_ms),
+                slot.conn
+                    .client_with_gen()
+                    .map(|(c, cg)| (c, cg, slot.cache.last_marker().clone())),
             )
         };
         if !enabled || !epoch_matches {
@@ -6419,8 +5631,7 @@ async fn host_supervisor_task(
         let (transport, conn_gen, last_marker) = if let Some(pair) = existing {
             pair
         } else {
-            if next_retry_at > now_ms {
-                let wait = Duration::from_millis(next_retry_at.saturating_sub(now_ms));
+            if let Some(wait) = retry_wait {
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.changed() => { return; }
@@ -6441,7 +5652,7 @@ async fn host_supervisor_task(
                             .read()
                             .unwrap()
                             .get(&host_id)
-                            .map(|s| s.last_marker.clone())
+                            .map(|s| s.cache.last_marker().clone())
                             .unwrap_or(Value::Null);
                         Ok((c, conn_gen, marker))
                     }
@@ -6451,13 +5662,12 @@ async fn host_supervisor_task(
             match connect_res {
                 Ok(triple) => triple,
                 Err(err) => {
-                    let still_current = weak_client.upgrade().is_some_and(|rc| {
-                        rc.hosts
-                            .read()
-                            .unwrap()
-                            .get(&host_id)
-                            .is_some_and(|s| s.saved.enabled && s.supervisor_epoch == epoch)
-                    });
+                    let still_current =
+                        weak_client.upgrade().is_some_and(|rc| {
+                            rc.hosts.read().unwrap().get(&host_id).is_some_and(|s| {
+                                s.saved.enabled && s.conn.supervisor_epoch() == epoch
+                            })
+                        });
                     if !still_current {
                         return;
                     }
@@ -6595,19 +5805,14 @@ async fn host_supervisor_task(
             let reads_on_reconnect = {
                 let mut guard = rc.hosts.write().unwrap();
                 if let Some(slot) = guard.get_mut(&host_id)
-                    && slot.conn_gen == conn_gen
+                    && slot
+                        .conn
+                        .activate_push_stream(conn_gen, now_ms, hb_timeout_ms)
                 {
-                    slot.push_stream_active = true;
-                    slot.last_heartbeat_at = Some(now_ms);
-                    slot.subscribe_heartbeat_timeout_ms = hb_timeout_ms;
-                    if !handshake.changed
-                        && slot.last_marker["revision"].is_null()
-                        && !handshake.marker["revision"].is_null()
-                    {
-                        slot.last_marker = handshake.marker.clone();
-                        slot.last_runtime_marker = handshake.marker.clone();
+                    if !handshake.changed {
+                        slot.cache.seed_initial_marker(&handshake.marker);
                     }
-                    Some(Arc::clone(&slot.reads))
+                    Some(slot.sync.reads_arc())
                 } else {
                     None
                 }
@@ -6644,10 +5849,9 @@ async fn host_supervisor_task(
                         let now_ms = rc.now_ms();
                         let mut guard = rc.hosts.write().unwrap();
                         if let Some(slot) = guard.get_mut(&reader_host_id)
-                            && slot.conn_gen == conn_gen
+                            && slot.conn.record_heartbeat(conn_gen, now_ms)
                         {
-                            slot.last_synced_at = Some(now_ms);
-                            slot.last_heartbeat_at = Some(now_ms);
+                            slot.cache.record_heartbeat_sync(now_ms);
                         }
                     }
                     Ok(Some(PushFrame::StateChanged {
@@ -6658,10 +5862,8 @@ async fn host_supervisor_task(
                         let now_ms = rc.now_ms();
                         {
                             let mut guard = rc.hosts.write().unwrap();
-                            if let Some(slot) = guard.get_mut(&reader_host_id)
-                                && slot.conn_gen == conn_gen
-                            {
-                                slot.last_heartbeat_at = Some(now_ms);
+                            if let Some(slot) = guard.get_mut(&reader_host_id) {
+                                slot.conn.record_heartbeat(conn_gen, now_ms);
                             }
                         }
                         if matches!(topic, "bot_commands" | "acp_runtimes") {
@@ -6722,10 +5924,8 @@ async fn host_supervisor_task(
                         {
                             let now_ms = rc.now_ms();
                             let mut guard = rc.hosts.write().unwrap();
-                            if let Some(slot) = guard.get_mut(&reader_host_id)
-                                && slot.conn_gen == conn_gen
-                            {
-                                slot.last_heartbeat_at = Some(now_ms);
+                            if let Some(slot) = guard.get_mut(&reader_host_id) {
+                                slot.conn.record_heartbeat(conn_gen, now_ms);
                             }
                         }
                         if rc.apply_chat_delta_in_memory_to_read_cache(
@@ -6846,13 +6046,9 @@ async fn host_supervisor_task(
                     return;
                 };
                 let guard = rc.hosts.read().unwrap();
-                let still_valid = guard.get(&host_id).is_some_and(|s| {
-                    s.saved.enabled
-                        && !s.updating
-                        && s.supervisor_epoch == epoch
-                        && s.conn_gen == conn_gen
-                        && s.client.is_some()
-                });
+                let still_valid = guard
+                    .get(&host_id)
+                    .is_some_and(|s| s.is_active_session(epoch, conn_gen));
                 if !still_valid {
                     break;
                 }
@@ -6872,17 +6068,9 @@ async fn host_supervisor_task(
                             let rev = &marker["revision"];
                             let same_marker = {
                                 let guard = rc.hosts.read().unwrap();
-                                guard.get(&host_id).is_some_and(|s| {
-                                    topic != "resync"
-                                        && (cursor_already_covered_by(
-                                            rev,
-                                            &s.last_marker["revision"],
-                                        ) || (is_runtime_topic(topic)
-                                            && cursor_already_covered_by(
-                                                rev,
-                                                &s.last_runtime_marker["revision"],
-                                            )))
-                                })
+                                guard
+                                    .get(&host_id)
+                                    .is_some_and(|s| s.cache.is_cursor_covered(topic, rev))
                             };
                             if same_marker {
                                 continue;
@@ -6905,9 +6093,8 @@ async fn host_supervisor_task(
                         }) => {
                             if heartbeat_timeout
                                 && let Some(slot) = rc.hosts.write().unwrap().get_mut(&host_id)
-                                && slot.conn_gen == conn_gen
                             {
-                                slot.heartbeat_timeouts += 1;
+                                slot.conn.record_heartbeat_timeout(conn_gen);
                             }
                             rc.mark_slot_disconnected(
                                 &host_id,
@@ -6934,24 +6121,20 @@ async fn host_supervisor_task(
                     let Some(rc) = weak_client.upgrade() else {
                         return;
                     };
-                    let (still_valid, explicit_refresh) = {
+                    let (still_valid, wake_flags) = {
                         let guard = rc.hosts.read().unwrap();
                         guard
                             .get(&host_id)
                             .map(|s| {
-                                let valid = s.saved.enabled
-                                    && !s.updating
-                                    && s.supervisor_epoch == epoch
-                                    && s.conn_gen == conn_gen
-                                    && s.client.is_some();
-                                let refresh = if valid {
-                                    s.refresh_requested.swap(false, Ordering::SeqCst)
+                                let valid = s.is_active_session(epoch, conn_gen);
+                                let flags = if valid {
+                                    s.wake.take_flags()
                                 } else {
-                                    false
+                                    WakeFlags::NONE
                                 };
-                                (valid, refresh)
+                                (valid, flags)
                             })
-                            .unwrap_or((false, false))
+                            .unwrap_or((false, WakeFlags::NONE))
                     };
                     if !still_valid {
                         break;
@@ -6972,13 +6155,12 @@ async fn host_supervisor_task(
                             }
                             continue;
                         }
-                        if !explicit_refresh && rep.deferred > 0 {
+                        if !wake_flags.contains(WakeFlags::EXPLICIT_REFRESH) && rep.deferred > 0 {
                             let skip_refresh = {
                                 let guard = rc.hosts.read().unwrap();
                                 guard.get(&host_id).is_some_and(|s| {
-                                    s.conn_gen == conn_gen
-                                        && s.push_stream_active
-                                        && !s.refresh_requested.swap(false, Ordering::SeqCst)
+                                    s.conn.is_live_push_session(conn_gen)
+                                        && !s.wake.take_flag(WakeFlags::EXPLICIT_REFRESH)
                                 })
                             };
                             if skip_refresh {
@@ -7050,20 +6232,10 @@ async fn host_supervisor_task(
                         let Some(slot) = guard.get(&host_id) else {
                             break;
                         };
-                        let active = slot.saved.enabled
-                            && !slot.updating
-                            && slot.supervisor_epoch == epoch
-                            && slot.conn_gen == conn_gen
-                            && slot.client.is_some();
+                        let active = slot.is_active_session(epoch, conn_gen);
                         let rev = &p.latest_marker["revision"];
-                        let up_to_date = p.topic != "resync"
-                            && (cursor_already_covered_by(rev, &slot.last_marker["revision"])
-                                || (is_runtime_topic(p.topic)
-                                    && cursor_already_covered_by(
-                                        rev,
-                                        &slot.last_runtime_marker["revision"],
-                                    )));
-                        let can_runtime = is_runtime_topic(p.topic) && slot.cached.saved_at > 0;
+                        let up_to_date = slot.cache.is_cursor_covered(p.topic, rev);
+                        let can_runtime = slot.cache.can_apply_runtime_delta(p.topic);
                         (active, up_to_date, can_runtime)
                     };
                     if !still_active {
@@ -7124,6 +6296,7 @@ async fn host_supervisor_task(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slot::{is_stale_snapshot_cursor, preserve_monotonic_card_revisions};
 
     #[test]
     fn merge_push_topic_preserves_durable_github_and_resync_precedence() {
@@ -7230,13 +6403,13 @@ mod tests {
             FsDurability::Full,
             None,
         );
-        assert_eq!(slot.cache_gen, 0);
+        assert_eq!(slot.cache.cache_gen(), 0);
 
         // Uninitialized / malformed cursors must never block initial snapshot application.
         let snap_rev1 = make_test_snapshot_with_card("c-1", "Rev 1", 1);
         assert!(!is_stale_snapshot_cursor(
             &Value::Null,
-            &slot.cached.snapshot,
+            slot.cache.snapshot(),
             &json!(["srv-mono", "inst-1", 1, 1, 0]),
             Some(&snap_rev1),
         ));
@@ -7269,24 +6442,26 @@ mod tests {
             "version": "test",
             "platform": "macos",
         });
-        let out1 = apply_state_to_slot(
-            &mut slot,
-            dir.path(),
-            &state_rev3,
-            Some(5),
-            Some(&probe),
+        let out1 = slot.apply_state(
+            StateUpdate {
+                data_dir: dir.path(),
+                state_val: &state_rev3,
+                rtt_ms: Some(5),
+                probe_val: Some(&probe),
+                preferred_topic: None,
+                fallback_marker: None,
+                now_ms: 1001,
+                fs_durability: FsDurability::Full,
+            },
             None,
-            None,
-            1001,
-            FsDurability::Full,
         );
         assert!(!out1.stale_rejected);
         assert!(!out1.needs_resync);
-        assert_eq!(slot.cache_gen, 1);
-        assert_eq!(slot.cached.snapshot.cards[0].revision, 3);
-        assert_eq!(slot.cached.snapshot.cards[0].title, "Rev 3");
+        assert_eq!(slot.cache.cache_gen(), 1);
+        assert_eq!(slot.cache.snapshot().cards[0].revision, 3);
+        assert_eq!(slot.cache.snapshot().cards[0].title, "Rev 3");
         assert_eq!(
-            slot.last_marker["revision"],
+            slot.cache.last_marker()["revision"],
             json!(["srv-mono", "inst-1", 12, 3, 100])
         );
 
@@ -7301,33 +6476,35 @@ mod tests {
             "config": Config::default(),
             "home": "/srv/mono",
         });
-        let out2 = apply_state_to_slot(
-            &mut slot,
-            dir.path(),
-            &state_rev2_stale,
-            Some(4),
+        let out2 = slot.apply_state(
+            StateUpdate {
+                data_dir: dir.path(),
+                state_val: &state_rev2_stale,
+                rtt_ms: Some(4),
+                probe_val: None,
+                preferred_topic: None,
+                fallback_marker: None,
+                now_ms: 1002,
+                fs_durability: FsDurability::Full,
+            },
             None,
-            None,
-            None,
-            1002,
-            FsDurability::Full,
         );
         assert!(out2.stale_rejected);
         assert!(!out2.needs_resync);
         assert_eq!(out2.emitted_topic, None);
-        assert_eq!(slot.cache_gen, 1);
-        assert_eq!(slot.cached.snapshot.cards[0].revision, 3);
-        assert_eq!(slot.cached.snapshot.cards[0].title, "Rev 3");
+        assert_eq!(slot.cache.cache_gen(), 1);
+        assert_eq!(slot.cache.snapshot().cards[0].revision, 3);
+        assert_eq!(slot.cache.snapshot().cards[0].title, "Rev 3");
         assert_eq!(
-            slot.last_marker["revision"],
+            slot.cache.last_marker()["revision"],
             json!(["srv-mono", "inst-1", 12, 3, 100])
         );
 
         // 3. Tied cursor (or cursor ahead of stale last_marker) that regresses card revision
         // (e.g., after local write-receipt hydration bumped card to rev 4) must be rejected and
         // request a resync.
-        slot.cached.snapshot.cards[0].revision = 4;
-        slot.cached.snapshot.cards[0].title = "Hydrated Rev 4".into();
+        slot.cache.snapshot_mut().cards[0].revision = 4;
+        slot.cache.snapshot_mut().cards[0].title = "Hydrated Rev 4".into();
         let state_tied_regressing = json!({
             "changed": true,
             "revision": ["srv-mono", "inst-1", 12, 3, 100],
@@ -7337,21 +6514,23 @@ mod tests {
             "config": Config::default(),
             "home": "/srv/mono",
         });
-        let out3 = apply_state_to_slot(
-            &mut slot,
-            dir.path(),
-            &state_tied_regressing,
-            Some(4),
+        let out3 = slot.apply_state(
+            StateUpdate {
+                data_dir: dir.path(),
+                state_val: &state_tied_regressing,
+                rtt_ms: Some(4),
+                probe_val: None,
+                preferred_topic: None,
+                fallback_marker: None,
+                now_ms: 1003,
+                fs_durability: FsDurability::Full,
+            },
             None,
-            None,
-            None,
-            1003,
-            FsDurability::Full,
         );
         assert!(out3.stale_rejected);
         assert!(out3.needs_resync);
-        assert_eq!(slot.cached.snapshot.cards[0].revision, 4);
-        assert_eq!(slot.cached.snapshot.cards[0].title, "Hydrated Rev 4");
+        assert_eq!(slot.cache.snapshot().cards[0].revision, 4);
+        assert_eq!(slot.cache.snapshot().cards[0].title, "Hydrated Rev 4");
 
         // 4. Tied cursor with non-regressing card revision (e.g., mock server with static cursor)
         // must still be accepted.
@@ -7364,23 +6543,25 @@ mod tests {
             "config": Config::default(),
             "home": "/srv/mono",
         });
-        let out4 = apply_state_to_slot(
-            &mut slot,
-            dir.path(),
-            &state_tied_advancing,
-            Some(4),
+        let out4 = slot.apply_state(
+            StateUpdate {
+                data_dir: dir.path(),
+                state_val: &state_tied_advancing,
+                rtt_ms: Some(4),
+                probe_val: None,
+                preferred_topic: None,
+                fallback_marker: None,
+                now_ms: 1004,
+                fs_durability: FsDurability::Full,
+            },
             None,
-            None,
-            None,
-            1004,
-            FsDurability::Full,
         );
         assert!(!out4.stale_rejected);
-        assert_eq!(slot.cache_gen, 2);
-        assert_eq!(slot.cached.snapshot.cards[0].revision, 5);
+        assert_eq!(slot.cache.cache_gen(), 2);
+        assert_eq!(slot.cache.snapshot().cards[0].revision, 5);
 
         // 5. Server reboot (`state_instance` changed to `inst-2`, counters reset to 1/1) MUST
-        // replace `slot.cached.snapshot` and `slot.last_marker`.
+        // replace `slot.cache.snapshot()` and `slot.cache.last_marker()`.
         let state_post_reboot = json!({
             "changed": true,
             "revision": ["srv-mono", "inst-2", 1, 1, 0],
@@ -7390,23 +6571,25 @@ mod tests {
             "config": Config::default(),
             "home": "/srv/mono",
         });
-        let out5 = apply_state_to_slot(
-            &mut slot,
-            dir.path(),
-            &state_post_reboot,
-            Some(3),
+        let out5 = slot.apply_state(
+            StateUpdate {
+                data_dir: dir.path(),
+                state_val: &state_post_reboot,
+                rtt_ms: Some(3),
+                probe_val: None,
+                preferred_topic: None,
+                fallback_marker: None,
+                now_ms: 1005,
+                fs_durability: FsDurability::Full,
+            },
             None,
-            None,
-            None,
-            1005,
-            FsDurability::Full,
         );
         assert!(!out5.stale_rejected);
-        assert_eq!(slot.cache_gen, 3);
-        assert_eq!(slot.cached.snapshot.cards[0].revision, 1);
-        assert_eq!(slot.cached.snapshot.cards[0].title, "Post Reboot");
+        assert_eq!(slot.cache.cache_gen(), 3);
+        assert_eq!(slot.cache.snapshot().cards[0].revision, 1);
+        assert_eq!(slot.cache.snapshot().cards[0].title, "Post Reboot");
         assert_eq!(
-            slot.last_marker["revision"],
+            slot.cache.last_marker()["revision"],
             json!(["srv-mono", "inst-2", 1, 1, 0])
         );
 

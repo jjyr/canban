@@ -10,6 +10,7 @@ pub mod pairing;
 pub mod preferences;
 pub mod push;
 pub mod session;
+mod slot;
 pub mod store;
 
 pub use canban_context::FsDurability;
