@@ -153,9 +153,10 @@ fn humanize_step_title(step: &source::Step, col_names: &BTreeMap<String, String>
     }
     match (step.id.as_str(), step.kind()) {
         ("agent:plan" | "plan", "agent") => "Plan task".into(),
-        ("agent:develop" | "develop", "agent") => "Implement".into(),
+        ("agent:develop" | "develop" | "implement", "agent") => "Implement".into(),
         ("agent:review" | "review", "agent") => "Review".into(),
         ("agent:merge" | "merge_verify", "agent") => "Pre-merge check".into(),
+        (_, "parallel") => "Parallel review".into(),
         (_, "script") => "Run script".into(),
         (_, "card.move") => {
             let target = with_str(step, "column").unwrap_or("stage");
@@ -634,14 +635,6 @@ fn default_columns() -> Vec<WorkflowColumn> {
     .collect()
 }
 
-fn short_workflow_id(id: &str) -> String {
-    if id.len() > 24 {
-        format!("{}…", &id[..23])
-    } else {
-        id.to_owned()
-    }
-}
-
 /// Step drag session: per-card pan values drive translation; a frame loop
 /// hit-tests lanes and card midpoints to compute the drop slot.
 #[derive(Clone, Copy)]
@@ -1020,7 +1013,7 @@ fn stage_canvas(ctx: Ctx) -> AnyElement {
         .flex_row()
         .items_center()
         .gap_2()
-        .child(field(state.new_column_name, "New stage (e.g. QA)…").w(px(170.)))
+        .child(field(state.new_column_name, "New stage…").w(px(140.)))
         .child(compact_action(
             "+ Add stage",
             Variant::Secondary,
@@ -1078,9 +1071,6 @@ fn stage_canvas(ctx: Ctx) -> AnyElement {
                                     .font_weight(FontWeight::MEDIUM)
                                     .truncate(),
                             )
-                            .child(badge(move || {
-                                graph.with(|g| short_workflow_id(&g.workflow_id))
-                            }))
                             .child(when(
                                 move || graph.with(|g| g.workflow_enabled),
                                 move || status("Active", Tone::Success),
@@ -1131,9 +1121,9 @@ fn stage_canvas(ctx: Ctx) -> AnyElement {
                             move || {
                                 ctx.graph.with(|g| {
                                     if g.workflow_env.is_empty() {
-                                        "Workflow env…".to_owned()
+                                        "Env…".to_owned()
                                     } else {
-                                        format!("Workflow env ({})…", g.workflow_env.len())
+                                        format!("Env ({})…", g.workflow_env.len())
                                     }
                                 })
                             },
@@ -1197,10 +1187,8 @@ fn stage_lane(ctx: Ctx, lane: ReadSignal<LaneModel>) -> impl IntoElement {
                     view()
                         .px_1p5()
                         .py_0p5()
-                        .rounded(px(4.))
+                        .rounded(px(RADIUS_SM))
                         .bg(SURFACE)
-                        .border_1()
-                        .border_color(BORDER)
                         .child(
                             muted(move || format!("{}", lane.with(|l| l.index) + 1))
                                 .text_size(px(11.)),
@@ -1312,23 +1300,11 @@ fn stage_lane(ctx: Ctx, lane: ReadSignal<LaneModel>) -> impl IntoElement {
         .child(when(
             move || lane.with(|l| l.nodes.is_empty()),
             move || {
-                view()
-                    .py_3()
-                    .px_3()
-                    .rounded(px(RADIUS))
-                    .border_1()
-                    .border_color(BORDER)
-                    .bg(BACKGROUND)
-                    .opacity(0.68)
-                    .items_center()
-                    .justify_center()
-                    .child(muted(move || {
-                        if lane.with(|l| l.entry) {
-                            "No steps yet"
-                        } else {
-                            "No automation · Cards wait here"
-                        }
-                    }))
+                empty_state(if lane.with(|l| l.entry) {
+                    "No steps"
+                } else {
+                    "Manual stage"
+                })
             },
         ))
         .child(each(
@@ -1403,7 +1379,7 @@ fn stage_lane(ctx: Ctx, lane: ReadSignal<LaneModel>) -> impl IntoElement {
             {
                 ACCENT
             } else {
-                BORDER
+                CLEAR
             }
         })
         .child(header)
@@ -1435,23 +1411,14 @@ fn exit_controls(ctx: Ctx, lane: ReadSignal<LaneModel>) -> impl IntoElement {
         ctx.edit(move |d| stages::set_exit(d, &id, exit));
     };
     view()
-        .gap_1()
-        .pt_1p5()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .pt_2()
         .border_t_1()
-        .border_color(BORDER)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .child(icon(Icon::Forward).w(px(12.)).h(px(12.)).opacity(0.7))
-                .child(muted("Then").text_size(px(12.)))
-                .child(
-                    label(move || lane.with(|l| l.exit_label.clone()))
-                        .text_size(px(12.))
-                        .truncate(),
-                ),
-        )
+        .border_color(BORDER_SUBTLE)
+        .child(muted("Exit").text_size(px(11.5)))
         .child(
             segmented()
                 .child(when(
@@ -1540,7 +1507,8 @@ fn step_card(ctx: Ctx, node: ReadSignal<StepModel>, lane_id: String) -> impl Int
                         node.with(|n| n.tint.color())
                     })
                     .w(px(14.))
-                    .h(px(14.)),
+                    .h(px(14.))
+                    .flex_shrink_0(),
                 )
                 .child(
                     label(move || node.with(|n| n.title.clone()))
@@ -1548,8 +1516,7 @@ fn step_card(ctx: Ctx, node: ReadSignal<StepModel>, lane_id: String) -> impl Int
                         .truncate()
                         .min_w(px(0.))
                         .flex_1(),
-                )
-                .child(badge(move || node.with(|n| n.badge.clone()))),
+                ),
         );
 
     let toggle = compact_action(
@@ -1573,14 +1540,14 @@ fn step_card(ctx: Ctx, node: ReadSignal<StepModel>, lane_id: String) -> impl Int
         .w_full()
         .p_2p5()
         .gap_1p5()
-        .rounded(px(RADIUS))
+        .rounded(px(RADIUS_MD))
         .bg(move || if expanded.get() { SELECTED } else { SURFACE })
         .border_1()
         .border_color(move || {
             if expanded.get() || lifted.get() {
                 ACCENT
             } else {
-                BORDER
+                CLEAR
             }
         })
         .opacity(move || {
@@ -1603,6 +1570,14 @@ fn step_card(ctx: Ctx, node: ReadSignal<StepModel>, lane_id: String) -> impl Int
                 .child(handle)
                 .child(title_button)
                 .child(toggle),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .min_w(px(0.))
+                .child(badge(move || node.with(|n| n.badge.clone()))),
         )
         .child(
             muted(move || {

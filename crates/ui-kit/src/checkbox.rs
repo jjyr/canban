@@ -12,12 +12,15 @@ pub fn checkbox(
         .cursor_pointer()
         .disabled_style(|s| s.cursor(Cursor::Default))
         .min_h(px(CONTROL_HEIGHT))
+        .flex_row()
+        .items_center()
         .px_2()
         .rounded(px(RADIUS))
         .focus(|s| s.bg(INSET))
         .child(
             view()
                 .flex_row()
+                .items_center()
                 .gap_2()
                 .child(label(move || if checked.get() { "☑" } else { "☐" }))
                 .child(label(title)),

@@ -1,0 +1,439 @@
+{
+  "files": {
+    "crates/ui/src/board/activity.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/board/columns.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/card/attachments.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/card/changes.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/card/header.rs": {
+      "border_1": 4,
+      "border_width": 0,
+      "raw_rounded": 5
+    },
+    "crates/ui/src/card/proof_strip.rs": {
+      "border_1": 3,
+      "border_width": 0,
+      "raw_rounded": 4
+    },
+    "crates/ui/src/card/quick_merge.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/card/resolve.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/card/workflow.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 2
+    },
+    "crates/ui/src/channels_settings.rs": {
+      "border_1": 10,
+      "border_width": 0,
+      "raw_rounded": 10
+    },
+    "crates/ui/src/chats/bot_drawer.rs": {
+      "border_1": 8,
+      "border_width": 0,
+      "raw_rounded": 7
+    },
+    "crates/ui/src/chats/composer_view.rs": {
+      "border_1": 5,
+      "border_width": 0,
+      "raw_rounded": 15
+    },
+    "crates/ui/src/chats/message_view.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 9
+    },
+    "crates/ui/src/chats/orchestration/inline.rs": {
+      "border_1": 3,
+      "border_width": 0,
+      "raw_rounded": 9
+    },
+    "crates/ui/src/chats/orchestration/inspector_board.rs": {
+      "border_1": 4,
+      "border_width": 0,
+      "raw_rounded": 5
+    },
+    "crates/ui/src/chats/orchestration/inspector_roster.rs": {
+      "border_1": 4,
+      "border_width": 0,
+      "raw_rounded": 7
+    },
+    "crates/ui/src/chats/orchestration/inspector_transcript.rs": {
+      "border_1": 6,
+      "border_width": 0,
+      "raw_rounded": 8
+    },
+    "crates/ui/src/chats/orchestration/mod.rs": {
+      "border_1": 8,
+      "border_width": 0,
+      "raw_rounded": 8
+    },
+    "crates/ui/src/chats/orchestration/shared_ui.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 2
+    },
+    "crates/ui/src/chats/parts.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 4
+    },
+    "crates/ui/src/chats/view.rs": {
+      "border_1": 5,
+      "border_width": 0,
+      "raw_rounded": 10
+    },
+    "crates/ui/src/components/agent_popover.rs": {
+      "border_1": 7,
+      "border_width": 0,
+      "raw_rounded": 12
+    },
+    "crates/ui/src/components/card_tile.rs": {
+      "border_1": 3,
+      "border_width": 0,
+      "raw_rounded": 3
+    },
+    "crates/ui/src/components/composer.rs": {
+      "border_1": 9,
+      "border_width": 0,
+      "raw_rounded": 7
+    },
+    "crates/ui/src/components/env_table.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/components/scheduling.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/components/timeline_item.rs": {
+      "border_1": 8,
+      "border_width": 0,
+      "raw_rounded": 8
+    },
+    "crates/ui/src/diagnostics.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/files.rs": {
+      "border_1": 13,
+      "border_width": 0,
+      "raw_rounded": 14
+    },
+    "crates/ui/src/files/dialogs.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/files/find.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/files/sidebar.rs": {
+      "border_1": 7,
+      "border_width": 0,
+      "raw_rounded": 8
+    },
+    "crates/ui/src/files/tree.rs": {
+      "border_1": 7,
+      "border_width": 0,
+      "raw_rounded": 5
+    },
+    "crates/ui/src/files/workbench_annotations.rs": {
+      "border_1": 11,
+      "border_width": 0,
+      "raw_rounded": 10
+    },
+    "crates/ui/src/files/workbench_shell.rs": {
+      "border_1": 9,
+      "border_width": 0,
+      "raw_rounded": 10
+    },
+    "crates/ui/src/files/workbench_swarm.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/files/workbench_tasks.rs": {
+      "border_1": 6,
+      "border_width": 0,
+      "raw_rounded": 8
+    },
+    "crates/ui/src/frame.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 2
+    },
+    "crates/ui/src/github.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/github/repository.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/hosts/connect_modal.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/hosts/mobile_webui.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/hosts/mod.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/hosts/settings.rs": {
+      "border_1": 3,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/hosts/sync_modal.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/image_preview.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 2
+    },
+    "crates/ui/src/insights.rs": {
+      "border_1": 5,
+      "border_width": 0,
+      "raw_rounded": 29
+    },
+    "crates/ui/src/mobile/board.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 6
+    },
+    "crates/ui/src/mobile/bots.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 16
+    },
+    "crates/ui/src/mobile/card.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 5
+    },
+    "crates/ui/src/mobile/channels.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 8
+    },
+    "crates/ui/src/mobile/chat_composer.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 6
+    },
+    "crates/ui/src/mobile/chat_config.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 8
+    },
+    "crates/ui/src/mobile/chat_list.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 6
+    },
+    "crates/ui/src/mobile/chat_messages.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 11
+    },
+    "crates/ui/src/mobile/chats.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 5
+    },
+    "crates/ui/src/mobile/chrome.rs": {
+      "border_1": 4,
+      "border_width": 0,
+      "raw_rounded": 9
+    },
+    "crates/ui/src/mobile/diff.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 5
+    },
+    "crates/ui/src/mobile/file_preview.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 2
+    },
+    "crates/ui/src/mobile/insights.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 5
+    },
+    "crates/ui/src/mobile/mod.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 5
+    },
+    "crates/ui/src/mobile/orchestration.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 12
+    },
+    "crates/ui/src/mobile/pairing.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/mobile/schedules.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 3
+    },
+    "crates/ui/src/mobile/settings.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 2
+    },
+    "crates/ui/src/mobile/terminals.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 2
+    },
+    "crates/ui/src/mobile/web_pair.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/overview.rs": {
+      "border_1": 0,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/projects.rs": {
+      "border_1": 4,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/rail.rs": {
+      "border_1": 11,
+      "border_width": 0,
+      "raw_rounded": 22
+    },
+    "crates/ui/src/review/context.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/review/diff.rs": {
+      "border_1": 14,
+      "border_width": 0,
+      "raw_rounded": 13
+    },
+    "crates/ui/src/review/git_ops.rs": {
+      "border_1": 5,
+      "border_width": 0,
+      "raw_rounded": 3
+    },
+    "crates/ui/src/review/sidebar.rs": {
+      "border_1": 11,
+      "border_width": 0,
+      "raw_rounded": 7
+    },
+    "crates/ui/src/review/submit.rs": {
+      "border_1": 4,
+      "border_width": 0,
+      "raw_rounded": 2
+    },
+    "crates/ui/src/runtimes_setup.rs": {
+      "border_1": 4,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/schedules.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/schedules/modal.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/settings.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/startup.rs": {
+      "border_1": 4,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/terminals.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/terminals/worktrees.rs": {
+      "border_1": 5,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/updates.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/utilities.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/utilities/panel.rs": {
+      "border_1": 1,
+      "border_width": 0,
+      "raw_rounded": 0
+    },
+    "crates/ui/src/workflows.rs": {
+      "border_1": 2,
+      "border_width": 0,
+      "raw_rounded": 1
+    },
+    "crates/ui/src/workflows/studio.rs": {
+      "border_1": 3,
+      "border_width": 0,
+      "raw_rounded": 3
+    }
+  }
+}

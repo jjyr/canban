@@ -400,7 +400,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                 .min_h(px(44.))
                                 .min_w(px(44.))
                                 .px_2p5()
-                                .rounded_full()
+                                .rounded(px(RADIUS))
                                 .bg(if wrap { SELECTED } else { SURFACE })
                                 .items_center()
                                 .justify_center()
@@ -419,7 +419,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                             let font_dec_btn = press_target()
                                 .min_h(px(44.))
                                 .min_w(px(44.))
-                                .rounded_full()
+                                .rounded(px(RADIUS))
                                 .bg(SURFACE)
                                 .items_center()
                                 .justify_center()
@@ -443,7 +443,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                             let font_inc_btn = press_target()
                                 .min_h(px(44.))
                                 .min_w(px(44.))
-                                .rounded_full()
+                                .rounded(px(RADIUS))
                                 .bg(SURFACE)
                                 .items_center()
                                 .justify_center()
@@ -768,34 +768,24 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                         .gap_2()
                                         .child(
                                             view()
-                                                .flex_1()
-                                                .min_w(px(0.))
-                                                .overflow_hidden()
                                                 .flex_row()
                                                 .items_center()
-                                                .gap_1()
+                                                .gap_2()
+                                                .child(badge(file.status))
                                                 .child(
-                                                    text(file.filename.clone())
-                                                        .font_family(MONO_FONT)
-                                                        .text_size(px(12.5))
-                                                        .text_color(TEXT)
-                                                        .truncate()
-                                                        .select_text()
-                                                        .min_w(px(0.))
-                                                        .flex_shrink(1.),
+                                                    text(format!("+{}", file.additions))
+                                                        .text_size(px(12.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .tabular_nums()
+                                                        .text_color(SUCCESS),
                                                 )
-                                                .children((!file.filename.is_empty()).then(|| {
-                                                    let copy_path = file.filename.clone();
-                                                    copy_icon_button(
-                                                        format!("Copy file path {}", file.filename),
-                                                        "Copy file path",
-                                                        44.,
-                                                        16.,
-                                                        CARD_HOVER,
-                                                        Placement::Bottom,
-                                                        move || copy_text(ui, copy_path.clone()),
-                                                    )
-                                                })),
+                                                .child(
+                                                    text(format!("−{}", file.deletions))
+                                                        .text_size(px(12.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .tabular_nums()
+                                                        .text_color(DANGER),
+                                                ),
                                         )
                                         .child(
                                             view()
@@ -803,34 +793,42 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                                 .items_center()
                                                 .gap_1()
                                                 .flex_shrink_0()
+                                                .children((!file.filename.is_empty()).then(|| {
+                                                    let copy_path = file.filename.clone();
+                                                    let a11y_path =
+                                                        format!("Copy file path {}", file.filename);
+                                                    compact_action_with_icon(
+                                                        Icon::Copy,
+                                                        "Path",
+                                                        Variant::Quiet,
+                                                        move |_| {
+                                                            trigger_haptic(Haptic::Selection);
+                                                            copy_text(ui, copy_path.clone());
+                                                        },
+                                                    )
+                                                    .min_w(px(44.))
+                                                    .min_h(px(44.))
+                                                    .accessibility_label(Some(
+                                                        SharedString::from(a11y_path),
+                                                    ))
+                                                }))
                                                 .children((!file.patch.is_empty()).then(|| {
                                                     let patch_copy = file.patch.clone();
-                                                    press_target()
-                                                .app_class(
-                                                    canban_ui_kit::motion::CONTROL_TRANSITION,
-                                                )
-                                                .w(px(44.))
-                                                .h(px(44.))
-                                                .min_w(px(44.))
-                                                .min_h(px(44.))
-                                                .rounded(px(8.))
-                                                .items_center()
-                                                .justify_center()
-                                                .active(|s| s.opacity(0.65).scale(0.94))
-                                                .accessibility_label(Some(SharedString::from(
-                                                    "Copy Patch",
-                                                )))
-                                                .child(
-                                                    icon_tinted(Icon::Copy, ACCENT)
-                                                        .w(px(16.))
-                                                        .h(px(16.)),
-                                                )
-                                                .on_press(move |_: &()| {
-                                                    trigger_haptic(Haptic::Selection);
-                                                    copy_text(ui, patch_copy.clone());
-                                                })
-                                                }))
-                                                .child(badge(file.status)),
+                                                    compact_action_with_icon(
+                                                        Icon::Copy,
+                                                        "Patch",
+                                                        Variant::Secondary,
+                                                        move |_| {
+                                                            trigger_haptic(Haptic::Selection);
+                                                            copy_text(ui, patch_copy.clone());
+                                                        },
+                                                    )
+                                                    .min_w(px(44.))
+                                                    .min_h(px(44.))
+                                                    .accessibility_label(Some(
+                                                        SharedString::from("Copy Patch"),
+                                                    ))
+                                                })),
                                         ),
                                 );
                                 if hunks.is_empty() {

@@ -857,6 +857,7 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                             ));
                         }
                     }
+                    let mut output_links = Vec::new();
                     for (step_key, output) in &run.outputs {
                         if let Some(path) = output["path"].as_str() {
                             let path = path.to_owned();
@@ -882,7 +883,7 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                             } else {
                                 "Report".into()
                             };
-                            actions = actions.child(compact_action(
+                            output_links.push(compact_action(
                                 label_text,
                                 Variant::Quiet,
                                 move |_| open_resource(ui, card.clone(), path.clone()),
@@ -1028,7 +1029,7 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                         .p_2()
                         .gap_2()
                         .border_t_1()
-                        .border_color(BORDER)
+                        .border_color(BORDER_SUBTLE)
                         .bg(INSET)
                         .child(
                             view()
@@ -1039,10 +1040,22 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
-                                .child(header_label)
+                                .child(header_label.truncate())
                                 .child(actions),
                         )
                         .child(stepper);
+                    if !output_links.is_empty() {
+                        body = body.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .flex_row()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1()
+                                .children(output_links),
+                        );
+                    }
 
                     // Distilled 2-action Human Gate circuit-breaker surface (zero nested borders).
                     if run.state == "waiting_approval"
@@ -1574,9 +1587,11 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                         "waiting_approval" | "stale" | "failed" | "blocked"
                     ) || deliver_retryable
                         || agent_retryable)
-                        && let Some(reason) = card_reason
+                        && card_reason.is_none()
+                        && let Some(reason) = run
+                            .error
                             .clone()
-                            .or_else(|| run.error.clone().filter(|r| !r.trim().is_empty()))
+                            .filter(|r| !r.trim().is_empty())
                             .or_else(|| active_agent_error.clone().filter(|r| !r.trim().is_empty()))
                     {
                         let notice_tone = if run.state == "failed" {

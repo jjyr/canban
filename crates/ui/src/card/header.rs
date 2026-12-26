@@ -835,32 +835,27 @@ pub fn render_compact(
                     })
                 }
             };
+            let tone = if strip.is_danger {
+                Tone::Danger
+            } else {
+                Tone::Attention
+            };
             Some(
                 view()
                     .w_full()
                     .min_w(px(0.))
-                    .flex_row()
                     .border_t_1()
-                    .border_color(BORDER)
+                    .border_color(BORDER_SUBTLE)
                     .bg(INSET)
-                    .child(view().w(px(2.)).flex_shrink_0().bg(bar_color))
                     .child(
-                        view()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .px_2p5()
-                            .py_1p5()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
+                        accent_rail_row(tone)
+                            .borderless()
                             .child(
                                 view()
-                                    .flex_1()
-                                    .min_w(px(0.))
                                     .flex_row()
                                     .items_center()
                                     .gap_1p5()
+                                    .min_w(px(0.))
                                     .child(
                                         icon_tinted(
                                             if strip.is_danger {
@@ -883,7 +878,7 @@ pub fn render_compact(
                                             .truncate(),
                                     ),
                             )
-                            .child(view().flex_shrink_0().child(action_btn)),
+                            .trailing(action_btn),
                     ),
             )
         }))
@@ -971,22 +966,13 @@ pub fn render_compact(
                         let tip = format!("Merge into {target}");
                         actions = actions.child(
                             view().tooltip(hint_tooltip(tip)).child(
-                                compact_action(
-                                    move || {
-                                        if quick_merge::busy(ui) {
-                                            "Merging…"
-                                        } else {
-                                            "Quick Merge"
-                                        }
-                                    },
-                                    Variant::Primary,
-                                    move |_| {
-                                        if let Some(card) = untracked(|| ui.current_card()) {
-                                            quick_merge::start(ui, card);
-                                        }
-                                    },
-                                )
-                                .disabled(move || quick_merge::busy(ui)),
+                                split_action_button("Quick Merge", Variant::Primary, move |_| {
+                                    if let Some(card) = untracked(|| ui.current_card()) {
+                                        quick_merge::start(ui, card);
+                                    }
+                                })
+                                .compact()
+                                .running("Merging…", move || quick_merge::busy(ui)),
                             ),
                         );
                     }

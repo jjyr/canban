@@ -1539,10 +1539,12 @@ impl UiBackend for FixtureBackend {
 /// Dev-only gallery showcasing `canban-ui-kit` primitives in a flat hairline layout.
 fn ui_kit_gallery_screen() -> impl IntoElement {
     let toggle_state = signal(true);
-    let switch_state = signal(true);
+    let switch_state = signal(false);
     let check_state = signal(true);
     let seg_active = signal(0usize);
     let input_val = signal(String::from("feat/review-proof-strip"));
+    let drawer_state: DisclosureState<&'static str> =
+        DisclosureState::with_initial(Some("proof-log"));
 
     let icons_row: Vec<Icon> = vec![
         Icon::Board,
@@ -1581,226 +1583,292 @@ fn ui_kit_gallery_screen() -> impl IntoElement {
         .text_color(TEXT)
         .flex_col()
         .child(
-            view()
-                .h(px(44.))
-                .pl_5()
-                .pr(px(canban_ui::frame::chrome_right_padding() + 12.0))
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .border_b_1()
-                .border_color(BORDER_SUBTLE)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(icon(Icon::Theme).w(px(15.)).h(px(15.)).text_color(ACCENT))
-                        .child(heading("UI Kit Gallery")),
-                )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(live_status("Synced", Tone::Success))
-                        .child(badge("canban-ui-kit")),
-                ),
+            toolbar_strip()
+                .height(44.0)
+                .padding_x(20.0)
+                .trailing_inset(canban_ui::frame::chrome_right_padding() + 12.0)
+                .left(icon(Icon::Theme).w(px(15.)).h(px(15.)).text_color(ACCENT))
+                .left(heading("UI Kit Gallery"))
+                .right(live_status("Synced", Tone::Success))
+                .right(badge("canban-ui-kit")),
         )
         .child(
-            view()
-                .flex_1()
-                .min_h(px(0.))
-                .p_5()
-                .gap_5()
-                .flex_row()
-                .child(
-                    // Left column: Buttons, Controls, Status, Segmented
-                    view()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap_4()
-                        .child(
-                            section_group("Actions & Controls")
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(action("Primary", Variant::Primary, |_| {}))
-                                        .child(action("Secondary", Variant::Secondary, |_| {}))
-                                        .child(action("Quiet", Variant::Quiet, |_| {}))
-                                        .child(action("Danger", Variant::Danger, |_| {}))
-                                        .child(action_with_icon(
-                                            Icon::Plus,
-                                            "New Task",
-                                            Variant::Primary,
-                                            |_| {},
-                                        ))
-                                        .child(compact_action(
-                                            "Compact",
-                                            Variant::Secondary,
-                                            |_| {},
-                                        ))
-                                        .child(compact_action_with_icon(
-                                            Icon::Refresh,
-                                            "Reload",
-                                            Variant::Quiet,
-                                            |_| {},
-                                        )),
-                                )
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_4()
-                                        .pt_2()
-                                        .child(toggle(
-                                            "Auto-merge",
-                                            move || toggle_state.get(),
-                                            move |v| {
-                                                toggle_state.set(v);
-                                            },
-                                        ))
-                                        .child(switch(
-                                            "Notifications",
-                                            move || switch_state.get(),
-                                            move |v| {
-                                                switch_state.set(v);
-                                            },
-                                        ))
-                                        .child(checkbox(
-                                            "Include nits".into(),
-                                            check_state,
-                                            move |v| {
-                                                check_state.set(*v);
-                                            },
-                                        )),
-                                ),
-                        )
-                        .child(
-                            section_group("Status, Badges & Progress")
-                                .child(
-                                    view()
-                                        .flex_row()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(status("Neutral", Tone::Neutral))
-                                        .child(status("Running", Tone::Info))
-                                        .child(status("Passed", Tone::Success))
-                                        .child(status("Needs review", Tone::Attention))
-                                        .child(status("Blocker", Tone::Danger))
-                                        .child(attention_count(|| 3))
-                                        .child(reminder_count(|| 2, || false))
-                                        .child(loading_indicator("Syncing")),
-                                )
-                                .child(
-                                    view()
-                                        .flex_col()
-                                        .gap_2()
-                                        .pt_2()
-                                        .child(progress_bar(0.72, Tone::Info))
-                                        .child(progress_bar(0.94, Tone::Success))
-                                        .child(notice(
-                                            "1 blocker finding pending in Review Draft",
-                                            Tone::Attention,
-                                        )),
-                                ),
-                        )
-                        .child(
-                            section_group("Segmented & Chrome").child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_3()
+            scroll().flex_1().min_h(px(0.)).child(
+                view()
+                    .w_full()
+                    .p_5()
+                    .gap_5()
+                    .flex_row()
+                    .child(
+                        // Left column: Buttons, Controls, Status, Segmented
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_4()
+                            .child(
+                                section_group("Actions & Controls")
                                     .child(
-                                        segmented()
-                                            .child(segment(
-                                                "Overview",
-                                                None,
-                                                move || seg_active.get() == 0,
-                                                move |_| {
-                                                    seg_active.set(0);
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(action("Primary", Variant::Primary, |_| {}))
+                                            .child(action("Secondary", Variant::Secondary, |_| {}))
+                                            .child(action("Quiet", Variant::Quiet, |_| {}))
+                                            .child(action("Danger", Variant::Danger, |_| {}))
+                                            .child(action_with_icon(
+                                                Icon::Plus,
+                                                "New Task",
+                                                Variant::Primary,
+                                                |_| {},
+                                            ))
+                                            .child(compact_action(
+                                                "Compact",
+                                                Variant::Secondary,
+                                                |_| {},
+                                            ))
+                                            .child(compact_action_with_icon(
+                                                Icon::Refresh,
+                                                "Reload",
+                                                Variant::Quiet,
+                                                |_| {},
+                                            ))
+                                            .child(
+                                                split_action_button(
+                                                    "Quick Merge",
+                                                    Variant::Primary,
+                                                    |_| {},
+                                                )
+                                                .compact()
+                                                .menu("Merge options", |_| {}),
+                                            )
+                                            .child(
+                                                split_action_button(
+                                                    "Deliver",
+                                                    Variant::Secondary,
+                                                    |_| {},
+                                                )
+                                                .compact()
+                                                .running("Delivering…", || true),
+                                            ),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_4()
+                                            .pt_2()
+                                            .child(toggle(
+                                                "Auto-merge",
+                                                move || toggle_state.get(),
+                                                move |v| {
+                                                    toggle_state.set(v);
                                                 },
                                             ))
-                                            .child(segment(
-                                                "Tokens",
-                                                None,
-                                                move || seg_active.get() == 1,
-                                                move |_| {
-                                                    seg_active.set(1);
+                                            .child(switch(
+                                                "Notifications",
+                                                move || switch_state.get(),
+                                                move |v| {
+                                                    switch_state.set(v);
                                                 },
                                             ))
-                                            .child(segment(
-                                                "Effort",
-                                                None,
-                                                move || seg_active.get() == 2,
-                                                move |_| {
-                                                    seg_active.set(2);
+                                            .child(checkbox(
+                                                "Include nits".into(),
+                                                check_state,
+                                                move |v| {
+                                                    check_state.set(*v);
                                                 },
                                             )),
+                                    ),
+                            )
+                            .child(
+                                section_group("Status, Badges & Progress")
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(status("Neutral", Tone::Neutral))
+                                            .child(status("Running", Tone::Info))
+                                            .child(status("Passed", Tone::Success))
+                                            .child(status("Needs review", Tone::Attention))
+                                            .child(status("Blocker", Tone::Danger))
+                                            .child(attention_count(|| 3))
+                                            .child(reminder_count(|| 2, || false))
+                                            .child(loading_indicator("Syncing")),
                                     )
-                                    .child(chrome_button(Icon::Search, "Search", |_| {}))
-                                    .child(copy_icon_button(
-                                        "Copy SHA",
-                                        "Copy SHA",
-                                        28.0,
-                                        14.0,
-                                        SURFACE,
-                                        Placement::Bottom,
-                                        || {},
-                                    ))
-                                    .child(utility_button(
-                                        Icon::Terminal,
-                                        "Shell",
-                                        || false,
-                                        || false,
+                                    .child(
+                                        view()
+                                            .flex_col()
+                                            .gap_2()
+                                            .pt_2()
+                                            .child(progress_bar(0.72, Tone::Info))
+                                            .child(progress_bar(0.94, Tone::Success))
+                                            .child(notice(
+                                                "1 blocker finding pending in Review Draft",
+                                                Tone::Attention,
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                section_group("Mid-Level Primitives")
+                                    .body_gap(SPACE_SM)
+                                    .child(
+                                        accent_rail_row(Tone::Attention)
+                                            .tinted()
+                                            .child(
+                                                label("Verification check failed: clippy-wasm")
+                                                    .font_weight(FontWeight::MEDIUM),
+                                            )
+                                            .trailing(compact_action(
+                                                "Inspect",
+                                                Variant::Quiet,
+                                                |_| {},
+                                            )),
+                                    )
+                                    .child(inline_confirm(
+                                        "Discard 2 unstaged changes?",
+                                        "Discard",
+                                        Tone::Danger,
                                         |_| {},
-                                    )),
-                            ),
-                        ),
-                )
-                .child(
-                    // Right column: Inputs, Settings, Typography, Icons, Palette
-                    view()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .gap_4()
-                        .border_l_1()
-                        .border_color(BORDER_SUBTLE)
-                        .pl_5()
-                        .child(
-                            section_group("Inputs & Settings")
-                                .child(field(input_val, "Branch name"))
-                                .child(
-                                    settings_group()
-                                        .title("Workspace")
-                                        .row(settings_kv_row("Project", label("canban-core")))
-                                        .row(settings_kv_row(
-                                            "Branch",
-                                            label("feat/review-proof-strip"),
-                                        ))
-                                        .row(settings_kv_row("Schema", label("v16"))),
-                                ),
-                        )
-                        .child(section_group("Icons").child(
-                            view().flex_row().flex_wrap().gap_3().children(
-                                icons_row.into_iter().map(|ic| {
+                                        |_| {},
+                                    ))
+                                    .child(when(
+                                        move || drawer_state.is_open(&"proof-log"),
+                                        move || {
+                                            disclosure_drawer("script:clippy-wasm · tail")
+                                                .on_close(move |_| drawer_state.close())
+                                                .child(
+                                                    muted(
+                                                        "warning: unused import in canban-web-app",
+                                                    )
+                                                    .font_family(MONO_FONT),
+                                                )
+                                        },
+                                    ))
+                                    .child(empty_state("Manual stage").icon(Icon::Trigger)),
+                            )
+                            .child(
+                                section_group("Segmented & Chrome").child(
                                     view()
-                                        .w(px(30.))
-                                        .h(px(30.))
-                                        .rounded(px(6.))
-                                        .bg(SURFACE)
+                                        .flex_row()
                                         .items_center()
-                                        .justify_center()
-                                        .child(icon(ic).w(px(15.)).h(px(15.)).text_color(TEXT))
-                                }),
+                                        .gap_3()
+                                        .child(
+                                            segmented()
+                                                .child(segment(
+                                                    "Overview",
+                                                    None,
+                                                    move || seg_active.get() == 0,
+                                                    move |_| {
+                                                        seg_active.set(0);
+                                                    },
+                                                ))
+                                                .child(segment(
+                                                    "Tokens",
+                                                    None,
+                                                    move || seg_active.get() == 1,
+                                                    move |_| {
+                                                        seg_active.set(1);
+                                                    },
+                                                ))
+                                                .child(segment(
+                                                    "Effort",
+                                                    None,
+                                                    move || seg_active.get() == 2,
+                                                    move |_| {
+                                                        seg_active.set(2);
+                                                    },
+                                                )),
+                                        )
+                                        .child(chrome_button(Icon::Search, "Search", |_| {}))
+                                        .child(copy_icon_button(
+                                            "Copy SHA",
+                                            "Copy SHA",
+                                            28.0,
+                                            14.0,
+                                            SURFACE,
+                                            Placement::Bottom,
+                                            || {},
+                                        ))
+                                        .child(utility_button(
+                                            Icon::Terminal,
+                                            "Shell",
+                                            || false,
+                                            || false,
+                                            |_| {},
+                                        )),
+                                ),
                             ),
-                        ))
-                        .child(
-                            section_group("Semantic Tokens").child(
+                    )
+                    .child(
+                        // Right column: Inputs, Settings, Typography, Icons, Palette
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_4()
+                            .border_l_1()
+                            .border_color(BORDER_SUBTLE)
+                            .pl_5()
+                            .child(
+                                section_group("KPI Strip & Hairline Table")
+                                    .body_gap(SPACE_SM)
+                                    .child(kpi_strip([
+                                        KpiItem::new("Leverage", "3.8×"),
+                                        KpiItem::new("First-Pass", "67%")
+                                            .detail("2/3")
+                                            .tone(Tone::Attention),
+                                        KpiItem::new("Cache Hit", "81.5%").tone(Tone::Info),
+                                    ]))
+                                    .child(
+                                        hairline_table()
+                                            .column("Check")
+                                            .fixed_column("Duration", 72.0, true)
+                                            .fixed_column("Result", 84.0, true)
+                                            .row([
+                                                label("cargo-check").into_element(),
+                                                muted("4.2s").tabular_nums().into_element(),
+                                                status("Passed", Tone::Success).into_element(),
+                                            ])
+                                            .row([
+                                                label("clippy-wasm").into_element(),
+                                                muted("3.4s").tabular_nums().into_element(),
+                                                status("Failed", Tone::Danger).into_element(),
+                                            ]),
+                                    ),
+                            )
+                            .child(
+                                section_group("Inputs & Settings")
+                                    .body_gap(SPACE_MD)
+                                    .child(field(input_val, "Branch name"))
+                                    .child(
+                                        settings_group()
+                                            .title("Workspace")
+                                            .row(settings_kv_row("Project", label("canban-core")))
+                                            .row(settings_kv_row(
+                                                "Branch",
+                                                label("feat/review-proof-strip"),
+                                            ))
+                                            .row(settings_kv_row("Schema", label("v16"))),
+                                    ),
+                            )
+                            .child(section_group("Icons").child(
+                                view().flex_row().flex_wrap().gap_3().children(
+                                    icons_row.into_iter().map(|ic| {
+                                        view()
+                                            .w(px(30.))
+                                            .h(px(30.))
+                                            .rounded(px(6.))
+                                            .bg(SURFACE)
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(ic).w(px(15.)).h(px(15.)).text_color(TEXT))
+                                    }),
+                                ),
+                            ))
+                            .child(section_group("Semantic Tokens").child(
                                 view().flex_row().flex_wrap().gap_2().children(
                                     swatches.iter().map(|(name, color)| {
                                         view()
@@ -1816,7 +1884,9 @@ fn ui_kit_gallery_screen() -> impl IntoElement {
                                                     .w(px(12.))
                                                     .h(px(12.))
                                                     .rounded(px(3.))
-                                                    .bg(*color),
+                                                    .bg(*color)
+                                                    .border_1()
+                                                    .border_color(BORDER_SUBTLE),
                                             )
                                             .child(
                                                 text(*name)
@@ -1826,9 +1896,9 @@ fn ui_kit_gallery_screen() -> impl IntoElement {
                                             )
                                     }),
                                 ),
-                            ),
-                        ),
-                ),
+                            )),
+                    ),
+            ),
         )
 }
 
@@ -1977,6 +2047,10 @@ fn SnapRoot() -> impl IntoElement {
                 backend.set_theme(theme_id);
                 canban_ui_kit::tokens::set_theme(theme_id);
                 ui.apply_config(&backend.config_for_host("local"));
+                // Allow native GTK4 window-control CSS theme transition to settle before capturing.
+                wait_ms(350).await;
+                let _ = run_on_main_thread(move || ensure_window_size(target_w, target_h)).await;
+                wait_ms(150).await;
 
                 for page_name in &cfg.pages {
                     match page_name.as_str() {

@@ -71,3 +71,21 @@ pub use tree_group::tree_group;
 pub mod reference_link;
 pub mod tooltip;
 pub use tooltip::{hint_tooltip, tooltip_box};
+
+pub mod accent_rail_row;
+pub mod disclosure_drawer;
+pub mod empty_state;
+pub mod hairline_table;
+pub mod inline_confirm;
+pub mod kpi_strip;
+pub mod split_action_button;
+pub mod toolbar_strip;
+
+pub use accent_rail_row::{AccentRailRow, accent_rail_row};
+pub use disclosure_drawer::{DisclosureDrawer, DisclosureState, disclosure_drawer};
+pub use empty_state::{EmptyState, empty_state};
+pub use hairline_table::{HairlineTable, hairline_table};
+pub use inline_confirm::inline_confirm;
+pub use kpi_strip::{KpiItem, kpi_strip};
+pub use split_action_button::{SplitActionButton, split_action_button};
+pub use toolbar_strip::{ToolbarStrip, toolbar_strip};

@@ -67,7 +67,6 @@ fn kpi_cell(
 ) -> View {
     let mut val_row = view().flex_row().items_baseline().gap_1p5().child(
         text(val)
-            .font_family(MONO_FONT)
             .tabular_nums()
             .text_size(px(16.))
             .font_weight(FontWeight::BOLD)
@@ -76,7 +75,6 @@ fn kpi_cell(
     if let Some((sec_txt, sec_col)) = secondary {
         val_row = val_row.child(
             text(sec_txt)
-                .font_family(MONO_FONT)
                 .tabular_nums()
                 .text_size(px(11.5))
                 .text_color(sec_col),
@@ -226,7 +224,6 @@ fn render_overview_tab(dash: &Dashboard) -> View {
                     .flex_shrink_0()
                     .child(
                         text(format_leverage(lev))
-                            .font_family(MONO_FONT)
                             .tabular_nums()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -237,7 +234,6 @@ fn render_overview_tab(dash: &Dashboard) -> View {
                 {
                     right = right.child(
                         text(format_leverage_delta(d))
-                            .font_family(MONO_FONT)
                             .tabular_nums()
                             .text_size(px(11.5))
                             .text_color(if d > 0.0 { SUCCESS } else { ATTENTION }),
@@ -319,7 +315,6 @@ fn render_overview_tab(dash: &Dashboard) -> View {
                     )
                     .child(
                         text(format_leverage(lev))
-                            .font_family(MONO_FONT)
                             .tabular_nums()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)

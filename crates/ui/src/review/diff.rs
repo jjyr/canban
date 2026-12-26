@@ -374,7 +374,7 @@ pub(crate) fn diff_header_path(
     }
     let mut row = view()
         .flex_1()
-        .min_w(px(0.))
+        .min_w(px(180.))
         .flex_row()
         .items_center()
         .gap_1()
@@ -1905,7 +1905,7 @@ fn render_file_card(
             .w_full()
             .min_w(px(0.))
             .border_b_1()
-            .border_color(BORDER)
+            .border_color(BORDER_SUBTLE)
             .bg(BACKGROUND)
             .overflow_hidden()
     } else {
@@ -1913,9 +1913,9 @@ fn render_file_card(
             .element_ref(&target)
             .w_full()
             .min_w(px(0.))
-            .rounded(px(RADIUS))
-            .border_1()
-            .border_color(BORDER)
+            .border_t_1()
+            .border_b_1()
+            .border_color(BORDER_SUBTLE)
             .bg(SURFACE)
             .overflow_hidden()
     };

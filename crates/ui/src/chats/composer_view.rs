@@ -989,6 +989,7 @@ pub(super) fn composer(ui: Ui) -> impl IntoElement {
                 "Message, #Task, #file, or /command…",
                 9,
             )
+            .font_family("system-ui, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif")
             .placeholder(move || Some(SharedString::from(composer_placeholder.get()))),
         ui.chats.draft,
         scope_project,

@@ -727,13 +727,13 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                     .child(muted(move || {
                         if apply.get() {
                             format!(
-                                "Unsaved workflow changes · Press Save or {} to apply",
+                                "Unsaved changes · {}",
                                 crate::commands::shortcuts::SAVE_WORKFLOW_DISPLAY
                             )
                         } else if default_state.get().1 {
-                            "All workflow changes saved · Default for new Projects".into()
+                            "Default for new Projects".into()
                         } else {
-                            "All workflow changes saved".into()
+                            String::new()
                         }
                     }))
                     .child(when(

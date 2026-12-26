@@ -1269,24 +1269,15 @@ pub fn render_working_tree_list(ui: Ui, data: &Value, status_files: Vec<Value>) 
                 view().into_element()
             }),
     );
-    if staged_items.is_empty() {
-        staged_grp = staged_grp.child(
-            view()
-                .px_2()
-                .py_1()
-                .child(muted("No staged files").text_size(px(11.))),
-        );
-    } else {
-        for sf in staged_items {
-            let fname = sf["path"].as_str().unwrap_or("").to_owned();
-            let orig_path = sf["orig_path"].as_str().map(str::to_owned);
-            let conflicted = sf["conflicted"].as_bool().unwrap_or(false);
-            let code = sf["index_code"].as_str().unwrap_or("M").to_owned();
-            let stats = lookup_working_tree_stats(&stats_by_file, &compare_ref, true, &fname);
-            staged_grp = staged_grp.child(working_file_row(
-                ui, fname, orig_path, code, conflicted, true, stats,
-            ));
-        }
+    for sf in staged_items {
+        let fname = sf["path"].as_str().unwrap_or("").to_owned();
+        let orig_path = sf["orig_path"].as_str().map(str::to_owned);
+        let conflicted = sf["conflicted"].as_bool().unwrap_or(false);
+        let code = sf["index_code"].as_str().unwrap_or("M").to_owned();
+        let stats = lookup_working_tree_stats(&stats_by_file, &compare_ref, true, &fname);
+        staged_grp = staged_grp.child(working_file_row(
+            ui, fname, orig_path, code, conflicted, true, stats,
+        ));
     }
     list = list.child(staged_grp);
 
@@ -1315,28 +1306,19 @@ pub fn render_working_tree_list(ui: Ui, data: &Value, status_files: Vec<Value>) 
                 view().into_element()
             }),
     );
-    if unstaged_items.is_empty() {
-        unstaged_grp = unstaged_grp.child(
-            view()
-                .px_2()
-                .py_1()
-                .child(muted("Working tree clean").text_size(px(11.))),
-        );
-    } else {
-        for sf in unstaged_items {
-            let fname = sf["path"].as_str().unwrap_or("").to_owned();
-            let orig_path = sf["orig_path"].as_str().map(str::to_owned);
-            let conflicted = sf["conflicted"].as_bool().unwrap_or(false);
-            let code = if sf["untracked"].as_bool().unwrap_or(false) {
-                "U".to_owned()
-            } else {
-                sf["worktree_code"].as_str().unwrap_or("M").to_owned()
-            };
-            let stats = lookup_working_tree_stats(&stats_by_file, &compare_ref, false, &fname);
-            unstaged_grp = unstaged_grp.child(working_file_row(
-                ui, fname, orig_path, code, conflicted, false, stats,
-            ));
-        }
+    for sf in unstaged_items {
+        let fname = sf["path"].as_str().unwrap_or("").to_owned();
+        let orig_path = sf["orig_path"].as_str().map(str::to_owned);
+        let conflicted = sf["conflicted"].as_bool().unwrap_or(false);
+        let code = if sf["untracked"].as_bool().unwrap_or(false) {
+            "U".to_owned()
+        } else {
+            sf["worktree_code"].as_str().unwrap_or("M").to_owned()
+        };
+        let stats = lookup_working_tree_stats(&stats_by_file, &compare_ref, false, &fname);
+        unstaged_grp = unstaged_grp.child(working_file_row(
+            ui, fname, orig_path, code, conflicted, false, stats,
+        ));
     }
     list = list.child(unstaged_grp);
     list.into_element()

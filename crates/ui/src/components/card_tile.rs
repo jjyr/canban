@@ -461,20 +461,16 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
             .child(badge(sched.cron.clone()));
         tile = tile.child(meta);
     }
-    // 3. Single-line body excerpt.
+    // 3. Single-line body excerpt (strip raw markdown syntax for clean scannability).
     let excerpt = card
         .body
         .lines()
         .map(str::trim)
         .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .unwrap_or("");
+        .map(strip_markdown_excerpt)
+        .unwrap_or_default();
     if !excerpt.is_empty() {
-        tile = tile.child(
-            muted(excerpt.to_owned())
-                .key("excerpt")
-                .truncate()
-                .min_w(px(0.)),
-        );
+        tile = tile.child(muted(excerpt).key("excerpt").truncate().min_w(px(0.)));
     }
     // 4. Signals & taxonomy row: tags + PR/CI status + local review draft.
     let pr_pill = pr_view
@@ -602,7 +598,27 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
     tile
 }
 
+/// Strip common inline/prefix markdown syntax so single-line card previews read as clean prose.
+#[cfg(not(target_arch = "wasm32"))]
+fn strip_markdown_excerpt(line: &str) -> String {
+    let mut s = line.trim();
+    while let Some(rest) = s
+        .strip_prefix("- [ ] ")
+        .or_else(|| s.strip_prefix("- [x] "))
+        .or_else(|| s.strip_prefix("- [X] "))
+        .or_else(|| s.strip_prefix("- "))
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+        .or_else(|| s.strip_prefix("> "))
+    {
+        s = rest.trim_start();
+    }
+    let cleaned = s.replace('`', "").replace("**", "").replace("__", "");
+    cleaned.trim().to_owned()
+}
+
 /// Clickable tag chip on a Board Card: toggles Board filtering by `#tag` without opening the Card.
+/// Borderless semantic-tinted pill across Light & Dark (flat hierarchy inside bordered cards).
 #[cfg(not(target_arch = "wasm32"))]
 fn tag_pill(ui: Ui, project_id: &str, tag: &str, is_active: bool) -> impl IntoElement {
     let pid = project_id.to_owned();
@@ -627,11 +643,9 @@ fn tag_pill(ui: Ui, project_id: &str, tag: &str, is_active: bool) -> impl IntoEl
                 .overflow_hidden()
                 .flex_row()
                 .items_center()
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .bg(if is_active { SELECTED } else { INSET })
-                .border_1()
-                .border_color(if is_active { ACCENT } else { BORDER })
-                .hover(|s| s.bg(CARD_HOVER).border_color(ACCENT))
+                .hover(|s| s.bg(CARD_HOVER))
                 .focus(|s| s.ring(px(1.)).ring_color(ACCENT))
                 .accessibility_label(move || Some(a11y.clone().into()))
                 .child(
@@ -763,10 +777,8 @@ fn review_draft_pill(ui: Ui, card_id: &str, draft: &canban_types::ReviewDraft) -
                 .flex_row()
                 .items_center()
                 .gap_1()
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .bg(SELECTED)
-                .border_1()
-                .border_color(ACCENT)
                 .hover(|s| s.bg(CARD_HOVER))
                 .focus(|s| s.ring(px(1.)).ring_color(ACCENT))
                 .accessibility_label(move || Some(a11y.clone().into()))

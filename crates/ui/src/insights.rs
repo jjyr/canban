@@ -1807,23 +1807,6 @@ fn mono_val(value: impl Into<String>, size: f32) -> Text {
         .text_color(TEXT)
 }
 
-fn row() -> View {
-    view().flex_row().flex_wrap().items_center().gap_2p5()
-}
-
-fn choice(ui: Ui, title: &'static str, op: &'static str, selected: bool) -> impl IntoElement {
-    compact_action(
-        title,
-        if selected {
-            Variant::Secondary
-        } else {
-            Variant::Quiet
-        },
-        move |_| intent(ui, op),
-    )
-    .accessibility_label(title)
-}
-
 fn palette_color(index: usize) -> AdaptiveColor {
     match index % 6 {
         0 => ACCENT.resolve(),
@@ -3165,18 +3148,18 @@ fn render_agents(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                     .child(mono_val(rows.len().to_string(), 11.5).text_color(MUTED)),
             )
             .child(
-                row()
-                    .child(choice(
-                        ui,
+                segmented()
+                    .child(compact_segment(
                         "Runtime",
-                        "group-profile",
-                        agent_group == AgentGroup::RuntimeConfig,
+                        None,
+                        move || agent_group == AgentGroup::RuntimeConfig,
+                        move |_| intent(ui, "group-profile"),
                     ))
-                    .child(choice(
-                        ui,
+                    .child(compact_segment(
                         "Model",
-                        "group-model",
-                        agent_group == AgentGroup::Model,
+                        None,
+                        move || agent_group == AgentGroup::Model,
+                        move |_| intent(ui, "group-model"),
                     )),
             ),
     );
@@ -3604,18 +3587,18 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
             .gap_2()
             .child(header_left)
             .child(
-                row()
-                    .child(choice(
-                        ui,
+                segmented()
+                    .child(compact_segment(
                         "Model",
-                        "token-group-model",
-                        group == TokenUsageGroup::Model,
+                        None,
+                        move || group == TokenUsageGroup::Model,
+                        move |_| intent(ui, "token-group-model"),
                     ))
-                    .child(choice(
-                        ui,
+                    .child(compact_segment(
                         "Runtime",
-                        "token-group-runtime",
-                        group == TokenUsageGroup::Runtime,
+                        None,
+                        move || group == TokenUsageGroup::Runtime,
+                        move |_| intent(ui, "token-group-runtime"),
                     )),
             ),
     );
@@ -4217,24 +4200,24 @@ fn render_delivery_effort(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
             .gap_2()
             .child(header_left)
             .child(
-                row()
-                    .child(choice(
-                        ui,
+                segmented()
+                    .child(compact_segment(
                         "Project",
-                        "effort-group-project",
-                        group == EffortGroup::Project,
+                        None,
+                        move || group == EffortGroup::Project,
+                        move |_| intent(ui, "effort-group-project"),
                     ))
-                    .child(choice(
-                        ui,
+                    .child(compact_segment(
                         "Model",
-                        "effort-group-model",
-                        group == EffortGroup::Model,
+                        None,
+                        move || group == EffortGroup::Model,
+                        move |_| intent(ui, "effort-group-model"),
                     ))
-                    .child(choice(
-                        ui,
+                    .child(compact_segment(
                         "Runtime",
-                        "effort-group-runtime",
-                        group == EffortGroup::Runtime,
+                        None,
+                        move || group == EffortGroup::Runtime,
+                        move |_| intent(ui, "effort-group-runtime"),
                     )),
             ),
     );

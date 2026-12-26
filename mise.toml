@@ -24,10 +24,11 @@ run = [
 ]
 
 [tasks.lint]
-description = "Run Rust formatting and workspace Clippy checks with warnings denied"
+description = "Run Rust formatting, UI consistency lint, and workspace Clippy checks with warnings denied"
 depends = ["terminal-deps"]
 run = [
   "cargo fmt --all -- --check",
+  "python3 scripts/lint-ui-consistency.py",
   "cargo clippy --workspace --all-targets --locked -- -D warnings",
 ]
 

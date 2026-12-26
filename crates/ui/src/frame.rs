@@ -468,7 +468,18 @@ fn pane_screen(ui: Ui, root_window_size: Signal<(f32, f32)>) -> View {
                     .border_color(canban_ui_kit::tokens::BORDER)
                     .window_drag(true)
                     .pl(move || px(if left { chrome_left_padding() } else { 8. }))
-                    .pr(move || px(if left { chrome_right_padding() } else { 8. }))
+                    .pr(move || {
+                        let at_right_edge = if left {
+                            !ui.panes.open.get() && !ui.files.sidebar_open.get()
+                        } else {
+                            !ui.files.sidebar_open.get()
+                        };
+                        px(if at_right_edge {
+                            chrome_right_padding()
+                        } else {
+                            8.
+                        })
+                    })
                     .children(left.then(|| {
                         #[cfg(target_os = "macos")]
                         let tip = "Toggle sidebar · ⌘\\";
