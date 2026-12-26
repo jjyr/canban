@@ -189,7 +189,7 @@ pub(crate) fn start(ui: Ui, card: Card) {
         if warnings.is_empty() {
             resolve_now(ui, &card.id, card.revision);
         } else {
-            ui.resolve_confirm.set(Some(ResolveConfirm {
+            ui.overlays.resolve_confirm.set(Some(ResolveConfirm {
                 card_id: card.id,
                 revision: card.revision,
                 warnings,
@@ -228,7 +228,7 @@ pub(crate) fn start(ui: Ui, card: Card) {
                 if warnings.is_empty() {
                     resolve_now(ui, &card_id, rev);
                 } else {
-                    ui.resolve_confirm.set(Some(ResolveConfirm {
+                    ui.overlays.resolve_confirm.set(Some(ResolveConfirm {
                         card_id,
                         revision: rev,
                         warnings,
@@ -283,14 +283,14 @@ pub(crate) fn reopen(ui: Ui, card: Card) {
 }
 
 fn dismiss(ui: Ui) {
-    ui.resolve_confirm.set(None);
+    ui.overlays.resolve_confirm.set(None);
 }
 
 pub(crate) fn confirm_dialog(ui: Ui) -> impl IntoElement {
     when(
-        move || ui.resolve_confirm.get().is_some(),
+        move || ui.overlays.resolve_confirm.get().is_some(),
         move || {
-            let Some(p) = ui.resolve_confirm.get_untracked() else {
+            let Some(p) = ui.overlays.resolve_confirm.get_untracked() else {
                 return view().into_element();
             };
             let card = ui

@@ -381,14 +381,14 @@ pub fn bindings(ui: Ui) {
             ..Default::default()
         },
         move |_| {
-            ui.utility_popup.set(String::new());
+            ui.utility_bar.popup.set(String::new());
             ui.show_search(false)
         },
     );
 }
 pub fn overlay(ui: Ui) -> impl IntoElement {
     when(
-        move || ui.quick_open.get(),
+        move || ui.overlays.quick_open.get(),
         move || {
             crate::files::watch_picker(ui);
             let projects =
@@ -398,7 +398,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                 let mut rows = ui
                     .snapshot
                     .with(|snapshot| candidates_with_tags(snapshot, &local_tags));
-                if ui.project_picker.get() {
+                if ui.overlays.project_picker.get() {
                     for row in &mut rows {
                         if let Target::Project(_) = &row.target {
                             row.detail = row
@@ -412,8 +412,8 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                 rows
             });
             let rows = computed(move || {
-                let mut recent = ui.recent_destinations.with(|v| v.clone());
-                if ui.project_picker.get() && ui.search_query.get().trim().is_empty() {
+                let mut recent = ui.caches.recent_destinations.with(|v| v.clone());
+                if ui.overlays.project_picker.get() && ui.search_query.get().trim().is_empty() {
                     for p in projects.get() {
                         let id = format!("project:{}", p.id);
                         if !recent.contains(&id) {
@@ -425,7 +425,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                     &all.get(),
                     &ui.search_query.get(),
                     &recent,
-                    ui.project_picker.get(),
+                    ui.overlays.project_picker.get(),
                 )
             });
             let choices = computed(move || {
@@ -433,14 +433,15 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                     return crate::files::choices(ui);
                 }
                 let raw_query = ui.search_query.get();
-                let command_mode = !ui.project_picker.get() && is_command_query(&raw_query);
+                let command_mode =
+                    !ui.overlays.project_picker.get() && is_command_query(&raw_query);
                 if command_mode {
                     return command_mode_choices(ui, &raw_query);
                 }
                 rows.get()
                     .into_iter()
                     .map(|r| SearchChoice {
-                        attention: if ui.project_picker.get() {
+                        attention: if ui.overlays.project_picker.get() {
                             if let Target::Project(id) = &r.target {
                                 projects.with(|ps| {
                                     ps.iter()
@@ -454,7 +455,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                         } else {
                             0
                         },
-                        selected: ui.project_picker.get()
+                        selected: ui.overlays.project_picker.get()
                             && matches!(&r.target, Target::Project(id) if *id == ui.project.get()),
                         id: r.id,
                         title: r.title,
@@ -475,7 +476,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                 move || {
                     if crate::files::in_picker(ui) {
                         "Open File".into()
-                    } else if ui.project_picker.get() {
+                    } else if ui.overlays.project_picker.get() {
                         "Switch Project".into()
                     } else if is_command_query(&ui.search_query.get()) {
                         "Commands & Shortcuts".into()
@@ -505,19 +506,19 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                         activate(ui, row);
                     } else {
                         ui.notify("This destination is no longer available");
-                        ui.quick_open.set(false);
+                        ui.overlays.quick_open.set(false);
                         ui.restore_active_surface_focus();
                     }
                 },
                 move || {
                     ui.files.leave_picker();
-                    ui.quick_open.set(false);
+                    ui.overlays.quick_open.set(false);
                     ui.restore_active_surface_focus();
                 },
                 move || {
                     if crate::files::in_picker(ui) {
                         "File name or path".into()
-                    } else if ui.project_picker.get() {
+                    } else if ui.overlays.project_picker.get() {
                         "Search projects…".into()
                     } else {
                         "Search projects, bots, tasks, schedules, #tags, worktrees… or type > for commands"
@@ -542,10 +543,10 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                         },
                     ))
                     .child(when(
-                        move || ui.project_picker.get(),
+                        move || ui.overlays.project_picker.get(),
                         move || {
                             action("+ New Project", Variant::Quiet, move |_| {
-                                ui.quick_open.set(false);
+                                ui.overlays.quick_open.set(false);
                                 ui.navigate("new-project");
                             })
                         },
@@ -564,8 +565,8 @@ pub fn switch_project(ui: Ui, id: &str) {
     }
 }
 pub fn activate(ui: Ui, row: Candidate) {
-    ui.quick_open.set(false);
-    ui.recent_destinations.with(|ids| {
+    ui.overlays.quick_open.set(false);
+    ui.caches.recent_destinations.with(|ids| {
         ids.retain(|id| id != &row.id);
         ids.insert(0, row.id.clone());
         ids.truncate(32);

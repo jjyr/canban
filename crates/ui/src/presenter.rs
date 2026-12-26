@@ -237,6 +237,272 @@ pub struct InstalledFonts {
 
 type ExternalUrlOpener = Rc<dyn Fn(String) -> bool>;
 
+/// Window-scoped runtime/host hooks installed by desktop, web, or DST harnesses.
+#[derive(Clone, Copy)]
+pub(crate) struct UiHostHooks {
+    pub(crate) rpc_dispatcher: Stored<Option<WindowRpc>>,
+    pub(crate) external_url_opener: Stored<Option<ExternalUrlOpener>>,
+    pub(crate) local_hostname_override: Stored<Option<Option<String>>>,
+    pub(crate) cached_read_hook: Stored<Option<CachedReadHook>>,
+    pub(crate) snapshot_fetcher: Stored<Option<SnapshotFetcher>>,
+    pub(crate) refresh_needs_recovery: Stored<bool>,
+}
+
+impl UiHostHooks {
+    fn new() -> Self {
+        Self {
+            rpc_dispatcher: stored(None),
+            external_url_opener: stored(None),
+            local_hostname_override: stored(None),
+            cached_read_hook: stored(None),
+            snapshot_fetcher: stored(None),
+            refresh_needs_recovery: stored(false),
+        }
+    }
+}
+
+/// Crate-internal modal, popover, preview, and destructive-action confirmation signals.
+#[derive(Clone, Copy)]
+pub(crate) struct OverlaySignals {
+    pub(crate) quick_open: Signal<bool>,
+    pub(crate) project_picker: Signal<bool>,
+    pub(crate) native_modal: Signal<bool>,
+    pub(crate) open_popovers: Signal<usize>,
+    pub(crate) theme_preview: Signal<Option<String>>,
+    pub(crate) image_preview: Signal<Option<crate::image_preview::ImagePreview>>,
+    /// Card header quick merge awaiting confirmation of a preview warning.
+    pub(crate) quick_merge: Signal<Option<ReviewPreview>>,
+    /// Card resolve action awaiting confirmation when active runs or unmerged branch changes exist.
+    pub(crate) resolve_confirm: Signal<Option<crate::card::ResolveConfirm>>,
+    pub(crate) worktree_modal: Signal<Option<String>>,
+    pub(crate) worktree_promote: Signal<Option<String>>,
+    pub(crate) worktree_remove_confirm: Signal<Option<String>>,
+    pub(crate) project_archive_confirm: Signal<Option<String>>,
+    pub(crate) project_restore_modal:
+        Signal<Option<(String, crate::projects::ArchivedProjectSummary)>>,
+    pub(crate) editing_comment: Signal<Option<String>>,
+    pub(crate) deleting_comment: Signal<Option<String>>,
+}
+
+impl OverlaySignals {
+    fn new() -> Self {
+        Self {
+            quick_open: signal(false),
+            project_picker: signal(false),
+            native_modal: signal(false),
+            open_popovers: signal(0),
+            theme_preview: signal(None),
+            image_preview: signal(None),
+            quick_merge: signal(None),
+            resolve_confirm: signal(None),
+            worktree_modal: signal(None),
+            worktree_promote: signal(None),
+            worktree_remove_confirm: signal(None),
+            project_archive_confirm: signal(None),
+            project_restore_modal: signal(None),
+            editing_comment: signal(None),
+            deleting_comment: signal(None),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn for_pane(self) -> Self {
+        Self {
+            quick_open: signal(false),
+            project_picker: signal(false),
+            quick_merge: signal(None),
+            resolve_confirm: signal(None),
+            editing_comment: signal(None),
+            deleting_comment: signal(None),
+            ..self
+        }
+    }
+
+    fn has_blocking_untracked(self) -> bool {
+        self.quick_open.get_untracked()
+            || self.native_modal.get_untracked()
+            || self.project_picker.get_untracked()
+            || self.open_popovers.get_untracked() > 0
+            || self.quick_merge.get_untracked().is_some()
+            || self.resolve_confirm.get_untracked().is_some()
+            || self.worktree_modal.get_untracked().is_some()
+            || self.worktree_promote.get_untracked().is_some()
+            || self.worktree_remove_confirm.get_untracked().is_some()
+            || self.project_archive_confirm.get_untracked().is_some()
+            || self.project_restore_modal.get_untracked().is_some()
+    }
+
+    fn has_blocking_tracked(self) -> bool {
+        self.quick_open.get()
+            || self.native_modal.get()
+            || self.project_picker.get()
+            || self.open_popovers.get() > 0
+            || self.quick_merge.get().is_some()
+            || self.resolve_confirm.get().is_some()
+            || self.worktree_modal.get().is_some()
+            || self.worktree_promote.get().is_some()
+            || self.worktree_remove_confirm.get().is_some()
+            || self.project_archive_confirm.get().is_some()
+            || self.project_restore_modal.get().is_some()
+    }
+}
+
+/// Window-shared LRU caches for link previews, report bodies, parsed markdown, and recent destinations.
+#[derive(Clone, Copy)]
+pub(crate) struct UiCaches {
+    pub(crate) recent_destinations: Stored<Vec<String>>,
+    pub(crate) link_previews: Stored<crate::cache::LruCache<String, crate::links::CachedPreview>>,
+    pub(crate) report_bodies: Stored<crate::cache::LruCache<(String, String), CachedReportBody>>,
+    pub(crate) report_inflight: Stored<BTreeSet<(String, String)>>,
+    pub(crate) parsed_markdown:
+        Stored<crate::cache::LruCache<String, nsh_base::text_view::Document>>,
+}
+
+impl UiCaches {
+    fn new() -> Self {
+        Self {
+            recent_destinations: stored(Vec::new()),
+            link_previews: stored(crate::cache::LruCache::new(LINK_PREVIEW_CACHE_CAP)),
+            report_bodies: stored(crate::cache::LruCache::new(REPORT_BODY_CACHE_CAP)),
+            report_inflight: stored(BTreeSet::new()),
+            parsed_markdown: stored(crate::cache::LruCache::new(PARSED_MARKDOWN_CACHE_CAP)),
+        }
+    }
+}
+
+/// Window-shared utility bar payload, popup state, search query, and refresh epochs.
+#[derive(Clone, Copy)]
+pub(crate) struct UtilityBarState {
+    pub(crate) data: Signal<Value>,
+    pub(crate) popup: Signal<String>,
+    pub(crate) query: Signal<String>,
+    pub(crate) loading: Signal<bool>,
+    pub(crate) epoch: Signal<u64>,
+    pub(crate) usage_epoch: Signal<u64>,
+}
+
+impl UtilityBarState {
+    fn new() -> Self {
+        Self {
+            data: signal(json!({"preferences":{"theme":"canban"},"awake":false})),
+            popup: signal(String::new()),
+            query: signal(String::new()),
+            loading: signal(false),
+            epoch: signal(0),
+            usage_epoch: signal(0),
+        }
+    }
+}
+
+/// Crate-internal runtime agent catalog synchronization state and queued config operations.
+#[derive(Clone, Copy)]
+pub(crate) struct AgentCatalogSync {
+    pub(crate) loading: Signal<bool>,
+    pub(crate) config_epoch: Signal<u64>,
+    pub(crate) catalog_epoch: Signal<u64>,
+    pub(crate) loading_host: Stored<Option<String>>,
+    pub(crate) requested: Stored<Option<String>>,
+    pub(crate) pending_ops: Stored<Vec<(u64, Value)>>,
+}
+
+impl AgentCatalogSync {
+    fn new() -> Self {
+        Self {
+            loading: signal(false),
+            config_epoch: signal(0),
+            catalog_epoch: signal(0),
+            loading_host: stored(None),
+            requested: stored(None),
+            pending_ops: stored(Vec::new()),
+        }
+    }
+}
+
+/// Overview drawer selection and fold state.
+#[derive(Clone, Copy)]
+pub(crate) struct OverviewState {
+    pub(crate) selection: Signal<String>,
+    pub(crate) closed: Signal<bool>,
+    pub(crate) idle: Signal<bool>,
+}
+
+impl OverviewState {
+    fn new() -> Self {
+        Self {
+            selection: signal(String::new()),
+            closed: signal(false),
+            idle: signal(false),
+        }
+    }
+}
+
+/// Archive browser search/fold state and archived project preview cache.
+#[derive(Clone, Copy)]
+pub(crate) struct ArchiveViewState {
+    pub(crate) query: Signal<String>,
+    pub(crate) folds: Signal<BTreeSet<String>>,
+    pub(crate) projects_reload: Signal<u64>,
+    pub(crate) projects_preview: Signal<Option<Vec<crate::projects::ArchivedProjectSummary>>>,
+}
+
+impl ArchiveViewState {
+    fn new() -> Self {
+        Self {
+            query: signal(String::new()),
+            folds: signal(BTreeSet::new()),
+            projects_reload: signal(0),
+            projects_preview: signal(None),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn for_pane(self) -> Self {
+        Self {
+            query: signal(String::new()),
+            folds: signal(BTreeSet::new()),
+            ..self
+        }
+    }
+}
+
+/// Diagnostics panel payload, active log source, and loading flag.
+#[derive(Clone, Copy)]
+pub(crate) struct DiagnosticsUiState {
+    pub(crate) data: Signal<Value>,
+    pub(crate) log_source: Signal<String>,
+    pub(crate) loading: Signal<bool>,
+}
+
+impl DiagnosticsUiState {
+    fn new() -> Self {
+        Self {
+            data: signal(Value::Null),
+            log_source: signal("server".into()),
+            loading: signal(false),
+        }
+    }
+}
+
+/// Multi-host reconnect epochs, paired devices preview, and sync queue preview.
+#[derive(Clone, Copy)]
+pub(crate) struct HostPreviewState {
+    /// Per-remote-host reconnect epoch bumped whenever a remote host transitions back
+    /// to `Connected` or reports a new `reconnect_count`.
+    pub(crate) connect_epochs: Signal<BTreeMap<String, u64>>,
+    pub(crate) paired_devices: Signal<Option<PairedDevicesPreview>>,
+    pub(crate) sync: Signal<Vec<SyncItemView>>,
+}
+
+impl HostPreviewState {
+    fn new() -> Self {
+        Self {
+            connect_epochs: signal(BTreeMap::new()),
+            paired_devices: signal(None),
+            sync: signal(Vec::new()),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct Ui {
     /// Commands outlive transient buttons/lists, but end with the window.
@@ -247,16 +513,11 @@ pub struct Ui {
     pub(crate) pane_side: crate::panes::Side,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) files: crate::files::State,
-    pub(crate) rpc_dispatcher: Stored<Option<WindowRpc>>,
-    pub(crate) external_url_opener: Stored<Option<ExternalUrlOpener>>,
-    pub(crate) local_hostname_override: Stored<Option<Option<String>>>,
+    pub(crate) host_hooks: UiHostHooks,
     pub(crate) backend: Stored<Option<Arc<dyn crate::backend::UiBackend>>>,
-    pub(crate) cached_read_hook: Stored<Option<CachedReadHook>>,
-    pub(crate) snapshot_fetcher: Stored<Option<SnapshotFetcher>>,
     pub mobile_shell: Stored<bool>,
     pub reconnect_epoch: Signal<u64>,
     pub operation_error_transient: Signal<bool>,
-    pub(crate) refresh_needs_recovery: Stored<bool>,
     pub github: crate::github::Browser,
     pub chats: crate::chats::State,
     #[cfg(not(target_arch = "wasm32"))]
@@ -279,20 +540,12 @@ pub struct Ui {
     pub update_busy: Signal<bool>,
     pub task_submit: Signal<u64>,
     pub editor_focus: Signal<u64>,
-    pub utility: Signal<Value>,
-    pub utility_popup: Signal<String>,
+    pub(crate) utility_bar: UtilityBarState,
     #[cfg(not(target_arch = "wasm32"))]
     pub agent_popover: crate::components::agent_popover::AgentPopoverState,
-    pub native_modal: Signal<bool>,
-    pub open_popovers: Signal<usize>,
-    pub utility_query: Signal<String>,
-    pub theme_preview: Signal<Option<String>>,
-    pub image_preview: Signal<Option<crate::image_preview::ImagePreview>>,
-    pub utility_loading: Signal<bool>,
-    pub utility_epoch: Signal<u64>,
+    pub(crate) overlays: OverlaySignals,
     pub usage: Signal<Value>,
     pub usage_loading: Signal<bool>,
-    pub usage_epoch: Signal<u64>,
     pub terminal_selection: Signal<String>,
     pub terminal_tabs: Signal<Vec<String>>,
     pub terminal_focus: Signal<u64>,
@@ -311,15 +564,9 @@ pub struct Ui {
     pub terminal_card_context: Signal<String>,
     pub terminal_sidebar: Signal<bool>,
     pub terminal_width: Signal<f32>,
-    pub quick_open: Signal<bool>,
-    pub project_picker: Signal<bool>,
     pub search_query: Signal<String>,
     pub local_tags: Signal<BTreeSet<String>>,
-    pub recent_destinations: Stored<Vec<String>>,
-    pub link_previews: Stored<crate::cache::LruCache<String, crate::links::CachedPreview>>,
-    pub report_bodies: Stored<crate::cache::LruCache<(String, String), CachedReportBody>>,
-    pub report_inflight: Stored<BTreeSet<(String, String)>>,
-    pub parsed_markdown: Stored<crate::cache::LruCache<String, nsh_base::text_view::Document>>,
+    pub(crate) caches: UiCaches,
     pub snapshot: Signal<Snapshot>,
     pub snapshot_ready: Signal<bool>,
     pub index: Memo<Rc<crate::index::SnapshotIndex>>,
@@ -342,27 +589,17 @@ pub struct Ui {
     pub default_agent: Signal<String>,
     pub onboarded: Signal<bool>,
     pub agent_catalog: Signal<Value>,
-    pub agent_catalog_loading: Signal<bool>,
-    pub agent_config_epoch: Signal<u64>,
-    pub agent_catalog_epoch: Signal<u64>,
-    pub(crate) agent_catalog_loading_host: Stored<Option<String>>,
-    pub(crate) agent_catalog_requested: Stored<Option<String>>,
-    pub(crate) pending_catalog_ops: Stored<Vec<(u64, Value)>>,
+    pub(crate) catalog_sync: AgentCatalogSync,
     pub max_agents: Signal<usize>,
     pub idle_minutes: Signal<u64>,
     pub terminal_env_mode: Signal<HostTerminalEnvMode>,
-    pub overview_selection: Signal<String>,
-    pub overview_closed: Signal<bool>,
-    pub overview_idle: Signal<bool>,
+    pub(crate) overview: OverviewState,
     pub terminal_recent: Stored<BTreeMap<String, String>>,
     pub card_event: Signal<Option<u64>>,
-    pub editing_comment: Signal<Option<String>>,
-    pub deleting_comment: Signal<Option<String>>,
     pub project: Signal<String>,
     pub(crate) pending_remote_project:
         Stored<Option<crate::projects::selection::PendingRemoteRestore>>,
-    pub archive_query: Signal<String>,
-    pub archive_folds: Signal<BTreeSet<String>>,
+    pub(crate) archive: ArchiveViewState,
     pub card: Signal<String>,
     /// Read-only identity of a mounted Card, retained during its exit animation.
     pub card_view: Option<Signal<String>>,
@@ -401,10 +638,6 @@ pub struct Ui {
     pub output_request: Signal<u64>,
     pub review: Signal<Option<ReviewPreview>>,
     pub review_request: Signal<u64>,
-    /// Card header quick merge awaiting confirmation of a preview warning.
-    pub quick_merge: Signal<Option<ReviewPreview>>,
-    /// Card resolve action awaiting confirmation when active runs or unmerged branch changes exist.
-    pub resolve_confirm: Signal<Option<crate::card::ResolveConfirm>>,
     pub drafts: Stored<BTreeMap<String, Draft>>,
     pub scrolls: Stored<BTreeMap<String, Point<Points>>>,
     pub window_size: Signal<(f32, f32)>,
@@ -414,19 +647,8 @@ pub struct Ui {
     pub board_width: Signal<f32>,
     pub card_terminal_width: Signal<f32>,
     pub card_terminal_focused: Signal<bool>,
-    pub worktree_modal: Signal<Option<String>>,
-    pub worktree_promote: Signal<Option<String>>,
-    pub worktree_remove_confirm: Signal<Option<String>>,
-    pub project_archive_confirm: Signal<Option<String>>,
-    pub project_restore_modal: Signal<Option<(String, crate::projects::ArchivedProjectSummary)>>,
-    pub archived_projects_reload: Signal<u64>,
-    pub archived_projects_preview: Signal<Option<Vec<crate::projects::ArchivedProjectSummary>>>,
     pub hosts: Signal<Vec<HostSummary>>,
-    /// Per-remote-host reconnect epoch bumped whenever a remote host transitions back
-    /// to `Connected` or reports a new `reconnect_count`.
-    pub host_connect_epochs: Signal<BTreeMap<String, u64>>,
-    pub paired_devices_preview: Signal<Option<PairedDevicesPreview>>,
-    pub sync_preview: Signal<Vec<SyncItemView>>,
+    pub(crate) host_previews: HostPreviewState,
     pub settings_host: Signal<String>,
     pub new_project_host: Signal<Option<String>>,
     pub new_project_return_page: Signal<Option<String>>,
@@ -435,10 +657,8 @@ pub struct Ui {
     #[cfg(not(feature = "native-client"))]
     pub installed_fonts: Signal<Option<InstalledFonts>>,
     pub installed_fonts_loading: Signal<bool>,
-    pub diagnostics: Signal<Value>,
+    pub(crate) diagnostics_ui: DiagnosticsUiState,
     pub diagnostics_logs: Signal<Value>,
-    pub diagnostics_log_source: Signal<String>,
-    pub diagnostics_loading: Signal<bool>,
     pub discovery: Signal<DiscoveryCatalog>,
     pub discovery_loading: Signal<bool>,
 }
@@ -859,10 +1079,10 @@ impl Ui {
             return;
         }
         batch(move || {
-            self.utility_popup.set(String::new());
+            self.utility_bar.popup.set(String::new());
             #[cfg(not(target_arch = "wasm32"))]
             self.agent_popover.close();
-            self.quick_open.set(false);
+            self.overlays.quick_open.set(false);
             self.new_draft.set(format!("new-card:{}", id()));
             self.card_target.set(self.project.get_untracked());
             self.navigate("new-card");
@@ -937,33 +1157,23 @@ impl Ui {
     }
     pub fn set_popover_open(self, open: bool) {
         untracked(|| {
-            if let Some(cur) = self.open_popovers.try_get() {
+            if let Some(cur) = self.overlays.open_popovers.try_get() {
                 let next = if open {
                     cur.saturating_add(1)
                 } else {
                     cur.saturating_sub(1)
                 };
-                let _ = self.open_popovers.try_set(next);
+                let _ = self.overlays.open_popovers.try_set(next);
             }
         });
     }
     pub fn has_blocking_overlay(self) -> bool {
-        let base = self.quick_open.get_untracked()
-            || !self.utility_popup.get_untracked().is_empty()
-            || self.native_modal.get_untracked()
-            || self.project_picker.get_untracked()
+        let base = self.overlays.has_blocking_untracked()
+            || !self.utility_bar.popup.get_untracked().is_empty()
             || self.chats.acp_picker_open.get_untracked()
             || self.review_state.repository_picker.get_untracked()
-            || self.open_popovers.get_untracked() > 0
-            || self.quick_merge.get_untracked().is_some()
-            || self.resolve_confirm.get_untracked().is_some()
             || self.terminal_rename.get_untracked().is_some()
             || self.terminal_close_confirm.get_untracked().is_some()
-            || self.worktree_modal.get_untracked().is_some()
-            || self.worktree_promote.get_untracked().is_some()
-            || self.worktree_remove_confirm.get_untracked().is_some()
-            || self.project_archive_confirm.get_untracked().is_some()
-            || self.project_restore_modal.get_untracked().is_some()
             || self.review_state.discard_confirm.get_untracked().is_some();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -980,22 +1190,12 @@ impl Ui {
         }
     }
     pub fn has_blocking_overlay_tracked(self) -> bool {
-        let base = self.quick_open.get()
-            || !self.utility_popup.get().is_empty()
-            || self.native_modal.get()
-            || self.project_picker.get()
+        let base = self.overlays.has_blocking_tracked()
+            || !self.utility_bar.popup.get().is_empty()
             || self.chats.acp_picker_open.get()
             || self.review_state.repository_picker.get()
-            || self.open_popovers.get() > 0
-            || self.quick_merge.get().is_some()
-            || self.resolve_confirm.get().is_some()
             || self.terminal_rename.get().is_some()
             || self.terminal_close_confirm.get().is_some()
-            || self.worktree_modal.get().is_some()
-            || self.worktree_promote.get().is_some()
-            || self.worktree_remove_confirm.get().is_some()
-            || self.project_archive_confirm.get().is_some()
-            || self.project_restore_modal.get().is_some()
             || self.review_state.discard_confirm.get().is_some();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1013,8 +1213,8 @@ impl Ui {
     }
     pub fn close_card(self) {
         batch(move || {
-            self.editing_comment.set(None);
-            self.deleting_comment.set(None);
+            self.overlays.editing_comment.set(None);
+            self.overlays.deleting_comment.set(None);
             self.card_tab.set(String::new());
             self.card_terminal_focused.set(false);
             self.card.set(String::new());
@@ -1046,21 +1246,29 @@ impl Ui {
 
     /// Use a window-scoped local hostname override for deterministic simulation testing.
     pub fn set_local_hostname_override(self, hostname: Option<String>) {
-        self.local_hostname_override.replace(Some(hostname));
+        self.host_hooks
+            .local_hostname_override
+            .replace(Some(hostname));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn local_hostname_override(self) -> Option<Option<String>> {
-        self.local_hostname_override.with(|host| host.clone())
+        self.host_hooks
+            .local_hostname_override
+            .with(|host| host.clone())
     }
 
     /// Use a window-scoped external URL opener for deterministic simulation testing.
     pub fn set_external_url_opener(self, opener: impl Fn(String) -> bool + 'static) {
-        self.external_url_opener.replace(Some(Rc::new(opener)));
+        self.host_hooks
+            .external_url_opener
+            .replace(Some(Rc::new(opener)));
     }
 
     pub(crate) fn has_external_url_opener(self) -> bool {
-        self.external_url_opener.with(|opener| opener.is_some())
+        self.host_hooks
+            .external_url_opener
+            .with(|opener| opener.is_some())
     }
 
     /// Opens a validated `http://` or `https://` URL in the browser.
@@ -1077,7 +1285,10 @@ impl Ui {
             return;
         }
         let target: String = parsed.into();
-        let custom = self.external_url_opener.with(|opener| opener.clone());
+        let custom = self
+            .host_hooks
+            .external_url_opener
+            .with(|opener| opener.clone());
         self.spawn(async move {
             let opened = if let Some(opener) = custom {
                 opener(target)
@@ -1135,7 +1346,7 @@ impl Ui {
     {
         let dispatcher: RpcDispatcher =
             Rc::new(move |method, params, project| Box::pin(dispatch(method, params, project)));
-        self.rpc_dispatcher.replace(Some(WindowRpc {
+        self.host_hooks.rpc_dispatcher.replace(Some(WindowRpc {
             ids,
             dispatch: dispatcher,
         }));
@@ -1144,7 +1355,8 @@ impl Ui {
     /// Generate a client-side entity ID using the injected deterministic [`IdGen`] when a
     /// window-scoped RPC dispatcher is installed (DST), falling back to [`canban_types::id`].
     pub fn next_id(self) -> String {
-        self.rpc_dispatcher
+        self.host_hooks
+            .rpc_dispatcher
             .try_with(|slot| slot.as_ref().map(|w| w.ids.next_id()))
             .flatten()
             .unwrap_or_else(canban_types::id)
@@ -1170,7 +1382,9 @@ impl Ui {
     where
         F: Fn(&str, &Value, Option<&str>) -> Option<Value> + 'static,
     {
-        self.cached_read_hook.replace(Some(Rc::new(hook)));
+        self.host_hooks
+            .cached_read_hook
+            .replace(Some(Rc::new(hook)));
     }
 
     /// Synchronously read a cached RPC response via the `Ui`-scoped cache hook or active [`UiBackend`].
@@ -1178,6 +1392,7 @@ impl Ui {
         let project = self.project.try_get().unwrap_or_default();
         let active_project = (!project.is_empty()).then_some(project.as_str());
         if let Some(hook) = self
+            .host_hooks
             .cached_read_hook
             .try_with(|slot| slot.clone())
             .flatten()
@@ -1284,7 +1499,7 @@ impl Ui {
         params: Value,
         active_project_id: Option<&str>,
     ) -> anyhow::Result<Value> {
-        let dispatcher = self.rpc_dispatcher.with(|rpc| rpc.clone());
+        let dispatcher = self.host_hooks.rpc_dispatcher.with(|rpc| rpc.clone());
         if let Some(rpc) = dispatcher {
             let project = active_project_id
                 .map(str::to_owned)
@@ -1315,19 +1530,19 @@ impl Ui {
         Fut: Future<Output = anyhow::Result<Option<Snapshot>>> + 'static,
     {
         let fetcher: SnapshotFetcher = Rc::new(move || Box::pin(fetch()));
-        self.snapshot_fetcher.replace(Some(fetcher));
+        self.host_hooks.snapshot_fetcher.replace(Some(fetcher));
     }
 
     pub(crate) fn has_rpc_dispatcher(self) -> bool {
-        self.rpc_dispatcher.with(|rpc| rpc.is_some()) || self.is_backend_connected()
+        self.host_hooks.rpc_dispatcher.with(|rpc| rpc.is_some()) || self.is_backend_connected()
     }
 
     pub(crate) fn has_snapshot_fetcher(self) -> bool {
-        self.snapshot_fetcher.with(|f| f.is_some())
+        self.host_hooks.snapshot_fetcher.with(|f| f.is_some())
     }
 
     pub(crate) async fn fetch_merged_snapshot_if_changed(self) -> anyhow::Result<Option<Snapshot>> {
-        let fetcher = self.snapshot_fetcher.with(|f| f.clone());
+        let fetcher = self.host_hooks.snapshot_fetcher.with(|f| f.clone());
         if let Some(fetch) = fetcher {
             fetch().await
         } else {
@@ -1336,7 +1551,8 @@ impl Ui {
     }
 
     pub(crate) fn next_request_key(self) -> String {
-        self.rpc_dispatcher
+        self.host_hooks
+            .rpc_dispatcher
             .with(|rpc| rpc.as_ref().map_or_else(id, |rpc| rpc.ids.next_id()))
     }
 
@@ -1346,7 +1562,7 @@ impl Ui {
         params: Value,
         project: String,
     ) -> anyhow::Result<Value> {
-        let dispatcher = self.rpc_dispatcher.with(|rpc| rpc.clone());
+        let dispatcher = self.host_hooks.rpc_dispatcher.with(|rpc| rpc.clone());
         if let Some(rpc) = dispatcher {
             (rpc.dispatch)(method, crate::with_ui_projection(method, params), project).await
         } else {
@@ -1359,7 +1575,7 @@ impl Ui {
         method: &'static str,
         params: Value,
     ) -> anyhow::Result<Value> {
-        let dispatcher = self.rpc_dispatcher.with(|rpc| rpc.clone());
+        let dispatcher = self.host_hooks.rpc_dispatcher.with(|rpc| rpc.clone());
         if let Some(rpc) = dispatcher {
             (rpc.dispatch)(
                 method,
@@ -1433,7 +1649,6 @@ impl Ui {
         });
         let github_account = computed(move || snapshot.with(|s| s.github.clone()));
         let bots = computed(move || snapshot.with(|s| s.bots.clone()));
-        let utility = signal(json!({"preferences":{"theme":"canban"},"awake":false}));
         let utility_clock = signal(initial_now / 1000);
         Self {
             owner: Owner::current(),
@@ -1443,16 +1658,11 @@ impl Ui {
             pane_side: crate::panes::Side::Left,
             #[cfg(not(target_arch = "wasm32"))]
             files: crate::files::State::new(),
-            rpc_dispatcher: stored(None),
-            external_url_opener: stored(None),
-            local_hostname_override: stored(None),
+            host_hooks: UiHostHooks::new(),
             backend: stored(None),
-            cached_read_hook: stored(None),
-            snapshot_fetcher: stored(None),
             mobile_shell: stored(false),
             reconnect_epoch: signal(0),
             operation_error_transient: signal(false),
-            refresh_needs_recovery: stored(false),
             github: crate::github::Browser::new(),
             chats: crate::chats::State::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -1474,20 +1684,12 @@ impl Ui {
             update_busy: signal(false),
             task_submit: signal(0),
             editor_focus: signal(0),
-            utility,
-            utility_popup: signal(String::new()),
+            utility_bar: UtilityBarState::new(),
             #[cfg(not(target_arch = "wasm32"))]
             agent_popover: crate::components::agent_popover::AgentPopoverState::new(),
-            native_modal: signal(false),
-            open_popovers: signal(0),
-            utility_query: signal(String::new()),
-            theme_preview: signal(None),
-            image_preview: signal(None),
-            utility_loading: signal(false),
-            utility_epoch: signal(0),
+            overlays: OverlaySignals::new(),
             usage: signal(json!({"readings":[]})),
             usage_loading: signal(false),
-            usage_epoch: signal(0),
             terminal_selection: signal(String::new()),
             terminal_tabs: signal(Vec::new()),
             terminal_focus: signal(0),
@@ -1524,30 +1726,20 @@ impl Ui {
             notification_delivery: stored(Default::default()),
             notification_resync: stored(true),
             pending_remote_project: stored(None),
-            quick_open: signal(false),
-            project_picker: signal(false),
             search_query: signal(String::new()),
             local_tags,
-            recent_destinations: stored(Vec::new()),
-            link_previews: stored(crate::cache::LruCache::new(LINK_PREVIEW_CACHE_CAP)),
-            report_bodies: stored(crate::cache::LruCache::new(REPORT_BODY_CACHE_CAP)),
-            report_inflight: stored(BTreeSet::new()),
-            parsed_markdown: stored(crate::cache::LruCache::new(PARSED_MARKDOWN_CACHE_CAP)),
+            caches: UiCaches::new(),
             idle_minutes: signal(
                 crate::backend::config_for_host("local")
                     .scheduler
                     .idle_minutes,
             ),
-            overview_selection: signal(String::new()),
-            overview_closed: signal(false),
-            overview_idle: signal(false),
+            overview: OverviewState::new(),
             terminal_recent: stored(BTreeMap::new()),
             #[cfg(not(target_arch = "wasm32"))]
             dwell: stored(Default::default()),
             activity_flush_seq: signal(0),
             card_event: signal(None),
-            editing_comment: signal(None),
-            deleting_comment: signal(None),
             max_agents: signal(
                 crate::backend::config_for_host("local")
                     .scheduler
@@ -1562,15 +1754,9 @@ impl Ui {
             default_agent: signal(crate::backend::config_for_host("local").default_agent),
             onboarded: signal(crate::backend::config_for_host("local").onboarded),
             agent_catalog: signal(Value::Null),
-            agent_catalog_loading: signal(false),
-            agent_config_epoch: signal(0),
-            agent_catalog_epoch: signal(0),
-            agent_catalog_loading_host: stored(None),
-            agent_catalog_requested: stored(None),
-            pending_catalog_ops: stored(Vec::new()),
+            catalog_sync: AgentCatalogSync::new(),
             project,
-            archive_query: signal(String::new()),
-            archive_folds: signal(BTreeSet::new()),
+            archive: ArchiveViewState::new(),
             card,
             card_view: None,
             request: signal(String::new()),
@@ -1602,8 +1788,6 @@ impl Ui {
             output_request: signal(0),
             review: signal(None),
             review_request: signal(0),
-            quick_merge: signal(None),
-            resolve_confirm: signal(None),
             drafts: stored(crate::drafts::persistence::initial()),
             scrolls: stored(BTreeMap::new()),
             window_size: signal((0.0, 0.0)),
@@ -1613,17 +1797,8 @@ impl Ui {
             board_width: signal(700.0),
             card_terminal_width: signal(520.0),
             card_terminal_focused: signal(false),
-            worktree_modal: signal(None),
-            worktree_promote: signal(None),
-            worktree_remove_confirm: signal(None),
-            project_archive_confirm: signal(None),
-            project_restore_modal: signal(None),
-            archived_projects_reload: signal(0),
-            archived_projects_preview: signal(None),
             hosts: signal(crate::host_summaries()),
-            host_connect_epochs: signal(BTreeMap::new()),
-            paired_devices_preview: signal(None),
-            sync_preview: signal(Vec::new()),
+            host_previews: HostPreviewState::new(),
             settings_host: signal("local".into()),
             new_project_host: signal(None),
             new_project_return_page: signal(None),
@@ -1638,10 +1813,8 @@ impl Ui {
                 }
             },
             installed_fonts_loading: signal(false),
-            diagnostics: signal(Value::Null),
+            diagnostics_ui: DiagnosticsUiState::new(),
             diagnostics_logs: signal(Value::Null),
-            diagnostics_log_source: signal("server".into()),
-            diagnostics_loading: signal(false),
             discovery: signal(DiscoveryCatalog::default()),
             discovery_loading: signal(false),
         }
@@ -1691,14 +1864,10 @@ impl Ui {
             card_standalone: signal(false),
             card_tab: signal(String::new()),
             card_event: signal(None),
-            editing_comment: signal(None),
-            deleting_comment: signal(None),
             request: signal(String::new()),
-            quick_open: signal(false),
-            project_picker: signal(false),
+            overlays: self.overlays.for_pane(),
             search_query: signal(String::new()),
-            archive_query: signal(String::new()),
-            archive_folds: signal(BTreeSet::new()),
+            archive: self.archive.for_pane(),
             settings_section: signal(String::new()),
             settings_host: signal("local".into()),
             new_project_host: signal(None),
@@ -1708,8 +1877,6 @@ impl Ui {
             output_request: signal(0),
             review: signal(None),
             review_request: signal(0),
-            quick_merge: signal(None),
-            resolve_confirm: signal(None),
             scrolls: stored(BTreeMap::new()),
             window_size: signal((0., 0.)),
             narrow: signal(false),
@@ -1759,10 +1926,10 @@ impl Ui {
         if prev == summaries {
             return;
         }
-        let mut next_epochs = self.host_connect_epochs.get_untracked();
+        let mut next_epochs = self.host_previews.connect_epochs.get_untracked();
         let to_bump = apply_host_summaries(&prev, &summaries, &mut next_epochs);
         if !to_bump.is_empty() {
-            self.host_connect_epochs.set(next_epochs);
+            self.host_previews.connect_epochs.set(next_epochs);
             #[cfg(feature = "native-client")]
             for hid in to_bump {
                 canban_terminal::evict_idle_host_sessions(&hid);
@@ -1802,12 +1969,12 @@ impl Ui {
         batch(move || {
             #[cfg(not(target_arch = "wasm32"))]
             self.files.leave_picker();
-            self.utility_popup.set(String::new());
+            self.utility_bar.popup.set(String::new());
             #[cfg(not(target_arch = "wasm32"))]
             self.agent_popover.close();
             self.search_query.set(String::new());
-            self.project_picker.set(projects);
-            self.quick_open.set(true);
+            self.overlays.project_picker.set(projects);
+            self.overlays.quick_open.set(true);
         });
     }
     pub fn open_tag_search(self, raw_tag: &str) {
@@ -1815,17 +1982,17 @@ impl Ui {
             return;
         };
         batch(move || {
-            self.utility_popup.set(String::new());
+            self.utility_bar.popup.set(String::new());
             #[cfg(not(target_arch = "wasm32"))]
             self.agent_popover.close();
-            self.project_picker.set(false);
+            self.overlays.project_picker.set(false);
             self.search_query.set(format!("#{tag}"));
-            self.quick_open.set(true);
+            self.overlays.quick_open.set(true);
         });
     }
     pub fn select_project(self, id: String) {
         let previous = self.project.get_untracked();
-        self.recent_destinations.with(|ids| {
+        self.caches.recent_destinations.with(|ids| {
             for project in [previous, id.clone()] {
                 if !project.is_empty() {
                     let key = format!("project:{project}");
@@ -1863,13 +2030,15 @@ impl Ui {
     pub fn parse_markdown_cached(self, source: &str) -> nsh_base::text_view::Document {
         if source.len() <= MAX_CACHED_MARKDOWN_BYTES {
             if let Some(doc) = self
+                .caches
                 .parsed_markdown
                 .with(|cache| cache.get(source).cloned())
             {
                 return doc;
             }
             let doc = nsh_base::text_view::Parser::new().markdown(source);
-            self.parsed_markdown
+            self.caches
+                .parsed_markdown
                 .with(|cache| cache.insert(source.to_owned(), doc.clone()));
             return doc;
         }
@@ -1877,7 +2046,7 @@ impl Ui {
     }
     pub fn cached_report_body(self, card_id: &str, path: &str, min_version: u64) -> Option<String> {
         let key = (card_id.to_owned(), path.to_owned());
-        self.report_bodies.with(|cache| {
+        self.caches.report_bodies.with(|cache| {
             cache
                 .get(&key)
                 .filter(|entry| entry.version >= min_version)
@@ -1885,7 +2054,8 @@ impl Ui {
         })
     }
     pub fn store_report_body(self, card_id: String, path: String, version: u64, body: String) {
-        self.report_bodies
+        self.caches
+            .report_bodies
             .with(|cache| cache.insert((card_id, path), CachedReportBody { version, body }));
     }
     pub fn prefetch_active_reports(self) {
@@ -1925,12 +2095,16 @@ impl Ui {
                         continue;
                     }
                     let already_cached = self
+                        .caches
                         .report_bodies
                         .with(|cache| cache.peek(&key).is_some_and(|entry| entry.version >= ver));
                     if already_cached {
                         continue;
                     }
-                    let newly_inflight = self.report_inflight.with(|set| set.insert(key.clone()));
+                    let newly_inflight = self
+                        .caches
+                        .report_inflight
+                        .with(|set| set.insert(key.clone()));
                     if newly_inflight {
                         selected.push((key.0, key.1, ver));
                     }
@@ -1954,7 +2128,7 @@ impl Ui {
             }
             if true {
                 for (cid, path, ver, body) in items {
-                    self.report_inflight.with(|set| {
+                    self.caches.report_inflight.with(|set| {
                         set.remove(&(cid.clone(), path.clone()));
                     });
                     if let Some(text) = body {
@@ -1988,8 +2162,8 @@ impl Ui {
             #[cfg(not(target_arch = "wasm32"))]
             self.agent_popover.close();
             if self.card.get_untracked() != id {
-                self.editing_comment.set(None);
-                self.deleting_comment.set(None);
+                self.overlays.editing_comment.set(None);
+                self.overlays.deleting_comment.set(None);
             }
             self.request.set(String::new());
             self.card_event.set(None);
@@ -2645,6 +2819,7 @@ fn on_refresh_recovered(ui: Ui) {
                 .is_some_and(|msg| is_transient_connectivity_error(&msg))
     });
     let needs_recovery = ui
+        .host_hooks
         .refresh_needs_recovery
         .try_with(|slot| std::mem::replace(slot, false))
         .unwrap_or(false);
@@ -2838,7 +3013,7 @@ pub fn refresh(ui: Ui) {
             Ok(Err(e)) => {
                 let msg = format!("Could not refresh: {e:#}");
                 if is_transient_connectivity_error(&msg) {
-                    let _ = ui.refresh_needs_recovery.try_with(|slot| *slot = true);
+                    let _ = ui.host_hooks.refresh_needs_recovery.try_with(|slot| *slot = true);
                 } else {
                     ui.set_operation_error(msg);
                 }
@@ -2846,7 +3021,7 @@ pub fn refresh(ui: Ui) {
             Err(e) => {
                 let msg = format!("Refresh worker: {e}");
                 if is_transient_connectivity_error(&msg) {
-                    let _ = ui.refresh_needs_recovery.try_with(|slot| *slot = true);
+                    let _ = ui.host_hooks.refresh_needs_recovery.try_with(|slot| *slot = true);
                 } else {
                     ui.set_operation_error(msg);
                 }
@@ -2902,7 +3077,10 @@ pub fn refresh_runtime(ui: Ui) {
             Ok(Err(e)) => {
                 let msg = format!("{e:#}");
                 if is_transient_connectivity_error(&msg) {
-                    let _ = ui.refresh_needs_recovery.try_with(|slot| *slot = true);
+                    let _ = ui
+                        .host_hooks
+                        .refresh_needs_recovery
+                        .try_with(|slot| *slot = true);
                 } else {
                     ui.refresh_pending.set(RefreshPending::Full);
                 }
@@ -2910,7 +3088,10 @@ pub fn refresh_runtime(ui: Ui) {
             Err(e) => {
                 let msg = format!("Runtime refresh worker: {e}");
                 if is_transient_connectivity_error(&msg) {
-                    let _ = ui.refresh_needs_recovery.try_with(|slot| *slot = true);
+                    let _ = ui
+                        .host_hooks
+                        .refresh_needs_recovery
+                        .try_with(|slot| *slot = true);
                 } else {
                     ui.set_operation_error(msg);
                 }
@@ -3074,7 +3255,7 @@ fn dispatch_complete_inner(
     ui.pending.set(true);
     ui.clear_operation_error();
     ui.status.set(format!("{method}…"));
-    let rpc_dispatcher = ui.rpc_dispatcher.with(|rpc| rpc.clone());
+    let rpc_dispatcher = ui.host_hooks.rpc_dispatcher.with(|rpc| rpc.clone());
     if params.get("request_key").is_none() {
         params["request_key"] = json!(
             rpc_dispatcher
@@ -3213,7 +3394,7 @@ fn dispatch_complete_inner(
                 fetch_write_epoch,
             ))) => {
                 if refresh_transient {
-                    let _ = ui.refresh_needs_recovery.try_with(|slot| *slot = true);
+                    let _ = ui.host_hooks.refresh_needs_recovery.try_with(|slot| *slot = true);
                 }
                 let stale = ui.snapshot_epoch.get_untracked() != epoch;
                 if stale {
@@ -3265,8 +3446,8 @@ fn dispatch_complete_inner(
                                 }
                             }
                             "utilities.configure" | "utilities.awake" => {
-                                ui.utility_epoch.update(|n| *n += 1);
-                                ui.utility.set(value.clone());
+                                ui.utility_bar.epoch.update(|n| *n += 1);
+                                ui.utility_bar.data.set(value.clone());
                             }
                             _ => {}
                         }
@@ -3466,14 +3647,14 @@ fn dispatch_complete_inner(
                         }
                     }
                     "project.archive" => {
-                        ui.archived_projects_reload.update(|n| *n += 1);
+                        ui.archive.projects_reload.update(|n| *n += 1);
                         if let Some(id) = value["project_id"].as_str() {
                             crate::projects::after_archive(ui, id);
                         }
                     }
                     "project.restore" => {
-                        ui.archived_projects_reload.update(|n| *n += 1);
-                        ui.project_restore_modal.set(None);
+                        ui.archive.projects_reload.update(|n| *n += 1);
+                        ui.overlays.project_restore_modal.set(None);
                     }
                     "project.delete" => {
                         if let Some(id) = value["project_id"].as_str() {

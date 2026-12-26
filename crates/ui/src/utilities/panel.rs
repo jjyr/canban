@@ -2,19 +2,19 @@ use super::*;
 use nsh_core::keymap::When;
 pub fn overlay(ui: Ui) -> impl IntoElement {
     when(
-        move || !ui.utility_popup.get().is_empty(),
+        move || !ui.utility_bar.popup.get().is_empty(),
         move || {
             dynamic(move || {
-                let popup = ui.utility_popup.get();
+                let popup = ui.utility_bar.popup.get();
                 if popup == "card-project" || popup == "terminal-font" {
                     if popup == "terminal-font" {
                         ensure_fonts_loaded(ui);
                         let show_all = signal(false);
                         let choices = computed(move || {
-                            let query = ui.utility_query.get().to_lowercase();
+                            let query = ui.utility_bar.query.get().to_lowercase();
                             let all = show_all.get();
                             let catalog = ui.installed_fonts.get();
-                            let current = ui.utility.with(|v| {
+                            let current = ui.utility_bar.data.with(|v| {
                                 v["preferences"]["terminal_font_family"]
                                     .as_str()
                                     .unwrap_or("")
@@ -68,7 +68,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                         });
                         return search_dialog(
                             move || "Choose Terminal Font".into(),
-                            ui.utility_query,
+                            ui.utility_bar.query,
                             choices,
                             move |id| {
                                 let payload = if id == "__system__" || id.trim().is_empty() {
@@ -131,7 +131,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                         .into_element();
                     }
                     let choices = computed(move || {
-                        let query = ui.utility_query.get().to_lowercase();
+                        let query = ui.utility_bar.query.get().to_lowercase();
                         ui.snapshot.with(|s| {
                             s.projects
                                 .iter()
@@ -149,7 +149,7 @@ pub fn overlay(ui: Ui) -> impl IntoElement {
                     });
                     return search_dialog(
                         move || "Choose Card Project".into(),
-                        ui.utility_query,
+                        ui.utility_bar.query,
                         choices,
                         move |id| {
                             ui.card_target.set(id);
@@ -244,6 +244,6 @@ fn theme_panel(ui: Ui) -> impl IntoElement {
     view()
         .gap_3()
         .child(super::theme_palette_grid(ui, Percentage(0.48), move || {
-            ui.utility_popup.get_untracked() == "theme"
+            ui.utility_bar.popup.get_untracked() == "theme"
         }))
 }

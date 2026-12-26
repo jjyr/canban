@@ -928,8 +928,8 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
 pub fn sidebar(ui: Ui) -> impl IntoElement {
     // Global `⌘\` / `Ctrl+\` toggle shortcut works across all workspace pages.
     effect(move || {
-        let active = !ui.quick_open.get()
-            && ui.utility_popup.get().is_empty()
+        let active = !ui.overlays.quick_open.get()
+            && ui.utility_bar.popup.get().is_empty()
             && !ui.chats.rename_conv_open.get();
         if !active {
             return;

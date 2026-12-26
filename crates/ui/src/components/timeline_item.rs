@@ -565,11 +565,13 @@ fn render_narrative(
     });
     let is_editing = computed({
         let cid = comment_id.clone();
-        move || can_edit.get() && ui.editing_comment.get().as_deref() == Some(cid.as_str())
+        move || can_edit.get() && ui.overlays.editing_comment.get().as_deref() == Some(cid.as_str())
     });
     let is_deleting = computed({
         let cid = comment_id.clone();
-        move || can_edit.get() && ui.deleting_comment.get().as_deref() == Some(cid.as_str())
+        move || {
+            can_edit.get() && ui.overlays.deleting_comment.get().as_deref() == Some(cid.as_str())
+        }
     });
     let edit_draft = signal(event.message.clone());
     let edit_error = signal(String::new());
@@ -731,18 +733,18 @@ fn render_narrative(
                                             edit_draft.set(body.get_untracked());
                                             edit_error.set(String::new());
                                             delete_error.set(String::new());
-                                            ui.deleting_comment.set(None);
+                                            ui.overlays.deleting_comment.set(None);
                                             ui.card_terminal_focused.set(false);
-                                            ui.editing_comment.set(Some(id));
+                                            ui.overlays.editing_comment.set(Some(id));
                                         });
                                     }),
                                     MenuItem::new("Delete comment…").on_select(move || {
                                         let id = cid_del.clone();
                                         batch(move || {
                                             delete_error.set(String::new());
-                                            ui.editing_comment.set(None);
+                                            ui.overlays.editing_comment.set(None);
                                             ui.card_terminal_focused.set(false);
-                                            ui.deleting_comment.set(Some(id));
+                                            ui.overlays.deleting_comment.set(Some(id));
                                         });
                                     }),
                                 ],
@@ -828,10 +830,14 @@ fn render_narrative(
                                     .child(
                                         compact_action("Cancel", Variant::Quiet, move |_| {
                                             delete_error.set(String::new());
-                                            if ui.deleting_comment.get_untracked().as_deref()
+                                            if ui
+                                                .overlays
+                                                .deleting_comment
+                                                .get_untracked()
+                                                .as_deref()
                                                 == Some(cancel_cid.as_str())
                                             {
-                                                ui.deleting_comment.set(None);
+                                                ui.overlays.deleting_comment.set(None);
                                             }
                                         })
                                         .disabled(move || ui.is_method_pending("comment.delete")),
@@ -857,7 +863,7 @@ fn render_narrative(
                                                         });
                                                     }
                                                 });
-                                                ui.deleting_comment.set(None);
+                                                ui.overlays.deleting_comment.set(None);
                                                 ui.notify("Comment deleted");
                                                 return;
                                             }
@@ -873,12 +879,13 @@ fn render_narrative(
                                                     Ok(_) => {
                                                         delete_error.try_set(String::new());
                                                         if ui
+                                                            .overlays
                                                             .deleting_comment
                                                             .get_untracked()
                                                             .as_deref()
                                                             == Some(cid_done.as_str())
                                                         {
-                                                            ui.deleting_comment.set(None);
+                                                            ui.overlays.deleting_comment.set(None);
                                                         }
                                                         ui.notify("Comment deleted");
                                                     }
@@ -911,9 +918,9 @@ fn render_narrative(
                 editor.on_submit(
                     move || {
                         is_editing.get()
-                            && !ui.quick_open.get()
-                            && ui.utility_popup.get().is_empty()
-                            && !ui.native_modal.get()
+                            && !ui.overlays.quick_open.get()
+                            && ui.utility_bar.popup.get().is_empty()
+                            && !ui.overlays.native_modal.get()
                     },
                     move || submit_ticket.update(|n| *n += 1),
                 );
@@ -932,7 +939,7 @@ fn render_narrative(
                         let updated = edit_draft.get_untracked();
                         if updated == body.get_untracked() {
                             edit_error.set(String::new());
-                            ui.editing_comment.set(None);
+                            ui.overlays.editing_comment.set(None);
                             return;
                         }
                         if !crate::backend::is_connected() {
@@ -951,7 +958,7 @@ fn render_narrative(
                                 }
                             });
                             edit_error.set(String::new());
-                            ui.editing_comment.set(None);
+                            ui.overlays.editing_comment.set(None);
                             return;
                         }
                         let mentions =
@@ -973,10 +980,10 @@ fn render_narrative(
                                         body.try_set(new_msg.into());
                                     }
                                     edit_error.try_set(String::new());
-                                    if ui.editing_comment.get_untracked().as_deref()
+                                    if ui.overlays.editing_comment.get_untracked().as_deref()
                                         == Some(cid_done.as_str())
                                     {
-                                        ui.editing_comment.set(None);
+                                        ui.overlays.editing_comment.set(None);
                                     }
                                 }
                                 Err(err) => {
@@ -1034,10 +1041,10 @@ fn render_narrative(
                             .child(
                                 compact_action("Cancel", Variant::Quiet, move |_| {
                                     edit_error.set(String::new());
-                                    if ui.editing_comment.get_untracked().as_deref()
+                                    if ui.overlays.editing_comment.get_untracked().as_deref()
                                         == Some(cancel_cid.as_str())
                                     {
-                                        ui.editing_comment.set(None);
+                                        ui.overlays.editing_comment.set(None);
                                     }
                                 })
                                 .disabled(move || ui.is_method_pending("comment.update")),

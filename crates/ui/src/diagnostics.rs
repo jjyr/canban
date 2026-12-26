@@ -143,7 +143,7 @@ pub fn fixture_diagnostics(host_id: &str) -> (Value, Value) {
 pub fn refresh_diagnostics(ui: Ui) {
     let host_id = ui.settings_host.get_untracked();
     let log_src = {
-        let cur = ui.diagnostics_log_source.get_untracked();
+        let cur = ui.diagnostics_ui.log_source.get_untracked();
         if cur.is_empty() {
             "server".to_owned()
         } else {
@@ -152,14 +152,14 @@ pub fn refresh_diagnostics(ui: Ui) {
     };
     if !crate::backend::is_connected() {
         let (st, lg) = fixture_diagnostics(&host_id);
-        ui.diagnostics.set(st);
+        ui.diagnostics_ui.data.set(st);
         ui.diagnostics_logs.set(lg);
         return;
     }
-    if ui.diagnostics_loading.get_untracked() {
+    if ui.diagnostics_ui.loading.get_untracked() {
         return;
     }
-    ui.diagnostics_loading.set(true);
+    ui.diagnostics_ui.loading.set(true);
     ui.spawn(async move {
         let h1 = host_id.clone();
         let h2 = host_id.clone();
@@ -173,14 +173,14 @@ pub fn refresh_diagnostics(ui: Ui) {
             None,
         )
         .await;
-        let _ = ui.diagnostics_loading.try_set(false);
+        let _ = ui.diagnostics_ui.loading.try_set(false);
         if true {
             match st_res {
                 Ok(v) => {
-                    let _ = ui.diagnostics.try_set(v);
+                    let _ = ui.diagnostics_ui.data.try_set(v);
                 }
                 Err(e) => {
-                    let _ = ui.diagnostics.try_set(json!({
+                    let _ = ui.diagnostics_ui.data.try_set(json!({
                         "error": format!("{e:#}")
                     }));
                 }
@@ -215,10 +215,10 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
         let cur = ui.settings_host.get();
         if last_inspected.get() != cur {
             last_inspected.replace(cur);
-            ui.diagnostics.set(Value::Null);
+            ui.diagnostics_ui.data.set(Value::Null);
             ui.diagnostics_logs.set(Value::Null);
             refresh_diagnostics(ui);
-        } else if ui.diagnostics.with_untracked(Value::is_null) {
+        } else if ui.diagnostics_ui.data.with_untracked(Value::is_null) {
             refresh_diagnostics(ui);
         }
     });
@@ -232,7 +232,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
             .gap_1p5()
             .child(compact_action(
                 move || {
-                    if ui.diagnostics_loading.get() {
+                    if ui.diagnostics_ui.loading.get() {
                         "Running…".to_owned()
                     } else {
                         "Run Checks".to_owned()
@@ -254,7 +254,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                 move |_| {
                     let report = json!({
                         "host_id": ui.settings_host.get_untracked(),
-                        "diagnostics": ui.diagnostics.get_untracked(),
+                        "diagnostics": ui.diagnostics_ui.data.get_untracked(),
                         "logs": ui.diagnostics_logs.get_untracked(),
                     });
                     if let Ok(pretty) = serde_json::to_string_pretty(&report) {
@@ -271,7 +271,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
             .find(|h| h.id == host_id)
             .cloned()
             .or_else(|| hosts.into_iter().next());
-        let diag = ui.diagnostics.get();
+        let diag = ui.diagnostics_ui.data.get();
 
         let mut stack = view().gap_4().min_w(px(0.));
 
@@ -625,7 +625,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
         // Group 3: Live Log Tail (borderless header + single-border log box)
         let log_val = ui.diagnostics_logs.get();
         let cur_src = {
-            let s = ui.diagnostics_log_source.get();
+            let s = ui.diagnostics_ui.log_source.get();
             if s.is_empty() { "server".to_owned() } else { s }
         };
         let log_text = log_val["text"]
@@ -656,7 +656,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                                 None,
                                 move || src_server == "server",
                                 move |_| {
-                                    ui.diagnostics_log_source.set("server".into());
+                                    ui.diagnostics_ui.log_source.set("server".into());
                                     refresh_diagnostics(ui);
                                 },
                             ))
@@ -665,7 +665,7 @@ pub fn section_view(ui: Ui) -> impl IntoElement {
                                 None,
                                 move || src_updater == "updater",
                                 move |_| {
-                                    ui.diagnostics_log_source.set("updater".into());
+                                    ui.diagnostics_ui.log_source.set("updater".into());
                                     refresh_diagnostics(ui);
                                 },
                             )),

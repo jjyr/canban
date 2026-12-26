@@ -700,7 +700,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 if !state.agent.get_untracked()
                     && !state.history_open.get_untracked()
                     && state.schedule_artifact.with_untracked(Option::is_none)
-                    && !ui.quick_open.get_untracked()
+                    && !ui.overlays.quick_open.get_untracked()
                 {
                     save(ui);
                 }
@@ -973,7 +973,9 @@ fn source_editor(ui: Ui) -> AnyElement {
     let text = signal(initial);
     let editor = canban_ui_kit::markdown::MarkdownInput::new();
     editor.restore_after(
-        computed(move || state.agent.get() || state.history_open.get() || ui.quick_open.get()),
+        computed(move || {
+            state.agent.get() || state.history_open.get() || ui.overlays.quick_open.get()
+        }),
         computed(move || ui.page.get() == "workflows"),
     );
     let sync_name = name.clone();

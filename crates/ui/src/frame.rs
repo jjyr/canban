@@ -754,8 +754,10 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 .child(terminals::close_confirm_dialog(target))
                 .child(crate::review::git_ops::render_discard_modal(target))
                 .child(when(
-                    move || target.image_preview.with(Option::is_some),
-                    move || crate::image_preview::desktop_lightbox_dialog(target.image_preview),
+                    move || target.overlays.image_preview.with(Option::is_some),
+                    move || {
+                        crate::image_preview::desktop_lightbox_dialog(target.overlays.image_preview)
+                    },
                 ))
         }))
         .child(crate::terminals::worktrees::modals(ui))

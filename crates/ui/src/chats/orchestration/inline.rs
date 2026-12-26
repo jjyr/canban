@@ -4,13 +4,11 @@ use crate::chats::state;
 use crate::presenter::Ui;
 use canban_runtimes::InteractiveControlCaps;
 use canban_types::{
-    AgentRunControlAction, AgentRunStatus, ChatContentPart, PendingAction, SwarmBoardPreview,
-    SwarmPlanProgress, SwarmStatus, SwarmWorkerSummary,
+    AgentRunControlAction, AgentRunStatus, ChatContentPart, PendingAction, SwarmStatus,
 };
 use canban_ui_kit::tokens::*;
 use canban_ui_kit::*;
 use nsh_core::prelude::*;
-use std::collections::BTreeSet;
 
 // ---------------------------------------------------------------------------
 // Desktop Native Rendering (flat 2px left rail + 1px hairlines, zero nested borders)
@@ -164,28 +162,22 @@ fn render_inline_approval_block(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_subagent_group(
-    ui: Ui,
-    thread_id: &str,
-    msg_id: &str,
+    ctx: crate::chats::presenters::SubagentRenderContext<'_>,
     start_idx: usize,
     parts: &[ChatContentPart],
     parent_msg_streaming: bool,
-    pending_actions: &[PendingAction],
-    expanded_keys: Signal<BTreeSet<String>>,
 ) -> AnyElement {
+    let crate::chats::presenters::SubagentRenderContext {
+        ui,
+        thread_id,
+        msg_id,
+        pending_actions,
+        expanded_keys,
+    } = ctx;
     if parts.len() == 1 {
         let key = format!("{msg_id}:subagent:{start_idx}");
-        return render_single_subagent_row(
-            ui,
-            thread_id,
-            msg_id,
-            &key,
-            &parts[0],
-            pending_actions,
-            expanded_keys,
-        );
+        return render_single_subagent_row(ctx, &key, &parts[0]);
     }
 
     let group_key = format!("{msg_id}:subagent-group:{start_idx}");
@@ -249,15 +241,14 @@ pub(crate) fn render_subagent_group(
                 let mut list = view().w_full().min_w(px(0.)).gap_1p5().pl_2();
                 for (part_idx, part) in &owned_parts {
                     let key = format!("{msg_id_owned}:subagent:{part_idx}");
-                    list = list.child(render_single_subagent_row(
+                    let row_ctx = crate::chats::presenters::SubagentRenderContext {
                         ui,
-                        &thread_id_owned,
-                        &msg_id_owned,
-                        &key,
-                        part,
-                        &pending_owned,
+                        thread_id: &thread_id_owned,
+                        msg_id: &msg_id_owned,
+                        pending_actions: &pending_owned,
                         expanded_keys,
-                    ));
+                    };
+                    list = list.child(render_single_subagent_row(row_ctx, &key, part));
                 }
                 list
             },
@@ -265,16 +256,18 @@ pub(crate) fn render_subagent_group(
         .into_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_single_subagent_row(
-    ui: Ui,
-    thread_id: &str,
-    msg_id: &str,
+    ctx: crate::chats::presenters::SubagentRenderContext<'_>,
     part_key: &str,
     part: &ChatContentPart,
-    pending_actions: &[PendingAction],
-    expanded_keys: Signal<BTreeSet<String>>,
 ) -> AnyElement {
+    let crate::chats::presenters::SubagentRenderContext {
+        ui,
+        thread_id,
+        msg_id,
+        pending_actions,
+        expanded_keys,
+    } = ctx;
     let ChatContentPart::Subagent {
         id,
         role,
@@ -857,23 +850,23 @@ pub(super) fn render_inline_control_bar(
         ))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_swarm_anchor(
     ui: Ui,
     thread_id: &str,
-    _part_key: &str,
-    swarm_id: &str,
-    title: &str,
-    status: &str,
-    started_at: Option<u64>,
-    finished_at: Option<u64>,
-    roster: &[SwarmWorkerSummary],
-    board_message_count: u32,
-    latest_board_preview: Option<&SwarmBoardPreview>,
-    attention_count: u16,
-    plan_progress: Option<SwarmPlanProgress>,
-    _expanded_keys: Signal<BTreeSet<String>>,
+    anchor: crate::chats::presenters::SwarmAnchorData<'_>,
 ) -> AnyElement {
+    let crate::chats::presenters::SwarmAnchorData {
+        swarm_id,
+        title,
+        status,
+        started_at,
+        finished_at,
+        roster,
+        board_message_count,
+        latest_board_preview,
+        attention_count,
+        plan_progress,
+    } = anchor;
     let swarm_status = SwarmStatus::from_str_lossy(status);
     let rail_color = if attention_count > 0 {
         ATTENTION

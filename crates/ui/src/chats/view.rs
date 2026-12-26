@@ -1839,27 +1839,15 @@ fn needs_you_strip(ui: Ui) -> impl IntoElement {
 }
 
 fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
-    let host_offline = act.host_offline;
+    let banner = super::presenters::build_pending_action_banner_vm(
+        &act,
+        ActionCardOption {
+            id: "reject".into(),
+            label: "Reject".into(),
+            style: Some("quiet".into()),
+        },
+    );
     let action_id = act.id.clone();
-    let options: Vec<ActionCardOption> = act
-        .payload
-        .get("options")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .filter(|v: &Vec<ActionCardOption>| !v.is_empty())
-        .unwrap_or_else(|| {
-            vec![
-                ActionCardOption {
-                    id: "approve".into(),
-                    label: "Approve".into(),
-                    style: Some("primary".into()),
-                },
-                ActionCardOption {
-                    id: "reject".into(),
-                    label: "Reject".into(),
-                    style: Some("quiet".into()),
-                },
-            ]
-        });
 
     let mut actions_row = view().flex_row().items_center().gap_1().flex_shrink_0();
     if let Some(res) = act.resource_ref.clone() {
@@ -1867,17 +1855,12 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
             state::open_resource_ref(ui, &res);
         }));
     }
-    for opt in options {
+    for opt in banner.options {
         let aid = action_id.clone();
         let aid_busy = action_id.clone();
         let opt_id = opt.id.clone();
         let opt_label = opt.label.clone();
-        let variant = match opt.style.as_deref() {
-            Some("primary") => Variant::Primary,
-            Some("danger") => Variant::Danger,
-            Some("quiet") => Variant::Quiet,
-            _ => Variant::Secondary,
-        };
+        let variant = super::parts::action_option_variant(&opt);
         actions_row = actions_row.child(
             compact_action(opt.label.clone(), variant, move |_| {
                 state::resolve_action(ui, aid.clone(), opt_id.clone(), opt_label.clone());
@@ -1886,12 +1869,6 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
         );
     }
 
-    let is_pairing = act.kind == "channel_pairing";
-    let clean_title = crate::tool_display::clean_action_card_title(&act.title);
-    let display_title = match super::orchestration::pending_action_source_tag(&act) {
-        Some(tag) => format!("{tag} · {clean_title}"),
-        None => clean_title,
-    };
     view()
         .w_full()
         .py_1p5()
@@ -1909,27 +1886,21 @@ fn render_strip_open_action(ui: Ui, act: PendingAction) -> impl IntoElement {
                 .min_w(px(0.))
                 .flex_1()
                 .overflow_hidden()
-                .children(is_pairing.then(|| {
-                    let plat = act
-                        .payload
-                        .get("platform")
-                        .and_then(|v| v.as_str())
-                        .map(ChannelPlatform::from_str_lossy)
-                        .unwrap_or(ChannelPlatform::Telegram);
+                .children(banner.pairing_platform.map(|plat| {
                     icon_tinted(channel_platform_icon(plat), ACCENT)
                         .w(px(13.))
                         .h(px(13.))
                         .flex_shrink_0()
                 }))
                 .child(
-                    label(display_title)
+                    label(banner.display_title)
                         .font_weight(FontWeight::MEDIUM)
                         .text_size(px(12.5))
                         .flex_1()
                         .min_w(px(0.))
                         .truncate(),
                 )
-                .children(host_offline.then(|| {
+                .children(banner.host_offline.then(|| {
                     view()
                         .flex_shrink_0()
                         .child(status("Offline", Tone::Neutral))
@@ -2415,30 +2386,36 @@ fn message_feed(ui: Ui) -> impl IntoElement {
                                         (None, false, false)
                                     };
 
-                                    let is_first = prev_rendered.is_none();
-                                    let grouped = prev_rendered
-                                        .is_some_and(|prev| is_grouped_with_prev(prev, msg));
-                                    let is_new_turn = prev_rendered.is_some_and(|prev| {
-                                        prev.sender_kind != ChatSenderKind::User
-                                            && msg.sender_kind == ChatSenderKind::User
-                                    });
+                                    let layout = super::presenters::MessageLayoutFlags {
+                                        is_first: prev_rendered.is_none(),
+                                        grouped: prev_rendered
+                                            .is_some_and(|prev| is_grouped_with_prev(prev, msg)),
+                                        is_new_turn: prev_rendered.is_some_and(|prev| {
+                                            prev.sender_kind != ChatSenderKind::User
+                                                && msg.sender_kind == ChatSenderKind::User
+                                        }),
+                                    };
                                     prev_rendered = Some(msg);
-                                    container = container.child(render_message(
-                                        ui,
-                                        &f.thread_id,
-                                        msg.clone(),
-                                        f.bot_id.as_deref(),
-                                        f.task_card_id.as_deref(),
-                                        &f.bot_names,
-                                        &f.main_name,
-                                        &f.pending_actions,
+                                    let ctx = MessageThreadContext {
+                                        thread_id: &f.thread_id,
+                                        thread_bot_id: f.bot_id.as_deref(),
+                                        task_card_id: f.task_card_id.as_deref(),
+                                        bot_names: &f.bot_names,
+                                        main_name: &f.main_name,
+                                        pending_actions: &f.pending_actions,
+                                        now_ms,
+                                    };
+                                    let retry = MessageRetryControls {
                                         retry_prompt,
                                         can_continue,
-                                        pin_actions,
-                                        now_ms,
-                                        is_first,
-                                        grouped,
-                                        is_new_turn,
+                                        always_show_retry: pin_actions,
+                                    };
+                                    container = container.child(render_message(
+                                        ui,
+                                        &ctx,
+                                        msg.clone(),
+                                        retry,
+                                        layout,
                                     ));
                                 }
                             }
@@ -2712,36 +2689,43 @@ pub(super) fn chat_rich_reader_pub(ui: Ui, thread_id: &str, body: &str) -> View 
     chat_rich_reader(ui, thread_id, body)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+struct MessageThreadContext<'a> {
+    thread_id: &'a str,
+    thread_bot_id: Option<&'a str>,
+    task_card_id: Option<&'a str>,
+    bot_names: &'a BTreeMap<String, String>,
+    main_name: &'a str,
+    pending_actions: &'a [PendingAction],
+    now_ms: u64,
+}
+
+#[derive(Default)]
+struct MessageRetryControls {
+    retry_prompt: Option<String>,
+    can_continue: bool,
+    always_show_retry: bool,
+}
+
 pub(super) fn render_transcript_message(
     ui: Ui,
     thread_id: &str,
     msg: ChatMessage,
     now_ms: u64,
-    is_first: bool,
-    grouped: bool,
-    is_new_turn: bool,
+    layout: super::presenters::MessageLayoutFlags,
 ) -> AnyElement {
     let empty_bots = BTreeMap::new();
     let bot_id = (msg.sender_kind == ChatSenderKind::Bot).then(|| msg.sender_id.clone());
-    render_message(
-        ui,
+    let ctx = MessageThreadContext {
         thread_id,
-        msg,
-        bot_id.as_deref(),
-        None,
-        &empty_bots,
-        "",
-        &[],
-        None,
-        false,
-        false,
+        thread_bot_id: bot_id.as_deref(),
+        task_card_id: None,
+        bot_names: &empty_bots,
+        main_name: "",
+        pending_actions: &[],
         now_ms,
-        is_first,
-        grouped,
-        is_new_turn,
-    )
-    .into_element()
+    };
+    render_message(ui, &ctx, msg, MessageRetryControls::default(), layout).into_element()
 }
 
 fn chat_rich_reader(ui: Ui, thread_id: &str, body: &str) -> View {
@@ -2755,46 +2739,34 @@ fn chat_rich_reader(ui: Ui, thread_id: &str, body: &str) -> View {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_message(
     ui: Ui,
-    thread_id: &str,
+    ctx: &MessageThreadContext<'_>,
     msg: ChatMessage,
-    thread_bot_id: Option<&str>,
-    task_card_id: Option<&str>,
-    bot_names: &BTreeMap<String, String>,
-    main_name: &str,
-    pending_actions: &[PendingAction],
-    retry_prompt: Option<String>,
-    can_continue: bool,
-    always_show_retry: bool,
-    now_ms: u64,
-    is_first: bool,
-    grouped: bool,
-    is_new_turn: bool,
+    retry: MessageRetryControls,
+    layout: super::presenters::MessageLayoutFlags,
 ) -> impl IntoElement {
+    let MessageThreadContext {
+        thread_id,
+        thread_bot_id,
+        task_card_id: _,
+        bot_names,
+        main_name,
+        pending_actions,
+        now_ms,
+    } = *ctx;
+    let MessageRetryControls {
+        retry_prompt,
+        can_continue,
+        always_show_retry,
+    } = retry;
+    let super::presenters::MessageLayoutFlags {
+        is_first,
+        grouped,
+        is_new_turn,
+    } = layout;
     let is_user = msg.sender_kind == ChatSenderKind::User;
-    let sender_label = match msg.sender_kind {
-        ChatSenderKind::User => "You".to_owned(),
-        ChatSenderKind::Bot => {
-            let bare = state::strip_host_prefix(&msg.sender_id);
-            if let Some(name) = bot_names.get(bare) {
-                name.clone()
-            } else if state::is_main_bot_id(bare) {
-                main_name.to_owned()
-            } else {
-                "Bot".to_owned()
-            }
-        }
-        ChatSenderKind::Agent => "Task Agent".to_owned(),
-        ChatSenderKind::System => "System".to_owned(),
-        ChatSenderKind::External => msg
-            .external_sender
-            .as_ref()
-            .map(|meta| meta.display_name.clone())
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| msg.sender_id.clone()),
-    };
+    let sender_label = super::presenters::resolve_message_sender_label(&msg, bot_names, main_name);
 
     let timestamp = state::format_message_timestamp(msg.created_at, now_ms);
     let copy_text = state::extract_message_copy_text(&msg);
@@ -2885,16 +2857,8 @@ fn render_message(
                     }
                     let part_idx = start + offset;
                     let part_key = format!("{}:{part_idx}", msg.id);
-                    body_parts = body_parts.child(render_part(
-                        ui,
-                        thread_id,
-                        &msg.id,
-                        &part_key,
-                        part,
-                        pending_actions,
-                        task_card_id,
-                        &timestamp,
-                    ));
+                    body_parts = body_parts
+                        .child(render_part(ui, ctx, &msg.id, &part_key, part, &timestamp));
                     has_body_children = true;
                 }
             }
@@ -2905,15 +2869,18 @@ fn render_message(
             {
                 idx += 1;
             }
-            body_parts = body_parts.child(super::orchestration::render_subagent_group(
+            let subagent_ctx = super::presenters::SubagentRenderContext {
                 ui,
                 thread_id,
-                &msg.id,
+                msg_id: &msg.id,
+                pending_actions,
+                expanded_keys: ui.chats.expanded_tools,
+            };
+            body_parts = body_parts.child(super::orchestration::render_subagent_group(
+                subagent_ctx,
                 start,
                 &msg.parts[start..idx],
                 msg.status == ChatMessageStatus::Streaming,
-                pending_actions,
-                ui.chats.expanded_tools,
             ));
             has_body_children = true;
         } else if matches!(&msg.parts[idx], ChatContentPart::Plan { steps } if steps.is_empty()) {
@@ -2922,12 +2889,10 @@ fn render_message(
             let part_key = format!("{}:{idx}", msg.id);
             body_parts = body_parts.child(render_part(
                 ui,
-                thread_id,
+                ctx,
                 &msg.id,
                 &part_key,
                 &msg.parts[idx],
-                pending_actions,
-                task_card_id,
                 &timestamp,
             ));
             has_body_children = true;
@@ -3809,7 +3774,10 @@ pub(crate) fn render_image_preview(
                 .cursor(Cursor::Pointer)
                 .active(|s| s.opacity(0.85))
                 .on_press(move |_: &()| {
-                    let _ = ui.image_preview.try_set(Some(preview_for_open.clone()));
+                    let _ = ui
+                        .overlays
+                        .image_preview
+                        .try_set(Some(preview_for_open.clone()));
                 })
                 .child(
                     image(uri)
@@ -3824,11 +3792,7 @@ pub(crate) fn render_image_preview(
 fn render_diff_summary(
     ui: Ui,
     part_key: &str,
-    summary: &str,
-    files_changed: u32,
-    insertions: u32,
-    deletions: u32,
-    files: &[canban_types::DiffFileStat],
+    data: super::parts::DiffSummaryData<'_>,
 ) -> AnyElement {
     let expand_key = format!("{part_key}:diff");
     let show_all_key = format!("{part_key}:diff:all");
@@ -3839,35 +3803,37 @@ fn render_diff_summary(
 
     super::parts::render_diff_summary(
         super::parts::ChatDensity::Desktop,
-        summary,
-        files_changed,
-        insertions,
-        deletions,
-        files,
-        expanded,
-        show_all,
-        std::rc::Rc::new(move || state::toggle_tool_expanded(ui, toggle_expand_key.clone())),
-        std::rc::Rc::new(move || state::toggle_tool_expanded(ui, toggle_all_key.clone())),
-        Some(std::rc::Rc::new(move || {
-            crate::files::sidebar::open_tab(ui, WorkbenchTab::Diff);
-        })),
-        std::rc::Rc::new(move |path| {
-            crate::files::sidebar::open_diff_file(ui, path);
-        }),
+        data,
+        super::parts::DiffSummaryInteraction {
+            expanded,
+            show_all,
+            on_toggle_expand: std::rc::Rc::new(move || {
+                state::toggle_tool_expanded(ui, toggle_expand_key.clone())
+            }),
+            on_toggle_show_all: std::rc::Rc::new(move || {
+                state::toggle_tool_expanded(ui, toggle_all_key.clone())
+            }),
+            on_open_diff: Some(std::rc::Rc::new(move || {
+                crate::files::sidebar::open_tab(ui, WorkbenchTab::Diff);
+            })),
+            on_open_file: std::rc::Rc::new(move |path| {
+                crate::files::sidebar::open_diff_file(ui, path);
+            }),
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_part(
     ui: Ui,
-    thread_id: &str,
+    ctx: &MessageThreadContext<'_>,
     msg_id: &str,
     part_key: &str,
     part: &ChatContentPart,
-    pending_actions: &[PendingAction],
-    task_card_id: Option<&str>,
     timestamp: &str,
 ) -> AnyElement {
+    let thread_id = ctx.thread_id;
+    let pending_actions = ctx.pending_actions;
+    let task_card_id = ctx.task_card_id;
     match part {
         ChatContentPart::Text { text } => view()
             .min_w(px(0.))
@@ -3971,13 +3937,15 @@ fn render_part(
             }
         }
         ChatContentPart::Subagent { .. } => super::orchestration::render_single_subagent_row(
-            ui,
-            thread_id,
-            msg_id,
+            super::presenters::SubagentRenderContext {
+                ui,
+                thread_id,
+                msg_id,
+                pending_actions,
+                expanded_keys: ui.chats.expanded_tools,
+            },
             part_key,
             part,
-            pending_actions,
-            ui.chats.expanded_tools,
         ),
         ChatContentPart::SwarmAnchor {
             swarm_id,
@@ -3993,18 +3961,18 @@ fn render_part(
         } => super::orchestration::render_swarm_anchor(
             ui,
             thread_id,
-            part_key,
-            swarm_id,
-            title,
-            status,
-            *started_at,
-            *finished_at,
-            roster,
-            *board_message_count,
-            latest_board_preview.as_ref(),
-            *attention_count,
-            *plan_progress,
-            ui.chats.expanded_tools,
+            super::presenters::SwarmAnchorData {
+                swarm_id,
+                title,
+                status,
+                started_at: *started_at,
+                finished_at: *finished_at,
+                roster,
+                board_message_count: *board_message_count,
+                latest_board_preview: latest_board_preview.as_ref(),
+                attention_count: *attention_count,
+                plan_progress: *plan_progress,
+            },
         ),
         ChatContentPart::DiffSummary {
             summary,
@@ -4015,11 +3983,13 @@ fn render_part(
         } => render_diff_summary(
             ui,
             part_key,
-            summary,
-            *files_changed,
-            *insertions,
-            *deletions,
-            files,
+            super::parts::DiffSummaryData {
+                summary,
+                files_changed: *files_changed,
+                insertions: *insertions,
+                deletions: *deletions,
+                files,
+            },
         ),
         ChatContentPart::RichEmbed(embed) => {
             if embed.kind.eq_ignore_ascii_case("task_outcome") {
@@ -4425,7 +4395,9 @@ fn parse_file_uris(uris: &[String]) -> Vec<std::path::PathBuf> {
 fn composer(ui: Ui) -> impl IntoElement {
     let editor = MarkdownInput::new();
     let covered = computed(move || {
-        ui.quick_open.get() || !ui.utility_popup.get().is_empty() || ui.chats.rename_conv_open.get()
+        ui.overlays.quick_open.get()
+            || !ui.utility_bar.popup.get().is_empty()
+            || ui.chats.rename_conv_open.get()
     });
     let current = computed(move || ui.page.get() == "chats" && !ui.files.sidebar_focused.get());
     editor.restore_after(covered, current);
@@ -4444,8 +4416,8 @@ fn composer(ui: Ui) -> impl IntoElement {
     let shortcut_allowed = move || {
         ui.page.get() == "chats"
             && !ui.files.sidebar_focused.get()
-            && !ui.quick_open.get()
-            && ui.utility_popup.get().is_empty()
+            && !ui.overlays.quick_open.get()
+            && ui.utility_bar.popup.get().is_empty()
             && !ui.chats.rename_conv_open.get()
     };
 
@@ -4726,14 +4698,14 @@ fn composer(ui: Ui) -> impl IntoElement {
         }
         picker_requested.set(false);
         ui.spawn(async move {
-            ui.native_modal.set(true);
+            ui.overlays.native_modal.set(true);
             next_frame().await;
             let result = file_dialog()
                 .title("Attach images")
                 .button_label("Attach")
                 .open_files()
                 .await;
-            ui.native_modal.set(false);
+            ui.overlays.native_modal.set(false);
             if !editor.held.try_set(false) {
                 return;
             }
@@ -5641,12 +5613,7 @@ impl Drop for SubMenuOpenGuard {
     }
 }
 
-/// Native Settings-style Orchestrator role row (Planner or Worker) with flat native
-/// `popup_menu` selectors for Model and Effort (no nested scrollbars or nested borders).
-#[allow(clippy::too_many_arguments)]
-fn acp_orchestrator_role_row(
-    ui: Ui,
-    rt: AcpRuntimeEntry,
+struct OrchestratorRoleConfig {
     is_planner: bool,
     row_label: &'static str,
     candidates: Vec<AcpChoiceOption>,
@@ -5655,9 +5622,27 @@ fn acp_orchestrator_role_row(
     explicit_effort: Option<String>,
     inherited_effort: Option<String>,
     sub_menu_open: Option<Signal<bool>>,
+}
+
+/// Native Settings-style Orchestrator role row (Planner or Worker) with flat native
+/// `popup_menu` selectors for Model and Effort (no nested scrollbars or nested borders).
+fn acp_orchestrator_role_row(
+    ui: Ui,
+    rt: AcpRuntimeEntry,
+    config: OrchestratorRoleConfig,
     on_select_model: impl Fn(Option<String>) + Clone + 'static,
     on_select_effort: impl Fn(Option<String>) + Clone + 'static,
 ) -> AnyElement {
+    let OrchestratorRoleConfig {
+        is_planner,
+        row_label,
+        candidates,
+        explicit_model,
+        inherited_model,
+        explicit_effort,
+        inherited_effort,
+        sub_menu_open,
+    } = config;
     let rt_default_orch = rt.effective_default_orchestrator();
     let rt_role_default_model = rt_default_orch.as_ref().and_then(|o| {
         if is_planner {
@@ -5923,14 +5908,16 @@ pub(super) fn acp_orchestrator_sections(
         let planner_row = acp_orchestrator_role_row(
             ui,
             rt.clone(),
-            true,
-            "Planner",
-            planner_candidates.clone(),
-            exp.planner_model,
-            inh.planner_model,
-            exp.planner_effort,
-            inh.planner_effort,
-            sub_menu_open,
+            OrchestratorRoleConfig {
+                is_planner: true,
+                row_label: "Planner",
+                candidates: planner_candidates.clone(),
+                explicit_model: exp.planner_model,
+                inherited_model: inh.planner_model,
+                explicit_effort: exp.planner_effort,
+                inherited_effort: inh.planner_effort,
+                sub_menu_open,
+            },
             move |next_model| {
                 let mut next = cur_p_m().unwrap_or_default();
                 next.planner_model = next_model.clone();
@@ -5951,14 +5938,16 @@ pub(super) fn acp_orchestrator_sections(
         let worker_row = acp_orchestrator_role_row(
             ui,
             rt.clone(),
-            false,
-            "Worker",
-            worker_candidates.clone(),
-            exp.worker_model,
-            inh.worker_model,
-            exp.worker_effort,
-            inh.worker_effort,
-            sub_menu_open,
+            OrchestratorRoleConfig {
+                is_planner: false,
+                row_label: "Worker",
+                candidates: worker_candidates.clone(),
+                explicit_model: exp.worker_model,
+                inherited_model: inh.worker_model,
+                explicit_effort: exp.worker_effort,
+                inherited_effort: inh.worker_effort,
+                sub_menu_open,
+            },
             move |next_model| {
                 let mut next = cur_w_m().unwrap_or_default();
                 next.worker_model = next_model.clone();

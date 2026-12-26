@@ -36,7 +36,7 @@ pub fn current(ui: Ui, pid: &str) -> BoardFilter {
 pub fn init(ui: Ui) {
     effect(move || {
         let ready = ui.snapshot_ready.get();
-        let prefs = ui.utility.get();
+        let prefs = ui.utility_bar.data.get();
         let gh = ui.github.gh_status.get();
         if !ready || prefs.get("platform").is_none() || gh.get("state").is_none() {
             return;
@@ -106,7 +106,7 @@ pub fn edit(ui: Ui, pid: &str, change: impl FnOnce(&mut BoardFilter)) {
     };
     let key = serde_json::to_string(&(&account, pid)).unwrap();
     let patch = json!({"account":account,"project_id":pid,"value":filter});
-    ui.utility.update(|v| {
+    ui.utility_bar.data.update(|v| {
         v["preferences"]["board_filters"][&account][pid] = json!(filter);
     });
     PENDING.lock().unwrap().insert(key.clone(), patch.clone());
@@ -133,7 +133,7 @@ fn save_next(ui: Ui) {
         return;
     };
     ui.github.filter_saving.set(true);
-    ui.utility_epoch.update(|n| *n += 1);
+    ui.utility_bar.epoch.update(|n| *n += 1);
     ui.spawn(async move {
         let sent = patch.clone();
         let write_key = key.clone();
@@ -153,7 +153,7 @@ fn save_next(ui: Ui) {
         })
         .await;
         ui.github.filter_saving.set(false);
-        ui.utility_epoch.update(|n| *n += 1);
+        ui.utility_bar.epoch.update(|n| *n += 1);
         if matches!(result, Ok(Ok(_))) {
             ui.github.filter_pending.update(|pending| {
                 if pending.get(&key) == Some(&sent) {
@@ -168,7 +168,7 @@ fn save_next(ui: Ui) {
                 .filter_pending
                 .with_untracked(|p| p.contains_key(&key))
             {
-                ui.utility.update(|v| {
+                ui.utility_bar.data.update(|v| {
                     v["preferences"]["board_filters"][account][pid] = sent["value"].clone();
                 });
             }

@@ -10,15 +10,15 @@ fn configure_editor(
     submit: impl Fn() + 'static,
 ) {
     editor.restore_after(
-        computed(move || ui.quick_open.get() || !ui.utility_popup.get().is_empty()),
+        computed(move || ui.overlays.quick_open.get() || !ui.utility_bar.popup.get().is_empty()),
         active,
     );
     editor.on_mod_submit(
         move || {
             active.get()
-                && !ui.quick_open.get()
-                && ui.utility_popup.get().is_empty()
-                && !ui.native_modal.get()
+                && !ui.overlays.quick_open.get()
+                && ui.utility_bar.popup.get().is_empty()
+                && !ui.overlays.native_modal.get()
         },
         submit,
     );
@@ -75,9 +75,9 @@ fn body_with_mentions_focused(
     });
     let should_auto_focus = auto_focus
         && active.get_untracked()
-        && !ui.quick_open.get_untracked()
-        && ui.utility_popup.get_untracked().is_empty()
-        && !ui.native_modal.get_untracked();
+        && !ui.overlays.quick_open.get_untracked()
+        && ui.utility_bar.popup.get_untracked().is_empty()
+        && !ui.overlays.native_modal.get_untracked();
     let (source, reference_error) = crate::references::attach(
         ui,
         editor,
@@ -122,9 +122,9 @@ pub fn title(
     let should_auto_focus = auto_focus
         && active.get_untracked()
         && !disabled()
-        && !ui.quick_open.get_untracked()
-        && ui.utility_popup.get_untracked().is_empty()
-        && !ui.native_modal.get_untracked();
+        && !ui.overlays.quick_open.get_untracked()
+        && ui.utility_bar.popup.get_untracked().is_empty()
+        && !ui.overlays.native_modal.get_untracked();
     let disabled_src = disabled.clone();
     let element = editor
         .line_source(

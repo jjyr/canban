@@ -27,7 +27,7 @@ fn capture(ui: Ui) -> Session {
             .collect(),
         drafts,
         tabs: ui.terminal_tabs.get_untracked(),
-        archive_query: ui.archive_query.get_untracked(),
+        archive_query: ui.archive.query.get_untracked(),
     }
 }
 #[cfg(any(feature = "local-host", test))]
@@ -207,7 +207,7 @@ pub fn restore(ui: Ui) {
             ui.terminal_card_context.set(saved.terminal_card);
             ui.terminal_selection.set(saved.terminal);
             ui.terminal_tabs.set(tabs.get());
-            ui.archive_query.set(query.get());
+            ui.archive.query.set(query.get());
         });
     });
     if !canban_updater::handoff::active(&home) {

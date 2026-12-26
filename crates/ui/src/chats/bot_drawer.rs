@@ -120,23 +120,34 @@ pub fn bot_drawer(ui: Ui) -> impl IntoElement {
             let _ = ui.chats.drawer_open.try_set(false);
         },
     );
-    let saving = computed(move || ui.chats.bot_settings.with(|s| s.saving));
-    let create_mode = computed(move || ui.chats.bot_settings.with(|s| s.create_mode));
+    let saving = computed(move || {
+        ui.chats
+            .bot_settings
+            .with(state::BotSettingsDraft::is_saving)
+    });
+    let create_mode = computed(move || {
+        ui.chats
+            .bot_settings
+            .with(state::BotSettingsDraft::is_create_mode)
+    });
     let can_delete = computed(move || {
         ui.chats
             .bot_settings
-            .with(|s| !s.create_mode && !s.builtin && !s.is_main && !s.bot_id.is_empty())
+            .with(state::BotSettingsDraft::can_delete)
     });
-    let confirm_delete = computed(move || ui.chats.bot_settings.with(|s| s.confirm_delete));
+    let confirm_delete = computed(move || {
+        ui.chats
+            .bot_settings
+            .with(state::BotSettingsDraft::is_delete_armed)
+    });
     let target_host_id = computed(move || {
-        let (is_create, explicit_host, bot_id) = ui.chats.bot_settings.with(|s| {
+        let (explicit_host, bot_id) = ui.chats.bot_settings.with(|s| {
             (
-                s.create_mode,
                 s.target_host_id.trim().to_owned(),
-                s.bot_id.trim().to_owned(),
+                s.edit_bot_id().unwrap_or_default().trim().to_owned(),
             )
         });
-        if !is_create && !bot_id.is_empty() {
+        if !bot_id.is_empty() {
             let snap_host = ui.snapshot.with(|snap| snap.host_of(&bot_id).to_owned());
             if !snap_host.is_empty() && (snap_host != "local" || explicit_host.is_empty()) {
                 return snap_host;
@@ -260,19 +271,27 @@ pub fn bot_drawer(ui: Ui) -> impl IntoElement {
                             .gap_1()
                             .child(
                                 compact_action("Delete", Variant::Danger, move |_| {
-                                    let bid =
-                                        ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-                                    channel_state::delete_bot(ui, bid);
+                                    if let Some(bid) = ui
+                                        .chats
+                                        .bot_settings
+                                        .with_untracked(|s| s.edit_bot_id().map(str::to_owned))
+                                    {
+                                        channel_state::delete_bot(ui, bid);
+                                    }
                                 })
                                 .disabled(move || saving.get()),
                             )
                             .child(compact_action("Cancel", Variant::Quiet, move |_| {
-                                ui.chats.bot_settings.update(|s| s.confirm_delete = false);
+                                ui.chats
+                                    .bot_settings
+                                    .update(state::BotSettingsDraft::disarm_delete);
                             }))
                             .into_element();
                     }
                     compact_action("Delete", Variant::Quiet, move |_| {
-                        ui.chats.bot_settings.update(|s| s.confirm_delete = true);
+                        ui.chats
+                            .bot_settings
+                            .update(state::BotSettingsDraft::arm_delete);
                     })
                     .disabled(move || saving.get())
                     .into_element()
@@ -417,10 +436,10 @@ fn create_machine_selector(ui: Ui, machine_ctx: Memo<DrawerMachineContext>) -> i
 }
 
 fn build_drawer_channel_data(ui: Ui) -> DrawerChannelData {
-    let (is_create, bot_id, _target_host) = ui
+    let (bot_id, _target_host) = ui
         .chats
         .bot_settings
-        .with(|s| (s.create_mode, s.bot_id.clone(), s.target_host_id.clone()));
+        .with(|s| (s.edit_bot_id().map(str::to_owned), s.target_host_id.clone()));
     let _hosts_connectivity: Vec<(String, bool)> = ui.hosts.with(|hosts| {
         hosts
             .iter()
@@ -430,13 +449,13 @@ fn build_drawer_channel_data(ui: Ui) -> DrawerChannelData {
     let host_id = channel_state::active_drawer_host(ui);
     ui.snapshot.with(|snap| {
         let accounts = channel_state::channel_accounts_for_host(snap, &host_id);
-        if is_create || bot_id.is_empty() {
+        let Some(bot_id) = bot_id else {
             return DrawerChannelData {
                 bound: Vec::new(),
                 accounts,
                 pairings: Vec::new(),
             };
-        }
+        };
         let bare_bot = state::strip_host_prefix(&bot_id);
         let mut bound_account_ids = std::collections::BTreeSet::new();
         let mut bound = Vec::new();
@@ -557,34 +576,47 @@ fn bot_drawer_body(
     machine_ctx: Memo<DrawerMachineContext>,
     channel_data: Memo<DrawerChannelData>,
 ) -> impl IntoElement {
-    let err = computed(move || ui.chats.bot_settings.with(|s| s.error.clone()));
-    let create_mode = computed(move || ui.chats.bot_settings.with(|s| s.create_mode));
+    let err = computed(move || ui.chats.bot_settings.with(|s| s.error_message().to_owned()));
+    let create_mode = computed(move || {
+        ui.chats
+            .bot_settings
+            .with(state::BotSettingsDraft::is_create_mode)
+    });
     let active_tab = ui.chats.drawer_tab;
     let tier = computed(move || ui.chats.bot_settings.with(|s| s.permission_tier));
-    let new_schedule_open = computed(move || ui.chats.bot_settings.with(|s| s.new_schedule_open));
-    let schedule_busy = computed(move || ui.chats.bot_settings.with(|s| s.schedule_busy));
-    let schedule_err = computed(move || ui.chats.bot_settings.with(|s| s.schedule_error.clone()));
+    let new_schedule_open = computed(move || {
+        ui.chats
+            .bot_settings
+            .with(state::BotSettingsDraft::is_schedule_open)
+    });
+    let schedule_busy = computed(move || {
+        ui.chats
+            .bot_settings
+            .with(state::BotSettingsDraft::is_schedule_busy)
+    });
+    let schedule_err = computed(move || {
+        ui.chats
+            .bot_settings
+            .with(|s| s.schedule_error().to_owned())
+    });
 
     let active_bot = computed(move || {
-        let (is_create, bot_id) = ui
+        let bot_id = ui
             .chats
             .bot_settings
-            .with(|s| (s.create_mode, s.bot_id.clone()));
-        if is_create || bot_id.is_empty() {
-            return None;
-        }
+            .with(|s| s.edit_bot_id().map(str::to_owned))?;
         ui.snapshot
             .with(|snap| snap.bots.iter().find(|b| b.id == bot_id).cloned())
     });
 
     let schedules = computed(move || {
-        let (is_create, bot_id) = ui
+        let Some(bot_id) = ui
             .chats
             .bot_settings
-            .with(|s| (s.create_mode, s.bot_id.clone()));
-        if is_create || bot_id.is_empty() {
+            .with(|s| s.edit_bot_id().map(str::to_owned))
+        else {
             return Vec::new();
-        }
+        };
         let target_host = target_host_id.get();
         let bare = state::strip_host_prefix(&bot_id);
         ui.snapshot.with(|snap| {
@@ -623,7 +655,7 @@ fn bot_drawer_body(
                             move |v| {
                                 ui.chats.bot_settings.update(|s| {
                                     s.name = v.to_owned();
-                                    s.dirty = true;
+                                    s.mark_dirty();
                                 });
                             },
                             "Bot name",
@@ -656,8 +688,13 @@ fn bot_drawer_body(
                             })
                     },
                     move |agent| {
-                        let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
-                        if is_create {
+                        let edit_bot_id = ui
+                            .chats
+                            .bot_settings
+                            .with_untracked(|s| s.edit_bot_id().map(str::to_owned));
+                        if let Some(bot_id) = edit_bot_id {
+                            state::update_bot_acp_config(ui, bot_id, Some(agent), None, None);
+                        } else {
                             let hid = target_host_id.get_untracked();
                             let rt_state = state::acp_runtimes_for_host_untracked(ui, &hid);
                             let eff_rt = if rt_state.loaded || !rt_state.runtimes.is_empty() {
@@ -672,22 +709,8 @@ fn bot_drawer_body(
                                 .map(|r| state::supported_efforts_for_acp_model(r, None))
                                 .unwrap_or_default();
                             ui.chats.bot_settings.update(|s| {
-                                s.acp_agent = agent;
-                                s.acp_agent_dirty = true;
-                                s.model = None;
-                                s.mode = None;
-                                s.orchestrator = None;
-                                if !state::is_effort_supported(
-                                    &supported,
-                                    s.reasoning_effort.as_deref(),
-                                ) {
-                                    s.reasoning_effort = None;
-                                }
-                                s.dirty = true;
+                                s.select_create_acp_agent(agent, &supported);
                             });
-                        } else {
-                            let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-                            state::update_bot_acp_config(ui, bot_id, Some(agent), None, None);
                         }
                     },
                 ))
@@ -725,8 +748,13 @@ fn bot_drawer_body(
                         }
                     },
                     move |model| {
-                        let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
-                        if is_create {
+                        let edit_bot_id = ui
+                            .chats
+                            .bot_settings
+                            .with_untracked(|s| s.edit_bot_id().map(str::to_owned));
+                        if let Some(bot_id) = edit_bot_id {
+                            state::update_bot_acp_config(ui, bot_id, None, Some(model), None);
+                        } else {
                             let agent = ui.chats.bot_settings.with_untracked(|s| {
                                 if s.acp_agent.is_empty() {
                                     "agy".to_owned()
@@ -763,11 +791,8 @@ fn bot_drawer_body(
                                     s.reasoning_effort = None;
                                 }
                                 s.model = model;
-                                s.dirty = true;
+                                s.mark_dirty();
                             });
-                        } else {
-                            let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
-                            state::update_bot_acp_config(ui, bot_id, None, Some(model), None);
                         }
                     },
                 ))
@@ -837,19 +862,17 @@ fn bot_drawer_body(
                                 move || None,
                                 None,
                                 move |next_orch| {
-                                    let is_create =
-                                        ui.chats.bot_settings.with_untracked(|s| s.create_mode);
-                                    if is_create {
+                                    let edit_bot_id = ui
+                                        .chats
+                                        .bot_settings
+                                        .with_untracked(|s| s.edit_bot_id().map(str::to_owned));
+                                    if let Some(bot_id) = edit_bot_id {
+                                        state::update_bot_orchestrator(ui, bot_id, next_orch);
+                                    } else {
                                         ui.chats.bot_settings.update(|s| {
                                             s.orchestrator = next_orch;
-                                            s.dirty = true;
+                                            s.mark_dirty();
                                         });
-                                    } else {
-                                        let bot_id = ui
-                                            .chats
-                                            .bot_settings
-                                            .with_untracked(|s| s.bot_id.clone());
-                                        state::update_bot_orchestrator(ui, bot_id, next_orch);
                                     }
                                 },
                             ))
@@ -893,19 +916,20 @@ fn bot_drawer_body(
                             }
                         },
                         move |effort| {
-                            let is_create = ui.chats.bot_settings.with_untracked(|s| s.create_mode);
-                            if is_create {
-                                ui.chats.bot_settings.update(|s| {
-                                    s.reasoning_effort = effort;
-                                    s.dirty = true;
-                                });
-                            } else {
-                                let bot_id =
-                                    ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
+                            let edit_bot_id = ui
+                                .chats
+                                .bot_settings
+                                .with_untracked(|s| s.edit_bot_id().map(str::to_owned));
+                            if let Some(bot_id) = edit_bot_id {
                                 ui.chats.bot_settings.update(|s| {
                                     s.reasoning_effort = effort.clone();
                                 });
                                 state::update_bot_acp_config(ui, bot_id, None, None, Some(effort));
+                            } else {
+                                ui.chats.bot_settings.update(|s| {
+                                    s.reasoning_effort = effort;
+                                    s.mark_dirty();
+                                });
                             }
                         },
                     )
@@ -924,7 +948,7 @@ fn bot_drawer_body(
                                 .on_change(move |v: &str| {
                                     ui.chats.bot_settings.update(|s| {
                                         s.role_instruction = v.to_owned();
-                                        s.dirty = true;
+                                        s.mark_dirty();
                                     });
                                 })
                                 .min_h(px(84.))
@@ -964,7 +988,7 @@ fn bot_drawer_body(
                                     move |_| {
                                         ui.chats.bot_settings.update(|s| {
                                             s.permission_tier = BotPermissionTier::Strict;
-                                            s.dirty = true;
+                                            s.mark_dirty();
                                         });
                                     },
                                 ))
@@ -975,7 +999,7 @@ fn bot_drawer_body(
                                     move |_| {
                                         ui.chats.bot_settings.update(|s| {
                                             s.permission_tier = BotPermissionTier::Balanced;
-                                            s.dirty = true;
+                                            s.mark_dirty();
                                         });
                                     },
                                 ))
@@ -986,7 +1010,7 @@ fn bot_drawer_body(
                                     move |_| {
                                         ui.chats.bot_settings.update(|s| {
                                             s.permission_tier = BotPermissionTier::Auto;
-                                            s.dirty = true;
+                                            s.mark_dirty();
                                         });
                                     },
                                 )),
@@ -1749,7 +1773,10 @@ fn inline_bind_panel(ui: Ui, channel_data: Memo<DrawerChannelData>) -> impl Into
                 }))
                 .child(
                     compact_action("Bind Now", Variant::Primary, move |_| {
-                        let bot_id = ui.chats.bot_settings.with_untracked(|s| s.bot_id.clone());
+                        let bot_id = ui
+                            .chats
+                            .bot_settings
+                            .with_untracked(|s| s.edit_bot_id().unwrap_or_default().to_owned());
                         match ui.chats.channel.bind_draft.with_untracked(|d| d.tab) {
                             BindSourceTab::Existing => {
                                 channel_state::bind_existing_channel(ui, bot_id);
@@ -1899,10 +1926,9 @@ fn schedules_section(
                     },
                     Variant::Quiet,
                     move |_| {
-                        ui.chats.bot_settings.update(|s| {
-                            s.new_schedule_open = !s.new_schedule_open;
-                            s.schedule_error.clear();
-                        });
+                        ui.chats
+                            .bot_settings
+                            .update(state::BotSettingsDraft::toggle_new_schedule);
                     },
                 )),
         )
@@ -1919,21 +1945,31 @@ fn schedules_section(
                     .border_b_1()
                     .border_color(BORDER)
                     .child(bound_field(
-                        move || ui.chats.bot_settings.with(|s| s.new_schedule_name.clone()),
+                        move || {
+                            ui.chats.bot_settings.with(|s| {
+                                s.schedule_draft()
+                                    .map(|d| d.name.clone())
+                                    .unwrap_or_default()
+                            })
+                        },
                         move |v| {
                             ui.chats.bot_settings.update(|s| {
-                                s.new_schedule_name = v.to_owned();
-                                s.schedule_error.clear();
+                                s.update_new_schedule(|d| d.name = v.to_owned());
                             });
                         },
                         "Schedule name",
                     ))
                     .child(bound_field(
-                        move || ui.chats.bot_settings.with(|s| s.new_schedule_cron.clone()),
+                        move || {
+                            ui.chats.bot_settings.with(|s| {
+                                s.schedule_draft()
+                                    .map(|d| d.cron.clone())
+                                    .unwrap_or_default()
+                            })
+                        },
                         move |v| {
                             ui.chats.bot_settings.update(|s| {
-                                s.new_schedule_cron = v.to_owned();
-                                s.schedule_error.clear();
+                                s.update_new_schedule(|d| d.cron = v.to_owned());
                             });
                         },
                         "0 9 * * *",
@@ -1943,14 +1979,15 @@ fn schedules_section(
                             .multiline(true)
                             .placeholder("Prompt")
                             .value(move || {
-                                ui.chats
-                                    .bot_settings
-                                    .with(|s| s.new_schedule_prompt.clone())
+                                ui.chats.bot_settings.with(|s| {
+                                    s.schedule_draft()
+                                        .map(|d| d.prompt.clone())
+                                        .unwrap_or_default()
+                                })
                             })
                             .on_change(move |v: &str| {
                                 ui.chats.bot_settings.update(|s| {
-                                    s.new_schedule_prompt = v.to_owned();
-                                    s.schedule_error.clear();
+                                    s.update_new_schedule(|d| d.prompt = v.to_owned());
                                 });
                             })
                             .min_h(px(64.))

@@ -1268,7 +1268,7 @@ pub(crate) async fn cached_read(
                 .with_untracked(|s| s.project_host(&project).to_owned())
         });
     let key = cache::key(&host, &project, method, &params);
-    if ui.rpc_dispatcher.with(|rpc| rpc.is_some()) {
+    if ui.host_hooks.rpc_dispatcher.with(|rpc| rpc.is_some()) {
         return cache
             .load_async(key, async move || {
                 ui.call_in_window(method, params, project)

@@ -565,9 +565,9 @@ fn prompt_and_download(
         }
     }
 
-    ui.native_modal.set(true);
+    ui.overlays.native_modal.set(true);
     let mut task_guard = DownloadTaskGuard {
-        native_modal: ui.native_modal,
+        native_modal: ui.overlays.native_modal,
         modal_active: true,
         progress: None,
     };

@@ -1813,22 +1813,47 @@ pub fn render_inline_approval(
 // 4. Diff Summaries
 // ---------------------------------------------------------------------------
 
+/// Borrowed payload of `ChatContentPart::DiffSummary`.
+#[derive(Clone, Copy)]
+pub struct DiffSummaryData<'a> {
+    pub summary: &'a str,
+    pub files_changed: u32,
+    pub insertions: u32,
+    pub deletions: u32,
+    pub files: &'a [DiffFileStat],
+}
+
+/// Interactive state and action callbacks for [`render_diff_summary`].
+pub struct DiffSummaryInteraction {
+    pub expanded: Memo<bool>,
+    pub show_all: Memo<bool>,
+    pub on_toggle_expand: Rc<dyn Fn()>,
+    pub on_toggle_show_all: Rc<dyn Fn()>,
+    pub on_open_diff: Option<Rc<dyn Fn()>>,
+    pub on_open_file: Rc<dyn Fn(String)>,
+}
+
 /// Density-parameterized renderer for `ChatContentPart::DiffSummary`.
-#[allow(clippy::too_many_arguments)]
 pub fn render_diff_summary(
     density: ChatDensity,
-    summary: &str,
-    files_changed: u32,
-    insertions: u32,
-    deletions: u32,
-    files: &[DiffFileStat],
-    expanded: Memo<bool>,
-    show_all: Memo<bool>,
-    on_toggle_expand: Rc<dyn Fn()>,
-    on_toggle_show_all: Rc<dyn Fn()>,
-    on_open_diff: Option<Rc<dyn Fn()>>,
-    on_open_file: Rc<dyn Fn(String)>,
+    data: DiffSummaryData<'_>,
+    interaction: DiffSummaryInteraction,
 ) -> AnyElement {
+    let DiffSummaryData {
+        summary,
+        files_changed,
+        insertions,
+        deletions,
+        files,
+    } = data;
+    let DiffSummaryInteraction {
+        expanded,
+        show_all,
+        on_toggle_expand,
+        on_toggle_show_all,
+        on_open_diff,
+        on_open_file,
+    } = interaction;
     let files_len = files.len();
     let has_files = !files.is_empty();
 

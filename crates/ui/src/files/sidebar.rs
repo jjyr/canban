@@ -747,9 +747,9 @@ pub fn workbench_panel(ui: Ui) -> impl IntoElement {
         if !open
             || !focused
             || cur_tab == WorkbenchTab::Shell
-            || ui.focused_pane().quick_open.get()
-            || !ui.utility_popup.get().is_empty()
-            || ui.native_modal.get()
+            || ui.focused_pane().overlays.quick_open.get()
+            || !ui.utility_bar.popup.get().is_empty()
+            || ui.overlays.native_modal.get()
             || ui.files.has_modal_open()
         {
             return;

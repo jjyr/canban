@@ -141,7 +141,7 @@ pub fn open_sync_modal(ui: Ui) {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn close_overlays(ui: Ui) {
-    let cur = ui.utility_popup.get_untracked();
+    let cur = ui.utility_bar.popup.get_untracked();
     if cur == "hosts" || cur == "connect-host" || cur == "sync" {
         crate::utilities::close(ui);
         ui.restore_active_surface_focus();
@@ -597,7 +597,7 @@ pub fn trigger_pill(ui: Ui) -> impl IntoElement {
         })
     });
     let is_open = computed(move || {
-        let p = ui.utility_popup.get();
+        let p = ui.utility_bar.popup.get();
         p == "hosts" || p == "connect-host" || p == "sync"
     });
 
@@ -1496,21 +1496,9 @@ pub fn connect_modal(ui: Ui) -> impl IntoElement {
         "uri"
     };
     let active_tab = signal(initial_tab.to_owned());
-    let busy = signal(false);
-    let feedback = signal(String::new());
-    let feedback_tone = signal(Tone::Neutral);
-
-    let selected_ts_ip = signal(String::new());
-    let selected_ts_name = signal(String::new());
-    let ts_ssh_user = signal(std::env::var("USER").unwrap_or_else(|_| "root".into()));
-    let ts_manual_uri = signal(String::new());
-    let ts_needs_bootstrap = signal(false);
-
-    let ssh_target = signal(String::new());
-    let ssh_display_name = signal(String::new());
-    let ssh_prefer_tailscale = signal(true);
-    let ssh_needs_bootstrap = signal(false);
-
+    let feedback_ctx = ConnectFeedbackSignals::new();
+    let ts_form = TailscaleConnectSignals::new();
+    let ssh_form = SshConnectSignals::new();
     let uri_input = signal(String::new());
     let uri_display_name = signal(String::new());
 
@@ -1597,7 +1585,7 @@ pub fn connect_modal(ui: Ui) -> impl IntoElement {
                                             Some(Icon::Server),
                                             move || active_tab.get() == "tailscale",
                                             move |_| {
-                                                feedback.set(String::new());
+                                                feedback_ctx.clear();
                                                 active_tab.set("tailscale".into());
                                             },
                                         ));
@@ -1608,7 +1596,7 @@ pub fn connect_modal(ui: Ui) -> impl IntoElement {
                                             Some(Icon::Terminal),
                                             move || active_tab.get() == "ssh",
                                             move |_| {
-                                                feedback.set(String::new());
+                                                feedback_ctx.clear();
                                                 active_tab.set("ssh".into());
                                             },
                                         ));
@@ -1618,7 +1606,7 @@ pub fn connect_modal(ui: Ui) -> impl IntoElement {
                                         Some(Icon::Copy),
                                         move || active_tab.get() == "uri",
                                         move |_| {
-                                            feedback.set(String::new());
+                                            feedback_ctx.clear();
                                             active_tab.set("uri".into());
                                         },
                                     ))
@@ -1641,40 +1629,21 @@ pub fn connect_modal(ui: Ui) -> impl IntoElement {
                             let tab = active_tab.get();
                             let mut body = view().gap_3().min_w(px(0.));
 
-                            if !feedback.get().is_empty() {
-                                body =
-                                    body.child(notice(move || feedback.get(), feedback_tone.get()));
+                            if !feedback_ctx.feedback.get().is_empty() {
+                                body = body.child(notice(
+                                    move || feedback_ctx.feedback.get(),
+                                    feedback_ctx.tone.get(),
+                                ));
                             }
 
                             if tab == "tailscale" {
-                                body = body.child(connect_tailscale_tab(
-                                    ui,
-                                    busy,
-                                    feedback,
-                                    feedback_tone,
-                                    selected_ts_ip,
-                                    selected_ts_name,
-                                    ts_ssh_user,
-                                    ts_manual_uri,
-                                    ts_needs_bootstrap,
-                                ));
+                                body = body.child(ts_form.render_tab(ui, feedback_ctx));
                             } else if tab == "ssh" {
-                                body = body.child(connect_ssh_tab(
-                                    ui,
-                                    busy,
-                                    feedback,
-                                    feedback_tone,
-                                    ssh_target,
-                                    ssh_display_name,
-                                    ssh_prefer_tailscale,
-                                    ssh_needs_bootstrap,
-                                ));
+                                body = body.child(ssh_form.render_tab(ui, feedback_ctx));
                             } else {
                                 body = body.child(connect_uri_tab(
                                     ui,
-                                    busy,
-                                    feedback,
-                                    feedback_tone,
+                                    feedback_ctx,
                                     uri_input,
                                     uri_display_name,
                                 ));
@@ -1686,23 +1655,70 @@ pub fn connect_modal(ui: Ui) -> impl IntoElement {
         )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Shared busy/feedback signal state across all Connect a Machine modal tabs.
 #[cfg(feature = "native-client")]
-fn connect_tailscale_tab(
-    ui: Ui,
+#[derive(Clone, Copy)]
+struct ConnectFeedbackSignals {
     busy: Signal<bool>,
     feedback: Signal<String>,
-    feedback_tone: Signal<Tone>,
-    selected_ts_ip: Signal<String>,
-    selected_ts_name: Signal<String>,
-    ts_ssh_user: Signal<String>,
-    ts_manual_uri: Signal<String>,
-    ts_needs_bootstrap: Signal<bool>,
-) -> View {
-    let mut body = view().gap_3().min_w(px(0.));
-    let cat = ui.discovery.get();
-    if !cat.tailscale_available && cat.tailscale_peers.is_empty() {
-        body = body.child(notice(
+    tone: Signal<Tone>,
+}
+
+#[cfg(feature = "native-client")]
+impl ConnectFeedbackSignals {
+    fn new() -> Self {
+        Self {
+            busy: signal(false),
+            feedback: signal(String::new()),
+            tone: signal(Tone::Neutral),
+        }
+    }
+
+    fn clear(self) {
+        self.feedback.set(String::new());
+    }
+}
+
+/// Stateful Tailscale machine-connection tab form signals.
+#[cfg(feature = "native-client")]
+#[derive(Clone, Copy)]
+struct TailscaleConnectSignals {
+    selected_ip: Signal<String>,
+    selected_name: Signal<String>,
+    ssh_user: Signal<String>,
+    manual_uri: Signal<String>,
+    needs_bootstrap: Signal<bool>,
+}
+
+#[cfg(feature = "native-client")]
+impl TailscaleConnectSignals {
+    fn new() -> Self {
+        Self {
+            selected_ip: signal(String::new()),
+            selected_name: signal(String::new()),
+            ssh_user: signal(std::env::var("USER").unwrap_or_else(|_| "root".into())),
+            manual_uri: signal(String::new()),
+            needs_bootstrap: signal(false),
+        }
+    }
+
+    fn render_tab(self, ui: Ui, status: ConnectFeedbackSignals) -> View {
+        let ConnectFeedbackSignals {
+            busy,
+            feedback,
+            tone: feedback_tone,
+        } = status;
+        let Self {
+            selected_ip: selected_ts_ip,
+            selected_name: selected_ts_name,
+            ssh_user: ts_ssh_user,
+            manual_uri: ts_manual_uri,
+            needs_bootstrap: ts_needs_bootstrap,
+        } = self;
+        let mut body = view().gap_3().min_w(px(0.));
+        let cat = ui.discovery.get();
+        if !cat.tailscale_available && cat.tailscale_peers.is_empty() {
+            body = body.child(notice(
             cat.tailscale_error.unwrap_or_else(|| {
                 format!(
                     "Tailscale CLI is not running on {}. Start Tailscale, or enter a Tailscale address (host.ts.net / 100.x.y.z) or Pairing URI in the Address / URI tab.",
@@ -1711,24 +1727,24 @@ fn connect_tailscale_tab(
             }),
             Tone::Attention,
         ));
-    } else if cat.tailscale_peers.is_empty() {
-        body = body.child(muted("No other Tailscale peers found in your tailnet."));
-    } else {
-        let mut peer_list = view()
-            .p_0()
-            .gap_0()
-            .border_t_1()
-            .border_b_1()
-            .border_color(BORDER);
-        for (idx, peer) in cat.tailscale_peers.iter().enumerate() {
-            let ip = peer.preferred_ip().unwrap_or("").to_owned();
-            let host_label = peer.hostname.clone();
-            let os_badge = peer.os.clone();
-            let online = peer.online;
-            let ip_for_btn = ip.clone();
-            let name_for_btn = host_label.clone();
+        } else if cat.tailscale_peers.is_empty() {
+            body = body.child(muted("No other Tailscale peers found in your tailnet."));
+        } else {
+            let mut peer_list = view()
+                .p_0()
+                .gap_0()
+                .border_t_1()
+                .border_b_1()
+                .border_color(BORDER);
+            for (idx, peer) in cat.tailscale_peers.iter().enumerate() {
+                let ip = peer.preferred_ip().unwrap_or("").to_owned();
+                let host_label = peer.hostname.clone();
+                let os_badge = peer.os.clone();
+                let online = peer.online;
+                let ip_for_btn = ip.clone();
+                let name_for_btn = host_label.clone();
 
-            let mut row = view()
+                let mut row = view()
                 .px_3p5()
                 .py_2p5()
                 .flex_row()
@@ -1908,18 +1924,18 @@ fn connect_tailscale_tab(
                     )
                     .disabled(move || busy.get()),
                 );
-            if idx + 1 < cat.tailscale_peers.len() {
-                row = row.border_b_1().border_color(BORDER);
+                if idx + 1 < cat.tailscale_peers.len() {
+                    row = row.border_b_1().border_color(BORDER);
+                }
+                peer_list = peer_list.child(row);
             }
-            peer_list = peer_list.child(row);
+            body = body.child(peer_list);
         }
-        body = body.child(peer_list);
-    }
 
-    if !selected_ts_ip.get().is_empty() {
-        let sel_ip = selected_ts_ip.get();
-        let sel_name = selected_ts_name.get();
-        body = body.child(
+        if !selected_ts_ip.get().is_empty() {
+            let sel_ip = selected_ts_ip.get();
+            let sel_name = selected_ts_name.get();
+            body = body.child(
             view()
                 .pt_3()
                 .gap_2p5()
@@ -2026,53 +2042,75 @@ fn connect_tailscale_tab(
                         ),
                 ),
         );
-    }
+        }
 
-    body
+        body
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Stateful SSH host-connection tab form signals.
 #[cfg(feature = "native-client")]
-fn connect_ssh_tab(
-    ui: Ui,
-    busy: Signal<bool>,
-    feedback: Signal<String>,
-    feedback_tone: Signal<Tone>,
-    ssh_target: Signal<String>,
-    ssh_display_name: Signal<String>,
-    ssh_prefer_tailscale: Signal<bool>,
-    ssh_needs_bootstrap: Signal<bool>,
-) -> View {
-    let mut body = view().gap_3().min_w(px(0.));
-    let cat = ui.discovery.get();
-    if !cat.ssh_hosts.is_empty() {
-        let mut chips = view().flex_row().flex_wrap().gap_1p5();
-        for entry in &cat.ssh_hosts {
-            let spec = entry.target_spec();
-            let alias = entry.alias.clone();
-            chips = chips.child(compact_action(
-                alias.clone(),
-                if ssh_target.get() == spec {
-                    Variant::Primary
-                } else {
-                    Variant::Secondary
-                },
-                move |_| {
-                    ssh_target.set(spec.clone());
-                    if ssh_display_name.get_untracked().trim().is_empty() {
-                        ssh_display_name.set(alias.clone());
-                    }
-                },
-            ));
+#[derive(Clone, Copy)]
+struct SshConnectSignals {
+    target: Signal<String>,
+    display_name: Signal<String>,
+    prefer_tailscale: Signal<bool>,
+    needs_bootstrap: Signal<bool>,
+}
+
+#[cfg(feature = "native-client")]
+impl SshConnectSignals {
+    fn new() -> Self {
+        Self {
+            target: signal(String::new()),
+            display_name: signal(String::new()),
+            prefer_tailscale: signal(true),
+            needs_bootstrap: signal(false),
         }
-        body = body.child(
-            view()
-                .gap_1p5()
-                .child(muted("Discovered in ~/.ssh/config:"))
-                .child(chips),
-        );
     }
-    body.child(
+
+    fn render_tab(self, ui: Ui, status: ConnectFeedbackSignals) -> View {
+        let ConnectFeedbackSignals {
+            busy,
+            feedback,
+            tone: feedback_tone,
+        } = status;
+        let Self {
+            target: ssh_target,
+            display_name: ssh_display_name,
+            prefer_tailscale: ssh_prefer_tailscale,
+            needs_bootstrap: ssh_needs_bootstrap,
+        } = self;
+        let mut body = view().gap_3().min_w(px(0.));
+        let cat = ui.discovery.get();
+        if !cat.ssh_hosts.is_empty() {
+            let mut chips = view().flex_row().flex_wrap().gap_1p5();
+            for entry in &cat.ssh_hosts {
+                let spec = entry.target_spec();
+                let alias = entry.alias.clone();
+                chips = chips.child(compact_action(
+                    alias.clone(),
+                    if ssh_target.get() == spec {
+                        Variant::Primary
+                    } else {
+                        Variant::Secondary
+                    },
+                    move |_| {
+                        ssh_target.set(spec.clone());
+                        if ssh_display_name.get_untracked().trim().is_empty() {
+                            ssh_display_name.set(alias.clone());
+                        }
+                    },
+                ));
+            }
+            body = body.child(
+                view()
+                    .gap_1p5()
+                    .child(muted("Discovered in ~/.ssh/config:"))
+                    .child(chips),
+            );
+        }
+        body.child(
         view()
             .gap_1p5()
             .child(label("SSH Target"))
@@ -2243,17 +2281,21 @@ fn connect_ssh_tab(
                 .disabled(move || busy.get()),
             ),
     )
+    }
 }
 
 #[cfg(feature = "native-client")]
 fn connect_uri_tab(
     ui: Ui,
-    busy: Signal<bool>,
-    feedback: Signal<String>,
-    feedback_tone: Signal<Tone>,
+    status: ConnectFeedbackSignals,
     uri_input: Signal<String>,
     uri_display_name: Signal<String>,
 ) -> View {
+    let ConnectFeedbackSignals {
+        busy,
+        feedback,
+        tone: feedback_tone,
+    } = status;
     view()
         .gap_3()
         .min_w(px(0.))
@@ -2337,7 +2379,7 @@ pub fn sync_modal(ui: Ui) -> impl IntoElement {
     let items = signal(if ui.is_backend_connected() {
         ui.sync_items()
     } else {
-        ui.sync_preview.get_untracked()
+        ui.host_previews.sync.get_untracked()
     });
     let busy_id = signal(None::<String>);
     let feedback = signal(None::<(String, Tone)>);
@@ -2362,7 +2404,7 @@ pub fn sync_modal(ui: Ui) -> impl IntoElement {
                 }
             });
         } else {
-            items.set(ui.sync_preview.get());
+            items.set(ui.host_previews.sync.get());
         }
     });
 
@@ -2373,7 +2415,7 @@ pub fn sync_modal(ui: Ui) -> impl IntoElement {
             }
             feedback.set(None);
             if !ui.is_backend_connected() {
-                ui.sync_preview.update(|list| {
+                ui.host_previews.sync.update(|list| {
                     list.retain(|entry| {
                         !(entry.host_id == host_id && entry.mutation_id == mutation_id)
                     });
@@ -3259,7 +3301,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
         let state = if crate::backend::is_connected() {
             devices_live.get()
         } else {
-            ui.paired_devices_preview.get().unwrap_or_default()
+            ui.host_previews.paired_devices.get().unwrap_or_default()
         };
         let err_msg = devices_err.get();
         let header = view()
@@ -3300,7 +3342,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                             if !crate::backend::is_connected() {
                                 devices_err.set(None);
                                 let demo_uri = "canban://100.84.0.1:7680?pk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA#pair_demo9f8e7d6c5b4a3210fedcba987654".to_owned();
-                                ui.paired_devices_preview.update(|slot| {
+                                ui.host_previews.paired_devices.update(|slot| {
                                     let p = slot.get_or_insert_with(Default::default);
                                     p.generated_uri = Some(demo_uri);
                                     p.generated_expires_at = Some(canban_types::now() + 300_000);
@@ -3405,7 +3447,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                             .child(
                                 compact_action("Disable", Variant::Quiet, move |_| {
                                     if !crate::backend::is_connected() {
-                                        ui.paired_devices_preview.update(|slot| {
+                                        ui.host_previews.paired_devices.update(|slot| {
                                             if let Some(p) = slot.as_mut() {
                                                 p.tcp_enabled = false;
                                                 p.listening = false;
@@ -3470,7 +3512,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                     .child(
                         compact_action("Enable Tailscale Access", Variant::Primary, move |_| {
                             if !crate::backend::is_connected() {
-                                ui.paired_devices_preview.update(|slot| {
+                                ui.host_previews.paired_devices.update(|slot| {
                                     let p = slot.get_or_insert_with(Default::default);
                                     p.tcp_enabled = true;
                                     p.listening = true;
@@ -3558,7 +3600,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                                                 cur.generated_expires_at = None;
                                             });
                                         } else {
-                                            ui.paired_devices_preview.update(|slot| {
+                                            ui.host_previews.paired_devices.update(|slot| {
                                                 if let Some(p) = slot.as_mut() {
                                                     p.generated_uri = None;
                                                     p.generated_expires_at = None;
@@ -3612,7 +3654,7 @@ pub fn settings_section_view(ui: Ui) -> impl IntoElement {
                         let did = rev_id.clone();
                         let dname = rev_name.clone();
                         if !crate::backend::is_connected() {
-                            ui.paired_devices_preview.update(|slot| {
+                            ui.host_previews.paired_devices.update(|slot| {
                                 if let Some(p) = slot.as_mut() {
                                     p.devices.retain(|d| d.id != did);
                                 }
@@ -3910,40 +3952,54 @@ fn default_web_server_status() -> WebServerStatus {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[cfg(not(target_arch = "wasm32"))]
-fn run_host_web_rpc(
+#[derive(Clone, Copy)]
+struct HostWebRpcContext {
     ui: Ui,
-    host_id: String,
     request_epoch: Signal<u64>,
     expected_epoch: u64,
     busy: Signal<bool>,
     err: Signal<Option<String>>,
-    method: &'static str,
-    mut params: serde_json::Value,
-    on_ok: impl FnOnce(serde_json::Value) + 'static,
-) {
-    err.set(None);
-    busy.set(true);
-    if let Some(obj) = params.as_object_mut() {
-        obj.insert("host_id".to_owned(), json!(host_id));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HostWebRpcContext {
+    fn call(
+        self,
+        host_id: String,
+        method: &'static str,
+        mut params: serde_json::Value,
+        on_ok: impl FnOnce(serde_json::Value) + 'static,
+    ) {
+        let Self {
+            ui,
+            request_epoch,
+            expected_epoch,
+            busy,
+            err,
+        } = self;
+        err.set(None);
+        busy.set(true);
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("host_id".to_owned(), json!(host_id));
+        }
+        ui.spawn(async move {
+            let res = blocking(move || crate::backend::call_routed(method, params, None)).await;
+            if request_epoch.try_get() != Some(expected_epoch) {
+                return;
+            }
+            let _ = busy.try_set(false);
+            match res {
+                Ok(Ok(val)) => on_ok(val),
+                Ok(Err(e)) => {
+                    let _ = err.try_set(Some(format!("{e:#}")));
+                }
+                Err(e) => {
+                    let _ = err.try_set(Some(e.to_string()));
+                }
+            }
+        });
     }
-    ui.spawn(async move {
-        let res = blocking(move || crate::backend::call_routed(method, params, None)).await;
-        if request_epoch.try_get() != Some(expected_epoch) {
-            return;
-        }
-        let _ = busy.try_set(false);
-        match res {
-            Ok(Ok(val)) => on_ok(val),
-            Ok(Err(e)) => {
-                let _ = err.try_set(Some(format!("{e:#}")));
-            }
-            Err(e) => {
-                let _ = err.try_set(Some(e.to_string()));
-            }
-        }
-    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -4203,38 +4259,35 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
             now_tick.set(now);
             return;
         }
-        run_host_web_rpc(
+        HostWebRpcContext {
             ui,
-            host_id,
             request_epoch,
-            epoch,
-            pair_busy,
-            web_err,
-            "web.pair.create",
-            json!({}),
-            move |val| {
-                let code = val["code"].as_str().unwrap_or_default().to_owned();
-                let expires_at = val["expires_at"].as_u64().unwrap_or(0);
-                let ttl_secs = val["ttl_secs"].as_u64().unwrap_or(600);
-                let created_at_host_ms = expires_at.saturating_sub(ttl_secs.saturating_mul(1000));
-                if !code.is_empty() {
-                    let baseline = sessions_loaded.get_untracked().then(|| {
-                        web_sessions.with_untracked(|list| {
-                            list.iter()
-                                .map(|s| s.id.clone())
-                                .collect::<std::collections::HashSet<_>>()
-                        })
-                    });
-                    let _ = pair_baseline_ids.try_set(baseline);
-                    let _ = pair_state.try_set(Some(WebPairCodeState {
-                        code,
-                        expires_at,
-                        created_at_host_ms,
-                    }));
-                    let _ = now_tick.try_set(canban_types::now());
-                }
-            },
-        );
+            expected_epoch: epoch,
+            busy: pair_busy,
+            err: web_err,
+        }
+        .call(host_id, "web.pair.create", json!({}), move |val| {
+            let code = val["code"].as_str().unwrap_or_default().to_owned();
+            let expires_at = val["expires_at"].as_u64().unwrap_or(0);
+            let ttl_secs = val["ttl_secs"].as_u64().unwrap_or(600);
+            let created_at_host_ms = expires_at.saturating_sub(ttl_secs.saturating_mul(1000));
+            if !code.is_empty() {
+                let baseline = sessions_loaded.get_untracked().then(|| {
+                    web_sessions.with_untracked(|list| {
+                        list.iter()
+                            .map(|s| s.id.clone())
+                            .collect::<std::collections::HashSet<_>>()
+                    })
+                });
+                let _ = pair_baseline_ids.try_set(baseline);
+                let _ = pair_state.try_set(Some(WebPairCodeState {
+                    code,
+                    expires_at,
+                    created_at_host_ms,
+                }));
+                let _ = now_tick.try_set(canban_types::now());
+            }
+        });
     };
 
     let start_or_update_server =
@@ -4281,19 +4334,16 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
             if let Some(cf_url) = cf_url_clean {
                 params["cloudflare_url"] = json!(cf_url);
             }
-            run_host_web_rpc(
+            HostWebRpcContext {
                 ui,
-                host_id,
                 request_epoch,
-                epoch,
-                web_busy,
-                web_err,
-                "web.server.start",
-                params,
-                move |val| {
-                    apply_status(val);
-                },
-            );
+                expected_epoch: epoch,
+                busy: web_busy,
+                err: web_err,
+            }
+            .call(host_id, "web.server.start", params, move |val| {
+                apply_status(val);
+            });
         };
 
     let stop_server = move || {
@@ -4320,23 +4370,20 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
             });
             return;
         }
-        run_host_web_rpc(
+        HostWebRpcContext {
             ui,
-            host_id,
             request_epoch,
-            epoch,
-            web_busy,
-            web_err,
-            "web.server.stop",
-            json!({}),
-            move |val| {
-                let _ = pair_open.try_set(false);
-                let _ = pair_state.try_set(None);
-                let _ = pair_baseline_ids.try_set(None);
-                let _ = just_paired_label.try_set(None);
-                apply_status(val);
-            },
-        );
+            expected_epoch: epoch,
+            busy: web_busy,
+            err: web_err,
+        }
+        .call(host_id, "web.server.stop", json!({}), move |val| {
+            let _ = pair_open.try_set(false);
+            let _ = pair_state.try_set(None);
+            let _ = pair_baseline_ids.try_set(None);
+            let _ = just_paired_label.try_set(None);
+            apply_status(val);
+        });
     };
 
     let save_cloudflare_config = move || {
@@ -5245,13 +5292,15 @@ fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement {
                             let label_done = dev_label_notify.clone();
                             let target_host = selected_host.get_untracked();
                             let epoch = request_epoch.get_untracked();
-                            run_host_web_rpc(
+                            HostWebRpcContext {
                                 ui,
-                                target_host,
                                 request_epoch,
-                                epoch,
-                                web_busy,
-                                web_err,
+                                expected_epoch: epoch,
+                                busy: web_busy,
+                                err: web_err,
+                            }
+                            .call(
+                                target_host,
                                 "web.session.revoke",
                                 json!({ "id": sid_rpc }),
                                 move |_| {

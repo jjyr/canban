@@ -1143,9 +1143,9 @@ pub(super) fn workbench_shell(ui: Ui) -> impl IntoElement {
             && ui.files.workbench_tab.get() == WorkbenchTab::Shell
             && has_live_target.get()
             && !active_is_ended.get()
-            && !ui.focused_pane().quick_open.get()
-            && ui.utility_popup.get().is_empty()
-            && !ui.native_modal.get(),
+            && !ui.focused_pane().overlays.quick_open.get()
+            && ui.utility_bar.popup.get().is_empty()
+            && !ui.overlays.native_modal.get(),
     };
     let status_fn = move || {
         target.with(|t| {

@@ -151,8 +151,8 @@ pub fn go(ui: Ui, forward: bool) {
     history.entries[history.index] = target.clone();
     ui.history.set(history);
     batch(move || {
-        ui.quick_open.set(false);
-        ui.utility_popup.set(String::new());
+        ui.overlays.quick_open.set(false);
+        ui.utility_bar.popup.set(String::new());
         ui.agent_popover.close();
         ui.terminal_close_confirm.set(None);
         ui.clear_output();

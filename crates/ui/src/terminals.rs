@@ -33,7 +33,8 @@ pub(crate) fn host_connect_epoch(ui: Ui, host_id: &str) -> u64 {
     if host_id.is_empty() || host_id == "local" {
         return 0;
     }
-    ui.host_connect_epochs
+    ui.host_previews
+        .connect_epochs
         .with(|m| m.get(host_id).copied().unwrap_or(0))
 }
 
@@ -96,7 +97,7 @@ pub(crate) fn estimate_terminal_size_for_layout(
 }
 
 pub(crate) fn launch_terminal_size(ui: Ui, for_card_split: bool) -> Option<(u16, u16)> {
-    let font_size = ui.utility.with_untracked(|v| {
+    let font_size = ui.utility_bar.data.with_untracked(|v| {
         v["preferences"]["terminal_font_size"]
             .as_u64()
             .map(|n| n as u16)
@@ -179,7 +180,7 @@ pub(crate) fn attach_launch_size_for_bounds(
         return;
     }
     if let Some((pane_w, pane_h)) = pane_bounds {
-        let font_size = ui.utility.with_untracked(|v| {
+        let font_size = ui.utility_bar.data.with_untracked(|v| {
             v["preferences"]["terminal_font_size"]
                 .as_u64()
                 .map(|n| n as u16)
@@ -855,7 +856,7 @@ pub fn close_entry_confirmed(ui: Ui, id: &str) {
     let request_key = ui.next_request_key();
     let params = json!({"terminal_id": rpc_id, "request_key": request_key});
     ui.spawn(async move {
-        if ui.rpc_dispatcher.with(|rpc| rpc.is_some()) {
+        if ui.host_hooks.rpc_dispatcher.with(|rpc| rpc.is_some()) {
             let result = ui.call_pane_rpc("terminal.close", params).await;
             finish_optimistic_close(ui, &ctx, result.map_err(|error| format!("{error:#}")));
             return;
@@ -927,16 +928,16 @@ pub fn bindings(ui: Ui) {
         let active_side = ui.panes.active.get() == ui.pane_side;
         if !active_side
             || !on_workbench_shell
-            || ui.quick_open.get()
+            || ui.overlays.quick_open.get()
             || ui.terminal_rename.get().is_some()
             || ui.terminal_close_confirm.get().is_some()
-            || ui.worktree_modal.get().is_some()
-            || ui.worktree_promote.get().is_some()
-            || ui.worktree_remove_confirm.get().is_some()
-            || ui.project_archive_confirm.get().is_some()
-            || ui.project_restore_modal.get().is_some()
+            || ui.overlays.worktree_modal.get().is_some()
+            || ui.overlays.worktree_promote.get().is_some()
+            || ui.overlays.worktree_remove_confirm.get().is_some()
+            || ui.overlays.project_archive_confirm.get().is_some()
+            || ui.overlays.project_restore_modal.get().is_some()
             || ui.files.has_modal_open()
-            || !ui.utility_popup.get().is_empty()
+            || !ui.utility_bar.popup.get().is_empty()
         {
             return;
         }

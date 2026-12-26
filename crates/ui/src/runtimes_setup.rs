@@ -123,26 +123,29 @@ fn refresh_catalog_for_host_inner(ui: Ui, host_id: &str, force_refresh: bool) {
     } else {
         host_id.trim().to_owned()
     };
-    if !force_refresh && ui.agent_catalog_loading.get_untracked() {
+    if !force_refresh && ui.catalog_sync.loading.get_untracked() {
         let same_host = ui
-            .agent_catalog_loading_host
+            .catalog_sync
+            .loading_host
             .try_with(|h| h.as_deref() == Some(target_host.as_str()))
             .unwrap_or(false);
         if same_host {
             let _ = ui
-                .agent_catalog_requested
+                .catalog_sync
+                .requested
                 .try_with(|r| *r = Some(target_host));
             return;
         }
     }
-    let catalog_epoch = ui.agent_catalog_epoch.get_untracked() + 1;
-    ui.agent_catalog_epoch.set(catalog_epoch);
-    ui.agent_catalog_loading.set(true);
+    let catalog_epoch = ui.catalog_sync.catalog_epoch.get_untracked() + 1;
+    ui.catalog_sync.catalog_epoch.set(catalog_epoch);
+    ui.catalog_sync.loading.set(true);
     let _ = ui
-        .agent_catalog_loading_host
+        .catalog_sync
+        .loading_host
         .try_with(|h| *h = Some(target_host.clone()));
-    let _ = ui.agent_catalog_requested.try_with(|r| *r = None);
-    let start_cfg_epoch = ui.agent_config_epoch.get_untracked();
+    let _ = ui.catalog_sync.requested.try_with(|r| *r = None);
+    let start_cfg_epoch = ui.catalog_sync.config_epoch.get_untracked();
     ui.spawn(async move {
         let req_host = target_host.clone();
         let result = blocking(move || {
@@ -154,16 +157,17 @@ fn refresh_catalog_for_host_inner(ui: Ui, host_id: &str, force_refresh: bool) {
             crate::routed_call("agent.catalog", params, None)
         })
         .await;
-        if ui.agent_catalog_epoch.try_get() != Some(catalog_epoch) {
+        if ui.catalog_sync.catalog_epoch.try_get() != Some(catalog_epoch) {
             return;
         }
-        let _ = ui.agent_catalog_loading.try_set(false);
-        let _ = ui.agent_catalog_loading_host.try_with(|h| *h = None);
+        let _ = ui.catalog_sync.loading.try_set(false);
+        let _ = ui.catalog_sync.loading_host.try_with(|h| *h = None);
         match result {
             Ok(Ok(mut val)) => {
                 let cur_profiles = ui.all_runtimes.try_get().unwrap_or_default();
                 let ops: Vec<Value> = ui
-                    .pending_catalog_ops
+                    .catalog_sync
+                    .pending_ops
                     .try_with(|list| {
                         let ops = list
                             .iter()
@@ -187,7 +191,7 @@ fn refresh_catalog_for_host_inner(ui: Ui, host_id: &str, force_refresh: bool) {
                 let _ = ui.operation_error.try_set(e.to_string());
             }
         }
-        let follow_up = ui.agent_catalog_requested.try_with(|r| r.take()).flatten();
+        let follow_up = ui.catalog_sync.requested.try_with(|r| r.take()).flatten();
         if let Some(next_host) = follow_up {
             refresh_catalog_for_host(ui, &next_host);
         }
@@ -736,11 +740,12 @@ pub(crate) fn dispatch_agents_save(ui: Ui, payload: Value, on_ok: impl FnOnce(&C
     let prev_onboarded = ui.onboarded.get_untracked();
     let prev_cat = raw_cat.clone();
 
-    let next_epoch = ui.agent_config_epoch.get_untracked() + 1;
-    ui.agent_config_epoch.set(next_epoch);
-    if ui.agent_catalog_loading.get_untracked() || prev_cat.is_null() {
+    let next_epoch = ui.catalog_sync.config_epoch.get_untracked() + 1;
+    ui.catalog_sync.config_epoch.set(next_epoch);
+    if ui.catalog_sync.loading.get_untracked() || prev_cat.is_null() {
         let _ = ui
-            .pending_catalog_ops
+            .catalog_sync
+            .pending_ops
             .try_with(|list| list.push((next_epoch, payload.clone())));
     }
     ui.update_runtimes(|all, def| apply_op_to_profiles(all, def, &payload, &raw_cat));
@@ -1146,16 +1151,49 @@ fn assemble_command_argv(command_raw: &str, args_raw: &str) -> Result<Vec<String
     Ok(argv)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Stateful inline command-line override editor for runtime profiles.
+#[derive(Clone, Copy)]
+struct CommandEditorSignals {
+    target: Signal<Option<String>>,
+    bin_draft: Signal<String>,
+    args_draft: Signal<String>,
+    error: Signal<String>,
+}
+
+impl CommandEditorSignals {
+    fn new() -> Self {
+        Self {
+            target: signal(None),
+            bin_draft: signal(String::new()),
+            args_draft: signal(String::new()),
+            error: signal(String::new()),
+        }
+    }
+
+    fn toggle_for(self, profile_id: &str, seed_bin: &str, seed_args: &str) {
+        self.error.set(String::new());
+        if self.target.get_untracked().as_deref() == Some(profile_id) {
+            self.target.set(None);
+        } else {
+            self.bin_draft.set(seed_bin.to_owned());
+            self.args_draft.set(seed_args.to_owned());
+            self.target.set(Some(profile_id.to_owned()));
+        }
+    }
+}
+
 fn agent_command_inline_editor(
     ui: Ui,
     profile_id: String,
     preset_default: Option<Vec<String>>,
-    command_target: Signal<Option<String>>,
-    command_bin_draft: Signal<String>,
-    command_args_draft: Signal<String>,
-    command_error: Signal<String>,
+    editor: CommandEditorSignals,
 ) -> AnyElement {
+    let CommandEditorSignals {
+        target: command_target,
+        bin_draft: command_bin_draft,
+        args_draft: command_args_draft,
+        error: command_error,
+    } = editor;
     let save_id = profile_id.clone();
     let reset_id = profile_id;
     let has_preset = preset_default.is_some();
@@ -1345,22 +1383,52 @@ fn apply_orchestrator_update(orch: &mut OrchestratorConfig, update: Orchestrator
 type ModelSelectFn = std::rc::Rc<dyn Fn(Option<String>, bool)>;
 type EffortSelectFn = std::rc::Rc<dyn Fn(Option<String>)>;
 
-#[allow(clippy::too_many_arguments)]
+/// Shared inline custom-model editor state for runtime profile and orchestrator selectors.
+#[derive(Clone, Copy)]
+struct CustomModelEditorSignals {
+    target: Signal<Option<String>>,
+    draft: Signal<String>,
+}
+
+impl CustomModelEditorSignals {
+    fn new() -> Self {
+        Self {
+            target: signal(None),
+            draft: signal(String::new()),
+        }
+    }
+}
+
+/// Parent-child model and effort overrides for a runtime profile or orchestrator role.
+struct InheritedModelSelection {
+    explicit_model: Option<String>,
+    inherited_model: Option<String>,
+    explicit_effort: Option<String>,
+    inherited_effort: Option<String>,
+    has_parent: bool,
+}
+
 fn render_model_effort_buttons(
     ui: Ui,
     target_id: String,
-    inherited_model: Option<String>,
-    explicit_model: Option<String>,
-    inherited_effort: Option<String>,
-    explicit_effort: Option<String>,
-    has_parent: bool,
+    selection: InheritedModelSelection,
     inherit_default_prefix: &str,
     caps: EngineCatalogCaps,
-    custom_model_target: Signal<Option<String>>,
-    custom_model_draft: Signal<String>,
-    on_select_model: ModelSelectFn,
-    on_select_effort: EffortSelectFn,
+    custom_editor: CustomModelEditorSignals,
+    callbacks: (ModelSelectFn, EffortSelectFn),
 ) -> AnyElement {
+    let InheritedModelSelection {
+        explicit_model,
+        inherited_model,
+        explicit_effort,
+        inherited_effort,
+        has_parent,
+    } = selection;
+    let CustomModelEditorSignals {
+        target: custom_model_target,
+        draft: custom_model_draft,
+    } = custom_editor;
+    let (on_select_model, on_select_effort) = callbacks;
     let active_model_id = explicit_model.as_deref().or(inherited_model.as_deref());
     let is_orch_mode =
         caps.supports_orchestrator && active_model_id.is_some_and(is_orchestrator_model_id);
@@ -1592,18 +1660,12 @@ fn render_model_effort_buttons(
         .into_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn profile_model_effort_buttons(
     ui: Ui,
     profile_id: String,
-    effective_model: Option<String>,
-    explicit_model: Option<String>,
-    effective_effort: Option<String>,
-    explicit_effort: Option<String>,
-    is_identity: bool,
+    selection: InheritedModelSelection,
     caps: EngineCatalogCaps,
-    custom_model_target: Signal<Option<String>>,
-    custom_model_draft: Signal<String>,
+    custom_editor: CustomModelEditorSignals,
 ) -> AnyElement {
     let pid_m = profile_id.clone();
     let on_model: ModelSelectFn = std::rc::Rc::new(move |chosen, clear_eff| {
@@ -1637,37 +1699,47 @@ fn profile_model_effort_buttons(
     render_model_effort_buttons(
         ui,
         profile_id,
-        effective_model,
-        explicit_model,
-        effective_effort,
-        explicit_effort,
-        is_identity,
+        selection,
         "Default (Inherit from Agent)",
         caps,
-        custom_model_target,
-        custom_model_draft,
-        on_model,
-        on_effort,
+        custom_editor,
+        (on_model, on_effort),
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn orchestrator_role_row(
-    ui: Ui,
+struct OrchestratorRoleRowSpec {
     role: OrchestratorRoleKind,
     row_label: &'static str,
     candidate_models: Vec<canban_runtimes::ModelOption>,
-    explicit_model: Option<String>,
-    inherited_model: Option<String>,
-    explicit_effort: Option<String>,
-    inherited_effort: Option<String>,
-    has_parent: bool,
+    selection: InheritedModelSelection,
     target_key: String,
+}
+
+fn orchestrator_role_row(
+    ui: Ui,
+    spec: OrchestratorRoleRowSpec,
     caps: &EngineCatalogCaps,
-    custom_model_target: Signal<Option<String>>,
-    custom_model_draft: Signal<String>,
+    custom_editor: CustomModelEditorSignals,
     on_update: std::rc::Rc<dyn Fn(OrchestratorFieldUpdate)>,
 ) -> AnyElement {
+    let OrchestratorRoleRowSpec {
+        role,
+        row_label,
+        candidate_models,
+        selection:
+            InheritedModelSelection {
+                explicit_model,
+                inherited_model,
+                explicit_effort,
+                inherited_effort,
+                has_parent,
+            },
+        target_key,
+    } = spec;
+    let CustomModelEditorSignals {
+        target: custom_model_target,
+        draft: custom_model_draft,
+    } = custom_editor;
     let default_fallback = role.default_model();
     let model_label = match (&explicit_model, &inherited_model) {
         (Some(m), _) => format!("{} ▾", caps.model_label(m)),
@@ -1851,22 +1923,40 @@ fn orchestrator_role_row(
         .into_element()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn orchestrator_subpanel(
+fn global_orchestrator_subpanel(
     ui: Ui,
-    target_id: String,
-    caps: EngineCatalogCaps,
+    profile_id: String,
+    explicit_model: Option<String>,
     explicit_orch: Option<OrchestratorConfig>,
-    inherited_orch: Option<OrchestratorConfig>,
-    has_parent: bool,
-    custom_model_target: Signal<Option<String>>,
-    custom_model_draft: Signal<String>,
-    on_update: std::rc::Rc<dyn Fn(OrchestratorFieldUpdate)>,
+    caps: EngineCatalogCaps,
+    custom_editor: CustomModelEditorSignals,
 ) -> AnyElement {
+    let pid = profile_id.clone();
+    let exp_m = explicit_model;
+    let exp_o = explicit_orch.clone();
+    let on_update: std::rc::Rc<dyn Fn(OrchestratorFieldUpdate)> = std::rc::Rc::new(move |upd| {
+        let mut next = exp_o.clone().unwrap_or_default();
+        apply_orchestrator_update(&mut next, upd);
+        let normalized = next.into_non_empty();
+        let mut payload = json!({
+            "op": "set_profile_options",
+            "id": pid,
+            "orchestrator": normalized.as_ref().map(|o| json!(o)).unwrap_or(Value::Null),
+        });
+        if exp_m.is_none() {
+            payload["model"] = json!(ORCHESTRATOR_MODEL_ID);
+        }
+        dispatch_agents_save(ui, payload, |_| {});
+    });
+    let custom_model_target = custom_editor.target;
+    let custom_model_draft = custom_editor.draft;
     let exp = explicit_orch.unwrap_or_default().normalized();
-    let inh = inherited_orch.unwrap_or_default().normalized();
-    let planner_key = format!("{target_id}:{}", OrchestratorRoleKind::Planner.key_suffix());
-    let worker_key = format!("{target_id}:{}", OrchestratorRoleKind::Worker.key_suffix());
+    let inh = OrchestratorConfig::default();
+    let planner_key = format!(
+        "{profile_id}:{}",
+        OrchestratorRoleKind::Planner.key_suffix()
+    );
+    let worker_key = format!("{profile_id}:{}", OrchestratorRoleKind::Worker.key_suffix());
     let active_custom = custom_model_target.get();
     let editing_role = if active_custom.as_deref() == Some(planner_key.as_str()) {
         Some((OrchestratorRoleKind::Planner, exp.planner_effort.clone()))
@@ -1878,38 +1968,44 @@ fn orchestrator_subpanel(
 
     let planner_row = orchestrator_role_row(
         ui,
-        OrchestratorRoleKind::Planner,
-        "Planner",
-        caps.planner_models(),
-        exp.planner_model,
-        inh.planner_model,
-        exp.planner_effort,
-        inh.planner_effort,
-        has_parent,
-        planner_key,
+        OrchestratorRoleRowSpec {
+            role: OrchestratorRoleKind::Planner,
+            row_label: "Planner",
+            candidate_models: caps.planner_models(),
+            selection: InheritedModelSelection {
+                explicit_model: exp.planner_model,
+                inherited_model: inh.planner_model,
+                explicit_effort: exp.planner_effort,
+                inherited_effort: inh.planner_effort,
+                has_parent: false,
+            },
+            target_key: planner_key,
+        },
         &caps,
-        custom_model_target,
-        custom_model_draft,
+        custom_editor,
         on_update.clone(),
     );
     let worker_row = orchestrator_role_row(
         ui,
-        OrchestratorRoleKind::Worker,
-        "Worker",
-        caps.worker_models(),
-        exp.worker_model,
-        inh.worker_model,
-        exp.worker_effort,
-        inh.worker_effort,
-        has_parent,
-        worker_key,
+        OrchestratorRoleRowSpec {
+            role: OrchestratorRoleKind::Worker,
+            row_label: "Worker",
+            candidate_models: caps.worker_models(),
+            selection: InheritedModelSelection {
+                explicit_model: exp.worker_model,
+                inherited_model: inh.worker_model,
+                explicit_effort: exp.worker_effort,
+                inherited_effort: inh.worker_effort,
+                has_parent: false,
+            },
+            target_key: worker_key,
+        },
         &caps,
-        custom_model_target,
-        custom_model_draft,
+        custom_editor,
         on_update.clone(),
     );
 
-    let custom_editor = if let Some((role, cur_eff)) = editing_role {
+    let custom_editor_view = if let Some((role, cur_eff)) = editing_role {
         let caps_c = caps.clone();
         let cb_save = on_update.clone();
         let cb_reset = on_update;
@@ -1975,50 +2071,8 @@ fn orchestrator_subpanel(
         .gap_1p5()
         .child(planner_row)
         .child(worker_row)
-        .child(custom_editor)
+        .child(custom_editor_view)
         .into_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn global_orchestrator_subpanel(
-    ui: Ui,
-    profile_id: String,
-    explicit_model: Option<String>,
-    explicit_orch: Option<OrchestratorConfig>,
-    inherited_orch: Option<OrchestratorConfig>,
-    is_identity: bool,
-    caps: EngineCatalogCaps,
-    custom_model_target: Signal<Option<String>>,
-    custom_model_draft: Signal<String>,
-) -> AnyElement {
-    let pid = profile_id.clone();
-    let exp_m = explicit_model;
-    let exp_o = explicit_orch.clone();
-    let on_update: std::rc::Rc<dyn Fn(OrchestratorFieldUpdate)> = std::rc::Rc::new(move |upd| {
-        let mut next = exp_o.clone().unwrap_or_default();
-        apply_orchestrator_update(&mut next, upd);
-        let normalized = next.into_non_empty();
-        let mut payload = json!({
-            "op": "set_profile_options",
-            "id": pid,
-            "orchestrator": normalized.as_ref().map(|o| json!(o)).unwrap_or(Value::Null),
-        });
-        if exp_m.is_none() && !is_identity {
-            payload["model"] = json!(ORCHESTRATOR_MODEL_ID);
-        }
-        dispatch_agents_save(ui, payload, |_| {});
-    });
-    orchestrator_subpanel(
-        ui,
-        profile_id,
-        caps,
-        explicit_orch,
-        inherited_orch,
-        is_identity,
-        custom_model_target,
-        custom_model_draft,
-        on_update,
-    )
 }
 
 fn custom_model_inline_editor(
@@ -2026,9 +2080,10 @@ fn custom_model_inline_editor(
     profile_id: String,
     explicit_effort: Option<String>,
     caps: EngineCatalogCaps,
-    custom_model_target: Signal<Option<String>>,
-    custom_model_draft: Signal<String>,
+    custom_editor: CustomModelEditorSignals,
 ) -> AnyElement {
+    let custom_model_target = custom_editor.target;
+    let custom_model_draft = custom_editor.draft;
     let save_id = profile_id.clone();
     let clear_id = profile_id;
     view()
@@ -2210,8 +2265,7 @@ fn agent_tile(
 
 /// Dedicated Onboarding & Re-runnable Agent Setup screen (`page == "agent-setup"`).
 pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
-    if ui.agent_catalog.with_untracked(Value::is_null) || !ui.agent_catalog_loading.get_untracked()
-    {
+    if ui.agent_catalog.with_untracked(Value::is_null) || !ui.catalog_sync.loading.get_untracked() {
         refresh_catalog(ui);
     }
 
@@ -2308,7 +2362,7 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                         )
                         .trailing(compact_action(
                             move || {
-                                if ui.agent_catalog_loading.get() {
+                                if ui.catalog_sync.loading.get() {
                                     "Scanning…"
                                 } else {
                                     "Rescan"
@@ -2323,7 +2377,7 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                         .child(dynamic(move || {
                             let rows = catalog_agents(ui);
                             let probing = ui.agent_catalog.with(Value::is_null)
-                                && ui.agent_catalog_loading.get();
+                                && ui.catalog_sync.loading.get();
                             let installed: Vec<Value> = rows
                                 .iter()
                                 .filter(|r| r["installed"] == true)
@@ -2363,7 +2417,7 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
 
                             let missing_count = missing.len();
                             let show_missing = show_uninstalled.get();
-                            let loading_catalog = rows.is_empty() && ui.agent_catalog_loading.get();
+                            let loading_catalog = rows.is_empty() && ui.catalog_sync.loading.get();
                             view()
                                 .gap_2p5()
                                 .child(if loading_catalog {
@@ -2461,8 +2515,8 @@ pub fn onboarding_screen(ui: Ui) -> impl IntoElement {
                                             "default_engine": primary,
                                         }),
                                         move |val| {
-                                            let next_ep = ui.agent_config_epoch.get_untracked() + 1;
-                                            ui.agent_config_epoch.set(next_ep);
+                                            let next_ep = ui.catalog_sync.config_epoch.get_untracked() + 1;
+                                            ui.catalog_sync.config_epoch.set(next_ep);
                                             if let Ok(cfg) = serde_json::from_value::<Config>(val) {
                                                 ui.agent_catalog.update(|cat| {
                                                     if cat.is_null() {
@@ -2596,8 +2650,7 @@ fn agent_env_toggle_button(
 
 /// Global Settings section for machine-level CLI Runtimes (`agy`, `codex`, `claude`, `pi`, …).
 pub fn global_settings_section(ui: Ui) -> impl IntoElement {
-    if ui.agent_catalog.with_untracked(Value::is_null) || !ui.agent_catalog_loading.get_untracked()
-    {
+    if ui.agent_catalog.with_untracked(Value::is_null) || !ui.catalog_sync.loading.get_untracked() {
         refresh_catalog(ui);
     }
 
@@ -2608,12 +2661,8 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
     let custom_agent_cmd = signal(String::new());
     let custom_agent_args = signal(String::new());
     let custom_agent_error = signal(String::new());
-    let custom_model_target = signal(Option::<String>::None);
-    let custom_model_draft = signal(String::new());
-    let command_target = signal(Option::<String>::None);
-    let command_bin_draft = signal(String::new());
-    let command_args_draft = signal(String::new());
-    let command_error = signal(String::new());
+    let custom_editor = CustomModelEditorSignals::new();
+    let cmd_editor = CommandEditorSignals::new();
     let env_target = signal(Option::<String>::None);
     let skill_copied = signal(false);
     let skill_cmd = skill_install_command();
@@ -2662,7 +2711,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
             ))
             .child(compact_action(
                 move || {
-                    if ui.agent_catalog_loading.get() {
+                    if ui.catalog_sync.loading.get() {
                         "Scanning…"
                     } else {
                         "Reload"
@@ -2671,7 +2720,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                 Variant::Quiet,
                 move |_| {
                     dispatch_then(ui, "config.reload", json!({}), move |_| {
-                        ui.agent_config_epoch.update(|v| *v += 1);
+                        ui.catalog_sync.config_epoch.update(|v| *v += 1);
                         force_refresh_catalog(ui);
                     });
                 },
@@ -2830,9 +2879,9 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                 let rows = catalog_agents(ui);
                 let all_profs = ui.all_runtimes.get();
                 let cat_val = ui.agent_catalog.get();
-                let probing = cat_val.is_null() && ui.agent_catalog_loading.get();
-                let active_custom_model = custom_model_target.get();
-                let active_command = command_target.get();
+                let probing = cat_val.is_null() && ui.catalog_sync.loading.get();
+                let active_custom_model = custom_editor.target.get();
+                let active_command = cmd_editor.target.get();
                 let enabled_direct: Vec<RuntimeConfig> = all_profs
                     .into_iter()
                     .filter(|p| !p.is_identity() && p.enabled)
@@ -2870,7 +2919,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
 
                 let count = extra_rows.len();
                 let show_extra = show_all_catalog.get();
-                let loading_catalog = rows.is_empty() && ui.agent_catalog_loading.get();
+                let loading_catalog = rows.is_empty() && ui.catalog_sync.loading.get();
                 view()
                     .gap_3()
                     .child(if loading_catalog {
@@ -3044,14 +3093,21 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                                                             .child(profile_model_effort_buttons(
                                                                 ui,
                                                                 pid.clone(),
-                                                                prof.model.clone(),
-                                                                explicit_model.clone(),
-                                                                prof.effort.clone(),
-                                                                explicit_effort.clone(),
-                                                                false,
+                                                                InheritedModelSelection {
+                                                                    explicit_model: explicit_model
+                                                                        .clone(),
+                                                                    inherited_model: prof
+                                                                        .model
+                                                                        .clone(),
+                                                                    explicit_effort: explicit_effort
+                                                                        .clone(),
+                                                                    inherited_effort: prof
+                                                                        .effort
+                                                                        .clone(),
+                                                                    has_parent: false,
+                                                                },
                                                                 caps.clone(),
-                                                                custom_model_target,
-                                                                custom_model_draft,
+                                                                custom_editor,
                                                             ))
                                                             .child(compact_action(
                                                                 if is_editing_command {
@@ -3065,22 +3121,11 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                                                                     Variant::Quiet
                                                                 },
                                                                 move |_| {
-                                                                    command_error.set(String::new());
-                                                                    if command_target
-                                                                        .get_untracked()
-                                                                        .as_deref()
-                                                                        == Some(cmd_pid.as_str())
-                                                                    {
-                                                                        command_target.set(None);
-                                                                    } else {
-                                                                        command_bin_draft
-                                                                            .set(seed_bin.clone());
-                                                                        command_args_draft
-                                                                            .set(seed_args.clone());
-                                                                        command_target.set(Some(
-                                                                            cmd_pid.clone(),
-                                                                        ));
-                                                                    }
+                                                                    cmd_editor.toggle_for(
+                                                                        &cmd_pid,
+                                                                        &seed_bin,
+                                                                        &seed_args,
+                                                                    );
                                                                 },
                                                             ))
                                                             .child(agent_env_toggle_button(
@@ -3118,11 +3163,8 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                                                         pid.clone(),
                                                         explicit_model,
                                                         explicit_orch,
-                                                        None,
-                                                        false,
                                                         caps.clone(),
-                                                        custom_model_target,
-                                                        custom_model_draft,
+                                                        custom_editor,
                                                     ))
                                                     .into_element()
                                             } else {
@@ -3134,8 +3176,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                                                     pid.clone(),
                                                     explicit_effort,
                                                     caps,
-                                                    custom_model_target,
-                                                    custom_model_draft,
+                                                    custom_editor,
                                                 )
                                             } else {
                                                 view().into_element()
@@ -3145,10 +3186,7 @@ pub fn global_settings_section(ui: Ui) -> impl IntoElement {
                                                     ui,
                                                     pid.clone(),
                                                     preset_default,
-                                                    command_target,
-                                                    command_bin_draft,
-                                                    command_args_draft,
-                                                    command_error,
+                                                    cmd_editor,
                                                 )
                                             } else {
                                                 view().into_element()

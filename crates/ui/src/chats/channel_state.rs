@@ -205,7 +205,7 @@ pub fn active_drawer_host(ui: Ui) -> String {
     let (target_host, bot_id) = ui.chats.bot_settings.with_untracked(|s| {
         (
             s.target_host_id.trim().to_owned(),
-            s.bot_id.trim().to_owned(),
+            s.edit_bot_id().unwrap_or_default().trim().to_owned(),
         )
     });
     if !bot_id.is_empty() {
@@ -423,23 +423,21 @@ pub fn create_bot(
     let trimmed_name = name.trim().to_owned();
     if trimmed_name.is_empty() {
         ui.chats.bot_settings.update(|s| {
-            s.error = "Bot name is required".to_owned();
+            s.finish_save_err("Bot name is required".to_owned());
         });
         return;
     }
     let target_host = active_drawer_host(ui);
     if let Some(offline_err) = super::state::offline_remote_host_error(ui, &target_host) {
         ui.chats.bot_settings.update(|s| {
-            s.saving = false;
-            s.error = offline_err.clone();
+            s.finish_save_err(offline_err.clone());
         });
         ui.notify_error(offline_err);
         return;
     }
-    ui.chats.bot_settings.update(|s| {
-        s.saving = true;
-        s.error.clear();
-    });
+    ui.chats
+        .bot_settings
+        .update(super::state::BotSettingsDraft::begin_save);
     let policy = permission.to_policy();
     let mut params = json!({
         "name": trimmed_name,
@@ -471,15 +469,8 @@ pub fn create_bot(
                     super::state::hydrate_and_record_created_bot(ui, &val, &target_host);
                 crate::presenter::refresh(ui);
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                    s.saving = false;
-                    s.dirty = false;
-                    s.create_mode = false;
-                    s.target_host_id = target_host.clone();
-                    s.bot_id = bot_id.clone();
-                    s.slug = val["bot"]["slug"].as_str().unwrap_or_default().to_owned();
-                    s.builtin = false;
-                    s.is_main = false;
-                    s.error.clear();
+                    let slug = val["bot"]["slug"].as_str().unwrap_or_default().to_owned();
+                    s.transition_created_to_edit(target_host.clone(), bot_id.clone(), slug);
                     let _ = ui.chats.bot_settings.try_set(s);
                 }
                 ui.chats.orchestration.close();
@@ -497,8 +488,7 @@ pub fn create_bot(
             Err(err) => {
                 let msg = format!("{err:#}");
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                    s.saving = false;
-                    s.error = msg.clone();
+                    s.finish_save_err(msg.clone());
                     let _ = ui.chats.bot_settings.try_set(s);
                 }
                 ui.notify_error(format!("Failed to create Bot: {msg}"));
@@ -524,18 +514,16 @@ pub fn delete_bot(ui: Ui, bot_id: String) {
     let target_host = resolve_target_host(ui, Some(&bot_id));
     if let Some(offline_err) = super::state::offline_remote_host_error(ui, &target_host) {
         ui.chats.bot_settings.update(|s| {
-            s.saving = false;
-            s.confirm_delete = false;
-            s.error = offline_err.clone();
+            s.disarm_delete();
+            s.finish_save_err(offline_err.clone());
         });
         ui.notify_error(offline_err);
         return;
     }
     let op_id = ui.begin_in_flight(bot_id.clone(), InFlightMutationKind::BotDelete);
-    ui.chats.bot_settings.update(|s| {
-        s.saving = true;
-        s.error.clear();
-    });
+    ui.chats
+        .bot_settings
+        .update(super::state::BotSettingsDraft::begin_save);
     let _ = ui.chats.drawer_open.try_set(false);
     super::state::open_main(ui);
     ui.spawn(async move {
@@ -551,9 +539,8 @@ pub fn delete_bot(ui: Ui, bot_id: String) {
                 ui.record_committed_write("bot.delete", &val, &target_host);
                 ui.finish_in_flight(op_id, true, None);
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                    s.saving = false;
-                    s.confirm_delete = false;
-                    s.error.clear();
+                    s.disarm_delete();
+                    s.finish_save_ok();
                     let _ = ui.chats.bot_settings.try_set(s);
                 }
                 crate::presenter::refresh(ui);
@@ -562,8 +549,8 @@ pub fn delete_bot(ui: Ui, bot_id: String) {
             Err(err) => {
                 let msg = format!("{err:#}");
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                    s.saving = false;
-                    s.error = msg.clone();
+                    s.disarm_delete();
+                    s.finish_save_err(msg.clone());
                     let _ = ui.chats.bot_settings.try_set(s);
                 }
                 ui.finish_in_flight(op_id, false, Some(format!("Failed to delete Bot: {msg}")));

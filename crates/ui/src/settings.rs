@@ -880,7 +880,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         let cur = ui.settings_host.get();
         if last_host.get() != cur {
             last_host.replace(cur);
-            ui.diagnostics.set(serde_json::Value::Null);
+            ui.diagnostics_ui.data.set(serde_json::Value::Null);
             ui.diagnostics_logs.set(serde_json::Value::Null);
             ui.agent_catalog.set(serde_json::Value::Null);
         }
@@ -1171,7 +1171,7 @@ fn acp_runtimes_section(ui: Ui) -> impl IntoElement {
         let hid = host_id.get();
         crate::chats::state::acp_runtimes_for_host(ui, &hid)
     });
-    let is_loading = computed(move || state.with(|s| s.loading) || ui.agent_catalog_loading.get());
+    let is_loading = computed(move || state.with(|s| s.loading) || ui.catalog_sync.loading.get());
 
     settings_section("Agent Runtimes", "")
         .trailing(
@@ -1387,10 +1387,11 @@ pub fn archived_projects_section(ui: Ui) -> impl IntoElement {
 
     effect(move || {
         let hid = ui.settings_host.get();
-        let _reload = ui.archived_projects_reload.get();
+        let _reload = ui.archive.projects_reload.get();
         if !crate::backend::is_connected() {
             let preview = ui
-                .archived_projects_preview
+                .archive
+                .projects_preview
                 .get()
                 .unwrap_or_else(|| gallery_archived_projects(&hid));
             items.set(preview);
@@ -1466,7 +1467,7 @@ pub fn archived_projects_section(ui: Ui) -> impl IntoElement {
                         },
                         Variant::Secondary,
                         move |_| {
-                            ui.archived_projects_reload.update(|n| *n += 1);
+                            ui.archive.projects_reload.update(|n| *n += 1);
                         },
                     )
                     .disabled(move || loading.get()),
@@ -1568,7 +1569,7 @@ pub fn archived_projects_section(ui: Ui) -> impl IntoElement {
                                     "Restore…",
                                     Variant::Secondary,
                                     move |_| {
-                                        ui.project_restore_modal.set(Some((
+                                        ui.overlays.project_restore_modal.set(Some((
                                             host_for_restore.clone(),
                                             item_for_restore.clone(),
                                         )));

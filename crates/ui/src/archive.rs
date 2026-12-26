@@ -18,7 +18,7 @@ pub enum ArchiveTab {
 }
 
 pub fn active_tab(ui: Ui) -> ArchiveTab {
-    ui.archive_folds.with(|folds| {
+    ui.archive.folds.with(|folds| {
         if folds.contains(CARDS_TAB_MARKER) {
             ArchiveTab::Cards
         } else {
@@ -28,7 +28,7 @@ pub fn active_tab(ui: Ui) -> ArchiveTab {
 }
 
 pub fn set_tab(ui: Ui, tab: ArchiveTab) {
-    ui.archive_folds.update(|folds| match tab {
+    ui.archive.folds.update(|folds| match tab {
         ArchiveTab::Conversations => {
             folds.remove(CARDS_TAB_MARKER);
         }
@@ -50,7 +50,7 @@ pub fn open_cards(ui: Ui) {
 
 pub fn screen(ui: Ui) -> impl IntoElement {
     let tab = computed(move || active_tab(ui));
-    let query = input::debounced(ui.archive_query, std::time::Duration::from_millis(120));
+    let query = input::debounced(ui.archive.query, std::time::Duration::from_millis(120));
     let searching = computed(move || !query.get().trim().is_empty());
 
     let conv_total = computed(move || {
@@ -141,16 +141,16 @@ fn search_row(ui: Ui, placeholder: &'static str) -> impl IntoElement {
         .items_center()
         .min_w(px(0.))
         .child(
-            field(ui.archive_query, placeholder)
+            field(ui.archive.query, placeholder)
                 .label("Search archive")
                 .flex_1()
                 .min_w(px(0.)),
         )
         .child(when(
-            move || !ui.archive_query.get().is_empty(),
+            move || !ui.archive.query.get().is_empty(),
             move || {
                 chrome_button(Icon::Close, "Clear archive search", move |_| {
-                    ui.archive_query.set(String::new())
+                    ui.archive.query.set(String::new())
                 })
             },
         ))

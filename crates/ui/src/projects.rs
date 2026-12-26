@@ -577,12 +577,12 @@ pub fn after_archive(ui: Ui, archived_project_id: &str) {
         });
     let archived_pid = archived_project_id.to_owned();
     batch(move || {
-        ui.project_archive_confirm.set(None);
+        ui.overlays.project_archive_confirm.set(None);
         if ui.project.get_untracked() == archived_pid {
             ui.project.set(next_project);
         }
-        ui.editing_comment.set(None);
-        ui.deleting_comment.set(None);
+        ui.overlays.editing_comment.set(None);
+        ui.overlays.deleting_comment.set(None);
         ui.review.set(None);
         ui.card.set(String::new());
         ui.card_standalone.set(false);
@@ -604,9 +604,10 @@ pub fn after_archive(ui: Ui, archived_project_id: &str) {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn archive_confirm_modal(ui: Ui) -> impl IntoElement {
     when(
-        move || ui.project_archive_confirm.get().is_some(),
+        move || ui.overlays.project_archive_confirm.get().is_some(),
         move || {
             let pid = ui
+                .overlays
                 .project_archive_confirm
                 .get_untracked()
                 .unwrap_or_default();
@@ -631,7 +632,7 @@ pub fn archive_confirm_modal(ui: Ui) -> impl IntoElement {
                 ui.snapshot.with(|s| active_blockers(s, &target))
             });
             let close_modal = move || {
-                ui.project_archive_confirm.set(None);
+                ui.overlays.project_archive_confirm.set(None);
                 ui.terminal_focus.update(|n| *n += 1);
             };
             let card_word = if card_count == 1 { "Card" } else { "Cards" };
@@ -693,7 +694,7 @@ pub fn archive_confirm_modal(ui: Ui) -> impl IntoElement {
                                                 "Open Shell",
                                                 Variant::Secondary,
                                                 move |_| {
-                                                    ui.project_archive_confirm.set(None);
+                                                    ui.overlays.project_archive_confirm.set(None);
                                                     #[cfg(not(target_arch = "wasm32"))]
                                                     crate::files::sidebar::open_tab(
                                                         ui,
@@ -746,9 +747,13 @@ pub fn archive_confirm_modal(ui: Ui) -> impl IntoElement {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn restore_project_modal(ui: Ui) -> impl IntoElement {
     when(
-        move || ui.project_restore_modal.get().is_some(),
+        move || ui.overlays.project_restore_modal.get().is_some(),
         move || {
-            let (target_host, item) = ui.project_restore_modal.get_untracked().unwrap_or_default();
+            let (target_host, item) = ui
+                .overlays
+                .project_restore_modal
+                .get_untracked()
+                .unwrap_or_default();
             let directory = signal(item.source_directory.clone());
             let pause_github = signal(true);
             let restore_error = signal(String::new());
@@ -776,7 +781,7 @@ pub fn restore_project_modal(ui: Ui) -> impl IntoElement {
             let name_for_title = item.name.clone();
 
             let close_modal = move || {
-                ui.project_restore_modal.set(None);
+                ui.overlays.project_restore_modal.set(None);
                 ui.terminal_focus.update(|n| *n += 1);
             };
 

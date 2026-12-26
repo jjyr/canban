@@ -4,6 +4,8 @@ pub mod board;
 pub(crate) mod bots;
 pub mod card;
 pub(crate) mod channels;
+mod chat_config;
+mod chat_messages;
 pub mod chats;
 pub mod chrome;
 pub use chrome::{
@@ -2141,7 +2143,7 @@ pub fn CanbanMobile() -> impl IntoElement {
     if let Some(backend) = ui.backend().filter(|b| b.remote_client().is_some())
         && let Ok(state_val) = backend.call_local("utilities.state", serde_json::json!({}))
     {
-        ui.utility.set(state_val);
+        ui.utility_bar.data.set(state_val);
     }
 
     crate::utilities::init(ui);

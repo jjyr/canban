@@ -879,9 +879,11 @@ pub(super) fn render_inspector_transcript_tab(ui: Ui, thread_id: &str, is_swarm:
                                 &tid_msg,
                                 row.msg,
                                 ui.now_ms(),
-                                row.is_first,
-                                row.grouped,
-                                row.is_new_turn,
+                                crate::chats::presenters::MessageLayoutFlags {
+                                    is_first: row.is_first,
+                                    grouped: row.grouped,
+                                    is_new_turn: row.is_new_turn,
+                                },
                             ),
                             None => view().into_element(),
                         })

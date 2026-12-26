@@ -38,9 +38,9 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             if seen.replace(ticket) != ticket
                 && editing.get_untracked()
                 && task_surface_active.get_untracked()
-                && ui.utility_popup.get_untracked().is_empty()
-                && !ui.quick_open.get_untracked()
-                && !ui.native_modal.get_untracked()
+                && ui.utility_bar.popup.get_untracked().is_empty()
+                && !ui.overlays.quick_open.get_untracked()
+                && !ui.overlays.native_modal.get_untracked()
             {
                 save_card(ui, id.clone(), draft);
             }
@@ -49,10 +49,10 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     effect(move || {
         if editing.get()
             && task_surface_active.get()
-            && ui.editing_comment.get().is_none()
-            && ui.utility_popup.get().is_empty()
-            && !ui.quick_open.get()
-            && !ui.native_modal.get()
+            && ui.overlays.editing_comment.get().is_none()
+            && ui.utility_bar.popup.get().is_empty()
+            && !ui.overlays.quick_open.get()
+            && !ui.overlays.native_modal.get()
         {
             on_key_with(
                 crate::commands::shortcuts::SUBMIT_KEY,
@@ -69,7 +69,8 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                     ..Default::default()
                 },
                 move |_| {
-                    if !ui.has_blocking_overlay() && ui.open_popovers.get_untracked() == 0 {
+                    if !ui.has_blocking_overlay() && ui.overlays.open_popovers.get_untracked() == 0
+                    {
                         draft.update(|d| d.editing = false);
                     }
                 },

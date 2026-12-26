@@ -186,9 +186,9 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
         let page = ui.page.get();
         let _ = ui.files.sidebar_open.get();
         let _ = ui.narrow.get();
-        let _ = ui.quick_open.get();
-        let _ = ui.utility_popup.get();
-        let _ = ui.native_modal.get();
+        let _ = ui.overlays.quick_open.get();
+        let _ = ui.utility_bar.popup.get();
+        let _ = ui.overlays.native_modal.get();
         let active_destination = if is_embedded {
             ui.files.sidebar_open.get()
                 && ui.files.workbench_tab.get() == crate::files::sidebar::WorkbenchTab::Board
@@ -428,8 +428,12 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
                                     .on_layout(move |_: &Bounds<Points>| {
                                         if reading.follow.get_untracked()
                                             && !draft.with_untracked(|d| d.editing)
-                                            && ui.editing_comment.get_untracked().is_none()
-                                            && ui.deleting_comment.get_untracked().is_none()
+                                            && ui.overlays.editing_comment.get_untracked().is_none()
+                                            && ui
+                                                .overlays
+                                                .deleting_comment
+                                                .get_untracked()
+                                                .is_none()
                                         {
                                             reading.scroll.scroll_to_end(false);
                                         }

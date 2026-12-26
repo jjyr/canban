@@ -6,9 +6,9 @@ use canban_types::{
     ChatMessage, ChatMessageStatus, ChatSenderKind, ChatThread, ChatThreadSummary,
     GLOBAL_PROJECT_ID, HandshakeFallback, HostConnectionState, HostSummary, MAIN_BOT_ID,
     MAIN_THREAD_ID, ORCHESTRATOR_MODEL_ID, OrchestratorConfig, PendingAction, PendingActionStatus,
-    PermissionPreset, Project, ResolvedSessionConfig, ResourceRef, RuntimeConfig,
-    SessionConfigLayer, Snapshot, ThreadOwner, bot_thread_id, is_global_project_id,
-    is_orchestrator_model_id, resolve_session_agent, resolve_session_config,
+    Project, ResolvedSessionConfig, ResourceRef, RuntimeConfig, SessionConfigLayer, Snapshot,
+    ThreadOwner, bot_thread_id, is_global_project_id, is_orchestrator_model_id,
+    resolve_session_agent, resolve_session_config,
 };
 use nsh_core::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -526,35 +526,378 @@ pub struct ThreadMessagesState {
     pub error: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct BotSettingsDraft {
-    pub create_mode: bool,
-    pub target_host_id: String,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AcpAgentSelection {
+    #[default]
+    HostDefault,
+    Explicit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BotOrigin {
+    Custom,
+    Builtin,
+    Main,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BotActivation {
+    #[default]
+    Enabled,
+    Disabled,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DeleteConfirmation {
+    #[default]
+    Idle,
+    Armed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BotEditIdentity {
     pub bot_id: String,
     pub slug: String,
-    pub is_main: bool,
-    pub builtin: bool,
-    pub enabled: bool,
+    pub origin: BotOrigin,
+    pub activation: BotActivation,
+    pub delete_confirmation: DeleteConfirmation,
+}
+
+impl BotEditIdentity {
+    pub fn can_delete(&self) -> bool {
+        matches!(self.origin, BotOrigin::Custom) && !self.bot_id.is_empty()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BotDraftMode {
+    Create {
+        acp_agent_selection: AcpAgentSelection,
+    },
+    Edit(BotEditIdentity),
+}
+
+impl Default for BotDraftMode {
+    fn default() -> Self {
+        Self::Create {
+            acp_agent_selection: AcpAgentSelection::HostDefault,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DraftSaveState {
+    #[default]
+    Clean,
+    Dirty,
+    Saving,
+    Error(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewScheduleDraft {
+    pub name: String,
+    pub cron: String,
+    pub prompt: String,
+}
+
+impl Default for NewScheduleDraft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            cron: "0 9 * * *".to_owned(),
+            prompt: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ScheduleActionState {
+    #[default]
+    Idle,
+    Busy,
+    Error(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ScheduleDraftState {
+    #[default]
+    Closed,
+    Open {
+        draft: NewScheduleDraft,
+        action: ScheduleActionState,
+    },
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BotSettingsDraft {
+    pub mode: BotDraftMode,
+    pub target_host_id: String,
     pub name: String,
     pub acp_agent: String,
-    pub acp_agent_dirty: bool,
     pub model: Option<String>,
-    pub mode: Option<String>,
     pub reasoning_effort: Option<String>,
     pub orchestrator: Option<OrchestratorConfig>,
     pub role_instruction: String,
-    pub permission_preset: PermissionPreset,
     pub permission_tier: super::channel_state::BotPermissionTier,
-    pub saving: bool,
-    pub dirty: bool,
-    pub error: String,
-    pub new_schedule_open: bool,
-    pub new_schedule_name: String,
-    pub new_schedule_cron: String,
-    pub new_schedule_prompt: String,
-    pub schedule_busy: bool,
-    pub schedule_error: String,
-    pub confirm_delete: bool,
+    pub save_state: DraftSaveState,
+    pub schedule: ScheduleDraftState,
+}
+
+impl BotSettingsDraft {
+    pub fn new_create(target_host_id: String, default_agent: String) -> Self {
+        Self {
+            mode: BotDraftMode::Create {
+                acp_agent_selection: AcpAgentSelection::HostDefault,
+            },
+            target_host_id,
+            name: String::new(),
+            acp_agent: default_agent,
+            model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            role_instruction: String::new(),
+            permission_tier: super::channel_state::BotPermissionTier::Auto,
+            save_state: DraftSaveState::Clean,
+            schedule: ScheduleDraftState::Closed,
+        }
+    }
+
+    pub fn new_edit(
+        bot: &Bot,
+        target_host_id: String,
+        acp_agent: String,
+        model: Option<String>,
+        reasoning_effort: Option<String>,
+        permission_tier: super::channel_state::BotPermissionTier,
+    ) -> Self {
+        let origin = if is_main_bot(bot) {
+            BotOrigin::Main
+        } else if bot.builtin {
+            BotOrigin::Builtin
+        } else {
+            BotOrigin::Custom
+        };
+        let activation = if bot.enabled {
+            BotActivation::Enabled
+        } else {
+            BotActivation::Disabled
+        };
+        Self {
+            mode: BotDraftMode::Edit(BotEditIdentity {
+                bot_id: bot.id.clone(),
+                slug: bot.slug.clone(),
+                origin,
+                activation,
+                delete_confirmation: DeleteConfirmation::Idle,
+            }),
+            target_host_id,
+            name: bot.name.clone(),
+            acp_agent,
+            model,
+            reasoning_effort,
+            orchestrator: bot.orchestrator.clone(),
+            role_instruction: bot.role_instruction.clone(),
+            permission_tier,
+            save_state: DraftSaveState::Clean,
+            schedule: ScheduleDraftState::Closed,
+        }
+    }
+
+    pub fn is_create_mode(&self) -> bool {
+        matches!(self.mode, BotDraftMode::Create { .. })
+    }
+
+    pub fn is_create_host_default_agent(&self) -> bool {
+        matches!(
+            self.mode,
+            BotDraftMode::Create {
+                acp_agent_selection: AcpAgentSelection::HostDefault
+            }
+        )
+    }
+
+    pub fn edit_identity(&self) -> Option<&BotEditIdentity> {
+        match &self.mode {
+            BotDraftMode::Edit(id) => Some(id),
+            BotDraftMode::Create { .. } => None,
+        }
+    }
+
+    pub fn edit_identity_mut(&mut self) -> Option<&mut BotEditIdentity> {
+        match &mut self.mode {
+            BotDraftMode::Edit(id) => Some(id),
+            BotDraftMode::Create { .. } => None,
+        }
+    }
+
+    pub fn edit_bot_id(&self) -> Option<&str> {
+        self.edit_identity()
+            .map(|id| id.bot_id.as_str())
+            .filter(|id| !id.is_empty())
+    }
+
+    pub fn matches_edit_bot(&self, bot_id: &str) -> bool {
+        self.edit_bot_id() == Some(bot_id)
+    }
+
+    pub fn can_delete(&self) -> bool {
+        self.edit_identity()
+            .is_some_and(BotEditIdentity::can_delete)
+    }
+
+    pub fn is_delete_armed(&self) -> bool {
+        self.edit_identity()
+            .is_some_and(|id| id.delete_confirmation == DeleteConfirmation::Armed)
+    }
+
+    pub fn arm_delete(&mut self) {
+        if let Some(id) = self.edit_identity_mut()
+            && id.can_delete()
+        {
+            id.delete_confirmation = DeleteConfirmation::Armed;
+        }
+    }
+
+    pub fn disarm_delete(&mut self) {
+        if let Some(id) = self.edit_identity_mut() {
+            id.delete_confirmation = DeleteConfirmation::Idle;
+        }
+    }
+
+    pub fn is_saving(&self) -> bool {
+        matches!(self.save_state, DraftSaveState::Saving)
+    }
+
+    pub fn error_message(&self) -> &str {
+        match &self.save_state {
+            DraftSaveState::Error(msg) => msg.as_str(),
+            _ => "",
+        }
+    }
+
+    pub fn mark_dirty(&mut self) {
+        if !matches!(self.save_state, DraftSaveState::Saving) {
+            self.save_state = DraftSaveState::Dirty;
+        }
+    }
+
+    pub fn clear_error(&mut self) {
+        if matches!(self.save_state, DraftSaveState::Error(_)) {
+            self.save_state = DraftSaveState::Clean;
+        }
+    }
+
+    pub fn begin_save(&mut self) {
+        self.save_state = DraftSaveState::Saving;
+    }
+
+    pub fn finish_save_ok(&mut self) {
+        self.save_state = DraftSaveState::Clean;
+    }
+
+    pub fn finish_save_err(&mut self, msg: String) {
+        self.save_state = DraftSaveState::Error(msg);
+    }
+
+    pub fn select_create_acp_agent(&mut self, agent: String, supported_efforts: &[String]) {
+        if let BotDraftMode::Create {
+            acp_agent_selection,
+        } = &mut self.mode
+        {
+            *acp_agent_selection = AcpAgentSelection::Explicit;
+        }
+        self.acp_agent = agent;
+        self.model = None;
+        self.orchestrator = None;
+        if !is_effort_supported(supported_efforts, self.reasoning_effort.as_deref()) {
+            self.reasoning_effort = None;
+        }
+        self.mark_dirty();
+    }
+
+    pub fn transition_created_to_edit(
+        &mut self,
+        target_host_id: String,
+        bot_id: String,
+        slug: String,
+    ) {
+        self.target_host_id = target_host_id;
+        self.mode = BotDraftMode::Edit(BotEditIdentity {
+            bot_id,
+            slug,
+            origin: BotOrigin::Custom,
+            activation: BotActivation::Enabled,
+            delete_confirmation: DeleteConfirmation::Idle,
+        });
+        self.save_state = DraftSaveState::Clean;
+    }
+
+    pub fn is_schedule_open(&self) -> bool {
+        matches!(self.schedule, ScheduleDraftState::Open { .. })
+    }
+
+    pub fn is_schedule_busy(&self) -> bool {
+        matches!(
+            self.schedule,
+            ScheduleDraftState::Open {
+                action: ScheduleActionState::Busy,
+                ..
+            }
+        )
+    }
+
+    pub fn schedule_error(&self) -> &str {
+        match &self.schedule {
+            ScheduleDraftState::Open {
+                action: ScheduleActionState::Error(msg),
+                ..
+            } => msg.as_str(),
+            _ => "",
+        }
+    }
+
+    pub fn schedule_draft(&self) -> Option<&NewScheduleDraft> {
+        match &self.schedule {
+            ScheduleDraftState::Open { draft, .. } => Some(draft),
+            ScheduleDraftState::Closed => None,
+        }
+    }
+
+    pub fn toggle_new_schedule(&mut self) {
+        self.schedule = match self.schedule {
+            ScheduleDraftState::Closed => ScheduleDraftState::Open {
+                draft: NewScheduleDraft::default(),
+                action: ScheduleActionState::Idle,
+            },
+            ScheduleDraftState::Open { .. } => ScheduleDraftState::Closed,
+        };
+    }
+
+    pub fn update_new_schedule(&mut self, f: impl FnOnce(&mut NewScheduleDraft)) {
+        if let ScheduleDraftState::Open { draft, action } = &mut self.schedule {
+            f(draft);
+            if matches!(action, ScheduleActionState::Error(_)) {
+                *action = ScheduleActionState::Idle;
+            }
+        }
+    }
+
+    pub fn begin_schedule_create(&mut self) {
+        if let ScheduleDraftState::Open { action, .. } = &mut self.schedule {
+            *action = ScheduleActionState::Busy;
+        }
+    }
+
+    pub fn finish_schedule_create_ok(&mut self) {
+        self.schedule = ScheduleDraftState::Closed;
+    }
+
+    pub fn finish_schedule_create_err(&mut self, msg: String) {
+        if let ScheduleDraftState::Open { action, .. } = &mut self.schedule {
+            *action = ScheduleActionState::Error(msg);
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -3533,7 +3876,7 @@ pub fn reconcile_bot_settings_for_runtimes(draft: &mut BotSettingsDraft, rt: &Ac
     if !rt.loaded {
         return;
     }
-    if draft.create_mode && !draft.acp_agent_dirty {
+    if draft.is_create_host_default_agent() {
         let host_default = default_agent_from_runtimes(rt);
         if !draft.acp_agent.eq_ignore_ascii_case(&host_default) {
             draft.acp_agent = host_default;
@@ -3845,7 +4188,7 @@ fn refresh_acp_runtimes_for_host_inner(ui: Ui, host_id: &str, force_refresh: boo
                     let _ = ui.chats.acp_runtimes.try_set(next_state.clone());
                 }
                 if let Some(mut draft) = ui.chats.bot_settings.try_get()
-                    && draft.create_mode
+                    && draft.is_create_mode()
                     && draft.target_host_id == target_host
                 {
                     let before = (
@@ -4072,8 +4415,7 @@ pub fn update_bot_acp_config(
                               eff_upd: Option<&Option<String>>,
                               clear_orch: bool| {
         if let Some(mut s) = ui.chats.bot_settings.try_get()
-            && !s.create_mode
-            && s.bot_id == bid
+            && s.matches_edit_bot(bid)
         {
             if let Some(agent) = agent {
                 s.acp_agent = agent.to_owned();
@@ -4128,7 +4470,7 @@ pub fn update_bot_acp_config(
     }
 
     let prev_settings = ui.chats.bot_settings.try_get().and_then(|s| {
-        (!s.create_mode && s.bot_id == bot_id).then_some((
+        s.matches_edit_bot(&bot_id).then_some((
             s.acp_agent,
             s.model,
             s.reasoning_effort,
@@ -4162,8 +4504,7 @@ pub fn update_bot_acp_config(
         Err(err) => {
             if let Some((prev_agent, prev_model, prev_eff, prev_orch)) = prev_settings
                 && let Some(mut s) = ui.chats.bot_settings.try_get()
-                && !s.create_mode
-                && s.bot_id == bid_err
+                && s.matches_edit_bot(&bid_err)
             {
                 s.acp_agent = prev_agent;
                 s.model = prev_model;
@@ -4209,8 +4550,7 @@ pub fn update_bot_orchestrator(ui: Ui, bot_id: String, orchestrator: Option<Orch
             let _ = ui.snapshot.try_set(snap);
         }
         if let Some(mut s) = ui.chats.bot_settings.try_get()
-            && !s.create_mode
-            && s.bot_id == bot_id
+            && s.matches_edit_bot(&bot_id)
         {
             s.orchestrator = normalized;
             let _ = ui.chats.bot_settings.try_set(s);
@@ -4222,10 +4562,9 @@ pub fn update_bot_orchestrator(ui: Ui, bot_id: String, orchestrator: Option<Orch
         .chats
         .bot_settings
         .try_get()
-        .and_then(|s| (!s.create_mode && s.bot_id == bot_id).then_some(s.orchestrator));
+        .and_then(|s| s.matches_edit_bot(&bot_id).then_some(s.orchestrator));
     if let Some(mut s) = ui.chats.bot_settings.try_get()
-        && !s.create_mode
-        && s.bot_id == bot_id
+        && s.matches_edit_bot(&bot_id)
     {
         s.orchestrator = normalized.clone();
         let _ = ui.chats.bot_settings.try_set(s);
@@ -4245,8 +4584,7 @@ pub fn update_bot_orchestrator(ui: Ui, bot_id: String, orchestrator: Option<Orch
         Err(err) => {
             if let Some(prev_orch) = prev_settings_orch
                 && let Some(mut s) = ui.chats.bot_settings.try_get()
-                && !s.create_mode
-                && s.bot_id == bid_err
+                && s.matches_edit_bot(&bid_err)
             {
                 s.orchestrator = prev_orch;
                 let _ = ui.chats.bot_settings.try_set(s);
@@ -5323,7 +5661,7 @@ pub fn init(ui: Ui) {
 
     // Reconcile `queued_stop_threads` once a host reconnects or the thread is no longer streaming.
     effect(move || {
-        let _ = ui.host_connect_epochs.get();
+        let _ = ui.host_previews.connect_epochs.get();
         let has_queued = ui.chats.queued_stop_threads.with(|s| !s.is_empty());
         if !has_queued {
             return;
@@ -7970,35 +8308,9 @@ pub fn open_create_bot_drawer_for_host(ui: Ui, host_id: Option<String>) {
             .channel
             .bind_draft
             .set(super::channel_state::ChannelBindDraft::default());
-        pane.chats.bot_settings.set(BotSettingsDraft {
-            create_mode: true,
-            target_host_id,
-            bot_id: String::new(),
-            slug: String::new(),
-            is_main: false,
-            builtin: false,
-            enabled: true,
-            name: String::new(),
-            acp_agent: default_agent,
-            acp_agent_dirty: false,
-            model: None,
-            mode: None,
-            reasoning_effort: None,
-            orchestrator: None,
-            role_instruction: String::new(),
-            permission_preset: PermissionPreset::Auto,
-            permission_tier: super::channel_state::BotPermissionTier::Auto,
-            saving: false,
-            dirty: false,
-            error: String::new(),
-            new_schedule_open: false,
-            new_schedule_name: String::new(),
-            new_schedule_cron: "0 9 * * *".to_owned(),
-            new_schedule_prompt: String::new(),
-            schedule_busy: false,
-            schedule_error: String::new(),
-            confirm_delete: false,
-        });
+        pane.chats
+            .bot_settings
+            .set(BotSettingsDraft::new_create(target_host_id, default_agent));
     });
 }
 
@@ -8013,13 +8325,15 @@ pub fn set_create_bot_host(ui: Ui, host_id: String) {
     ensure_acp_runtimes_for_host(ui, &target);
     let host_rt = acp_runtimes_for_host_untracked(ui, &target);
     ui.chats.bot_settings.update(|s| {
-        if !s.create_mode {
-            return;
+        if let BotDraftMode::Create {
+            acp_agent_selection,
+        } = &mut s.mode
+        {
+            *acp_agent_selection = AcpAgentSelection::HostDefault;
+            s.target_host_id = target;
+            s.clear_error();
+            reconcile_bot_settings_for_runtimes(s, &host_rt);
         }
-        s.target_host_id = target;
-        s.acp_agent_dirty = false;
-        s.error.clear();
-        reconcile_bot_settings_for_runtimes(s, &host_rt);
     });
 }
 
@@ -8043,8 +8357,6 @@ pub fn open_drawer(ui: Ui, tab: DrawerTab) {
 }
 
 fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
-    let is_main = is_main_bot(&bot);
-    let builtin = bot.builtin || is_main;
     let target_host_id = ui
         .snapshot
         .with_untracked(|s| s.host_of(&bot.id).to_owned());
@@ -8091,35 +8403,14 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
             .channel
             .bind_draft
             .set(super::channel_state::ChannelBindDraft::default());
-        ui.chats.bot_settings.set(BotSettingsDraft {
-            create_mode: false,
+        ui.chats.bot_settings.set(BotSettingsDraft::new_edit(
+            &bot,
             target_host_id,
-            bot_id: bot.id.clone(),
-            slug: bot.slug.clone(),
-            is_main,
-            builtin,
-            enabled: bot.enabled,
-            name: bot.name.clone(),
             acp_agent,
-            acp_agent_dirty: false,
-            model: draft_model,
-            mode: bot.mode.clone(),
-            reasoning_effort: draft_effort,
-            orchestrator: bot.orchestrator.clone(),
-            role_instruction: bot.role_instruction.clone(),
-            permission_preset: bot.permission_policy.preset(),
+            draft_model,
+            draft_effort,
             permission_tier,
-            saving: false,
-            dirty: false,
-            error: String::new(),
-            new_schedule_open: false,
-            new_schedule_name: String::new(),
-            new_schedule_cron: "0 9 * * *".to_owned(),
-            new_schedule_prompt: String::new(),
-            schedule_busy: false,
-            schedule_error: String::new(),
-            confirm_delete: false,
-        });
+        ));
     });
 }
 
@@ -8202,7 +8493,7 @@ fn create_bot_from_draft(ui: Ui, draft: BotSettingsDraft) {
     let trimmed_name = draft.name.trim().to_owned();
     if trimmed_name.is_empty() {
         ui.chats.bot_settings.update(|s| {
-            s.error = "Bot name is required".to_owned();
+            s.finish_save_err("Bot name is required".to_owned());
         });
         return;
     }
@@ -8216,16 +8507,12 @@ fn create_bot_from_draft(ui: Ui, draft: BotSettingsDraft) {
     };
     if let Some(offline_err) = offline_remote_host_error(ui, &target_host) {
         ui.chats.bot_settings.update(|s| {
-            s.saving = false;
-            s.error = offline_err.clone();
+            s.finish_save_err(offline_err.clone());
         });
         ui.notify_error(offline_err);
         return;
     }
-    ui.chats.bot_settings.update(|s| {
-        s.saving = true;
-        s.error.clear();
-    });
+    ui.chats.bot_settings.update(BotSettingsDraft::begin_save);
     let policy = draft.permission_tier.to_policy();
     let mut params = json!({
         "name": trimmed_name,
@@ -8272,15 +8559,8 @@ fn create_bot_from_draft(ui: Ui, draft: BotSettingsDraft) {
                 let (bot_id, thread_id) = hydrate_and_record_created_bot(ui, &val, &target_host);
                 crate::presenter::refresh(ui);
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                    s.saving = false;
-                    s.dirty = false;
-                    s.create_mode = false;
-                    s.target_host_id = target_host.clone();
-                    s.bot_id = bot_id.clone();
-                    s.slug = val["bot"]["slug"].as_str().unwrap_or_default().to_owned();
-                    s.builtin = false;
-                    s.is_main = false;
-                    s.error.clear();
+                    let slug = val["bot"]["slug"].as_str().unwrap_or_default().to_owned();
+                    s.transition_created_to_edit(target_host.clone(), bot_id.clone(), slug);
                     let _ = ui.chats.bot_settings.try_set(s);
                 }
                 ui.chats.orchestration.close();
@@ -8295,8 +8575,7 @@ fn create_bot_from_draft(ui: Ui, draft: BotSettingsDraft) {
             Err(err) => {
                 let msg = format!("{err:#}");
                 if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                    s.saving = false;
-                    s.error = msg.clone();
+                    s.finish_save_err(msg.clone());
                     let _ = ui.chats.bot_settings.try_set(s);
                 }
                 ui.notify_error(format!("Failed to create Bot: {msg}"));
@@ -8307,20 +8586,20 @@ fn create_bot_from_draft(ui: Ui, draft: BotSettingsDraft) {
 
 pub fn save_bot_settings(ui: Ui) {
     let draft = ui.chats.bot_settings.get_untracked();
-    if draft.saving {
+    if draft.is_saving() {
         return;
     }
-    if draft.create_mode {
+    if draft.is_create_mode() {
         create_bot_from_draft(ui, draft);
         return;
     }
-    if draft.bot_id.is_empty() {
+    let Some(bot_id) = draft.edit_bot_id().map(str::to_owned) else {
+        return;
+    };
+    if ui.is_entity_pending_untracked(&bot_id) {
         return;
     }
-    if ui.is_entity_pending_untracked(&draft.bot_id) {
-        return;
-    }
-    let target_host = resolve_bot_target_host(ui, &draft.bot_id, &draft.target_host_id);
+    let target_host = resolve_bot_target_host(ui, &bot_id, &draft.target_host_id);
     let is_orch = draft
         .model
         .as_deref()
@@ -8350,7 +8629,7 @@ pub fn save_bot_settings(ui: Ui) {
     };
     let trimmed_name = draft.name.trim().to_owned();
     let op_id = ui.begin_in_flight(
-        draft.bot_id.clone(),
+        bot_id.clone(),
         InFlightMutationKind::BotSettingsUpdate {
             name: trimmed_name.clone(),
             role_instruction: draft.role_instruction.clone(),
@@ -8360,13 +8639,11 @@ pub fn save_bot_settings(ui: Ui) {
             orchestrator: Some(orch_opt),
         },
     );
-    ui.chats.bot_settings.update(|s| {
-        s.saving = false;
-        s.dirty = false;
-        s.error.clear();
-    });
+    ui.chats
+        .bot_settings
+        .update(BotSettingsDraft::finish_save_ok);
     let mut params = json!({
-        "bot_id": draft.bot_id,
+        "bot_id": bot_id,
         "name": trimmed_name,
         "role_instruction": draft.role_instruction,
         "permission_policy": draft.permission_tier.to_policy(),
@@ -8380,9 +8657,7 @@ pub fn save_bot_settings(ui: Ui) {
         Ok(_) => {
             ui.finish_in_flight(op_id, true, None);
             if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                s.saving = false;
-                s.dirty = false;
-                s.error.clear();
+                s.finish_save_ok();
                 let _ = ui.chats.bot_settings.try_set(s);
             }
             ui.notify("Bot settings saved");
@@ -8394,9 +8669,7 @@ pub fn save_bot_settings(ui: Ui) {
                 Some(format!("Failed to save bot settings: {err}")),
             );
             if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                s.saving = false;
-                s.dirty = true;
-                s.error = err;
+                s.finish_save_err(err);
                 let _ = ui.chats.bot_settings.try_set(s);
             }
         }
@@ -8421,9 +8694,10 @@ pub fn enable_bot(ui: Ui, bot_id: String) {
         Ok(_) => {
             ui.finish_in_flight(op_id, true, None);
             if let Some(mut s) = ui.chats.bot_settings.try_get()
-                && s.bot_id == bid
+                && let Some(id) = s.edit_identity_mut()
+                && id.bot_id == bid
             {
-                s.enabled = true;
+                id.activation = BotActivation::Enabled;
                 let _ = ui.chats.bot_settings.try_set(s);
             }
             ui.notify("Bot enabled");
@@ -8436,31 +8710,29 @@ pub fn enable_bot(ui: Ui, bot_id: String) {
 
 pub fn delete_bot(ui: Ui) {
     let draft = ui.chats.bot_settings.get_untracked();
-    if draft.bot_id.is_empty()
-        || draft.is_main
-        || draft.saving
-        || ui.is_entity_pending_untracked(&draft.bot_id)
-    {
+    if draft.is_saving() || !draft.can_delete() {
         return;
     }
-    let target_host = resolve_bot_target_host(ui, &draft.bot_id, &draft.target_host_id);
+    let Some(bot_id) = draft.edit_bot_id().map(str::to_owned) else {
+        return;
+    };
+    if ui.is_entity_pending_untracked(&bot_id) {
+        return;
+    }
+    let target_host = resolve_bot_target_host(ui, &bot_id, &draft.target_host_id);
     if let Some(offline_err) = offline_remote_host_error(ui, &target_host) {
         ui.chats.bot_settings.update(|s| {
-            s.saving = false;
-            s.confirm_delete = false;
-            s.error = offline_err.clone();
+            s.disarm_delete();
+            s.finish_save_err(offline_err.clone());
         });
         ui.notify_error(offline_err);
         return;
     }
-    let op_id = ui.begin_in_flight(draft.bot_id.clone(), InFlightMutationKind::BotDelete);
-    ui.chats.bot_settings.update(|s| {
-        s.saving = true;
-        s.error.clear();
-    });
+    let op_id = ui.begin_in_flight(bot_id.clone(), InFlightMutationKind::BotDelete);
+    ui.chats.bot_settings.update(BotSettingsDraft::begin_save);
     let _ = ui.chats.drawer_open.try_set(false);
     open_main(ui);
-    let mut params = json!({ "bot_id": draft.bot_id });
+    let mut params = json!({ "bot_id": bot_id });
     if !target_host.is_empty() {
         params["host_id"] = json!(&target_host);
     }
@@ -8468,8 +8740,8 @@ pub fn delete_bot(ui: Ui) {
         Ok(_) => {
             ui.finish_in_flight(op_id, true, None);
             if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                s.saving = false;
-                s.confirm_delete = false;
+                s.disarm_delete();
+                s.finish_save_ok();
                 let _ = ui.chats.bot_settings.try_set(s);
             }
             ui.notify("Bot deleted");
@@ -8477,9 +8749,8 @@ pub fn delete_bot(ui: Ui) {
         Err(err) => {
             ui.finish_in_flight(op_id, false, Some(format!("Failed to delete Bot: {err}")));
             if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                s.saving = false;
-                s.confirm_delete = false;
-                s.error = err;
+                s.disarm_delete();
+                s.finish_save_err(err);
                 let _ = ui.chats.bot_settings.try_set(s);
             }
         }
@@ -8488,25 +8759,30 @@ pub fn delete_bot(ui: Ui) {
 
 pub fn create_bot_schedule(ui: Ui) {
     let draft = ui.chats.bot_settings.get_untracked();
-    if draft.bot_id.is_empty() || draft.schedule_busy {
+    if draft.is_schedule_busy() {
         return;
     }
-    let name = draft.new_schedule_name.trim().to_owned();
-    let cron = draft.new_schedule_cron.trim().to_owned();
-    let prompt = draft.new_schedule_prompt.trim().to_owned();
+    let Some(bot_id) = draft.edit_bot_id().map(str::to_owned) else {
+        return;
+    };
+    let Some(sched) = draft.schedule_draft() else {
+        return;
+    };
+    let name = sched.name.trim().to_owned();
+    let cron = sched.cron.trim().to_owned();
+    let prompt = sched.prompt.trim().to_owned();
     if name.is_empty() || cron.is_empty() || prompt.is_empty() {
         ui.chats.bot_settings.update(|s| {
-            s.schedule_error = "Name, cron, and prompt are required".into();
+            s.finish_schedule_create_err("Name, cron, and prompt are required".into());
         });
         return;
     }
-    let target_host = resolve_bot_target_host(ui, &draft.bot_id, &draft.target_host_id);
-    ui.chats.bot_settings.update(|s| {
-        s.schedule_busy = true;
-        s.schedule_error.clear();
-    });
+    let target_host = resolve_bot_target_host(ui, &bot_id, &draft.target_host_id);
+    ui.chats
+        .bot_settings
+        .update(BotSettingsDraft::begin_schedule_create);
     let mut params = json!({
-        "bot_id": draft.bot_id,
+        "bot_id": bot_id,
         "name": name,
         "cron": cron,
         "prompt": prompt,
@@ -8518,20 +8794,14 @@ pub fn create_bot_schedule(ui: Ui) {
     dispatch_complete(ui, "bot.schedule.create", params, move |res| match res {
         Ok(_) => {
             if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                s.schedule_busy = false;
-                s.new_schedule_open = false;
-                s.new_schedule_name.clear();
-                s.new_schedule_cron = "0 9 * * *".to_owned();
-                s.new_schedule_prompt.clear();
-                s.schedule_error.clear();
+                s.finish_schedule_create_ok();
                 let _ = ui.chats.bot_settings.try_set(s);
             }
             ui.notify("Schedule created");
         }
         Err(err) => {
             if let Some(mut s) = ui.chats.bot_settings.try_get() {
-                s.schedule_busy = false;
-                s.schedule_error = err;
+                s.finish_schedule_create_err(err);
                 let _ = ui.chats.bot_settings.try_set(s);
             }
         }

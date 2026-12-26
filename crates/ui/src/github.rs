@@ -386,8 +386,8 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         let ticket = ui.card_submit.get();
         if seen_submit.replace(ticket) == ticket
             || ui.page.get_untracked() != "new-card"
-            || !ui.utility_popup.get_untracked().is_empty()
-            || ui.quick_open.get_untracked()
+            || !ui.utility_bar.popup.get_untracked().is_empty()
+            || ui.overlays.quick_open.get_untracked()
             || !can_create.get_untracked()
         {
             return;

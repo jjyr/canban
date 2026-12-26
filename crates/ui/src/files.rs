@@ -499,9 +499,9 @@ pub(crate) fn show_picker(ui: Ui) {
     crate::utilities::close(ui);
     ui.files.scope.set(Some(default_scope(ui)));
     ui.files.picker.set(true);
-    ui.project_picker.set(false);
+    ui.overlays.project_picker.set(false);
     ui.search_query.set(String::new());
-    ui.quick_open.set(true);
+    ui.overlays.quick_open.set(true);
 }
 
 pub(crate) fn in_picker(ui: Ui) -> bool {
@@ -518,7 +518,7 @@ fn picker_query(ui: Ui) -> String {
 
 pub(crate) fn watch_picker(ui: Ui) {
     effect(move || {
-        if !ui.quick_open.get() || !in_picker(ui) {
+        if !ui.overlays.quick_open.get() || !in_picker(ui) {
             ui.files.search_epoch.update(|n| *n += 1);
             return;
         }
@@ -669,7 +669,7 @@ pub(crate) fn choose(ui: Ui, path: String) {
         .get_untracked()
         .unwrap_or_else(|| default_scope(ui));
     ui.files.leave_picker();
-    ui.quick_open.set(false);
+    ui.overlays.quick_open.set(false);
     open(ui, scope, path, jump);
 }
 
@@ -1862,7 +1862,7 @@ fn save_untitled(ui: Ui, key: Key, doc: Document, close_after: Option<Vec<Key>>)
         });
 
     if key.host == "local" {
-        ui.native_modal.set(true);
+        ui.overlays.native_modal.set(true);
         if let Some(api) = doc.editor.api::<EditorApi>() {
             api.blur();
         }
@@ -1876,7 +1876,7 @@ fn save_untitled(ui: Ui, key: Key, doc: Document, close_after: Option<Vec<Key>>)
                 dialog = dialog.directory(dir);
             }
             let result = dialog.save_file().await;
-            let _ = ui.native_modal.try_set(false);
+            let _ = ui.overlays.native_modal.try_set(false);
             match result {
                 Ok(Some(path)) => {
                     let Some(target) = path.to_str().map(str::to_owned) else {
@@ -2490,7 +2490,10 @@ fn uneditable_placeholder(
                     .cursor(Cursor::Pointer)
                     .active(|s| s.opacity(0.85))
                     .on_press(move |_: &()| {
-                        let _ = ui.image_preview.try_set(Some(img_for_lightbox.clone()));
+                        let _ = ui
+                            .overlays
+                            .image_preview
+                            .try_set(Some(img_for_lightbox.clone()));
                     })
                     .child(
                         image(uri)
@@ -2690,9 +2693,9 @@ fn source_editor(ui: Ui, key: Key, doc: Document) -> impl IntoElement {
         if !ui.files.sidebar_open.get()
             || !ui.files.sidebar_focused.get()
             || ui.files.workbench_tab.get() != sidebar::WorkbenchTab::Files
-            || ui.focused_pane().quick_open.get()
+            || ui.focused_pane().overlays.quick_open.get()
             || ui.files.has_modal_open()
-            || ui.native_modal.get()
+            || ui.overlays.native_modal.get()
         {
             return;
         }

@@ -1243,39 +1243,121 @@ fn field_heading(label: &'static str, use_section_header: bool) -> AnyElement {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Cohesive signal bundle for a single ACP target/agent/model/effort selection.
+#[derive(Clone, Copy)]
+pub(crate) struct MobileAcpSelectionSignals {
+    pub(crate) target_host: Signal<String>,
+    pub(crate) agent: Signal<String>,
+    pub(crate) model: Signal<String>,
+    pub(crate) effort: Signal<Option<String>>,
+}
+
+/// Cohesive signal bundle for a Mobile Bot or Conversation ACP configuration form
+/// (base model/effort plus Orchestrator planner & worker role overrides).
+#[derive(Clone, Copy)]
+pub(crate) struct MobileAcpFormSignals {
+    pub(crate) base: MobileAcpSelectionSignals,
+    pub(crate) planner_model: Signal<String>,
+    pub(crate) planner_effort: Signal<Option<String>>,
+    pub(crate) worker_model: Signal<String>,
+    pub(crate) worker_effort: Signal<Option<String>>,
+}
+
+impl MobileAcpFormSignals {
+    fn planner_selection(self) -> MobileAcpSelectionSignals {
+        MobileAcpSelectionSignals {
+            target_host: self.base.target_host,
+            agent: self.base.agent,
+            model: self.planner_model,
+            effort: self.planner_effort,
+        }
+    }
+
+    fn worker_selection(self) -> MobileAcpSelectionSignals {
+        MobileAcpSelectionSignals {
+            target_host: self.base.target_host,
+            agent: self.base.agent,
+            model: self.worker_model,
+            effort: self.worker_effort,
+        }
+    }
+
+    fn reconcile_for_runtimes(self, rt: &AcpRuntimesState, agent_dirty: bool) {
+        if !rt.loaded {
+            return;
+        }
+        let cur_agent = self.base.agent.get_untracked().trim().to_owned();
+        let default_agent = default_agent_for_runtimes(rt);
+        let agent_ok = !cur_agent.is_empty() && rt.runtime(&cur_agent).is_some_and(|r| r.installed);
+        if !agent_ok || (!agent_dirty && cur_agent != default_agent) {
+            self.base.agent.set(default_agent);
+            self.base.model.set(String::new());
+            self.base.effort.set(None);
+            self.planner_model.set(String::new());
+            self.planner_effort.set(None);
+            self.worker_model.set(String::new());
+            self.worker_effort.set(None);
+            return;
+        }
+        let cur_model = self.base.model.get_untracked().trim().to_owned();
+        if !cur_model.is_empty() {
+            if chat_state::is_any_orchestrator_model_id(&cur_model) {
+                if !runtime_supports_orchestrator(rt, &cur_agent) {
+                    self.base.model.set(String::new());
+                    self.planner_model.set(String::new());
+                    self.planner_effort.set(None);
+                    self.worker_model.set(String::new());
+                    self.worker_effort.set(None);
+                }
+            } else {
+                let collapsed = collapsed_models_for_agent(rt, &cur_agent);
+                if !collapsed.is_empty()
+                    && !collapsed
+                        .iter()
+                        .any(|(id, _)| matches_collapsed_model(&cur_model, id, &collapsed))
+                {
+                    self.base.model.set(String::new());
+                }
+            }
+        }
+        let eff_model = self.base.model.get_untracked();
+        let cur_eff = self.base.effort.get_untracked();
+        if cur_eff.is_some() {
+            let valid = validated_effort_for_model(
+                rt,
+                &cur_agent,
+                (!eff_model.trim().is_empty()).then_some(eff_model.trim()),
+                cur_eff.as_deref(),
+            );
+            if valid != cur_eff {
+                self.base.effort.set(valid);
+            }
+        }
+    }
+}
+
 pub(crate) fn dynamic_effort_control(
     ui: Ui,
-    target_host: Signal<String>,
-    selected_agent: Signal<String>,
-    selected_model: Signal<String>,
-    selected_effort: Signal<Option<String>>,
+    selection: MobileAcpSelectionSignals,
     label: &'static str,
     use_section_header: bool,
 ) -> View {
-    dynamic_effort_control_inner(
-        ui,
-        target_host,
-        selected_agent,
-        selected_model,
-        selected_effort,
-        label,
-        use_section_header,
-        None,
-    )
+    dynamic_effort_control_inner(ui, selection, label, use_section_header, None)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn dynamic_effort_control_inner(
     ui: Ui,
-    target_host: Signal<String>,
-    selected_agent: Signal<String>,
-    selected_model: Signal<String>,
-    selected_effort: Signal<Option<String>>,
+    selection: MobileAcpSelectionSignals,
     label: &'static str,
     use_section_header: bool,
     orch_role: Option<bool>,
 ) -> View {
+    let MobileAcpSelectionSignals {
+        target_host,
+        agent: selected_agent,
+        model: selected_model,
+        effort: selected_effort,
+    } = selection;
     let efforts_memo = computed(move || {
         let cur_host = target_host.get();
         let cur_agent = selected_agent.get();
@@ -1389,19 +1471,18 @@ fn dynamic_effort_control_inner(
         }))
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn model_effort_or_orchestrator_section(
     ui: Ui,
-    target_host: Signal<String>,
-    selected_agent: Signal<String>,
-    selected_model: Signal<String>,
-    selected_effort: Signal<Option<String>>,
-    planner_model: Signal<String>,
-    planner_effort: Signal<Option<String>>,
-    worker_model: Signal<String>,
-    worker_effort: Signal<Option<String>>,
+    form: MobileAcpFormSignals,
     use_section_headers: bool,
 ) -> View {
+    let target_host = form.base.target_host;
+    let selected_agent = form.base.agent;
+    let selected_model = form.base.model;
+    let planner_model = form.planner_model;
+    let planner_effort = form.planner_effort;
+    let worker_model = form.worker_model;
+    let worker_effort = form.worker_effort;
     let is_orch_memo = computed(move || {
         let cur_host = target_host.get();
         let cur_agent = selected_agent.get();
@@ -1477,10 +1558,7 @@ pub(crate) fn model_effort_or_orchestrator_section(
                             ))
                             .child(dynamic_effort_control_inner(
                                 ui,
-                                target_host,
-                                selected_agent,
-                                planner_model,
-                                planner_effort,
+                                form.planner_selection(),
                                 planner_effort_lbl,
                                 use_section_headers,
                                 Some(true),
@@ -1504,10 +1582,7 @@ pub(crate) fn model_effort_or_orchestrator_section(
                             ))
                             .child(dynamic_effort_control_inner(
                                 ui,
-                                target_host,
-                                selected_agent,
-                                worker_model,
-                                worker_effort,
+                                form.worker_selection(),
                                 worker_effort_lbl,
                                 use_section_headers,
                                 Some(false),
@@ -1517,17 +1592,7 @@ pub(crate) fn model_effort_or_orchestrator_section(
         ))
         .child(when(
             move || !is_orch_memo.get(),
-            move || {
-                dynamic_effort_control(
-                    ui,
-                    target_host,
-                    selected_agent,
-                    selected_model,
-                    selected_effort,
-                    effort_lbl,
-                    use_section_headers,
-                )
-            },
+            move || dynamic_effort_control(ui, form.base, effort_lbl, use_section_headers),
         ))
 }
 
@@ -1538,19 +1603,20 @@ fn form_label(label_text: &'static str) -> Text {
         .text_color(MUTED)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn engine_selector(
-    ui: Ui,
-    target_host: Signal<String>,
-    selected_agent: Signal<String>,
-    agent_dirty: Option<Signal<bool>>,
-    selected_model: Signal<String>,
-    selected_effort: Signal<Option<String>>,
-    planner_model: Signal<String>,
-    planner_effort: Signal<Option<String>>,
-    worker_model: Signal<String>,
-    worker_effort: Signal<Option<String>>,
-) -> View {
+fn engine_selector(ui: Ui, form: MobileAcpFormSignals, agent_dirty: Option<Signal<bool>>) -> View {
+    let MobileAcpFormSignals {
+        base:
+            MobileAcpSelectionSignals {
+                target_host,
+                agent: selected_agent,
+                model: selected_model,
+                effort: selected_effort,
+            },
+        planner_model,
+        planner_effort,
+        worker_model,
+        worker_effort,
+    } = form;
     let engines_memo = computed(move || {
         let cur_host = target_host.get();
         let rt = chat_state::acp_runtimes_for_host(ui, &cur_host);
@@ -2252,70 +2318,6 @@ fn default_agent_for_runtimes(rt: &AcpRuntimesState) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn reconcile_mobile_form_for_runtimes(
-    rt: &AcpRuntimesState,
-    agent_dirty: bool,
-    acp_agent: Signal<String>,
-    model: Signal<String>,
-    effort: Signal<Option<String>>,
-    planner_model: Signal<String>,
-    planner_effort: Signal<Option<String>>,
-    worker_model: Signal<String>,
-    worker_effort: Signal<Option<String>>,
-) {
-    if !rt.loaded {
-        return;
-    }
-    let cur_agent = acp_agent.get_untracked().trim().to_owned();
-    let default_agent = default_agent_for_runtimes(rt);
-    let agent_ok = !cur_agent.is_empty() && rt.runtime(&cur_agent).is_some_and(|r| r.installed);
-    if !agent_ok || (!agent_dirty && cur_agent != default_agent) {
-        acp_agent.set(default_agent);
-        model.set(String::new());
-        effort.set(None);
-        planner_model.set(String::new());
-        planner_effort.set(None);
-        worker_model.set(String::new());
-        worker_effort.set(None);
-        return;
-    }
-    let cur_model = model.get_untracked().trim().to_owned();
-    if !cur_model.is_empty() {
-        if chat_state::is_any_orchestrator_model_id(&cur_model) {
-            if !runtime_supports_orchestrator(rt, &cur_agent) {
-                model.set(String::new());
-                planner_model.set(String::new());
-                planner_effort.set(None);
-                worker_model.set(String::new());
-                worker_effort.set(None);
-            }
-        } else {
-            let collapsed = collapsed_models_for_agent(rt, &cur_agent);
-            if !collapsed.is_empty()
-                && !collapsed
-                    .iter()
-                    .any(|(id, _)| matches_collapsed_model(&cur_model, id, &collapsed))
-            {
-                model.set(String::new());
-            }
-        }
-    }
-    let eff_model = model.get_untracked();
-    let cur_eff = effort.get_untracked();
-    if cur_eff.is_some() {
-        let valid = validated_effort_for_model(
-            rt,
-            &cur_agent,
-            (!eff_model.trim().is_empty()).then_some(eff_model.trim()),
-            cur_eff.as_deref(),
-        );
-        if valid != cur_eff {
-            effort.set(valid);
-        }
-    }
-}
-
 pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
     let initial_host = default_mobile_create_bot_host(ui);
     chat_state::ensure_acp_runtimes_for_host(ui, &initial_host);
@@ -2332,6 +2334,18 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
     let planner_effort: Signal<Option<String>> = signal(None);
     let worker_model = signal(String::new());
     let worker_effort: Signal<Option<String>> = signal(None);
+    let acp_form = MobileAcpFormSignals {
+        base: MobileAcpSelectionSignals {
+            target_host,
+            agent: acp_agent,
+            model,
+            effort,
+        },
+        planner_model,
+        planner_effort,
+        worker_model,
+        worker_effort,
+    };
     let instruction = signal(String::new());
     let perm_tier = signal(2usize);
     let saving = signal(false);
@@ -2348,17 +2362,7 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
             chat_state::ensure_acp_runtimes_for_host(ui, &host_id);
         }
         let rt = chat_state::acp_runtimes_for_host(ui, &host_id);
-        reconcile_mobile_form_for_runtimes(
-            &rt,
-            agent_dirty.get_untracked(),
-            acp_agent,
-            model,
-            effort,
-            planner_model,
-            planner_effort,
-            worker_model,
-            worker_effort,
-        );
+        acp_form.reconcile_for_runtimes(&rt, agent_dirty.get_untracked());
     });
 
     let target_hosts_memo = computed(move || {
@@ -2555,17 +2559,7 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                             chat_state::ensure_acp_runtimes_for_host(ui, &hid_click);
                             let next_rt =
                                 chat_state::acp_runtimes_for_host_untracked(ui, &hid_click);
-                            reconcile_mobile_form_for_runtimes(
-                                &next_rt,
-                                false,
-                                acp_agent,
-                                model,
-                                effort,
-                                planner_model,
-                                planner_effort,
-                                worker_model,
-                                worker_effort,
-                            );
+                            acp_form.reconcile_for_runtimes(&next_rt, false);
                         }
                     });
                 if offline {
@@ -2604,18 +2598,7 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                 .min_w(px(0.))
                 .gap_1p5()
                 .child(form_label("Engine"))
-                .child(engine_selector(
-                    ui,
-                    target_host,
-                    acp_agent,
-                    Some(agent_dirty),
-                    model,
-                    effort,
-                    planner_model,
-                    planner_effort,
-                    worker_model,
-                    worker_effort,
-                )),
+                .child(engine_selector(ui, acp_form, Some(agent_dirty))),
         )
         .child(
             view()
@@ -2632,18 +2615,7 @@ pub(crate) fn create_bot_sheet_body(ui: Ui, state: MobileState) -> impl IntoElem
                     false,
                 )),
         )
-        .child(model_effort_or_orchestrator_section(
-            ui,
-            target_host,
-            acp_agent,
-            model,
-            effort,
-            planner_model,
-            planner_effort,
-            worker_model,
-            worker_effort,
-            false,
-        ))
+        .child(model_effort_or_orchestrator_section(ui, acp_form, false))
         .child(
             view()
                 .w_full()
@@ -3133,6 +3105,18 @@ pub(crate) fn bot_settings_sheet_body(
 
     let bot_host_unbind = bot_host.clone();
     let bot_host_pair = bot_host;
+    let acp_form = MobileAcpFormSignals {
+        base: MobileAcpSelectionSignals {
+            target_host,
+            agent: acp_agent,
+            model,
+            effort,
+        },
+        planner_model,
+        planner_effort,
+        worker_model,
+        worker_effort,
+    };
 
     view()
         .w_full()
@@ -3191,18 +3175,7 @@ pub(crate) fn bot_settings_sheet_body(
                 .min_w(px(0.))
                 .gap_1p5()
                 .child(form_label("Engine"))
-                .child(engine_selector(
-                    ui,
-                    target_host,
-                    acp_agent,
-                    Some(agent_dirty),
-                    model,
-                    effort,
-                    planner_model,
-                    planner_effort,
-                    worker_model,
-                    worker_effort,
-                )),
+                .child(engine_selector(ui, acp_form, Some(agent_dirty))),
         )
         .child(
             view()
@@ -3219,18 +3192,7 @@ pub(crate) fn bot_settings_sheet_body(
                     false,
                 )),
         )
-        .child(model_effort_or_orchestrator_section(
-            ui,
-            target_host,
-            acp_agent,
-            model,
-            effort,
-            planner_model,
-            planner_effort,
-            worker_model,
-            worker_effort,
-            false,
-        ))
+        .child(model_effort_or_orchestrator_section(ui, acp_form, false))
         .child(
             view()
                 .w_full()

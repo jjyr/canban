@@ -281,7 +281,7 @@ pub fn show_card_attention(ui: Ui, card: &str) {
 }
 
 fn activate(ui: Ui, row: &OverviewRow) {
-    ui.overview_selection.set(row.id.clone());
+    ui.overview.selection.set(row.id.clone());
     if row.reasons.iter().any(|r| r.source == "review") {
         destination(ui, row, true);
     } else if row.reasons.iter().any(|r| r.source != "runtime") {
@@ -1643,9 +1643,9 @@ fn activity_panel(
                         };
                     if matches!(group, "Idle" | "Closed") {
                         let is_open = if group == "Closed" {
-                            ui.overview_closed.get()
+                            ui.overview.closed.get()
                         } else {
-                            ui.overview_idle.get()
+                            ui.overview.idle.get()
                         };
                         let title = if group == "Closed" {
                             "Closed conversations"
@@ -1663,9 +1663,9 @@ fn activity_panel(
                             is_open,
                             move |_| {
                                 if group == "Closed" {
-                                    ui.overview_closed.update(|v| *v = !*v);
+                                    ui.overview.closed.update(|v| *v = !*v);
                                 } else {
-                                    ui.overview_idle.update(|v| *v = !*v);
+                                    ui.overview.idle.update(|v| *v = !*v);
                                 }
                             },
                             body,
@@ -2048,7 +2048,7 @@ fn render_prepared_overview_row(
         let id = row.id.clone();
         let cid = row.card.id.clone();
         actions = actions.child(compact_action("Terminal", Variant::Quiet, move |_| {
-            ui.overview_selection.set(id.clone());
+            ui.overview.selection.set(id.clone());
             ui.open_card_with_terminal(cid.clone(), Some(id.clone()));
         }));
     }
@@ -2072,7 +2072,7 @@ fn render_prepared_overview_row(
         .rounded(px(4.))
         .bg(move || {
             let is_selected = selected_override
-                .unwrap_or_else(|| ui.overview_selection.with(|s| s == &row_id_bg));
+                .unwrap_or_else(|| ui.overview.selection.with(|s| s == &row_id_bg));
             if is_selected { SELECTED } else { CLEAR }
         })
         .child(
@@ -2081,7 +2081,7 @@ fn render_prepared_overview_row(
                 .min_w(px(0.))
                 .on_layout(move |_: &Bounds<Points>| {
                     let is_selected = selected_override.unwrap_or_else(|| {
-                        ui.overview_selection.with_untracked(|s| s == &row_id_focus)
+                        ui.overview.selection.with_untracked(|s| s == &row_id_focus)
                     });
                     if is_selected && !focus_restored.replace(true) {
                         reference.focus();

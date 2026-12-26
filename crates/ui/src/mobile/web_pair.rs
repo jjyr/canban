@@ -80,7 +80,8 @@ pub fn CanbanWeb() -> impl IntoElement {
 
     let hydrate_cached_snapshot = move |snapshot: canban_types::Snapshot| {
         let saved_project = ui
-            .utility
+            .utility_bar
+            .data
             .with_untracked(|u| u["preferences"]["last_project"].as_str().map(str::to_owned));
         let summaries = ui.host_summaries();
         batch(move || {
@@ -305,8 +306,8 @@ pub fn CanbanWeb() -> impl IntoElement {
         let _ = busy.try_set(false);
         let _ = ui.project.try_set(String::new());
         let _ = ui.snapshot_ready.try_set(false);
-        if let Some(n) = ui.usage_epoch.try_get() {
-            let _ = ui.usage_epoch.try_set(n.wrapping_add(1));
+        if let Some(n) = ui.utility_bar.usage_epoch.try_get() {
+            let _ = ui.utility_bar.usage_epoch.try_set(n.wrapping_add(1));
         }
         let _ = ui.usage_loading.try_set(false);
         let _ = ui.usage.try_set(serde_json::json!({"readings": []}));

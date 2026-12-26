@@ -154,7 +154,8 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                                             MenuItem::separator(),
                                             MenuItem::new("New Managed Branch Worktree…")
                                                 .on_select(move || {
-                                                    ui.worktree_modal
+                                                    ui.overlays
+                                                        .worktree_modal
                                                         .set(Some(ui.project.get_untracked()));
                                                 }),
                                             MenuItem::separator(),
@@ -167,7 +168,9 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                                                 move || {
                                                     let pid = ui.project.get_untracked();
                                                     if !pid.is_empty() {
-                                                        ui.project_archive_confirm.set(Some(pid));
+                                                        ui.overlays
+                                                            .project_archive_confirm
+                                                            .set(Some(pid));
                                                     }
                                                 },
                                             ),

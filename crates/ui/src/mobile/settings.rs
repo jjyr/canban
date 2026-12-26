@@ -142,7 +142,7 @@ fn section_action_button(
 
 fn sync_items_for_ui(ui: Ui) -> Vec<SyncItemView> {
     if !ui.is_backend_connected() {
-        return ui.sync_preview.get();
+        return ui.host_previews.sync.get();
     }
     let _ = ui.hosts.with(Vec::len);
     ui.sync_items()
@@ -151,7 +151,7 @@ fn sync_items_for_ui(ui: Ui) -> Vec<SyncItemView> {
 fn dispatch_sync(ui: Ui, host_id: String, mutation_id: String, action: SyncAction) {
     trigger_haptic(Haptic::Selection);
     if !ui.is_backend_connected() {
-        ui.sync_preview.update(|items| {
+        ui.host_previews.sync.update(|items| {
             items.retain(|i| i.mutation_id != mutation_id);
         });
         ui.notify("Sync queue updated");
@@ -303,7 +303,7 @@ fn sheet_key_value_row(title: &'static str, value: impl Into<SharedString>) -> A
 }
 
 fn current_theme_name(ui: Ui) -> String {
-    let id = ui.utility.with(|v| {
+    let id = ui.utility_bar.data.with(|v| {
         v["preferences"]["theme"]
             .as_str()
             .unwrap_or(canban_themes::DEFAULT)
@@ -1604,7 +1604,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
 /// Bottom sheet for choosing a built-in Canban theme (persisted locally on this device).
 pub(crate) fn theme_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
     let active_id = computed(move || {
-        ui.utility.with(|v| {
+        ui.utility_bar.data.with(|v| {
             v["preferences"]["theme"]
                 .as_str()
                 .unwrap_or(canban_themes::DEFAULT)
@@ -1677,7 +1677,7 @@ pub(crate) fn theme_picker_sheet_body(ui: Ui, state: MobileState) -> impl IntoEl
                         trigger_haptic(Haptic::Selection);
                         if !ui.is_backend_connected() {
                             set_theme(&tid);
-                            ui.utility.update(|v| {
+                            ui.utility_bar.data.update(|v| {
                                 v["preferences"]["theme"] = json!(tid);
                             });
                         } else {
@@ -2529,9 +2529,9 @@ pub(crate) fn sync_conflicts_sheet_body(ui: Ui) -> impl IntoElement {
 
 pub(crate) fn diagnostics_sheet_body(ui: Ui, host_id: String) -> impl IntoElement {
     let model = computed(move || {
-        let diag = ui.diagnostics.get();
+        let diag = ui.diagnostics_ui.data.get();
         let logs = ui.diagnostics_logs.get();
-        let loading = ui.diagnostics_loading.get();
+        let loading = ui.diagnostics_ui.loading.get();
         (diag, logs, loading)
     });
 

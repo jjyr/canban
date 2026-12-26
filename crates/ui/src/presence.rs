@@ -198,7 +198,8 @@ pub fn init(ui: Ui) {
             ui.page.get(),
         );
         let _ = ui
-            .utility
+            .utility_bar
+            .data
             .with(|v| v["preferences"]["terminal_font_size"].as_u64());
         let next = crate::terminals::launch_terminal_size(ui, false);
         *preferred_terminal_size_slot()

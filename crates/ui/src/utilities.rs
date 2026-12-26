@@ -8,17 +8,18 @@ use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
 pub fn close(ui: Ui) {
-    ui.utility_popup.set(String::new());
+    ui.utility_bar.popup.set(String::new());
     ui.terminal_focus.update(|n| *n += 1);
 }
 pub fn open(ui: Ui, name: &str) {
-    ui.quick_open.set(false);
+    ui.overlays.quick_open.set(false);
     #[cfg(not(target_arch = "wasm32"))]
     ui.agent_popover.close();
-    ui.utility_query.set(String::new());
-    let opening_usage = ui.utility_popup.get_untracked() != "usage" && name == "usage";
-    ui.utility_popup
-        .set(if ui.utility_popup.get_untracked() == name {
+    ui.utility_bar.query.set(String::new());
+    let opening_usage = ui.utility_bar.popup.get_untracked() != "usage" && name == "usage";
+    ui.utility_bar
+        .popup
+        .set(if ui.utility_bar.popup.get_untracked() == name {
             String::new()
         } else {
             name.into()
@@ -53,23 +54,23 @@ pub fn init(ui: Ui) {
         }
     });
     effect(move || {
-        let v = ui.utility.get();
+        let v = ui.utility_bar.data.get();
         let saved = v["preferences"]["theme"]
             .as_str()
             .unwrap_or(canban_themes::DEFAULT);
         #[cfg(not(target_arch = "wasm32"))]
-        let preview_allowed = ui.utility_popup.get() == "theme"
+        let preview_allowed = ui.utility_bar.popup.get() == "theme"
             || (ui.page.get() == "settings"
                 && crate::settings::SectionId::resolve(&ui.settings_section.get())
                     == crate::settings::SectionId::Appearance);
         #[cfg(target_arch = "wasm32")]
-        let preview_allowed = ui.utility_popup.get() == "theme";
+        let preview_allowed = ui.utility_bar.popup.get() == "theme";
         if preview_allowed {
-            let preview = ui.theme_preview.get();
+            let preview = ui.overlays.theme_preview.get();
             set_theme(preview.as_deref().unwrap_or(saved));
         } else {
             // Every dismissal/navigation path discards temporary preview state.
-            ui.theme_preview.set(None);
+            ui.overlays.theme_preview.set(None);
             set_theme(saved);
         }
     });
@@ -126,8 +127,8 @@ pub(crate) fn apply_push(ui: Ui, v: Value) {
     {
         return;
     }
-    if ui.utility.try_get().is_some_and(|cur| cur != v) {
-        let _ = ui.utility.try_set(v);
+    if ui.utility_bar.data.try_get().is_some_and(|cur| cur != v) {
+        let _ = ui.utility_bar.data.try_set(v);
     }
 }
 pub(crate) fn apply_usage_push(ui: Ui, host_id: &str, mut v: Value) {
@@ -142,8 +143,8 @@ pub(crate) fn apply_usage_push(ui: Ui, host_id: &str, mut v: Value) {
     if !should_apply_usage_response(&cur, &v, &active_host, host_id) {
         return;
     }
-    if let Some(n) = ui.usage_epoch.try_get() {
-        let _ = ui.usage_epoch.try_set(n.wrapping_add(1));
+    if let Some(n) = ui.utility_bar.usage_epoch.try_get() {
+        let _ = ui.utility_bar.usage_epoch.try_set(n.wrapping_add(1));
     }
     let _ = ui.usage_loading.try_set(false);
     if cur != v {
@@ -154,15 +155,15 @@ pub(crate) fn refresh(ui: Ui) {
     if !crate::backend::is_connected() {
         return;
     }
-    if ui.utility_loading.get_untracked() {
+    if ui.utility_bar.loading.get_untracked() {
         return;
     }
-    ui.utility_loading.set(true);
-    let epoch = ui.utility_epoch.get_untracked();
+    ui.utility_bar.loading.set(true);
+    let epoch = ui.utility_bar.epoch.get_untracked();
     ui.spawn(async move {
         let r = crate::backend::call_local_async("utilities.state", json!({})).await;
-        let _ = ui.utility_loading.try_set(false);
-        if ui.utility_epoch.try_get() != Some(epoch) {
+        let _ = ui.utility_bar.loading.try_set(false);
+        if ui.utility_bar.epoch.try_get() != Some(epoch) {
             return;
         }
         if let Ok(v) = r {
@@ -190,22 +191,26 @@ fn apply_preferences_patch(state: &mut Value, patch: &Value) {
 
 pub fn configure_preferences(ui: Ui, patch: Value) {
     if !crate::backend::is_connected() {
-        ui.utility.update(|v| apply_preferences_patch(v, &patch));
+        ui.utility_bar
+            .data
+            .update(|v| apply_preferences_patch(v, &patch));
         return;
     }
     if ui.is_method_pending("utilities.configure") {
         return;
     }
-    let prev = ui.utility.get_untracked();
-    ui.utility_epoch.update(|n| *n += 1);
-    ui.utility.update(|v| apply_preferences_patch(v, &patch));
+    let prev = ui.utility_bar.data.get_untracked();
+    ui.utility_bar.epoch.update(|n| *n += 1);
+    ui.utility_bar
+        .data
+        .update(|v| apply_preferences_patch(v, &patch));
     dispatch_complete(ui, "utilities.configure", patch, move |r| {
         if let Ok(v) = r {
-            ui.utility_epoch.update(|n| *n += 1);
-            ui.utility.set(v);
+            ui.utility_bar.epoch.update(|n| *n += 1);
+            ui.utility_bar.data.set(v);
         } else {
-            ui.utility.set(prev);
-            ui.theme_preview.set(None);
+            ui.utility_bar.data.set(prev);
+            ui.overlays.theme_preview.set(None);
         }
     });
 }
@@ -215,7 +220,7 @@ pub fn configure(ui: Ui, theme: String) {
 }
 
 pub fn terminal_font(ui: Ui) -> Value {
-    ui.utility.with(|v| {
+    ui.utility_bar.data.with(|v| {
         let family = v["preferences"]["terminal_font_family"]
             .as_str()
             .map(str::trim)
@@ -258,7 +263,7 @@ pub fn ensure_fonts_loaded(ui: Ui) {
 pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
     ensure_fonts_loaded(ui);
     let adjust_size = move |delta: i32| {
-        let current = ui.utility.with_untracked(|v| {
+        let current = ui.utility_bar.data.with_untracked(|v| {
             v["preferences"]["terminal_font_size"]
                 .as_u64()
                 .map(|n| n as i32)
@@ -312,7 +317,7 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
                 .child(
                     compact_action(
                         move || {
-                            let current = ui.utility.with(|v| {
+                            let current = ui.utility_bar.data.with(|v| {
                                 v["preferences"]["terminal_font_family"]
                                     .as_str()
                                     .unwrap_or("")
@@ -333,7 +338,7 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
                 )
                 .child(when(
                     move || {
-                        ui.utility.with(|v| {
+                        ui.utility_bar.data.with(|v| {
                             v["preferences"]["terminal_font_family"]
                                 .as_str()
                                 .is_some_and(|s| !s.trim().is_empty())
@@ -369,7 +374,7 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
                 .focus(|s| s.bg(SELECTED))
                 .disabled(move || {
                     ui.is_method_pending("utilities.configure")
-                        || ui.utility.with(|v| {
+                        || ui.utility_bar.data.with(|v| {
                             v["preferences"]["terminal_font_size"]
                                 .as_u64()
                                 .unwrap_or(u64::from(DEFAULT_TERMINAL_FONT_SIZE))
@@ -394,7 +399,7 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
                 .bg(SURFACE)
                 .child(
                     label(move || {
-                        let sz = ui.utility.with(|v| {
+                        let sz = ui.utility_bar.data.with(|v| {
                             v["preferences"]["terminal_font_size"]
                                 .as_u64()
                                 .unwrap_or(u64::from(DEFAULT_TERMINAL_FONT_SIZE))
@@ -418,7 +423,7 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
                 .focus(|s| s.bg(SELECTED))
                 .disabled(move || {
                     ui.is_method_pending("utilities.configure")
-                        || ui.utility.with(|v| {
+                        || ui.utility_bar.data.with(|v| {
                             v["preferences"]["terminal_font_size"]
                                 .as_u64()
                                 .unwrap_or(u64::from(DEFAULT_TERMINAL_FONT_SIZE))
@@ -452,7 +457,7 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
                 })
                 .disabled(move || {
                     ui.is_method_pending("utilities.configure")
-                        || ui.utility.with(|v| {
+                        || ui.utility_bar.data.with(|v| {
                             v["preferences"]["terminal_font_family"].is_null()
                                 && v["preferences"]["terminal_font_size"].is_null()
                         })
@@ -463,7 +468,7 @@ pub(crate) fn terminal_appearance_group(ui: Ui) -> impl IntoElement {
     settings_group()
         .title("Appearance")
         .trailing(badge(move || {
-            ui.utility.with(|v| {
+            ui.utility_bar.data.with(|v| {
                 let fam = v["preferences"]["terminal_font_family"]
                     .as_str()
                     .unwrap_or("")
@@ -507,7 +512,9 @@ pub fn usage_resync(ui: Ui, host_id: String) {
 fn request_usage(ui: Ui, host_id: String, trigger: UsageTrigger) {
     let force = trigger == UsageTrigger::ManualRefresh;
     if host_id.trim().is_empty() {
-        ui.usage_epoch.update(|n| *n = n.wrapping_add(1));
+        ui.utility_bar
+            .usage_epoch
+            .update(|n| *n = n.wrapping_add(1));
         ui.usage_loading.set(false);
         let empty = json!({"readings": []});
         if ui.usage.with_untracked(|cur| *cur != empty) {
@@ -542,8 +549,10 @@ fn request_usage(ui: Ui, host_id: String, trigger: UsageTrigger) {
         ui.notify("Refreshing subscription usage…");
     }
     ui.usage_loading.set(true);
-    ui.usage_epoch.update(|n| *n = n.wrapping_add(1));
-    let epoch = ui.usage_epoch.get_untracked();
+    ui.utility_bar
+        .usage_epoch
+        .update(|n| *n = n.wrapping_add(1));
+    let epoch = ui.utility_bar.usage_epoch.get_untracked();
     let req_host = host_id.clone();
     ui.spawn(async move {
         let r: Result<anyhow::Result<Value>, &'static str> = Ok(ui
@@ -557,7 +566,7 @@ fn request_usage(ui: Ui, host_id: String, trigger: UsageTrigger) {
                 None,
             )
             .await);
-        if ui.usage_epoch.try_get() != Some(epoch) {
+        if ui.utility_bar.usage_epoch.try_get() != Some(epoch) {
             return;
         }
         let _ = ui.usage_loading.try_set(false);
@@ -592,20 +601,20 @@ pub fn toggle_awake(ui: Ui) {
     if ui.is_method_pending("utilities.awake") {
         return;
     }
-    let on = ui.utility.with_untracked(|v| v["awake"] == true);
+    let on = ui.utility_bar.data.with_untracked(|v| v["awake"] == true);
     if !crate::backend::is_connected() {
-        ui.utility.update(|v| v["awake"] = json!(!on));
+        ui.utility_bar.data.update(|v| v["awake"] = json!(!on));
         return;
     }
-    let prev = ui.utility.get_untracked();
-    ui.utility_epoch.update(|n| *n += 1);
-    ui.utility.update(|v| v["awake"] = json!(!on));
+    let prev = ui.utility_bar.data.get_untracked();
+    ui.utility_bar.epoch.update(|n| *n += 1);
+    ui.utility_bar.data.update(|v| v["awake"] = json!(!on));
     dispatch_complete(ui, "utilities.awake", json!({"enabled":!on}), move |r| {
         if let Ok(v) = r {
-            ui.utility_epoch.update(|n| *n += 1);
-            ui.utility.set(v);
+            ui.utility_bar.epoch.update(|n| *n += 1);
+            ui.utility_bar.data.set(v);
         } else {
-            ui.utility.set(prev);
+            ui.utility_bar.data.set(prev);
         }
     });
 }
@@ -627,14 +636,14 @@ pub fn bar(ui: Ui) -> impl IntoElement {
         .child(utility_button(
             Icon::Coffee,
             "Keep AppServer host awake · display may sleep",
-            move || ui.utility.with(|v| v["awake"] == true),
+            move || ui.utility_bar.data.with(|v| v["awake"] == true),
             move || ui.is_method_pending("utilities.awake"),
             move |_| toggle_awake(ui),
         ))
         .child(utility_button(
             Icon::Theme,
             "Theme",
-            move || ui.utility_popup.get() == "theme",
+            move || ui.utility_bar.popup.get() == "theme",
             || false,
             move |_| open(ui, "theme"),
         ))
@@ -645,7 +654,8 @@ pub fn bar(ui: Ui) -> impl IntoElement {
                 crate::commands::shortcuts::COMMANDS_DISPLAY
             ),
             move || {
-                ui.quick_open.get() && crate::quick_open::is_command_query(&ui.search_query.get())
+                ui.overlays.quick_open.get()
+                    && crate::quick_open::is_command_query(&ui.search_query.get())
             },
             || false,
             move |_| crate::commands::execute(ui, "shortcuts"),
@@ -910,7 +920,7 @@ pub(crate) fn theme_palette_grid(
                     theme,
                     width,
                     move || {
-                        ui.utility.with(|v| {
+                        ui.utility_bar.data.with(|v| {
                             v["preferences"]["theme"]
                                 .as_str()
                                 .unwrap_or(canban_themes::DEFAULT)
@@ -919,13 +929,14 @@ pub(crate) fn theme_palette_grid(
                     },
                     move |hovered| {
                         if hovered && allow_preview() {
-                            ui.theme_preview.set(Some(theme.id.into()));
+                            ui.overlays.theme_preview.set(Some(theme.id.into()));
                         } else if ui
+                            .overlays
                             .theme_preview
                             .with_untracked(|v| v.as_deref() == Some(theme.id))
                         {
                             // A late leave from the previous tile cannot clear the next preview.
-                            ui.theme_preview.set(None);
+                            ui.overlays.theme_preview.set(None);
                         }
                     },
                     move || ui.is_method_pending("utilities.configure"),
@@ -943,7 +954,7 @@ pub fn settings(ui: Ui) -> impl IntoElement {
     effect(move || sounds.set(crate::reminders::sound_enabled(ui)));
     settings_section("Appearance & General", "")
         .trailing(badge(move || {
-            ui.utility.with(|v| {
+            ui.utility_bar.data.with(|v| {
                 canban_themes::resolve(
                     v["preferences"]["theme"]
                         .as_str()

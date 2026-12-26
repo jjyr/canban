@@ -820,66 +820,66 @@ pub fn execute(ui: Ui, id: &str) {
             return;
         }
         "open-editor" => {
-            ui.quick_open.set(false);
+            ui.overlays.quick_open.set(false);
             crate::files::sidebar::toggle(ui);
             return;
         }
         "editor-new-file" => {
-            ui.quick_open.set(false);
+            ui.overlays.quick_open.set(false);
             crate::files::new_file(ui);
             return;
         }
         "editor-save" => {
-            ui.quick_open.set(false);
+            ui.overlays.quick_open.set(false);
             crate::files::save_active(ui);
             return;
         }
         "editor-download" => {
-            ui.quick_open.set(false);
+            ui.overlays.quick_open.set(false);
             crate::files::download_active(ui);
             return;
         }
         "editor-save-all" => {
-            ui.quick_open.set(false);
+            ui.overlays.quick_open.set(false);
             crate::files::save_all(ui);
             return;
         }
         "editor-reload" => {
-            ui.quick_open.set(false);
+            ui.overlays.quick_open.set(false);
             crate::files::reload_active(ui);
             return;
         }
         "editor-revert" => {
-            ui.quick_open.set(false);
+            ui.overlays.quick_open.set(false);
             crate::files::revert_active(ui);
             return;
         }
         "editor-toggle-read-only" => {
-            ui.quick_open.set(false);
+            ui.overlays.quick_open.set(false);
             crate::files::toggle_read_only_active(ui);
             return;
         }
         "editor-close-tab" => {
-            ui.quick_open.set(false);
+            ui.overlays.quick_open.set(false);
             crate::files::close_active_tab(ui);
             return;
         }
         "open-other-pane" => {
-            ui.quick_open.set(false);
+            ui.overlays.quick_open.set(false);
             if let Some(other) = ui.open_other_pane() {
                 other.show_search(false);
             }
             return;
         }
         "close-pane" => {
-            ui.quick_open.set(false);
+            ui.overlays.quick_open.set(false);
             crate::panes::close(ui);
             return;
         }
         _ => {}
     }
     crate::utilities::close(ui);
-    ui.quick_open.set(false);
+    ui.overlays.quick_open.set(false);
 
     if let Some(key) = id.strip_prefix("git-fold:") {
         crate::review::toggle_file(ui, key.to_owned());
@@ -935,7 +935,7 @@ pub fn execute(ui: Ui, id: &str) {
             .snapshot
             .with_untracked(|s| s.worktrees.iter().any(|w| w.id == wt_id))
         {
-            ui.worktree_promote.set(Some(wt_id.to_owned()));
+            ui.overlays.worktree_promote.set(Some(wt_id.to_owned()));
         }
         return;
     }
@@ -993,10 +993,10 @@ pub fn execute(ui: Ui, id: &str) {
         "save-card" => ui.task_submit.update(|n| *n += 1),
         "quick-open" => ui.show_search(false),
         "shortcuts" => {
-            ui.utility_popup.set(String::new());
-            ui.project_picker.set(false);
+            ui.utility_bar.popup.set(String::new());
+            ui.overlays.project_picker.set(false);
             ui.search_query.set(">".into());
-            ui.quick_open.set(true);
+            ui.overlays.quick_open.set(true);
         }
         "mark-all-read" => crate::overview::mark_all_read(ui, None),
         "go-chats" => ui.navigate("chats"),
@@ -1136,7 +1136,7 @@ pub fn execute(ui: Ui, id: &str) {
         }
         "archive-project" => {
             if let Some(p) = ui.current_project() {
-                ui.project_archive_confirm.set(Some(p.id));
+                ui.overlays.project_archive_confirm.set(Some(p.id));
             } else {
                 ui.notify("Select a Project first");
             }
@@ -1464,7 +1464,7 @@ pub fn execute(ui: Ui, id: &str) {
             if target.is_empty() {
                 ui.navigate("new-project");
             } else {
-                ui.worktree_modal.set(Some(target));
+                ui.overlays.worktree_modal.set(Some(target));
             }
         }
         "close-terminal" => {
@@ -1572,8 +1572,8 @@ pub(crate) fn pane_bindings(ui: Ui) {
     effect(move || {
         if ui.pane_is_active()
             && ui.page.get() == "new-card"
-            && !ui.quick_open.get()
-            && ui.utility_popup.get().is_empty()
+            && !ui.overlays.quick_open.get()
+            && ui.utility_bar.popup.get().is_empty()
         {
             on_key_with(
                 CREATE_CARD.key,
@@ -1617,16 +1617,24 @@ pub fn bindings(ui: Ui) {
                     return;
                 }
                 if command.id == "new-terminal"
-                    && (ui.quick_open.get_untracked()
-                        || !ui.utility_popup.get_untracked().is_empty()
-                        || ui.native_modal.get_untracked()
+                    && (ui.overlays.quick_open.get_untracked()
+                        || !ui.utility_bar.popup.get_untracked().is_empty()
+                        || ui.overlays.native_modal.get_untracked()
                         || ui.terminal_rename.get_untracked().is_some()
                         || ui.terminal_close_confirm.get_untracked().is_some()
-                        || ui.worktree_modal.get_untracked().is_some()
-                        || ui.worktree_promote.get_untracked().is_some()
-                        || ui.worktree_remove_confirm.get_untracked().is_some()
-                        || ui.project_archive_confirm.get_untracked().is_some()
-                        || ui.project_restore_modal.get_untracked().is_some()
+                        || ui.overlays.worktree_modal.get_untracked().is_some()
+                        || ui.overlays.worktree_promote.get_untracked().is_some()
+                        || ui
+                            .overlays
+                            .worktree_remove_confirm
+                            .get_untracked()
+                            .is_some()
+                        || ui
+                            .overlays
+                            .project_archive_confirm
+                            .get_untracked()
+                            .is_some()
+                        || ui.overlays.project_restore_modal.get_untracked().is_some()
                         || ui.files.has_modal_open_untracked())
                 {
                     return;
@@ -1685,22 +1693,30 @@ pub fn bindings(ui: Ui) {
         },
         move |_| {
             let ui = ui.focused_pane();
-            if !ui.quick_open.get_untracked()
-                && ui.utility_popup.get_untracked().is_empty()
-                && !ui.native_modal.get_untracked()
+            if !ui.overlays.quick_open.get_untracked()
+                && ui.utility_bar.popup.get_untracked().is_empty()
+                && !ui.overlays.native_modal.get_untracked()
                 && ui.terminal_rename.get_untracked().is_none()
                 && ui.terminal_close_confirm.get_untracked().is_none()
-                && ui.worktree_modal.get_untracked().is_none()
-                && ui.worktree_promote.get_untracked().is_none()
-                && ui.worktree_remove_confirm.get_untracked().is_none()
-                && ui.project_archive_confirm.get_untracked().is_none()
-                && ui.project_restore_modal.get_untracked().is_none()
+                && ui.overlays.worktree_modal.get_untracked().is_none()
+                && ui.overlays.worktree_promote.get_untracked().is_none()
+                && ui
+                    .overlays
+                    .worktree_remove_confirm
+                    .get_untracked()
+                    .is_none()
+                && ui
+                    .overlays
+                    .project_archive_confirm
+                    .get_untracked()
+                    .is_none()
+                && ui.overlays.project_restore_modal.get_untracked().is_none()
                 && !ui.files.has_modal_open_untracked()
             {
                 ui.files.leave_picker();
-                ui.project_picker.set(false);
+                ui.overlays.project_picker.set(false);
                 ui.search_query.set(">".into());
-                ui.quick_open.set(true);
+                ui.overlays.quick_open.set(true);
             }
         },
     );

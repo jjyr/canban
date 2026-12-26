@@ -784,7 +784,7 @@ pub fn request_remove(ui: Ui, wt_id: String, force: bool) {
     if !crate::backend::is_connected() {
         ui.snapshot
             .update(|s| s.worktrees.retain(|w| w.id != wt_id));
-        ui.worktree_remove_confirm.set(None);
+        ui.overlays.worktree_remove_confirm.set(None);
         ui.notify("Worktree deleted");
         return;
     }
@@ -795,12 +795,12 @@ pub fn request_remove(ui: Ui, wt_id: String, force: bool) {
         json!({"worktree_id": wt_id, "force": force}),
         move |res| match res {
             Ok(_) => {
-                ui.worktree_remove_confirm.set(None);
+                ui.overlays.worktree_remove_confirm.set(None);
             }
             Err(err) => {
                 if !force && err.to_lowercase().contains("uncommitted") {
                     ui.operation_error.set(String::new());
-                    ui.worktree_remove_confirm.set(Some(wid));
+                    ui.overlays.worktree_remove_confirm.set(Some(wid));
                 }
             }
         },
@@ -816,9 +816,10 @@ pub fn modals(ui: Ui) -> impl IntoElement {
 
 fn create_modal(ui: Ui) -> impl IntoElement {
     when(
-        move || ui.worktree_modal.get().is_some(),
+        move || ui.overlays.worktree_modal.get().is_some(),
         move || {
             let initial_project = ui
+                .overlays
                 .worktree_modal
                 .get_untracked()
                 .filter(|s| !s.is_empty())
@@ -891,7 +892,7 @@ fn create_modal(ui: Ui) -> impl IntoElement {
                 if ui.is_method_pending("worktree.create") {
                     return;
                 }
-                ui.worktree_modal.set(None);
+                ui.overlays.worktree_modal.set(None);
                 ui.terminal_focus.update(|n| *n += 1);
             };
 
@@ -935,7 +936,7 @@ fn create_modal(ui: Ui) -> impl IntoElement {
                     let wt_open = wt.clone();
                     batch(|| {
                         ui.snapshot.update(|s| s.worktrees.push(wt));
-                        ui.worktree_modal.set(None);
+                        ui.overlays.worktree_modal.set(None);
                     });
                     if launch != "none" {
                         open_shell(ui, &wt_open);
@@ -957,7 +958,7 @@ fn create_modal(ui: Ui) -> impl IntoElement {
                     move |res| match res {
                         Ok(val) => {
                             batch(|| {
-                                ui.worktree_modal.set(None);
+                                ui.overlays.worktree_modal.set(None);
                                 if let Some(tid) = val["terminal"]["id"].as_str() {
                                     open_shell_in_workbench(ui, tid.to_owned());
                                 }
@@ -1392,9 +1393,13 @@ fn create_modal(ui: Ui) -> impl IntoElement {
 
 fn promote_modal(ui: Ui) -> impl IntoElement {
     when(
-        move || ui.worktree_promote.get().is_some(),
+        move || ui.overlays.worktree_promote.get().is_some(),
         move || {
-            let wt_id = ui.worktree_promote.get_untracked().unwrap_or_default();
+            let wt_id = ui
+                .overlays
+                .worktree_promote
+                .get_untracked()
+                .unwrap_or_default();
             let wt = ui
                 .snapshot
                 .with_untracked(|s| s.worktrees.iter().find(|w| w.id == wt_id).cloned());
@@ -1408,7 +1413,7 @@ fn promote_modal(ui: Ui) -> impl IntoElement {
             let error = signal(String::new());
 
             let close_modal = move || {
-                ui.worktree_promote.set(None);
+                ui.overlays.worktree_promote.set(None);
                 ui.terminal_focus.update(|n| *n += 1);
             };
 
@@ -1420,7 +1425,7 @@ fn promote_modal(ui: Ui) -> impl IntoElement {
                 }
                 let b = body.get_untracked();
                 if !crate::backend::is_connected() {
-                    ui.worktree_promote.set(None);
+                    ui.overlays.worktree_promote.set(None);
                     ui.notify("Promoted worktree to Card");
                     return;
                 }
@@ -1431,7 +1436,7 @@ fn promote_modal(ui: Ui) -> impl IntoElement {
                     json!({"worktree_id": wid, "title": t, "body": b}),
                     move |res| match res {
                         Ok(val) => {
-                            ui.worktree_promote.set(None);
+                            ui.overlays.worktree_promote.set(None);
                             if let Some(cid) = val["id"].as_str() {
                                 ui.open_card(cid.to_owned());
                             }
@@ -1520,9 +1525,10 @@ fn promote_modal(ui: Ui) -> impl IntoElement {
 
 fn remove_confirm_modal(ui: Ui) -> impl IntoElement {
     when(
-        move || ui.worktree_remove_confirm.get().is_some(),
+        move || ui.overlays.worktree_remove_confirm.get().is_some(),
         move || {
             let wt_id = ui
+                .overlays
                 .worktree_remove_confirm
                 .get_untracked()
                 .unwrap_or_default();
@@ -1536,7 +1542,7 @@ fn remove_confirm_modal(ui: Ui) -> impl IntoElement {
                 })
                 .unwrap_or_else(|| "worktree".into());
             let close_modal = move || {
-                ui.worktree_remove_confirm.set(None);
+                ui.overlays.worktree_remove_confirm.set(None);
                 ui.terminal_focus.update(|n| *n += 1);
             };
             nsh_base::dialog()

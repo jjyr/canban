@@ -10,7 +10,7 @@ pub(crate) fn foreground() -> bool {
 }
 
 pub fn sound_enabled(ui: Ui) -> bool {
-    ui.utility.with(|v| {
+    ui.utility_bar.data.with(|v| {
         v["preferences"]["notification_sound"]
             .as_bool()
             .unwrap_or(true)
@@ -130,9 +130,9 @@ impl Reader {
                 if !foreground()
                     || !matches!(ui.page.get_untracked().as_str(), "card" | "review")
                     || untracked(|| ui.card_id()) != ui.card.get_untracked()
-                    || ui.quick_open.get_untracked()
-                    || !ui.utility_popup.get_untracked().is_empty()
-                    || ui.native_modal.get_untracked()
+                    || ui.overlays.quick_open.get_untracked()
+                    || !ui.utility_bar.popup.get_untracked().is_empty()
+                    || ui.overlays.native_modal.get_untracked()
                     || self.writing.get_untracked()
                 {
                     return;

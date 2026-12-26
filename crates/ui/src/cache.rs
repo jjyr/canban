@@ -20,10 +20,6 @@ impl<K: Ord + Clone, V> LruCache<K, V> {
         }
     }
 
-    pub fn capacity(&self) -> usize {
-        self.capacity
-    }
-
     pub fn len(&self) -> usize {
         self.entries.len()
     }

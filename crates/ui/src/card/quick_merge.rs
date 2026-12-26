@@ -90,7 +90,7 @@ pub(crate) fn start(ui: Ui, card: Card) {
             }
             Ok(p) if p.warning.is_some() => {
                 ui.status.set(String::new());
-                ui.quick_merge.set(Some(p));
+                ui.overlays.quick_merge.set(Some(p));
             }
             Ok(p) => {
                 ui.status.set(String::new());
@@ -125,15 +125,15 @@ fn merge(ui: Ui, p: ReviewPreview, card: &Card) {
 }
 
 fn dismiss(ui: Ui) {
-    ui.quick_merge.set(None);
+    ui.overlays.quick_merge.set(None);
 }
 
 /// Confirmation for a preview warning. Rendered once by the Card header.
 pub(crate) fn confirm_dialog(ui: Ui) -> impl IntoElement {
     when(
-        move || ui.quick_merge.get().is_some(),
+        move || ui.overlays.quick_merge.get().is_some(),
         move || {
-            let Some(p) = ui.quick_merge.get_untracked() else {
+            let Some(p) = ui.overlays.quick_merge.get_untracked() else {
                 return view().into_element();
             };
             let card = ui

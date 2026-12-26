@@ -877,7 +877,7 @@ fn load(ui: Ui, url: String, title: String, value: Signal<Preview>, loading: Sig
         return;
     };
     let key = format!("{login}:{}:{repository}#{number}", source.generation);
-    if let Some(cached) = ui.link_previews.with(|m| {
+    if let Some(cached) = ui.caches.link_previews.with(|m| {
         m.get(&key)
             .filter(|v| canban_types::now().saturating_sub(v.at) < 60_000)
             .cloned()
@@ -923,7 +923,7 @@ fn load(ui: Ui, url: String, title: String, value: Signal<Preview>, loading: Sig
                 next.title = row["title"].as_str().unwrap_or(&title).into();
                 next.detail.push_str(&format!(" · {}",row["state"].as_str().unwrap_or_default()));
                 next.excerpt = excerpt(row["body"].as_str().unwrap_or_default());
-                ui.link_previews.with(|cache| {
+                ui.caches.link_previews.with(|cache| {
                     cache.insert(
                         key,
                         CachedPreview {
