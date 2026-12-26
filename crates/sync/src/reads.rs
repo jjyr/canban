@@ -124,11 +124,12 @@ fn chat_messages_key(thread_id: &str) -> String {
     canonical_key("chat.messages.list", &json!({ "thread_id": thread_id }))
 }
 
-fn cap_chat_messages(messages: &mut Vec<ChatMessage>) {
+fn cap_chat_messages(messages: &mut Vec<ChatMessage>) -> bool {
     messages.sort_by_key(|m| (m.sequence, m.created_at));
     if messages.len() <= MAX_CACHED_CHAT_MESSAGES_PER_THREAD {
-        return;
+        return false;
     }
+    let before_len = messages.len();
     let mut excess = messages.len() - MAX_CACHED_CHAT_MESSAGES_PER_THREAD;
     messages.retain(|m| {
         if excess > 0 && !m.id.starts_with("optimistic:") {
@@ -142,6 +143,7 @@ fn cap_chat_messages(messages: &mut Vec<ChatMessage>) {
         let drop_n = messages.len() - MAX_CACHED_CHAT_MESSAGES_PER_THREAD;
         messages.drain(0..drop_n);
     }
+    messages.len() < before_len
 }
 
 fn is_optimistic_message(msg: &ChatMessage) -> bool {
@@ -826,7 +828,9 @@ impl ReadCache {
             for msg in incoming {
                 merge_chat_message(&mut messages, msg);
             }
-            cap_chat_messages(&mut messages);
+            if cap_chat_messages(&mut messages) {
+                existing["has_more_before"] = json!(true);
+            }
             if let Some(thread_val) = response.get("thread")
                 && !thread_val.is_null()
             {
@@ -871,7 +875,9 @@ impl ReadCache {
             } else {
                 incoming
             };
-            cap_chat_messages(&mut messages);
+            if cap_chat_messages(&mut messages) {
+                page["has_more_before"] = json!(true);
+            }
             page["messages"] = serde_json::to_value(&messages)?;
             sync_thread_metadata_from_messages(&mut page, &messages);
             page
@@ -932,7 +938,9 @@ impl ReadCache {
             return Ok(false);
         }
         merge_chat_message(&mut messages, msg.clone());
-        cap_chat_messages(&mut messages);
+        if cap_chat_messages(&mut messages) {
+            page["has_more_before"] = json!(true);
+        }
         page["messages"] = serde_json::to_value(&messages)?;
         sync_thread_metadata_from_messages(&mut page, &messages);
         self.persist_entry(
@@ -1023,7 +1031,9 @@ impl ReadCache {
             return Ok(false);
         }
 
-        cap_chat_messages(&mut messages);
+        if cap_chat_messages(&mut messages) {
+            page["has_more_before"] = json!(true);
+        }
         page["messages"] = serde_json::to_value(&messages)?;
         sync_thread_metadata_from_messages(&mut page, &messages);
 
@@ -1126,7 +1136,9 @@ impl ReadCache {
             return Ok((false, false));
         }
 
-        cap_chat_messages(&mut messages);
+        if cap_chat_messages(&mut messages) {
+            page["has_more_before"] = json!(true);
+        }
         page["messages"] = serde_json::to_value(&messages)?;
         sync_thread_metadata_from_messages(&mut page, &messages);
 

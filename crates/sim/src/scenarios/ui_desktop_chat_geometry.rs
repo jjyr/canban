@@ -171,6 +171,7 @@ fn ChatRunningCommandProbe(props: ChatRunningCommandProps) -> impl IntoElement {
                 highwater_sequence: 4,
                 has_more_before: false,
                 loading_older: false,
+                history_expanded: false,
                 error: String::new(),
             },
         );
@@ -792,6 +793,7 @@ pub(super) fn verify_desktop_tool_call_zero_flicker(
                                 highwater_sequence: hw,
                                 has_more_before: false,
                                 loading_older: false,
+                                history_expanded: false,
                                 error: String::new(),
                             },
                         );
@@ -1787,6 +1789,7 @@ fn ComposerQueueProbe(props: ComposerQueueProbeProps) -> impl IntoElement {
                 highwater_sequence: 2,
                 has_more_before: false,
                 loading_older: false,
+                history_expanded: false,
                 error: String::new(),
             },
         );
@@ -2443,6 +2446,7 @@ pub(super) fn verify_desktop_chat_ux_and_theme_invariants(
                         highwater_sequence: 9,
                         has_more_before: false,
                         loading_older: false,
+                        history_expanded: false,
                         error: String::new(),
                     },
                 );

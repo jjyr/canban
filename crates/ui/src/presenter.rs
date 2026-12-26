@@ -191,6 +191,7 @@ pub fn event_body_version(event: &canban_types::Event) -> u64 {
 
 pub const DESKTOP_CARD_TIMELINE_MAX_ENTRIES: usize = 24;
 pub const DESKTOP_CARD_TIMELINE_MAX_EVENTS: usize = 300;
+pub const DESKTOP_CARD_TIMELINE_MAX_EXPANDED_EVENTS: usize = 4_000;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CardTimelineState {
@@ -201,6 +202,7 @@ pub struct CardTimelineState {
     pub loading: bool,
     pub loading_older: bool,
     pub initialized: bool,
+    pub history_expanded: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -4246,8 +4248,13 @@ pub fn confirmed_max_sequence(events: &[Event]) -> u64 {
 }
 
 fn cap_card_timeline_events(state: &mut CardTimelineState) {
-    if state.events.len() > DESKTOP_CARD_TIMELINE_MAX_EVENTS {
-        let drop_count = state.events.len() - DESKTOP_CARD_TIMELINE_MAX_EVENTS;
+    let cap = if state.history_expanded {
+        DESKTOP_CARD_TIMELINE_MAX_EXPANDED_EVENTS
+    } else {
+        DESKTOP_CARD_TIMELINE_MAX_EVENTS
+    };
+    if state.events.len() > cap {
+        let drop_count = state.events.len() - cap;
         state.events.drain(..drop_count);
         state.oldest_seq = state
             .events
@@ -4281,6 +4288,7 @@ pub fn apply_tail_page(
         .max(highwater)
         .max(confirmed_max_sequence(&events));
     state.has_more_before = has_more_before;
+    state.history_expanded = false;
     state.events = events;
     cap_card_timeline_events(state);
     state.loading = false;
@@ -4366,6 +4374,8 @@ pub fn apply_older_page(
     }
     .or_else(|| state.events.first().map(|e| e.sequence));
     state.has_more_before = has_more_before;
+    state.history_expanded = true;
+    cap_card_timeline_events(state);
     state.loading_older = false;
 }
 
@@ -4381,6 +4391,8 @@ pub fn apply_around_page(
     writes.overlay_card_events(card_id, &mut state.events);
     state.oldest_seq = state.events.first().map(|e| e.sequence);
     state.has_more_before = has_more_before;
+    state.history_expanded = true;
+    cap_card_timeline_events(state);
     state.loading_older = false;
 }
 

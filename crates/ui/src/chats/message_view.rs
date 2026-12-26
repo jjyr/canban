@@ -156,15 +156,56 @@ pub(super) fn message_feed(ui: Ui) -> impl IntoElement {
     let follow = signal(true);
     let show_latest = signal(false);
     let last_layout_height = stored(0.0_f32);
+    let last_scroll_offset_y = stored(0.0_f32);
+    // `(prev_content_height, prev_msg_count)` armed while loading older messages so
+    // `on_layout` shifts `offset_y` by `+Δh` without yanking the user's live scroll position.
+    let pending_prepend_anchor: Stored<Option<(f32, usize)>> = stored(None);
 
     let last_thread = stored(String::new());
     effect(move || {
         let tid = ui.chats.selected_thread.get();
         if last_thread.replace(tid.clone()) != tid {
+            pending_prepend_anchor.replace(None);
             follow.set(true);
             show_latest.set(false);
             last_layout_height.replace(0.0);
+            last_scroll_offset_y.replace(0.0);
             scroll_ref.scroll_to_end(false);
+        }
+    });
+
+    // Narrow reactive state for the top "Load earlier" control — isolated outside `FeedModel`
+    // so `loading_older` transitions never remount the message feed or break hover stability.
+    let older_history_bar = computed(move || {
+        let tid = ui.chats.selected_thread.get();
+        ui.chats.threads.with(|m| {
+            m.get(&tid).map_or((false, false), |st| {
+                (
+                    st.has_more_before && !st.messages.is_empty(),
+                    st.loading_older,
+                )
+            })
+        })
+    });
+    let show_load_earlier = computed(move || older_history_bar.with(|(show, _)| *show));
+    let loading_older_sig = computed(move || older_history_bar.with(|(_, loading)| *loading));
+
+    // Clear a stale prepend anchor if an older-page load finishes with an error or 0 new rows.
+    let prev_loading_older = stored(false);
+    effect(move || {
+        let is_loading = loading_older_sig.get();
+        let was_loading = prev_loading_older.replace(is_loading);
+        if was_loading && !is_loading {
+            let tid = ui.chats.selected_thread.get_untracked();
+            let cur_len = ui
+                .chats
+                .threads
+                .with_untracked(|m| m.get(&tid).map_or(0, |st| st.messages.len()));
+            if let Some((_, prev_len)) = pending_prepend_anchor.get()
+                && cur_len <= prev_len
+            {
+                pending_prepend_anchor.replace(None);
+            }
         }
     });
 
@@ -415,26 +456,104 @@ pub(super) fn message_feed(ui: Ui) -> impl IntoElement {
                 .min_h(px(0.))
                 .min_w(px(0.))
                 .on_scroll(move |e: &ScrollEvent| {
+                    last_scroll_offset_y.replace(e.offset.y.0);
                     let dist = e.content_size.height.0 - e.offset.y.0 - e.size.height.0;
                     let near_bottom =
                         canban_types::next_chat_follow_state(follow.get_untracked(), dist, 48.);
+                    if near_bottom {
+                        pending_prepend_anchor.replace(None);
+                    }
                     follow.set(near_bottom);
                     show_latest
                         .set(!near_bottom && e.content_size.height.0 > e.size.height.0 + 48.);
+                    // Auto-load earlier history when scrolled near the top (suppressed on error so
+                    // failed RPCs never spam retries; explicit button press retries).
+                    if !near_bottom && e.offset.y.0 <= 120.0 {
+                        let tid = ui.chats.selected_thread.get_untracked();
+                        let can_auto_load = ui.chats.threads.with_untracked(|m| {
+                            m.get(&tid).is_some_and(|st| {
+                                st.has_more_before
+                                    && !st.loading_older
+                                    && st.error.is_empty()
+                                    && !st.messages.is_empty()
+                            })
+                        });
+                        if can_auto_load {
+                            let prev_len = ui
+                                .chats
+                                .threads
+                                .with_untracked(|m| m.get(&tid).map_or(0, |st| st.messages.len()));
+                            pending_prepend_anchor
+                                .replace(Some((last_layout_height.get(), prev_len)));
+                            state::load_older_thread_messages(ui, tid);
+                        }
+                    }
                 })
                 .child(
                     view()
                         .w_full()
                         .on_layout(move |bounds: &Bounds<Points>| {
                             let next_h = bounds.size.height.0;
-                            let prev_h = last_layout_height.with(|h| *h);
+                            let prev_h = last_layout_height.get();
                             if (next_h - prev_h).abs() > 0.5 {
                                 last_layout_height.replace(next_h);
-                                if follow.get_untracked() {
+                                if let Some((anchor_h, _)) = pending_prepend_anchor.get() {
+                                    if next_h > anchor_h + 0.5 {
+                                        pending_prepend_anchor.replace(None);
+                                        let delta_h = next_h - anchor_h;
+                                        let target_y =
+                                            (last_scroll_offset_y.get() + delta_h).max(0.0);
+                                        last_scroll_offset_y.replace(target_y);
+                                        scroll_ref.scroll_to_offset(px(target_y), false);
+                                    }
+                                } else if follow.get_untracked() {
                                     scroll_ref.scroll_to_end(false);
                                 }
                             }
                         })
+                        .child(when(
+                            move || show_load_earlier.get(),
+                            move || {
+                                centered_feed_wrapper(
+                                    view()
+                                        .w_full()
+                                        .max_w(px(FEED_MAX_WIDTH))
+                                        .px_6()
+                                        .pt_3()
+                                        .pb_0()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            compact_action(
+                                                move || {
+                                                    if loading_older_sig.get() {
+                                                        "Loading earlier…"
+                                                    } else {
+                                                        "Load earlier"
+                                                    }
+                                                },
+                                                Variant::Quiet,
+                                                move |_| {
+                                                    let tid =
+                                                        ui.chats.selected_thread.get_untracked();
+                                                    let prev_len =
+                                                        ui.chats.threads.with_untracked(|m| {
+                                                            m.get(&tid)
+                                                                .map_or(0, |st| st.messages.len())
+                                                        });
+                                                    follow.set(false);
+                                                    pending_prepend_anchor.replace(Some((
+                                                        last_layout_height.get(),
+                                                        prev_len,
+                                                    )));
+                                                    state::load_older_thread_messages(ui, tid);
+                                                },
+                                            )
+                                            .disabled(move || loading_older_sig.get()),
+                                        ),
+                                )
+                            },
+                        ))
                         .child(dynamic(move || {
                             let f = feed.get();
                             let mut container = view()
@@ -657,6 +776,7 @@ pub(super) fn message_feed(ui: Ui) -> impl IntoElement {
                             .items_center()
                             .gap_1()
                             .on_press(move |_: &()| {
+                                pending_prepend_anchor.replace(None);
                                 follow.set(true);
                                 show_latest.set(false);
                                 scroll_ref.scroll_to_end(false);

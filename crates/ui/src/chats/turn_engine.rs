@@ -1063,6 +1063,7 @@ pub(crate) struct FetchedMessagesReconcileOutcome {
     pub prev_highwater: u64,
     pub new_highwater: u64,
     pub settled_highwater: u64,
+    pub has_more_before: bool,
 }
 
 /// Authoritative `chat.messages.list` reconciliation shared by Desktop, Native Mobile, and WASM
@@ -1098,6 +1099,7 @@ pub(crate) fn reconcile_fetched_messages(
     let mut prev_highwater = 0u64;
     let mut new_highwater = 0u64;
     let mut settled_highwater = 0u64;
+    let mut reconciled_has_more_before = false;
     let mut merged_messages: Vec<ChatMessage> = Vec::new();
     let mut clear_pending_turn = false;
     let mut clear_stop_intent = false;
@@ -1175,12 +1177,50 @@ pub(crate) fn reconcile_fetched_messages(
         entry.error.clear();
 
         let is_full_page = matches!(input.page_mode, FetchPageMode::Full { .. });
+        let min_incoming_seq = input
+            .incoming
+            .iter()
+            .filter(|m| !is_placeholder_message(m))
+            .map(|m| m.sequence)
+            .min();
+        let prev_max_real_seq = entry
+            .messages
+            .iter()
+            .filter(|m| !is_placeholder_message(m))
+            .map(|m| m.sequence)
+            .max();
+        let preserve_expanded_older = is_full_page
+            && entry.history_expanded
+            && min_incoming_seq.is_some_and(|min_inc| {
+                prev_max_real_seq.is_some_and(|prev_max| prev_max.saturating_add(1) >= min_inc)
+            });
+        let preserved_older: Vec<ChatMessage> = if preserve_expanded_older {
+            let min_inc = min_incoming_seq.unwrap_or(0);
+            entry
+                .messages
+                .iter()
+                .filter(|m| !is_placeholder_message(m) && m.sequence < min_inc)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let preserved_has_more_before = entry.has_more_before;
+
         merge_chat_messages_monotonic(&mut entry.messages, input.incoming, is_full_page);
-        if let FetchPageMode::Full {
+        if preserve_expanded_older && !preserved_older.is_empty() {
+            merge_chat_messages_monotonic(&mut entry.messages, preserved_older, false);
+            entry.has_more_before = preserved_has_more_before;
+        } else if let FetchPageMode::Full {
             has_more_before: Some(more),
         } = input.page_mode
         {
+            if is_full_page && !preserve_expanded_older {
+                entry.history_expanded = false;
+            }
             entry.has_more_before = more;
+        } else if is_full_page && !preserve_expanded_older {
+            entry.history_expanded = false;
         }
         let fallback_hw = input
             .fallback_highwater_hint
@@ -1197,6 +1237,7 @@ pub(crate) fn reconcile_fetched_messages(
             .unwrap_or(fallback_hw);
         new_highwater = entry.highwater_sequence;
         trim_thread_messages(entry);
+        reconciled_has_more_before = entry.has_more_before;
         settled_highwater = settled_highwater_sequence(&entry.messages);
 
         let has_streaming_after = entry
@@ -1331,6 +1372,7 @@ pub(crate) fn reconcile_fetched_messages(
         prev_highwater,
         new_highwater,
         settled_highwater,
+        has_more_before: reconciled_has_more_before,
     })
 }
 
@@ -1339,15 +1381,20 @@ pub(crate) fn merge_older_messages(
     thread_id: &str,
     older: Vec<ChatMessage>,
     has_more_before: bool,
-) -> Vec<ChatMessage> {
+) -> (Vec<ChatMessage>, bool) {
     let mut merged_list = Vec::new();
+    let mut effective_has_more = has_more_before;
     ui.chats.threads.update(|map| {
         let entry = map.entry(thread_id.to_owned()).or_default();
+        entry.history_expanded = true;
         merge_chat_messages_monotonic(&mut entry.messages, older, false);
         entry.has_more_before = has_more_before;
+        trim_thread_messages(entry);
+        effective_has_more = entry.has_more_before;
         merged_list = entry.messages.clone();
     });
-    merged_list
+    notify_thread_messages_synced(ui, thread_id);
+    (merged_list, effective_has_more)
 }
 
 pub(crate) fn seed_empty_thread_cache(ui: Ui, thread_id: &str) {

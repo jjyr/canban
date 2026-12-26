@@ -346,6 +346,7 @@ fn HoverProbe(props: ProbeProps) -> impl IntoElement {
                 highwater_sequence: 2,
                 has_more_before: false,
                 loading_older: false,
+                history_expanded: false,
                 error: String::new(),
             },
         );
@@ -391,6 +392,7 @@ fn HoverProbe(props: ProbeProps) -> impl IntoElement {
                 highwater_sequence: 2,
                 has_more_before: false,
                 loading_older: false,
+                history_expanded: false,
                 error: String::new(),
             },
         );
@@ -955,6 +957,7 @@ fn TaskBriefOutcomeProbe(props: TaskBriefOutcomeProps) -> impl IntoElement {
                 highwater_sequence: 2,
                 has_more_before: false,
                 loading_older: false,
+                history_expanded: false,
                 error: String::new(),
             },
         );
