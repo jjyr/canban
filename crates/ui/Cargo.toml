@@ -77,5 +77,10 @@ name = "canban-ui"
 path = "src/main.rs"
 required-features = ["local-host"]
 
+[[example]]
+name = "ui_snap"
+path = "examples/ui_snap.rs"
+required-features = ["local-host"]
+
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "time"] }

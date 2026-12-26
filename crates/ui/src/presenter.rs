@@ -851,7 +851,6 @@ pub struct Ui {
     pub operation_error_transient: Signal<bool>,
     pub github: crate::github::Browser,
     pub chats: crate::chats::State,
-    #[cfg(not(target_arch = "wasm32"))]
     pub insights: crate::insights::State,
     #[cfg(not(target_arch = "wasm32"))]
     pub schedules: crate::schedules::State,
@@ -917,7 +916,6 @@ pub struct Ui {
     pub(crate) clock: Stored<Box<dyn Fn() -> u64>>,
     /// Shared minute-granularity clock (s) for utility bar usage countdowns.
     pub utility_clock: Signal<u64>,
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) dwell: Stored<crate::activity::DwellMachine>,
     pub refreshing: Signal<bool>,
     pub snapshot_epoch: Signal<u64>,
@@ -1988,7 +1986,6 @@ impl Ui {
             operation_error_transient: signal(false),
             github: crate::github::Browser::new(),
             chats: crate::chats::State::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             insights: crate::insights::State::new(),
             #[cfg(not(target_arch = "wasm32"))]
             schedules: crate::schedules::State::new(),
@@ -2026,7 +2023,6 @@ impl Ui {
             local_tags,
             caches: UiCaches::new(),
             overview: OverviewState::new(),
-            #[cfg(not(target_arch = "wasm32"))]
             dwell: stored(Default::default()),
             card_event: signal(None),
             runtimes: signal(ordered_enabled_runtimes(

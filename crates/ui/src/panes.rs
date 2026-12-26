@@ -92,6 +92,11 @@ impl Ui {
         other.focus_pane();
         Some(other)
     }
+
+    pub fn close_split_pane(self) {
+        self.files.sidebar_open.set(false);
+        close(self);
+    }
 }
 
 pub(crate) fn close(ui: Ui) {

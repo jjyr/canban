@@ -155,6 +155,11 @@ description = "Run real-browser Playwright E2E tests for WebUI chat input, focus
 depends = ["build-web-wasm"]
 run = "node scripts/test-webui-chat.mjs"
 
+[tasks.ui-snap]
+description = "Capture deterministic Light + Dark PNGs of Desktop NSH and Mobile WebUI views (--page <name> --theme light|dark|both --out <dir>)"
+depends = ["terminal-deps"]
+run = "python3 scripts/ui-snap.py"
+
 [tasks.test-install]
 depends = ["build"]
 run = "python3 scripts/test-install.py"

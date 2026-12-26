@@ -1,7 +1,6 @@
 //! Production UI components and desktop host, shared with standalone examples.
 #![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 use anyhow::Result;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod activity;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod archive;
@@ -32,7 +31,6 @@ pub mod github;
 pub mod hosts;
 pub mod image_preview;
 pub mod index;
-#[cfg(not(target_arch = "wasm32"))]
 pub mod insights;
 pub mod links;
 pub mod mobile;
