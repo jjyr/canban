@@ -21,8 +21,12 @@ use super::{
 use crate::chats::{
     commands as chat_commands,
     state::{
-        self as chat_state, AcpRuntimesState, ThreadMessagesState, has_available_acp_runtime,
-        is_main_bot, is_main_bot_id, is_main_thread_id, strip_host_prefix,
+        self as chat_state, AcpRuntimesState, has_available_acp_runtime, is_main_bot,
+        is_main_bot_id, is_main_thread_id, strip_host_prefix,
+    },
+    turn_engine::{
+        self, FetchPageMode, FetchedMessagesReconcileInput, ThreadFetchSkipDecision,
+        ThreadFetchSkipInput, TurnDispatchMode, TurnDispatchRequest,
     },
 };
 use crate::presenter::*;
@@ -630,19 +634,6 @@ fn chat_thread_loading_skeleton() -> View {
         .child(assistant_block_two)
 }
 
-fn images_json(images: &[MobileImageAttachment]) -> Vec<Value> {
-    images
-        .iter()
-        .map(|img| {
-            json!({
-                "name": img.name,
-                "mime_type": img.mime_type,
-                "data_base64": img.data_base64,
-            })
-        })
-        .collect()
-}
-
 /// Total actionable badge count for the mobile `Chats` tab, aligned with desktop (`needs_you.max(unread)`).
 pub(crate) fn badge_count(ui: Ui) -> usize {
     ui.snapshot.with(|s| {
@@ -1061,16 +1052,6 @@ fn remote_host_for_entity(ui: Ui, entity_id: &str) -> Option<String> {
     })
 }
 
-fn seed_empty_thread_cache(ui: Ui, thread_id: &str) {
-    ui.chats.threads.update(|map| {
-        map.entry(thread_id.to_owned())
-            .or_insert_with(|| ThreadMessagesState {
-                initialized: true,
-                ..Default::default()
-            });
-    });
-}
-
 fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) {
     let scope_key = chat_state::resolve_conversation_scope(ui, &project_id);
     let target_host = chat_state::conversation_scope_host(ui, &scope_key);
@@ -1124,7 +1105,7 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
             s.chat_threads.push(summary);
         }
     });
-    seed_empty_thread_cache(ui, &thread_id);
+    turn_engine::seed_empty_thread_cache(ui, &thread_id);
     state.open_tab_route(
         MobileTab::Chats,
         MobileRoute::Chat {
@@ -1204,7 +1185,7 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
                     let _ = ui.snapshot.try_set(snap);
                 }
                 if server_tid != optimistic_tid {
-                    seed_empty_thread_cache(ui, &server_tid);
+                    turn_engine::seed_empty_thread_cache(ui, &server_tid);
                     let currently_on_optimistic = state.stack.with_untracked(|routes| {
                         matches!(
                             routes.last(),
@@ -1225,17 +1206,10 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
             }
         }
         Err(err) => {
-            let is_empty = ui.chats.threads.with_untracked(|map| {
-                map.get(&optimistic_tid)
-                    .is_none_or(|st| st.messages.is_empty())
-            });
-            if is_empty {
+            if turn_engine::remove_empty_thread_cache(ui, &optimistic_tid) {
                 ui.snapshot.update(|s| {
                     s.chat_threads.retain(|t| t.id != optimistic_tid);
                     s.entity_hosts.remove(&optimistic_tid);
-                });
-                ui.chats.threads.update(|map| {
-                    map.remove(&optimistic_tid);
                 });
                 let currently_on_optimistic = state.stack.with_untracked(|routes| {
                     matches!(
@@ -2993,68 +2967,7 @@ fn open_quick_model_picker(ui: Ui, host_id: &str, quick_model_picker_open: Signa
     quick_model_picker_open.set(true);
 }
 
-struct QueuedMobileThreadUpdate {
-    params: Value,
-    guard: InFlightGuard,
-    error_prefix: &'static str,
-}
-
-#[derive(Default)]
-struct MobileThreadUpdateSlot {
-    in_flight: bool,
-    pending: std::collections::VecDeque<QueuedMobileThreadUpdate>,
-}
-
-#[derive(Default)]
-struct MobileThreadUpdateQueue(Rc<std::cell::RefCell<BTreeMap<String, MobileThreadUpdateSlot>>>);
-
-fn dispatch_mobile_thread_update_item(
-    ui: Ui,
-    thread_id: String,
-    queue: Option<Rc<std::cell::RefCell<BTreeMap<String, MobileThreadUpdateSlot>>>>,
-    item: QueuedMobileThreadUpdate,
-) {
-    dispatch_complete_concurrent(
-        ui,
-        "chat.thread.update",
-        item.params,
-        move |res| match res {
-            Ok(_) => {
-                item.guard.finish(true, None);
-                let next = queue.as_ref().and_then(|q| {
-                    let mut map = q.borrow_mut();
-                    let slot = map.get_mut(&thread_id)?;
-                    if let Some(next_item) = slot.pending.pop_front() {
-                        Some(next_item)
-                    } else {
-                        map.remove(&thread_id);
-                        None
-                    }
-                });
-                if let Some(next_item) = next {
-                    dispatch_mobile_thread_update_item(ui, thread_id, queue, next_item);
-                } else {
-                    crate::presenter::refresh(ui);
-                }
-            }
-            Err(err) => {
-                let cancelled: Vec<QueuedMobileThreadUpdate> = queue
-                    .as_ref()
-                    .and_then(|q| q.borrow_mut().remove(&thread_id))
-                    .map(|slot| slot.pending.into_iter().collect())
-                    .unwrap_or_default();
-                item.guard
-                    .finish(false, Some(format!("{}: {err}", item.error_prefix)));
-                for pending in cancelled {
-                    pending.guard.finish(false, None);
-                }
-                crate::presenter::refresh(ui);
-            }
-        },
-    );
-}
-
-fn enqueue_mobile_thread_update(
+fn dispatch_mobile_thread_config_update(
     ui: Ui,
     thread_id: String,
     host_id: &str,
@@ -3062,41 +2975,19 @@ fn enqueue_mobile_thread_update(
     mut params: Value,
     error_prefix: &'static str,
 ) {
-    if !ui.has_rpc_dispatcher() {
-        let mut local = InFlightMutations::default();
-        local.begin(thread_id, kind);
-        ui.snapshot.update(|s| local.overlay(s));
-        return;
-    }
     let host_trimmed = host_id.trim();
     if !host_trimmed.is_empty() && host_trimmed != "local" {
         params["host_id"] = json!(host_trimmed);
     }
-    let guard = ui.begin_in_flight_guard(thread_id.clone(), kind);
-    let item = QueuedMobileThreadUpdate {
-        params,
-        guard,
-        error_prefix,
-    };
-    let Some(queue_sig) = try_global::<MobileThreadUpdateQueue>() else {
-        dispatch_mobile_thread_update_item(ui, thread_id, None, item);
-        return;
-    };
-    let queue_rc = queue_sig.with_untracked(|q| Rc::clone(&q.0));
-    let dispatch_now = {
-        let mut map = queue_rc.borrow_mut();
-        let slot = map.entry(thread_id.clone()).or_default();
-        if slot.in_flight {
-            slot.pending.push_back(item);
-            None
-        } else {
-            slot.in_flight = true;
-            Some(item)
+    let tid_done = thread_id.clone();
+    turn_engine::dispatch_thread_config_update(ui, thread_id, params, kind, move |res| match res {
+        Ok(_) => {
+            if !turn_engine::is_thread_config_update_in_flight(ui, &tid_done) {
+                crate::presenter::refresh(ui);
+            }
         }
-    };
-    if let Some(first) = dispatch_now {
-        dispatch_mobile_thread_update_item(ui, thread_id, Some(queue_rc), first);
-    }
+        Err(err) => ui.notify_error(format!("{error_prefix}: {err}")),
+    });
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3800,7 +3691,7 @@ fn quick_model_picker_sheet_body(
             "reasoning_effort": Value::Null,
             "orchestrator": Value::Null,
         });
-        enqueue_mobile_thread_update(
+        dispatch_mobile_thread_config_update(
             ui,
             m.thread_id,
             &m.host_id,
@@ -3887,7 +3778,7 @@ fn quick_model_picker_sheet_body(
         if clear_orchestrator {
             params["orchestrator"] = Value::Null;
         }
-        enqueue_mobile_thread_update(
+        dispatch_mobile_thread_config_update(
             ui,
             m.thread_id,
             &m.host_id,
@@ -3930,7 +3821,7 @@ fn quick_model_picker_sheet_body(
                 None => Value::Null,
             },
         });
-        enqueue_mobile_thread_update(
+        dispatch_mobile_thread_config_update(
             ui,
             m.thread_id,
             &m.host_id,
@@ -3997,7 +3888,7 @@ fn quick_model_picker_sheet_body(
                 None => Value::Null,
             },
         });
-        enqueue_mobile_thread_update(
+        dispatch_mobile_thread_config_update(
             ui,
             m.thread_id,
             &m.host_id,
@@ -5005,12 +4896,9 @@ fn thread_settings_sheet_body(
                                                 params,
                                                 move |res| match res {
                                                     Ok(_) => {
-                                                        if let Some(mut map) =
-                                                            ui.chats.threads.try_get()
-                                                        {
-                                                            map.remove(&tid_done);
-                                                            let _ = ui.chats.threads.try_set(map);
-                                                        }
+                                                        turn_engine::clear_thread_turn_state(
+                                                            ui, &tid_done,
+                                                        );
                                                         ui.finish_in_flight(op_id, true, None);
                                                         ui.notify("Conversation deleted");
                                                     }
@@ -5237,16 +5125,9 @@ fn thread_view_inner(
     });
     let needs_you_expanded = signal(true);
     chat_state::hydrate_thread_from_cache(ui, &thread_id);
-    let (initial_msgs, initial_has_more_before) = ui.chats.threads.with_untracked(|map| {
-        map.get(&thread_id)
-            .map(|st| (st.messages.clone(), st.has_more_before))
-            .unwrap_or_default()
-    });
-    let already_initialized_empty = ui.chats.threads.with_untracked(|map| {
-        map.get(&thread_id)
-            .is_some_and(|st| st.initialized && st.messages.is_empty())
-    });
-    let initially_hydrated = !initial_msgs.is_empty() || already_initialized_empty;
+    let (initial_msgs, initial_has_more_before, initial_initialized, _) =
+        turn_engine::cached_thread_snapshot(ui, &thread_id).unwrap_or_default();
+    let initially_hydrated = !initial_msgs.is_empty() || initial_initialized;
     let messages: Signal<Vec<ChatMessage>> = signal(initial_msgs);
     let has_more_before = signal(initial_has_more_before);
     let loading_older = signal(false);
@@ -5290,12 +5171,7 @@ fn thread_view_inner(
                 })
                 .collect();
             let cur_fp = chat_state::send_payload_fingerprint(&text_now, &refs);
-            if let Some(mut key_map) = ui.chats.pending_send_keys_by_thread.try_get()
-                && key_map.get(&tid_key).is_some_and(|(_, fp)| fp != &cur_fp)
-            {
-                key_map.remove(&tid_key);
-                let _ = ui.chats.pending_send_keys_by_thread.try_set(key_map);
-            }
+            turn_engine::invalidate_stale_pending_send_key(ui, &tid_key, &cur_fp);
         });
     }
     let expanded_tools: Signal<BTreeSet<String>> = signal(BTreeSet::new());
@@ -5393,10 +5269,8 @@ fn thread_view_inner(
                 // monotonically from `ui.chats.threads[tid]` (updated inline by
                 // `apply_chat_delta_event`) and request a fallback reload if the thread cache is
                 // uninitialized or any message remains `Streaming`.
-                let cached_entry = ui.chats.threads.with_untracked(|map| {
-                    map.get(&tid_flush)
-                        .map(|st| (st.initialized, st.messages.clone()))
-                });
+                let cached_entry = turn_engine::cached_thread_snapshot(ui, &tid_flush)
+                    .map(|(msgs, _, init, _)| (init, msgs));
                 if let Some((initialized, cached_msgs)) = cached_entry {
                     if !cached_msgs.is_empty() {
                         chat_state::merge_chat_messages_monotonic(&mut list, cached_msgs, false);
@@ -5575,10 +5449,9 @@ fn thread_view_inner(
             }
             pending_delta_patches.borrow_mut().clear();
             pending_delta_rolled_over.set(false);
-            let Some((entry_initialized, cached_msgs)) = ui.chats.threads.with_untracked(|map| {
-                map.get(&tid_sync)
-                    .map(|st| (st.initialized, st.messages.clone()))
-            }) else {
+            let Some((cached_msgs, _, entry_initialized, _)) =
+                turn_engine::cached_thread_snapshot(ui, &tid_sync)
+            else {
                 return;
             };
             if entry_initialized {
@@ -5603,18 +5476,13 @@ fn thread_view_inner(
     if !ui.is_backend_connected() && is_streaming.get_untracked() {
         let preview_q = ui.chats.draft.get_untracked();
         if !preview_q.trim().is_empty() {
-            let qid = ui.chats.next_request_key("queue", ui.now_ms());
-            let tid_seed = thread_id.clone();
-            ui.chats.queued_messages.update(|q| {
-                q.insert(
-                    tid_seed,
-                    vec![chat_state::QueuedChatMessage {
-                        id: qid,
-                        text: preview_q.trim().to_owned(),
-                        images: Vec::new(),
-                    }],
-                );
-            });
+            turn_engine::enqueue_queued_message(
+                ui,
+                &thread_id,
+                preview_q.trim().to_owned(),
+                Vec::new(),
+                ui.now_ms(),
+            );
             ui.chats.draft.set(String::new());
         }
     }
@@ -5667,11 +5535,7 @@ fn thread_view_inner(
         chat_state::hydrate_thread_from_cache(ui, &tid);
 
         if !ui.has_rpc_dispatcher() {
-            let seeded = ui.chats.threads.with(|map| {
-                map.get(&tid)
-                    .map(|st| st.messages.clone())
-                    .unwrap_or_default()
-            });
+            let seeded = turn_engine::cached_thread_messages_reactive(ui, &tid);
             if !seeded.is_empty() {
                 messages.set(seeded);
             }
@@ -5687,47 +5551,35 @@ fn thread_view_inner(
         });
         let local_highwater = messages.with_untracked(|list| {
             list.iter()
-                .filter(|msg| !msg.id.starts_with("optimistic:") && msg.sequence != u64::MAX)
+                .filter(|msg| !chat_state::is_placeholder_message(msg))
                 .map(|msg| msg.sequence)
                 .max()
                 .unwrap_or(0)
         });
-        let acp_active_in_model = active_acp_state.is_some_and(AcpSessionState::is_active);
-        let caught_up_during_turn = !must_reload
-            && !local_has_streaming
-            && hydrated.get_untracked()
-            && ui.chats.pending_turns.with_untracked(|map| {
-                map.get(&tid).is_some_and(|pending| {
-                    (!pending.is_native_steer || acp_active_in_model)
-                        && local_highwater
-                            .max(pending.baseline_sequence)
-                            .saturating_add(1)
-                            >= seq
-                })
-            });
-        let skip_fetch = !local_has_streaming
-            && (caught_up_during_turn
-                || ui.chats.threads.with_untracked(|map| {
-                    map.get(&tid).is_some_and(|entry| {
-                        chat_state::should_skip_thread_fetch_in_ui(ui, &tid, entry, must_reload)
-                    })
-                }));
-        if skip_fetch {
-            if !caught_up_during_turn {
-                let cached = ui.chats.threads.with_untracked(|map| {
-                    map.get(&tid)
-                        .map(|st| (st.messages.clone(), st.highwater_sequence))
-                        .unwrap_or_default()
-                });
-                if (!cached.0.is_empty() || messages.with_untracked(Vec::is_empty))
-                    && messages.with_untracked(|cur| cur != &cached.0)
+        match turn_engine::evaluate_thread_fetch_skip(
+            ui,
+            ThreadFetchSkipInput {
+                thread_id: &tid,
+                local_has_streaming,
+                local_highwater,
+                hydrated: hydrated.get_untracked(),
+                active_acp_state,
+                summary_last_sequence: seq,
+                must_reload,
+            },
+        ) {
+            ThreadFetchSkipDecision::SkipCaughtUpDuringPendingTurn => return,
+            ThreadFetchSkipDecision::SkipUseCached => {
+                let (cached_msgs, _, _, last_seq) =
+                    turn_engine::cached_thread_snapshot(ui, &tid).unwrap_or_default();
+                if (!cached_msgs.is_empty() || messages.with_untracked(Vec::is_empty))
+                    && messages.with_untracked(|cur| cur != &cached_msgs)
                 {
-                    messages.set(cached.0);
+                    messages.set(cached_msgs);
                 }
                 loading.set(false);
                 load_error.set(String::new());
                 hydrated.set(true);
-                let last_seq = cached.1;
                 let already_marked =
                     last_marked_read
                         .try_get()
@@ -5761,8 +5613,9 @@ fn thread_view_inner(
                         }
                     });
                 }
+                return;
             }
-            return;
+            ThreadFetchSkipDecision::Fetch => {}
         }
 
         let ticket = fetch_epoch.get().wrapping_add(1);
@@ -5778,24 +5631,13 @@ fn thread_view_inner(
                 .min()
         });
         const MOBILE_MESSAGES_PAGE_LIMIT: u64 = crate::web_sync::WEB_CHAT_INITIAL_PAGE_LIMIT;
-        let after_seq = ui.chats.threads.with_untracked(|map| {
-            map.get(&tid)
-                .filter(|st| st.initialized && st.highwater_sequence > 0)
-                .and_then(|st| {
-                    let cursor =
-                        chat_state::incremental_fetch_cursor(&st.messages, st.highwater_sequence);
-                    let cursor = local_min_streaming.map_or(cursor, |s| s.min(cursor));
-                    let known_high = if seq != u64::MAX {
-                        st.highwater_sequence.max(seq)
-                    } else {
-                        st.highwater_sequence
-                    };
-                    (cursor > 0
-                        && known_high.saturating_sub(cursor.saturating_sub(1))
-                            < MOBILE_MESSAGES_PAGE_LIMIT)
-                        .then_some(cursor)
-                })
-        });
+        let after_seq = turn_engine::compute_incremental_after_seq(
+            ui,
+            &tid,
+            local_min_streaming,
+            Some(seq),
+            MOBILE_MESSAGES_PAGE_LIMIT,
+        );
         if messages.with_untracked(Vec::is_empty) {
             loading.set(true);
         }
@@ -5853,252 +5695,36 @@ fn thread_view_inner(
             let _ = loading.try_set(false);
             match res {
                 Ok((parsed, incoming_has_more)) => {
-                    let mut merged_list: Vec<ChatMessage> = Vec::new();
-                    let mut last_seq = 0u64;
-                    let mut confirmed_keys: Vec<String> = Vec::new();
-                    let mut newly_settled: Option<ChatMessage> = None;
-                    for msg in &parsed {
-                        if let Some(key) = msg.client_request_key.as_deref() {
-                            confirmed_keys.push(key.to_owned());
-                        }
-                    }
-                    let local_prev_streaming_ids: Vec<String> = messages.with_untracked(|list| {
-                        list.iter()
-                            .filter(|m| {
-                                !chat_state::is_placeholder_message(m)
-                                    && m.sender_kind != ChatSenderKind::User
-                                    && m.status == ChatMessageStatus::Streaming
-                            })
-                            .map(|m| m.id.clone())
-                            .collect()
-                    });
-                    ui.chats.threads.update(|map| {
-                        let entry = map.entry(tid.clone()).or_default();
-                        let mut prev_streaming_ids = local_prev_streaming_ids;
-                        for m in &entry.messages {
-                            if !chat_state::is_placeholder_message(m)
-                                && m.sender_kind != ChatSenderKind::User
-                                && m.status == ChatMessageStatus::Streaming
-                                && !prev_streaming_ids.iter().any(|id| id == &m.id)
-                            {
-                                prev_streaming_ids.push(m.id.clone());
-                            }
-                        }
-                        chat_state::merge_chat_messages_monotonic(
-                            &mut entry.messages,
-                            parsed,
-                            after_seq.is_none(),
-                        );
-                        if after_seq.is_none()
-                            && let Some(more) = incoming_has_more
-                        {
-                            entry.has_more_before = more;
-                        }
-                        entry.loading = false;
-                        entry.initialized = true;
-                        entry.highwater_sequence = entry
-                            .messages
-                            .iter()
-                            .filter(|msg| {
-                                !msg.id.starts_with("optimistic:") && msg.sequence != u64::MAX
-                            })
-                            .map(|msg| msg.sequence)
-                            .max()
-                            .unwrap_or(if seq != u64::MAX {
-                                seq.max(entry.highwater_sequence)
-                            } else {
-                                entry.highwater_sequence
-                            });
-                        entry.error.clear();
-                        last_seq = entry.highwater_sequence;
-                        let has_streaming_after = entry
-                            .messages
-                            .iter()
-                            .any(|m| m.status == ChatMessageStatus::Streaming);
-                        if !prev_streaming_ids.is_empty() && !has_streaming_after {
-                            newly_settled = entry
-                                .messages
-                                .iter()
-                                .filter(|m| {
-                                    prev_streaming_ids.iter().any(|id| id == &m.id)
-                                        && m.status != ChatMessageStatus::Streaming
-                                })
-                                .max_by_key(|m| m.sequence)
-                                .cloned();
-                        }
-                        merged_list = entry.messages.clone();
-                    });
-                    if !confirmed_keys.is_empty() {
-                        ui.chats.offline_queued_messages.update(|m| {
-                            if let Some(set) = m.get_mut(&tid) {
-                                for key in &confirmed_keys {
-                                    set.remove(key);
-                                    set.remove(&format!("optimistic:{key}"));
-                                }
-                                if set.is_empty() {
-                                    m.remove(&tid);
-                                }
-                            }
-                        });
-                    }
-                    let pending_turn = ui
-                        .chats
-                        .pending_turns
-                        .with_untracked(|map| map.get(&tid).cloned());
-                    let acp_active = ui.snapshot.with_untracked(|s| {
-                        s.chat_threads
-                            .iter()
-                            .find(|t| t.id == tid)
-                            .and_then(|t| t.active_acp_state)
-                            .is_some_and(AcpSessionState::is_active)
-                    });
-                    let has_streaming_msg = merged_list
-                        .iter()
-                        .any(|msg| msg.status == ChatMessageStatus::Streaming);
-                    let mut clear_pending_turn = false;
-                    let mut clear_stop_intent = false;
-                    if let Some(ref pending) = pending_turn {
-                        let saw_matching_or_newer_assistant = merged_list.iter().any(|msg| {
-                            if msg.sender_kind == ChatSenderKind::User {
-                                return false;
-                            }
-                            let matches_id = pending
-                                .assistant_message_id
-                                .as_deref()
-                                .is_some_and(|aid| msg.id == aid);
-                            let strictly_newer = !msg.id.starts_with("optimistic:")
-                                && msg.sequence != u64::MAX
-                                && msg.sequence > pending.baseline_sequence;
-                            matches_id || strictly_newer
-                        });
-                        let saw_terminal_assistant = merged_list.iter().any(|msg| {
-                            if msg.sender_kind == ChatSenderKind::User
-                                || msg.status == ChatMessageStatus::Streaming
-                            {
-                                return false;
-                            }
-                            let matches_id = pending
-                                .assistant_message_id
-                                .as_deref()
-                                .is_some_and(|aid| msg.id == aid);
-                            let strictly_newer = !msg.id.starts_with("optimistic:")
-                                && msg.sequence != u64::MAX
-                                && msg.sequence > pending.baseline_sequence;
-                            matches_id || strictly_newer
-                        });
-                        let saw_turn_user_msg = merged_list.iter().any(|msg| {
-                            msg.client_request_key.as_deref() == Some(pending.request_key.as_str())
-                        });
-                        let idle_after_turn_start = !acp_active
-                            && !has_streaming_msg
-                            && (pending.assistant_message_id.is_some() || saw_turn_user_msg);
-                        if saw_matching_or_newer_assistant || idle_after_turn_start {
-                            clear_pending_turn = true;
-                        }
-                        if saw_terminal_assistant || idle_after_turn_start {
-                            clear_stop_intent = true;
-                        }
-                    } else if !acp_active && !has_streaming_msg {
-                        clear_stop_intent = true;
-                    }
-                    let latest_terminal_assistant = if !has_streaming_msg {
-                        merged_list
-                            .iter()
-                            .rev()
-                            .find(|m| !m.id.starts_with("optimistic:") && m.sequence != u64::MAX)
-                            .filter(|m| {
-                                m.sender_kind != ChatSenderKind::User
-                                    && m.status != ChatMessageStatus::Streaming
-                            })
-                            .map(|m| chat_state::SettledTurnMarker {
-                                message_id: m.id.clone(),
-                                sequence: m.sequence,
-                            })
-                    } else {
-                        None
-                    };
                     if let Some(handle) = delta_flush_timer.borrow_mut().take() {
                         handle.cancel();
                     }
                     pending_delta_patches.borrow_mut().clear();
-                    let settled_msgs_for_marker =
-                        newly_settled.as_ref().map(|_| merged_list.clone());
-                    if !messages.try_set(merged_list) {
+                    let page_mode = if after_seq.is_none() {
+                        FetchPageMode::Full {
+                            has_more_before: incoming_has_more,
+                        }
+                    } else {
+                        FetchPageMode::Incremental
+                    };
+                    let Some(outcome) = turn_engine::reconcile_fetched_messages(
+                        ui,
+                        FetchedMessagesReconcileInput {
+                            thread_id: tid.clone(),
+                            incoming: parsed,
+                            page_mode,
+                            fallback_highwater_hint: Some(seq),
+                            session_usage: None,
+                            local_messages: Some(messages),
+                        },
+                    ) else {
                         return;
-                    }
+                    };
                     if after_seq.is_none()
                         && let Some(more) = incoming_has_more
                     {
                         let _ = has_more_before.try_set(more);
                     }
-                    if clear_pending_turn {
-                        ui.chats.pending_turns.update(|map| {
-                            map.remove(&tid);
-                        });
-                    }
-                    if let (Some(settled_msg), Some(msgs)) =
-                        (newly_settled, settled_msgs_for_marker)
-                    {
-                        let has_active_pending = ui
-                            .chats
-                            .pending_turns
-                            .with_untracked(|map| map.contains_key(&tid));
-                        if !has_active_pending {
-                            let settled_seq = ui.snapshot.with_untracked(|snap| {
-                                chat_state::compute_settled_turn_sequence(
-                                    snap,
-                                    &tid,
-                                    &msgs,
-                                    &settled_msg,
-                                )
-                            });
-                            ui.chats.settled_turns.update(|m| {
-                                let seq = m
-                                    .get(&tid)
-                                    .map_or(settled_seq, |prev| settled_seq.max(prev.sequence));
-                                m.insert(
-                                    tid.clone(),
-                                    chat_state::SettledTurnMarker {
-                                        message_id: settled_msg.id,
-                                        sequence: seq,
-                                    },
-                                );
-                            });
-                            clear_stop_intent = true;
-                        }
-                    } else if let Some(marker) = latest_terminal_assistant {
-                        let has_active_pending = ui
-                            .chats
-                            .pending_turns
-                            .with_untracked(|map| map.contains_key(&tid));
-                        if !has_active_pending {
-                            let snap_behind_or_active = acp_active
-                                || ui.snapshot.with_untracked(|s| {
-                                    s.chat_threads
-                                        .iter()
-                                        .find(|t| t.id == tid)
-                                        .is_none_or(|t| t.last_sequence < marker.sequence)
-                                });
-                            if snap_behind_or_active {
-                                ui.chats.settled_turns.update(|map| {
-                                    let replace = map
-                                        .get(&tid)
-                                        .is_none_or(|cur| marker.sequence >= cur.sequence);
-                                    if replace {
-                                        map.insert(tid.clone(), marker);
-                                    }
-                                });
-                            }
-                        }
-                    }
-                    if clear_stop_intent {
-                        ui.chats.stopping_threads.update(|s| {
-                            s.remove(&tid);
-                        });
-                        ui.chats.queued_stop_threads.update(|s| {
-                            s.remove(&tid);
-                        });
-                    }
+                    let last_seq = outcome.new_highwater;
                     let _ = hydrated.try_set(true);
                     let _ = load_error.try_set(String::new());
                     let already_marked = last_marked_read.try_get().flatten().is_some_and(
@@ -6271,10 +5897,10 @@ fn thread_view_inner(
             follow.set(true);
             trigger_haptic(Haptic::Selection);
             let now_ms = ui.now_ms();
-            let key_prefix = if method == "chat.steer" {
-                "mob-steer"
-            } else {
-                "mob-chat"
+            let mode = TurnDispatchMode::from_method(method);
+            let key_prefix = match mode {
+                TurnDispatchMode::Steer => "mob-steer",
+                TurnDispatchMode::Send => "mob-chat",
             };
             let payload_fp = {
                 let refs: Vec<(&str, &str, &str)> = images
@@ -6289,25 +5915,15 @@ fn thread_view_inner(
                     .collect();
                 chat_state::send_payload_fingerprint(&text_val, &refs)
             };
-            let client_request_key = if !clear_composer && !restore_queue.is_empty() {
-                chat_state::queue_items_request_key(&restore_queue)
-                    .unwrap_or_else(|| ui.chats.next_request_key(key_prefix, now_ms))
-            } else if clear_composer && matches!(method, "chat.send" | "chat.steer") {
-                ui.chats
-                    .pending_send_keys_by_thread
-                    .with_untracked(|m| m.get(&tid_base).cloned())
-                    .filter(|(_, fp)| fp == &payload_fp)
-                    .map(|(k, _)| k)
-                    .unwrap_or_else(|| {
-                        let k = ui.chats.next_request_key(key_prefix, now_ms);
-                        ui.chats.pending_send_keys_by_thread.update(|m| {
-                            m.insert(tid_base.clone(), (k.clone(), payload_fp.clone()));
-                        });
-                        k
-                    })
-            } else {
-                ui.chats.next_request_key(key_prefix, now_ms)
-            };
+            let client_request_key = turn_engine::resolve_send_request_key(
+                ui,
+                &tid_base,
+                key_prefix,
+                &payload_fp,
+                clear_composer,
+                &restore_queue,
+                now_ms,
+            );
 
             if !ui.is_backend_connected() {
                 let mut parts = Vec::new();
@@ -6352,329 +5968,88 @@ fn thread_view_inner(
                     ui.chats.drafts_by_thread.update(|m| {
                         m.remove(&tid_base);
                     });
-                    ui.chats.pending_send_keys_by_thread.update(|m| {
-                        m.remove(&tid_base);
-                    });
+                    turn_engine::clear_pending_send_key(ui, &tid_base);
                 }
                 return;
             }
 
-            if let Some(mut s) = ui.chats.cancelled_threads.try_get() {
-                s.remove(&tid_base);
-                let _ = ui.chats.cancelled_threads.try_set(s);
-            }
-            ui.chats.settled_turns.update(|m| {
-                m.remove(&tid_base);
-            });
-            ui.chats.stopping_threads.update(|s| {
-                s.remove(&tid_base);
-            });
-            ui.chats.queued_stop_threads.update(|s| {
-                s.remove(&tid_base);
-            });
-            ui.chats.clear_suppress_next_drain(&tid_base);
-            let snap_last_seq = ui.snapshot.with_untracked(|s| {
-                s.chat_threads
-                    .iter()
-                    .find(|t| t.id == tid_base)
-                    .map_or(0, |t| t.last_sequence)
-            });
-            let baseline_sequence = messages
-                .with_untracked(|list| {
-                    list.iter()
-                        .filter(|msg| {
-                            !msg.id.starts_with("optimistic:") && msg.sequence != u64::MAX
-                        })
-                        .map(|msg| msg.sequence)
-                        .max()
-                        .unwrap_or(0)
-                })
-                .max(snap_last_seq);
-            ui.chats.pending_turns.update(|m| {
-                m.insert(
-                    tid_base.clone(),
-                    chat_state::PendingTurnState {
-                        started_at_ms: now_ms,
-                        request_key: client_request_key.clone(),
-                        assistant_message_id: None,
-                        baseline_sequence,
-                        is_native_steer: false,
-                    },
-                );
-            });
-            let opt_id = format!("optimistic:{client_request_key}");
-            let mut opt_parts = Vec::new();
-            if !text_val.trim().is_empty() {
-                opt_parts.push(ChatContentPart::Text {
-                    text: text_val.trim().to_owned(),
-                });
-            }
-            for img in &images {
-                opt_parts.push(ChatContentPart::Image {
+            let chat_images: Vec<chat_state::ChatImageAttachment> = images
+                .iter()
+                .map(|img| chat_state::ChatImageAttachment {
+                    id: String::new(),
                     name: img.name.clone(),
                     mime_type: img.mime_type.clone(),
                     data_base64: img.data_base64.clone(),
-                    width: None,
-                    height: None,
-                });
-            }
-            let opt_msg = ChatMessage {
-                id: opt_id.clone(),
-                thread_id: tid_base.clone(),
-                sequence: u64::MAX,
-                client_request_key: Some(client_request_key.clone()),
-                sender_kind: ChatSenderKind::User,
-                sender_id: "user".to_owned(),
-                profile_id: None,
-                external_sender: None,
-                parts: opt_parts,
-                status: ChatMessageStatus::Completed,
-                created_at: now_ms,
-                updated_at: now_ms,
-            };
-            messages.update(|list| {
-                if !list.iter().any(|m| m.id == opt_msg.id) {
-                    list.push(opt_msg.clone());
-                }
-            });
-            ui.chats.threads.update(|map| {
-                let entry = map.entry(tid_base.clone()).or_default();
-                if !entry.messages.iter().any(|m| m.id == opt_msg.id) {
-                    entry.messages.push(opt_msg);
-                }
-            });
+                })
+                .collect();
             let saved_text = text_val.clone();
-            let saved_images = images.clone();
+            let saved_images = images;
             let saved_pending_send_key =
                 if clear_composer && matches!(method, "chat.send" | "chat.steer") {
                     Some((client_request_key.clone(), payload_fp))
                 } else {
                     None
                 };
-            if clear_composer {
-                let _ = draft.try_set(String::new());
-                let _ = attached_images.try_set(Vec::new());
-                ui.chats.drafts_by_thread.update(|m| {
-                    m.remove(&tid_base);
-                });
-                ui.chats.pending_send_keys_by_thread.update(|m| {
-                    m.remove(&tid_base);
-                });
-            }
-            let mut params = json!({
-                "thread_id": tid_base,
-                "text": text_val,
-                "client_request_key": client_request_key,
-            });
-            if let Some(host_id) = remote_host_for_entity(ui, &tid_base) {
-                params["host_id"] = json!(host_id);
-            }
-            if !images.is_empty() {
-                params["images"] = Value::Array(images_json(&images));
-            }
-            let opt_id_cb = opt_id;
-            let req_key_cb = client_request_key;
-            let tid_cb = tid_base.clone();
-            dispatch_complete_concurrent(ui, method, params, move |res| match res {
-                Ok(val) => {
-                    let optimistic_online = val["optimistic_online"] == true;
-                    let offline_queued = crate::presenter::is_true_offline_queued(&val);
-                    if offline_queued {
-                        ui.chats.mark_suppress_next_drain(&tid_cb);
-                        ui.chats.pending_turns.update(|m| {
-                            if m.get(&tid_cb).is_some_and(|p| p.request_key == req_key_cb) {
-                                m.remove(&tid_cb);
-                            }
-                        });
-                        ui.chats.offline_queued_messages.update(|m| {
-                            let set = m.entry(tid_cb.clone()).or_default();
-                            set.insert(opt_id_cb.clone());
-                            set.insert(req_key_cb.clone());
-                        });
-                        if let Some(mut key_map) = ui.chats.pending_send_keys_by_thread.try_get()
-                            && key_map.get(&tid_cb).map(|(k, _)| k.as_str())
-                                == Some(req_key_cb.as_str())
-                        {
-                            key_map.remove(&tid_cb);
-                            let _ = ui.chats.pending_send_keys_by_thread.try_set(key_map);
-                        }
-                        return;
-                    }
-                    if optimistic_online {
-                        // Online optimistic-first enqueue: keep `pending_turns` ("Thinking…")
-                        // live across slow WAN RTT until real WS deltas/completion arrive, and
-                        // never mark as offline-queued or suppress auto-drain.
-                        if let Some(mut key_map) = ui.chats.pending_send_keys_by_thread.try_get()
-                            && key_map.get(&tid_cb).map(|(k, _)| k.as_str())
-                                == Some(req_key_cb.as_str())
-                        {
-                            key_map.remove(&tid_cb);
-                            let _ = ui.chats.pending_send_keys_by_thread.try_set(key_map);
-                        }
-                        return;
-                    }
-                    let mut hydrated_user_seq: Option<u64> = None;
-                    let mut already_has_post_steer_assistant = false;
-                    if let Ok(msg) = serde_json::from_value::<ChatMessage>(val["message"].clone()) {
-                        if msg.sequence != u64::MAX {
-                            hydrated_user_seq = Some(msg.sequence);
-                        }
-                        if let Some(mut list) = messages.try_get() {
-                            list.retain(|m| {
-                                m.id != opt_id_cb
-                                    && m.client_request_key.as_deref() != Some(req_key_cb.as_str())
+            let host_id = remote_host_for_entity(ui, &tid_base);
+            let tid_clear = tid_base.clone();
+            let tid_err = tid_base.clone();
+            turn_engine::dispatch_turn_rpc(
+                ui,
+                TurnDispatchRequest {
+                    thread_id: tid_base.clone(),
+                    host_id,
+                    mode,
+                    text: text_val,
+                    images: chat_images,
+                    request_key: client_request_key,
+                    saved_pending_send_key,
+                    now_ms,
+                    restore_queue,
+                    assistant_placeholder_sender_id: None,
+                    local_messages: Some(messages),
+                    on_optimistic_armed: clear_composer.then(|| {
+                        Box::new(move || {
+                            let _ = draft.try_set(String::new());
+                            let _ = attached_images.try_set(Vec::new());
+                            ui.chats.drafts_by_thread.update(|m| {
+                                m.remove(&tid_clear);
                             });
-                            if let Some(existing) = list.iter_mut().find(|m| m.id == msg.id) {
-                                *existing =
-                                    canban_sync::merge_chat_message_monotonic(existing, &msg);
-                            } else {
-                                list.push(msg.clone());
-                            }
-                            chat_state::sort_chat_messages_preserving_order(&mut list);
-                            if let Some(seq) = hydrated_user_seq {
-                                already_has_post_steer_assistant = list.iter().any(|m| {
-                                    m.sender_kind != ChatSenderKind::User
-                                        && !chat_state::is_placeholder_message(m)
-                                        && m.sequence > seq
-                                });
-                            }
-                            let _ = messages.try_set(list);
-                        }
-                        ui.chats.threads.update(|map| {
-                            if let Some(entry) = map.get_mut(&tid_cb) {
-                                entry.messages.retain(|m| {
-                                    m.id != opt_id_cb
-                                        && m.client_request_key.as_deref()
-                                            != Some(req_key_cb.as_str())
-                                });
-                                if let Some(existing) =
-                                    entry.messages.iter_mut().find(|m| m.id == msg.id)
-                                {
-                                    *existing =
-                                        canban_sync::merge_chat_message_monotonic(existing, &msg);
-                                } else {
-                                    entry.messages.push(msg);
-                                }
-                                chat_state::sort_chat_messages_preserving_order(
-                                    &mut entry.messages,
-                                );
-                                entry.highwater_sequence = entry
-                                    .messages
-                                    .iter()
-                                    .filter(|m| !chat_state::is_placeholder_message(m))
-                                    .map(|m| m.sequence)
-                                    .max()
-                                    .unwrap_or(entry.highwater_sequence);
-                                if let Some(seq) = hydrated_user_seq
-                                    && !already_has_post_steer_assistant
-                                {
-                                    already_has_post_steer_assistant =
-                                        entry.messages.iter().any(|m| {
-                                            m.sender_kind != ChatSenderKind::User
-                                                && !chat_state::is_placeholder_message(m)
-                                                && m.sequence > seq
-                                        });
-                                }
-                            }
-                        });
-                    }
-                    if let Some(mut key_map) = ui.chats.pending_send_keys_by_thread.try_get()
-                        && key_map.get(&tid_cb).map(|(k, _)| k.as_str())
-                            == Some(req_key_cb.as_str())
-                    {
-                        key_map.remove(&tid_cb);
-                        let _ = ui.chats.pending_send_keys_by_thread.try_set(key_map);
-                    }
-                    let assistant_id = val["assistant_message_id"]
-                        .as_str()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    let is_native_steer = val["native_steer"].as_bool() == Some(true);
-                    if let Some(aid) = assistant_id {
-                        ui.chats.pending_turns.update(|m| {
-                            if let Some(pending) = m.get_mut(&tid_cb)
-                                && pending.request_key == req_key_cb
-                            {
-                                pending.assistant_message_id = Some(aid);
-                            }
-                        });
-                    } else if is_native_steer && !already_has_post_steer_assistant {
-                        ui.chats.pending_turns.update(|m| {
-                            if let Some(pending) = m.get_mut(&tid_cb)
-                                && pending.request_key == req_key_cb
-                            {
-                                if let Some(seq) = hydrated_user_seq {
-                                    pending.baseline_sequence = pending.baseline_sequence.max(seq);
-                                }
-                                pending.assistant_message_id = None;
-                                pending.is_native_steer = true;
-                            }
-                        });
-                    } else {
-                        ui.chats.pending_turns.update(|m| {
-                            if m.get(&tid_cb).is_some_and(|p| p.request_key == req_key_cb) {
-                                m.remove(&tid_cb);
-                            }
-                        });
-                    }
-                }
-                Err(err) => {
-                    ui.chats.mark_suppress_next_drain(&tid_cb);
-                    ui.chats.pending_turns.update(|m| {
-                        if m.get(&tid_cb).is_some_and(|p| p.request_key == req_key_cb) {
-                            m.remove(&tid_cb);
-                        }
-                    });
-                    if let Some(mut list) = messages.try_get() {
-                        list.retain(|m| m.id != opt_id_cb);
-                        let _ = messages.try_set(list);
-                    }
-                    ui.chats.threads.update(|map| {
-                        if let Some(entry) = map.get_mut(&tid_cb) {
-                            entry.messages.retain(|m| m.id != opt_id_cb);
-                        }
-                    });
-                    if !restore_queue.is_empty()
-                        && let Some(mut q) = ui.chats.queued_messages.try_get()
-                    {
-                        let entry = q.entry(tid_cb.clone()).or_default();
-                        let mut restored = restore_queue;
-                        restored.append(entry);
-                        *entry = restored;
-                        let _ = ui.chats.queued_messages.try_set(q);
-                    }
-                    if clear_composer {
-                        let mut restored_draft = false;
-                        if draft.try_get().is_some_and(|d| d.trim().is_empty()) {
-                            let _ = draft.try_set(saved_text.clone());
-                            restored_draft = true;
-                        }
-                        if let Some(mut m) = ui.chats.drafts_by_thread.try_get() {
-                            if m.get(&tid_cb).is_none_or(|d| d.trim().is_empty()) {
-                                m.insert(tid_cb.clone(), saved_text);
+                            turn_engine::clear_pending_send_key(ui, &tid_clear);
+                        }) as Box<dyn FnOnce()>
+                    }),
+                    on_needs_fallback_reload: None,
+                    on_error_rollback: clear_composer.then(|| {
+                        Box::new(move |_err, saved_key| {
+                            let mut restored_draft = false;
+                            if draft.try_get().is_some_and(|d| d.trim().is_empty()) {
+                                let _ = draft.try_set(saved_text.clone());
                                 restored_draft = true;
                             }
-                            let _ = ui.chats.drafts_by_thread.try_set(m);
-                        }
-                        if !saved_images.is_empty()
-                            && attached_images.try_get().is_some_and(|v| v.is_empty())
-                        {
-                            let _ = attached_images.try_set(saved_images);
-                            restored_draft = true;
-                        }
-                        if restored_draft
-                            && let Some(key) = saved_pending_send_key
-                            && let Some(mut key_map) =
-                                ui.chats.pending_send_keys_by_thread.try_get()
-                        {
-                            key_map.entry(tid_cb.clone()).or_insert(key);
-                            let _ = ui.chats.pending_send_keys_by_thread.try_set(key_map);
-                        }
-                    }
-                    ui.notify_error(format!("Failed to send message: {err}"));
-                }
-            });
+                            if let Some(mut m) = ui.chats.drafts_by_thread.try_get() {
+                                if m.get(&tid_err).is_none_or(|d| d.trim().is_empty()) {
+                                    m.insert(tid_err.clone(), saved_text);
+                                    restored_draft = true;
+                                }
+                                let _ = ui.chats.drafts_by_thread.try_set(m);
+                            }
+                            if !saved_images.is_empty()
+                                && attached_images.try_get().is_some_and(|v| v.is_empty())
+                            {
+                                let _ = attached_images.try_set(saved_images);
+                                restored_draft = true;
+                            }
+                            turn_engine::restore_pending_send_key_if_empty(
+                                ui,
+                                &tid_err,
+                                saved_key,
+                                restored_draft,
+                                false,
+                            );
+                        })
+                            as Box<dyn FnOnce(String, Option<(String, String)>)>
+                    }),
+                },
+            );
         }
     };
 
@@ -6684,50 +6059,19 @@ fn thread_view_inner(
         let dispatch_drain = dispatch_chat.clone();
         let tid_drain = thread_id.clone();
         effect(move || {
-            let stopping = ui.chats.stopping_threads.with(|s| s.contains(&tid_drain))
-                || ui
-                    .chats
-                    .queued_stop_threads
-                    .with(|s| s.contains(&tid_drain));
+            let stopping = turn_engine::is_thread_stopping_reactive(ui, &tid_drain);
             let now_streaming = is_streaming.get();
             if stopping {
                 return;
             }
             let prev = was_streaming.replace(now_streaming);
-            if prev && !now_streaming {
-                if ui
-                    .chats
-                    .pending_turns
-                    .with_untracked(|m| m.contains_key(&tid_drain))
-                {
-                    return;
-                }
-                if ui.chats.take_suppress_next_drain(&tid_drain) {
-                    return;
-                }
-                let was_cancelled = ui
-                    .chats
-                    .cancelled_threads
-                    .with_untracked(|s| s.contains(&tid_drain));
-                if was_cancelled {
-                    return;
-                }
-                let mut next_item: Option<chat_state::QueuedChatMessage> = None;
-                ui.chats.queued_messages.update(|q| {
-                    if let Some(items) = q.get_mut(&tid_drain) {
-                        if !items.is_empty() {
-                            next_item = Some(items.remove(0));
-                        }
-                        if items.is_empty() {
-                            q.remove(&tid_drain);
-                        }
-                    }
-                });
-                if let Some(item) = next_item {
-                    let restore = vec![item.clone()];
-                    let imgs = from_chat_images(item.images);
-                    dispatch_drain("chat.send", item.text, imgs, false, restore);
-                }
+            if prev
+                && !now_streaming
+                && let Some(item) = turn_engine::try_auto_drain_next_queued(ui, &tid_drain)
+            {
+                let restore = vec![item.clone()];
+                let imgs = from_chat_images(item.images);
+                dispatch_drain("chat.send", item.text, imgs, false, restore);
             }
         });
     }
@@ -6746,25 +6090,20 @@ fn thread_view_inner(
             }
             if is_streaming.get_untracked() {
                 trigger_haptic(Haptic::Selection);
-                let qid = ui.chats.next_request_key("queue", ui.now_ms());
                 let chat_imgs = to_chat_images(ui, imgs);
-                ui.chats.queued_messages.update(|q| {
-                    q.entry(tid_queue.clone())
-                        .or_default()
-                        .push(chat_state::QueuedChatMessage {
-                            id: qid,
-                            text: text_val,
-                            images: chat_imgs,
-                        });
-                });
+                turn_engine::enqueue_queued_message(
+                    ui,
+                    &tid_queue,
+                    text_val,
+                    chat_imgs,
+                    ui.now_ms(),
+                );
                 draft.set(String::new());
                 attached_images.set(Vec::new());
                 ui.chats.drafts_by_thread.update(|m| {
                     m.remove(&tid_queue);
                 });
-                ui.chats.pending_send_keys_by_thread.update(|m| {
-                    m.remove(&tid_queue);
-                });
+                turn_engine::clear_pending_send_key(ui, &tid_queue);
             } else {
                 dispatch_send("chat.send", text_val, imgs, true, Vec::new());
             }
@@ -6781,25 +6120,12 @@ fn thread_view_inner(
                 dispatch_steer("chat.steer", text_val, imgs, true, Vec::new());
                 return;
             }
-            let items = ui
-                .chats
-                .queued_messages
-                .with_untracked(|q| q.get(&tid_steer).cloned().unwrap_or_default());
-            if items.is_empty() {
+            let Some((combined_text, combined_chat_images, restore_items)) =
+                turn_engine::take_all_queued_for_steer(ui, &tid_steer)
+            else {
                 return;
-            }
-            ui.chats.queued_messages.update(|q| {
-                q.remove(&tid_steer);
-            });
-            let restore_items = items.clone();
-            let combined_text = items
-                .iter()
-                .map(|item| item.text.trim())
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join("\n\n");
-            let combined_images: Vec<MobileImageAttachment> =
-                from_chat_images(items.into_iter().flat_map(|item| item.images).collect());
+            };
+            let combined_images = from_chat_images(combined_chat_images);
             dispatch_steer(
                 "chat.steer",
                 combined_text,
@@ -7280,19 +6606,10 @@ fn thread_view_inner(
                                                     let _ = loading_older.try_set(false);
                                                     if let Ok((older, more)) = res {
                                                         let added = older.len();
-                                                        let mut merged_list = Vec::new();
-                                                        ui.chats.threads.update(|map| {
-                                                            let entry = map
-                                                                .entry(tid.clone())
-                                                                .or_default();
-                                                            chat_state::merge_chat_messages_monotonic(
-                                                                &mut entry.messages,
-                                                                older,
-                                                                false,
+                                                        let merged_list =
+                                                            turn_engine::merge_older_messages(
+                                                                ui, &tid, older, more,
                                                             );
-                                                            entry.has_more_before = more;
-                                                            merged_list = entry.messages.clone();
-                                                        });
                                                         let _ = messages.try_set(merged_list);
                                                         let _ = has_more_before.try_set(more);
                                                         if let Some(cur) = visible_limit.try_get() {
@@ -7659,10 +6976,7 @@ fn thread_view_inner(
             let steer_bar = steer_now.clone();
             let tid_q = thread_id.clone();
             move || {
-                let items = ui
-                    .chats
-                    .queued_messages
-                    .with(|q| q.get(&tid_q).cloned().unwrap_or_default());
+                let items = turn_engine::queued_messages_for_thread(ui, &tid_q);
                 if items.is_empty() {
                     return view().into_element();
                 }
@@ -7689,14 +7003,7 @@ fn thread_view_inner(
                 let steer_btn = steer_bar.clone();
                 let steer_disabled = move || {
                     ui.is_entity_pending(&tid_steer_dis)
-                        || ui
-                            .chats
-                            .stopping_threads
-                            .with(|s| s.contains(&tid_steer_dis))
-                        || ui
-                            .chats
-                            .queued_stop_threads
-                            .with(|s| s.contains(&tid_steer_dis))
+                        || turn_engine::is_thread_stopping_reactive(ui, &tid_steer_dis)
                         || model.with(|m| !m.bot_enabled || m.host_offline)
                         || is_web_offline()
                 };
@@ -7771,21 +7078,11 @@ fn thread_view_inner(
                                     .child(icon_tinted(Icon::Edit, MUTED).w(px(16.)).h(px(16.)))
                                     .on_press(move |_: &()| {
                                         trigger_haptic(Haptic::Selection);
-                                        let mut popped: Option<chat_state::QueuedChatMessage> =
-                                            None;
-                                        ui.chats.queued_messages.update(|q| {
-                                            if let Some(list) = q.get_mut(&tid_edit) {
-                                                if let Some(pos) = list
-                                                    .iter()
-                                                    .position(|it| it.id == first_id_edit)
-                                                {
-                                                    popped = Some(list.remove(pos));
-                                                }
-                                                if list.is_empty() {
-                                                    q.remove(&tid_edit);
-                                                }
-                                            }
-                                        });
+                                        let popped = turn_engine::pop_queued_message_by_id(
+                                            ui,
+                                            &tid_edit,
+                                            &first_id_edit,
+                                        );
                                         if let Some(item) = popped {
                                             let cur = draft.get_untracked();
                                             let next_text = if cur.trim().is_empty() {
@@ -7851,14 +7148,9 @@ fn thread_view_inner(
                                     .child(icon_tinted(Icon::Close, MUTED).w(px(16.)).h(px(16.)))
                                     .on_press(move |_: &()| {
                                         trigger_haptic(Haptic::Selection);
-                                        ui.chats.queued_messages.update(|q| {
-                                            if let Some(list) = q.get_mut(&tid_rm) {
-                                                list.retain(|item| item.id != first_id);
-                                                if list.is_empty() {
-                                                    q.remove(&tid_rm);
-                                                }
-                                            }
-                                        });
+                                        turn_engine::remove_queued_message_by_id(
+                                            ui, &tid_rm, &first_id,
+                                        );
                                     }),
                             ),
                     )
@@ -8362,8 +7654,8 @@ fn thread_view_inner(
                 let trailing_action = dynamic(move || {
                     let send_cb = send_btn.clone();
                     let tid_stop = tid_cancel.clone();
-                    let stopping = ui.chats.stopping_threads.with(|s| s.contains(&tid_stop));
-                    let queued_stop = ui.chats.queued_stop_threads.with(|s| s.contains(&tid_stop));
+                    let (stopping, queued_stop) =
+                        turn_engine::thread_stop_flags_reactive(ui, &tid_stop);
                     let compact_stop = |disabled: bool, on_stop: Rc<dyn Fn()>| {
                         press_target()
                             .app_class(motion::CONTROL_TRANSITION)
@@ -9426,16 +8718,9 @@ fn render_mobile_message(
         }
     };
 
-    let is_optimistic = msg.id.starts_with("optimistic:");
-    let is_offline_queued = is_optimistic
-        && (chat_state::is_message_offline_queued(ui, &msg.thread_id, msg)
-            || !ui.chats.pending_turns.with(|m| {
-                m.get(&msg.thread_id).is_some_and(|p| {
-                    msg.client_request_key
-                        .as_deref()
-                        .is_some_and(|k| k == p.request_key)
-                })
-            }));
+    let is_optimistic = msg.id.starts_with("optimistic:") || msg.id.starts_with("offline:");
+    let is_offline_queued =
+        turn_engine::is_optimistic_message_offline_queued(ui, &msg.thread_id, msg);
     let status_pill_opt: Option<(&'static str, Tone)> = if is_offline_queued {
         Some(("Queued", Tone::Neutral))
     } else if is_optimistic && is_user {

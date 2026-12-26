@@ -8,6 +8,7 @@ pub(crate) mod diff_summary;
 pub mod orchestration;
 pub mod parts;
 pub mod state;
+pub(crate) mod turn_engine;
 #[cfg(not(target_arch = "wasm32"))]
 mod view;
 
