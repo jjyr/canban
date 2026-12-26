@@ -10,8 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const CHAT_CACHE_VERSION: u32 = 1;
 /// Maximum number of chat threads retained in the LRU cache.
 pub const MAX_CACHED_THREADS: usize = 24;
-/// Maximum number of messages retained per cached thread.
+/// Maximum number of messages retained per cached thread on disk / default window.
 pub const MAX_MESSAGES_PER_THREAD: usize = 200;
+/// Safety ceiling for in-memory messages when a user has explicitly loaded earlier history.
+pub const MAX_EXPANDED_MESSAGES_PER_THREAD: usize = 4_000;
 /// Maximum serialized JSON byte budget for persisted chat cache storage.
 pub const MAX_CACHE_BYTES: usize = 1_500_000;
 
@@ -49,6 +51,16 @@ pub struct ChatThreadCacheEntry {
     pub max_sequence: u64,
     #[serde(default)]
     pub last_accessed_ms: u64,
+    #[serde(skip)]
+    pub history_expanded: bool,
+}
+
+fn entry_message_cap(entry: &ChatThreadCacheEntry) -> usize {
+    if entry.history_expanded {
+        MAX_EXPANDED_MESSAGES_PER_THREAD
+    } else {
+        MAX_MESSAGES_PER_THREAD
+    }
 }
 
 /// Deterministic, bounded LRU cache of chat thread histories for incremental sync.
@@ -140,16 +152,31 @@ impl ChatHistoryCache {
         parsed
     }
 
-    /// Serializes the cache to JSON while enforcing both [`MAX_CACHED_THREADS`]
-    /// and [`MAX_CACHE_BYTES`] via deterministic LRU eviction.
+    /// Serializes the cache to JSON while enforcing [`MAX_CACHED_THREADS`],
+    /// [`MAX_MESSAGES_PER_THREAD`] per serialized thread, and [`MAX_CACHE_BYTES`] via
+    /// deterministic LRU eviction — without truncating in-memory expanded thread histories.
     pub fn to_json_bounded(&mut self) -> String {
         self.evict_lru_threads(MAX_CACHED_THREADS);
-        let mut serialized = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned());
-        while serialized.len() > MAX_CACHE_BYTES && !self.threads.is_empty() {
-            if !self.evict_one_lru_thread() {
+        let mut persist_view = Self {
+            version: self.version,
+            session_id: self.session_id.clone(),
+            threads: self
+                .threads
+                .iter()
+                .map(|(tid, entry)| {
+                    let mut bounded = entry.clone();
+                    normalize_messages(&mut bounded.messages, MAX_MESSAGES_PER_THREAD);
+                    (tid.clone(), bounded)
+                })
+                .collect(),
+        };
+        let mut serialized =
+            serde_json::to_string(&persist_view).unwrap_or_else(|_| "{}".to_owned());
+        while serialized.len() > MAX_CACHE_BYTES && !persist_view.threads.is_empty() {
+            if !persist_view.evict_one_lru_thread() {
                 break;
             }
-            serialized = serde_json::to_string(self).unwrap_or_else(|_| "{}".to_owned());
+            serialized = serde_json::to_string(&persist_view).unwrap_or_else(|_| "{}".to_owned());
         }
         serialized
     }
@@ -249,6 +276,7 @@ impl ChatHistoryCache {
                 messages,
                 max_sequence,
                 last_accessed_ms: now_ms,
+                history_expanded: false,
             },
         );
         self.evict_lru_threads(MAX_CACHED_THREADS);
@@ -284,7 +312,8 @@ impl ChatHistoryCache {
                 added += 1;
             }
         }
-        normalize_messages(&mut entry.messages, MAX_MESSAGES_PER_THREAD);
+        let cap = entry_message_cap(entry);
+        normalize_messages(&mut entry.messages, cap);
         entry.max_sequence = entry
             .messages
             .iter()
@@ -307,6 +336,7 @@ impl ChatHistoryCache {
             return;
         }
         if let Some(entry) = self.threads.get_mut(thread_id) {
+            entry.history_expanded = true;
             for msg in fetched {
                 if let Some(existing) = entry.messages.iter_mut().find(|m| m.id == msg.id) {
                     *existing = msg;
@@ -314,7 +344,7 @@ impl ChatHistoryCache {
                     entry.messages.push(msg);
                 }
             }
-            normalize_messages(&mut entry.messages, MAX_MESSAGES_PER_THREAD);
+            normalize_messages(&mut entry.messages, MAX_EXPANDED_MESSAGES_PER_THREAD);
             entry.max_sequence = entry
                 .messages
                 .iter()
@@ -347,7 +377,8 @@ impl ChatHistoryCache {
         if !patch.apply_to(&mut entry.messages) {
             return false;
         }
-        normalize_messages(&mut entry.messages, MAX_MESSAGES_PER_THREAD);
+        let cap = entry_message_cap(entry);
+        normalize_messages(&mut entry.messages, cap);
         entry.max_sequence = entry
             .messages
             .iter()

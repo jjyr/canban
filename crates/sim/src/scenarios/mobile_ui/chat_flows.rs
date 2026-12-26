@@ -82,6 +82,7 @@ fn MobileChatProbe(props: MobileChatProbeProps) -> impl IntoElement {
                         highwater_sequence: highwater,
                         has_more_before: false,
                         loading_older: false,
+                        history_expanded: false,
                         error: String::new(),
                     },
                 );
@@ -751,6 +752,7 @@ pub(super) fn verify_mobile_offline_empty_acp_runtimes_composer(
                         highwater_sequence: 0,
                         has_more_before: false,
                         loading_older: false,
+                        history_expanded: false,
                         error: String::new(),
                     },
                 );
@@ -1828,6 +1830,7 @@ pub(super) fn verify_mobile_tool_call_zero_flicker(
                                 highwater_sequence: hw,
                                 has_more_before: false,
                                 loading_older: false,
+                                history_expanded: false,
                                 error: String::new(),
                             },
                         );

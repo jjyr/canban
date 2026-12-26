@@ -11,6 +11,7 @@ pub mod channel_multiplatform_and_acp_mode;
 pub mod channel_security_and_formatting;
 pub mod channel_telegram_lifecycle;
 pub mod chaos;
+pub mod chat_long_history;
 pub mod chat_to_kanban_delivery;
 pub mod client_pages;
 pub mod codex_subagent;
@@ -104,6 +105,7 @@ pub enum Scenario {
     McpPermissionAndSecurity,
     BotKanbanDecoupling,
     BotRedesignLifecycle,
+    ChatLongHistory,
     ChatToKanbanDelivery,
     MultihostChiefAggregation,
     MultihostChatFastpath,
@@ -156,6 +158,7 @@ impl Scenario {
         Scenario::McpPermissionAndSecurity,
         Scenario::BotKanbanDecoupling,
         Scenario::BotRedesignLifecycle,
+        Scenario::ChatLongHistory,
         Scenario::ChatToKanbanDelivery,
         Scenario::MultihostChiefAggregation,
         Scenario::MultihostChatFastpath,
@@ -207,6 +210,7 @@ impl Scenario {
             Scenario::McpPermissionAndSecurity => "mcp_permission_and_security",
             Scenario::BotKanbanDecoupling => "bot_kanban_decoupling",
             Scenario::BotRedesignLifecycle => "bot_redesign_lifecycle",
+            Scenario::ChatLongHistory => "chat_long_history",
             Scenario::ChatToKanbanDelivery => "chat_to_kanban_delivery",
             Scenario::MultihostChiefAggregation => "multihost_chief_aggregation",
             Scenario::MultihostChatFastpath => "multihost_chat_fastpath",
@@ -272,6 +276,7 @@ impl Scenario {
             }
             "bot_kanban_decoupling" | "bot_decoupling" => Ok(Scenario::BotKanbanDecoupling),
             "bot_redesign_lifecycle" | "bot_redesign" => Ok(Scenario::BotRedesignLifecycle),
+            "chat_long_history" | "long_history" => Ok(Scenario::ChatLongHistory),
             "chat_to_kanban_delivery" | "chat_delivery" => Ok(Scenario::ChatToKanbanDelivery),
             "multihost_chief_aggregation" | "multihost_chief" => {
                 Ok(Scenario::MultihostChiefAggregation)
@@ -354,6 +359,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::McpPermissionAndSecurity => mcp_permission_and_security::run(seed),
         Scenario::BotKanbanDecoupling => bot_kanban_decoupling::run(seed),
         Scenario::BotRedesignLifecycle => bot_redesign_lifecycle::run(seed),
+        Scenario::ChatLongHistory => chat_long_history::run(seed),
         Scenario::ChatToKanbanDelivery => chat_to_kanban_delivery::run(seed),
         Scenario::MultihostChiefAggregation => multihost_chief_aggregation::run(seed),
         Scenario::MultihostChatFastpath => multihost_chat_fastpath::run(seed),

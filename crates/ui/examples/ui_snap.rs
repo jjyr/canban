@@ -1429,7 +1429,13 @@ impl UiBackend for FixtureBackend {
                     .get(tid)
                     .cloned()
                     .unwrap_or_default();
-                Ok(json!({ "messages": msgs, "has_more": false }))
+                let has_more_before =
+                    params.get("before_sequence").is_none_or(Value::is_null) && !msgs.is_empty();
+                Ok(json!({
+                    "messages": msgs,
+                    "has_more": false,
+                    "has_more_before": has_more_before,
+                }))
             }
             "acp.runtimes.list" => Ok(self.data.acp_runtimes.clone()),
             "acp.commands.list" | "bot.commands.list" => Ok(json!({ "commands": [] })),

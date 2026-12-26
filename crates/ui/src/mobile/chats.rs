@@ -974,12 +974,13 @@ fn thread_view_inner(
             }
             pending_delta_patches.borrow_mut().clear();
             pending_delta_rolled_over.set(false);
-            let Some((cached_msgs, _, entry_initialized, _)) =
+            let Some((cached_msgs, cached_has_more, entry_initialized, _)) =
                 turn_engine::cached_thread_snapshot(ui, &tid_sync)
             else {
                 return;
             };
             if entry_initialized {
+                let _ = has_more_before.try_set(cached_has_more);
                 if messages.with_untracked(|cur| cur != &cached_msgs) {
                     let _ = messages.try_set(cached_msgs);
                     let _ = hydrated.try_set(true);
@@ -987,6 +988,9 @@ fn thread_view_inner(
             } else if !cached_msgs.is_empty()
                 && let Some(mut list) = messages.try_get()
             {
+                if cached_has_more {
+                    let _ = has_more_before.try_set(true);
+                }
                 let before = list.clone();
                 chat_state::merge_chat_messages_monotonic(&mut list, cached_msgs, false);
                 if list != before {
@@ -1244,10 +1248,8 @@ fn thread_view_inner(
                     ) else {
                         return;
                     };
-                    if after_seq.is_none()
-                        && let Some(more) = incoming_has_more
-                    {
-                        let _ = has_more_before.try_set(more);
+                    if after_seq.is_none() || outcome.has_more_before {
+                        let _ = has_more_before.try_set(outcome.has_more_before);
                     }
                     let last_seq = outcome.new_highwater;
                     let _ = hydrated.try_set(true);
@@ -1919,6 +1921,7 @@ fn thread_view_inner(
                                             .accessibility_label(Some(SharedString::from(
                                                 "Load earlier",
                                             )))
+                                            .disabled(move || loading_older.get())
                                             .w_full()
                                             .min_h(px(44.))
                                             .rounded(px(RADIUS))
@@ -2033,18 +2036,31 @@ fn thread_view_inner(
                                                         }
                                                     };
                                                     let _ = loading_older.try_set(false);
-                                                    if let Ok((older, more)) = res {
-                                                        let added = older.len();
-                                                        let merged_list =
-                                                            turn_engine::merge_older_messages(
-                                                                ui, &tid, older, more,
-                                                            );
-                                                        let _ = messages.try_set(merged_list);
-                                                        let _ = has_more_before.try_set(more);
-                                                        if let Some(cur) = visible_limit.try_get() {
-                                                            let _ = visible_limit.try_set(
-                                                                cur.saturating_add(added.max(20)),
-                                                            );
+                                                    match res {
+                                                        Ok((older, more)) => {
+                                                            let added = older.len();
+                                                            if added == 0 {
+                                                                pending_prepend_anchor.replace(None);
+                                                            }
+                                                            let (merged_list, effective_has_more) =
+                                                                turn_engine::merge_older_messages(
+                                                                    ui, &tid, older, more,
+                                                                );
+                                                            let _ = messages.try_set(merged_list);
+                                                            let _ = has_more_before
+                                                                .try_set(effective_has_more);
+                                                            if let Some(cur) =
+                                                                visible_limit.try_get()
+                                                            {
+                                                                let _ = visible_limit.try_set(
+                                                                    cur.saturating_add(
+                                                                        added.max(20),
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                        Err(_) => {
+                                                            pending_prepend_anchor.replace(None);
                                                         }
                                                     }
                                                 });

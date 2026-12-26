@@ -1491,6 +1491,9 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::McpPermissionAndSecurity => MCP_SECURITY_REQUIRED_COVERAGE,
         Scenario::BotKanbanDecoupling => BOT_DECOUPLING_REQUIRED_COVERAGE,
         Scenario::BotRedesignLifecycle => BOT_REDESIGN_LIFECYCLE_REQUIRED_COVERAGE,
+        Scenario::ChatLongHistory => {
+            canban_sim::scenarios::chat_long_history::CHAT_LONG_HISTORY_REQUIRED_COVERAGE
+        }
         Scenario::ChatToKanbanDelivery => CHAT_DELIVERY_REQUIRED_COVERAGE,
         Scenario::MultihostChiefAggregation => MULTIHOST_CHIEF_REQUIRED_COVERAGE,
         Scenario::MultihostChatFastpath => MULTIHOST_CHAT_FASTPATH_REQUIRED_COVERAGE,

@@ -171,6 +171,7 @@ pub(super) fn verify_ui_task_agent_mentions_and_mobile_mine(
                     highwater_sequence: 2,
                     has_more_before: false,
                     loading_older: false,
+                    history_expanded: false,
                     error: String::new(),
                 },
             );

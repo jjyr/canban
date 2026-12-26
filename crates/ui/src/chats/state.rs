@@ -110,6 +110,7 @@ pub const LEGACY_CHIEF_THREAD_ID: &str = "thread:bot:chief";
 
 pub const DESKTOP_CHAT_CACHE_MAX_THREADS: usize = 24;
 pub const DESKTOP_CHAT_CACHE_MAX_MESSAGES_PER_THREAD: usize = 300;
+pub const DESKTOP_CHAT_CACHE_MAX_EXPANDED_MESSAGES_PER_THREAD: usize = 4_000;
 const DESKTOP_CHAT_EXPANDED_UI_MAX_ENTRIES: usize = 256;
 
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -283,6 +284,7 @@ pub struct ThreadMessagesState {
     pub highwater_sequence: u64,
     pub has_more_before: bool,
     pub loading_older: bool,
+    pub history_expanded: bool,
     pub error: String,
 }
 
@@ -2124,11 +2126,21 @@ fn is_thread_viewed_on_chats(ui: Ui, thread_id: &str) -> bool {
     other_pane_selected_thread(ui).is_some_and(|(tid, on_chats)| on_chats && tid == thread_id)
 }
 
+pub(super) fn thread_messages_cap(entry: &ThreadMessagesState) -> usize {
+    if entry.history_expanded {
+        DESKTOP_CHAT_CACHE_MAX_EXPANDED_MESSAGES_PER_THREAD
+    } else {
+        DESKTOP_CHAT_CACHE_MAX_MESSAGES_PER_THREAD
+    }
+}
+
 pub(super) fn trim_thread_messages(entry: &mut ThreadMessagesState) {
-    if entry.messages.len() <= DESKTOP_CHAT_CACHE_MAX_MESSAGES_PER_THREAD {
+    let cap = thread_messages_cap(entry);
+    if entry.messages.len() <= cap {
         return;
     }
-    let mut excess = entry.messages.len() - DESKTOP_CHAT_CACHE_MAX_MESSAGES_PER_THREAD;
+    let before_len = entry.messages.len();
+    let mut excess = entry.messages.len() - cap;
     entry.messages.retain(|m| {
         if excess > 0 && !is_placeholder_message(m) {
             excess -= 1;
@@ -2137,6 +2149,9 @@ pub(super) fn trim_thread_messages(entry: &mut ThreadMessagesState) {
             true
         }
     });
+    if entry.messages.len() < before_len {
+        entry.has_more_before = true;
+    }
 }
 
 pub(crate) fn evict_chat_thread_cache_lru(ui: Ui) {
@@ -2151,7 +2166,7 @@ pub(crate) fn evict_chat_thread_cache_lru(ui: Ui) {
         map.len() > DESKTOP_CHAT_CACHE_MAX_THREADS
             || map
                 .values()
-                .any(|st| st.messages.len() > DESKTOP_CHAT_CACHE_MAX_MESSAGES_PER_THREAD)
+                .any(|st| st.messages.len() > thread_messages_cap(st))
     });
     if !needs_work {
         return;
@@ -2710,6 +2725,97 @@ pub fn hydrate_thread_from_cache(ui: Ui, thread_id: &str) -> bool {
 
 pub fn load_thread_messages(ui: Ui, thread_id: String, incremental: bool) {
     load_thread_messages_inner(ui, thread_id, incremental, !incremental);
+}
+
+/// Fetches an earlier page of messages (`sequence < oldest_loaded`) for `thread_id` and prepends
+/// it into the thread's message history without dropping loaded older pages on subsequent deltas.
+pub fn load_older_thread_messages(ui: Ui, thread_id: String) {
+    if !ui.has_rpc_dispatcher() || ui.chats.epoch.try_get().is_none() {
+        return;
+    }
+    let before_seq = ui.chats.threads.with_untracked(|map| {
+        let entry = map.get(&thread_id)?;
+        if !entry.has_more_before || entry.loading_older {
+            return None;
+        }
+        entry
+            .messages
+            .iter()
+            .filter(|m| !is_placeholder_message(m))
+            .map(|m| m.sequence)
+            .min()
+    });
+    let Some(before_seq) = before_seq else {
+        return;
+    };
+
+    ui.chats.threads.update(|map| {
+        let entry = map.entry(thread_id.clone()).or_default();
+        entry.loading_older = true;
+        entry.error.clear();
+    });
+
+    const DESKTOP_OLDER_MESSAGES_PAGE_LIMIT: u64 = 100;
+    let remote_host = remote_host_for_thread(ui, &thread_id);
+    let tid_cb = thread_id.clone();
+    ui.spawn(async move {
+        let mut req_limit = DESKTOP_OLDER_MESSAGES_PAGE_LIMIT;
+        let mut req_max_bytes: u64 = 1024 * 1024;
+        let res = loop {
+            let mut params = json!({
+                "thread_id": tid_cb,
+                "before_sequence": before_seq,
+                "limit": req_limit,
+                "max_bytes": req_max_bytes,
+            });
+            if let Some(ref host_id) = remote_host {
+                params["host_id"] = json!(host_id);
+            }
+            match ui.call_pane_rpc("chat.messages.list", params).await {
+                Ok(val) => break Ok(val),
+                Err(err) => {
+                    if crate::web_sync::is_timeout_error_text(&err.to_string())
+                        && let Some((next_limit, next_bytes)) =
+                            crate::web_sync::next_shrunk_chat_page_budget(req_limit, req_max_bytes)
+                    {
+                        req_limit = next_limit;
+                        req_max_bytes = next_bytes;
+                        continue;
+                    }
+                    break Err(err);
+                }
+            }
+        };
+        if ui.chats.epoch.try_get().is_none() {
+            return;
+        }
+        match res {
+            Ok(val) => {
+                let older: Vec<ChatMessage> =
+                    serde_json::from_value(val["messages"].clone()).unwrap_or_default();
+                let more = val
+                    .get("has_more_before")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let _ = turn_engine::merge_older_messages(ui, &tid_cb, older, more);
+                ui.chats.threads.update(|map| {
+                    if let Some(entry) = map.get_mut(&tid_cb) {
+                        entry.loading_older = false;
+                        entry.error.clear();
+                    }
+                });
+                touch_thread_lru(ui, &tid_cb);
+            }
+            Err(err) => {
+                ui.chats.threads.update(|map| {
+                    if let Some(entry) = map.get_mut(&tid_cb) {
+                        entry.loading_older = false;
+                        entry.error = err.to_string();
+                    }
+                });
+            }
+        }
+    });
 }
 
 fn load_thread_messages_inner(ui: Ui, thread_id: String, incremental: bool, force_reload: bool) {
