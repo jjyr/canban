@@ -16,6 +16,7 @@
 - Read [docs/README.md](docs/README.md), [development guide](docs/development.md), and [UI architecture](docs/ui-architecture.md) (historical specs are not acceptance evidence).
 - **English-only UI & docs**: Keep all product UI copy (labels, buttons, statuses, empty states, toasts, tooltips), project docs, prompts, role/session instructions, `prompts/`, and `skills/` strictly in English; get explicit user approval before modifying any prompt.
 - **UI design rules**: **No explanatory UI copy** (show data, state, and actions directly; never explain UI rules or mechanics on screen) and **flat hierarchy, no nested borders** (use 1px hairline dividers on the canvas instead of bordered containers inside bordered containers; see [UI architecture](docs/ui-architecture.md)).
+- **Single UI source of truth**: Treat `crates/ui-kit` APIs/tokens and `scripts/lint-ui-consistency.py` (`mise run lint`) as the single source of truth for all UI code (no ad-hoc raw `px(...)` radii, hardcoded colors, or nested borders).
 - **Crate boundaries & license**: Use `canban-xxx` in `crates/xxx` (omitting `canban-` in module/file names), separating AppServer, Kanban, Workflow Engine, Scheduler, UI (`canban-ui-kit` vs product UI), and supporting crates. Apache-2.0 (`JJy <jjyruby@gmail.com>, 2026`, `license.workspace = true`; preserve third-party notices).
 - **Runtime contracts**:
   - Route all local CLI probing and child process launches through `crates/exec` (`std::process::Command::new` is disallowed by `clippy.toml`).
@@ -27,7 +28,8 @@
 
 ## Verification, dev & release
 
+- **Two-stage Red-Team gate**: Non-trivial features, cross-crate architecture changes, and UI changes default to the two-stage Red-Team adversarial workflow in [`.agents/skills/canban-red-team/SKILL.md`](.agents/skills/canban-red-team/SKILL.md).
 - **Checks & DST**: Run `mise run check` (fmt + compile), `mise run lint` (Clippy `-D warnings`), and `canban-sim` (`corpus`, `run --seeds 1 --assert-coverage`, `random --scenario chaos --seeds 12 --jobs 4 --master-seed 2026 --assert-coverage`). Use `mise run test` only to ensure existing tests do not regress (`mise run test -- -E 'package(...)'`).
-- **UI & app validation**: Verify UI components and end-to-end app flows in an isolated `mise run dev` / `mise run dev-stop` instance (compilation alone is not acceptance).
+- **UI & app validation**: Any UI change MUST run `mise run ui-snap` and visually inspect the rendered PNGs (Light/Dark + Desktop/Mobile) via `read_file`, plus verify interactive flows in an isolated `mise run dev` / `mise run dev-stop` instance (compilation alone is not acceptance).
 - **Strict isolation**: Never touch `~/.canban`. Use isolated temporary homes and isolated `XDG_STATE_HOME` / `XDG_CONFIG_HOME` for any dev or DST run ([development startup & isolation](docs/development.md#development-instances-startup-and-isolation)).
 - **Install, release & machines**: Use `mise run install-app` for `/Applications/Canban.app`, `mise run release` to dispatch a GitHub Release, and keep machine-specific connection/deployment knowledge in `~/Workspace/Machines`.
