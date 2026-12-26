@@ -76,8 +76,9 @@ impl PumpSessionContext {
     }
 }
 
-/// Caller-supplied turn attachment payload passed to [`AcpSessionPump::new`] and
-/// [`SessionPumpHandle::attach_turn`].
+/// Caller-supplied warm-turn attachment payload passed to [`SessionPumpHandle::attach_turn`].
+/// Refreshes per-turn session routing metadata in [`PumpSessionContext`] and attaches the new
+/// turn's message cell and cancellation token.
 pub(crate) struct TurnAttachSpec {
     pub(crate) assistant_msg_id: Arc<Mutex<String>>,
     pub(crate) acp_session_id: String,
@@ -87,21 +88,31 @@ pub(crate) struct TurnAttachSpec {
     pub(crate) cancel: TurnCancelToken,
 }
 
+struct TurnContextUpdate {
+    thread: ChatThread,
+    acp_session_id: String,
+    bot_id: Option<String>,
+    source_trust: SourceTrust,
+}
+
 impl TurnAttachSpec {
-    fn into_active_state(
+    fn into_parts(
         self,
         closed_tx: tokio::sync::oneshot::Sender<String>,
-    ) -> ActiveTurnPumpState {
-        ActiveTurnPumpState {
-            assistant_msg_id: self.assistant_msg_id,
+    ) -> (TurnContextUpdate, ActiveTurnPumpState) {
+        let ctx_update = TurnContextUpdate {
+            thread: self.thread,
             acp_session_id: self.acp_session_id,
             bot_id: self.bot_id,
             source_trust: self.source_trust,
-            thread: self.thread,
+        };
+        let state = ActiveTurnPumpState {
+            assistant_msg_id: self.assistant_msg_id,
             cancel: self.cancel,
             closed_tx: Some(closed_tx),
             pending_steer_rotate: false,
-        }
+        };
+        (ctx_update, state)
     }
 }
 
@@ -140,6 +151,7 @@ pub(crate) enum AttachTurnOutcome {
 /// parked (`IdleResumeMode::StayParked`).
 pub(crate) struct ParkedTurnLease {
     pump_alive: bool,
+    suppress_unsolicited_idle: Arc<std::sync::atomic::AtomicBool>,
     resume_tx: Option<tokio::sync::oneshot::Sender<IdleResumeMode>>,
 }
 
@@ -149,6 +161,17 @@ impl ParkedTurnLease {
     }
 
     pub(crate) fn resume(mut self, mode: IdleResumeMode) {
+        match mode {
+            IdleResumeMode::NormalIdle => {
+                self.suppress_unsolicited_idle
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+            IdleResumeMode::SuppressedAfterCancel => {
+                self.suppress_unsolicited_idle
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            IdleResumeMode::StayParked => {}
+        }
         if let Some(tx) = self.resume_tx.take() {
             let _ = tx.send(mode);
         }
@@ -229,7 +252,8 @@ impl SessionPumpHandle {
         });
     }
 
-    /// Attaches a new turn to a parked/idle persistent pump and awaits acknowledgement.
+    /// Attaches a new turn to a parked/idle persistent pump, clears unsolicited-idle
+    /// suppression once acknowledged, and returns the turn's close-notification channel.
     pub(crate) async fn attach_turn(
         &self,
         spec: TurnAttachSpec,
@@ -237,10 +261,14 @@ impl SessionPumpHandle {
     ) -> AttachTurnOutcome {
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-        let state = Box::new(spec.into_active_state(closed_tx));
+        let (ctx_update, state) = spec.into_parts(closed_tx);
         if self
             .cmd_tx
-            .send(AcpPumpCmd::AttachTurn { state, ack_tx })
+            .send(AcpPumpCmd::AttachTurn {
+                ctx_update: Box::new(ctx_update),
+                state: Box::new(state),
+                ack_tx,
+            })
             .is_err()
         {
             return AttachTurnOutcome::PumpClosed;
@@ -253,6 +281,8 @@ impl SessionPumpHandle {
             r = ack_rx => r,
         };
         if ack_res.is_ok() {
+            self.suppress_unsolicited_idle
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             AttachTurnOutcome::Attached(closed_rx)
         } else {
             AttachTurnOutcome::PumpClosed
@@ -279,6 +309,7 @@ impl SessionPumpHandle {
         };
         ParkedTurnLease {
             pump_alive,
+            suppress_unsolicited_idle: Arc::clone(&self.suppress_unsolicited_idle),
             resume_tx: Some(resume_tx),
         }
     }
@@ -295,15 +326,17 @@ impl SessionPumpHandle {
         });
     }
 
-    /// Updates the synchronous unsolicited-idle suppression flag read by pre-turn synchronous
-    /// draining (`flush_buffered_idle_events_before_turn`).
+    /// Pre-synchronizes the unsolicited-idle suppression flag while holding `live_sessions`
+    /// across `PrepareCancelled` / `PromptSettled` phase transitions, closing the window
+    /// before the async pump command (`resume_idle` / `ParkedTurnLease::resume`) is processed
+    /// so synchronous `flush_buffered_idle_events_before_turn` sees the updated state immediately.
     pub(crate) fn suppress_unsolicited_idle(&self, suppressed: bool) {
         self.suppress_unsolicited_idle
             .store(suppressed, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Returns whether unsolicited idle output is currently suppressed (e.g. after cancel).
-    pub(crate) fn is_unsolicited_idle_suppressed(&self) -> bool {
+    fn is_unsolicited_idle_suppressed(&self) -> bool {
         self.suppress_unsolicited_idle
             .load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -328,12 +361,11 @@ enum SessionUpdateOutcome {
     NotStreaming,
 }
 
+/// Turn-only runtime state attached to [`AcpSessionPump`] while `PumpMode::Active`.
+/// Session routing metadata (`thread`, `acp_session_id`, `bot_id`, `source_trust`, `cwd`,
+/// `backend_kind`, `profile_id`) lives exclusively on [`AcpSessionPump::ctx`].
 struct ActiveTurnPumpState {
     assistant_msg_id: Arc<Mutex<String>>,
-    acp_session_id: String,
-    bot_id: Option<String>,
-    source_trust: SourceTrust,
-    thread: ChatThread,
     cancel: TurnCancelToken,
     closed_tx: Option<tokio::sync::oneshot::Sender<String>>,
     /// Armed when an in-band `AcpEvent::SteerBoundary` arrives; rotates the active streaming
@@ -348,6 +380,7 @@ enum AcpPumpCmd {
         ack_tx: tokio::sync::oneshot::Sender<(bool, Option<String>)>,
     },
     AttachTurn {
+        ctx_update: Box<TurnContextUpdate>,
         state: Box<ActiveTurnPumpState>,
         ack_tx: tokio::sync::oneshot::Sender<()>,
     },
@@ -376,23 +409,30 @@ struct IdleSessionTarget<'a> {
     cwd: &'a str,
 }
 
-struct SessionUpdateTarget<'a> {
-    msg_id_cell: &'a Arc<Mutex<String>>,
-    pending_steer_rotate: &'a mut bool,
-    cancel: &'a TurnCancelToken,
-    thread_id: &'a str,
-    acp_session_id: &'a str,
-    backend_kind: AcpBackendKind,
+/// Destination for an incoming `session/update`: either an active turn (which supports turn
+/// cancellation and atomic native-steer message rotation) or an idle async wakeup message.
+enum UpdateDestination<'a> {
+    ActiveTurn {
+        msg_id_cell: &'a Arc<Mutex<String>>,
+        pending_steer_rotate: &'a mut bool,
+        cancel: &'a TurnCancelToken,
+    },
+    IdleAsync {
+        msg_id: &'a str,
+    },
 }
 
-struct PermissionTarget<'a> {
-    acp_session_id: &'a str,
-    thread: &'a ChatThread,
-    msg_id: &'a str,
-    bot_id: Option<&'a str>,
-    source_trust: SourceTrust,
-    cancel: &'a TurnCancelToken,
-    is_idle_async: bool,
+/// Origin of a permission request, carrying the target message ID and cancellation token
+/// while session routing metadata is read directly from [`PumpSessionContext`].
+enum PermissionOrigin<'a> {
+    ActiveTurn {
+        msg_id: &'a str,
+        cancel: &'a TurnCancelToken,
+    },
+    IdleAsync {
+        msg_id: &'a str,
+        cancel: &'a TurnCancelToken,
+    },
 }
 
 /// Persistent per-session ACP event loop owning all stream reads and turn-attachment state.
@@ -401,6 +441,7 @@ pub(crate) struct AcpSessionPump {
     ctx: PumpSessionContext,
     session: Arc<dyn StructuredSession>,
     session_cancel: TurnCancelToken,
+    suppress_unsolicited_idle: Arc<std::sync::atomic::AtomicBool>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<AcpPumpCmd>,
     mode: PumpMode,
     attached_completed_msg_id: Option<String>,
@@ -414,27 +455,35 @@ impl AcpSessionPump {
         server: Arc<AppServer>,
         ctx: PumpSessionContext,
         session: Arc<dyn StructuredSession>,
-        initial_turn: TurnAttachSpec,
+        assistant_msg_id: Arc<Mutex<String>>,
+        cancel: TurnCancelToken,
     ) -> (
         Self,
         SessionPumpHandle,
         tokio::sync::oneshot::Receiver<String>,
     ) {
         let session_cancel = TurnCancelToken::new();
+        let suppress_unsolicited_idle = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
         let handle = SessionPumpHandle {
             cmd_tx,
             session_cancel: session_cancel.clone(),
-            suppress_unsolicited_idle: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            suppress_unsolicited_idle: Arc::clone(&suppress_unsolicited_idle),
         };
         let pump = Self {
             server,
             ctx,
             session,
             session_cancel,
+            suppress_unsolicited_idle,
             cmd_rx,
-            mode: PumpMode::Active(Box::new(initial_turn.into_active_state(closed_tx))),
+            mode: PumpMode::Active(Box::new(ActiveTurnPumpState {
+                assistant_msg_id,
+                cancel,
+                closed_tx: Some(closed_tx),
+                pending_steer_rotate: false,
+            })),
             attached_completed_msg_id: None,
         };
         (pump, handle, closed_rx)
@@ -497,11 +546,17 @@ impl AcpSessionPump {
                             self.mode = PumpMode::Parked;
                             let _ = ack_tx.send((true, existing_async_msg));
                         }
-                        AcpPumpCmd::AttachTurn { state, ack_tx } => {
-                            self.ctx.thread = state.thread.clone();
-                            self.ctx.acp_session_id = state.acp_session_id.clone();
-                            self.ctx.bot_id = state.bot_id.clone();
-                            self.ctx.source_trust = state.source_trust;
+                        AcpPumpCmd::AttachTurn {
+                            ctx_update,
+                            state,
+                            ack_tx,
+                        } => {
+                            self.ctx.thread = ctx_update.thread;
+                            self.ctx.acp_session_id = ctx_update.acp_session_id;
+                            self.ctx.bot_id = ctx_update.bot_id;
+                            self.ctx.source_trust = ctx_update.source_trust;
+                            self.suppress_unsolicited_idle
+                                .store(false, std::sync::atomic::Ordering::SeqCst);
                             self.attached_completed_msg_id = None;
                             self.mode = PumpMode::Active(state);
                             let _ = ack_tx.send(());
@@ -558,11 +613,15 @@ impl AcpSessionPump {
                             }
                             match resume_mode {
                                 IdleResumeMode::NormalIdle => {
+                                    self.suppress_unsolicited_idle
+                                        .store(false, std::sync::atomic::Ordering::SeqCst);
                                     self.mode = PumpMode::Idle {
                                         suppress_unsolicited: false,
                                     };
                                 }
                                 IdleResumeMode::SuppressedAfterCancel => {
+                                    self.suppress_unsolicited_idle
+                                        .store(true, std::sync::atomic::Ordering::SeqCst);
                                     self.mode = PumpMode::Idle {
                                         suppress_unsolicited: true,
                                     };
@@ -574,12 +633,19 @@ impl AcpSessionPump {
                             suppress_unsolicited,
                         } => {
                             let effective_suppress = suppress_unsolicited
+                                || self
+                                    .suppress_unsolicited_idle
+                                    .load(std::sync::atomic::Ordering::SeqCst)
                                 || matches!(
                                     self.mode,
                                     PumpMode::Idle {
                                         suppress_unsolicited: true
                                     }
                                 );
+                            if effective_suppress {
+                                self.suppress_unsolicited_idle
+                                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
                             self.attached_completed_msg_id = None;
                             self.mode = PumpMode::Idle {
                                 suppress_unsolicited: effective_suppress,
@@ -627,10 +693,6 @@ impl AcpSessionPump {
             PumpMode::Active(state) => {
                 let ActiveTurnPumpState {
                     assistant_msg_id,
-                    acp_session_id,
-                    bot_id,
-                    source_trust,
-                    thread,
                     cancel,
                     pending_steer_rotate,
                     ..
@@ -644,20 +706,17 @@ impl AcpSessionPump {
                     }
                     AcpEvent::SessionUpdate(update) => {
                         if !self.server.maybe_record_available_commands(
-                            bot_id.as_deref(),
+                            self.ctx.bot_id.as_deref(),
                             self.ctx.backend_kind,
                             Some(&self.ctx.cwd),
                             &update.update,
                         ) {
-                            let _ = apply_acp_session_update(
+                            let _ = self.ctx.as_idle_target().apply_session_update(
                                 &self.server,
-                                SessionUpdateTarget {
+                                UpdateDestination::ActiveTurn {
                                     msg_id_cell: assistant_msg_id,
                                     pending_steer_rotate,
                                     cancel,
-                                    thread_id: &thread.id,
-                                    acp_session_id,
-                                    backend_kind: self.ctx.backend_kind,
                                 },
                                 &update,
                             );
@@ -671,22 +730,17 @@ impl AcpSessionPump {
                                 assistant_msg_id,
                                 pending_steer_rotate,
                                 cancel,
-                                &thread.id,
+                                &self.ctx.thread.id,
                             );
                             let cur_msg_id = assistant_msg_id
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
                                 .clone();
-                            handle_acp_permission_request(
+                            self.ctx.handle_permission_request(
                                 &self.server,
-                                PermissionTarget {
-                                    acp_session_id,
-                                    thread,
+                                PermissionOrigin::ActiveTurn {
                                     msg_id: &cur_msg_id,
-                                    bot_id: bot_id.as_deref(),
-                                    source_trust: *source_trust,
                                     cancel,
-                                    is_idle_async: false,
                                 },
                                 perm_req,
                             );
@@ -700,7 +754,7 @@ impl AcpSessionPump {
                                 assistant_msg_id,
                                 pending_steer_rotate,
                                 cancel,
-                                &thread.id,
+                                &self.ctx.thread.id,
                             );
                             let cur_msg_id = assistant_msg_id
                                 .lock()
@@ -708,7 +762,7 @@ impl AcpSessionPump {
                                 .clone();
                             self.server.append_system_note_to_message(
                                 &cur_msg_id,
-                                &thread.id,
+                                &self.ctx.thread.id,
                                 &message,
                             );
                         }
@@ -780,16 +834,11 @@ impl AcpSessionPump {
                         if let Some(async_msg_id) =
                             idle_target.ensure_async_message(&self.server, None)
                         {
-                            handle_acp_permission_request(
+                            self.ctx.handle_permission_request(
                                 &self.server,
-                                PermissionTarget {
-                                    acp_session_id: &self.ctx.acp_session_id,
-                                    thread: &self.ctx.thread,
+                                PermissionOrigin::IdleAsync {
                                     msg_id: &async_msg_id,
-                                    bot_id: self.ctx.bot_id.as_deref(),
-                                    source_trust: self.ctx.source_trust,
                                     cancel: &self.session_cancel,
-                                    is_idle_async: true,
                                 },
                                 perm_req,
                             );
@@ -964,18 +1013,10 @@ impl IdleSessionTarget<'_> {
         };
 
         if let Some(ref existing_mid) = existing_async_msg {
-            let idle_msg_cell = Arc::new(Mutex::new(existing_mid.clone()));
-            let mut no_rotate = false;
-            let idle_cancel = TurnCancelToken::new();
-            match apply_acp_session_update(
+            match self.apply_session_update(
                 server,
-                SessionUpdateTarget {
-                    msg_id_cell: &idle_msg_cell,
-                    pending_steer_rotate: &mut no_rotate,
-                    cancel: &idle_cancel,
-                    thread_id: self.thread_id,
-                    acp_session_id: self.acp_session_id,
-                    backend_kind: self.backend_kind,
+                UpdateDestination::IdleAsync {
+                    msg_id: existing_mid,
                 },
                 update_params,
             ) {
@@ -1696,467 +1737,498 @@ fn maybe_rotate_active_turn_message(
     }
 }
 
-fn apply_acp_session_update(
-    server: &AppServer,
-    target: SessionUpdateTarget<'_>,
-    update_params: &AcpSessionUpdateParams,
-) -> SessionUpdateOutcome {
-    let SessionUpdateTarget {
-        msg_id_cell,
-        pending_steer_rotate,
-        cancel,
-        thread_id,
-        acp_session_id,
-        backend_kind,
-    } = target;
+impl IdleSessionTarget<'_> {
+    fn apply_session_update(
+        &self,
+        server: &AppServer,
+        mut dest: UpdateDestination<'_>,
+        update_params: &AcpSessionUpdateParams,
+    ) -> SessionUpdateOutcome {
+        let thread_id = self.thread_id;
+        let acp_session_id = self.acp_session_id;
+        let backend_kind = self.backend_kind;
 
-    if server.maybe_handle_usage_update_frame(
-        thread_id,
-        acp_session_id,
-        backend_kind,
-        update_params,
-    ) {
-        return SessionUpdateOutcome::NoOp;
+        if server.maybe_handle_usage_update_frame(
+            thread_id,
+            acp_session_id,
+            backend_kind,
+            update_params,
+        ) {
+            return SessionUpdateOutcome::NoOp;
+        }
+        let now_ms = server.now_ms();
+        let agy_folded_entry = if backend_kind == AcpBackendKind::Agy {
+            update_params
+                .update
+                .get("toolCallId")
+                .or_else(|| update_params.update.get("tool_call_id"))
+                .or_else(|| update_params.update.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|call_id| {
+                    let raw_name = update_params
+                        .update
+                        .get("title")
+                        .or_else(|| update_params.update.get("name"))
+                        .and_then(Value::as_str)?;
+                    let canon = canban_acp::canonical_agy_swarm_tool_name(raw_name)?;
+                    Some((call_id.to_owned(), canon.to_owned()))
+                })
+        } else {
+            None
+        };
+        let mut next_id = || server.next_id();
+
+        let (outcome, patch_opt, full_msg_opt, orch_res, rotated) = {
+            let mut store = server.store.lock().unwrap();
+            let (cur_msg_id, should_rotate) = match &mut dest {
+                UpdateDestination::ActiveTurn {
+                    msg_id_cell,
+                    pending_steer_rotate,
+                    cancel,
+                } => {
+                    if cancel.is_cancelled() {
+                        **pending_steer_rotate = false;
+                    }
+                    let id = msg_id_cell
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    (id, **pending_steer_rotate && !cancel.is_cancelled())
+                }
+                UpdateDestination::IdleAsync { msg_id } => ((*msg_id).to_owned(), false),
+            };
+            let folded_map = if backend_kind == AcpBackendKind::Agy {
+                let mut guard = server.acp_runtime.folded_swarm_tool_calls.lock().unwrap();
+                if let Some((ref call_id, ref canon)) = agy_folded_entry {
+                    guard
+                        .entry(cur_msg_id.clone())
+                        .or_default()
+                        .insert(call_id.clone(), canon.clone());
+                }
+                guard.get(&cur_msg_id).cloned().unwrap_or_default()
+            } else {
+                BTreeMap::new()
+            };
+            let tx_res = store.write_silent(|db| {
+                let Some(mut msg) = db.get_chat_message(&cur_msg_id)? else {
+                    return Ok((SessionUpdateOutcome::NotStreaming, None, None, None, None));
+                };
+                if msg.status != ChatMessageStatus::Streaming {
+                    return Ok((SessionUpdateOutcome::NotStreaming, None, None, None, None));
+                }
+
+                let parent_provider_sid = db
+                    .get_acp_session(acp_session_id)?
+                    .and_then(|s| s.provider_session_id);
+                let thread_swarms = db.list_swarm_groups_for_thread(thread_id)?;
+                let active_swarm_ref = thread_swarms
+                    .iter()
+                    .rev()
+                    .find(|s| s.status.is_active())
+                    .map(|s| s.provider_swarm_ref.clone());
+                let norm_ctx = canban_acp::NormalizeContext::for_backend(backend_kind)
+                    .with_folded_tool_names(folded_map.clone())
+                    .with_active_swarm_ref(active_swarm_ref)
+                    .with_parent_session_id(parent_provider_sid.clone());
+
+                let thread_runs = db.list_agent_runs(thread_id, None, None, true)?;
+                let known_keys =
+                    collect_child_run_keys(thread_runs, parent_provider_sid.as_deref());
+                let normalized = canban_acp::normalize_session_update(
+                    &norm_ctx,
+                    update_params,
+                    &known_keys,
+                    now_ms,
+                );
+                if !normalized.is_empty() {
+                    if should_rotate {
+                        // Do not rotate onto an empty assistant message when every normalized
+                        // event only updates an already-known pre-steer swarm or standalone
+                        // subagent run; keep `pending_steer_rotate` armed for actual post-steer
+                        // content or newly spawned orchestration.
+                        let targets_existing_orchestration_only =
+                            normalized.iter().all(|ev| match ev {
+                                canban_acp::AcpNormalizedEvent::SwarmUpsert {
+                                    swarm_ref, ..
+                                }
+                                | canban_acp::AcpNormalizedEvent::SwarmBoardPost {
+                                    swarm_ref,
+                                    ..
+                                } => thread_swarms
+                                    .iter()
+                                    .any(|sw| sw.provider_swarm_ref == *swarm_ref),
+                                canban_acp::AcpNormalizedEvent::AgentRunUpsert {
+                                    key,
+                                    swarm_ref,
+                                    child_session_id,
+                                    ..
+                                } => {
+                                    known_keys.contains(key)
+                                        || child_session_id
+                                            .as_deref()
+                                            .is_some_and(|cs| known_keys.contains(cs))
+                                        || swarm_ref.as_deref().is_some_and(|sr| {
+                                            thread_swarms
+                                                .iter()
+                                                .any(|sw| sw.provider_swarm_ref == sr)
+                                        })
+                                }
+                                canban_acp::AcpNormalizedEvent::AgentRunStep {
+                                    run_key, ..
+                                } => known_keys.contains(run_key),
+                            });
+                        if !targets_existing_orchestration_only {
+                            let (finalized_old, mut new_msg) =
+                                rotate_streaming_message_in_tx(db, &mut msg, now_ms, &mut next_id)?;
+                            let apply_res = super::orchestration::apply_normalized_events_in_tx(
+                                db,
+                                thread_id,
+                                &mut new_msg,
+                                Some(acp_session_id),
+                                normalized,
+                                now_ms,
+                                &mut next_id,
+                            )?;
+                            if apply_res.msg_changed {
+                                new_msg.updated_at = now_ms;
+                                db.update_chat_message(&new_msg)?;
+                            }
+                            return Ok((
+                                SessionUpdateOutcome::Applied,
+                                None,
+                                Some(new_msg.clone()),
+                                Some(apply_res),
+                                Some((finalized_old, new_msg)),
+                            ));
+                        }
+                    }
+                    let apply_res = super::orchestration::apply_normalized_events_in_tx(
+                        db,
+                        thread_id,
+                        &mut msg,
+                        Some(acp_session_id),
+                        normalized,
+                        now_ms,
+                        &mut next_id,
+                    )?;
+                    let updated_msg = if apply_res.msg_changed {
+                        msg.updated_at = now_ms;
+                        db.update_chat_message(&msg)?;
+                        Some(msg)
+                    } else {
+                        None
+                    };
+                    return Ok((
+                        SessionUpdateOutcome::Applied,
+                        None,
+                        updated_msg,
+                        Some(apply_res),
+                        None,
+                    ));
+                }
+
+                if should_rotate
+                    && !updates_existing_tool_call_on_msg(&update_params.update, &msg.parts)
+                {
+                    // Only rotate onto a fresh post-steer assistant message when the update
+                    // produces actual visible/structured parts (ignoring `usage_update` or
+                    // no-op frames so zero empty ghost message is ever created, and updating
+                    // pre-steer `ToolCall`s in-place on `msg` without splitting them).
+                    let mut probe_parts = Vec::new();
+                    if apply_session_update_to_parts_with_options(
+                        "__probe__",
+                        &mut probe_parts,
+                        &update_params.update,
+                        now_ms,
+                        false,
+                    )
+                    .is_none()
+                    {
+                        return Ok((SessionUpdateOutcome::NoOp, None, None, None, None));
+                    }
+                    let (finalized_old, mut new_msg) =
+                        rotate_streaming_message_in_tx(db, &mut msg, now_ms, &mut next_id)?;
+                    let _ = apply_session_update_to_parts_with_options(
+                        &new_msg.id,
+                        &mut new_msg.parts,
+                        &update_params.update,
+                        now_ms,
+                        false,
+                    );
+                    new_msg.updated_at = now_ms;
+                    db.update_chat_message(&new_msg)?;
+                    return Ok((
+                        SessionUpdateOutcome::Applied,
+                        None,
+                        Some(new_msg.clone()),
+                        None,
+                        Some((finalized_old, new_msg)),
+                    ));
+                }
+
+                // `normalize_session_update` above is authoritative for subagent/swarm
+                // classification (including `pi` capability gating), so disable legacy
+                // subagent heuristics on fallback.
+                if let Some(patch) = apply_session_update_to_parts_with_options(
+                    &cur_msg_id,
+                    &mut msg.parts,
+                    &update_params.update,
+                    now_ms,
+                    false,
+                ) {
+                    msg.updated_at = now_ms;
+                    db.update_chat_message(&msg)?;
+                    Ok((SessionUpdateOutcome::Applied, Some(patch), None, None, None))
+                } else {
+                    Ok((SessionUpdateOutcome::NoOp, None, None, None, None))
+                }
+            });
+            match tx_res {
+                Ok((outcome, patch_opt, full_msg_opt, orch_res, rotated)) => {
+                    if let Some((ref old_msg, ref new_msg)) = rotated
+                        && let UpdateDestination::ActiveTurn {
+                            msg_id_cell,
+                            pending_steer_rotate,
+                            ..
+                        } = &mut dest
+                    {
+                        // Commit in-memory rotation STILL HOLDING `store.lock()` so no
+                        // concurrent turn settlement, guard drop, or fallback can observe
+                        // a half-rotated state.
+                        server.acp_runtime.commit_turn_message_rotation(
+                            thread_id,
+                            msg_id_cell,
+                            &old_msg.id,
+                            &new_msg.id,
+                        );
+                        **pending_steer_rotate = false;
+                    }
+                    (outcome, patch_opt, full_msg_opt, orch_res, rotated)
+                }
+                Err(_) => (SessionUpdateOutcome::NoOp, None, None, None, None),
+            }
+        };
+
+        if let Some((ref old_msg, ref new_msg)) = rotated {
+            server.migrate_channel_reply_target_on_rotate(thread_id, old_msg, &new_msg.id);
+            // Emit the newly created `Streaming` message (with first post-steer content already
+            // populated) BEFORE the finalized superseded message so Desktop/Mobile UI streaming
+            // state and queue auto-drain never flicker across native steer rotation.
+            let is_cancelled = matches!(
+                dest,
+                UpdateDestination::ActiveTurn { cancel, .. } if cancel.is_cancelled()
+            );
+            if !is_cancelled {
+                server.emit_chat_delta(thread_id, new_msg);
+            }
+            server.emit_chat_delta(thread_id, old_msg);
+            server.emit("chat", None);
+        } else if let Some(patch) = patch_opt {
+            server.emit_chat_delta_patch(thread_id, &patch);
+        } else if let Some(msg) = full_msg_opt {
+            server.emit_chat_delta(thread_id, &msg);
+        }
+        if let Some(res) = orch_res {
+            for extra_msg in &res.extra_updated_messages {
+                if rotated.as_ref().is_none_or(|(old_m, new_m)| {
+                    extra_msg.id != old_m.id && extra_msg.id != new_m.id
+                }) {
+                    server.emit_chat_delta(thread_id, extra_msg);
+                }
+            }
+            if res.touched_swarm_id.is_some() || res.touched_run_id.is_some() {
+                let touched_swarm = res.touched_swarm_id.is_some();
+                server.emit_orchestration_delta(
+                    thread_id,
+                    res.touched_swarm_id,
+                    res.touched_run_id,
+                    res.board_head_seq,
+                );
+                server.emit("chat", None);
+                if touched_swarm {
+                    let _ = server.poll_swarm_observations(thread_id);
+                }
+            }
+        }
+        outcome
     }
-    let now_ms = server.now_ms();
-    let agy_folded_entry = if backend_kind == AcpBackendKind::Agy {
-        update_params
-            .update
-            .get("toolCallId")
-            .or_else(|| update_params.update.get("tool_call_id"))
-            .or_else(|| update_params.update.get("id"))
+}
+
+impl PumpSessionContext {
+    fn handle_permission_request(
+        &self,
+        server: &AppServer,
+        origin: PermissionOrigin<'_>,
+        perm_req: AcpPermissionRequest,
+    ) {
+        let (msg_id, cancel, is_idle_async) = match origin {
+            PermissionOrigin::ActiveTurn { msg_id, cancel } => (msg_id, cancel, false),
+            PermissionOrigin::IdleAsync { msg_id, cancel } => (msg_id, cancel, true),
+        };
+        let acp_session_id = self.acp_session_id.as_str();
+        let thread = &self.thread;
+        let bot_id = self.bot_id.as_deref();
+        let source_trust = self.source_trust;
+
+        if cancel.is_cancelled() {
+            return;
+        }
+        let now_ms = server.now_ms();
+        let action_id = format!("act-{}", server.next_id());
+        let title = perm_req
+            .params
+            .tool_call
+            .get("title")
+            .or_else(|| perm_req.params.tool_call.get("name"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .and_then(|call_id| {
-                let raw_name = update_params
-                    .update
-                    .get("title")
-                    .or_else(|| update_params.update.get("name"))
-                    .and_then(Value::as_str)?;
-                let canon = canban_acp::canonical_agy_swarm_tool_name(raw_name)?;
-                Some((call_id.to_owned(), canon.to_owned()))
+            .map(str::to_owned)
+            .unwrap_or_else(|| "Permission required".to_owned());
+        let body = extract_permission_body(&perm_req.params.tool_call, &title);
+
+        let options_card: Vec<ActionCardOption> = perm_req
+            .params
+            .options
+            .iter()
+            .map(|o| {
+                let style = match o.kind.as_str() {
+                    "allow_once" => "primary",
+                    "allow_always" => "secondary",
+                    "reject_once" | "reject_always" => "danger",
+                    _ => "secondary",
+                };
+                ActionCardOption {
+                    id: o.option_id.clone(),
+                    label: o.name.clone(),
+                    style: Some(style.to_owned()),
+                }
             })
-    } else {
-        None
-    };
-    let mut next_id = || server.next_id();
+            .collect();
 
-    let (outcome, patch_opt, full_msg_opt, orch_res, rotated) = {
-        let mut store = server.store.lock().unwrap();
-        if cancel.is_cancelled() {
-            *pending_steer_rotate = false;
-        }
-        let cur_msg_id = msg_id_cell
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let folded_map = if backend_kind == AcpBackendKind::Agy {
-            let mut guard = server.acp_runtime.folded_swarm_tool_calls.lock().unwrap();
-            if let Some((ref call_id, ref canon)) = agy_folded_entry {
-                guard
-                    .entry(cur_msg_id.clone())
-                    .or_default()
-                    .insert(call_id.clone(), canon.clone());
-            }
-            guard.get(&cur_msg_id).cloned().unwrap_or_default()
-        } else {
-            BTreeMap::new()
+        let resource_ref = match &thread.owner {
+            canban_bots::ThreadOwner::Bot { .. } => None,
+            canban_bots::ThreadOwner::Resource(r) => Some(r.clone()),
         };
-        let should_rotate = *pending_steer_rotate && !cancel.is_cancelled();
-        let tx_res = store.write_silent(|db| {
-            let Some(mut msg) = db.get_chat_message(&cur_msg_id)? else {
-                return Ok((SessionUpdateOutcome::NotStreaming, None, None, None, None));
-            };
-            if msg.status != ChatMessageStatus::Streaming {
-                return Ok((SessionUpdateOutcome::NotStreaming, None, None, None, None));
-            }
 
-            let parent_provider_sid = db
-                .get_acp_session(acp_session_id)?
-                .and_then(|s| s.provider_session_id);
-            let thread_swarms = db.list_swarm_groups_for_thread(thread_id)?;
-            let active_swarm_ref = thread_swarms
-                .iter()
-                .rev()
-                .find(|s| s.status.is_active())
-                .map(|s| s.provider_swarm_ref.clone());
-            let norm_ctx = canban_acp::NormalizeContext::for_backend(backend_kind)
-                .with_folded_tool_names(folded_map.clone())
-                .with_active_swarm_ref(active_swarm_ref)
-                .with_parent_session_id(parent_provider_sid.clone());
-
-            let thread_runs = db.list_agent_runs(thread_id, None, None, true)?;
-            let known_keys = collect_child_run_keys(thread_runs, parent_provider_sid.as_deref());
-            let normalized =
-                canban_acp::normalize_session_update(&norm_ctx, update_params, &known_keys, now_ms);
-            if !normalized.is_empty() {
-                if should_rotate {
-                    // Do not rotate onto an empty assistant message when every normalized
-                    // event only updates an already-known pre-steer swarm or standalone
-                    // subagent run; keep `pending_steer_rotate` armed for actual post-steer
-                    // content or newly spawned orchestration.
-                    let targets_existing_orchestration_only =
-                        normalized.iter().all(|ev| match ev {
-                            canban_acp::AcpNormalizedEvent::SwarmUpsert { swarm_ref, .. }
-                            | canban_acp::AcpNormalizedEvent::SwarmBoardPost {
-                                swarm_ref, ..
-                            } => thread_swarms
-                                .iter()
-                                .any(|sw| sw.provider_swarm_ref == *swarm_ref),
-                            canban_acp::AcpNormalizedEvent::AgentRunUpsert {
-                                key,
-                                swarm_ref,
-                                child_session_id,
-                                ..
-                            } => {
-                                known_keys.contains(key)
-                                    || child_session_id
-                                        .as_deref()
-                                        .is_some_and(|cs| known_keys.contains(cs))
-                                    || swarm_ref.as_deref().is_some_and(|sr| {
-                                        thread_swarms.iter().any(|sw| sw.provider_swarm_ref == sr)
-                                    })
-                            }
-                            canban_acp::AcpNormalizedEvent::AgentRunStep { run_key, .. } => {
-                                known_keys.contains(run_key)
-                            }
-                        });
-                    if !targets_existing_orchestration_only {
-                        let (finalized_old, mut new_msg) =
-                            rotate_streaming_message_in_tx(db, &mut msg, now_ms, &mut next_id)?;
-                        let apply_res = super::orchestration::apply_normalized_events_in_tx(
-                            db,
-                            thread_id,
-                            &mut new_msg,
-                            Some(acp_session_id),
-                            normalized,
-                            now_ms,
-                            &mut next_id,
-                        )?;
-                        if apply_res.msg_changed {
-                            new_msg.updated_at = now_ms;
-                            db.update_chat_message(&new_msg)?;
-                        }
-                        return Ok((
-                            SessionUpdateOutcome::Applied,
-                            None,
-                            Some(new_msg.clone()),
-                            Some(apply_res),
-                            Some((finalized_old, new_msg)),
-                        ));
-                    }
-                }
-                let apply_res = super::orchestration::apply_normalized_events_in_tx(
-                    db,
-                    thread_id,
-                    &mut msg,
-                    Some(acp_session_id),
-                    normalized,
-                    now_ms,
-                    &mut next_id,
-                )?;
-                let updated_msg = if apply_res.msg_changed {
-                    msg.updated_at = now_ms;
-                    db.update_chat_message(&msg)?;
-                    Some(msg)
-                } else {
-                    None
-                };
-                return Ok((
-                    SessionUpdateOutcome::Applied,
-                    None,
-                    updated_msg,
-                    Some(apply_res),
-                    None,
-                ));
-            }
-
-            if should_rotate
-                && !updates_existing_tool_call_on_msg(&update_params.update, &msg.parts)
-            {
-                // Only rotate onto a fresh post-steer assistant message when the update
-                // produces actual visible/structured parts (ignoring `usage_update` or
-                // no-op frames so zero empty ghost message is ever created, and updating
-                // pre-steer `ToolCall`s in-place on `msg` without splitting them).
-                let mut probe_parts = Vec::new();
-                if apply_session_update_to_parts_with_options(
-                    "__probe__",
-                    &mut probe_parts,
-                    &update_params.update,
-                    now_ms,
-                    false,
-                )
-                .is_none()
-                {
-                    return Ok((SessionUpdateOutcome::NoOp, None, None, None, None));
-                }
-                let (finalized_old, mut new_msg) =
-                    rotate_streaming_message_in_tx(db, &mut msg, now_ms, &mut next_id)?;
-                let _ = apply_session_update_to_parts_with_options(
-                    &new_msg.id,
-                    &mut new_msg.parts,
-                    &update_params.update,
-                    now_ms,
-                    false,
-                );
-                new_msg.updated_at = now_ms;
-                db.update_chat_message(&new_msg)?;
-                return Ok((
-                    SessionUpdateOutcome::Applied,
-                    None,
-                    Some(new_msg.clone()),
-                    None,
-                    Some((finalized_old, new_msg)),
-                ));
-            }
-
-            // `normalize_session_update` above is authoritative for subagent/swarm
-            // classification (including `pi` capability gating), so disable legacy
-            // subagent heuristics on fallback.
-            if let Some(patch) = apply_session_update_to_parts_with_options(
-                &cur_msg_id,
-                &mut msg.parts,
-                &update_params.update,
-                now_ms,
-                false,
-            ) {
-                msg.updated_at = now_ms;
-                db.update_chat_message(&msg)?;
-                Ok((SessionUpdateOutcome::Applied, Some(patch), None, None, None))
-            } else {
-                Ok((SessionUpdateOutcome::NoOp, None, None, None, None))
-            }
+        let payload = json!({
+            "acp_request_id": perm_req.id,
+            "session_id": perm_req.params.session_id,
+            "tool_call": perm_req.params.tool_call,
+            "options": perm_req.params.options,
         });
-        match tx_res {
-            Ok((outcome, patch_opt, full_msg_opt, orch_res, rotated)) => {
-                if let Some((ref old_msg, ref new_msg)) = rotated {
-                    // Commit in-memory rotation STILL HOLDING `store.lock()` so no
-                    // concurrent turn settlement, guard drop, or fallback can observe
-                    // a half-rotated state.
-                    server.acp_runtime.commit_turn_message_rotation(
-                        thread_id,
-                        msg_id_cell,
-                        &old_msg.id,
-                        &new_msg.id,
-                    );
-                    *pending_steer_rotate = false;
-                }
-                (outcome, patch_opt, full_msg_opt, orch_res, rotated)
-            }
-            Err(_) => (SessionUpdateOutcome::NoOp, None, None, None, None),
-        }
-    };
 
-    if let Some((ref old_msg, ref new_msg)) = rotated {
-        server.migrate_channel_reply_target_on_rotate(thread_id, old_msg, &new_msg.id);
-        // Emit the newly created `Streaming` message (with first post-steer content already
-        // populated) BEFORE the finalized superseded message so Desktop/Mobile UI streaming
-        // state and queue auto-drain never flicker across native steer rotation.
-        if !cancel.is_cancelled() {
-            server.emit_chat_delta(thread_id, new_msg);
-        }
-        server.emit_chat_delta(thread_id, old_msg);
-        server.emit("chat", None);
-    } else if let Some(patch) = patch_opt {
-        server.emit_chat_delta_patch(thread_id, &patch);
-    } else if let Some(msg) = full_msg_opt {
-        server.emit_chat_delta(thread_id, &msg);
-    }
-    if let Some(res) = orch_res {
-        for extra_msg in &res.extra_updated_messages {
-            if rotated
-                .as_ref()
-                .is_none_or(|(old_m, new_m)| extra_msg.id != old_m.id && extra_msg.id != new_m.id)
-            {
-                server.emit_chat_delta(thread_id, extra_msg);
-            }
-        }
-        if res.touched_swarm_id.is_some() || res.touched_run_id.is_some() {
-            let touched_swarm = res.touched_swarm_id.is_some();
-            server.emit_orchestration_delta(
-                thread_id,
-                res.touched_swarm_id,
-                res.touched_run_id,
-                res.board_head_seq,
-            );
-            server.emit("chat", None);
-            if touched_swarm {
-                let _ = server.poll_swarm_observations(thread_id);
-            }
-        }
-    }
-    outcome
-}
+        let pending = PendingAction {
+            id: action_id.clone(),
+            host_id: "local".to_owned(),
+            kind: "permission".to_owned(),
+            status: PendingActionStatus::Open,
+            thread_id: thread.id.clone(),
+            message_id: Some(msg_id.to_owned()),
+            bot_id: bot_id.map(str::to_owned),
+            scope_id: thread.scope_id.clone(),
+            resource_ref: resource_ref.clone(),
+            acp_session_id: Some(acp_session_id.to_owned()),
+            source_trust,
+            title: title.clone(),
+            payload: payload.clone(),
+            expires_at: None,
+            created_at: now_ms,
+            resolved_at: None,
+            resolved_by: None,
+            resolution_request_key: None,
+            resolution: None,
+            host_offline: false,
+        };
 
-fn handle_acp_permission_request(
-    server: &AppServer,
-    target: PermissionTarget<'_>,
-    perm_req: AcpPermissionRequest,
-) {
-    let PermissionTarget {
-        acp_session_id,
-        thread,
-        msg_id,
-        bot_id,
-        source_trust,
-        cancel,
-        is_idle_async,
-    } = target;
-
-    if cancel.is_cancelled() {
-        return;
-    }
-    let now_ms = server.now_ms();
-    let action_id = format!("act-{}", server.next_id());
-    let title = perm_req
-        .params
-        .tool_call
-        .get("title")
-        .or_else(|| perm_req.params.tool_call.get("name"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| "Permission required".to_owned());
-    let body = extract_permission_body(&perm_req.params.tool_call, &title);
-
-    let options_card: Vec<ActionCardOption> = perm_req
-        .params
-        .options
-        .iter()
-        .map(|o| {
-            let style = match o.kind.as_str() {
-                "allow_once" => "primary",
-                "allow_always" => "secondary",
-                "reject_once" | "reject_always" => "danger",
-                _ => "secondary",
-            };
-            ActionCardOption {
-                id: o.option_id.clone(),
-                label: o.name.clone(),
-                style: Some(style.to_owned()),
-            }
-        })
-        .collect();
-
-    let resource_ref = match &thread.owner {
-        canban_bots::ThreadOwner::Bot { .. } => None,
-        canban_bots::ThreadOwner::Resource(r) => Some(r.clone()),
-    };
-
-    let payload = json!({
-        "acp_request_id": perm_req.id,
-        "session_id": perm_req.params.session_id,
-        "tool_call": perm_req.params.tool_call,
-        "options": perm_req.params.options,
-    });
-
-    let pending = PendingAction {
-        id: action_id.clone(),
-        host_id: "local".to_owned(),
-        kind: "permission".to_owned(),
-        status: PendingActionStatus::Open,
-        thread_id: thread.id.clone(),
-        message_id: Some(msg_id.to_owned()),
-        bot_id: bot_id.map(str::to_owned),
-        scope_id: thread.scope_id.clone(),
-        resource_ref: resource_ref.clone(),
-        acp_session_id: Some(acp_session_id.to_owned()),
-        source_trust,
-        title: title.clone(),
-        payload: payload.clone(),
-        expires_at: None,
-        created_at: now_ms,
-        resolved_at: None,
-        resolved_by: None,
-        resolution_request_key: None,
-        resolution: None,
-        host_offline: false,
-    };
-
-    // Persist PendingAction BEFORE pausing/registering the responder so crash recovery
-    // always observes durable state.
-    let perm_correlation = canban_acp::extract_permission_parent_correlation(&perm_req.params);
-    let (updated_msg, correlated_run_delta) = {
-        let mut store = server.store.lock().unwrap();
-        store
-            .write_topic("chat", |db| {
-                if cancel.is_cancelled() {
-                    return Ok((None, None));
-                }
-                let Some(mut msg) = db.get_chat_message(msg_id)? else {
-                    return Ok((None, None));
-                };
-                if msg.status != ChatMessageStatus::Streaming {
-                    return Ok((None, None));
-                }
-                if let Some(mut sess) = db.get_acp_session(acp_session_id)? {
-                    if is_idle_async && sess.state == AcpSessionState::Starting {
+        // Persist PendingAction BEFORE pausing/registering the responder so crash recovery
+        // always observes durable state.
+        let perm_correlation = canban_acp::extract_permission_parent_correlation(&perm_req.params);
+        let (updated_msg, correlated_run_delta) = {
+            let mut store = server.store.lock().unwrap();
+            store
+                .write_topic("chat", |db| {
+                    if cancel.is_cancelled() {
                         return Ok((None, None));
                     }
-                    sess.state = AcpSessionState::WaitingPermission;
-                    sess.updated_at = now_ms;
-                    db.save_acp_session(&sess)?;
-                }
-                db.save_pending_action(&pending)?;
-                msg.parts.push(ChatContentPart::ActionCard(ActionCard {
-                    action_id: action_id.clone(),
-                    kind: "permission".to_owned(),
-                    title,
-                    body,
-                    status: "open".to_owned(),
-                    options: options_card,
-                    resource_ref,
-                    payload,
-                }));
-                let correlated = if let Some(ref corr) = perm_correlation {
-                    super::orchestration::correlate_permission_to_agent_run_in_tx(
-                        db, &thread.id, &mut msg, corr, &action_id, now_ms,
-                    )?
-                } else {
-                    None
-                };
-                msg.updated_at = now_ms;
-                db.update_chat_message(&msg)?;
-                Ok((Some(msg), correlated))
-            })
-            .unwrap_or((None, None))
-    };
+                    let Some(mut msg) = db.get_chat_message(msg_id)? else {
+                        return Ok((None, None));
+                    };
+                    if msg.status != ChatMessageStatus::Streaming {
+                        return Ok((None, None));
+                    }
+                    if let Some(mut sess) = db.get_acp_session(acp_session_id)? {
+                        if is_idle_async && sess.state == AcpSessionState::Starting {
+                            return Ok((None, None));
+                        }
+                        sess.state = AcpSessionState::WaitingPermission;
+                        sess.updated_at = now_ms;
+                        db.save_acp_session(&sess)?;
+                    }
+                    db.save_pending_action(&pending)?;
+                    msg.parts.push(ChatContentPart::ActionCard(ActionCard {
+                        action_id: action_id.clone(),
+                        kind: "permission".to_owned(),
+                        title,
+                        body,
+                        status: "open".to_owned(),
+                        options: options_card,
+                        resource_ref,
+                        payload,
+                    }));
+                    let correlated = if let Some(ref corr) = perm_correlation {
+                        super::orchestration::correlate_permission_to_agent_run_in_tx(
+                            db, &thread.id, &mut msg, corr, &action_id, now_ms,
+                        )?
+                    } else {
+                        None
+                    };
+                    msg.updated_at = now_ms;
+                    db.update_chat_message(&msg)?;
+                    Ok((Some(msg), correlated))
+                })
+                .unwrap_or((None, None))
+        };
 
-    let Some(msg) = updated_msg else {
-        if is_idle_async {
-            server.cancel_permission_responders(vec![Arc::new(perm_req.responder)]);
+        let Some(msg) = updated_msg else {
+            if is_idle_async {
+                server.cancel_permission_responders(vec![Arc::new(perm_req.responder)]);
+            }
+            return;
+        };
+
+        server
+            .acp_runtime
+            .pending_permissions
+            .lock()
+            .unwrap()
+            .insert(
+                action_id,
+                Arc::new(PendingPermissionEntry {
+                    acp_session_id: acp_session_id.to_owned(),
+                    thread_id: thread.id.clone(),
+                    message_id: msg_id.to_owned(),
+                    responder: Arc::new(perm_req.responder),
+                    options: perm_req.params.options,
+                }),
+            );
+
+        server.emit_chat_delta(&thread.id, &msg);
+        if let Some((swarm_id, run_id)) = correlated_run_delta {
+            server.emit_orchestration_delta(&thread.id, swarm_id, Some(run_id), None);
         }
-        return;
-    };
-
-    server
-        .acp_runtime
-        .pending_permissions
-        .lock()
-        .unwrap()
-        .insert(
-            action_id,
-            Arc::new(PendingPermissionEntry {
-                acp_session_id: acp_session_id.to_owned(),
-                thread_id: thread.id.clone(),
-                message_id: msg_id.to_owned(),
-                responder: Arc::new(perm_req.responder),
-                options: perm_req.params.options,
-            }),
-        );
-
-    server.emit_chat_delta(&thread.id, &msg);
-    if let Some((swarm_id, run_id)) = correlated_run_delta {
-        server.emit_orchestration_delta(&thread.id, swarm_id, Some(run_id), None);
+        server.dispatch_web_push(WebPushMessage {
+            title: "Action required".to_owned(),
+            body: pending.title.clone(),
+            url: crate::web_push::build_deep_link(&[
+                ("thread", &thread.id),
+                ("action", &pending.id),
+            ]),
+            tag: Some(format!("action:{}", pending.id)),
+        });
     }
-    server.dispatch_web_push(WebPushMessage {
-        title: "Action required".to_owned(),
-        body: pending.title.clone(),
-        url: crate::web_push::build_deep_link(&[("thread", &thread.id), ("action", &pending.id)]),
-        tag: Some(format!("action:{}", pending.id)),
-    });
 }
 
 impl AppServer {
@@ -2607,7 +2679,7 @@ impl AppServer {
         Ok(settled)
     }
 
-    pub(crate) fn append_system_note_to_message(&self, msg_id: &str, thread_id: &str, note: &str) {
+    fn append_system_note_to_message(&self, msg_id: &str, thread_id: &str, note: &str) {
         let now_ms = self.now_ms();
         let updated = {
             let mut store = self.store.lock().unwrap();

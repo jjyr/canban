@@ -4769,7 +4769,6 @@ impl AppServer {
                         return Ok(());
                     }
                     if let Some(existing) = live.get_mut(&thread.id) {
-                        existing.pump.suppress_unsolicited_idle(false);
                         existing.active_model = desired_model.clone();
                         existing.active_mode = desired_mode.clone();
                         existing.active_reasoning_effort = desired_effort.clone();
@@ -5187,14 +5186,8 @@ impl AppServer {
                     source_trust: req.source_trust,
                 },
                 Arc::clone(&sess),
-                TurnAttachSpec {
-                    assistant_msg_id: Arc::clone(&active_msg_id_cell),
-                    acp_session_id: acp_session_id.clone(),
-                    bot_id: turn_bot_id.clone(),
-                    source_trust: req.source_trust,
-                    thread: thread.clone(),
-                    cancel: cancel.clone(),
-                },
+                Arc::clone(&active_msg_id_cell),
+                cancel.clone(),
             );
             let displaced = {
                 let mut live_map = self.acp_runtime.live_sessions.lock().unwrap();
