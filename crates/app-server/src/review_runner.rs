@@ -441,6 +441,29 @@ impl ReadOnlyPermissionGuard {
         }
 
         if ALLOWLISTED_SIMPLE_READ_CMDS.contains(&prog) {
+            if prog == "fd" {
+                const BLOCKED_FD_FLAGS: &[&str] = &["-x", "--exec", "-X", "--exec-batch"];
+                for arg in &tokens[1..] {
+                    if BLOCKED_FD_FLAGS
+                        .iter()
+                        .any(|bad| arg == bad || arg.starts_with(&format!("{bad}=")))
+                    {
+                        return PermissionGuardDecision::Deny {
+                            reason: format!("blocked fd exec flag '{arg}' in read-only review"),
+                        };
+                    }
+                }
+            } else if prog == "rg" {
+                for arg in &tokens[1..] {
+                    if arg == "--pre" || arg.starts_with("--pre=") {
+                        return PermissionGuardDecision::Deny {
+                            reason: format!(
+                                "blocked rg preprocessor flag '{arg}' in read-only review"
+                            ),
+                        };
+                    }
+                }
+            }
             return PermissionGuardDecision::Allow;
         }
 

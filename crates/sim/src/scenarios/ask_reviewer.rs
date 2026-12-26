@@ -80,6 +80,10 @@ fn run_scenario(world: &mut SimWorld, seed: u64) -> Result<()> {
         "rm -f src/lib.rs",
         "echo $(whoami)",
         "sed -i 's/a/b/' file.rs",
+        "fd -x rm {}",
+        "fd --exec-batch=sh .",
+        "rg --pre sh foo",
+        "rg --pre=sh foo",
     ] {
         let dec = ReadOnlyPermissionGuard::evaluate_shell_command(denied_cmd);
         ensure!(
