@@ -86,6 +86,6 @@ pub use disclosure_drawer::{DisclosureDrawer, DisclosureState, disclosure_drawer
 pub use empty_state::{EmptyState, empty_state};
 pub use hairline_table::{HairlineTable, hairline_table};
 pub use inline_confirm::inline_confirm;
-pub use kpi_strip::{KpiItem, kpi_strip};
+pub use kpi_strip::{KpiItem, kpi_grid_2x2, kpi_strip};
 pub use split_action_button::{SplitActionButton, split_action_button};
 pub use toolbar_strip::{ToolbarStrip, toolbar_strip};

@@ -130,7 +130,10 @@ struct WorkflowPanelModel {
     active_batch: Option<(canban_types::MergeBatch, usize, usize, String)>,
 }
 
-pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl IntoElement {
+pub(super) fn render(
+    ui: Ui,
+    disclosure: DisclosureState<super::TaskDisclosureKey>,
+) -> impl IntoElement {
     let rework_open = signal(false);
     let rework_text = signal(String::new());
     let breaker_menu_open = signal(false);
@@ -607,43 +610,22 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                             let is_script_click = matches!(step, WorkflowStep::Script { .. });
                             stepper = stepper.child(
                                 press_target()
-                                    .rounded(px(4.))
+                                    .rounded(px(RADIUS_SM))
                                     .hover(|s| s.bg(SELECTED))
                                     .on_press(move || {
                                         if is_script_click {
-                                            let already = matches!(
-                                                disclosure.get_untracked(),
-                                                super::TaskDisclosure::ProofScript(ref s)
-                                                    if s == &click_step_id
+                                            disclosure.toggle(
+                                                super::TaskDisclosureKey::ProofScript(
+                                                    click_step_id.clone(),
+                                                ),
                                             );
-                                            if already {
-                                                disclosure.set(super::TaskDisclosure::None);
-                                            } else {
-                                                disclosure.set(
-                                                    super::TaskDisclosure::ProofScript(
-                                                        click_step_id.clone(),
-                                                    ),
-                                                );
-                                            }
                                         } else {
-                                            let already = matches!(
-                                                disclosure.get_untracked(),
-                                                super::TaskDisclosure::WorkflowStep {
-                                                    ref run_id,
-                                                    ref step_id,
-                                                } if run_id == &click_run_id
-                                                    && step_id == &click_step_id
+                                            disclosure.toggle(
+                                                super::TaskDisclosureKey::WorkflowStep {
+                                                    run_id: click_run_id.clone(),
+                                                    step_id: click_step_id.clone(),
+                                                },
                                             );
-                                            if already {
-                                                disclosure.set(super::TaskDisclosure::None);
-                                            } else {
-                                                disclosure.set(
-                                                    super::TaskDisclosure::WorkflowStep {
-                                                        run_id: click_run_id.clone(),
-                                                        step_id: click_step_id.clone(),
-                                                    },
-                                                );
-                                            }
                                         }
                                     })
                                     .child(chip_el),
@@ -1097,7 +1079,7 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                             let cid_open = card_id.clone();
                             title_row = title_row.child(
                                 press_target()
-                                    .rounded(px(4.))
+                                    .rounded(px(RADIUS_SM))
                                     .px_1()
                                     .hover(|s| s.bg(SELECTED))
                                     .on_press(move || {
@@ -1212,10 +1194,10 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                     let drawer_card_id = card_id.clone();
                     let drawer_card_delivery_none = card_delivery_none;
                     body = body.child(dynamic(move || {
-                        let super::TaskDisclosure::WorkflowStep {
+                        let Some(super::TaskDisclosureKey::WorkflowStep {
                             run_id: open_rid,
                             step_id: open_sid,
-                        } = disclosure.get()
+                        }) = disclosure.active()
                         else {
                             return view().into_element();
                         };
@@ -1240,107 +1222,78 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                             "failed" | "blocked" | "waiting_approval" | "stale" | "cancelled"
                         ) && !(matches!(step_def, WorkflowStep::Deliver { .. })
                             && !drawer_card_delivery_none);
+                        let needs_confirm = matches!(
+                            step_def,
+                            WorkflowStep::Notify { .. }
+                                | WorkflowStep::BotPost { .. }
+                                | WorkflowStep::BotAsk { .. }
+                        );
+                        let confirming = can_replay
+                            && replay_confirm_step
+                                .get()
+                                .is_some_and(|(r, s)| r == drawer_run.id && s == open_sid);
 
-                        let mut header = view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        text(step_title)
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(TEXT),
-                                    )
-                                    .children((!dur_str.is_empty()).then(|| {
-                                        text(dur_str)
-                                            .text_size(px(11.5))
-                                            .font_family(MONO_FONT)
-                                            .text_color(MUTED)
-                                    })),
+                        let mut drawer = disclosure_drawer(step_title.clone()).on_close(move |_| {
+                            replay_confirm_step.set(None);
+                            disclosure.close();
+                        });
+                        if !dur_str.is_empty() {
+                            drawer = drawer.header_meta(
+                                text(dur_str)
+                                    .text_size(px(11.5))
+                                    .font_family(MONO_FONT)
+                                    .text_color(MUTED),
                             );
-                        let mut right_btns = view().flex_row().items_center().gap_1();
-                        if can_replay {
+                        }
+                        if can_replay && !confirming {
                             let r_rid = drawer_run.id.clone();
                             let r_sid = open_sid.clone();
-                            let needs_confirm = matches!(
-                                step_def,
-                                WorkflowStep::Notify { .. }
-                                    | WorkflowStep::BotPost { .. }
-                                    | WorkflowStep::BotAsk { .. }
-                            );
-                            let confirming = replay_confirm_step
-                                .get()
-                                .is_some_and(|(r, s)| r == r_rid && s == r_sid);
-                            if confirming {
-                                let c_rid = r_rid.clone();
-                                let c_sid = r_sid.clone();
-                                right_btns = right_btns
-                                    .child(compact_action(
-                                        "Confirm replay",
-                                        Variant::Primary,
-                                        move |_| {
-                                            replay_confirm_step.set(None);
-                                            if let Some(card) = ui.current_card() {
-                                                dispatch(
-                                                    ui,
-                                                    "workflow.replay",
-                                                    json!({
-                                                        "run_id": c_rid,
-                                                        "step_id": c_sid,
-                                                        "revision": card.revision,
-                                                        "confirm_side_effects": true,
-                                                    }),
-                                                );
-                                            }
-                                        },
-                                    ))
-                                    .child(compact_action(
-                                        "Cancel",
-                                        Variant::Quiet,
-                                        move |_| replay_confirm_step.set(None),
-                                    ));
-                            } else {
-                                right_btns = right_btns.child(compact_action(
-                                    "Replay",
-                                    Variant::Quiet,
-                                    move |_| {
-                                        if needs_confirm {
-                                            replay_confirm_step
-                                                .set(Some((r_rid.clone(), r_sid.clone())));
-                                        } else if let Some(card) = ui.current_card() {
-                                            dispatch(
-                                                ui,
-                                                "workflow.replay",
-                                                json!({
-                                                    "run_id": r_rid,
-                                                    "step_id": r_sid,
-                                                    "revision": card.revision,
-                                                }),
-                                            );
-                                        }
-                                    },
-                                ));
-                            }
+                            drawer = drawer.action(compact_action(
+                                "Replay",
+                                Variant::Quiet,
+                                move |_| {
+                                    if needs_confirm {
+                                        replay_confirm_step
+                                            .set(Some((r_rid.clone(), r_sid.clone())));
+                                    } else if let Some(card) = ui.current_card() {
+                                        dispatch(
+                                            ui,
+                                            "workflow.replay",
+                                            json!({
+                                                "run_id": r_rid,
+                                                "step_id": r_sid,
+                                                "revision": card.revision,
+                                            }),
+                                        );
+                                    }
+                                },
+                            ));
                         }
-                        right_btns = right_btns.child(chrome_button(
-                            Icon::Close,
-                            "Close",
-                            move |_| disclosure.set(super::TaskDisclosure::None),
-                        ));
-                        header = header.child(right_btns);
-
-                        let mut drawer = view()
-                            .pt_2()
-                            .gap_1()
-                            .border_t_1()
-                            .border_color(BORDER)
-                            .child(header);
+                        if confirming {
+                            let c_rid = drawer_run.id.clone();
+                            let c_sid = open_sid.clone();
+                            drawer = drawer.child(inline_confirm(
+                                format!("Replay {step_title}?"),
+                                "Confirm replay",
+                                Tone::Attention,
+                                move |_| {
+                                    replay_confirm_step.set(None);
+                                    if let Some(card) = ui.current_card() {
+                                        dispatch(
+                                            ui,
+                                            "workflow.replay",
+                                            json!({
+                                                "run_id": c_rid,
+                                                "step_id": c_sid,
+                                                "revision": card.revision,
+                                                "confirm_side_effects": true,
+                                            }),
+                                        );
+                                    }
+                                },
+                                move |_| replay_confirm_step.set(None),
+                            ));
+                        }
 
                         // Condition branch decision row.
                         if let Some(bd) = last_hist.and_then(|h| h.get("branch_decision"))

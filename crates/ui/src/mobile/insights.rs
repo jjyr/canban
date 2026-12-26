@@ -33,7 +33,7 @@ fn seg_button(label_txt: &'static str, active: bool, on_click: impl Fn() + 'stat
         .flex_1()
         .min_h(px(36.))
         .px_2()
-        .rounded(px(7.))
+        .rounded(px(RADIUS_MD))
         .bg(if active {
             SURFACE.resolve()
         } else {
@@ -58,47 +58,6 @@ fn seg_button(label_txt: &'static str, active: bool, on_click: impl Fn() + 'stat
         .into_element()
 }
 
-fn kpi_cell(
-    title: &'static str,
-    val: String,
-    val_color: ThemeColor,
-    secondary: Option<(String, ThemeColor)>,
-    left_divider: bool,
-) -> View {
-    let mut val_row = view().flex_row().items_baseline().gap_1p5().child(
-        text(val)
-            .tabular_nums()
-            .text_size(px(16.))
-            .font_weight(FontWeight::BOLD)
-            .text_color(val_color),
-    );
-    if let Some((sec_txt, sec_col)) = secondary {
-        val_row = val_row.child(
-            text(sec_txt)
-                .tabular_nums()
-                .text_size(px(11.5))
-                .text_color(sec_col),
-        );
-    }
-    let mut cell = view()
-        .flex_1()
-        .min_w(px(0.))
-        .py_2p5()
-        .px_3()
-        .gap_1()
-        .child(
-            text(title)
-                .text_size(px(11.))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(MUTED),
-        )
-        .child(val_row);
-    if left_divider {
-        cell = cell.border_l_1().border_color(BORDER_SUBTLE);
-    }
-    cell
-}
-
 fn render_kpi_strip(dash: &Dashboard) -> View {
     let t = &dash.time_totals;
     let lev = compute_leverage(t.agent_total_ms, t.dwell_total_ms);
@@ -109,80 +68,65 @@ fn render_kpi_strip(dash: &Dashboard) -> View {
         t.prev_dwell_total_ms,
         dash.baseline_known,
     );
-    let lev_sec = lev_delta.filter(|d| d.abs() >= 0.05).map(|d| {
-        (
-            format_leverage_delta(d),
-            if d > 0.0 { SUCCESS } else { ATTENTION },
-        )
-    });
+    let mut lev_item = KpiItem::new("Leverage", format_leverage(lev));
+    if let Some(d) = lev_delta.filter(|d| d.abs() >= 0.05) {
+        lev_item = lev_item
+            .detail(format_leverage_delta(d))
+            .detail_tone(if d > 0.0 {
+                Tone::Success
+            } else {
+                Tone::Attention
+            });
+    }
 
     let eff = &dash.task_effort;
-    let fp_val = eff
-        .first_pass_rate_pct()
-        .map(|p| format!("{p}%"))
-        .unwrap_or_else(|| "—".into());
-    let fp_col = match eff.first_pass_rate_pct() {
-        Some(p) if p >= 80 => SUCCESS,
-        Some(_) => ATTENTION,
-        None => MUTED,
+    let mut fp_item = KpiItem::new(
+        "First-Pass",
+        eff.first_pass_rate_pct()
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "—".into()),
+    );
+    fp_item = match eff.first_pass_rate_pct() {
+        Some(p) if p >= 80 => fp_item.tone(Tone::Success),
+        Some(_) => fp_item.tone(Tone::Attention),
+        None => fp_item.muted_value(),
     };
-    let fp_sec =
-        (eff.resolved > 0).then(|| (format!("{}/{}", eff.first_pass, eff.resolved), MUTED));
+    if eff.resolved > 0 {
+        fp_item = fp_item.detail(format!("{}/{}", eff.first_pass, eff.resolved));
+    }
 
     let tu = &dash.token_usage;
-    let cache_val = tu
-        .totals
-        .usage()
-        .cache_hit_ratio()
-        .map(|r| format!("{:.1}%", r * 100.0))
-        .unwrap_or_else(|| "—".into());
-    let cache_col = if tu.totals.usage().cache_hit_ratio().is_some() {
-        ACCENT
+    let cache_ratio = tu.totals.usage().cache_hit_ratio();
+    let mut cache_item = KpiItem::new(
+        "Cache Hit",
+        cache_ratio
+            .map(|r| format!("{:.1}%", r * 100.0))
+            .unwrap_or_else(|| "—".into()),
+    );
+    cache_item = if cache_ratio.is_some() {
+        cache_item.tone(Tone::Info)
     } else {
-        MUTED
+        cache_item.muted_value()
     };
 
     let ctx = &tu.context_totals;
-    let ctx_val = ctx
-        .near_limit_ratio()
-        .map(|r| format!("{:.0}%", r * 100.0))
-        .unwrap_or_else(|| "—".into());
-    let ctx_col = match ctx.near_limit_ratio() {
-        Some(r) if r >= 0.40 => DANGER,
-        Some(r) if r >= 0.20 => ATTENTION,
-        Some(_) => TEXT,
-        None => MUTED,
+    let mut ctx_item = KpiItem::new(
+        "Context ≥80%",
+        ctx.near_limit_ratio()
+            .map(|r| format!("{:.0}%", r * 100.0))
+            .unwrap_or_else(|| "—".into()),
+    );
+    ctx_item = match ctx.near_limit_ratio() {
+        Some(r) if r >= 0.40 => ctx_item.tone(Tone::Danger),
+        Some(r) if r >= 0.20 => ctx_item.tone(Tone::Attention),
+        Some(_) => ctx_item,
+        None => ctx_item.muted_value(),
     };
-    let ctx_sec =
-        (ctx.samples > 0).then(|| (format!("{}/{}", ctx.near_limit_turns, ctx.samples), MUTED));
+    if ctx.samples > 0 {
+        ctx_item = ctx_item.detail(format!("{}/{}", ctx.near_limit_turns, ctx.samples));
+    }
 
-    view()
-        .w_full()
-        .border_t_1()
-        .border_b_1()
-        .border_color(BORDER_SUBTLE)
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .border_b_1()
-                .border_color(BORDER_SUBTLE)
-                .child(kpi_cell(
-                    "Leverage",
-                    format_leverage(lev),
-                    TEXT,
-                    lev_sec,
-                    false,
-                ))
-                .child(kpi_cell("First-Pass", fp_val, fp_col, fp_sec, true)),
-        )
-        .child(
-            view()
-                .w_full()
-                .flex_row()
-                .child(kpi_cell("Cache Hit", cache_val, cache_col, None, false))
-                .child(kpi_cell("Context ≥80%", ctx_val, ctx_col, ctx_sec, true)),
-        )
+    kpi_grid_2x2([lev_item, fp_item, cache_item, ctx_item])
 }
 
 fn render_overview_tab(dash: &Dashboard) -> View {
@@ -356,7 +300,7 @@ fn render_tokens_tab(state: MobileState, dash: &Dashboard) -> View {
                     view()
                         .w_full()
                         .h(px(8.))
-                        .rounded(px(4.))
+                        .rounded(px(RADIUS_SM))
                         .bg(INSET)
                         .overflow_hidden()
                         .flex_row()
@@ -555,7 +499,7 @@ fn render_effort_tab(ui: Ui, dash: &Dashboard) -> View {
         view()
             .w_full()
             .p_0p5()
-            .rounded(px(9.))
+            .rounded(px(RADIUS))
             .bg(INSET)
             .flex_row()
             .gap_0p5()
@@ -678,7 +622,7 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
                 view()
                     .w_full()
                     .p_0p5()
-                    .rounded(px(9.))
+                    .rounded(px(RADIUS))
                     .bg(INSET)
                     .flex_row()
                     .gap_0p5()
@@ -697,7 +641,7 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
                 view()
                     .w_full()
                     .p_0p5()
-                    .rounded(px(9.))
+                    .rounded(px(RADIUS))
                     .bg(INSET)
                     .flex_row()
                     .gap_0p5()

@@ -28,7 +28,7 @@
     "crates/ui/src/card/proof_strip.rs": {
       "border_1": 3,
       "border_width": 0,
-      "raw_rounded": 4
+      "raw_rounded": 0
     },
     "crates/ui/src/card/quick_merge.rs": {
       "border_1": 1,
@@ -39,11 +39,6 @@
       "border_1": 1,
       "border_width": 0,
       "raw_rounded": 0
-    },
-    "crates/ui/src/card/workflow.rs": {
-      "border_1": 0,
-      "border_width": 0,
-      "raw_rounded": 2
     },
     "crates/ui/src/channels_settings.rs": {
       "border_1": 10,
@@ -233,7 +228,7 @@
     "crates/ui/src/insights.rs": {
       "border_1": 5,
       "border_width": 0,
-      "raw_rounded": 29
+      "raw_rounded": 0
     },
     "crates/ui/src/mobile/board.rs": {
       "border_1": 1,
@@ -294,11 +289,6 @@
       "border_1": 0,
       "border_width": 0,
       "raw_rounded": 2
-    },
-    "crates/ui/src/mobile/insights.rs": {
-      "border_1": 0,
-      "border_width": 0,
-      "raw_rounded": 5
     },
     "crates/ui/src/mobile/mod.rs": {
       "border_1": 2,

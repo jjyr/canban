@@ -161,7 +161,10 @@ enum LogFetchState {
     },
 }
 
-pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl IntoElement {
+pub(super) fn render(
+    ui: Ui,
+    disclosure: DisclosureState<super::TaskDisclosureKey>,
+) -> impl IntoElement {
     let passing_expanded = signal(false);
     let log_state: Signal<LogFetchState> = signal(LogFetchState::Idle);
     let fetch_epoch = stored(0u64);
@@ -256,8 +259,8 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
         let Some(m) = model.get() else {
             return view().into_element();
         };
-        let active_step = match disclosure.get() {
-            super::TaskDisclosure::ProofScript(s) => Some(s),
+        let active_step = match disclosure.active() {
+            Some(super::TaskDisclosureKey::ProofScript(s)) => Some(s),
             _ => None,
         };
         let show_all_passing = passing_expanded.get();
@@ -308,7 +311,7 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
             press_target()
                 .h(px(24.))
                 .px_2()
-                .rounded(px(4.))
+                .rounded(px(RADIUS_SM))
                 .flex_row()
                 .items_center()
                 .gap_1()
@@ -317,17 +320,11 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                 .focus(|s| s.border_1().border_color(ACCENT))
                 .accessibility_label(format!("Inspect {}", proof.label))
                 .on_press(move || {
-                    let already = matches!(
-                        disclosure.get_untracked(),
-                        super::TaskDisclosure::ProofScript(ref s) if s == &sid
-                    );
-                    if already {
-                        disclosure.set(super::TaskDisclosure::None);
-                    } else {
-                        disclosure.set(super::TaskDisclosure::ProofScript(sid.clone()));
-                        if let Some(ref lp) = log_path {
-                            load_log(cid.clone(), lp.clone());
-                        }
+                    let key = super::TaskDisclosureKey::ProofScript(sid.clone());
+                    let opening = !disclosure.is_open(&key);
+                    disclosure.toggle(key);
+                    if opening && let Some(ref lp) = log_path {
+                        load_log(cid.clone(), lp.clone());
                     }
                 })
                 .child(
@@ -359,7 +356,7 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                 press_target()
                     .h(px(24.))
                     .px_2()
-                    .rounded(px(4.))
+                    .rounded(px(RADIUS_SM))
                     .flex_row()
                     .items_center()
                     .gap_1()
@@ -403,7 +400,7 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                 press_target()
                     .h(px(24.))
                     .px_2()
-                    .rounded(px(4.))
+                    .rounded(px(RADIUS_SM))
                     .flex_row()
                     .items_center()
                     .gap_1()
@@ -419,7 +416,7 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                         view()
                             .w(px(6.))
                             .h(px(6.))
-                            .rounded(px(3.))
+                            .rounded_full()
                             .bg(DANGER)
                             .flex_shrink_0()
                     }))
@@ -453,71 +450,10 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                 let cid_retry = m.card_id.clone();
                 let path_retry = proof.log_path.clone();
 
-                let mut header = view()
-                    .w_full()
-                    .min_w(px(0.))
-                    .min_h(px(28.))
-                    .px_2p5()
-                    .py_1()
-                    .bg(SURFACE)
-                    .border_b_1()
-                    .border_color(BORDER_SUBTLE)
-                    .flex_row()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                text(meta_title)
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if proof.state == ProofState::Failed {
-                                        DANGER
-                                    } else {
-                                        TEXT
-                                    })
-                                    .tabular_nums(),
-                            )
-                            .children(outputs.into_iter().take(4).map(|(k, v)| {
-                                text(format!("{k}={v}"))
-                                    .font_family(MONO_FONT)
-                                    .text_size(px(10.5))
-                                    .text_color(MUTED)
-                            })),
-                    );
-
                 let copy_body = match log_state.get() {
                     LogFetchState::Ready { body, .. } => body,
                     _ => String::new(),
                 };
-                header = header.child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1()
-                        .child(copy_icon_button(
-                            "Copy log tail",
-                            "Copy log tail",
-                            22.0,
-                            12.0,
-                            INSET,
-                            Placement::Top,
-                            move || {
-                                if !copy_body.is_empty() {
-                                    copy_text(ui, copy_body.clone());
-                                }
-                            },
-                        ))
-                        .child(chrome_button(Icon::Close, "Close log drawer", move |_| {
-                            disclosure.set(super::TaskDisclosure::None);
-                        })),
-                );
 
                 let body_el = match log_state.get() {
                     LogFetchState::Idle | LogFetchState::Loading(_) => view()
@@ -564,15 +500,38 @@ pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl 
                         .into_element(),
                 };
 
-                view()
-                    .w_full()
-                    .min_w(px(0.))
-                    .flex_col()
-                    .bg(CODE_BG)
-                    .border_t_1()
-                    .border_color(BORDER_SUBTLE)
-                    .child(header)
-                    .child(body_el)
+                let mut drawer_el = disclosure_drawer(meta_title)
+                    .title_tone(if proof.state == ProofState::Failed {
+                        Tone::Danger
+                    } else {
+                        Tone::Neutral
+                    })
+                    .action(copy_icon_button(
+                        "Copy log tail",
+                        "Copy log tail",
+                        22.0,
+                        12.0,
+                        INSET,
+                        Placement::Top,
+                        move || {
+                            if !copy_body.is_empty() {
+                                copy_text(ui, copy_body.clone());
+                            }
+                        },
+                    ))
+                    .on_close(move |_| disclosure.close())
+                    .body_bg(CODE_BG)
+                    .body_flush()
+                    .child(body_el);
+                for (k, v) in outputs.into_iter().take(4) {
+                    drawer_el = drawer_el.header_meta(
+                        text(format!("{k}={v}"))
+                            .font_family(MONO_FONT)
+                            .text_size(px(10.5))
+                            .text_color(MUTED),
+                    );
+                }
+                drawer_el
             });
 
         view()

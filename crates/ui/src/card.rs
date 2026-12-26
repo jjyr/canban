@@ -91,8 +91,7 @@ impl Reading {
 }
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum TaskDisclosure {
-    None,
+pub(super) enum TaskDisclosureKey {
     ProofScript(String),
     WorkflowStep { run_id: String, step_id: String },
 }
@@ -303,7 +302,7 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
             }
         });
     });
-    let disclosure = signal(TaskDisclosure::None);
+    let disclosure: DisclosureState<TaskDisclosureKey> = DisclosureState::new();
     let viewport_height = stored(0f32);
     let reminder_card = card.id.clone();
     let unread_updates = computed(move || {

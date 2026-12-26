@@ -1342,7 +1342,7 @@ fn build_insights_host_picker(ui: Ui, host_label: Memo<String>) -> impl IntoElem
         press_target()
             .h(px(26.))
             .px_2p5()
-            .rounded(px(6.))
+            .rounded(px(RADIUS_MD))
             .border_1()
             .border_color(BORDER)
             .bg(INSET)
@@ -1505,7 +1505,7 @@ pub fn chrome_bar(ui: Ui) -> View {
             press_target()
                 .h(px(26.))
                 .px_2()
-                .rounded(px(5.))
+                .rounded(px(RADIUS_MD))
                 .hover(|s| s.bg(INSET))
                 .focus(|s| s.border_1().border_color(ACCENT))
                 .active(|s| s.opacity(0.75))
@@ -1529,7 +1529,7 @@ pub fn chrome_bar(ui: Ui) -> View {
                 .p_3()
                 .gap_2()
                 .bg(SURFACE)
-                .rounded(px(8.))
+                .rounded(px(RADIUS))
                 .border_1()
                 .border_color(BORDER)
                 .shadow_lg()
@@ -1573,7 +1573,7 @@ pub fn chrome_bar(ui: Ui) -> View {
         press_target()
             .h(px(26.))
             .px_2p5()
-            .rounded(px(6.))
+            .rounded(px(RADIUS_MD))
             .border_1()
             .border_color(BORDER)
             .bg(INSET)
@@ -1664,7 +1664,7 @@ pub fn chrome_bar(ui: Ui) -> View {
         .items_center()
         .gap(px(2.))
         .p(px(2.))
-        .rounded(px(7.))
+        .rounded(px(RADIUS_MD))
         .bg(INSET)
         .border_1()
         .border_color(BORDER)
@@ -1862,7 +1862,7 @@ fn time_breakdown_inline(agent_ms: u64, dwell_ms: u64) -> View {
                     view()
                         .w(px(6.))
                         .h(px(6.))
-                        .rounded(px(1.5))
+                        .rounded(px(RADIUS_SM))
                         .bg(agent_time_color()),
                 )
                 .child(
@@ -1881,7 +1881,7 @@ fn time_breakdown_inline(agent_ms: u64, dwell_ms: u64) -> View {
                     view()
                         .w(px(6.))
                         .h(px(6.))
-                        .rounded(px(1.5))
+                        .rounded(px(RADIUS_SM))
                         .bg(me_time_color()),
                 )
                 .child(
@@ -1927,7 +1927,7 @@ fn render_proportional_bar(segments: &[(String, u64, AdaptiveColor)]) -> View {
                 .flex_row()
                 .items_center()
                 .gap_1p5()
-                .child(view().w(px(7.)).h(px(7.)).rounded(px(3.5)).bg(c))
+                .child(view().w(px(7.)).h(px(7.)).rounded_full().bg(c))
                 .child(label(name.clone()).text_size(px(11.5)).text_color(TEXT))
                 .child(
                     text(format!("{pct}%"))
@@ -1946,7 +1946,7 @@ fn render_proportional_bar(segments: &[(String, u64, AdaptiveColor)]) -> View {
             view()
                 .w_full()
                 .h(px(8.))
-                .rounded(px(4.))
+                .rounded(px(RADIUS_SM))
                 .bg(INSET)
                 .overflow_hidden()
                 .flex_row()
@@ -1999,7 +1999,7 @@ fn render_combo_chart(points: &[ChartPoint]) -> View {
                     .w_full()
                     .max_w(px(22.))
                     .h(px(2.))
-                    .rounded(px(1.))
+                    .rounded_full()
                     .bg(alpha_tint(BORDER, 0.35))
             } else {
                 let h = ((tot as f32 / max_ms as f32) * usable_h).clamp(3.0, usable_h);
@@ -2007,7 +2007,7 @@ fn render_combo_chart(points: &[ChartPoint]) -> View {
                     .w_full()
                     .max_w(px(22.))
                     .h(px(h))
-                    .rounded(px(2.5))
+                    .rounded(px(RADIUS_SM))
                     .overflow_hidden();
                 if pt.dwell_ms > 0 {
                     stack = stack.child(
@@ -2089,7 +2089,7 @@ fn render_combo_chart(points: &[ChartPoint]) -> View {
                 .h_full()
                 .relative()
                 .items_center()
-                .rounded(px(3.))
+                .rounded(px(RADIUS_SM))
                 .hover(|s| s.bg(alpha_tint(TEXT, 0.05)))
                 .tooltip(insights_tip(tip));
             if max_tasks > 0 {
@@ -2378,139 +2378,61 @@ fn render_summary_bar(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
         "No context telemetry".into()
     };
 
-    let kpi_cell = |title: &'static str,
-                    val: String,
-                    val_color: ThemeColor,
-                    secondary: Option<(String, ThemeColor)>,
-                    tip: String,
-                    left_divider: bool|
-     -> View {
-        let mut val_row = view().flex_row().items_baseline().gap_1p5().child(
-            text(val)
-                .font_family(MONO_FONT)
-                .tabular_nums()
-                .text_size(px(16.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(val_color),
-        );
-        if let Some((sec_txt, sec_col)) = secondary {
-            val_row = val_row.child(
-                text(sec_txt)
-                    .font_family(MONO_FONT)
-                    .tabular_nums()
-                    .text_size(px(11.5))
-                    .text_color(sec_col),
-            );
-        }
-        let mut cell = view()
-            .flex_1()
-            .min_w(px(0.))
-            .py_2()
-            .px_3()
-            .gap_1()
-            .tooltip(insights_tip(tip))
-            .child(
-                text(title)
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(MUTED),
-            )
-            .child(val_row);
-        if left_divider {
-            cell = cell.border_l_1().border_color(BORDER_SUBTLE);
-        }
-        cell
+    let mut lev_item = KpiItem::new("Leverage", format_leverage(lev))
+        .mono()
+        .tooltip(lev_tip);
+    if let Some((sec_txt, sec_col)) = lev_secondary {
+        lev_item = lev_item.detail(sec_txt).detail_tone(if sec_col == SUCCESS {
+            Tone::Success
+        } else {
+            Tone::Attention
+        });
+    }
+
+    let mut fp_item = KpiItem::new("First-Pass", fp_primary)
+        .mono()
+        .tooltip(fp_tip);
+    fp_item = if fp_color == SUCCESS {
+        fp_item.tone(Tone::Success)
+    } else if fp_color == ATTENTION {
+        fp_item.tone(Tone::Attention)
+    } else {
+        fp_item.muted_value()
+    };
+    if let Some((sec_txt, _)) = fp_secondary {
+        fp_item = fp_item.detail(sec_txt);
+    }
+
+    let mut cache_item = KpiItem::new("Cache Hit", cache_primary)
+        .mono()
+        .tooltip(cache_tip);
+    cache_item = if cache_color == ACCENT {
+        cache_item.tone(Tone::Info)
+    } else {
+        cache_item.muted_value()
     };
 
-    let strip = if narrow {
-        view()
-            .w_full()
-            .border_t_1()
-            .border_b_1()
-            .border_color(BORDER_SUBTLE)
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .border_b_1()
-                    .border_color(BORDER_SUBTLE)
-                    .child(kpi_cell(
-                        "Leverage",
-                        format_leverage(lev),
-                        TEXT,
-                        lev_secondary,
-                        lev_tip,
-                        false,
-                    ))
-                    .child(kpi_cell(
-                        "First-Pass",
-                        fp_primary,
-                        fp_color,
-                        fp_secondary,
-                        fp_tip,
-                        true,
-                    )),
-            )
-            .child(
-                view()
-                    .w_full()
-                    .flex_row()
-                    .child(kpi_cell(
-                        "Cache Hit",
-                        cache_primary,
-                        cache_color,
-                        None,
-                        cache_tip,
-                        false,
-                    ))
-                    .child(kpi_cell(
-                        "Context ≥80%",
-                        ctx_primary,
-                        ctx_color,
-                        ctx_secondary,
-                        ctx_tip,
-                        true,
-                    )),
-            )
+    let mut ctx_item = KpiItem::new("Context ≥80%", ctx_primary)
+        .mono()
+        .tooltip(ctx_tip);
+    ctx_item = if ctx_color == DANGER {
+        ctx_item.tone(Tone::Danger)
+    } else if ctx_color == ATTENTION {
+        ctx_item.tone(Tone::Attention)
+    } else if ctx_color == MUTED {
+        ctx_item.muted_value()
     } else {
-        view()
-            .w_full()
-            .flex_row()
-            .border_t_1()
-            .border_b_1()
-            .border_color(BORDER_SUBTLE)
-            .child(kpi_cell(
-                "Leverage",
-                format_leverage(lev),
-                TEXT,
-                lev_secondary,
-                lev_tip,
-                false,
-            ))
-            .child(kpi_cell(
-                "First-Pass",
-                fp_primary,
-                fp_color,
-                fp_secondary,
-                fp_tip,
-                true,
-            ))
-            .child(kpi_cell(
-                "Cache Hit",
-                cache_primary,
-                cache_color,
-                None,
-                cache_tip,
-                true,
-            ))
-            .child(kpi_cell(
-                "Context ≥80%",
-                ctx_primary,
-                ctx_color,
-                ctx_secondary,
-                ctx_tip,
-                true,
-            ))
+        ctx_item
+    };
+    if let Some((sec_txt, _)) = ctx_secondary {
+        ctx_item = ctx_item.detail(sec_txt);
+    }
+
+    let items = [lev_item, fp_item, cache_item, ctx_item];
+    let strip = if narrow {
+        kpi_grid_2x2(items)
+    } else {
+        kpi_strip(items)
     };
 
     let mut out = view().w_full().gap_2();
@@ -2614,7 +2536,7 @@ fn render_project_card(
                             view()
                                 .w(px(8.))
                                 .h(px(8.))
-                                .rounded(px(4.))
+                                .rounded_full()
                                 .bg(dot_color)
                                 .flex_shrink_0(),
                         )
@@ -2708,7 +2630,7 @@ fn render_project_card(
         .flex_1()
         .min_w(px(280.))
         .p_4()
-        .rounded(px(10.))
+        .rounded(px(RADIUS))
         .bg(if is_selected {
             SELECTED.resolve()
         } else {
@@ -2902,7 +2824,7 @@ fn render_machine_card(
                             view()
                                 .w(px(8.))
                                 .h(px(8.))
-                                .rounded(px(4.))
+                                .rounded_full()
                                 .bg(status_dot_color)
                                 .flex_shrink_0(),
                         )
@@ -2958,7 +2880,7 @@ fn render_machine_card(
         .flex_1()
         .min_w(px(280.))
         .p_4()
-        .rounded(px(10.))
+        .rounded(px(RADIUS))
         .bg(if is_selected {
             SELECTED.resolve()
         } else {
@@ -3207,7 +3129,7 @@ fn render_agents(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                 .flex_1()
                 .min_w(px(100.))
                 .h(px(8.))
-                .rounded(px(4.))
+                .rounded(px(RADIUS_SM))
                 .bg(INSET)
                 .overflow_hidden()
                 .flex_row()
@@ -3216,7 +3138,7 @@ fn render_agents(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                         .flex_grow(ratio)
                         .basis(px(0.))
                         .h_full()
-                        .rounded(px(4.))
+                        .rounded(px(RADIUS_SM))
                         .bg(r.color),
                 )
                 .child(
@@ -3248,7 +3170,7 @@ fn render_agents(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                             view()
                                 .w(px(7.))
                                 .h(px(7.))
-                                .rounded(px(3.5))
+                                .rounded_full()
                                 .bg(r.color)
                                 .flex_shrink_0(),
                         )
@@ -3356,7 +3278,7 @@ fn render_token_usage_chart(buckets: &[TokenUsageBucket]) -> View {
                     .w_full()
                     .max_w(px(26.))
                     .h(px(2.))
-                    .rounded(px(1.))
+                    .rounded_full()
                     .bg(alpha_tint(BORDER, 0.35))
             } else {
                 let h = ((tot_in as f32 / max_in as f32) * usable_h).clamp(3.0, usable_h);
@@ -3364,7 +3286,7 @@ fn render_token_usage_chart(buckets: &[TokenUsageBucket]) -> View {
                     .w_full()
                     .max_w(px(26.))
                     .h(px(h))
-                    .rounded(px(2.5))
+                    .rounded(px(RADIUS_SM))
                     .overflow_hidden();
                 if uncached_and_write > 0 {
                     stack = stack.child(
@@ -3648,218 +3570,166 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
             .collect(),
     };
 
-    let table_header = view()
-        .w_full()
-        .pb_1()
-        .px_1()
-        .border_b_1()
-        .border_color(BORDER_SUBTLE)
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .child(
-            note(if group == TokenUsageGroup::Model {
+    let mut token_table = hairline_table()
+        .fixed_column(
+            if group == TokenUsageGroup::Model {
                 "Model"
             } else {
                 "Runtime"
-            })
-            .w(px(if narrow { 132. } else { 184. }))
-            .flex_shrink_0(),
+            },
+            if narrow { 132. } else { 184. },
+            false,
         )
-        .child(note("Cache").flex_1().min_w(px(0.)))
-        .child(
-            view()
-                .w(px(64.))
-                .flex_shrink_0()
-                .flex_row()
-                .justify_end()
-                .child(note("Context")),
-        )
-        .child(
-            view()
-                .w(px(72.))
-                .flex_shrink_0()
-                .flex_row()
-                .justify_end()
-                .child(note("Tokens")),
-        );
+        .column("Cache")
+        .fixed_column("Context", 64., true)
+        .fixed_column("Tokens", 72., true);
 
-    let list_rows: Vec<AnyElement> = rows
-        .into_iter()
-        .map(|r| {
-            let row_in = r.usage.total_input_tokens();
-            let row_total = r.usage.total_tokens();
-            let cache_ratio = r.usage.cache_hit_ratio();
-            let bar_fill = cache_ratio.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
-            let cache_txt = cache_ratio
-                .map(|ratio| format!("{:.0}%", ratio * 100.0))
-                .unwrap_or_else(|| "—".into());
-            let ctx_txt = r
-                .context
-                .avg_fill_ratio()
-                .map(|avg| format!("{:.0}%", avg * 100.0))
-                .unwrap_or_else(|| "—".into());
-            let ctx_color = match r.context.near_limit_ratio() {
-                Some(nr) if nr >= 0.40 => DANGER,
-                Some(nr) if nr >= 0.20 => ATTENTION,
-                Some(_) => TEXT,
-                None => MUTED,
-            };
-            let total_txt = format_tokens_compact(row_total);
+    for r in rows {
+        let row_in = r.usage.total_input_tokens();
+        let row_total = r.usage.total_tokens();
+        let cache_ratio = r.usage.cache_hit_ratio();
+        let bar_fill = cache_ratio.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+        let cache_txt = cache_ratio
+            .map(|ratio| format!("{:.0}%", ratio * 100.0))
+            .unwrap_or_else(|| "—".into());
+        let ctx_txt = r
+            .context
+            .avg_fill_ratio()
+            .map(|avg| format!("{:.0}%", avg * 100.0))
+            .unwrap_or_else(|| "—".into());
+        let ctx_color = match r.context.near_limit_ratio() {
+            Some(nr) if nr >= 0.40 => DANGER,
+            Some(nr) if nr >= 0.20 => ATTENTION,
+            Some(_) => TEXT,
+            None => MUTED,
+        };
+        let total_txt = format_tokens_compact(row_total);
 
-            let mut tip = if r.subtitle.is_empty() {
-                r.title.clone()
-            } else {
-                format!("{} ({})", r.title, r.subtitle)
-            };
-            if let Some(ratio) = cache_ratio {
-                tip.push_str(&format!(" · Cache {:.1}%", ratio * 100.0));
-            }
+        let mut tip = if r.subtitle.is_empty() {
+            r.title.clone()
+        } else {
+            format!("{} ({})", r.title, r.subtitle)
+        };
+        if let Some(ratio) = cache_ratio {
+            tip.push_str(&format!(" · Cache {:.1}%", ratio * 100.0));
+        }
+        tip.push_str(&format!(
+            " · {} in ({} cached · {} uncached",
+            format_tokens_compact(row_in),
+            format_tokens_compact(r.usage.cached_read_tokens),
+            format_tokens_compact(r.usage.uncached_input_tokens),
+        ));
+        if r.usage.cached_write_tokens > 0 {
             tip.push_str(&format!(
-                " · {} in ({} cached · {} uncached",
-                format_tokens_compact(row_in),
-                format_tokens_compact(r.usage.cached_read_tokens),
-                format_tokens_compact(r.usage.uncached_input_tokens),
+                " · {} write",
+                format_tokens_compact(r.usage.cached_write_tokens)
             ));
-            if r.usage.cached_write_tokens > 0 {
-                tip.push_str(&format!(
-                    " · {} write",
-                    format_tokens_compact(r.usage.cached_write_tokens)
-                ));
-            }
+        }
+        tip.push_str(&format!(
+            ") · {} out · {} {}",
+            format_tokens_compact(r.usage.output_tokens),
+            r.turns,
+            if r.turns == 1 { "turn" } else { "turns" }
+        ));
+        if let Some(nr) = r.context.near_limit_ratio() {
             tip.push_str(&format!(
-                ") · {} out · {} {}",
-                format_tokens_compact(r.usage.output_tokens),
-                r.turns,
-                if r.turns == 1 { "turn" } else { "turns" }
+                " · Context ≥80%: {:.0}% ({}/{}) · Peak {:.0}%",
+                nr * 100.0,
+                r.context.near_limit_turns,
+                r.context.samples,
+                f64::from(r.context.max_fill_bps) / 100.0,
             ));
-            if let Some(nr) = r.context.near_limit_ratio() {
-                tip.push_str(&format!(
-                    " · Context ≥80%: {:.0}% ({}/{}) · Peak {:.0}%",
-                    nr * 100.0,
-                    r.context.near_limit_turns,
-                    r.context.samples,
-                    f64::from(r.context.max_fill_bps) / 100.0,
-                ));
-            }
-            if r.subagent.turns > 0 {
-                tip.push_str(&format!(
-                    " · Subagent {} ({} turns)",
-                    format_tokens_compact(r.subagent.usage().total_tokens()),
-                    r.subagent.turns,
-                ));
-            }
+        }
+        if r.subagent.turns > 0 {
+            tip.push_str(&format!(
+                " · Subagent {} ({} turns)",
+                format_tokens_compact(r.subagent.usage().total_tokens()),
+                r.subagent.turns,
+            ));
+        }
 
-            let bar = view()
-                .flex_1()
-                .min_w(px(72.))
-                .h(px(7.))
-                .rounded(px(3.5))
-                .bg(INSET)
-                .overflow_hidden()
-                .flex_row()
-                .child(
-                    view()
-                        .flex_grow(bar_fill)
-                        .basis(px(0.))
-                        .h_full()
-                        .rounded(px(3.5))
-                        .bg(r.color),
-                )
-                .child(
-                    view()
-                        .flex_grow((1.0 - bar_fill).max(0.0))
-                        .basis(px(0.))
-                        .h_full(),
-                );
+        let bar = view()
+            .flex_1()
+            .min_w(px(72.))
+            .h(px(7.))
+            .rounded_full()
+            .bg(INSET)
+            .overflow_hidden()
+            .flex_row()
+            .child(
+                view()
+                    .flex_grow(bar_fill)
+                    .basis(px(0.))
+                    .h_full()
+                    .rounded_full()
+                    .bg(r.color),
+            )
+            .child(
+                view()
+                    .flex_grow((1.0 - bar_fill).max(0.0))
+                    .basis(px(0.))
+                    .h_full(),
+            );
 
-            view()
-                .w_full()
-                .py_2()
-                .px_1()
-                .border_b_1()
-                .border_color(BORDER_SUBTLE)
-                .hover(|s| s.bg(CARD_HOVER))
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .tooltip(insights_tip(tip))
-                .child(
-                    view()
-                        .w(px(if narrow { 132. } else { 184. }))
-                        .flex_shrink_0()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            view()
-                                .w(px(7.))
-                                .h(px(7.))
-                                .rounded(px(3.5))
-                                .bg(r.color)
-                                .flex_shrink_0(),
-                        )
-                        .child(
-                            label(r.title)
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate()
-                                .flex_1()
-                                .min_w(px(0.)),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(bar)
-                        .child(
-                            view()
-                                .w(px(40.))
-                                .flex_shrink_0()
-                                .flex_row()
-                                .justify_end()
-                                .child(
-                                    mono_val(cache_txt, 12.)
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .tabular_nums(),
-                                ),
-                        ),
-                )
-                .child(
-                    view()
-                        .w(px(64.))
-                        .flex_shrink_0()
-                        .flex_row()
-                        .justify_end()
-                        .child(
-                            text(ctx_txt)
-                                .font_family(MONO_FONT)
-                                .tabular_nums()
-                                .text_size(px(12.))
-                                .text_color(ctx_color),
-                        ),
-                )
-                .child(
-                    view()
-                        .w(px(72.))
-                        .flex_shrink_0()
-                        .flex_row()
-                        .justify_end()
-                        .child(
-                            text(total_txt)
-                                .font_family(MONO_FONT)
-                                .tabular_nums()
-                                .text_size(px(12.))
-                                .text_color(MUTED),
-                        ),
-                )
-                .into_element()
-        })
-        .collect();
+        let name_cell = view()
+            .w_full()
+            .min_w(px(0.))
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(
+                view()
+                    .w(px(7.))
+                    .h(px(7.))
+                    .rounded_full()
+                    .bg(r.color)
+                    .flex_shrink_0(),
+            )
+            .child(
+                label(r.title)
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate()
+                    .flex_1()
+                    .min_w(px(0.)),
+            )
+            .into_element();
+        let cache_cell = view()
+            .w_full()
+            .min_w(px(0.))
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .child(bar)
+            .child(
+                view()
+                    .w(px(40.))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .justify_end()
+                    .child(
+                        mono_val(cache_txt, 12.)
+                            .font_weight(FontWeight::MEDIUM)
+                            .tabular_nums(),
+                    ),
+            )
+            .into_element();
+        let ctx_cell = text(ctx_txt)
+            .font_family(MONO_FONT)
+            .tabular_nums()
+            .text_size(px(12.))
+            .text_color(ctx_color)
+            .into_element();
+        let total_cell = text(total_txt)
+            .font_family(MONO_FONT)
+            .tabular_nums()
+            .text_size(px(12.))
+            .text_color(MUTED)
+            .into_element();
+
+        token_table =
+            token_table.row_with_tooltip([name_cell, cache_cell, ctx_cell, total_cell], tip);
+    }
 
     let mut out = sec;
 
@@ -3891,7 +3761,7 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
             view()
                 .w_full()
                 .h(px(8.))
-                .rounded(px(4.))
+                .rounded(px(RADIUS_SM))
                 .bg(INSET)
                 .overflow_hidden()
                 .flex_row()
@@ -3916,7 +3786,7 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
     if tu.buckets.len() >= 2 {
         out = out.child(render_token_usage_chart(&tu.buckets));
     }
-    out = out.child(view().w_full().child(table_header).children(list_rows));
+    out = out.child(token_table);
 
     if tu.has_diagnostics() {
         let drop_pp = tu.warm_cache_drop_pp();
@@ -3994,7 +3864,7 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                                 view()
                                     .w(px(28.))
                                     .h(px(36.))
-                                    .rounded(px(3.))
+                                    .rounded(px(RADIUS_SM))
                                     .bg(INSET)
                                     .justify_end()
                                     .overflow_hidden()
@@ -4231,7 +4101,7 @@ fn render_delivery_effort(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
     let fp_bar = view()
         .w_full()
         .h(px(8.))
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .bg(INSET)
         .overflow_hidden()
         .flex_row()
@@ -4267,175 +4137,85 @@ fn render_delivery_effort(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
         EffortGroup::Runtime => "Runtime",
     };
 
-    let mut header = view()
-        .w_full()
-        .pb_1()
-        .px_1()
-        .border_b_1()
-        .border_color(BORDER_SUBTLE)
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .child(note(scope_col_label).flex_1().min_w(px(0.)))
-        .child(
-            view()
-                .w(px(56.))
-                .flex_shrink_0()
-                .flex_row()
-                .justify_end()
-                .child(note("Resolved")),
-        )
-        .child(
-            view()
-                .w(px(64.))
-                .flex_shrink_0()
-                .flex_row()
-                .justify_end()
-                .child(note("1st-Pass")),
-        )
-        .child(
-            view()
-                .w(px(76.))
-                .flex_shrink_0()
-                .flex_row()
-                .justify_end()
-                .child(note("Med Tok")),
-        );
+    let mut effort_table = hairline_table()
+        .column(scope_col_label)
+        .fixed_column("Resolved", 56., true)
+        .fixed_column("1st-Pass", 64., true)
+        .fixed_column("Med Tok", 76., true);
     if !narrow {
-        header = header
-            .child(
-                view()
-                    .w(px(68.))
-                    .flex_shrink_0()
-                    .flex_row()
-                    .justify_end()
-                    .child(note("Med Turns")),
-            )
-            .child(
-                view()
-                    .w(px(68.))
-                    .flex_shrink_0()
-                    .flex_row()
-                    .justify_end()
-                    .child(note("Med Time")),
-            );
+        effort_table = effort_table
+            .fixed_column("Med Turns", 68., true)
+            .fixed_column("Med Time", 68., true);
     }
 
-    let list_rows: Vec<AnyElement> = rows
-        .iter()
-        .map(|r| {
-            let fp_txt = r
-                .first_pass_rate_pct()
-                .map(|p| format!("{p}%"))
-                .unwrap_or_else(|| "—".into());
-            let fp_col = match r.first_pass_rate_pct() {
-                Some(p) if p >= 80 => SUCCESS,
-                Some(_) => ATTENTION,
-                None => MUTED,
-            };
-            let tok_txt = r
-                .median_tokens
-                .map(format_tokens_compact)
-                .unwrap_or_else(|| "—".into());
-            let turns_txt = r
-                .median_turns
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| "—".into());
-            let time_txt = r
-                .median_agent_ms
-                .map(format_duration_compact)
-                .unwrap_or_else(|| "—".into());
-            let tip = format!(
-                "{} · {} resolved ({} first-pass · {} reworked) · Med tok {tok_txt} (n={}) · Med turns {turns_txt} (n={}) · Med time {time_txt} (n={})",
-                r.label, r.resolved, r.first_pass, r.reworked, r.n_tokens, r.n_turns, r.n_duration,
+    for r in rows {
+        let fp_txt = r
+            .first_pass_rate_pct()
+            .map(|p| format!("{p}%"))
+            .unwrap_or_else(|| "—".into());
+        let fp_col = match r.first_pass_rate_pct() {
+            Some(p) if p >= 80 => SUCCESS,
+            Some(_) => ATTENTION,
+            None => MUTED,
+        };
+        let tok_txt = r
+            .median_tokens
+            .map(format_tokens_compact)
+            .unwrap_or_else(|| "—".into());
+        let turns_txt = r
+            .median_turns
+            .map(|t| t.to_string())
+            .unwrap_or_else(|| "—".into());
+        let time_txt = r
+            .median_agent_ms
+            .map(format_duration_compact)
+            .unwrap_or_else(|| "—".into());
+        let tip = format!(
+            "{} · {} resolved ({} first-pass · {} reworked) · Med tok {tok_txt} (n={}) · Med turns {turns_txt} (n={}) · Med time {time_txt} (n={})",
+            r.label, r.resolved, r.first_pass, r.reworked, r.n_tokens, r.n_turns, r.n_duration,
+        );
+        let mut cells: Vec<AnyElement> = vec![
+            label(r.label.clone())
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .truncate()
+                .flex_1()
+                .min_w(px(0.))
+                .into_element(),
+            mono_val(r.resolved.to_string(), 12.)
+                .tabular_nums()
+                .into_element(),
+            text(fp_txt)
+                .font_family(MONO_FONT)
+                .tabular_nums()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fp_col)
+                .into_element(),
+            mono_val(tok_txt, 12.).tabular_nums().into_element(),
+        ];
+        if !narrow {
+            cells.push(
+                text(turns_txt)
+                    .font_family(MONO_FONT)
+                    .tabular_nums()
+                    .text_size(px(12.))
+                    .text_color(MUTED)
+                    .into_element(),
             );
-            let mut item = view()
-                .w_full()
-                .py_2()
-                .px_1()
-                .border_b_1()
-                .border_color(BORDER_SUBTLE)
-                .hover(|s| s.bg(CARD_HOVER))
-                .flex_row()
-                .items_center()
-                .gap_3()
-                .tooltip(insights_tip(tip))
-                .child(
-                    label(r.label.clone())
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate()
-                        .flex_1()
-                        .min_w(px(0.)),
-                )
-                .child(
-                    view()
-                        .w(px(56.))
-                        .flex_shrink_0()
-                        .flex_row()
-                        .justify_end()
-                        .child(mono_val(r.resolved.to_string(), 12.).tabular_nums()),
-                )
-                .child(
-                    view()
-                        .w(px(64.))
-                        .flex_shrink_0()
-                        .flex_row()
-                        .justify_end()
-                        .child(
-                            text(fp_txt)
-                                .font_family(MONO_FONT)
-                                .tabular_nums()
-                                .text_size(px(12.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(fp_col),
-                        ),
-                )
-                .child(
-                    view()
-                        .w(px(76.))
-                        .flex_shrink_0()
-                        .flex_row()
-                        .justify_end()
-                        .child(mono_val(tok_txt, 12.).tabular_nums()),
-                );
-            if !narrow {
-                item = item
-                    .child(
-                        view()
-                            .w(px(68.))
-                            .flex_shrink_0()
-                            .flex_row()
-                            .justify_end()
-                            .child(
-                                text(turns_txt)
-                                    .font_family(MONO_FONT)
-                                    .tabular_nums()
-                                    .text_size(px(12.))
-                                    .text_color(MUTED),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .w(px(68.))
-                            .flex_shrink_0()
-                            .flex_row()
-                            .justify_end()
-                            .child(
-                                text(time_txt)
-                                    .font_family(MONO_FONT)
-                                    .tabular_nums()
-                                    .text_size(px(12.))
-                                    .text_color(MUTED),
-                            ),
-                    );
-            }
-            item.into_element()
-        })
-        .collect();
+            cells.push(
+                text(time_txt)
+                    .font_family(MONO_FONT)
+                    .tabular_nums()
+                    .text_size(px(12.))
+                    .text_color(MUTED)
+                    .into_element(),
+            );
+        }
+        effort_table = effort_table.row_with_tooltip(cells, tip);
+    }
 
-    sec.child(fp_bar)
-        .child(view().w_full().child(header).children(list_rows))
+    sec.child(fp_bar).child(effort_table)
 }
 
 fn render_unavailable_hosts(ui: Ui) -> Option<View> {
@@ -4473,7 +4253,7 @@ fn skeleton_bar(width_pct: f32, height: f32) -> View {
     view()
         .h(px(height))
         .w(Percentage(width_pct))
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .bg(BORDER)
         .opacity(0.45)
 }
@@ -4484,7 +4264,7 @@ fn render_loading_skeleton(narrow: bool) -> View {
             .flex_1()
             .min_w(px(280.))
             .p_4()
-            .rounded(px(10.))
+            .rounded(px(RADIUS))
             .bg(SURFACE)
             .gap_2p5()
             .child(skeleton_bar(0.42, 14.))

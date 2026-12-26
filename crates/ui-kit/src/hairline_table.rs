@@ -1,10 +1,10 @@
 //! Flat hairline table with 1px horizontal dividers and zero outer box borders.
-use super::{muted, tokens::*};
+use super::{hint_tooltip, muted, tokens::*};
 use nsh_core::prelude::*;
 
 pub struct HairlineTable {
     columns: Vec<(SharedString, Option<f32>, bool)>,
-    rows: Vec<Vec<AnyElement>>,
+    rows: Vec<(Vec<AnyElement>, Option<SharedString>)>,
 }
 
 impl HairlineTable {
@@ -37,8 +37,22 @@ impl HairlineTable {
         I: IntoIterator<Item = E>,
         E: IntoElement,
     {
-        self.rows
-            .push(cells.into_iter().map(IntoElement::into_element).collect());
+        self.rows.push((
+            cells.into_iter().map(IntoElement::into_element).collect(),
+            None,
+        ));
+        self
+    }
+
+    pub fn row_with_tooltip<I, E>(mut self, cells: I, tooltip: impl Into<SharedString>) -> Self
+    where
+        I: IntoIterator<Item = E>,
+        E: IntoElement,
+    {
+        self.rows.push((
+            cells.into_iter().map(IntoElement::into_element).collect(),
+            Some(tooltip.into()),
+        ));
         self
     }
 }
@@ -56,7 +70,8 @@ impl IntoElement for HairlineTable {
             .min_w(px(0.))
             .flex_row()
             .items_center()
-            .gap(px(SPACE_SM))
+            .gap(px(SPACE_MD))
+            .px(px(SPACE_XS))
             .py(px(SPACE_SM))
             .border_b_1()
             .border_color(BORDER_SUBTLE);
@@ -72,7 +87,7 @@ impl IntoElement for HairlineTable {
             }
             cell = cell.child(
                 muted(title.clone())
-                    .text_size(px(11.0))
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .truncate(),
             );
@@ -80,16 +95,23 @@ impl IntoElement for HairlineTable {
         }
 
         let mut table = view().w_full().min_w(px(0.)).flex_col().child(header);
-        for row_cells in self.rows {
+        for (row_cells, row_tip) in self.rows {
             let mut row_view = view()
                 .w_full()
                 .min_w(px(0.))
                 .flex_row()
                 .items_center()
-                .gap(px(SPACE_SM))
+                .gap(px(SPACE_MD))
+                .px(px(SPACE_XS))
                 .py(px(SPACE_SM))
                 .border_b_1()
-                .border_color(BORDER_SUBTLE);
+                .border_color(BORDER_SUBTLE)
+                .hover(|s| s.bg(CARD_HOVER));
+            if let Some(tip) = row_tip
+                && !tip.is_empty()
+            {
+                row_view = row_view.tooltip(hint_tooltip(tip));
+            }
             for (idx, cell_el) in row_cells.into_iter().enumerate() {
                 let (width, align_right) = self
                     .columns
