@@ -2086,6 +2086,7 @@ impl AppServer {
     }
 }
 
+mod acp_pump;
 pub mod acp_runtime;
 pub mod agent_state_machine;
 mod bots;
