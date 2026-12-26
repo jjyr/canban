@@ -31,6 +31,8 @@ pub struct Document {
     pub workspace: WorkspaceSettings,
     #[serde(default = "limit")]
     pub max_steps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reworks: Option<u32>,
 }
 fn yes() -> bool {
     true
@@ -75,6 +77,8 @@ pub struct Step {
     pub on_failure: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_timeout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reworks: Option<u32>,
     /// Board column (Stage) this step belongs to in Studio. Inferred when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
@@ -100,6 +104,7 @@ impl Default for Step {
             on_changes_requested: None,
             on_failure: None,
             on_timeout: None,
+            max_reworks: None,
             stage: None,
             enabled: true,
         }
@@ -344,6 +349,7 @@ impl Document {
                 "deliver" => "deliver",
                 "admit" => "admit",
                 "condition" => "condition",
+                "parallel" => "parallel",
                 "notify" => "notify",
                 "bot.post" => "bot_post",
                 "bot.ask" => "bot_ask",
@@ -358,15 +364,22 @@ impl Document {
                         && step.working_directory.is_none()
                         && step.timeout_minutes.is_none()
                         && step.continue_on_error.is_none()
-                        && step.on_failure.is_none(),
+                        && (kind == "parallel" || step.on_failure.is_none()),
                     "Step {} ({kind}) cannot define script-only fields",
                     step.id
                 );
             }
-            if !matches!(kind, "script" | "bot_ask") {
+            if !matches!(kind, "script" | "bot_ask" | "parallel") {
                 ensure!(
                     step.timeout_seconds.is_none(),
                     "Step {} ({kind}) cannot define `timeout_seconds`",
+                    step.id
+                );
+            }
+            if !matches!(kind, "script" | "condition") {
+                ensure!(
+                    step.max_reworks.is_none(),
+                    "Step {} ({kind}) cannot define `max_reworks`",
                     step.id
                 );
             }
@@ -517,6 +530,61 @@ impl Document {
                         target(step.on_failure.clone(), true).filter(|_| step.on_failure.is_some())
                     ),
                 );
+                if let Some(mr) = step.max_reworks {
+                    args.insert("max_reworks".into(), json!(mr));
+                }
+            }
+            if kind == "parallel" {
+                let from_with_timeout = match args.remove("timeout_seconds") {
+                    Some(Value::Null) | None => None,
+                    Some(v) => Some(v.as_u64().with_context(|| {
+                        format!(
+                            "Step {} `with.timeout_seconds` must be a non-negative integer",
+                            step.id
+                        )
+                    })?),
+                };
+                match (step.timeout_seconds, from_with_timeout) {
+                    (Some(a), Some(b)) if a != b => bail!(
+                        "Step {} specifies conflicting `timeout_seconds` and `with.timeout_seconds`",
+                        step.id
+                    ),
+                    (Some(a), _) | (None, Some(a)) => {
+                        args.insert("timeout_seconds".into(), json!(a));
+                    }
+                    (None, None) => {}
+                }
+                if let Some(raw_branches) = args.get_mut("branches").and_then(Value::as_array_mut) {
+                    for b in raw_branches {
+                        if let Some(obj) = b.as_object_mut() {
+                            if obj
+                                .get("instruction")
+                                .and_then(Value::as_str)
+                                .is_none_or(|s| s.trim().is_empty())
+                            {
+                                obj.insert(
+                                    "instruction".into(),
+                                    json!(default_step_prompt("agent:review")),
+                                );
+                            }
+                            if let Some(env_val) = obj.remove("env") {
+                                let env_map = value_to_env_map(
+                                    env_val,
+                                    &format!("Step {} parallel branch `env`", step.id),
+                                )?;
+                                if !env_map.is_empty() {
+                                    obj.insert("env".into(), json!(env_map));
+                                }
+                            }
+                        }
+                    }
+                }
+                args.insert(
+                    "on_failure".into(),
+                    json!(
+                        target(step.on_failure.clone(), true).filter(|_| step.on_failure.is_some())
+                    ),
+                );
             }
             if kind == "agent" || kind == "deliver" {
                 for legacy_key in ["profile", "default_agent", "override"] {
@@ -594,6 +662,9 @@ impl Document {
                         .and_then(|v| v.as_str())
                         .map(str::to_owned);
                     args.insert(key.into(), json!(target(to, true)));
+                }
+                if let Some(mr) = step.max_reworks {
+                    args.insert("max_reworks".into(), json!(mr));
                 }
             }
             if matches!(kind, "approval" | "deliver") {
@@ -712,7 +783,7 @@ impl Document {
             );
             steps.insert(SKIPPED_END.into(), WorkflowStep::Complete);
         }
-        Ok(WorkflowDefinition {
+        let mut def = WorkflowDefinition {
             id: self.id.clone(),
             name: self.name.clone(),
             scope: self.scope,
@@ -722,7 +793,10 @@ impl Document {
             steps,
             workspace: self.workspace.clone(),
             max_steps: self.max_steps,
-        })
+            max_reworks: self.max_reworks,
+        };
+        crate::definition::classify_guarded_rework_edges(&mut def);
+        Ok(def)
     }
 }
 
@@ -1046,6 +1120,7 @@ pub fn default_document(workflow_id: impl Into<String>, workspace: WorkspaceSett
         ],
         workspace,
         max_steps: 100,
+        max_reworks: None,
     }
 }
 
@@ -2471,6 +2546,7 @@ fn walk_stage_summary(
                 equals,
                 then,
                 otherwise,
+                ..
             } => {
                 if pointer == "/card/source_trust" && equals == "external_pr" {
                     if let Some(WorkflowStep::Approval { .. }) = def.steps.get(then) {
@@ -2621,6 +2697,13 @@ fn walk_stage_summary(
                 };
                 details.push(format!("• Asks {target}: {title}"));
                 break;
+            }
+            WorkflowStep::Parallel { branches, next, .. } => {
+                details.push(format!(
+                    "• Parallel read-only review ({} branches)",
+                    branches.len()
+                ));
+                cur = next.as_deref();
             }
         }
     }
@@ -2843,6 +2926,16 @@ fn validate_cardless_event_steps(
                 }
                 if let Some(timeout_to) = on_timeout {
                     stack.push(timeout_to.as_str());
+                }
+            }
+            WorkflowStep::Parallel {
+                next, on_failure, ..
+            } => {
+                if let Some(to) = next {
+                    stack.push(to.as_str());
+                }
+                if let Some(fail_to) = on_failure {
+                    stack.push(fail_to.as_str());
                 }
             }
             WorkflowStep::Move { .. } => {
@@ -3261,6 +3354,7 @@ pub fn build_scheduled_workflow_document(spec: ScheduledWorkflowSpec) -> Documen
         steps,
         workspace: WorkspaceSettings::default(),
         max_steps: 100,
+        max_reworks: None,
     }
 }
 
@@ -3742,6 +3836,7 @@ steps:
                 env: BTreeMap::from([("STEP_FLAG".into(), "enabled".into())]),
                 next: Some("test:explicit".into()),
                 on_failure: Some("agent:develop".into()),
+                max_reworks: None,
             }
         );
         assert_eq!(
@@ -3756,6 +3851,7 @@ steps:
                 env: BTreeMap::new(),
                 next: Some("__end".into()),
                 on_failure: None,
+                max_reworks: None,
             }
         );
     }

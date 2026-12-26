@@ -90,6 +90,14 @@ impl Reading {
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TaskDisclosure {
+    None,
+    ProofScript(String),
+    WorkflowStep { run_id: String, step_id: String },
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn at(ui: Ui, id: String) -> impl IntoElement {
     if std::env::var_os("CANBAN_MOTION_TRACE").is_some() {
         eprintln!("motion card mounted id={id}");
@@ -295,6 +303,7 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
             }
         });
     });
+    let disclosure = signal(TaskDisclosure::None);
     let viewport_height = stored(0f32);
     let reminder_card = card.id.clone();
     let unread_updates = computed(move || {
@@ -434,7 +443,7 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
                                             reading.scroll.scroll_to_end(false);
                                         }
                                     })
-                                    .child(proof_strip::render(ui))
+                                    .child(proof_strip::render(ui, disclosure))
                                     .child(task::render(ui, draft, reading))
                                     .child(details::render(ui, draft))
                                     .child(when(
@@ -481,7 +490,7 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
                             .self_center()
                         },
                     ))
-                    .child(workflow::render(ui)),
+                    .child(workflow::render(ui, disclosure)),
             )
     };
 

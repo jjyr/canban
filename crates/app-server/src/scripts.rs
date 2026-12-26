@@ -719,6 +719,14 @@ impl AppServer {
             .map(Card::trust_level)
             .or_else(|| cardless_run_source_trust(run));
         let wf_env = run.custom_env_for_step(Some(step_id));
+        if let Some(env_obj) = run.inputs.get("env").and_then(Value::as_object) {
+            let exported: BTreeMap<String, String> = env_obj
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect();
+            let _ =
+                self.save_private_step_env_snapshot(&run.id, &run.project_id, step_id, &exported);
+        }
         let resolved =
             self.resolve_runtime_env(None, Some(&bound), &protected, Some(&wf_env), source_trust)?;
         let env_policy = canban_exec::shell_env::LocalEnvPolicy::for_source_trust(

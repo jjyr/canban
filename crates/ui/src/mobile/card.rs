@@ -148,6 +148,7 @@ fn workflow_step_short_label(id: &str, step: &WorkflowStep) -> String {
         WorkflowStep::Admit { .. } => "Admit".to_owned(),
         WorkflowStep::BotPost { bot, .. } => format!("@{bot}"),
         WorkflowStep::BotAsk { bot, .. } => format!("@{bot}"),
+        WorkflowStep::Parallel { branches, .. } => format!("Review ({})", branches.len()),
         WorkflowStep::Complete => "Done".to_owned(),
     }
 }

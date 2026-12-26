@@ -161,8 +161,7 @@ enum LogFetchState {
     },
 }
 
-pub(super) fn render(ui: Ui) -> impl IntoElement {
-    let selected_step: Signal<Option<String>> = signal(None);
+pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl IntoElement {
     let passing_expanded = signal(false);
     let log_state: Signal<LogFetchState> = signal(LogFetchState::Idle);
     let fetch_epoch = stored(0u64);
@@ -257,7 +256,10 @@ pub(super) fn render(ui: Ui) -> impl IntoElement {
         let Some(m) = model.get() else {
             return view().into_element();
         };
-        let active_step = selected_step.get();
+        let active_step = match disclosure.get() {
+            super::TaskDisclosure::ProofScript(s) => Some(s),
+            _ => None,
+        };
         let show_all_passing = passing_expanded.get();
 
         let (urgent, passing): (Vec<ScriptProof>, Vec<ScriptProof>) = m
@@ -315,10 +317,14 @@ pub(super) fn render(ui: Ui) -> impl IntoElement {
                 .focus(|s| s.border_1().border_color(ACCENT))
                 .accessibility_label(format!("Inspect {}", proof.label))
                 .on_press(move || {
-                    if selected_step.get_untracked().as_deref() == Some(sid.as_str()) {
-                        selected_step.set(None);
+                    let already = matches!(
+                        disclosure.get_untracked(),
+                        super::TaskDisclosure::ProofScript(ref s) if s == &sid
+                    );
+                    if already {
+                        disclosure.set(super::TaskDisclosure::None);
                     } else {
-                        selected_step.set(Some(sid.clone()));
+                        disclosure.set(super::TaskDisclosure::ProofScript(sid.clone()));
                         if let Some(ref lp) = log_path {
                             load_log(cid.clone(), lp.clone());
                         }
@@ -509,7 +515,7 @@ pub(super) fn render(ui: Ui) -> impl IntoElement {
                             },
                         ))
                         .child(chrome_button(Icon::Close, "Close log drawer", move |_| {
-                            selected_step.set(None);
+                            disclosure.set(super::TaskDisclosure::None);
                         })),
                 );
 

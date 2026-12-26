@@ -2624,6 +2624,7 @@ impl AppServer {
                     on_failure,
                     env: step_env,
                     next,
+                    ..
                 } => {
                     let step_started_at = self.now_ms();
                     run.current_step = Some(step_id.clone());

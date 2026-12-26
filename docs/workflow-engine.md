@@ -1,6 +1,6 @@
 # Unified Workflow Engine, Scheduling, and Delivery
 
-This is the canonical product and engineering contract for Canban's Workflow Engine (`schema: 15`), Visual Studio, Scheduler admission, workspace/worktree lifecycle, and code delivery (FIFO Batch Merge Queue and manual Review/Merge). [Events and Notifications](events-and-notifications.md) owns the durable event journal and trigger delivery.
+This is the canonical product and engineering contract for Canban's Workflow Engine (`schema: 16`), Visual Studio, Scheduler admission, workspace/worktree lifecycle, and code delivery (FIFO Batch Merge Queue and manual Review/Merge). [Events and Notifications](events-and-notifications.md) owns the durable event journal and trigger delivery.
 
 ## Core Design Principles
 
@@ -128,7 +128,8 @@ max_steps: 100
 | `agent` | Runs an ACP agent step (`canban-acp` + `canban-runtimes`), supporting optional mutually exclusive `bot` (enabled Bot slug/ID) or `runtime` (direct runtime ID, defaulting to the host's `default_acp_agent`), `instruction` (built-in default prompt when omitted), and `env`. Injects merged workflow/step/`$CANBAN_ENV` variables. |
 | `script` (or `run:`) | Runs a shell/interpreter script (`bash -eo pipefail` default, `sh -e` fallback, `zsh`, `python3`, etc.) via embedded `canban-pty` without consuming `scheduler.max_agents` slots. Supports `working_directory`, `timeout_minutes`/`timeout_seconds`, `continue_on_error`, `env`, `on_failure` (at most 1 automatic fallback before pausing in `waiting_approval`), `$CANBAN_ENV`, and `$CANBAN_OUTPUT`. |
 | `card.move` | Moves the Task to `column` (or `$next`) with `origin: "workflow"`, continuing the active run without duplicate column-entry triggers. |
-| `condition` | Evaluates a JSON `pointer` into `{inputs, outputs, card}` against `equals`, branching to `then` or `otherwise`. |
+| `condition` | Evaluates a JSON `pointer` into `{inputs, outputs, card}` against `equals`, branching to `then` or `otherwise`. Supports `max_reworks` (`0..=50`, or inherited from top-level `max_reworks`) to cut bounded rework loops; pauses in `waiting_approval` Human Gate once exhausted. |
+| `parallel` | Read-only adversarial fan-out (`mode: read_only`, `1..=8` branches with mutually exclusive `bot` or `runtime`, `failure_policy: allow_partial \| fail_fast`, `min_quorum`, `timeout_seconds`, `publish_draft`). Runs isolated ephemeral ACP turns guarded by argv-only `ReadOnlyPermissionGuard` and `WorktreeFingerprint`, merges findings deterministically into `review-draft:{cid}`, and aggregates verdict/counts in `$CANBAN_OUTPUT`. |
 | `approval` | Pauses in `waiting_approval` and sets `Card.human_gate` with `title` and optional `on_changes_requested` rework target. |
 | `deliver` | Enters the Project's FIFO Batch Merge Queue (`waiting_delivery`). Supports optional mutually exclusive `bot` or `runtime` conflict-resolution target (defaulting to the host's `default_acp_agent`), `strategy` (`rebase` default \| `squash` \| `merge`), `target_branch`, `sync_upstream` (default `true`), `batch_size` (`1..=50`, default `5`), `test_command`, `max_conflict_attempts` (default `3`), and `on_changes_requested`. |
 | `admit` | Enters `waiting_capacity`; supports `agent_slot` (wait for a free global Agent slot) and `max_ready` (`1..=100`, cap ready Tasks in the column). |
@@ -185,8 +186,8 @@ Trust-scoped host environment policy:
 | --- | --- |
 | `workflow.schema` / `.sources` / `.check` / `.apply` | Discover schema, read/validate/publish YAML collections atomically |
 | `workflow.default.get` / `.set` / `.reset` | Manage global default workflow template for new Projects |
-| `workflow.list` / `.get` / `.runs` / `.run` | Inspect immutable revision history and active/historical `WorkflowRun`s |
-| `workflow.start` / `.decide` / `.deliver` / `.stop` | Start runs, submit human approval/rework, retry Queue Merge, or cancel runs |
+| `workflow.list` / `.get` / `.runs` / `.run` / `.step.output` | Inspect immutable revision history, active/historical `WorkflowRun`s, and full on-demand step `$CANBAN_OUTPUT` / branch details |
+| `workflow.start` / `.decide` / `.replay` / `.deliver` / `.stop` | Start runs, submit human approval/rework (including `grant_reworks`), safely replay failed/paused steps, retry Queue Merge, or cancel runs |
 | `batch.bind` / `batch.report` | Bind ACP Merge Agent (`MergeBatch.thread_id`) and report resolution or `--evict` |
 | `card.hold_auto_merge` / `card.continue` | Toggle auto-merge hold or approve/continue a human gate |
 | `review.preview` / `review.merge` | Read-only diff preview token and idempotent local merge |
@@ -196,6 +197,6 @@ Trust-scoped host environment policy:
 
 ## Migrations and Verification
 
-Linear YAML schema migrations live in `crates/workflow-engine/src/migrations.rs` (`BASELINE = 1`, `CURRENT = 15`). `source::parse`, `workflow.apply`, and `AppServer` startup automatically upgrade older supported YAML revisions to `CURRENT` while keeping historical revisions immutable and in-flight runs pinned to their captured revision.
+Linear YAML schema migrations live in `crates/workflow-engine/src/migrations.rs` (`BASELINE = 1`, `CURRENT = 16`). `source::parse`, `workflow.apply`, and `AppServer` startup automatically upgrade older supported YAML revisions to `CURRENT` while keeping historical revisions immutable and in-flight runs pinned to their captured revision.
 
 Verification is driven by `canban-sim` (`workflow_faults`, `review_and_events`, `merge_queue`, `chaos`) and retained `mise run test` suites.

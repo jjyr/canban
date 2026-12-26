@@ -7,7 +7,7 @@ use crate::source::Document;
 use anyhow::{Result, ensure};
 
 pub const BASELINE: u32 = 1;
-pub const CURRENT: u32 = 15;
+pub const CURRENT: u32 = 16;
 
 pub struct Migration {
     pub version: u32,
@@ -70,6 +70,10 @@ const STEPS: &[Migration] = &[
     Migration {
         version: 15,
         up: v15_agent_bot_and_runtime,
+    },
+    Migration {
+        version: 16,
+        up: v16_parallel_and_max_reworks,
     },
 ];
 
@@ -548,6 +552,45 @@ fn v15_agent_bot_and_runtime(doc: &mut Document) -> Result<()> {
     Ok(())
 }
 
+/// Schema 16: Adds `max_reworks` loop guardrails and `uses: parallel` read-only fan-out.
+/// Strips redundant defaults on `parallel` and `script` steps while keeping all `schema: 1..=15`
+/// workflows 100% behaviorally identical.
+fn v16_parallel_and_max_reworks(doc: &mut Document) -> Result<()> {
+    for step in &mut doc.steps {
+        let kind = step.kind().to_owned();
+        if kind == "parallel" {
+            if step
+                .with
+                .get("mode")
+                .and_then(|v| v.as_str())
+                .is_some_and(|m| m.trim().is_empty() || m.trim() == "read_only")
+            {
+                step.with.remove("mode");
+            }
+            if step
+                .with
+                .get("failure_policy")
+                .and_then(|v| v.as_str())
+                .is_some_and(|p| p.trim().is_empty() || p.trim() == "allow_partial")
+            {
+                step.with.remove("failure_policy");
+            }
+            if step.with.get("publish_draft").and_then(|v| v.as_bool()) == Some(true) {
+                step.with.remove("publish_draft");
+            }
+            if step.with.get("timeout_seconds").and_then(|v| v.as_u64())
+                == Some(canban_types::DEFAULT_PARALLEL_TIMEOUT_SECONDS)
+            {
+                step.with.remove("timeout_seconds");
+            }
+        }
+        if kind == "script" && doc.max_reworks.is_none() && step.max_reworks == Some(1) {
+            step.max_reworks = None;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -891,7 +934,7 @@ steps:
             .unwrap()
             .expect("v14 should upgrade to v15");
         let d15 = crate::source::parse(&upgraded_v14).unwrap();
-        assert_eq!(d15.schema, 15);
+        assert_eq!(d15.schema, CURRENT);
         assert!(d15.steps[0].with.is_empty());
         assert_eq!(
             d15.steps[1].with.get("runtime"),

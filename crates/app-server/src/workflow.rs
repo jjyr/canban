@@ -651,7 +651,8 @@ impl AppServer {
             self.dispatch_web_push(msg);
         }
         let dispatched_agents = self.pump_workflow_agent_steps()?;
-        Ok(changed || dispatched_agents)
+        let dispatched_parallel = self.pump_workflow_parallel_steps()?;
+        Ok(changed || dispatched_agents || dispatched_parallel)
     }
 
     /// Dispatches active `WorkflowRun`s paused at `WorkflowStep::Agent` (`waiting_agent`)
@@ -1300,7 +1301,9 @@ impl AppServer {
                     "workflow.get":{"workflow_id":"published ID","revision":"optional historical revision"},
                     "workflow.run":{"run_id":"WorkflowRun ID"},
                     "workflow.runs":{"card_id":"optional Card ID"},
-                    "workflow.decide":{"run_id":"WorkflowRun ID","visit":"current run.visit","revision":"current Card.revision","decision":"approve | rework","feedback":"optional rework instructions","request_key":"optional idempotency key"},
+                    "workflow.decide":{"run_id":"WorkflowRun ID","visit":"current run.visit","revision":"current Card.revision","decision":"approve | rework","feedback":"optional rework instructions","grant_reworks":"optional additional rework cycles when circuit breaker tripped","request_key":"optional idempotency key"},
+                    "workflow.step.output":{"run_id":"WorkflowRun ID","step_id":"Step ID","visit":"optional visit number"},
+                    "workflow.replay":{"run_id":"WorkflowRun ID","step_id":"Step ID to replay from","revision":"current Card.revision (when card-bound)","confirm_side_effects":"optional bool","skip_completed_side_effects":"optional bool (default true)","request_key":"optional idempotency key"},
                     "workflow.deliver":{"card_id":"Card ID","revision":"current Card.revision","request_key":"optional idempotency key"},
                     "workflow.stop":{"run_id":"WorkflowRun ID"},
                     "schedule.list":{"project_id":"optional Project ID or `__global`"},
@@ -1325,7 +1328,7 @@ impl AppServer {
                     "yaml":yaml,
                     "source_operations":source_operations,
                     "step_types":step_types,
-                    "operations":["workflow.sources","workflow.check","workflow.apply","workflow.prompt","workflow.default.get","workflow.default.set","workflow.default.reset","workflow.list","workflow.get","workflow.start","workflow.runs","workflow.run","workflow.decide","workflow.deliver","workflow.stop","schedule.list","schedule.runs","schedule.create","schedule.trigger","schedule.toggle","schedule.delete","schedule.read_artifact","worktree.gc","card.hold_auto_merge","event.list","subscription.save","subscription.list","subscription.deliveries","subscription.ack"],
+                    "operations":["workflow.sources","workflow.check","workflow.apply","workflow.prompt","workflow.default.get","workflow.default.set","workflow.default.reset","workflow.list","workflow.get","workflow.start","workflow.runs","workflow.run","workflow.step.output","workflow.replay","workflow.decide","workflow.deliver","workflow.stop","schedule.list","schedule.runs","schedule.create","schedule.trigger","schedule.toggle","schedule.delete","schedule.read_artifact","worktree.gc","card.hold_auto_merge","event.list","subscription.save","subscription.list","subscription.deliveries","subscription.ack"],
                     "parameters":parameters,
                     "selector_fields":["project_id","card_id","repository","subject","types","column","changed_fields","actor","origin","source_kind","reason","reply_to","include_related","include_initial"],
                     "subscription_targets":[{"type":"consumer"},{"type":"workflow","workflow_id":"published ID","entry":"entry name","card_id":"optional fixed Card ID"}],
@@ -1386,6 +1389,115 @@ impl AppServer {
                     .db()
                     .get::<WorkflowRun>(strp(&p, "run_id")?)?
             )),
+            "workflow.step.output" => {
+                let run_id = strp(&p, "run_id")?;
+                let step_id = strp(&p, "step_id")?;
+                let visit_filter = p["visit"].as_u64();
+                let run: WorkflowRun = self.store.lock().unwrap().db().get(run_id)?;
+                ensure!(
+                    run.definition.steps.contains_key(step_id),
+                    "Unknown step `{step_id}` in run `{run_id}`"
+                );
+                let output = run.outputs.get(step_id).cloned().unwrap_or(Value::Null);
+                let history: Vec<Value> = run
+                    .history
+                    .iter()
+                    .filter(|h| {
+                        h["step"].as_str() == Some(step_id)
+                            && visit_filter.is_none_or(|v| h["visit"].as_u64() == Some(v))
+                    })
+                    .cloned()
+                    .collect();
+                let parallel_state =
+                    if run.inputs["parallel_state"]["step"].as_str() == Some(step_id) {
+                        run.inputs["parallel_state"].clone()
+                    } else {
+                        Value::Null
+                    };
+                Ok(json!({
+                    "run_id": run.id,
+                    "step_id": step_id,
+                    "output": output,
+                    "history": history,
+                    "parallel_state": parallel_state,
+                }))
+            }
+            "workflow.replay" => {
+                ensure!(
+                    p["execution"].is_null(),
+                    "Replaying a workflow step requires a user invocation"
+                );
+                let run_id = strp(&p, "run_id")?.to_owned();
+                let step_id = strp(&p, "step_id")?.to_owned();
+                let confirm_side_effects = p["confirm_side_effects"].as_bool().unwrap_or(false);
+                let skip_completed_side_effects =
+                    p["skip_completed_side_effects"].as_bool().unwrap_or(true);
+                let restored_env = self.load_private_step_env_snapshot(&run_id, &step_id);
+                let res = self.mutate(method, &p, |db| {
+                    let mut run: WorkflowRun = db.get(&run_id)?;
+                    let mut card_opt = match run.card_id.as_deref() {
+                        Some(cid) => {
+                            let c: Card = db.get(cid)?;
+                            revise(&c, &p)?;
+                            Some(c)
+                        }
+                        None => None,
+                    };
+                    let target_stage = db
+                        .list::<WorkflowRevision>()?
+                        .into_iter()
+                        .find(|r| {
+                            r.workflow_id == run.workflow_id
+                                && r.revision == run.definition_revision
+                        })
+                        .and_then(|rev| rev.source_yaml)
+                        .and_then(|src| canban_workflow_engine::source::parse(&src).ok())
+                        .and_then(|doc| {
+                            canban_workflow_engine::source::step_stages(&doc)
+                                .get(&step_id)
+                                .cloned()
+                        });
+                    let outcome = engine::WorkflowTx::at(db, self.now_ms()).replay(
+                        card_opt.as_mut(),
+                        &mut run,
+                        engine::ReplayRequest {
+                            step_id: &step_id,
+                            target_stage: target_stage.as_deref(),
+                            confirm_side_effects,
+                            skip_completed_side_effects,
+                            restored_env: restored_env.as_ref(),
+                        },
+                    )?;
+                    match outcome {
+                        engine::ReplayOutcome::RequiresConfirmation { side_effect_steps } => {
+                            Ok(json!({
+                                "replayed": false,
+                                "requires_confirmation": true,
+                                "side_effect_steps": side_effect_steps,
+                                "run_id": run.id,
+                                "step_id": step_id,
+                            }))
+                        }
+                        engine::ReplayOutcome::Replayed => Ok(json!({
+                            "replayed": true,
+                            "requires_confirmation": false,
+                            "run_id": run.id,
+                            "card_id": run.card_id,
+                            "revision": card_opt.as_ref().map(|c| c.revision),
+                            "step_id": step_id,
+                            "visit": run.visit,
+                            "state": run.state,
+                            "stage": card_opt.as_ref().map(|c| c.stage.clone()),
+                        })),
+                    }
+                })?;
+                if res["replayed"] == true {
+                    let _ = self.pump_workflow_bot_outputs();
+                    self.request_deliveries();
+                    self.request_scripts();
+                }
+                Ok(res)
+            }
             "workflow.start" => {
                 let res = self.mutate(method, &p, |db| {
                     let mut card: Card = db.get(strp(&p, "card_id")?)?;
@@ -1447,7 +1559,8 @@ impl AppServer {
                     }
                     Ok(json!({"stopped":true,"live_agents_terminated":false}))
                 })?;
-                let cancelled_acp = self.cancel_workflow_turns(&run_id);
+                let cancelled_acp = self.cancel_workflow_turns(&run_id)
+                    || self.cancel_parallel_branches_for_run(&run_id);
                 if let Some(cid) = stopped_card_id {
                     self.cancel_card_workflow_turns(&cid);
                 }
@@ -1479,9 +1592,10 @@ impl AppServer {
                     engine::WorkflowTx::at(db, self.now_ms()).approve(
                         &mut card,
                         &mut run,
-                        engine::ApprovalDecision::from_flag(
+                        engine::ApprovalDecision::from_flag_with_grant(
                             decision == "rework",
                             p["feedback"].as_str(),
+                            p["grant_reworks"].as_u64().map(|v| v as u32),
                         ),
                     )?;
                     Ok(json!(run))

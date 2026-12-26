@@ -110,17 +110,204 @@ impl<'a> StartWorkflowSpec<'a> {
 #[derive(Clone, Copy, Debug)]
 pub enum ApprovalDecision<'a> {
     Approve,
-    Rework { feedback: Option<&'a str> },
+    Rework {
+        feedback: Option<&'a str>,
+        grant_reworks: Option<u32>,
+    },
 }
 
 impl<'a> ApprovalDecision<'a> {
     pub fn from_flag(rework: bool, feedback: Option<&'a str>) -> Self {
+        Self::from_flag_with_grant(rework, feedback, None)
+    }
+
+    pub fn from_flag_with_grant(
+        rework: bool,
+        feedback: Option<&'a str>,
+        grant_reworks: Option<u32>,
+    ) -> Self {
         if rework {
-            Self::Rework { feedback }
+            Self::Rework {
+                feedback,
+                grant_reworks,
+            }
         } else {
             Self::Approve
         }
     }
+}
+
+/// Terminal outcome of a single `WorkflowStep::Parallel` read-only review branch.
+#[derive(Clone, Debug)]
+pub struct ParallelBranchOutcome {
+    pub status: String, // "completed" | "failed" | "timed_out" | "cancelled"
+    pub duration_ms: u64,
+    pub verdict: Option<String>, // "approve" | "request_changes" | "comment"
+    pub summary: String,
+    pub blocker_count: u32,
+    pub nit_count: u32,
+    pub blocker_lines: Vec<String>,
+    pub error: Option<String>,
+    pub artifact_path: Option<String>,
+}
+
+/// Barrier status returned after recording a single parallel branch outcome.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParallelBarrierResult {
+    /// Still waiting on other pending/running branches.
+    Pending,
+    /// `fail_fast` tripped; caller should cancel all remaining in-flight branches.
+    FailFastCancelled { remaining_branches: Vec<String> },
+    /// Barrier completed (either succeeded or paused at Human Gate / routed to `on_failure`).
+    Finished { succeeded: bool, partial: bool },
+}
+
+/// Parameters for `WorkflowTx::replay`.
+#[derive(Clone, Debug)]
+pub struct ReplayRequest<'a> {
+    pub step_id: &'a str,
+    pub target_stage: Option<&'a str>,
+    pub confirm_side_effects: bool,
+    pub skip_completed_side_effects: bool,
+    pub restored_env: Option<&'a BTreeMap<String, String>>,
+}
+
+/// Result of `WorkflowTx::replay`.
+#[derive(Clone, Debug)]
+pub enum ReplayOutcome {
+    RequiresConfirmation { side_effect_steps: Vec<String> },
+    Replayed,
+}
+
+const MAX_HISTORY_ENTRIES: usize = 64;
+const MAX_OUTPUT_PREVIEW_BYTES: usize = 512;
+
+fn push_history(run: &mut WorkflowRun, entry: Value) {
+    run.history.push(entry);
+    if run.history.len() > MAX_HISTORY_ENTRIES * 2 {
+        let drain_count = run.history.len() - MAX_HISTORY_ENTRIES;
+        run.history.drain(..drain_count);
+    }
+}
+
+fn bounded_output_preview(output: &Value) -> (Value, bool) {
+    const SCALAR_KEYS: &[&str] = &[
+        "verdict",
+        "blocker_count",
+        "nit_count",
+        "exit_code",
+        "timed_out",
+        "outcome",
+        "duration_ms",
+        "partial",
+        "completed_branches",
+        "failed_branches",
+        "choice",
+    ];
+    let Some(obj) = output.as_object() else {
+        let encoded = serde_json::to_string(output).unwrap_or_default();
+        if encoded.len() <= MAX_OUTPUT_PREVIEW_BYTES {
+            return (output.clone(), false);
+        }
+        return (Value::Null, true);
+    };
+    let mut preview = serde_json::Map::new();
+    let mut truncated = false;
+    for key in SCALAR_KEYS {
+        if let Some(val) = obj.get(*key)
+            && (val.is_boolean() || val.is_number() || val.is_string() || val.is_null())
+        {
+            preview.insert((*key).to_owned(), val.clone());
+        }
+    }
+    let mut size = serde_json::to_string(&preview).map_or(0, |s| s.len());
+    for (k, v) in obj {
+        if preview.contains_key(k) || matches!(k.as_str(), "path" | "branches" | "findings") {
+            if matches!(k.as_str(), "branches" | "findings") {
+                truncated = true;
+            }
+            continue;
+        }
+        if v.is_boolean() || v.is_number() || v.is_string() {
+            let entry_len = k.len() + serde_json::to_string(v).map_or(0, |s| s.len()) + 6;
+            if size + entry_len <= MAX_OUTPUT_PREVIEW_BYTES {
+                preview.insert(k.clone(), v.clone());
+                size += entry_len;
+            } else {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    if serde_json::to_string(&preview).map_or(0, |s| s.len()) > MAX_OUTPUT_PREVIEW_BYTES {
+        let mut minimal = serde_json::Map::new();
+        for key in [
+            "verdict",
+            "blocker_count",
+            "nit_count",
+            "exit_code",
+            "duration_ms",
+        ] {
+            if let Some(v) = preview.get(key) {
+                minimal.insert(key.to_owned(), v.clone());
+            }
+        }
+        return (Value::Object(minimal), true);
+    }
+    (Value::Object(preview), truncated)
+}
+
+fn last_entered_at(run: &WorkflowRun, step_id: &str) -> Option<u64> {
+    run.history
+        .iter()
+        .rev()
+        .find(|h| {
+            h["step"].as_str() == Some(step_id)
+                && h["visit"].as_u64() == Some(u64::from(run.visit))
+                && h["event"].as_str() == Some("entered")
+        })
+        .and_then(|h| h["at"].as_u64())
+}
+
+fn step_is_skipped_side_effect(run: &WorkflowRun, step_id: &str) -> bool {
+    run.inputs["skipped_side_effect_steps"]
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(step_id)))
+}
+
+fn collect_downstream_steps(
+    def: &WorkflowDefinition,
+    start: &str,
+) -> std::collections::BTreeSet<String> {
+    let mut visited = std::collections::BTreeSet::new();
+    let mut stack = vec![start.to_owned()];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur.clone()) {
+            continue;
+        }
+        if let Some(step) = def.steps.get(&cur) {
+            if let Some(next) = step.next() {
+                stack.push(next.to_owned());
+            }
+            if let WorkflowStep::Condition {
+                then,
+                otherwise,
+                then_is_rework,
+                otherwise_is_rework,
+                ..
+            } = step
+            {
+                if !then_is_rework {
+                    stack.push(then.clone());
+                }
+                if !otherwise_is_rework {
+                    stack.push(otherwise.clone());
+                }
+            }
+        }
+    }
+    visited
 }
 
 /// Completed script step payload (`$CANBAN_OUTPUT` + `$CANBAN_ENV`).
@@ -255,8 +442,31 @@ impl<'a> WorkflowTx<'a> {
 
     fn advance_step(&self, run: &mut WorkflowRun, to: Option<String>) {
         if let Some(step) = &run.step {
-            run.history
-                .push(json!({"step":step,"visit":run.visit,"event":"completed","at":self.now_ms}));
+            let entered_at = last_entered_at(run, step);
+            let duration_ms = entered_at.map(|ts| self.now_ms.saturating_sub(ts));
+            let (output_preview, output_truncated) = run
+                .outputs
+                .get(step)
+                .map(bounded_output_preview)
+                .unwrap_or((Value::Null, false));
+            let mut entry = json!({
+                "step": step,
+                "visit": run.visit,
+                "event": "completed",
+                "outcome": "completed",
+                "at": self.now_ms,
+            });
+            if let Some(ts) = entered_at {
+                entry["entered_at"] = json!(ts);
+            }
+            if let Some(dur) = duration_ms {
+                entry["duration_ms"] = json!(dur);
+            }
+            if !output_preview.is_null() {
+                entry["output_preview"] = output_preview;
+                entry["output_truncated"] = json!(output_truncated);
+            }
+            push_history(run, entry);
         }
         run.step = to;
         run.terminal_id = None;
@@ -264,6 +474,107 @@ impl<'a> WorkflowTx<'a> {
         run.state = "running".into();
         run.visit += 1;
         run.updated_at = self.now_ms;
+    }
+
+    /// Evaluates whether a guarded rework transition at `step_id` is within `max_reworks` budget.
+    /// Returns `Ok(Some((attempt, limit)))` when under budget (incrementing persisted counters),
+    /// or `Ok(None)` when budget is exhausted (persisting `circuit_breaker` and pausing in
+    /// `waiting_approval`).
+    fn try_guarded_rework(
+        &self,
+        card: Option<&mut Card>,
+        run: &mut WorkflowRun,
+        step_id: &str,
+        step_limit: u32,
+        rework_target: &str,
+        forward_target: Option<&str>,
+    ) -> Result<Option<(u32, u32)>> {
+        let mut counts = run
+            .inputs
+            .get("rework_counts")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut steps_map = counts
+            .get("steps")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let step_count = steps_map.get(step_id).and_then(Value::as_u64).unwrap_or(0) as u32;
+        let total_count = counts.get("total").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let total_bonus = counts
+            .get("total_bonus")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
+        let effective_total_limit = run
+            .definition
+            .max_reworks
+            .map(|l| l.saturating_add(total_bonus));
+
+        let step_exhausted = step_count >= step_limit;
+        let total_exhausted = effective_total_limit.is_some_and(|l| total_count >= l);
+        if !step_exhausted && !total_exhausted {
+            let next_step = step_count + 1;
+            let next_total = total_count + 1;
+            steps_map.insert(step_id.to_owned(), json!(next_step));
+            counts.insert("steps".into(), Value::Object(steps_map));
+            counts.insert("total".into(), json!(next_total));
+            counts.insert("total_bonus".into(), json!(total_bonus));
+            counts.remove("circuit_breaker");
+            run.inputs["rework_counts"] = Value::Object(counts);
+            return Ok(Some((next_step, step_limit)));
+        }
+
+        let (disp_count, disp_limit) = if step_exhausted {
+            (step_count, step_limit)
+        } else {
+            (total_count, effective_total_limit.unwrap_or(step_limit))
+        };
+        let breaker = CircuitBreakerState {
+            step: step_id.to_owned(),
+            target: rework_target.to_owned(),
+            forward_target: forward_target.map(str::to_owned),
+            step_count,
+            step_limit,
+            total_count,
+            total_limit: effective_total_limit,
+            tripped_at: self.now_ms,
+        };
+        counts.insert("steps".into(), Value::Object(steps_map));
+        counts.insert("total".into(), json!(total_count));
+        counts.insert("total_bonus".into(), json!(total_bonus));
+        counts.insert("circuit_breaker".into(), serde_json::to_value(&breaker)?);
+        run.inputs["rework_counts"] = Value::Object(counts);
+
+        let reason = format!("Rework limit ({disp_count}/{disp_limit})");
+        if let Some(c) = card {
+            self.attention(c, &reason)?;
+            c.human_gate = Some(HumanGate {
+                reason: reason.clone(),
+                terminal_id: run.terminal_id.clone(),
+                next_stage: None,
+            });
+            c.revision += 1;
+            run.input_digest = card_digest(self.db, c);
+            self.db.save(c)?;
+        }
+        run.state = "waiting_approval".into();
+        run.error = Some(reason.clone());
+        run.updated_at = self.now_ms;
+        push_history(
+            run,
+            json!({
+                "step": step_id,
+                "visit": run.visit,
+                "event": "circuit_breaker_tripped",
+                "outcome": "circuit_broken",
+                "rework_attempt": [disp_count, disp_limit],
+                "at": self.now_ms,
+            }),
+        );
+        self.db.save(run)?;
+        self.record(run, "workflow.circuit_breaker_tripped", &reason)?;
+        Ok(None)
     }
 
     fn stop_active_run(&self, run: &mut WorkflowRun, state: &str) -> Result<()> {
@@ -405,10 +716,11 @@ impl<'a> WorkflowTx<'a> {
                     equals,
                     then,
                     otherwise,
+                    ..
                 } => {
-                    run.history.push(
-                        json!({"step":key,"visit":run.visit,"at":self.now_ms,"event":"entered"}),
-                    );
+                    let entered =
+                        json!({"step":key,"visit":run.visit,"at":self.now_ms,"event":"entered"});
+                    push_history(&mut run, entered);
                     let mut card_val = serde_json::to_value(&*card)?;
                     if let Some(obj) = card_val.as_object_mut() {
                         obj.insert("source_trust".into(), json!(card.trust_level()));
@@ -578,6 +890,7 @@ impl<'a> WorkflowTx<'a> {
                     let rework_label = match run.inputs["rework_origin"].as_str() {
                         Some("merge_conflict") => "Merge conflict to resolve before delivery",
                         Some("script_failure") => "Workflow script failure to fix",
+                        Some("review_rework") => "Adversarial review blockers to fix",
                         _ => "Human rework feedback for this visit",
                     };
                     let rework_note = run.inputs["rework_feedback"]
@@ -724,6 +1037,9 @@ impl<'a> WorkflowTx<'a> {
                     equals,
                     then,
                     otherwise,
+                    max_reworks,
+                    then_is_rework,
+                    otherwise_is_rework,
                 } => {
                     let mut card_val = serde_json::to_value(&*card)?;
                     if let Some(obj) = card_val.as_object_mut() {
@@ -731,23 +1047,126 @@ impl<'a> WorkflowTx<'a> {
                     }
                     let context =
                         json!({"inputs":run.inputs,"outputs":run.outputs,"card":card_val});
-                    self.advance_step(
+                    let actual = context.pointer(&pointer).cloned().unwrap_or(Value::Null);
+                    let matched = condition_matches(context.pointer(&pointer), &equals);
+                    let chosen = if matched {
+                        then.clone()
+                    } else {
+                        otherwise.clone()
+                    };
+                    let is_rework =
+                        (matched && then_is_rework) || (!matched && otherwise_is_rework);
+                    let forward_target = if matched {
+                        otherwise.as_str()
+                    } else {
+                        then.as_str()
+                    };
+                    let branch_decision = json!({
+                        "pointer": pointer,
+                        "actual": actual,
+                        "expected": equals,
+                        "matched": matched,
+                        "chosen": chosen,
+                        "is_rework": is_rework,
+                    });
+                    if is_rework {
+                        let step_limit = max_reworks.or(run.definition.max_reworks).unwrap_or(1);
+                        let Some((attempt, limit)) = self.try_guarded_rework(
+                            Some(card),
+                            run,
+                            &key,
+                            step_limit,
+                            &chosen,
+                            Some(forward_target),
+                        )?
+                        else {
+                            break;
+                        };
+                        push_history(
+                            run,
+                            json!({
+                                "step": key,
+                                "visit": run.visit,
+                                "event": "completed",
+                                "outcome": "reworked",
+                                "duration_ms": 0,
+                                "rework_attempt": [attempt, limit],
+                                "branch_decision": branch_decision,
+                                "at": self.now_ms,
+                            }),
+                        );
+                        self.record(
+                            run,
+                            "workflow.rework_triggered",
+                            &format!("Rework {attempt}/{limit} → {chosen}"),
+                        )?;
+                        run.step = Some(chosen);
+                        run.terminal_id = None;
+                        run.error = None;
+                        run.state = "running".into();
+                        run.visit += 1;
+                        run.updated_at = self.now_ms;
+                    } else {
+                        push_history(
+                            run,
+                            json!({
+                                "step": key,
+                                "visit": run.visit,
+                                "event": "completed",
+                                "outcome": "completed",
+                                "duration_ms": 0,
+                                "branch_decision": branch_decision,
+                                "at": self.now_ms,
+                            }),
+                        );
+                        run.step = Some(chosen);
+                        run.terminal_id = None;
+                        run.error = None;
+                        run.state = "running".into();
+                        run.visit += 1;
+                        run.updated_at = self.now_ms;
+                    }
+                }
+                WorkflowStep::Parallel {
+                    branches, next: to, ..
+                } => {
+                    let mut branch_map = serde_json::Map::new();
+                    for b in &branches {
+                        branch_map.insert(
+                            b.id.clone(),
+                            json!({
+                                "status": "pending",
+                                "retry_count": 0,
+                            }),
+                        );
+                    }
+                    run.inputs["pending_next"] = json!(to);
+                    run.inputs["parallel_state"] = json!({
+                        "step": key,
+                        "visit": run.visit,
+                        "started_at": self.now_ms,
+                        "branches": branch_map,
+                    });
+                    run.input_digest = card_digest(self.db, card);
+                    run.terminal_id = None;
+                    run.error = None;
+                    run.state = "waiting_parallel".into();
+                    self.record(
                         run,
-                        Some(if condition_matches(context.pointer(&pointer), &equals) {
-                            then
-                        } else {
-                            otherwise
-                        }),
-                    );
+                        "workflow.parallel_started",
+                        &format!("Parallel review ({} branches)", branches.len()),
+                    )?;
                 }
                 WorkflowStep::Notify { message, next: to } => {
-                    self.db.save(&canban_notifications::attention_at(
-                        &card.project_id,
-                        &card.id,
-                        &message,
-                        self.now_ms,
-                    ))?;
-                    self.record(run, "workflow.notified", &message)?;
+                    if !step_is_skipped_side_effect(run, &key) {
+                        self.db.save(&canban_notifications::attention_at(
+                            &card.project_id,
+                            &card.id,
+                            &message,
+                            self.now_ms,
+                        ))?;
+                        self.record(run, "workflow.notified", &message)?;
+                    }
                     self.advance_step(run, to);
                 }
                 WorkflowStep::Admit { next: to, .. } => {
@@ -760,8 +1179,10 @@ impl<'a> WorkflowTx<'a> {
                     next: ref to,
                     ..
                 } => {
-                    queue_bot_post(run, &key, bot_post, self.now_ms);
-                    self.record(run, "workflow.bot_post", message)?;
+                    if !step_is_skipped_side_effect(run, &key) {
+                        queue_bot_post(run, &key, bot_post, self.now_ms);
+                        self.record(run, "workflow.bot_post", message)?;
+                    }
                     self.advance_step(run, to.clone());
                 }
                 ref bot_ask @ WorkflowStep::BotAsk { ref title, .. } => {
@@ -979,12 +1400,140 @@ impl<'a> WorkflowTx<'a> {
             matches!(run.state.as_str(), "waiting_approval" | "stale"),
             "Workflow is not awaiting a decision"
         );
-        let (rework, feedback) = match decision {
-            ApprovalDecision::Approve => (false, None),
-            ApprovalDecision::Rework { feedback } => (true, feedback),
+        let (rework, feedback, grant_reworks) = match decision {
+            ApprovalDecision::Approve => (false, None, None),
+            ApprovalDecision::Rework {
+                feedback,
+                grant_reworks,
+            } => (true, feedback, grant_reworks),
         };
         let key = run.step.clone().context("No pending step")?;
+        let active_breaker = run.circuit_breaker();
+        if let Some(breaker) = active_breaker {
+            let clean_feedback = feedback.map(str::trim).filter(|s| !s.is_empty());
+            let mut counts = run
+                .inputs
+                .get("rework_counts")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            counts.remove("circuit_breaker");
+            if rework {
+                let grant = grant_reworks
+                    .unwrap_or(1)
+                    .clamp(1, breaker.step_limit.max(1));
+                let mut steps_map = counts
+                    .get("steps")
+                    .and_then(Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                let reset_step_count = breaker.step_limit.saturating_sub(grant);
+                steps_map.insert(breaker.step.clone(), json!(reset_step_count));
+                counts.insert("steps".into(), Value::Object(steps_map));
+                if let Some(total_lim) = breaker.total_limit
+                    && breaker.total_count >= total_lim
+                {
+                    let bonus = counts
+                        .get("total_bonus")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as u32;
+                    counts.insert("total_bonus".into(), json!(bonus.saturating_add(grant)));
+                }
+                run.inputs["rework_counts"] = Value::Object(counts);
+                if let Some(note) = clean_feedback {
+                    run.inputs["rework_feedback"] = json!(note);
+                    run.inputs["rework_origin"] = Value::Null;
+                }
+                push_history(
+                    run,
+                    json!({
+                        "step": key,
+                        "visit": run.visit,
+                        "decision": "rework_granted",
+                        "grant_reworks": grant,
+                        "feedback": clean_feedback,
+                        "at": self.now_ms,
+                    }),
+                );
+                card.human_gate = None;
+                card.attention = None;
+                card.revision += 1;
+                run.input_digest = card_digest(self.db, card);
+                run.step = Some(breaker.target.clone());
+                run.terminal_id = None;
+                run.error = None;
+                run.state = "running".into();
+                run.visit += 1;
+                run.updated_at = self.now_ms;
+                self.record(
+                    run,
+                    "workflow.rework",
+                    clean_feedback.unwrap_or("Human granted additional rework"),
+                )?;
+                return self.drive(card, run);
+            } else {
+                // Override & continue along forward_target (or retry script when script breaker).
+                let is_script = matches!(&run.definition.steps[&key], WorkflowStep::Script { .. });
+                if is_script {
+                    let mut steps_map = counts
+                        .get("steps")
+                        .and_then(Value::as_object)
+                        .cloned()
+                        .unwrap_or_default();
+                    steps_map.insert(breaker.step.clone(), json!(0));
+                    counts.insert("steps".into(), Value::Object(steps_map));
+                    run.inputs["rework_counts"] = Value::Object(counts);
+                    if let Some(obj) = run.inputs.as_object_mut() {
+                        obj.remove("script_terminal");
+                        obj.remove("rework_feedback");
+                        obj.remove("rework_origin");
+                    }
+                    push_history(
+                        run,
+                        json!({
+                            "step": key,
+                            "visit": run.visit,
+                            "decision": "retry",
+                            "at": self.now_ms,
+                        }),
+                    );
+                    card.human_gate = None;
+                    card.attention = None;
+                    card.revision += 1;
+                    run.error = None;
+                    run.input_digest = card_digest(self.db, card);
+                    run.step = Some(key.clone());
+                    run.terminal_id = None;
+                    run.state = "running".into();
+                    run.visit += 1;
+                    run.updated_at = self.now_ms;
+                    self.record(run, "workflow.approved", "Retrying script")?;
+                    return self.drive(card, run);
+                }
+                run.inputs["rework_counts"] = Value::Object(counts);
+                push_history(
+                    run,
+                    json!({
+                        "step": key,
+                        "visit": run.visit,
+                        "decision": "circuit_breaker_override",
+                        "at": self.now_ms,
+                    }),
+                );
+                card.human_gate = None;
+                card.attention = None;
+                card.revision += 1;
+                run.input_digest = card_digest(self.db, card);
+                let forward = breaker
+                    .forward_target
+                    .or_else(|| run.definition.steps[&key].next().map(str::to_owned));
+                self.advance_step(run, forward);
+                self.record(run, "workflow.approved", "Circuit breaker overridden")?;
+                return self.drive(card, run);
+            }
+        }
         let is_script = matches!(&run.definition.steps[&key], WorkflowStep::Script { .. });
+        let is_parallel = matches!(&run.definition.steps[&key], WorkflowStep::Parallel { .. });
         let to = if rework {
             match &run.definition.steps[&key] {
                 WorkflowStep::Approval {
@@ -996,6 +1545,10 @@ impl<'a> WorkflowTx<'a> {
                 WorkflowStep::Script {
                     on_failure: Some(to),
                     ..
+                }
+                | WorkflowStep::Parallel {
+                    on_failure: Some(to),
+                    ..
                 } => Some(to.clone()),
                 WorkflowStep::Agent { .. } if run.state == "stale" => Some(key.clone()),
                 _ => bail!("No rework path configured"),
@@ -1003,7 +1556,9 @@ impl<'a> WorkflowTx<'a> {
         } else {
             let skip_digest = matches!(
                 &run.definition.steps[&key],
-                WorkflowStep::Script { .. } | WorkflowStep::Deliver { .. }
+                WorkflowStep::Script { .. }
+                    | WorkflowStep::Deliver { .. }
+                    | WorkflowStep::Parallel { .. }
             );
             ensure!(
                 skip_digest || card_digest(self.db, card) == run.input_digest,
@@ -1013,6 +1568,17 @@ impl<'a> WorkflowTx<'a> {
                 run.state == "waiting_approval",
                 "Stale work cannot be approved"
             );
+            if is_parallel {
+                card.human_gate = None;
+                card.attention = None;
+                card.revision += 1;
+                run.error = None;
+                run.input_digest = card_digest(self.db, card);
+                let next_step = run.definition.steps[&key].next().map(str::to_owned);
+                self.advance_step(run, next_step);
+                self.record(run, "workflow.approved", "Human approved parallel step")?;
+                return self.drive(card, run);
+            }
             if let WorkflowStep::Deliver {
                 target_branch,
                 strategy,
@@ -1194,16 +1760,22 @@ impl<'a> WorkflowTx<'a> {
             obj.remove("script_started_at");
             obj.remove("script_terminal");
         }
-        run.history.push(json!({
-            "step": key,
-            "visit": run.visit,
-            "event": "completed",
-            "duration_ms": duration_ms,
-            "exit_code": outcome.output["exit_code"],
-            "path": outcome.output["path"],
-            "outputs": outcome.output,
-            "at": self.now_ms,
-        }));
+        let (preview, truncated) = bounded_output_preview(&outcome.output);
+        push_history(
+            run,
+            json!({
+                "step": key,
+                "visit": run.visit,
+                "event": "completed",
+                "outcome": "completed",
+                "duration_ms": duration_ms,
+                "exit_code": outcome.output["exit_code"],
+                "path": outcome.output["path"],
+                "output_preview": preview,
+                "output_truncated": truncated,
+                "at": self.now_ms,
+            }),
+        );
         run.outputs.insert(key, outcome.output);
         Ok(run.inputs["pending_next"].as_str().map(str::to_owned))
     }
@@ -1219,8 +1791,12 @@ impl<'a> WorkflowTx<'a> {
             "Workflow is not running a script"
         );
         let key = run.step.clone().context("Missing Script step")?;
-        let on_failure = match run.definition.steps.get(&key) {
-            Some(WorkflowStep::Script { on_failure, .. }) => on_failure.clone(),
+        let (on_failure, step_max_reworks) = match run.definition.steps.get(&key) {
+            Some(WorkflowStep::Script {
+                on_failure,
+                max_reworks,
+                ..
+            }) => (on_failure.clone(), *max_reworks),
             _ => bail!("Current step is not a Script step"),
         };
         let duration_ms = run
@@ -1236,14 +1812,20 @@ impl<'a> WorkflowTx<'a> {
             obj.remove("script_started_at");
             obj.remove("script_terminal");
         }
-        run.history.push(json!({
-            "step": key,
-            "visit": run.visit,
-            "event": "failed",
-            "duration_ms": duration_ms,
-            "outputs": failure.outcome.output,
-            "at": self.now_ms,
-        }));
+        let (preview, truncated) = bounded_output_preview(&failure.outcome.output);
+        push_history(
+            run,
+            json!({
+                "step": key,
+                "visit": run.visit,
+                "event": "failed",
+                "outcome": "failed",
+                "duration_ms": duration_ms,
+                "output_preview": preview,
+                "output_truncated": truncated,
+                "at": self.now_ms,
+            }),
+        );
         run.outputs
             .insert(key.clone(), failure.outcome.output.clone());
         let event_data = json!({
@@ -1274,28 +1856,58 @@ impl<'a> WorkflowTx<'a> {
             ))?;
         }
 
+        let limit = step_max_reworks.or(run.definition.max_reworks).unwrap_or(1);
         let mut failures = run
             .inputs
             .get("script_failures")
             .and_then(|v| v.as_object())
             .cloned()
             .unwrap_or_default();
-        let prior = failures.get(&key).and_then(|v| v.as_u64()).unwrap_or(0);
-        failures.insert(key, json!(prior + 1));
+        let prior = failures.get(&key).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        failures.insert(key.clone(), json!(prior + 1));
         run.inputs["script_failures"] = Value::Object(failures);
 
-        if let Some(target) = on_failure
-            && prior == 0
-        {
-            run.inputs["rework_origin"] = json!("script_failure");
-            run.inputs["rework_feedback"] = json!(failure.detail_feedback);
-            run.step = Some(target.clone());
-            run.terminal_id = None;
-            run.error = None;
-            run.state = "running".into();
-            run.visit += 1;
-            run.updated_at = self.now_ms;
-            return Ok(Some(target));
+        if let Some(target) = on_failure {
+            let mut counts = run
+                .inputs
+                .get("rework_counts")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let mut steps_map = counts
+                .get("steps")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let step_count = steps_map
+                .get(&key)
+                .and_then(Value::as_u64)
+                .unwrap_or(u64::from(prior)) as u32;
+            let total_count = counts.get("total").and_then(Value::as_u64).unwrap_or(0) as u32;
+            let total_bonus = counts
+                .get("total_bonus")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let effective_total_limit = run
+                .definition
+                .max_reworks
+                .map(|l| l.saturating_add(total_bonus));
+            if step_count < limit && effective_total_limit.is_none_or(|l| total_count < l) {
+                steps_map.insert(key, json!(step_count + 1));
+                counts.insert("steps".into(), Value::Object(steps_map));
+                counts.insert("total".into(), json!(total_count + 1));
+                counts.insert("total_bonus".into(), json!(total_bonus));
+                run.inputs["rework_counts"] = Value::Object(counts);
+                run.inputs["rework_origin"] = json!("script_failure");
+                run.inputs["rework_feedback"] = json!(failure.detail_feedback);
+                run.step = Some(target.clone());
+                run.terminal_id = None;
+                run.error = None;
+                run.state = "running".into();
+                run.visit += 1;
+                run.updated_at = self.now_ms;
+                return Ok(Some(target));
+            }
         }
         Ok(None)
     }
@@ -1895,17 +2507,114 @@ impl<'a> WorkflowTx<'a> {
                     equals,
                     then,
                     otherwise,
+                    max_reworks,
+                    then_is_rework,
+                    otherwise_is_rework,
                 } => {
                     let context =
                         json!({"inputs":run.inputs,"outputs":run.outputs,"card":Value::Null});
-                    self.advance_step(
+                    let actual = context.pointer(&pointer).cloned().unwrap_or(Value::Null);
+                    let matched = condition_matches(context.pointer(&pointer), &equals);
+                    let chosen = if matched {
+                        then.clone()
+                    } else {
+                        otherwise.clone()
+                    };
+                    let is_rework =
+                        (matched && then_is_rework) || (!matched && otherwise_is_rework);
+                    let forward_target = if matched {
+                        otherwise.as_str()
+                    } else {
+                        then.as_str()
+                    };
+                    let branch_decision = json!({
+                        "pointer": pointer,
+                        "actual": actual,
+                        "expected": equals,
+                        "matched": matched,
+                        "chosen": chosen,
+                        "is_rework": is_rework,
+                    });
+                    if is_rework {
+                        let step_limit = max_reworks.or(run.definition.max_reworks).unwrap_or(1);
+                        let Some((attempt, limit)) = self.try_guarded_rework(
+                            None,
+                            run,
+                            &key,
+                            step_limit,
+                            &chosen,
+                            Some(forward_target),
+                        )?
+                        else {
+                            break;
+                        };
+                        push_history(
+                            run,
+                            json!({
+                                "step": key,
+                                "visit": run.visit,
+                                "event": "completed",
+                                "outcome": "reworked",
+                                "duration_ms": 0,
+                                "rework_attempt": [attempt, limit],
+                                "branch_decision": branch_decision,
+                                "at": self.now_ms,
+                            }),
+                        );
+                        self.record(
+                            run,
+                            "workflow.rework_triggered",
+                            &format!("Rework {attempt}/{limit} → {chosen}"),
+                        )?;
+                    } else {
+                        push_history(
+                            run,
+                            json!({
+                                "step": key,
+                                "visit": run.visit,
+                                "event": "completed",
+                                "outcome": "completed",
+                                "duration_ms": 0,
+                                "branch_decision": branch_decision,
+                                "at": self.now_ms,
+                            }),
+                        );
+                    }
+                    run.step = Some(chosen);
+                    run.terminal_id = None;
+                    run.error = None;
+                    run.state = "running".into();
+                    run.visit += 1;
+                    run.updated_at = self.now_ms;
+                }
+                WorkflowStep::Parallel {
+                    branches, next: to, ..
+                } => {
+                    let mut branch_map = serde_json::Map::new();
+                    for b in &branches {
+                        branch_map.insert(
+                            b.id.clone(),
+                            json!({
+                                "status": "pending",
+                                "retry_count": 0,
+                            }),
+                        );
+                    }
+                    run.inputs["pending_next"] = json!(to);
+                    run.inputs["parallel_state"] = json!({
+                        "step": key,
+                        "visit": run.visit,
+                        "started_at": self.now_ms,
+                        "branches": branch_map,
+                    });
+                    run.terminal_id = None;
+                    run.error = None;
+                    run.state = "waiting_parallel".into();
+                    self.record(
                         run,
-                        Some(if condition_matches(context.pointer(&pointer), &equals) {
-                            then
-                        } else {
-                            otherwise
-                        }),
-                    );
+                        "workflow.parallel_started",
+                        &format!("Parallel review ({} branches)", branches.len()),
+                    )?;
                 }
                 WorkflowStep::Agent {
                     bot,
@@ -1955,13 +2664,15 @@ impl<'a> WorkflowTx<'a> {
                     )?;
                 }
                 WorkflowStep::Notify { message, next: to } => {
-                    self.db.save(&canban_notifications::attention_at(
-                        &run.project_id,
-                        "",
-                        &message,
-                        self.now_ms,
-                    ))?;
-                    self.record(run, "workflow.notified", &message)?;
+                    if !step_is_skipped_side_effect(run, &key) {
+                        self.db.save(&canban_notifications::attention_at(
+                            &run.project_id,
+                            "",
+                            &message,
+                            self.now_ms,
+                        ))?;
+                        self.record(run, "workflow.notified", &message)?;
+                    }
                     self.advance_step(run, to);
                 }
                 ref bot_post @ WorkflowStep::BotPost {
@@ -1969,8 +2680,10 @@ impl<'a> WorkflowTx<'a> {
                     next: ref to,
                     ..
                 } => {
-                    queue_bot_post(run, &key, bot_post, self.now_ms);
-                    self.record(run, "workflow.bot_post", message)?;
+                    if !step_is_skipped_side_effect(run, &key) {
+                        queue_bot_post(run, &key, bot_post, self.now_ms);
+                        self.record(run, "workflow.bot_post", message)?;
+                    }
                     self.advance_step(run, to.clone());
                 }
                 ref bot_ask @ WorkflowStep::BotAsk { ref title, .. } => {
@@ -2057,6 +2770,507 @@ impl<'a> WorkflowTx<'a> {
             self.db.save(run)?;
         }
         Ok(())
+    }
+
+    /// Records the terminal outcome of one branch in an active `WorkflowStep::Parallel` step
+    /// (`state == "waiting_parallel"`), evaluates `fail_fast` vs `allow_partial` + `min_quorum`,
+    /// aggregates deterministic `$CANBAN_OUTPUT` and conservative verdict lattice at barrier
+    /// completion, and advances or pauses the run.
+    pub fn record_parallel_branch_outcome(
+        &self,
+        mut card: Option<&mut Card>,
+        run: &mut WorkflowRun,
+        branch_id: &str,
+        outcome: ParallelBranchOutcome,
+    ) -> Result<ParallelBarrierResult> {
+        ensure!(
+            run.state == "waiting_parallel",
+            "Workflow run {} is not waiting on a parallel step (state={})",
+            run.id,
+            run.state
+        );
+        let key = run.step.clone().context("Missing Parallel step")?;
+        let WorkflowStep::Parallel {
+            failure_policy,
+            min_quorum,
+            branches,
+            next: continuation,
+            on_failure,
+            ..
+        } = run
+            .definition
+            .steps
+            .get(&key)
+            .cloned()
+            .context("Current step is not Parallel")?
+        else {
+            bail!("Current step is not Parallel");
+        };
+        ensure!(
+            branches.iter().any(|b| b.id == branch_id),
+            "Unknown parallel branch `{branch_id}` at step `{key}`"
+        );
+
+        let mut pstate = run
+            .inputs
+            .get("parallel_state")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let mut bmap = pstate
+            .get("branches")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let prev_retry = bmap
+            .get(branch_id)
+            .and_then(|v| v["retry_count"].as_u64())
+            .unwrap_or(0);
+        bmap.insert(
+            branch_id.to_owned(),
+            json!({
+                "status": outcome.status,
+                "duration_ms": outcome.duration_ms,
+                "verdict": outcome.verdict,
+                "summary": outcome.summary,
+                "blocker_count": outcome.blocker_count,
+                "nit_count": outcome.nit_count,
+                "blocker_lines": outcome.blocker_lines,
+                "error": outcome.error,
+                "artifact_path": outcome.artifact_path,
+                "finished_at": self.now_ms,
+                "retry_count": prev_retry,
+            }),
+        );
+
+        let is_failure = matches!(
+            outcome.status.as_str(),
+            "failed" | "timed_out" | "cancelled"
+        );
+        if is_failure && failure_policy == ParallelFailurePolicy::FailFast {
+            let mut remaining = Vec::new();
+            for b in &branches {
+                if b.id == branch_id {
+                    continue;
+                }
+                let st = bmap
+                    .get(&b.id)
+                    .and_then(|v| v["status"].as_str())
+                    .unwrap_or("pending");
+                if matches!(st, "pending" | "running") {
+                    remaining.push(b.id.clone());
+                    bmap.insert(
+                        b.id.clone(),
+                        json!({
+                            "status": "cancelled",
+                            "finished_at": self.now_ms,
+                            "error": "Cancelled by fail_fast",
+                        }),
+                    );
+                }
+            }
+            pstate.insert("branches".into(), Value::Object(bmap));
+            run.inputs["parallel_state"] = Value::Object(pstate);
+            let err_msg = outcome
+                .error
+                .clone()
+                .unwrap_or_else(|| format!("Parallel branch `{branch_id}` failed"));
+            self.finish_parallel_failure(card.as_deref_mut(), run, &key, &err_msg, on_failure)?;
+            return Ok(ParallelBarrierResult::FailFastCancelled {
+                remaining_branches: remaining,
+            });
+        }
+
+        // Check if every branch is in a terminal state.
+        let all_terminal = branches.iter().all(|b| {
+            matches!(
+                bmap.get(&b.id).and_then(|v| v["status"].as_str()),
+                Some("completed" | "failed" | "timed_out" | "cancelled")
+            )
+        });
+        pstate.insert("branches".into(), Value::Object(bmap.clone()));
+        run.inputs["parallel_state"] = Value::Object(pstate.clone());
+        if !all_terminal {
+            run.updated_at = self.now_ms;
+            self.db.save(run)?;
+            return Ok(ParallelBarrierResult::Pending);
+        }
+
+        // Aggregate deterministically in branch declaration order (order-independent of completion).
+        let mut completed_count: u32 = 0;
+        let mut failed_count: u32 = 0;
+        let mut total_blockers: u32 = 0;
+        let mut total_nits: u32 = 0;
+        let mut any_request_changes = false;
+        let mut all_approve = true;
+        let mut all_blocker_lines: Vec<String> = Vec::new();
+        let mut branches_out = serde_json::Map::new();
+        let mut first_err: Option<String> = None;
+
+        for b in &branches {
+            let entry = bmap.get(&b.id).cloned().unwrap_or(Value::Null);
+            let st = entry["status"].as_str().unwrap_or("failed");
+            if st == "completed" {
+                completed_count += 1;
+                let verdict = entry["verdict"].as_str().unwrap_or("comment");
+                let bc = entry["blocker_count"].as_u64().unwrap_or(0) as u32;
+                let nc = entry["nit_count"].as_u64().unwrap_or(0) as u32;
+                total_blockers = total_blockers.saturating_add(bc);
+                total_nits = total_nits.saturating_add(nc);
+                if verdict == "request_changes" || bc > 0 {
+                    any_request_changes = true;
+                }
+                if verdict != "approve" {
+                    all_approve = false;
+                }
+                if let Some(lines) = entry["blocker_lines"].as_array() {
+                    for l in lines.iter().filter_map(Value::as_str) {
+                        all_blocker_lines.push(l.to_owned());
+                    }
+                }
+                branches_out.insert(
+                    b.id.clone(),
+                    json!({
+                        "status": "completed",
+                        "verdict": verdict,
+                        "duration_ms": entry["duration_ms"].as_u64().unwrap_or(0),
+                        "blocker_count": bc,
+                        "nit_count": nc,
+                        "summary": entry["summary"].as_str().unwrap_or(""),
+                        "artifact_path": entry["artifact_path"],
+                    }),
+                );
+            } else {
+                failed_count += 1;
+                all_approve = false;
+                if first_err.is_none() {
+                    first_err = entry["error"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or_else(|| Some(format!("Parallel branch `{}` {st}", b.id)));
+                }
+                branches_out.insert(
+                    b.id.clone(),
+                    json!({
+                        "status": st,
+                        "duration_ms": entry["duration_ms"].as_u64().unwrap_or(0),
+                        "error": entry["error"],
+                    }),
+                );
+            }
+        }
+
+        let required_quorum = min_quorum.unwrap_or(match failure_policy {
+            ParallelFailurePolicy::FailFast => branches.len() as u32,
+            ParallelFailurePolicy::AllowPartial => 1,
+        });
+        if completed_count < required_quorum {
+            let reason = first_err.unwrap_or_else(|| {
+                format!("Parallel review quorum not met ({completed_count}/{required_quorum})")
+            });
+            self.finish_parallel_failure(card.as_deref_mut(), run, &key, &reason, on_failure)?;
+            return Ok(ParallelBarrierResult::Finished {
+                succeeded: false,
+                partial: false,
+            });
+        }
+
+        let agg_verdict = if any_request_changes || total_blockers > 0 {
+            "request_changes"
+        } else if all_approve && completed_count > 0 {
+            "approve"
+        } else {
+            "comment"
+        };
+        let partial = failed_count > 0;
+        let started_at = pstate["started_at"].as_u64().unwrap_or(self.now_ms);
+        let total_duration_ms = self.now_ms.saturating_sub(started_at);
+        let summary = format!(
+            "{total_blockers} blocker(s), {total_nits} nit(s) across {completed_count} reviewer(s)"
+        );
+        let output = json!({
+            "verdict": agg_verdict,
+            "blocker_count": total_blockers,
+            "nit_count": total_nits,
+            "completed_branches": completed_count,
+            "failed_branches": failed_count,
+            "partial": partial,
+            "duration_ms": total_duration_ms,
+            "summary": summary,
+            "branches": branches_out,
+        });
+        run.outputs.insert(key.clone(), output.clone());
+        if agg_verdict == "request_changes" && !all_blocker_lines.is_empty() {
+            all_blocker_lines.sort();
+            all_blocker_lines.dedup();
+            run.inputs["rework_origin"] = json!("review_rework");
+            run.inputs["rework_feedback"] = json!(all_blocker_lines.join("\n"));
+        }
+        let (preview, truncated) = bounded_output_preview(&output);
+        push_history(
+            run,
+            json!({
+                "step": key,
+                "visit": run.visit,
+                "event": "completed",
+                "outcome": "completed",
+                "entered_at": started_at,
+                "duration_ms": total_duration_ms,
+                "output_preview": preview,
+                "output_truncated": truncated,
+                "at": self.now_ms,
+            }),
+        );
+        run.step = continuation;
+        run.terminal_id = None;
+        run.error = None;
+        run.state = "running".into();
+        run.visit += 1;
+        run.updated_at = self.now_ms;
+        if let Some(c) = card {
+            self.drive(c, run)?;
+        } else {
+            self.drive_cardless(run)?;
+        }
+        Ok(ParallelBarrierResult::Finished {
+            succeeded: true,
+            partial,
+        })
+    }
+
+    fn finish_parallel_failure(
+        &self,
+        card: Option<&mut Card>,
+        run: &mut WorkflowRun,
+        key: &str,
+        reason: &str,
+        on_failure: Option<String>,
+    ) -> Result<()> {
+        push_history(
+            run,
+            json!({
+                "step": key,
+                "visit": run.visit,
+                "event": "failed",
+                "outcome": "failed",
+                "error": reason,
+                "at": self.now_ms,
+            }),
+        );
+        if let Some(target) = on_failure {
+            run.step = Some(target);
+            run.terminal_id = None;
+            run.error = None;
+            run.state = "running".into();
+            run.visit += 1;
+            run.updated_at = self.now_ms;
+            if let Some(c) = card {
+                return self.drive(c, run);
+            }
+            return self.drive_cardless(run);
+        }
+        if let Some(c) = card {
+            self.attention(c, reason)?;
+            c.human_gate = Some(HumanGate {
+                reason: reason.to_owned(),
+                terminal_id: None,
+                next_stage: None,
+            });
+            c.revision += 1;
+            run.input_digest = card_digest(self.db, c);
+            self.db.save(c)?;
+        }
+        run.state = "waiting_approval".into();
+        run.error = Some(reason.to_owned());
+        run.updated_at = self.now_ms;
+        self.db.save(run)?;
+        self.record(run, "workflow.waiting_for_human", reason)?;
+        Ok(())
+    }
+
+    /// Safely replays a paused/failed/cancelled `WorkflowRun` from `req.step_id` without
+    /// double-executing external/delivery side effects.
+    pub fn replay(
+        &self,
+        mut card: Option<&mut Card>,
+        run: &mut WorkflowRun,
+        req: ReplayRequest<'_>,
+    ) -> Result<ReplayOutcome> {
+        ensure!(
+            matches!(
+                run.state.as_str(),
+                "failed" | "blocked" | "waiting_approval" | "stale" | "cancelled"
+            ),
+            "Stop the active step before replaying (current state: {})",
+            run.state
+        );
+        let step = run
+            .definition
+            .steps
+            .get(req.step_id)
+            .with_context(|| format!("Unknown step `{}` in workflow definition", req.step_id))?
+            .clone();
+        let was_visited = run
+            .history
+            .iter()
+            .any(|h| h["step"].as_str() == Some(req.step_id))
+            || run.step.as_deref() == Some(req.step_id)
+            || run.outputs.contains_key(req.step_id);
+        ensure!(
+            was_visited,
+            "Step `{}` has not been visited in this run yet",
+            req.step_id
+        );
+
+        // Hard-block replay on already-merged delivery or any active MergeBatch referencing the card.
+        if let Some(c) = card.as_deref() {
+            if matches!(step, WorkflowStep::Deliver { .. }) && c.delivery.is_some() {
+                bail!("Cannot replay an already-merged delivery step");
+            }
+            let in_active_batch = self.db.list::<MergeBatch>()?.into_iter().any(|b| {
+                b.active()
+                    && b.items
+                        .iter()
+                        .any(|item| !item.evicted && item.card_id == c.id)
+            });
+            ensure!(
+                !in_active_batch,
+                "Cannot replay while Task is in an active merge batch"
+            );
+        }
+
+        // Direct replay of an external-side-effect step requires explicit confirmation.
+        if matches!(
+            step,
+            WorkflowStep::Notify { .. }
+                | WorkflowStep::BotPost { .. }
+                | WorkflowStep::BotAsk { .. }
+        ) && !req.confirm_side_effects
+        {
+            return Ok(ReplayOutcome::RequiresConfirmation {
+                side_effect_steps: vec![req.step_id.to_owned()],
+            });
+        }
+
+        // Collect downstream steps and mark previously completed Notify/BotPost steps as skipped
+        // when `skip_completed_side_effects` is enabled.
+        let downstream = collect_downstream_steps(&run.definition, req.step_id);
+        if req.skip_completed_side_effects {
+            let mut skipped = Vec::new();
+            for ds in &downstream {
+                if ds == req.step_id {
+                    continue;
+                }
+                if matches!(
+                    run.definition.steps.get(ds),
+                    Some(WorkflowStep::Notify { .. } | WorkflowStep::BotPost { .. })
+                ) && run
+                    .history
+                    .iter()
+                    .any(|h| h["step"].as_str() == Some(ds.as_str()) && h["event"] == "completed")
+                {
+                    skipped.push(json!(ds));
+                }
+            }
+            run.inputs["skipped_side_effect_steps"] = Value::Array(skipped);
+        } else if let Some(obj) = run.inputs.as_object_mut() {
+            obj.remove("skipped_side_effect_steps");
+        }
+
+        // Clear outputs for replayed step and downstream steps.
+        for ds in &downstream {
+            run.outputs.remove(ds);
+        }
+
+        // Restore pre-step `$CANBAN_ENV` snapshot when supplied by server-private store.
+        if let Some(env_map) = req.restored_env {
+            let mut map = serde_json::Map::new();
+            for (k, v) in env_map {
+                map.insert(k.clone(), json!(v));
+            }
+            run.inputs["env"] = Value::Object(map);
+        }
+
+        // Clear transient wait/gate state and circuit breaker.
+        if let Some(obj) = run.inputs.as_object_mut() {
+            obj.remove("script_terminal");
+            obj.remove("script_started_at");
+            obj.remove("parallel_state");
+            obj.remove("pending_agent");
+            obj.remove("bot_dispatch");
+            obj.remove("queued_at");
+            obj.remove("queue_pause_reason");
+        }
+        if let Some(counts) = run
+            .inputs
+            .get_mut("rework_counts")
+            .and_then(Value::as_object_mut)
+        {
+            counts.remove("circuit_breaker");
+        }
+
+        // Atomic Board column re-sync if the replayed step belongs to an earlier stage.
+        if let Some(c) = card.as_deref_mut() {
+            c.human_gate = None;
+            c.attention = None;
+            if let Some(target_stage) = req.target_stage.filter(|s| !s.trim().is_empty())
+                && c.stage != target_stage
+            {
+                let from = c.stage.clone();
+                c.stage = target_stage.to_owned();
+                c.board_order = None;
+                canban_kanban::order::place(self.db, c, None)?;
+                self.log_card(
+                    c,
+                    "card.stage_changed",
+                    "system",
+                    &format!("{from} → {target_stage}"),
+                    None,
+                    json!({
+                        "from": from,
+                        "to": target_stage,
+                        "entry_id": id(),
+                        "origin": "workflow",
+                        "reason": "workflow_replay",
+                        "workflow_run_id": run.id,
+                        "step": req.step_id,
+                    }),
+                )?;
+            }
+            c.revision += 1;
+            run.input_digest = card_digest(self.db, c);
+            self.db.save(c)?;
+        }
+
+        let prev_visit = run.visit;
+        run.visit = run.visit.saturating_add(1);
+        push_history(
+            run,
+            json!({
+                "step": req.step_id,
+                "visit": run.visit,
+                "from_visit": prev_visit,
+                "event": "replayed",
+                "at": self.now_ms,
+            }),
+        );
+        run.step = Some(req.step_id.to_owned());
+        run.terminal_id = None;
+        run.error = None;
+        run.state = "running".into();
+        run.updated_at = self.now_ms;
+        self.record(
+            run,
+            "workflow.replayed",
+            &format!("Replayed {}", req.step_id),
+        )?;
+
+        if let Some(c) = card {
+            self.drive(c, run)?;
+        } else {
+            self.drive_cardless(run)?;
+        }
+        Ok(ReplayOutcome::Replayed)
     }
 
     /// Resolves a card-bound `waiting_bot_ask` run and immediately drives the card workflow forward.
@@ -2615,6 +3829,7 @@ mod cardless_runtime_tests {
                 env: BTreeMap::new(),
                 workspace: WorkspaceSettings::default(),
                 max_steps: 20,
+                max_reworks: None,
             };
             let err = store
                 .write(|db| {

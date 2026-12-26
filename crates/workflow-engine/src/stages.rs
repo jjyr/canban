@@ -395,13 +395,42 @@ pub fn set_rework(doc: &mut Document, id: &str, target: Option<String>) -> Resul
 pub fn set_on_failure(doc: &mut Document, id: &str, target: Option<String>) -> Result<()> {
     let i = index(doc, id).with_context(|| format!("Unknown step {id}"))?;
     ensure!(
-        doc.steps[i].kind() == "script",
-        "Only script steps have an on_failure target"
+        matches!(doc.steps[i].kind(), "script" | "parallel"),
+        "Only script or parallel steps have an on_failure target"
     );
     if let Some(t) = &target {
         ensure!(index(doc, t).is_some(), "Unknown on_failure target {t}");
     }
     doc.steps[i].on_failure = target;
+    Ok(())
+}
+
+pub fn set_workflow_max_reworks(doc: &mut Document, max_reworks: Option<u32>) -> Result<()> {
+    if let Some(mr) = max_reworks {
+        ensure!(
+            mr <= canban_types::MAX_REWORKS_LIMIT,
+            "max_reworks must be between 0 and {}",
+            canban_types::MAX_REWORKS_LIMIT
+        );
+    }
+    doc.max_reworks = max_reworks;
+    Ok(())
+}
+
+pub fn set_step_max_reworks(doc: &mut Document, id: &str, max_reworks: Option<u32>) -> Result<()> {
+    if let Some(mr) = max_reworks {
+        ensure!(
+            mr <= canban_types::MAX_REWORKS_LIMIT,
+            "max_reworks must be between 0 and {}",
+            canban_types::MAX_REWORKS_LIMIT
+        );
+    }
+    let i = index(doc, id).with_context(|| format!("Unknown step {id}"))?;
+    ensure!(
+        matches!(doc.steps[i].kind(), "script" | "condition"),
+        "Only script or condition steps support step-level max_reworks"
+    );
+    doc.steps[i].max_reworks = max_reworks;
     Ok(())
 }
 
@@ -691,6 +720,26 @@ pub fn template(kind: &str) -> Option<Step> {
                 ..Default::default()
             });
         }
+        "parallel" => (
+            "parallel:review",
+            "Adversarial review",
+            "parallel",
+            vec![(
+                "branches",
+                json!([
+                    {
+                        "id": "correctness",
+                        "name": "Correctness",
+                        "instruction": "Review for logic bugs, edge cases, and error handling."
+                    },
+                    {
+                        "id": "security",
+                        "name": "Security",
+                        "instruction": "Review for trust boundaries, injection, and secret handling."
+                    }
+                ]),
+            )],
+        ),
         "notify" => (
             "notify",
             "Notify",
@@ -714,6 +763,7 @@ pub const TEMPLATES: &[(&str, &str)] = &[
     ("script", "Run script"),
     ("plan", "Plan (Agent)"),
     ("review", "Review (Agent)"),
+    ("parallel", "Parallel review (Read-only)"),
     ("approval", "Human approval"),
     ("deliver", "Queue merge"),
     ("wait_agent", "Wait for free Agent"),

@@ -366,6 +366,7 @@ impl AppServer {
             .lock()
             .unwrap()
             .write_topic("chat", |db| reconcile_startup_db(db, now_ms))?;
+        let _ = self.reconcile_interrupted_parallel_branches();
         Ok(report)
     }
 

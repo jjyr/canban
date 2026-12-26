@@ -121,6 +121,9 @@ pub fn run_view(run: WorkflowRun) -> impl IntoElement {
                 format!("Bot post (@{bot}) · {message}")
             }
             WorkflowStep::BotAsk { bot, title, .. } => format!("Bot ask (@{bot}) · {title}"),
+            WorkflowStep::Parallel { branches, .. } => {
+                format!("Parallel review ({} branches)", branches.len())
+            }
             WorkflowStep::Complete => "Complete".into(),
         };
         let marker = if current {

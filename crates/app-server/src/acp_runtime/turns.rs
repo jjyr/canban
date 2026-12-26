@@ -2597,8 +2597,8 @@ impl AppServer {
                         message: summary_text.clone(),
                         path: None,
                         request_key: format!(
-                            "acp:{}:{}:{}",
-                            run.id, hook.workflow_step_key, now_ms
+                            "acp:{}:{}:{}:{}",
+                            run.id, hook.workflow_step_key, run.visit, now_ms
                         ),
                         fingerprint: String::new(),
                         created_at: now_ms,
@@ -2654,8 +2654,8 @@ impl AppServer {
                         message: reason.clone(),
                         path: None,
                         request_key: format!(
-                            "acp:{}:{}:failed:{}",
-                            run.id, hook.workflow_step_key, now_ms
+                            "acp:{}:{}:{}:failed:{}",
+                            run.id, hook.workflow_step_key, run.visit, now_ms
                         ),
                         fingerprint: String::new(),
                         created_at: now_ms,

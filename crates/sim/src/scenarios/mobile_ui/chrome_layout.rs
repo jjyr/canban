@@ -793,6 +793,7 @@ pub(super) fn verify_mobile_web_layout_and_safe_areas(
             env: std::collections::BTreeMap::new(),
             workspace: Default::default(),
             max_steps: 100,
+            max_reworks: None,
         },
         state: "waiting_approval".into(),
         step: Some("review".into()),

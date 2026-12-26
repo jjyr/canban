@@ -211,9 +211,10 @@ pub fn run(seed: u64) -> Result<u64> {
             .find(|s| s["filename"] == "legacy-migrate.yaml")
             .and_then(|s| s["source"].as_str())
             .unwrap_or("");
+        let current_schema = format!("schema: {}", canban_workflow_engine::migrations::CURRENT);
         ensure!(
-            migrated_yaml.contains("schema: 15"),
-            "Expected schema: 1 workflow to migrate to schema: 15 on publish, got:\n{migrated_yaml}"
+            migrated_yaml.contains(&current_schema),
+            "Expected schema: 1 workflow to migrate to {current_schema} on publish, got:\n{migrated_yaml}"
         );
         world.hit("workflow.schema_migrated_v1_to_v12");
 
@@ -654,8 +655,10 @@ steps:
                 .and_then(|s| s["source"].as_str())
                 .unwrap_or("");
             ensure!(
-                v14_yaml.contains("schema: 15")
-                    && !v14_yaml.contains("default_agent:")
+                v14_yaml.contains(&format!(
+                    "schema: {}",
+                    canban_workflow_engine::migrations::CURRENT
+                )) && !v14_yaml.contains("default_agent:")
                     && !v14_yaml.contains("override:")
                     && !v14_yaml.contains("profile:")
                     && !v14_yaml.contains("developer")
@@ -694,8 +697,10 @@ steps:
                 canban_workflow_engine::migrations::upgrade_yaml(custom_slug_v14)?
                     .context("expected schema 14 custom slug YAML to upgrade to schema 15")?;
             ensure!(
-                mig_custom_yaml.contains("schema: 15")
-                    && mig_custom_yaml.matches("bot: sec-auditor-mig").count() == 2
+                mig_custom_yaml.contains(&format!(
+                    "schema: {}",
+                    canban_workflow_engine::migrations::CURRENT
+                )) && mig_custom_yaml.matches("bot: sec-auditor-mig").count() == 2
                     && !mig_custom_yaml.contains("default_agent:")
                     && !mig_custom_yaml.contains("profile:"),
                 "Expected legacy custom bot slug to migrate to with.bot on both agent & deliver:\n{mig_custom_yaml}"
@@ -2399,9 +2404,11 @@ steps:
                 canban_types::WorkspaceSettings::default(),
             );
             let default_yaml = canban_workflow_engine::source::encode(&default_doc)?;
+            let current_schema_tag =
+                format!("schema: {}", canban_workflow_engine::migrations::CURRENT);
             ensure!(
-                default_yaml.contains("schema: 15") && !default_yaml.contains("profile:"),
-                "default schema 15 workflow must omit with.profile:\n{default_yaml}"
+                default_yaml.contains(&current_schema_tag) && !default_yaml.contains("profile:"),
+                "default {current_schema_tag} workflow must omit with.profile:\n{default_yaml}"
             );
             let reparsed_default = canban_workflow_engine::source::parse(&default_yaml)?;
             let compiled_default = reparsed_default.compile()?;

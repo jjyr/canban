@@ -91,6 +91,14 @@ fn step_badge_label(id: &str, step: &WorkflowStep) -> String {
         }
         WorkflowStep::BotPost { bot, .. } => format!("Bot post · @{bot}"),
         WorkflowStep::BotAsk { bot, .. } => format!("Bot ask · @{bot}"),
+        WorkflowStep::Parallel { .. } => {
+            let name = id.strip_prefix("parallel:").unwrap_or(id);
+            if name == "review" {
+                "Adversarial review".into()
+            } else {
+                name.to_owned()
+            }
+        }
         WorkflowStep::Complete => "Done".into(),
     }
 }
@@ -122,9 +130,11 @@ struct WorkflowPanelModel {
     active_batch: Option<(canban_types::MergeBatch, usize, usize, String)>,
 }
 
-pub fn render(ui: Ui) -> impl IntoElement {
+pub(super) fn render(ui: Ui, disclosure: Signal<super::TaskDisclosure>) -> impl IntoElement {
     let rework_open = signal(false);
     let rework_text = signal(String::new());
+    let breaker_menu_open = signal(false);
+    let replay_confirm_step: Signal<Option<(String, String)>> = signal(None);
     let model = computed(move || {
         let card_id = ui.card_id();
         let card_opt = ui.current_card();
@@ -508,26 +518,62 @@ pub fn render(ui: Ui) -> impl IntoElement {
                         } else {
                             Tone::Neutral
                         };
-                        if is_current
+                        let is_failed_step = (is_current && run.state == "failed")
+                            || script_failed_continued
+                            || script_out.is_some_and(|o| {
+                                o["timed_out"] == true
+                                    || o["exit_code"].as_i64().is_some_and(|c| c != 0)
+                            });
+                        let parallel_progress = if is_current
+                            && matches!(step, WorkflowStep::Parallel { .. })
+                            && run.state == "waiting_parallel"
+                        {
+                            let total = match step {
+                                WorkflowStep::Parallel { branches, .. } => branches.len(),
+                                _ => 0,
+                            };
+                            let done_n = run.inputs["parallel_state"]["branches"]
+                                .as_object()
+                                .map(|m| {
+                                    m.values()
+                                        .filter(|v| {
+                                            matches!(
+                                                v["status"].as_str(),
+                                                Some("completed" | "failed" | "timed_out" | "cancelled")
+                                            )
+                                        })
+                                        .count()
+                                })
+                                .unwrap_or(0);
+                            Some(format!("{done_n}/{total}"))
+                        } else {
+                            None
+                        };
+                        let chip_el: AnyElement = if is_current
                             && matches!(
                                 run.state.as_str(),
-                                "waiting_agent" | "running" | "waiting_script"
+                                "waiting_agent" | "running" | "waiting_script" | "waiting_parallel"
                             )
                             && !deliver_retryable
                             && !agent_retryable
-                            && let Some(elapsed_base) = crate::components::activity::workflow_step_elapsed(
-                                &run,
-                                step_id,
-                                ui.runtime_clock.get_untracked(),
-                                active_agent_started_at,
-                            )
+                            && let Some(elapsed_base) =
+                                crate::components::activity::workflow_step_elapsed(
+                                    &run,
+                                    step_id,
+                                    ui.runtime_clock.get_untracked(),
+                                    active_agent_started_at,
+                                )
                         {
                             let start_ts = ui
                                 .runtime_clock
                                 .get_untracked()
                                 .saturating_sub(elapsed_base);
-                            let base_prefix = format!("{marker} {badge_label}");
-                            stepper = stepper.child(status(
+                            let base_prefix = if let Some(ref prog) = parallel_progress {
+                                format!("{marker} {badge_label} {prog}")
+                            } else {
+                                format!("{marker} {badge_label}")
+                            };
+                            status(
                                 move || {
                                     let dur = crate::components::activity::compact_duration(
                                         ui.runtime_clock.get().saturating_sub(start_ts),
@@ -535,8 +581,9 @@ pub fn render(ui: Ui) -> impl IntoElement {
                                     format!("{base_prefix} · {dur}")
                                 },
                                 tone,
-                            ));
-                        } else if (is_done || is_current)
+                            )
+                            .into_element()
+                        } else if is_failed_step
                             && let Some(elapsed_ms) =
                                 crate::components::activity::workflow_step_elapsed(
                                     &run,
@@ -546,10 +593,63 @@ pub fn render(ui: Ui) -> impl IntoElement {
                                 )
                         {
                             let dur = crate::components::activity::compact_duration(elapsed_ms);
-                            stepper =
-                                stepper.child(status(format!("{marker} {badge_label} · {dur}"), tone));
+                            status(format!("{marker} {badge_label} · {dur}"), tone).into_element()
+                        } else if let Some(ref prog) = parallel_progress {
+                            status(format!("{marker} {badge_label} {prog}"), tone).into_element()
                         } else {
-                            stepper = stepper.child(status(format!("{marker} {badge_label}"), tone));
+                            // Calm default stepper: icon/dot + step name only.
+                            status(format!("{marker} {badge_label}"), tone).into_element()
+                        };
+
+                        if is_done || is_current {
+                            let click_run_id = run.id.clone();
+                            let click_step_id = step_id.clone();
+                            let is_script_click = matches!(step, WorkflowStep::Script { .. });
+                            stepper = stepper.child(
+                                press_target()
+                                    .rounded(px(4.))
+                                    .hover(|s| s.bg(SELECTED))
+                                    .on_press(move || {
+                                        if is_script_click {
+                                            let already = matches!(
+                                                disclosure.get_untracked(),
+                                                super::TaskDisclosure::ProofScript(ref s)
+                                                    if s == &click_step_id
+                                            );
+                                            if already {
+                                                disclosure.set(super::TaskDisclosure::None);
+                                            } else {
+                                                disclosure.set(
+                                                    super::TaskDisclosure::ProofScript(
+                                                        click_step_id.clone(),
+                                                    ),
+                                                );
+                                            }
+                                        } else {
+                                            let already = matches!(
+                                                disclosure.get_untracked(),
+                                                super::TaskDisclosure::WorkflowStep {
+                                                    ref run_id,
+                                                    ref step_id,
+                                                } if run_id == &click_run_id
+                                                    && step_id == &click_step_id
+                                            );
+                                            if already {
+                                                disclosure.set(super::TaskDisclosure::None);
+                                            } else {
+                                                disclosure.set(
+                                                    super::TaskDisclosure::WorkflowStep {
+                                                        run_id: click_run_id.clone(),
+                                                        step_id: click_step_id.clone(),
+                                                    },
+                                                );
+                                            }
+                                        }
+                                    })
+                                    .child(chip_el),
+                            );
+                        } else {
+                            stepper = stepper.child(chip_el);
                         }
                     }
 
@@ -852,6 +952,7 @@ pub fn render(ui: Ui) -> impl IntoElement {
                         }
                         "waiting_capacity" => "Waiting for Agent slot…".to_owned(),
                         "waiting_script" => "Running script…".to_owned(),
+                        "waiting_parallel" => "Reviewing…".to_owned(),
                         "waiting_agent" | "running" => {
                             if deliver_retryable {
                                 "Auto-merge stopped".to_owned()
@@ -942,6 +1043,478 @@ pub fn render(ui: Ui) -> impl IntoElement {
                                 .child(actions),
                         )
                         .child(stepper);
+
+                    // Distilled 2-action Human Gate circuit-breaker surface (zero nested borders).
+                    if run.state == "waiting_approval"
+                        && let Some(breaker) = run.circuit_breaker()
+                    {
+                        let breaker_run_id = run.id.clone();
+                        let breaker_visit = run.visit;
+                        let stop_run_id = run.id.clone();
+                        let approve_run_id = run.id.clone();
+                        let blocker_count = ui.index.with(|idx| {
+                            idx.review_draft(&card_id)
+                                .map(|d| {
+                                    d.comments
+                                        .iter()
+                                        .filter(|c| {
+                                            c.status.is_included()
+                                                && c.severity
+                                                    == Some(canban_types::ReviewSeverity::Blocker)
+                                        })
+                                        .count()
+                                })
+                                .unwrap_or(0)
+                        });
+                        let mut title_row = view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                text(format!(
+                                    "Rework limit ({}/{})",
+                                    breaker.step_count, breaker.step_limit
+                                ))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(TEXT),
+                            );
+                        if blocker_count > 0 {
+                            let cid_open = card_id.clone();
+                            title_row = title_row.child(
+                                press_target()
+                                    .rounded(px(4.))
+                                    .px_1()
+                                    .hover(|s| s.bg(SELECTED))
+                                    .on_press(move || {
+                                        let _ = ui.files.workbench_notes_drawer_open.try_set(true);
+                                        crate::review::open_card(ui, &cid_open);
+                                    })
+                                    .child(
+                                        text(format!(
+                                            "· {blocker_count} {} ↗",
+                                            if blocker_count == 1 {
+                                                "blocker"
+                                            } else {
+                                                "blockers"
+                                            }
+                                        ))
+                                        .text_size(px(12.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(DANGER),
+                                    ),
+                            );
+                        }
+                        let mut gate_actions = view().flex_row().items_center().gap_2();
+                        gate_actions = gate_actions.child(compact_action(
+                            "Rework +1",
+                            Variant::Primary,
+                            move |_| {
+                                if let Some(card) = ui.current_card() {
+                                    let note = rework_text.get_untracked();
+                                    rework_open.set(false);
+                                    rework_text.set(String::new());
+                                    dispatch(
+                                        ui,
+                                        "workflow.decide",
+                                        json!({
+                                            "run_id": breaker_run_id,
+                                            "visit": breaker_visit,
+                                            "revision": card.revision,
+                                            "decision": "rework",
+                                            "grant_reworks": 1,
+                                            "feedback": note,
+                                        }),
+                                    );
+                                }
+                            },
+                        ));
+                        gate_actions = gate_actions.child(compact_action(
+                            "Approve",
+                            Variant::Secondary,
+                            move |_| {
+                                if let Some(card) = ui.current_card() {
+                                    dispatch(
+                                        ui,
+                                        "workflow.decide",
+                                        json!({
+                                            "run_id": approve_run_id,
+                                            "visit": breaker_visit,
+                                            "revision": card.revision,
+                                            "decision": "approve",
+                                        }),
+                                    );
+                                }
+                            },
+                        ));
+                        gate_actions = gate_actions.child(compact_action(
+                            "···",
+                            Variant::Quiet,
+                            move |_| breaker_menu_open.update(|v| *v = !*v),
+                        ));
+                        let breaker_bar = view()
+                            .pl_2()
+                            .py_1()
+                            .gap_1()
+                            .border_l(px(2.))
+                            .border_color(ATTENTION)
+                            .child(title_row)
+                            .child(gate_actions)
+                            .child(when(
+                                move || breaker_menu_open.get(),
+                                move || {
+                                    let srid = stop_run_id.clone();
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(compact_action(
+                                            "With note…",
+                                            Variant::Quiet,
+                                            move |_| {
+                                                breaker_menu_open.set(false);
+                                                rework_open.set(true);
+                                            },
+                                        ))
+                                        .child(compact_action(
+                                            "Stop",
+                                            Variant::Quiet,
+                                            move |_| {
+                                                breaker_menu_open.set(false);
+                                                dispatch(
+                                                    ui,
+                                                    "workflow.stop",
+                                                    json!({"run_id": srid}),
+                                                );
+                                            },
+                                        ))
+                                },
+                            ));
+                        body = body.child(breaker_bar);
+                    }
+
+                    // Flat on-demand Step Detail Drawer (mutually exclusive with #216 Proof Log Drawer).
+                    let drawer_run = run.clone();
+                    let drawer_card_id = card_id.clone();
+                    let drawer_card_delivery_none = card_delivery_none;
+                    body = body.child(dynamic(move || {
+                        let super::TaskDisclosure::WorkflowStep {
+                            run_id: open_rid,
+                            step_id: open_sid,
+                        } = disclosure.get()
+                        else {
+                            return view().into_element();
+                        };
+                        if open_rid != drawer_run.id {
+                            return view().into_element();
+                        }
+                        let Some(step_def) = drawer_run.definition.steps.get(&open_sid) else {
+                            return view().into_element();
+                        };
+                        let step_title = step_badge_label(&open_sid, step_def);
+                        let last_hist = drawer_run
+                            .history
+                            .iter()
+                            .rev()
+                            .find(|h| h["step"].as_str() == Some(open_sid.as_str()));
+                        let dur_str = last_hist
+                            .and_then(|h| h["duration_ms"].as_u64())
+                            .map(crate::components::activity::compact_duration)
+                            .unwrap_or_default();
+                        let can_replay = matches!(
+                            drawer_run.state.as_str(),
+                            "failed" | "blocked" | "waiting_approval" | "stale" | "cancelled"
+                        ) && !(matches!(step_def, WorkflowStep::Deliver { .. })
+                            && !drawer_card_delivery_none);
+
+                        let mut header = view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        text(step_title)
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(TEXT),
+                                    )
+                                    .children((!dur_str.is_empty()).then(|| {
+                                        text(dur_str)
+                                            .text_size(px(11.5))
+                                            .font_family(MONO_FONT)
+                                            .text_color(MUTED)
+                                    })),
+                            );
+                        let mut right_btns = view().flex_row().items_center().gap_1();
+                        if can_replay {
+                            let r_rid = drawer_run.id.clone();
+                            let r_sid = open_sid.clone();
+                            let needs_confirm = matches!(
+                                step_def,
+                                WorkflowStep::Notify { .. }
+                                    | WorkflowStep::BotPost { .. }
+                                    | WorkflowStep::BotAsk { .. }
+                            );
+                            let confirming = replay_confirm_step
+                                .get()
+                                .is_some_and(|(r, s)| r == r_rid && s == r_sid);
+                            if confirming {
+                                let c_rid = r_rid.clone();
+                                let c_sid = r_sid.clone();
+                                right_btns = right_btns
+                                    .child(compact_action(
+                                        "Confirm replay",
+                                        Variant::Primary,
+                                        move |_| {
+                                            replay_confirm_step.set(None);
+                                            if let Some(card) = ui.current_card() {
+                                                dispatch(
+                                                    ui,
+                                                    "workflow.replay",
+                                                    json!({
+                                                        "run_id": c_rid,
+                                                        "step_id": c_sid,
+                                                        "revision": card.revision,
+                                                        "confirm_side_effects": true,
+                                                    }),
+                                                );
+                                            }
+                                        },
+                                    ))
+                                    .child(compact_action(
+                                        "Cancel",
+                                        Variant::Quiet,
+                                        move |_| replay_confirm_step.set(None),
+                                    ));
+                            } else {
+                                right_btns = right_btns.child(compact_action(
+                                    "Replay",
+                                    Variant::Quiet,
+                                    move |_| {
+                                        if needs_confirm {
+                                            replay_confirm_step
+                                                .set(Some((r_rid.clone(), r_sid.clone())));
+                                        } else if let Some(card) = ui.current_card() {
+                                            dispatch(
+                                                ui,
+                                                "workflow.replay",
+                                                json!({
+                                                    "run_id": r_rid,
+                                                    "step_id": r_sid,
+                                                    "revision": card.revision,
+                                                }),
+                                            );
+                                        }
+                                    },
+                                ));
+                            }
+                        }
+                        right_btns = right_btns.child(chrome_button(
+                            Icon::Close,
+                            "Close",
+                            move |_| disclosure.set(super::TaskDisclosure::None),
+                        ));
+                        header = header.child(right_btns);
+
+                        let mut drawer = view()
+                            .pt_2()
+                            .gap_1()
+                            .border_t_1()
+                            .border_color(BORDER)
+                            .child(header);
+
+                        // Condition branch decision row.
+                        if let Some(bd) = last_hist.and_then(|h| h.get("branch_decision"))
+                            && bd.is_object()
+                        {
+                            let ptr = bd["pointer"].as_str().unwrap_or("");
+                            let val = bd["actual"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| bd["actual"].to_string());
+                            let chosen = bd["chosen"].as_str().unwrap_or("");
+                            drawer = drawer.child(
+                                text(format!("{ptr} · {val} → {chosen}"))
+                                    .text_size(px(11.5))
+                                    .font_family(MONO_FONT)
+                                    .text_color(MUTED),
+                            );
+                        }
+
+                        // Parallel branch summary rows (no dead Conversation links; links to Review Draft).
+                        if let Some(branches_obj) = drawer_run
+                            .outputs
+                            .get(&open_sid)
+                            .and_then(|o| o.get("branches"))
+                            .and_then(serde_json::Value::as_object)
+                            .or_else(|| {
+                                (drawer_run.inputs["parallel_state"]["step"].as_str()
+                                    == Some(open_sid.as_str()))
+                                .then(|| {
+                                    drawer_run.inputs["parallel_state"]["branches"].as_object()
+                                })
+                                .flatten()
+                            })
+                        {
+                            for (bid, bval) in branches_obj {
+                                let bst = bval["status"].as_str().unwrap_or("pending");
+                                let bverdict = bval["verdict"].as_str().unwrap_or(bst);
+                                let bblockers = bval["blocker_count"].as_u64().unwrap_or(0);
+                                let bnits = bval["nit_count"].as_u64().unwrap_or(0);
+                                let bdur = bval["duration_ms"]
+                                    .as_u64()
+                                    .map(crate::components::activity::compact_duration)
+                                    .unwrap_or_default();
+                                let (icon_ch, icon_col) = match bst {
+                                    "completed" if bblockers > 0 || bverdict == "request_changes" => {
+                                        ("!", DANGER)
+                                    }
+                                    "completed" => ("✓", SUCCESS),
+                                    "running" => ("●", ACCENT),
+                                    "failed" | "timed_out" => ("×", DANGER),
+                                    _ => ("○", MUTED),
+                                };
+                                let mut row = view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                text(icon_ch)
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(icon_col),
+                                            )
+                                            .child(
+                                                text(bid.clone())
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(TEXT),
+                                            )
+                                            .child(
+                                                text(format!(
+                                                    "{bverdict} · {bblockers}B {bnits}N"
+                                                ))
+                                                .text_size(px(11.5))
+                                                .text_color(MUTED),
+                                            ),
+                                    );
+                                let mut row_right = view().flex_row().items_center().gap_2();
+                                if !bdur.is_empty() {
+                                    row_right = row_right.child(
+                                        text(bdur)
+                                            .text_size(px(11.5))
+                                            .font_family(MONO_FONT)
+                                            .text_color(MUTED),
+                                    );
+                                }
+                                if bblockers > 0 || bnits > 0 {
+                                    let cid_open = drawer_card_id.clone();
+                                    row_right = row_right.child(compact_action(
+                                        "Review draft ↗",
+                                        Variant::Quiet,
+                                        move |_| {
+                                            let _ =
+                                                ui.files.workbench_notes_drawer_open.try_set(true);
+                                            crate::review::open_card(ui, &cid_open);
+                                        },
+                                    ));
+                                }
+                                row = row.child(row_right);
+                                drawer = drawer.child(row);
+                            }
+                        }
+
+                        // Compact `$CANBAN_OUTPUT` scalar table + icon-only Copy button.
+                        if let Some(out_obj) = drawer_run
+                            .outputs
+                            .get(&open_sid)
+                            .and_then(serde_json::Value::as_object)
+                        {
+                            let mut kv_lines = Vec::new();
+                            for (k, v) in out_obj {
+                                if matches!(k.as_str(), "branches" | "findings") {
+                                    continue;
+                                }
+                                let vs = v
+                                    .as_str()
+                                    .map(str::to_owned)
+                                    .unwrap_or_else(|| v.to_string());
+                                kv_lines.push((k.clone(), vs));
+                            }
+                            if !kv_lines.is_empty() {
+                                let copy_text = kv_lines
+                                    .iter()
+                                    .map(|(k, v)| format!("{k}={v}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let mut out_sec = view()
+                                    .pt_1()
+                                    .gap_1()
+                                    .border_t_1()
+                                    .border_color(BORDER_SUBTLE)
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                text("OUTPUT")
+                                                    .text_size(px(10.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(MUTED),
+                                            )
+                                            .child(copy_icon_button(
+                                                "Copy output",
+                                                "Copy output",
+                                                22.0,
+                                                12.0,
+                                                INSET,
+                                                Placement::Top,
+                                                move || {
+                                                    if !copy_text.is_empty() {
+                                                        super::copy_text(ui, copy_text.clone());
+                                                    }
+                                                },
+                                            )),
+                                    );
+                                for (k, v) in kv_lines.into_iter().take(8) {
+                                    out_sec = out_sec.child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                text(k)
+                                                    .text_size(px(11.5))
+                                                    .font_family(MONO_FONT)
+                                                    .text_color(MUTED),
+                                            )
+                                            .child(
+                                                text(v)
+                                                    .text_size(px(11.5))
+                                                    .font_family(MONO_FONT)
+                                                    .text_color(TEXT),
+                                            ),
+                                    );
+                                }
+                                drawer = drawer.child(out_sec);
+                            }
+                        }
+
+                        drawer.into_element()
+                    }));
 
                     if let Some((ref batch, idx, total, ref actor)) = active_batch {
                         let nums = batch

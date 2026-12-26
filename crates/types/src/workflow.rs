@@ -61,9 +61,75 @@ pub struct WorkflowDefinition {
     pub workspace: WorkspaceSettings,
     #[serde(default = "default_limit")]
     pub max_steps: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_reworks: Option<u32>,
 }
 fn default_limit() -> u32 {
     100
+}
+
+pub const DEFAULT_PARALLEL_TIMEOUT_SECONDS: u64 = 300;
+pub const MAX_REWORKS_LIMIT: u32 = 50;
+pub const MAX_PARALLEL_BRANCHES: usize = 8;
+
+fn default_parallel_timeout_seconds() -> u64 {
+    DEFAULT_PARALLEL_TIMEOUT_SECONDS
+}
+
+fn is_default_parallel_timeout_seconds(v: &u64) -> bool {
+    *v == DEFAULT_PARALLEL_TIMEOUT_SECONDS
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ParallelMode {
+    #[default]
+    ReadOnly,
+}
+
+pub fn is_default_parallel_mode(v: &ParallelMode) -> bool {
+    *v == ParallelMode::ReadOnly
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ParallelFailurePolicy {
+    #[default]
+    AllowPartial,
+    FailFast,
+}
+
+pub fn is_default_parallel_failure_policy(v: &ParallelFailurePolicy) -> bool {
+    *v == ParallelFailurePolicy::AllowPartial
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ParallelBranch {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+    pub instruction: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub env: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CircuitBreakerState {
+    pub step: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forward_target: Option<String>,
+    pub step_count: u32,
+    pub step_limit: u32,
+    pub total_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_limit: Option<u32>,
+    pub tripped_at: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -183,6 +249,8 @@ enum WorkflowStepWire {
         next: Option<String>,
         #[serde(default)]
         on_failure: Option<String>,
+        #[serde(default)]
+        max_reworks: Option<u32>,
     },
     Move {
         column: String,
@@ -222,6 +290,29 @@ enum WorkflowStepWire {
         equals: Value,
         then: String,
         otherwise: String,
+        #[serde(default)]
+        max_reworks: Option<u32>,
+        #[serde(default)]
+        then_is_rework: bool,
+        #[serde(default)]
+        otherwise_is_rework: bool,
+    },
+    Parallel {
+        #[serde(default)]
+        mode: ParallelMode,
+        #[serde(default)]
+        failure_policy: ParallelFailurePolicy,
+        #[serde(default)]
+        min_quorum: Option<u32>,
+        #[serde(default = "default_parallel_timeout_seconds")]
+        timeout_seconds: u64,
+        #[serde(default = "default_sync_upstream")]
+        publish_draft: bool,
+        branches: Vec<ParallelBranch>,
+        #[serde(default)]
+        next: Option<String>,
+        #[serde(default)]
+        on_failure: Option<String>,
     },
     Notify {
         message: String,
@@ -297,6 +388,7 @@ impl From<WorkflowStepWire> for WorkflowStep {
                 env,
                 next,
                 on_failure,
+                max_reworks,
             } => Self::Script {
                 run,
                 shell,
@@ -307,6 +399,7 @@ impl From<WorkflowStepWire> for WorkflowStep {
                 env,
                 next,
                 on_failure,
+                max_reworks,
             },
             WorkflowStepWire::Move { column, next } => Self::Move { column, next },
             WorkflowStepWire::Approval {
@@ -350,11 +443,36 @@ impl From<WorkflowStepWire> for WorkflowStep {
                 equals,
                 then,
                 otherwise,
+                max_reworks,
+                then_is_rework,
+                otherwise_is_rework,
             } => Self::Condition {
                 pointer,
                 equals,
                 then,
                 otherwise,
+                max_reworks,
+                then_is_rework,
+                otherwise_is_rework,
+            },
+            WorkflowStepWire::Parallel {
+                mode,
+                failure_policy,
+                min_quorum,
+                timeout_seconds,
+                publish_draft,
+                branches,
+                next,
+                on_failure,
+            } => Self::Parallel {
+                mode,
+                failure_policy,
+                min_quorum,
+                timeout_seconds,
+                publish_draft,
+                branches,
+                next,
+                on_failure,
             },
             WorkflowStepWire::Notify { message, next } => Self::Notify { message, next },
             WorkflowStepWire::Admit {
@@ -434,6 +552,8 @@ pub enum WorkflowStep {
         next: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         on_failure: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_reworks: Option<u32>,
     },
     Move {
         column: String,
@@ -480,6 +600,32 @@ pub enum WorkflowStep {
         equals: Value,
         then: String,
         otherwise: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_reworks: Option<u32>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        then_is_rework: bool,
+        #[serde(default, skip_serializing_if = "is_false")]
+        otherwise_is_rework: bool,
+    },
+    Parallel {
+        #[serde(default, skip_serializing_if = "is_default_parallel_mode")]
+        mode: ParallelMode,
+        #[serde(default, skip_serializing_if = "is_default_parallel_failure_policy")]
+        failure_policy: ParallelFailurePolicy,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_quorum: Option<u32>,
+        #[serde(
+            default = "default_parallel_timeout_seconds",
+            skip_serializing_if = "is_default_parallel_timeout_seconds"
+        )]
+        timeout_seconds: u64,
+        #[serde(default = "default_sync_upstream", skip_serializing_if = "is_true")]
+        publish_draft: bool,
+        branches: Vec<ParallelBranch>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        on_failure: Option<String>,
     },
     Notify {
         message: String,
@@ -540,7 +686,8 @@ impl WorkflowStep {
             | Self::Admit { next, .. }
             | Self::Notify { next, .. }
             | Self::BotPost { next, .. }
-            | Self::BotAsk { next, .. } => next.as_deref(),
+            | Self::BotAsk { next, .. }
+            | Self::Parallel { next, .. } => next.as_deref(),
             _ => None,
         }
     }
@@ -651,6 +798,38 @@ impl WorkflowRun {
                 Some(WorkflowStep::Script { .. })
             )
         })
+    }
+
+    /// True when the run's current step is a `Parallel` fan-out step.
+    pub fn step_is_parallel(&self) -> bool {
+        self.step.as_ref().is_some_and(|k| {
+            matches!(
+                self.definition.steps.get(k),
+                Some(WorkflowStep::Parallel { .. })
+            )
+        })
+    }
+
+    /// Persisted automatic rework count for a specific step on this run.
+    pub fn rework_count(&self, step_id: &str) -> u32 {
+        self.inputs["rework_counts"]["steps"][step_id]
+            .as_u64()
+            .or_else(|| self.inputs["script_failures"][step_id].as_u64())
+            .unwrap_or(0) as u32
+    }
+
+    /// Persisted total automatic rework count across all guarded loops on this run.
+    pub fn rework_total(&self) -> u32 {
+        self.inputs["rework_counts"]["total"].as_u64().unwrap_or(0) as u32
+    }
+
+    /// Active circuit-breaker pause state when `max_reworks` tripped `waiting_approval`.
+    pub fn circuit_breaker(&self) -> Option<CircuitBreakerState> {
+        let val = self.inputs.get("rework_counts")?.get("circuit_breaker")?;
+        if val.is_null() {
+            return None;
+        }
+        serde_json::from_value(val.clone()).ok()
     }
 
     /// Resolves a `workflow_step` reference (possibly suffixed with `:{visit}`) to a step ID.

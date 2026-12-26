@@ -2076,6 +2076,7 @@ impl AppServer {
             self.request_scripts();
         }
         let _ = self.pump_workflow_agent_steps();
+        let _ = self.pump_workflow_parallel_steps();
         let _ = self.pump_resolved_archives();
         self.observe_terminals()?;
         self.flush_agent_work()?;
@@ -2100,6 +2101,7 @@ impl AppServer {
         }
         let _ = self.pump_admissions();
         let _ = self.pump_workflow_agent_steps();
+        let _ = self.pump_workflow_parallel_steps();
         Ok(())
     }
     pub(super) fn list_herdr_terminals(

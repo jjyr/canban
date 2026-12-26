@@ -54,6 +54,7 @@ pub mod web_gateway_lifecycle;
 pub mod workbench_annotations;
 pub mod workflow_bot_acp_execution;
 pub mod workflow_faults;
+pub mod workflow_guardrails;
 pub mod workspaces_delivery;
 
 pub use mobile_ui::MOBILE_COMPOSER_QUEUE_BAR_COVERAGE;
@@ -120,6 +121,7 @@ pub enum Scenario {
     SubagentSwarmUi,
     TokenUsage,
     WorkbenchAnnotations,
+    WorkflowGuardrails,
     Chaos,
 }
 
@@ -171,6 +173,7 @@ impl Scenario {
         Scenario::SubagentSwarmUi,
         Scenario::TokenUsage,
         Scenario::WorkbenchAnnotations,
+        Scenario::WorkflowGuardrails,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -221,6 +224,7 @@ impl Scenario {
             Scenario::SubagentSwarmUi => "subagent_swarm_ui",
             Scenario::TokenUsage => "token_usage",
             Scenario::WorkbenchAnnotations => "workbench_annotations",
+            Scenario::WorkflowGuardrails => "workflow_guardrails",
             Scenario::Chaos => "chaos",
         }
     }
@@ -305,6 +309,7 @@ impl Scenario {
             "subagent_swarm_ui" | "orchestration_ui" => Ok(Scenario::SubagentSwarmUi),
             "token_usage" | "tokens" | "cache_usage" => Ok(Scenario::TokenUsage),
             "workbench_annotations" | "annotations" => Ok(Scenario::WorkbenchAnnotations),
+            "workflow_guardrails" | "guardrails" => Ok(Scenario::WorkflowGuardrails),
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => {
                 let mut expected: Vec<&str> = Self::ALL_NAMED.iter().map(Scenario::name).collect();
@@ -366,6 +371,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::SubagentSwarmUi => subagent_swarm_ui::run(seed),
         Scenario::TokenUsage => token_usage::run(seed),
         Scenario::WorkbenchAnnotations => workbench_annotations::run(seed),
+        Scenario::WorkflowGuardrails => workflow_guardrails::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }

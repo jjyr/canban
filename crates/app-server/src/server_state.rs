@@ -396,6 +396,8 @@ pub(crate) struct WorkerCoordination {
     pub(crate) runtime_wake: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(crate) delivery_wake: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(crate) script_wake: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub(crate) active_parallel_branches:
+        Mutex<std::collections::BTreeMap<String, crate::workflow_parallel::ActiveParallelBranch>>,
 }
 
 impl WorkerCoordination {
@@ -414,6 +416,7 @@ impl WorkerCoordination {
             runtime_wake: Mutex::new(None),
             delivery_wake: Mutex::new(None),
             script_wake: Mutex::new(None),
+            active_parallel_branches: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
 

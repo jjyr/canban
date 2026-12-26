@@ -135,6 +135,12 @@ pub fn validate_definition(
         flow.steps.len() <= 256 && (1..=1000).contains(&flow.max_steps),
         "Workflow size/step limit exceeded"
     );
+    if let Some(mr) = flow.max_reworks {
+        ensure!(
+            mr <= MAX_REWORKS_LIMIT,
+            "Workflow max_reworks must be between 0 and {MAX_REWORKS_LIMIT}"
+        );
+    }
     ensure!(
         !flow.workspace.sync_base || flow.workspace.create_worktree,
         "sync_base requires create_worktree"
@@ -205,8 +211,15 @@ pub fn validate_definition(
                 timeout_seconds,
                 env,
                 on_failure,
+                max_reworks,
                 ..
             } => {
+                if let Some(mr) = max_reworks {
+                    ensure!(
+                        *mr <= MAX_REWORKS_LIMIT,
+                        "max_reworks must be between 0 and {MAX_REWORKS_LIMIT} at {id}"
+                    );
+                }
                 ensure!(
                     !run.trim().is_empty(),
                     "Script needs a `run` command at {id}"
@@ -322,13 +335,96 @@ pub fn validate_definition(
                 pointer,
                 then,
                 otherwise,
+                max_reworks,
                 ..
             } => {
                 ensure!(
                     pointer.is_empty() || pointer.starts_with('/'),
                     "Condition requires a JSON pointer at {id}"
                 );
+                if let Some(mr) = max_reworks {
+                    ensure!(
+                        *mr <= MAX_REWORKS_LIMIT,
+                        "max_reworks must be between 0 and {MAX_REWORKS_LIMIT} at {id}"
+                    );
+                }
                 targets.extend([then.as_str(), otherwise.as_str()]);
+            }
+            WorkflowStep::Parallel {
+                mode,
+                min_quorum,
+                timeout_seconds,
+                branches,
+                on_failure,
+                ..
+            } => {
+                ensure!(
+                    *mode == ParallelMode::ReadOnly,
+                    "Parallel step {id} only supports mode: read_only"
+                );
+                ensure!(
+                    (1..=MAX_PARALLEL_BRANCHES).contains(&branches.len()),
+                    "Parallel step {id} must declare between 1 and {MAX_PARALLEL_BRANCHES} branches"
+                );
+                ensure!(
+                    (1..=3_600).contains(timeout_seconds),
+                    "Parallel step {id} timeout_seconds must be between 1 and 3600"
+                );
+                if let Some(q) = min_quorum {
+                    ensure!(
+                        (1..=branches.len() as u32).contains(q),
+                        "Parallel step {id} min_quorum must be between 1 and {}",
+                        branches.len()
+                    );
+                }
+                if let Some(to) = on_failure {
+                    ensure!(
+                        flow.steps.contains_key(to),
+                        "Unknown on_failure target {to} at {id}"
+                    );
+                }
+                let mut seen_branches = BTreeSet::new();
+                for branch in branches {
+                    ensure!(
+                        !branch.id.trim().is_empty()
+                            && branch
+                                .id
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')),
+                        "Invalid parallel branch id `{}` at {id}",
+                        branch.id
+                    );
+                    ensure!(
+                        seen_branches.insert(branch.id.as_str()),
+                        "Duplicate parallel branch id `{}` at {id}",
+                        branch.id
+                    );
+                    ensure!(
+                        !branch.instruction.trim().is_empty(),
+                        "Empty instruction in parallel branch `{}` at {id}",
+                        branch.id
+                    );
+                    ensure!(
+                        !(branch.bot.is_some() && branch.runtime.is_some()),
+                        "Parallel branch `{}` at {id} cannot specify both `bot` and `runtime`",
+                        branch.id
+                    );
+                    validate_env_map(&branch.env, &format!("parallel branch {id}/{}", branch.id))?;
+                    if let Some(b) = &branch.bot {
+                        ensure!(
+                            bots.contains(b),
+                            "Unknown bot @{b} in parallel branch `{}` at {id}",
+                            branch.id
+                        );
+                    }
+                    if let Some(rt) = &branch.runtime {
+                        ensure!(
+                            runtimes.contains(rt),
+                            "Unknown runtime '{rt}' in parallel branch `{}` at {id}",
+                            branch.id
+                        );
+                    }
+                }
             }
             WorkflowStep::BotPost { message, .. } => {
                 ensure!(
@@ -391,37 +487,195 @@ pub fn validate_definition(
             ensure!(flow.steps.contains_key(to), "Unknown target {to} at {id}");
         }
     }
-    // Rework edges require an explicit decision; automatic cycles are rejected.
-    fn visit<'a>(
-        id: &'a str,
+    // Every elementary cycle in the forward graph must be cut by at least one
+    // `WorkflowStep::Condition` with `max_reworks` (step-level or workflow-level)
+    // and a forward exit leaving the strongly connected component.
+    let _ = find_guarded_rework_edges(flow)?;
+    Ok(())
+}
+
+/// Computes all guarded rework edges `(condition_step_id, is_then_branch)` using Tarjan's SCC
+/// algorithm and rejects any forward cycle not cut by a `Condition` with `max_reworks`.
+pub fn find_guarded_rework_edges(flow: &WorkflowDefinition) -> Result<BTreeSet<(String, bool)>> {
+    struct Tarjan<'a> {
         flow: &'a WorkflowDefinition,
-        stack: &mut BTreeSet<&'a str>,
-        done: &mut BTreeSet<&'a str>,
-    ) -> Result<()> {
-        if done.contains(id) {
-            return Ok(());
+        index: usize,
+        indices: BTreeMap<&'a str, usize>,
+        lowlink: BTreeMap<&'a str, usize>,
+        stack: Vec<&'a str>,
+        on_stack: BTreeSet<&'a str>,
+        sccs: Vec<Vec<&'a str>>,
+    }
+
+    fn forward_targets(step: &WorkflowStep) -> Vec<(&str, Option<bool>)> {
+        match step {
+            WorkflowStep::Condition {
+                then, otherwise, ..
+            } => vec![
+                (then.as_str(), Some(true)),
+                (otherwise.as_str(), Some(false)),
+            ],
+            other => other.next().map(|to| vec![(to, None)]).unwrap_or_default(),
         }
-        ensure!(stack.insert(id), "Automatic workflow cycle at {id}");
-        let step = &flow.steps[id];
-        if let Some(to) = step.next() {
-            visit(to, flow, stack, done)?;
+    }
+
+    fn strongconnect<'a>(v: &'a str, st: &mut Tarjan<'a>) {
+        st.indices.insert(v, st.index);
+        st.lowlink.insert(v, st.index);
+        st.index += 1;
+        st.stack.push(v);
+        st.on_stack.insert(v);
+
+        if let Some(step) = st.flow.steps.get(v) {
+            for (w, _) in forward_targets(step) {
+                if !st.flow.steps.contains_key(w) {
+                    continue;
+                }
+                if !st.indices.contains_key(w) {
+                    strongconnect(w, st);
+                    let lw = st.lowlink[w];
+                    let lv = st.lowlink.get_mut(v).unwrap();
+                    if lw < *lv {
+                        *lv = lw;
+                    }
+                } else if st.on_stack.contains(w) {
+                    let iw = st.indices[w];
+                    let lv = st.lowlink.get_mut(v).unwrap();
+                    if iw < *lv {
+                        *lv = iw;
+                    }
+                }
+            }
         }
+
+        if st.lowlink[v] == st.indices[v] {
+            let mut scc = Vec::new();
+            while let Some(w) = st.stack.pop() {
+                st.on_stack.remove(w);
+                scc.push(w);
+                if w == v {
+                    break;
+                }
+            }
+            st.sccs.push(scc);
+        }
+    }
+
+    let mut tarjan = Tarjan {
+        flow,
+        index: 0,
+        indices: BTreeMap::new(),
+        lowlink: BTreeMap::new(),
+        stack: Vec::new(),
+        on_stack: BTreeSet::new(),
+        sccs: Vec::new(),
+    };
+    for id in flow.steps.keys() {
+        if !tarjan.indices.contains_key(id.as_str()) {
+            strongconnect(id.as_str(), &mut tarjan);
+        }
+    }
+
+    let mut guarded_edges = BTreeSet::new();
+    for scc in tarjan.sccs {
+        let is_cyclic = scc.len() > 1
+            || (scc.len() == 1
+                && flow
+                    .steps
+                    .get(scc[0])
+                    .is_some_and(|st| forward_targets(st).iter().any(|(to, _)| *to == scc[0])));
+        if !is_cyclic {
+            continue;
+        }
+        let c_set: BTreeSet<&str> = scc.iter().copied().collect();
+        for &node in &scc {
+            if let Some(WorkflowStep::Condition {
+                then,
+                otherwise,
+                max_reworks,
+                ..
+            }) = flow.steps.get(node)
+                && max_reworks.or(flow.max_reworks).is_some()
+            {
+                let then_in = c_set.contains(then.as_str());
+                let other_in = c_set.contains(otherwise.as_str());
+                ensure!(
+                    !(then_in && other_in),
+                    "Condition {node} has no forward exit path out of cycle"
+                );
+                if then_in {
+                    guarded_edges.insert((node.to_owned(), true));
+                }
+                if other_in {
+                    guarded_edges.insert((node.to_owned(), false));
+                }
+            }
+        }
+        // Verify removing guarded rework edges leaves a strict DAG inside this SCC.
+        fn check_dag<'a>(
+            u: &'a str,
+            flow: &'a WorkflowDefinition,
+            c_set: &BTreeSet<&'a str>,
+            guarded: &BTreeSet<(String, bool)>,
+            stack: &mut BTreeSet<&'a str>,
+            done: &mut BTreeSet<&'a str>,
+        ) -> Result<()> {
+            if done.contains(u) {
+                return Ok(());
+            }
+            ensure!(
+                stack.insert(u),
+                "Automatic workflow cycle at {u} (add max_reworks on a condition step with a forward exit to bound the loop)"
+            );
+            if let Some(step) = flow.steps.get(u) {
+                for (w, branch_kind) in forward_targets(step) {
+                    if !c_set.contains(w) {
+                        continue;
+                    }
+                    if let Some(is_then) = branch_kind
+                        && guarded.contains(&(u.to_owned(), is_then))
+                    {
+                        continue;
+                    }
+                    check_dag(w, flow, c_set, guarded, stack, done)?;
+                }
+            }
+            stack.remove(u);
+            done.insert(u);
+            Ok(())
+        }
+        let mut done = BTreeSet::new();
+        for &node in &scc {
+            check_dag(
+                node,
+                flow,
+                &c_set,
+                &guarded_edges,
+                &mut BTreeSet::new(),
+                &mut done,
+            )?;
+        }
+    }
+    Ok(guarded_edges)
+}
+
+/// Stamps `then_is_rework` / `otherwise_is_rework` on compiled `WorkflowStep::Condition` steps
+/// when they cut a guarded cycle. Non-fatal if a cycle is invalid (left for `validate_definition`).
+pub fn classify_guarded_rework_edges(flow: &mut WorkflowDefinition) {
+    let Ok(guarded) = find_guarded_rework_edges(flow) else {
+        return;
+    };
+    for (id, step) in &mut flow.steps {
         if let WorkflowStep::Condition {
-            then, otherwise, ..
+            then_is_rework,
+            otherwise_is_rework,
+            ..
         } = step
         {
-            visit(then, flow, stack, done)?;
-            visit(otherwise, flow, stack, done)?;
+            *then_is_rework = guarded.contains(&(id.clone(), true));
+            *otherwise_is_rework = guarded.contains(&(id.clone(), false));
         }
-        stack.remove(id);
-        done.insert(id);
-        Ok(())
     }
-    let mut done = BTreeSet::new();
-    for id in flow.steps.keys() {
-        visit(id, flow, &mut BTreeSet::new(), &mut done)?;
-    }
-    Ok(())
 }
 
 /// Compiles a `WorkflowRule` into its runtime `EventSelector` for `scope_id`.

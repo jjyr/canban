@@ -95,6 +95,7 @@ struct GraphModel {
     workflow_name: String,
     workflow_id: String,
     workflow_enabled: bool,
+    workflow_max_reworks: Option<u32>,
     workflow_env: BTreeMap<String, String>,
     columns: Vec<WorkflowColumn>,
     lanes: Vec<LaneModel>,
@@ -388,6 +389,41 @@ fn step_model(
             "Notify".into(),
             with_str(step, "message").unwrap_or("").to_owned(),
         ),
+        "parallel" => {
+            let branches = step
+                .with
+                .get("branches")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let names: Vec<String> = branches
+                .iter()
+                .map(|b| {
+                    let bname = b["name"]
+                        .as_str()
+                        .or_else(|| b["id"].as_str())
+                        .unwrap_or("branch");
+                    if let Some(bot) = b["bot"].as_str().filter(|s| !s.trim().is_empty()) {
+                        format!("{bname} · @{bot}")
+                    } else if let Some(rt) = b["runtime"].as_str().filter(|s| !s.trim().is_empty())
+                    {
+                        format!("{bname} · {}", crate::sessions::runtime_display_label(rt))
+                    } else {
+                        bname.to_owned()
+                    }
+                })
+                .collect();
+            (
+                Icon::Branch,
+                Tint::Accent,
+                format!("Read-only · {} branches", branches.len()),
+                if names.is_empty() {
+                    "Parallel review".into()
+                } else {
+                    names.join(", ")
+                },
+            )
+        }
         "card.move" => (Icon::Forward, Tint::Accent, "Move".into(), title.clone()),
         "script" => (
             Icon::Terminal,
@@ -425,13 +461,19 @@ fn step_model(
         ));
     }
     if !on_failure.is_empty() {
+        let cap = step.max_reworks.or(doc.max_reworks).unwrap_or(1);
         pills.push(format!(
-            "↺ Fail (×1) → {}",
+            "↺ {} · max {cap}",
             titles
                 .get(&on_failure)
                 .cloned()
                 .unwrap_or_else(|| on_failure.clone())
         ));
+    }
+    if kind == "condition"
+        && let Some(cap) = step.max_reworks
+    {
+        pills.push(format!("↺ max {cap}"));
     }
     if script_continue_on_error {
         pills.push("Continue on error".into());
@@ -564,6 +606,7 @@ fn build_model(doc: &Document) -> GraphModel {
         workflow_name: doc.name.clone(),
         workflow_id: doc.id.clone(),
         workflow_enabled: doc.enabled,
+        workflow_max_reworks: doc.max_reworks,
         workflow_env: doc.env.clone(),
         columns: doc.columns.clone(),
         lanes,
@@ -1065,6 +1108,23 @@ fn stage_canvas(ctx: Ctx) -> AnyElement {
                             move |_| {
                                 let sel = state.selected.get_untracked();
                                 crate::schedules::add_schedule_rule_to_file(ctx.ui, &sel);
+                            },
+                        ))
+                        .child(when(
+                            move || {
+                                ctx.graph
+                                    .with(|g| g.workflow_max_reworks.is_some_and(|n| n > 0))
+                            },
+                            move || {
+                                compact_action(
+                                    move || {
+                                        let n =
+                                            ctx.graph.with(|g| g.workflow_max_reworks.unwrap_or(0));
+                                        format!("Max {n} reworks")
+                                    },
+                                    Variant::Quiet,
+                                    move |_| ctx.env_dialog.set(Some(String::new())),
+                                )
                             },
                         ))
                         .child(compact_action(
@@ -2727,7 +2787,7 @@ steps:
             script_node
                 .pills
                 .iter()
-                .any(|p| p.contains("Fail (×1)") && p.contains("Implement"))
+                .any(|p| p.contains("max 1") && p.contains("Implement"))
         );
 
         let agent_node = dev_lane
