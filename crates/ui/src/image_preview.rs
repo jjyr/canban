@@ -251,7 +251,7 @@ pub fn desktop_lightbox_dialog(preview_sig: Signal<Option<ImagePreview>>) -> imp
                         .bg(SURFACE)
                         .border_1()
                         .border_color(BORDER)
-                        .rounded(px(10.))
+                        .rounded(px(RADIUS))
                         .overflow_hidden()
                         .flex_col()
                         .child(
@@ -293,7 +293,7 @@ pub fn desktop_lightbox_dialog(preview_sig: Signal<Option<ImagePreview>>) -> imp
                                         .w(px(box_w))
                                         .h(px(box_h))
                                         .object_fit(nsh_core::ResizeMode::Contain)
-                                        .rounded(px(4.)),
+                                        .rounded(px(RADIUS_SM)),
                                 ),
                         ),
                 ),

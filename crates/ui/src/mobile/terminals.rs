@@ -176,7 +176,7 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
                             press_target()
                                 .w(px(44.))
                                 .h(px(44.))
-                                .rounded(px(8.))
+                                .rounded(px(RADIUS))
                                 .items_center()
                                 .justify_center()
                                 .accessibility_label(Some(SharedString::from("Interrupt")))
@@ -192,7 +192,7 @@ pub(crate) fn pushed_page(ui: Ui, state: MobileState, terminal_id: String) -> im
                     press_target()
                         .w(px(44.))
                         .h(px(44.))
-                        .rounded(px(8.))
+                        .rounded(px(RADIUS))
                         .items_center()
                         .justify_center()
                         .child(dynamic(move || {

@@ -66,7 +66,7 @@ fn streaming_pulse_dots() -> impl IntoElement {
         let dot = view()
             .w(px(5.))
             .h(px(5.))
-            .rounded(px(2.5))
+            .rounded_full()
             .bg(ACCENT)
             .flex_shrink_0();
         if let Some(phase_sig) = phase {
@@ -1152,7 +1152,7 @@ fn render_message(
             .max_w(Percentage(0.78))
             .min_w(px(0.))
             .bg(SELECTED)
-            .rounded(px(12.))
+            .rounded(px(RADIUS))
             .px_3p5()
             .py_2p5()
             .child(body_parts);
@@ -1186,7 +1186,7 @@ fn render_message(
                 .top(px(2.))
                 .right_0()
                 .bg(BACKGROUND)
-                .rounded(px(6.))
+                .rounded(px(RADIUS_MD))
                 .px_1p5()
                 .py_0p5()
                 .z_index(10);
@@ -1303,7 +1303,7 @@ fn render_message(
                 .top(px(2.))
                 .right_0()
                 .bg(BACKGROUND)
-                .rounded(px(6.))
+                .rounded(px(RADIUS_MD))
                 .px_1p5()
                 .py_0p5()
                 .z_index(10);
@@ -1421,7 +1421,7 @@ fn render_tool_call_group(
         .gap_1p5()
         .py_0p5()
         .px_1p5()
-        .rounded(px(5.))
+        .rounded(px(RADIUS_SM))
         .hover(|s| s.bg(INSET))
         .tooltip(hint_tooltip(summary_label.clone()).placement(Placement::Top))
         .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()))
@@ -1555,7 +1555,7 @@ fn render_tool_call_group(
                                                 .gap_1p5()
                                                 .py_0p5()
                                                 .px_1()
-                                                .rounded(px(4.))
+                                                .rounded(px(RADIUS_SM))
                                                 .hover(|s| s.bg(INSET))
                                                 .on_press(move || {
                                                     state::toggle_tool_expanded(
@@ -1688,7 +1688,7 @@ fn render_tool_mono_well(content: String, color: ThemeColor) -> View {
     view()
         .w_full()
         .min_w(px(0.))
-        .rounded(px(6.))
+        .rounded(px(RADIUS_MD))
         .bg(CODE_BG)
         .overflow_hidden()
         .child(
@@ -1860,7 +1860,7 @@ fn render_single_tool_row(
         .gap_1p5()
         .py_0p5()
         .px_1()
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .hover(|s| s.bg(INSET))
         .tooltip(hint_tooltip(tooltip_text).placement(Placement::Top))
         .on_press(move || state::toggle_tool_expanded(ui, toggle_key.clone()))
@@ -1964,7 +1964,7 @@ pub(crate) fn render_image_preview(
             press_target()
                 .self_start()
                 .accessibility_label(Some(SharedString::from(format!("Preview {caption}"))))
-                .rounded(px(6.))
+                .rounded(px(RADIUS_MD))
                 .overflow_hidden()
                 .bg(INSET)
                 .cursor(Cursor::Pointer)

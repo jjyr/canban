@@ -211,7 +211,7 @@ fn render_empty_swarm_context_strip(ui: Ui) -> View {
                 .element_ref(&switcher_ref)
                 .h(px(22.))
                 .px_1p5()
-                .rounded(px(4.))
+                .rounded(px(RADIUS_SM))
                 .flex_row()
                 .items_center()
                 .gap_1()

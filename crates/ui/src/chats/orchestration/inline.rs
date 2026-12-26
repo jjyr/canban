@@ -71,7 +71,7 @@ pub(super) fn inset_chip(label_text: String, color: ThemeColor) -> View {
     view()
         .px_1p5()
         .py(px(1.))
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .bg(INSET)
         .flex_shrink_0()
         .child(
@@ -86,7 +86,7 @@ pub(super) fn attention_chip(label_text: &'static str) -> View {
     view()
         .px_1p5()
         .py(px(1.))
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .bg(ATTENTION_SURFACE)
         .flex_shrink_0()
         .child(
@@ -211,7 +211,7 @@ pub(crate) fn render_subagent_group(
         .gap_1p5()
         .py_0p5()
         .px_1p5()
-        .rounded(px(5.))
+        .rounded(px(RADIUS_SM))
         .hover(|s| s.bg(INSET))
         .on_press(move || {
             let cur = expanded.get_untracked();
@@ -372,7 +372,7 @@ pub(crate) fn render_single_subagent_row(
         .gap_1p5()
         .py_0p5()
         .px_1()
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .hover(|s| s.bg(INSET))
         .on_press(move || {
             let cur = expanded.get_untracked();
@@ -616,7 +616,7 @@ pub(crate) fn render_single_subagent_row(
                                 .gap_1()
                                 .py_0p5()
                                 .px_1()
-                                .rounded(px(4.))
+                                .rounded(px(RADIUS_SM))
                                 .hover(|s| s.bg(INSET))
                                 .on_press(move || {
                                     state::toggle_tool_expanded(ui, toggle_steps.clone());
@@ -830,7 +830,7 @@ pub(super) fn render_inline_control_bar(
                             .min_w(px(0.))
                             .h(px(28.))
                             .px_2()
-                            .rounded(px(6.))
+                            .rounded(px(RADIUS_MD))
                             .bg(INSET)
                             .text_size(px(12.))
                             .text_color(TEXT),
@@ -917,7 +917,7 @@ pub(crate) fn render_swarm_anchor(
         .gap_1p5()
         .py_1()
         .px_1p5()
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .hover(|s| s.bg(INSET))
         .focus(|s| s.border_1().border_color(ACCENT))
         .on_press(move || {
@@ -983,7 +983,7 @@ pub(crate) fn render_swarm_anchor(
                 .gap_2()
                 .py_0p5()
                 .px_1p5()
-                .rounded(px(4.))
+                .rounded(px(RADIUS_SM))
                 .hover(|s| s.bg(INSET))
                 .focus(|s| s.border_1().border_color(ACCENT))
                 .on_press(move || {
@@ -1062,7 +1062,7 @@ pub(crate) fn render_swarm_anchor(
                 .gap_2()
                 .py_0p5()
                 .px_1p5()
-                .rounded(px(4.))
+                .rounded(px(RADIUS_SM))
                 .hover(|s| s.bg(INSET))
                 .focus(|s| s.border_1().border_color(ACCENT))
                 .on_press(move || {

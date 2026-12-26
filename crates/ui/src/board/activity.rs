@@ -255,7 +255,7 @@ fn picker_trigger(
                     .flex_row()
                     .items_center()
                     .justify_center()
-                    .rounded(px(5.))
+                    .rounded(px(RADIUS_SM))
                     .bg(CLEAR)
                     .hover(|s| s.bg(INSET))
                     .focus(|s| s.border_1().border_color(ACCENT))

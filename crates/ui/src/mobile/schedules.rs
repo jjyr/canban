@@ -283,7 +283,7 @@ fn schedule_scope_chip(
         .min_h(px(44.))
         .min_w(px(44.))
         .px_3()
-        .rounded(px(8.))
+        .rounded(px(RADIUS))
         .active(|s| s.opacity(0.72))
 }
 
@@ -1000,7 +1000,7 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                                                     .h(px(44.))
                                                     .min_w(px(44.))
                                                     .min_h(px(44.))
-                                                    .rounded(px(8.))
+                                                    .rounded(px(RADIUS))
                                                     .items_center()
                                                     .justify_center()
                                                     .active(|s| s.opacity(0.65).scale(0.94))
@@ -1037,7 +1037,7 @@ fn screen_with_create(ui: Ui, state: MobileState, create_open: Signal<bool>) -> 
                         let add_bot_sched = press_target()
                             .w(px(44.))
                             .h(px(44.))
-                            .rounded(px(8.))
+                            .rounded(px(RADIUS))
                             .items_center()
                             .justify_center()
                             .active(|s| s.bg(INSET).opacity(0.72))

@@ -293,7 +293,7 @@ pub fn controls(
                             .flex_shrink_0()
                             .max_w(px(240.))
                             .px_2()
-                            .rounded(px(6.))
+                            .rounded(px(RADIUS_MD))
                             .bg(INSET)
                             .tooltip(hint_tooltip(move || match item.get().state {
                                 State::Failed(e) => e,

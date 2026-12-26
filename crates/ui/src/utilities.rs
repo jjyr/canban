@@ -804,7 +804,7 @@ fn usage_chip(ui: Ui, provider: &'static str, provider_name: &'static str, glyph
             canban_ui_kit::press_target()
                 .min_h(px(28.))
                 .px_2()
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .flex_row()
                 .items_center()
                 .gap_1()

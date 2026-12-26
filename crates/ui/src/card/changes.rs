@@ -229,7 +229,7 @@ pub(super) fn button(ui: Ui, branch: String, summary: Signal<SummaryState>) -> V
                 .min_w(px(0.))
                 .h(px(24.))
                 .px_1p5()
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .flex_row()
                 .items_center()
                 .gap_1()

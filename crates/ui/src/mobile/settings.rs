@@ -2421,7 +2421,7 @@ pub(crate) fn sync_conflicts_sheet_body(ui: Ui) -> impl IntoElement {
                     view()
                         .w_full()
                         .p_3()
-                        .rounded(px(8.))
+                        .rounded(px(RADIUS))
                         .bg(INSET)
                         .gap_1p5()
                         .child(
@@ -2637,7 +2637,7 @@ pub(crate) fn diagnostics_sheet_body(ui: Ui, host_id: String) -> impl IntoElemen
                     .h(px(44.))
                     .min_w(px(44.))
                     .min_h(px(44.))
-                    .rounded(px(8.))
+                    .rounded(px(RADIUS))
                     .items_center()
                     .justify_center()
                     .cursor_pointer()

@@ -141,7 +141,7 @@ impl ContextGap {
                         .h(px(22.))
                         .items_center()
                         .justify_center()
-                        .rounded(px(4.))
+                        .rounded(px(RADIUS_SM))
                         .bg(CLEAR)
                         .hover(|s| s.bg(CARD_HOVER))
                         .focus(|s| s.border_1().border_color(ACCENT))

@@ -607,7 +607,7 @@ pub fn create_modal(ui: Ui) -> impl IntoElement {
                                             press_target()
                                                 .h(px(32.))
                                                 .px_2p5()
-                                                .rounded(px(6.))
+                                                .rounded(px(RADIUS_MD))
                                                 .border_1()
                                                 .border_color(BORDER)
                                                 .bg(INSET)

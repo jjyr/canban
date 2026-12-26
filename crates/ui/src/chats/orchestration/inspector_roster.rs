@@ -82,7 +82,7 @@ pub(super) fn attention_chip_owned(label_text: String) -> View {
     view()
         .px_1p5()
         .py(px(1.))
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .bg(ATTENTION_SURFACE)
         .flex_shrink_0()
         .child(
@@ -399,14 +399,14 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                         view()
                             .w_full()
                             .h(px(3.))
-                            .rounded(px(1.5))
+                            .rounded_full()
                             .bg(INSET)
                             .overflow_hidden()
                             .child(
                                 view()
                                     .h_full()
                                     .w(Percentage(frac))
-                                    .rounded(px(1.5))
+                                    .rounded_full()
                                     .bg(fill_color),
                             ),
                     );
@@ -449,7 +449,7 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                             .min_w(px(0.))
                             .py_0p5()
                             .px_1()
-                            .rounded(px(4.))
+                            .rounded(px(RADIUS_SM))
                             .hover(|s| s.bg(INSET))
                             .focus(|s| s.border_1().border_color(ACCENT))
                             .flex_row()
@@ -522,7 +522,7 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                                             press_target()
                                                 .px_1()
                                                 .py(px(1.))
-                                                .rounded(px(4.))
+                                                .rounded(px(RADIUS_SM))
                                                 .hover(|s| s.bg(INSET))
                                                 .focus(|s| s.border_1().border_color(ACCENT))
                                                 .flex_shrink_0()
@@ -652,7 +652,7 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                                         view()
                                             .w(px(5.))
                                             .h(px(5.))
-                                            .rounded(px(2.5))
+                                            .rounded_full()
                                             .bg(ACCENT)
                                             .flex_shrink_0()
                                     },
@@ -876,7 +876,7 @@ pub(super) fn render_inspector_roster_tab(ui: Ui, thread_id: &str) -> impl IntoE
                     .min_w(px(0.))
                     .h(px(26.))
                     .px_2()
-                    .rounded(px(5.))
+                    .rounded(px(RADIUS_SM))
                     .bg(INSET)
                     .text_size(px(11.5))
                     .text_color(TEXT),

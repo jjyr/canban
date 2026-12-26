@@ -1513,7 +1513,7 @@ pub fn chrome_bar(ui: Ui) -> View {
         press_target()
             .h(px(28.))
             .px_2p5()
-            .rounded(px(6.))
+            .rounded(px(RADIUS_MD))
             .border_1()
             .border_color(BORDER)
             .bg(INSET)

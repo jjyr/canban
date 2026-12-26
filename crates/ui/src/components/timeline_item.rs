@@ -226,10 +226,10 @@ fn milestone_badge(event: &Event) -> AnyElement {
             .child(icon_tinted(Icon::Archive, MUTED).w(px(10.5)).h(px(10.5)))
             .into_element(),
         MilestoneStyle::Stage => circle(INSET, BORDER)
-            .child(view().w(px(6.)).h(px(6.)).rounded(px(3.)).bg(ACCENT))
+            .child(view().w(px(6.)).h(px(6.)).rounded_full().bg(ACCENT))
             .into_element(),
         MilestoneStyle::Neutral => circle(INSET, BORDER)
-            .child(view().w(px(5.)).h(px(5.)).rounded(px(2.5)).bg(MUTED))
+            .child(view().w(px(5.)).h(px(5.)).rounded_full().bg(MUTED))
             .into_element(),
     }
 }
@@ -257,13 +257,11 @@ fn fold_pill(fold: MilestoneFold) -> impl IntoElement {
         .gap_1()
         .px_2()
         .py_0p5()
-        .rounded(px(99.))
+        .rounded_full()
         .bg(INSET)
-        .border_1()
-        .border_color(BORDER)
         .hover(|s| s.bg(CARD_HOVER))
         .active(|s| s.opacity(0.75))
-        .focus(|s| s.border_color(ACCENT))
+        .focus(|s| s.ring(px(1.)).ring_color(ACCENT))
         .accessibility_label(tooltip_text.clone())
         .on_press(move |_: &()| on_press());
     if !fold.expanded && fold.hidden_alert {
@@ -271,7 +269,7 @@ fn fold_pill(fold: MilestoneFold) -> impl IntoElement {
             view()
                 .w(px(5.))
                 .h(px(5.))
-                .rounded(px(2.5))
+                .rounded_full()
                 .bg(ATTENTION)
                 .flex_shrink_0(),
         );
@@ -310,10 +308,8 @@ fn render_pr_updated_commits(event: &Event) -> Option<AnyElement> {
         .gap_1()
         .px_2p5()
         .py_1p5()
-        .rounded(px(6.))
-        .bg(INSET)
-        .border_1()
-        .border_color(BORDER);
+        .rounded(px(RADIUS_MD))
+        .bg(INSET);
     for commit in commits.iter().take(4) {
         let label_text = if let Some(line) = commit.as_str() {
             line.trim().to_owned()
@@ -642,16 +638,14 @@ fn render_narrative(
             let (badge_label, badge_color, badge_bg) = match event.data["state"].as_str() {
                 Some("APPROVED") => ("Approved", SUCCESS, SUCCESS_SURFACE),
                 Some("CHANGES_REQUESTED") => ("Changes requested", DANGER, DANGER_SURFACE),
-                _ => ("Reviewed", MUTED, CLEAR),
+                _ => ("Reviewed", MUTED, INSET),
             };
             heading = heading.child(
                 view()
                     .px_1p5()
                     .py_0p5()
-                    .rounded(px(4.))
+                    .rounded(px(RADIUS_SM))
                     .bg(badge_bg)
-                    .border_1()
-                    .border_color(BORDER)
                     .child(
                         text(badge_label)
                             .text_size(px(11.))
@@ -675,10 +669,8 @@ fn render_narrative(
                 view()
                     .px_1p5()
                     .py_0p5()
-                    .rounded(px(4.))
-                    .bg(SURFACE)
-                    .border_1()
-                    .border_color(BORDER)
+                    .rounded(px(RADIUS_SM))
+                    .bg(INSET)
                     .child(muted(loc).text_size(px(11.)).truncate()),
             );
         }
@@ -712,7 +704,7 @@ fn render_narrative(
                     .h(px(24.))
                     .items_center()
                     .justify_center()
-                    .rounded(px(5.))
+                    .rounded(px(RADIUS_SM))
                     .bg(CLEAR)
                     .hover(|s| s.bg(CARD_HOVER))
                     .focus(|s| s.border_1().border_color(ACCENT))

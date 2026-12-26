@@ -94,7 +94,7 @@ pub(super) fn column(ui: Ui, state: BoardDrag, stage: Stage, compact: bool) -> i
                             .flex_shrink_0()
                             .px_1p5()
                             .py_0p5()
-                            .rounded(px(10.))
+                            .rounded_full()
                             .bg(INSET)
                             .child(muted(move || {
                                 let visible = state.cards.with(|all| {

@@ -397,7 +397,7 @@ pub fn render_plan_progress_bar(
     view()
         .w_full()
         .h(px(3.))
-        .rounded(px(1.5))
+        .rounded_full()
         .bg(INSET)
         .overflow_hidden()
         .flex_row()
@@ -507,7 +507,7 @@ pub fn render_board_message_row(
             view()
                 .px_1p5()
                 .py(px(1.))
-                .rounded(px(4.))
+                .rounded(px(RADIUS_SM))
                 .bg(SUCCESS_SURFACE)
                 .flex_shrink_0()
                 .child(

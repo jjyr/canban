@@ -455,7 +455,7 @@ pub(crate) fn file_preview_sheet_body(ui: Ui, req: MobileFilePreview) -> View {
                             .w_full()
                             .items_center()
                             .justify_center()
-                            .rounded(px(8.))
+                            .rounded(px(RADIUS))
                             .overflow_hidden()
                             .bg(INSET)
                             .p_2()
@@ -484,7 +484,7 @@ pub(crate) fn file_preview_sheet_body(ui: Ui, req: MobileFilePreview) -> View {
                 let mut code_col = view()
                     .w_full()
                     .min_w(px(0.))
-                    .rounded(px(8.))
+                    .rounded(px(RADIUS))
                     .bg(INSET)
                     .py_2();
                 for (idx, line_text) in all_lines.into_iter().take(MAX_DISPLAY_LINES).enumerate() {

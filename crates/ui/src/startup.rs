@@ -1133,7 +1133,7 @@ pub fn checking_screen(boot: Signal<BootProgress>, elapsed_ms: Signal<u64>) -> i
         .gap_2()
         .px_2p5()
         .py_1()
-        .rounded(px(6.))
+        .rounded(px(RADIUS_MD))
         .bg(INSET)
         .border_1()
         .border_color(BORDER)

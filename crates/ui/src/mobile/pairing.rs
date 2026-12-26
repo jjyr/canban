@@ -604,7 +604,7 @@ pub(crate) fn onboarding_screen(ui: Ui, state: MobileState) -> impl IntoElement 
                         view()
                             .w(px(56.))
                             .h(px(56.))
-                            .rounded(px(16.))
+                            .rounded(px(RADIUS))
                             .bg(SELECTED)
                             .items_center()
                             .justify_center()

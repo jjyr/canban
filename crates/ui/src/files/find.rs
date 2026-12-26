@@ -94,7 +94,7 @@ fn find_option_toggle(
                 .h(px(22.))
                 .min_w(px(22.))
                 .px_1()
-                .rounded(px(4.))
+                .rounded(px(RADIUS_SM))
                 .items_center()
                 .justify_center()
                 .bg(move || if active.get() { SELECTED } else { CLEAR })

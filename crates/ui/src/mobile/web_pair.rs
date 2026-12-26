@@ -742,7 +742,7 @@ pub fn CanbanWeb() -> impl IntoElement {
                                             view()
                                                 .w(px(52.))
                                                 .h(px(52.))
-                                                .rounded(px(14.))
+                                                .rounded(px(RADIUS))
                                                 .bg(INSET)
                                                 .border_1()
                                                 .border_color(BORDER)

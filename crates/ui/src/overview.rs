@@ -2069,7 +2069,7 @@ fn render_prepared_overview_row(
         .min_w(px(0.))
         .border_b_1()
         .border_color(BORDER)
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .bg(move || {
             let is_selected = selected_override
                 .unwrap_or_else(|| ui.overview.selection.with(|s| s == &row_id_bg));

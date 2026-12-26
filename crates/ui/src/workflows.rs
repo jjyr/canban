@@ -1417,7 +1417,7 @@ pub fn column_automation_pill(ui: Ui, column: String) -> impl IntoElement {
                 .max_w(px(148.))
                 .px_1p5()
                 .py_0p5()
-                .rounded(px(10.))
+                .rounded_full()
                 .bg(INSET)
                 .label(move || {
                     info.get()

@@ -1108,7 +1108,7 @@ pub fn render_commit_detail_card(ui: Ui, detail: &Value) -> AnyElement {
         card = card.child(
             view()
                 .p_2()
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .bg(INSET)
                 .child(label(body).font_family(MONO_FONT).text_size(px(11.5))),
         );
@@ -1394,7 +1394,7 @@ fn working_file_row(
                 .h(px(20.))
                 .items_center()
                 .justify_center()
-                .rounded(px(4.))
+                .rounded(px(RADIUS_SM))
                 .bg(CLEAR)
                 .hover(|s| s.bg(INSET))
                 .focus(|s| s.border_1().border_color(ACCENT))
@@ -1597,7 +1597,7 @@ pub fn render_commit_composer(ui: Ui, data: Memo<std::sync::Arc<Value>>) -> impl
                     canban_ui_kit::press_target()
                         .px_1p5()
                         .py_0p5()
-                        .rounded(px(4.))
+                        .rounded(px(RADIUS_SM))
                         .hover(|s| s.bg(CARD_HOVER))
                         .flex_row()
                         .items_center()

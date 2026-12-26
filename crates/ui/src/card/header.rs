@@ -152,7 +152,7 @@ fn terminal_button(ui: Ui) -> View {
                 .h(px(30.))
                 .items_center()
                 .justify_center()
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .bg(move || if selected.get() { SELECTED } else { CLEAR })
                 .hover(|s| s.bg(INSET))
                 .focus(|s| s.border_1().border_color(ACCENT))
@@ -515,13 +515,13 @@ fn render_stage_picker(
             HeaderDensity::Compact => canban_ui_kit::press_target()
                 .h(px(22.))
                 .px_1p5()
-                .rounded(px(4.))
+                .rounded(px(RADIUS_SM))
                 .flex_shrink_0()
                 .child(muted(label_text).text_size(px(11.5))),
             HeaderDensity::Full => canban_ui_kit::press_target()
                 .h(px(24.))
                 .px_2()
-                .rounded(px(5.))
+                .rounded(px(RADIUS_SM))
                 .child(muted(label_text)),
         };
         Some(
@@ -1498,7 +1498,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                             canban_ui_kit::press_target()
                                 .h(px(26.))
                                 .px_2()
-                                .rounded(px(6.))
+                                .rounded(px(RADIUS_MD))
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
@@ -1533,7 +1533,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                                 canban_ui_kit::press_target()
                                     .h(px(26.))
                                     .px_2()
-                                    .rounded(px(6.))
+                                    .rounded(px(RADIUS_MD))
                                     .flex_row()
                                     .items_center()
                                     .gap_1p5()

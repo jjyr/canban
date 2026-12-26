@@ -782,7 +782,7 @@ pub fn new_card_modal(ui: Ui) -> impl IntoElement {
                             .h(px(620.))
                             .max_h(Percentage(0.86))
                             .min_h(px(360.))
-                            .rounded(px(10.))
+                            .rounded(px(canban_ui_kit::tokens::RADIUS))
                             .bg(canban_ui_kit::tokens::SURFACE)
                             .border_1()
                             .border_color(canban_ui_kit::tokens::BORDER)

@@ -1381,7 +1381,7 @@ pub(super) fn mobile_webui_section(ui: Ui, in_popover: bool) -> impl IntoElement
                     svg(ImageSrc::svg_markup(&markup))
                         .w(px(136.))
                         .h(px(136.))
-                        .rounded(px(4.))
+                        .rounded(px(RADIUS_SM))
                 });
                 view()
                     .pt_2p5()
