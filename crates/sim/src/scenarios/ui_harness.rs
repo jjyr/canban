@@ -1893,12 +1893,34 @@ pub(super) fn assert_desktop_sleep_resume_webui_sync(
     Ok(())
 }
 
+/// Initial settle pump executed by [`MountedProbeSession::mount_with_options`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ProbeInitialPump {
+    /// Strict 32-frame `pump_changes` (or `pump_with_layout` when `with_layout` is true).
+    #[default]
+    Changes,
+    /// Iterative layout-event dispatch (`pump_with_layout`).
+    WithLayout,
+    /// Best-effort 16-frame settle (`pump`).
+    Standard,
+    /// Short 8-frame settle (`pump_short`).
+    Short,
+    /// 64-frame paced-mount settle (`pump_paced`).
+    Paced,
+}
+
 /// Mount options for [`MountedProbeSession::mount_with_options`].
 #[derive(Default)]
 pub(super) struct ProbeMountOptions {
     pub(super) with_layout: bool,
     pub(super) projected_state_mounting: bool,
     pub(super) env: Option<nsh_core::element::Environment>,
+    /// Override `Core::set_content_culling` when `Some(...)`.
+    pub(super) content_culling: Option<bool>,
+    /// Override `Core::set_header_heights(normal, large)` when `Some(...)`.
+    pub(super) header_heights: Option<(nsh_core::Points, nsh_core::Points)>,
+    /// Initial settle pump executed after `mount_root`.
+    pub(super) initial_pump: ProbeInitialPump,
 }
 
 /// Standalone headless `nsh_core::Core` mount harness for isolated UI probe components.
@@ -1915,6 +1937,22 @@ pub(super) struct MountedProbeSession {
 }
 
 impl MountedProbeSession {
+    /// Mounts `root` at `(width, height)` and `now_ms`, then runs a best-effort `pump`.
+    pub(super) fn mount_standard(width: f32, height: f32, now_ms: u64, root: &Root) -> Self {
+        Self::mount_with_options(
+            width,
+            height,
+            now_ms,
+            ProbeMountOptions {
+                initial_pump: ProbeInitialPump::Standard,
+                ..Default::default()
+            },
+            root,
+            "initial standard probe mount",
+        )
+        .expect("standard probe mount pump is infallible")
+    }
+
     /// Mounts `root` at `(width, height)` and `now_ms`, then runs an initial `pump_changes`.
     pub(super) fn mount(
         width: f32,
@@ -1989,6 +2027,12 @@ impl MountedProbeSession {
     ) -> Result<Self> {
         let (mut core, clock) = new_headless_core(width, height, now_ms);
         let _guard = clock.enter();
+        if let Some(culling) = opts.content_culling {
+            core.set_content_culling(culling);
+        }
+        if let Some((top, bottom)) = opts.header_heights {
+            core.set_header_heights(top, bottom);
+        }
         if let Some(env) = opts.env {
             core.set_environment(env);
         }
@@ -1998,14 +2042,25 @@ impl MountedProbeSession {
         }
         core.mount_root(root);
         let mut mounted = MountedTree::default();
-        if opts.with_layout {
-            mounted
-                .pump_with_layout(&mut core, &clock)
-                .with_context(|| context.to_owned())?;
+        let pump = if opts.with_layout {
+            ProbeInitialPump::WithLayout
         } else {
-            mounted
-                .pump_changes(&mut core, &clock)
-                .with_context(|| context.to_owned())?;
+            opts.initial_pump
+        };
+        match pump {
+            ProbeInitialPump::Changes => {
+                mounted
+                    .pump_changes(&mut core, &clock)
+                    .with_context(|| context.to_owned())?;
+            }
+            ProbeInitialPump::WithLayout => {
+                mounted
+                    .pump_with_layout(&mut core, &clock)
+                    .with_context(|| context.to_owned())?;
+            }
+            ProbeInitialPump::Standard => mounted.pump(&mut core, &clock),
+            ProbeInitialPump::Short => mounted.pump_short(&mut core, &clock),
+            ProbeInitialPump::Paced => mounted.pump_paced(&mut core, &clock),
         }
         drop(_guard);
         Ok(Self {

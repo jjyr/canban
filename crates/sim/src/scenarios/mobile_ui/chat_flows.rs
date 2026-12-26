@@ -1,0 +1,2503 @@
+//! Mobile Chat thread surface, composer queue bar, offline empty-runtime composer,
+//! chat UX regressions, and tool-call zero-flicker DST verifiers.
+
+use super::{APPLY, MOBILE_COMPOSER_QUEUE_BAR_COVERAGE, Mounted};
+use crate::scenarios::ui_harness::MountedProbeSession;
+use crate::trace::record_coverage_hit;
+use crate::ui_probe::SimPropHandle;
+use anyhow::{Context, Result, ensure};
+use canban_types::{
+    AcpSessionState, ActionCard, ActionCardOption, AppEvent, Bot, ChatContentPart, ChatMessage,
+    ChatMessageStatus, ChatSenderKind, ChatThreadSummary, HostConnectionState, HostSummary,
+    MAIN_BOT_ID, MAIN_THREAD_ID, ResourceRef, RichEmbed, Snapshot, ThreadOwner,
+};
+use canban_ui::{
+    chats::state::{AcpRuntimesState, ThreadMessagesState},
+    mobile::{self, MobileState},
+    presenter::Ui,
+};
+use nsh_core::{
+    ApproxTextEngine, Core, EllipsizeMode, EventKind, EventPayload, element::Root, prelude::*,
+    time::Clock,
+};
+use rand::{Rng, SeedableRng, rngs::StdRng};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::oneshot;
+
+const LONG_UNBROKEN_ACTION_TITLE: &str = "ApproveVeryLongUnbrokenActionCardTitleWithoutSpacesToVerifyMobileWrappingAndNoOverflow1234567890";
+const LONG_UNBROKEN_ACTION_BODY: &str = "https://example.invalid/very/long/unbroken/path/segment/without/spaces/that/must/wrap/cleanly/on/mobile/viewport/width_412px_without_overflow_0123456789abcdef";
+const BACKGROUND_NON_STREAMING_MSG: &str =
+    "Background non-streaming bot reply delivered after mount";
+
+#[derive(Clone, PartialEq, Props)]
+struct MobileChatProbeProps {
+    #[prop(default)]
+    frames: Prop<Value>,
+    #[prop(default)]
+    message_frames: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    thread_id: Prop<String>,
+}
+
+#[component]
+fn MobileChatProbe(props: MobileChatProbeProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let ui = Ui::with_clock(move || now_ms);
+    let state = MobileState::new();
+    let frames: Vec<Snapshot> =
+        serde_json::from_value(props.frames.get_untracked()).expect("simulated chat snapshots");
+    let message_frames: Vec<Vec<ChatMessage>> =
+        serde_json::from_value(props.message_frames.get_untracked())
+            .expect("simulated chat message frames");
+    let thread_id = props.thread_id.get_untracked();
+    let index = stored(0_usize);
+    let apply = move |idx: usize| {
+        let snapshot = frames[idx].clone();
+        let hosts = snapshot.client.host_summaries.values().cloned().collect();
+        let msgs = message_frames[idx].clone();
+        let tid = thread_id.clone();
+        let highwater = msgs.iter().map(|m| m.sequence).max().unwrap_or(0);
+        batch(move || {
+            ui.runtime_clock.set(now_ms);
+            ui.apply_hosts(hosts);
+            ui.snapshot.set(snapshot);
+            ui.chats.threads.update(|map| {
+                map.insert(
+                    tid,
+                    ThreadMessagesState {
+                        messages: msgs,
+                        loading: false,
+                        initialized: true,
+                        highwater_sequence: highwater,
+                        has_more_before: false,
+                        loading_older: false,
+                        error: String::new(),
+                    },
+                );
+            });
+        });
+    };
+    let mut runtimes = AcpRuntimesState::fallback_preview();
+    runtimes.loaded = true;
+    ui.chats.acp_runtimes.set(runtimes);
+    apply(0);
+    state.push_chat(props.thread_id.get_untracked());
+
+    view()
+        .size_full()
+        .child(view().absolute().label(APPLY).on_press(move |_: &()| {
+            let next = index.get() + 1;
+            index.replace(next);
+            apply(next);
+        }))
+        .child(mobile::screen(ui, state))
+}
+
+pub(super) fn verify_mobile_chat_refresh_and_embeds(
+    now_ms: u64,
+    card_id: &str,
+    project_id: &str,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    // 1. Verify `should_refresh_chat_on_events` predicate directly.
+    ensure!(
+        mobile::chats::should_refresh_chat_on_events(&[AppEvent::Changed {
+            topic: "chat",
+            card_id: None,
+        }]),
+        "should_refresh_chat_on_events must return true for topic='chat'"
+    );
+    ensure!(
+        mobile::chats::should_refresh_chat_on_events(&[AppEvent::Changed {
+            topic: "resync",
+            card_id: None,
+        }]),
+        "should_refresh_chat_on_events must return true for topic='resync'"
+    );
+    ensure!(
+        !mobile::chats::should_refresh_chat_on_events(&[AppEvent::Changed {
+            topic: "terminals",
+            card_id: None,
+        }]),
+        "should_refresh_chat_on_events must return false for unrelated topic='terminals'"
+    );
+    ensure!(
+        !mobile::chats::should_refresh_chat_on_events(&[]),
+        "should_refresh_chat_on_events must return false for empty event batch"
+    );
+    ensure!(
+        mobile::chats::should_refresh_chat_on_events(&[
+            AppEvent::Changed {
+                topic: "terminals",
+                card_id: None,
+            },
+            AppEvent::Changed {
+                topic: "chat",
+                card_id: None,
+            },
+        ]),
+        "should_refresh_chat_on_events must return true when any event in batch is topic='chat'"
+    );
+
+    // 2. Mount Mobile Chat thread with:
+    //    - a long-unbroken-text `ActionCard`,
+    //    - a live `RichEmbed(kind: "card")` whose backing Card transitions stage across frames,
+    //    - a non-streaming background message arriving after mount.
+    let thread_id = base_snapshot
+        .chat_threads
+        .iter()
+        .find(|t| canban_types::unqualified_entity_id(&t.id) == MAIN_THREAD_ID)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned());
+
+    let mut frame_0 = base_snapshot.clone();
+    if let Some(card) = frame_0.cards.iter_mut().find(|c| c.id == card_id) {
+        card.stage = "develop".to_owned();
+    }
+    if let Some(t) = frame_0.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.last_sequence = 1;
+    }
+
+    let mut frame_1 = frame_0.clone();
+    if let Some(card) = frame_1.cards.iter_mut().find(|c| c.id == card_id) {
+        card.stage = "review".to_owned();
+    }
+    if let Some(t) = frame_1.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.last_sequence = 2;
+    }
+
+    let mut frame_2 = frame_1.clone();
+    if let Some(card) = frame_2.cards.iter_mut().find(|c| c.id == card_id) {
+        card.stage = "done".to_owned();
+    }
+
+    let initial_msg = ChatMessage {
+        id: "mob-chat-msg-1".to_owned(),
+        thread_id: thread_id.clone(),
+        sequence: 1,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.to_owned(),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![
+            ChatContentPart::ActionCard(ActionCard {
+                action_id: "mob-action-long-1".to_owned(),
+                kind: "permission".to_owned(),
+                title: LONG_UNBROKEN_ACTION_TITLE.to_owned(),
+                body: LONG_UNBROKEN_ACTION_BODY.to_owned(),
+                status: "open".to_owned(),
+                options: vec![
+                    ActionCardOption {
+                        id: "allow_once".to_owned(),
+                        label: "Allow".to_owned(),
+                        style: Some("primary".to_owned()),
+                    },
+                    ActionCardOption {
+                        id: "reject_once".to_owned(),
+                        label: "Reject".to_owned(),
+                        style: Some("danger".to_owned()),
+                    },
+                ],
+                resource_ref: None,
+                payload: Value::Null,
+            }),
+            ChatContentPart::RichEmbed(RichEmbed {
+                kind: "card".to_owned(),
+                title: "Dispatched Mobile Card".to_owned(),
+                subtitle: Some("Fallback".to_owned()),
+                status: Some("develop".to_owned()),
+                resource_ref: Some(ResourceRef::new(
+                    "card",
+                    card_id.to_owned(),
+                    Some(project_id.to_owned()),
+                )),
+                fields: Vec::new(),
+                payload: json!({
+                    "card_id": card_id,
+                    "title": "Dispatched Mobile Card",
+                    "stage": "develop",
+                }),
+            }),
+        ],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+
+    let bg_msg = ChatMessage {
+        id: "mob-chat-msg-2".to_owned(),
+        thread_id: thread_id.clone(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.to_owned(),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![ChatContentPart::Text {
+            text: BACKGROUND_NON_STREAMING_MSG.to_owned(),
+        }],
+        status: ChatMessageStatus::Completed,
+        created_at: now_ms + 1_000,
+        updated_at: now_ms + 1_000,
+    };
+
+    let frames = vec![frame_0, frame_1, frame_2];
+    let message_frames = vec![
+        vec![initial_msg.clone()],
+        vec![initial_msg.clone(), bg_msg.clone()],
+        vec![initial_msg, bg_msg],
+    ];
+
+    let frames_val = json!(frames);
+    let msg_frames_val = json!(message_frames);
+    let tid_prop = thread_id.clone();
+    let (mut core, mut mounted, clock) = MountedProbeSession::mount_standard(
+        412.,
+        915.,
+        now_ms,
+        &Root::new::<MobileChatProbe>(move || MobileChatProbeProps {
+            frames: frames_val.clone().into(),
+            message_frames: msg_frames_val.clone().into(),
+            now_ms: now_ms.into(),
+            thread_id: tid_prop.clone().into(),
+        }),
+    )
+    .into_parts();
+    let _clock = clock.enter();
+
+    ensure!(
+        mounted.contains_text(LONG_UNBROKEN_ACTION_TITLE)
+            && mounted.contains_text(LONG_UNBROKEN_ACTION_BODY),
+        "mobile chat thread failed to render long-unbroken-text ActionCard"
+    );
+    ensure!(
+        mounted.contains_text("Develop"),
+        "mobile chat live RichEmbed(kind='card') did not render initial 'Develop' stage"
+    );
+    ensure!(
+        !mounted.contains_text(BACKGROUND_NON_STREAMING_MSG),
+        "background message should not appear before frame 1 arrives"
+    );
+
+    // Frame 1: Card transitions to `review` and non-streaming background Bot message arrives.
+    mounted.press(&mut core, &clock, APPLY)?;
+    ensure!(
+        mounted.contains_text("Review"),
+        "mobile chat live RichEmbed(kind='card') did not update to 'Review' stage on snapshot transition"
+    );
+    ensure!(
+        mounted.contains_text(BACKGROUND_NON_STREAMING_MSG),
+        "mobile chat did not render non-streaming background message arriving after mount"
+    );
+
+    // Frame 2: Card transitions to `done`.
+    mounted.press(&mut core, &clock, APPLY)?;
+    ensure!(
+        mounted.contains_text("Done"),
+        "mobile chat live RichEmbed(kind='card') did not update to 'Done' stage on snapshot transition"
+    );
+
+    // 3. Round 2 collapsed single-header regression: no duplicate sub-bar `Bot Settings` gear;
+    //    center `"Switch Engine or Model"` (>= 44px touch target) and trailing `"Chat actions"`
+    //    (`...`, 44x44) must be non-overlapping inside the 412px viewport, and tapping `...`
+    //    must open the mobile Actions sheet containing `"Bot Settings"` and `"Switch Engine / Model"`.
+    ensure!(
+        mounted.node("Bot Settings").is_none(),
+        "mobile chat page must not render a duplicate sub-bar 'Bot Settings' gear button"
+    );
+    let switch_btn = mounted
+        .node("Switch Engine or Model")
+        .context("missing collapsed header 'Switch Engine or Model' button on mobile chat page")?;
+    let actions_btn = mounted
+        .node("Chat actions")
+        .context("missing top-right 'Chat actions' (...) button on mobile chat page")?;
+    let switch_rect = mounted
+        .abs_rect(switch_btn)
+        .context("missing rect for 'Switch Engine or Model'")?;
+    let actions_rect = mounted
+        .abs_rect(actions_btn)
+        .context("missing rect for 'Chat actions'")?;
+    ensure!(
+        switch_rect.2 >= 43.5
+            && switch_rect.3 >= 43.5
+            && switch_rect.0 >= -0.5
+            && switch_rect.0 + switch_rect.2 <= 412.0 + 0.5,
+        "'Switch Engine or Model' header target must be >= 44px inside 412px viewport, got {switch_rect:?}"
+    );
+    ensure!(
+        (actions_rect.2 - 44.0).abs() < 0.5
+            && (actions_rect.3 - 44.0).abs() < 0.5
+            && actions_rect.0 >= -0.5
+            && actions_rect.0 + actions_rect.2 <= 412.0 + 0.5,
+        "'Chat actions' (...) must be 44x44 inside 412px viewport, got {actions_rect:?}"
+    );
+    ensure!(
+        switch_rect.0 + switch_rect.2 <= actions_rect.0 + 0.5,
+        "'Switch Engine or Model' and 'Chat actions' (...) must not overlap horizontally: switch={switch_rect:?} actions={actions_rect:?}"
+    );
+    ensure!(
+        (switch_rect.1 - actions_rect.1).abs() <= 16.0,
+        "'Switch Engine or Model' and 'Chat actions' (...) must share the collapsed single header row: switch={switch_rect:?} actions={actions_rect:?}"
+    );
+    mounted.press(&mut core, &clock, "Chat actions")?;
+    ensure!(
+        mounted.contains_text("Bot Settings")
+            && mounted.contains_text("Board")
+            && !mounted.contains_text("Switch Engine / Model")
+            && !mounted.contains_text("Promote to Card")
+            && !mounted.contains_text("New Context"),
+        "tapping 'Chat actions' (...) must open the mobile Actions sheet with 'Bot Settings' and 'Board', omitting redundant 'Switch Engine / Model', 'Promote to Card', and 'New Context'"
+    );
+
+    Ok(())
+}
+
+pub(super) fn verify_mobile_composer_queue_bar(
+    now_ms: u64,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    const LONG_MOBILE_QUEUED: &str = "这是一条移动端超长中英文混合排队消息用于验证QueueBar尾部单行截断不遮挡闪电按钮_UnbrokenMobileEnglishSuffix0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let ascii_suffix_len = LONG_MOBILE_QUEUED
+        .rsplit('_')
+        .next()
+        .map(str::len)
+        .unwrap_or(0);
+    ensure!(
+        ascii_suffix_len >= 100,
+        "LONG_MOBILE_QUEUED unbroken ASCII suffix must be >= 100 chars, got {ascii_suffix_len}"
+    );
+    let normalized_preview =
+        canban_ui::components::composer::normalize_queue_preview(LONG_MOBILE_QUEUED);
+
+    let thread_id = base_snapshot
+        .chat_threads
+        .iter()
+        .find(|t| canban_types::unqualified_entity_id(&t.id) == MAIN_THREAD_ID)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned());
+
+    let mut snap = base_snapshot.clone();
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.active_acp_state = Some(AcpSessionState::Running);
+        t.last_sequence = t.last_sequence.max(1);
+    } else {
+        snap.chat_threads.push(ChatThreadSummary {
+            id: thread_id.clone(),
+            owner: ThreadOwner::Bot {
+                bot_id: MAIN_BOT_ID.to_owned(),
+            },
+            scope_id: None,
+            bot_id: Some(MAIN_BOT_ID.to_owned()),
+            title: "Chief".to_owned(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: now_ms,
+            last_sequence: 1,
+            last_read_sequence: 0,
+            unread_count: 1,
+            has_unread_error: false,
+            last_error: None,
+            last_preview: Some("Streaming reply".to_owned()),
+            active_acp_state: Some(AcpSessionState::Running),
+            active_orchestration: None,
+            archived: false,
+            external_channel: None,
+            created_at: now_ms,
+        });
+    }
+
+    let streaming_msg = ChatMessage {
+        id: "mob-stream-msg-1".to_owned(),
+        thread_id: thread_id.clone(),
+        sequence: 1,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.to_owned(),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![ChatContentPart::Text {
+            text: "Streaming mobile bot response".to_owned(),
+        }],
+        status: ChatMessageStatus::Streaming,
+        created_at: now_ms,
+        updated_at: now_ms,
+    };
+
+    for viewport_w in [375.0_f32, 320.0_f32] {
+        let frames_val = json!([snap.clone()]);
+        let msg_frames_val = json!([[streaming_msg.clone()]]);
+        let tid_prop = thread_id.clone();
+        let (mut core, mut mounted, clock) = MountedProbeSession::mount_standard(
+            viewport_w,
+            812.,
+            now_ms,
+            &Root::new::<MobileChatProbe>(move || MobileChatProbeProps {
+                frames: frames_val.clone().into(),
+                message_frames: msg_frames_val.clone().into(),
+                now_ms: now_ms.into(),
+                thread_id: tid_prop.clone().into(),
+            }),
+        )
+        .into_parts();
+        let _clock = clock.enter();
+
+        let input_id = mounted
+            .input_configs()
+            .find_map(|(id, cfg)| (cfg.placeholder == "Queue follow-up…").then_some(id))
+            .with_context(|| {
+                format!(
+                    "[mobile width={viewport_w}] missing streaming chat composer input ('Queue follow-up…')"
+                )
+            })?;
+        mounted.set_input_value(input_id, LONG_MOBILE_QUEUED);
+        ensure!(
+            core.component_event(
+                input_id,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: LONG_MOBILE_QUEUED.to_owned(),
+                    count: 1,
+                },
+            ),
+            "[mobile width={viewport_w}] chat composer input rejected ChangeText"
+        );
+        mounted.pump(&mut core, &clock);
+
+        for forbidden in ["Queue", "Steer"] {
+            ensure!(
+                !mounted.has_text(forbidden),
+                "[mobile width={viewport_w}] residual text button {forbidden:?} rendered before queueing"
+            );
+        }
+
+        let assert_mobile_btn = |mounted: &Mounted,
+                                 label: &str,
+                                 side: f32|
+         -> Result<(f32, f32, f32, f32)> {
+            let id = mounted
+                .node(label)
+                .with_context(|| format!("[mobile width={viewport_w}] missing button {label:?}"))?;
+            let rect = mounted.abs_rect(id).with_context(|| {
+                format!("[mobile width={viewport_w}] missing rect for {label:?}")
+            })?;
+            ensure!(
+                (rect.2 - side).abs() < 0.5 && (rect.3 - side).abs() < 0.5,
+                "[mobile width={viewport_w}] button {label:?} must be {side}x{side}, got {rect:?}"
+            );
+            ensure!(
+                rect.0 >= -0.5 && rect.0 + rect.2 <= viewport_w + 0.5,
+                "[mobile width={viewport_w}] button {label:?} escaped viewport [0, {viewport_w}]: {rect:?}"
+            );
+            Ok(rect)
+        };
+
+        let queue_rect = assert_mobile_btn(&mounted, "Queue", 44.0)?;
+        let stop_rect = assert_mobile_btn(
+            &mounted,
+            canban_ui::components::composer::STOP_TOOLTIP,
+            44.0,
+        )?;
+        ensure!(
+            queue_rect.0 + queue_rect.2 <= stop_rect.0 + 0.5,
+            "[mobile width={viewport_w}] Queue and Stop buttons overlapped: queue={queue_rect:?} stop={stop_rect:?}"
+        );
+
+        mounted.press(&mut core, &clock, "Queue")?;
+
+        for forbidden in ["Queue", "Steer"] {
+            ensure!(
+                !mounted.has_text(forbidden),
+                "[mobile width={viewport_w}] residual text button {forbidden:?} rendered after queueing"
+            );
+        }
+
+        let pill_text_id = mounted
+            .exact_text_node("Queued")
+            .with_context(|| format!("[mobile width={viewport_w}] missing Queued pill text"))?;
+        let preview_id = mounted
+            .exact_text_node(&normalized_preview)
+            .with_context(|| {
+                format!("[mobile width={viewport_w}] missing mobile Queue Bar preview")
+            })?;
+
+        ensure!(
+            mounted.nodes.get(&preview_id).and_then(|n| n.text_lines())
+                == Some((Some(1), EllipsizeMode::Tail)),
+            "[mobile width={viewport_w}] mobile Queue Bar preview must have max_lines=Some(1) and ellipsize=Tail, got {:?}",
+            mounted.nodes.get(&preview_id).and_then(|n| n.text_lines())
+        );
+        let left_container_id = mounted.parent_of(preview_id).with_context(|| {
+            format!("[mobile width={viewport_w}] preview missing left container parent")
+        })?;
+        ensure!(
+            mounted
+                .nodes
+                .get(&left_container_id)
+                .is_some_and(|n| n.overflow_hidden),
+            "[mobile width={viewport_w}] mobile Queue Bar left container must have overflow_hidden=true"
+        );
+        let outer_bar_id = mounted.parent_of(left_container_id).with_context(|| {
+            format!("[mobile width={viewport_w}] left container missing outer Queue Bar parent")
+        })?;
+        ensure!(
+            mounted
+                .nodes
+                .get(&outer_bar_id)
+                .is_some_and(|n| n.overflow_hidden),
+            "[mobile width={viewport_w}] mobile outer Queue Bar must have overflow_hidden=true"
+        );
+
+        let pill_rect = mounted
+            .abs_rect(pill_text_id)
+            .with_context(|| format!("[mobile width={viewport_w}] missing Queued pill rect"))?;
+        let preview_rect = mounted
+            .abs_rect(preview_id)
+            .with_context(|| format!("[mobile width={viewport_w}] missing preview rect"))?;
+        let steer_rect = assert_mobile_btn(&mounted, "Steer now", 44.0)?;
+        let remove_rect = assert_mobile_btn(
+            &mounted,
+            canban_ui::components::composer::REMOVE_QUEUE_A11Y,
+            44.0,
+        )?;
+        assert_mobile_btn(
+            &mounted,
+            canban_ui::components::composer::STOP_TOOLTIP,
+            44.0,
+        )?;
+
+        ensure!(
+            preview_rect.2 > 0.0 && preview_rect.3 > 0.0 && preview_rect.3 <= 24.0,
+            "[mobile width={viewport_w}] mobile Queue Bar preview must be single-line (0 < h <= 24.0) with positive width: {preview_rect:?}"
+        );
+        ensure!(
+            pill_rect.0 + pill_rect.2 <= preview_rect.0 + 0.5,
+            "[mobile width={viewport_w}] mobile Queue Bar pill overlapped preview: pill={pill_rect:?} preview={preview_rect:?}"
+        );
+        ensure!(
+            preview_rect.0 + preview_rect.2 <= steer_rect.0 + 0.5,
+            "[mobile width={viewport_w}] mobile Queue Bar preview overlapped Steer now button: preview={preview_rect:?} steer={steer_rect:?}"
+        );
+        ensure!(
+            steer_rect.0 + steer_rect.2 <= remove_rect.0 + 0.5
+                && remove_rect.0 + remove_rect.2 <= viewport_w + 0.5,
+            "[mobile width={viewport_w}] mobile Queue Bar action buttons overlapped or overflowed: steer={steer_rect:?} remove={remove_rect:?}"
+        );
+    }
+
+    record_coverage_hit(MOBILE_COMPOSER_QUEUE_BAR_COVERAGE);
+    Ok(())
+}
+
+pub(super) fn verify_mobile_offline_empty_acp_runtimes_composer(
+    now_ms: u64,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    use canban_types::{SyncAction, SyncItemView};
+    use canban_ui::backend::{BackendEvent, UiBackend};
+    use std::path::PathBuf;
+    use tokio::sync::mpsc;
+
+    struct OfflineComposerBackend;
+    impl UiBackend for OfflineComposerBackend {
+        fn call_routed(&self, method: &str, _params: Value, _proj: Option<&str>) -> Result<Value> {
+            Err(anyhow::anyhow!("host offline ({method})"))
+        }
+        fn call_local(&self, method: &str, params: Value) -> Result<Value> {
+            self.call_routed(method, params, None)
+        }
+        fn call_all_hosts(&self, _method: &str, _params: Value) -> Vec<(String, Result<Value>)> {
+            Vec::new()
+        }
+        fn merged_snapshot(&self) -> Result<Snapshot> {
+            Ok(Snapshot::default())
+        }
+        fn merged_runtime_state(&self) -> Result<Option<canban_types::RuntimeState>> {
+            Ok(None)
+        }
+        fn host_summaries(&self) -> Vec<HostSummary> {
+            Vec::new()
+        }
+        fn config_for_host(&self, _host_id: &str) -> canban_types::Config {
+            canban_types::Config::default()
+        }
+        fn resolve_target_host(
+            &self,
+            _method: &str,
+            _params: &Value,
+            _active_project_id: Option<&str>,
+        ) -> String {
+            "local".to_owned()
+        }
+        fn subscribe(&self) -> mpsc::UnboundedReceiver<BackendEvent> {
+            mpsc::unbounded_channel().1
+        }
+        fn home_for(&self, _host_id: &str) -> String {
+            String::new()
+        }
+        fn local_home(&self) -> Option<PathBuf> {
+            None
+        }
+        fn has_host_registry(&self) -> bool {
+            false
+        }
+        fn saved_hosts(&self) -> Vec<canban_types::SavedHost> {
+            Vec::new()
+        }
+        fn reconnect_host(&self, _host_id: Option<&str>) {}
+        fn poll_remotes_once(&self) {}
+        fn sync_items(&self) -> Vec<SyncItemView> {
+            Vec::new()
+        }
+        fn sync_action(
+            &self,
+            _host_id: &str,
+            _mutation_id: &str,
+            _action: SyncAction,
+        ) -> Result<()> {
+            Ok(())
+        }
+        fn capabilities(&self) -> canban_client::ClientCapabilities {
+            canban_client::ClientCapabilities::mobile()
+        }
+        fn on_foreground(&self) {}
+        fn remote_client(&self) -> Option<Arc<canban_client::RemoteClient>> {
+            None
+        }
+    }
+
+    type OfflineRpcReq = (&'static str, Value, String, oneshot::Sender<Result<Value>>);
+    type OfflineAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+    #[derive(Default)]
+    struct OfflineComposerDriverState {
+        next: Option<OfflineAction>,
+        requests: VecDeque<OfflineRpcReq>,
+    }
+    type OfflineComposerDriver = SimPropHandle<OfflineComposerDriverState>;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct MobileOfflineComposerProbeProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        driver: Prop<OfflineComposerDriver>,
+    }
+
+    #[component]
+    fn MobileOfflineComposerProbe(props: MobileOfflineComposerProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let ui = Ui::with_clock(move || now_ms);
+        ui.set_backend(Arc::new(OfflineComposerBackend));
+        let state = MobileState::new();
+        let req_driver = driver.clone();
+        ui.set_rpc_dispatcher(
+            canban_types::deterministic_id_gen(2026),
+            move |method, params, project| {
+                let (tx, rx) = oneshot::channel();
+                if method == "acp.runtimes.list" {
+                    let _ = tx.send(Err(anyhow::anyhow!("host offline")));
+                } else {
+                    req_driver
+                        .lock()
+                        .requests
+                        .push_back((method, params, project, tx));
+                }
+                async move { rx.await? }
+            },
+        );
+        let snapshot: Snapshot =
+            serde_json::from_value(props.snapshot.get_untracked()).expect("offline composer snap");
+        let hosts = snapshot.client.host_summaries.values().cloned().collect();
+        batch(move || {
+            ui.runtime_clock.set(now_ms);
+            ui.runtimes.set(Vec::new());
+            ui.chats.acp_runtimes.set(AcpRuntimesState {
+                default_acp_agent: String::new(),
+                runtimes: Vec::new(),
+                loading: false,
+                loaded: true,
+                error: String::new(),
+            });
+            ui.chats.acp_runtimes_by_host.set(BTreeMap::new());
+            ui.apply_hosts(hosts);
+            ui.snapshot.set(snapshot);
+            ui.snapshot_ready.set(true);
+            ui.chats.threads.update(|map| {
+                map.insert(
+                    MAIN_THREAD_ID.to_owned(),
+                    ThreadMessagesState {
+                        messages: Vec::new(),
+                        loading: false,
+                        initialized: true,
+                        highwater_sequence: 0,
+                        has_more_before: false,
+                        loading_older: false,
+                        error: String::new(),
+                    },
+                );
+            });
+            state.push_chat(MAIN_THREAD_ID.to_owned());
+        });
+
+        view()
+            .size_full()
+            .child(
+                view()
+                    .absolute()
+                    .label("__offline_composer_act")
+                    .on_press(move |_: &()| {
+                        let action = driver
+                            .lock()
+                            .next
+                            .take()
+                            .expect("queued offline composer action");
+                        action(ui, state);
+                    }),
+            )
+            .child(mobile::screen(ui, state))
+    }
+
+    let mut snap = base_snapshot.clone();
+    snap.client.host_summaries.clear();
+    let offline_local_host = HostSummary {
+        id: "local".into(),
+        name: "Local".into(),
+        is_local: true,
+        transport_label: "local".into(),
+        endpoint_label: "local".into(),
+        ssh_target: None,
+        server_id: None,
+        server_pubkey_fingerprint: None,
+        connection: HostConnectionState::Offline {
+            error: "network offline".into(),
+            cached_at: Some(now_ms),
+        },
+        active_agents: 0,
+        max_agents: 4,
+        project_count: snap.projects.len(),
+        reconnect_count: 1,
+        last_synced_at: Some(now_ms),
+        pending_mutations: 0,
+        sync_conflicts: 0,
+        next_retry_at: None,
+    };
+    snap.client
+        .host_summaries
+        .insert("local".into(), offline_local_host.clone());
+    snap.client
+        .entity_hosts
+        .insert(MAIN_THREAD_ID.to_owned(), "local".into());
+    snap.client
+        .entity_hosts
+        .insert(MAIN_BOT_ID.to_owned(), "local".into());
+    if !snap.chat_threads.iter().any(|t| t.id == MAIN_THREAD_ID) {
+        snap.chat_threads.push(ChatThreadSummary {
+            id: MAIN_THREAD_ID.to_owned(),
+            owner: ThreadOwner::Bot {
+                bot_id: MAIN_BOT_ID.to_owned(),
+            },
+            scope_id: None,
+            bot_id: Some(MAIN_BOT_ID.to_owned()),
+            title: "Canban".to_owned(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: true,
+            last_message_at: now_ms,
+            last_sequence: 0,
+            last_read_sequence: 0,
+            unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
+            last_preview: None,
+            active_acp_state: None,
+            active_orchestration: None,
+            archived: false,
+            external_channel: None,
+            created_at: now_ms,
+        });
+    }
+    if let Some(main_bot) = snap.bots.iter_mut().find(|b| b.id == MAIN_BOT_ID) {
+        main_bot.enabled = true;
+    } else {
+        let main_bot: Bot = serde_json::from_value(json!({
+            "id": MAIN_BOT_ID,
+            "slug": "main",
+            "name": "Canban",
+            "scope": "global",
+            "enabled": true,
+            "created_at": now_ms,
+            "updated_at": now_ms,
+        }))?;
+        snap.bots.push(main_bot);
+    }
+
+    let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+    let _rt = runtime.enter();
+    let driver = OfflineComposerDriver::default();
+    let cap = driver.clone();
+    let snap_val = json!(snap);
+    let (mut core, mut mounted, clock) = MountedProbeSession::mount_standard(
+        412.,
+        915.,
+        now_ms,
+        &Root::new::<MobileOfflineComposerProbe>(move || MobileOfflineComposerProbeProps {
+            snapshot: snap_val.clone().into(),
+            now_ms: now_ms.into(),
+            driver: cap.clone().into(),
+        }),
+    )
+    .into_parts();
+    let _time = clock.enter();
+
+    let act = |core: &mut Core<ApproxTextEngine>,
+               mounted: &mut Mounted,
+               f: OfflineAction|
+     -> Result<()> {
+        driver.lock().next.replace(f);
+        mounted.press(core, &clock, "__offline_composer_act")
+    };
+
+    // Case 1: Host is Offline with empty `acp_runtimes` (loaded=true, runtimes=[]) ->
+    //         Chat composer MUST remain mounted and usable (NO "No ACP Runtime detected" block!).
+    let composer_root = mounted
+        .node("Chat composer")
+        .context("offline empty acp_runtimes must keep 'Chat composer' mounted")?;
+    ensure!(
+        !mounted.contains_text("No Agent Runtime detected"),
+        "offline empty acp_runtimes must keep Chat composer usable instead of showing 'No Agent Runtime detected'"
+    );
+    let composer_input = mounted
+        .input_configs()
+        .map(|(id, _)| id)
+        .find(|&id| mounted.ancestors(id).any(|n| n == composer_root))
+        .context(
+            "missing composer text input under 'Chat composer' when offline with empty acp_runtimes",
+        )?;
+    ensure!(
+        core.component_event(
+            composer_input,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "Offline draft with empty runtimes".into(),
+                count: 1,
+            },
+        ),
+        "offline composer input rejected text"
+    );
+    mounted.pump(&mut core, &clock);
+    let _ = driver.lock().requests.drain(..);
+    mounted.press(&mut core, &clock, "Send")?;
+    let sent_chat_rpc = driver.lock().requests.iter().any(|(m, params, _, _)| {
+        *m == "chat.send" && params["text"] == "Offline draft with empty runtimes"
+    });
+    ensure!(
+        sent_chat_rpc,
+        "pressing Send in offline empty-acp_runtimes composer must dispatch chat.send"
+    );
+
+    // Case 2: Online host with `loaded: false` (cold boot before acp.runtimes.list completes) ->
+    //         Chat composer MUST ALSO remain usable!
+    let mut online_local_host = offline_local_host;
+    online_local_host.connection = HostConnectionState::Connected {
+        rtt_ms: 15,
+        api_version: 1,
+        version: "0.1.0".into(),
+        platform: "linux".into(),
+    };
+    let online_host_for_case2 = online_local_host.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.apply_hosts(vec![online_host_for_case2.clone()]);
+            ui.snapshot.update(|s| {
+                s.client
+                    .host_summaries
+                    .insert("local".into(), online_host_for_case2);
+            });
+            ui.chats.acp_runtimes.set(AcpRuntimesState {
+                default_acp_agent: String::new(),
+                runtimes: Vec::new(),
+                loading: false,
+                loaded: false,
+                error: String::new(),
+            });
+            ui.chats.acp_runtimes_by_host.set(BTreeMap::new());
+        }),
+    )?;
+    ensure!(
+        mounted.node("Chat composer").is_some()
+            && !mounted.contains_text("No Agent Runtime detected"),
+        "cold-boot unloaded acp_runtimes (loaded=false) must keep Chat composer usable"
+    );
+
+    // Case 3 (anti-vacuity contrast): Online host + `loaded: true` + genuinely empty runtimes ->
+    //         shows "No ACP Runtime detected" and hides composer, proving Case 1/2 are non-vacuous.
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.chats.acp_runtimes.set(AcpRuntimesState {
+                default_acp_agent: String::new(),
+                runtimes: Vec::new(),
+                loading: false,
+                loaded: true,
+                error: String::new(),
+            });
+            ui.chats.acp_runtimes_by_host.set(BTreeMap::new());
+        }),
+    )?;
+    ensure!(
+        mounted.contains_text("No Agent Runtime detected")
+            && mounted.node("Chat composer").is_none(),
+        "online host with loaded=true and genuinely empty acp_runtimes must show 'No Agent Runtime detected'"
+    );
+
+    record_coverage_hit("mobile_ui.offline_empty_acp_runtimes_composer_usable");
+    Ok(())
+}
+
+pub(super) fn verify_mobile_chat_ux_regressions(
+    now_ms: u64,
+    card_id: &str,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    use canban_ui::mobile::CardSegment;
+    type MobUxRpcReq = (&'static str, Value, oneshot::Sender<Result<Value>>);
+    type MobUxAct = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+    #[derive(Default)]
+    struct MobUxDriverState {
+        requests: VecDeque<MobUxRpcReq>,
+        sent_log: Vec<(&'static str, Value)>,
+        next: Option<MobUxAct>,
+    }
+    type MobUxDriver = SimPropHandle<MobUxDriverState>;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct MobUxProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        driver: Prop<MobUxDriver>,
+    }
+
+    struct MobUxBackend;
+    impl canban_ui::backend::UiBackend for MobUxBackend {
+        fn call_routed(&self, _method: &str, _params: Value, _proj: Option<&str>) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        fn call_local(&self, _method: &str, _params: Value) -> Result<Value> {
+            Ok(json!({ "ok": true }))
+        }
+        fn call_all_hosts(&self, _method: &str, _params: Value) -> Vec<(String, Result<Value>)> {
+            Vec::new()
+        }
+        fn merged_snapshot(&self) -> Result<Snapshot> {
+            Ok(Snapshot::default())
+        }
+        fn host_summaries(&self) -> Vec<HostSummary> {
+            Vec::new()
+        }
+        fn config_for_host(&self, _host_id: &str) -> canban_types::Config {
+            canban_types::Config::default()
+        }
+        fn resolve_target_host(&self, _m: &str, _p: &Value, _proj: Option<&str>) -> String {
+            "local".to_owned()
+        }
+        fn subscribe(
+            &self,
+        ) -> tokio::sync::mpsc::UnboundedReceiver<canban_ui::backend::BackendEvent> {
+            tokio::sync::mpsc::unbounded_channel().1
+        }
+    }
+
+    #[component]
+    fn MobUxProbe(props: MobUxProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let snap: Snapshot = serde_json::from_value(props.snapshot.get_untracked()).unwrap();
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let ui = Ui::with_clock(move || now_ms);
+        ui.set_backend(Arc::new(MobUxBackend));
+        let rpc_driver = driver.clone();
+        ui.set_rpc_dispatcher(
+            canban_types::deterministic_id_gen(0x60b1_0001),
+            move |method, params, _project| {
+                let (tx, rx) = oneshot::channel();
+                {
+                    let mut st = rpc_driver.lock();
+                    st.sent_log.push((method, params.clone()));
+                    st.requests.push_back((method, params, tx));
+                }
+                async move { rx.await? }
+            },
+        );
+        ui.onboarded.set(true);
+        ui.snapshot_ready.set(true);
+        let hosts: Vec<HostSummary> = snap.client.host_summaries.values().cloned().collect();
+        ui.apply_hosts(hosts);
+        ui.snapshot.set(snap);
+        let state = MobileState::new();
+        state.set_web_layout_preview(true);
+        let mut runtimes = AcpRuntimesState::fallback_preview();
+        runtimes.loaded = true;
+        ui.chats.acp_runtimes.set(runtimes);
+        view()
+            .size_full()
+            .relative()
+            .child(
+                view()
+                    .absolute()
+                    .label("__mob_ux_act")
+                    .on_press(move |_: &()| {
+                        let act = driver.lock().next.take();
+                        if let Some(f) = act {
+                            f(ui, state);
+                        }
+                    }),
+            )
+            .child(mobile::screen(ui, state))
+    }
+
+    let thread_id = base_snapshot
+        .chat_threads
+        .iter()
+        .find(|t| canban_types::unqualified_entity_id(&t.id) == MAIN_THREAD_ID)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned());
+
+    let mut snap = base_snapshot.clone();
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.active_acp_state = None;
+        t.last_sequence = t.last_sequence.max(1);
+    }
+    for h in snap.client.host_summaries.values_mut() {
+        h.connection = HostConnectionState::Connected {
+            rtt_ms: 20,
+            api_version: 123,
+            version: "sim".to_owned(),
+            platform: "linux".to_owned(),
+        };
+    }
+    let (host_id, online_host) = snap
+        .client
+        .host_summaries
+        .iter()
+        .next()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .context("mobile chat ux fixture missing host_summary")?;
+
+    let make_msg = |seq: u64,
+                    sender: &str,
+                    sender_kind: ChatSenderKind,
+                    status: ChatMessageStatus,
+                    parts: Vec<ChatContentPart>,
+                    req_key: Option<&str>|
+     -> ChatMessage {
+        ChatMessage {
+            id: format!("mob-ux-msg-{seq}"),
+            thread_id: thread_id.clone(),
+            sequence: seq,
+            client_request_key: req_key.map(str::to_owned),
+            sender_kind,
+            sender_id: sender.to_owned(),
+            profile_id: None,
+            external_sender: None,
+            parts,
+            status,
+            created_at: now_ms - (30 - seq) * 1_000,
+            updated_at: now_ms - (30 - seq) * 1_000,
+        }
+    };
+    let make_action_card = |id: &str, title: &str, status: &str| -> ChatContentPart {
+        ChatContentPart::ActionCard(canban_bots::ActionCard {
+            action_id: id.to_owned(),
+            kind: "permission".to_owned(),
+            title: title.to_owned(),
+            body: String::new(),
+            status: status.to_owned(),
+            options: Vec::new(),
+            resource_ref: None,
+            payload: json!({}),
+        })
+    };
+
+    let current_msgs: Arc<Mutex<Vec<ChatMessage>>> = Arc::new(Mutex::new(vec![
+        make_msg(
+            1,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Mobile initial prompt".to_owned(),
+            }],
+            None,
+        ),
+        // Case 1: Superseded empty/whitespace Interrupted -> MUST be omitted.
+        make_msg(
+            2,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Interrupted,
+            vec![ChatContentPart::Text {
+                text: "   \n ".to_owned(),
+            }],
+            None,
+        ),
+        make_msg(
+            3,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Mobile steer empty".to_owned(),
+            }],
+            None,
+        ),
+        // Case 2: Superseded partial Interrupted -> partial text + "Stopped", ZERO Retry/Continue.
+        make_msg(
+            4,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Interrupted,
+            vec![ChatContentPart::Text {
+                text: "Mobile partial before steer".to_owned(),
+            }],
+            None,
+        ),
+        make_msg(
+            5,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Mobile steer partial".to_owned(),
+            }],
+            None,
+        ),
+        // ActionCard terminal states: Approved, Denied, Superseded, Expired (ZERO "Resolved").
+        make_msg(
+            6,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Completed,
+            vec![
+                make_action_card("mob-act-1", "Run tests", "approved"),
+                make_action_card("mob-act-2", "Drop DB", "denied"),
+                make_action_card("mob-act-3", "Old action", "superseded"),
+                make_action_card("mob-act-4", "Stale action", "expired"),
+            ],
+            None,
+        ),
+        // Collapsible schedule: and merge_batch: system briefs.
+        make_msg(
+            7,
+            "schedule:nightly-check",
+            ChatSenderKind::System,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Nightly check summary\nMOBILE_RAW_SCHEDULE_HIDDEN".to_owned(),
+            }],
+            None,
+        ),
+        make_msg(
+            8,
+            "merge_batch:mb-7",
+            ChatSenderKind::System,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Merge batch #7 summary\nMOBILE_RAW_MERGE_HIDDEN".to_owned(),
+            }],
+            None,
+        ),
+        // Offline-queued optimistic user message -> renders "Queued" badge.
+        {
+            let mut q_msg = make_msg(
+                9,
+                "user",
+                ChatSenderKind::User,
+                ChatMessageStatus::Completed,
+                vec![ChatContentPart::Text {
+                    text: "Queued user message".to_owned(),
+                }],
+                Some("offline-q-key-1"),
+            );
+            q_msg.id = "optimistic:offline-q-key-1".to_owned();
+            q_msg
+        },
+        // Case 3a: Tail Interrupted with partial content -> "Stopped" + "Continue", NO "Retry".
+        make_msg(
+            10,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Interrupted,
+            vec![ChatContentPart::Text {
+                text: "Mobile tail partial output".to_owned(),
+            }],
+            None,
+        ),
+    ]));
+
+    let driver = MobUxDriver::default();
+    let snap_val = serde_json::to_value(&snap)?;
+    let driver_prop = driver.clone();
+    let (mut core, mut mounted, clock) = MountedProbeSession::mount_standard(
+        390.,
+        844.,
+        now_ms,
+        &Root::new::<MobUxProbe>(move || MobUxProps {
+            snapshot: snap_val.clone().into(),
+            now_ms: now_ms.into(),
+            driver: driver_prop.clone().into(),
+        }),
+    )
+    .into_parts();
+    let _clock = clock.enter();
+
+    let drain_rpcs = |driver: &MobUxDriver, msgs_ref: &Arc<Mutex<Vec<ChatMessage>>>| {
+        let mut st = driver.lock();
+        let q = &mut st.requests;
+        while let Some((method, _params, tx)) = q.pop_front() {
+            let resp = match method {
+                "chat.messages.list" => {
+                    let list = msgs_ref.lock().unwrap().clone();
+                    json!({ "messages": list, "has_more": false })
+                }
+                "acp.runtimes.list" => json!({
+                    "default_acp_agent": "codex",
+                    "runtimes": [{
+                        "id": "codex",
+                        "name": "Codex",
+                        "installed": true,
+                        "capabilities": {
+                            "models": [{"id": "gpt-5", "name": "GPT-5"}]
+                        }
+                    }]
+                }),
+                _ => json!({ "ok": true }),
+            };
+            let _ = tx.send(Ok(resp));
+        }
+    };
+    let act =
+        |core: &mut Core<ApproxTextEngine>, mounted: &mut Mounted, f: MobUxAct| -> Result<()> {
+            driver.lock().next.replace(f);
+            mounted.press(core, &clock, "__mob_ux_act")
+        };
+
+    let tid_push = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |_, st| {
+            st.push_chat(tid_push);
+        }),
+    )?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    // Mark message 9's client_request_key as offline-queued after initial list hydration
+    // (simulating an optimistic offline-queued user bubble).
+    let tid_q = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.chats.offline_queued_messages.update(|m| {
+                m.entry(tid_q)
+                    .or_default()
+                    .insert("offline-q-key-1".to_owned());
+            });
+        }),
+    )?;
+
+    let count_text = |mounted: &Mounted, needle: &str| -> usize {
+        mounted
+            .text_nodes()
+            .filter(|(_, t)| t.trim() == needle)
+            .count()
+    };
+
+    ensure!(
+        !mounted.has_text("Interrupted"),
+        "Mobile MUST NEVER render legacy 'Interrupted' badge"
+    );
+    ensure!(
+        count_text(&mounted, "Stopped") == 2,
+        "Mobile Case 1+2+3a must render exactly 2 'Stopped' badges (Case 1 ghost omitted), got {}",
+        count_text(&mounted, "Stopped")
+    );
+    ensure!(
+        mounted.has_text("Mobile partial before steer")
+            && mounted.has_text("Mobile tail partial output"),
+        "Mobile Case 2 & 3a partial assistant text must be preserved"
+    );
+    ensure!(
+        mounted.node("Continue").is_some() && mounted.node("Retry").is_none(),
+        "Mobile Case 3a must render 'Continue' and omit 'Retry'"
+    );
+    for terminal_label in ["Approved", "Denied", "Superseded", "Expired"] {
+        ensure!(
+            mounted.has_text(terminal_label),
+            "Mobile ActionCard missing accurate terminal state label {terminal_label:?}"
+        );
+    }
+    ensure!(
+        !mounted.has_text("Resolved"),
+        "Mobile ActionCard must NOT render generic 'Resolved' label"
+    );
+    ensure!(
+        mounted.contains_text("Schedule")
+            && mounted.contains_text("Nightly check summary")
+            && mounted.contains_text("Merge Batch")
+            && mounted.contains_text("Merge batch #7 summary"),
+        "Mobile schedule:/merge_batch: collapsed system brief headers/summaries must render"
+    );
+    ensure!(
+        !mounted.contains_text("MOBILE_RAW_SCHEDULE_HIDDEN")
+            && !mounted.contains_text("MOBILE_RAW_MERGE_HIDDEN"),
+        "Mobile schedule:/merge_batch: system briefs must render collapsed by default"
+    );
+    ensure!(
+        mounted.has_text("Queued"),
+        "Mobile offline-queued user message must render 'Queued' badge"
+    );
+
+    // State-aware composer placeholder (Idle online) + Continue click preserves draft!
+    let composer_id = mounted
+        .input_configs()
+        .find_map(|(id, cfg)| {
+            (cfg.placeholder == "Message, #Task, @agent, /command…").then_some(id)
+        })
+        .with_context(|| {
+            let placeholders: Vec<&str> = mounted
+                .input_configs()
+                .map(|(_, c)| c.placeholder.as_str())
+                .collect();
+            format!(
+                "Mobile idle online composer must show 'Message, #Task, @agent, /command…' (got placeholders={placeholders:?})"
+            )
+        })?;
+    mounted.set_input_value(composer_id, "Mobile unsent draft");
+    ensure!(
+        core.component_event(
+            composer_id,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: "Mobile unsent draft".to_owned(),
+                count: 1,
+            },
+        ),
+        "Mobile composer rejected draft text"
+    );
+    mounted.pump(&mut core, &clock);
+    driver.lock().sent_log.clear();
+    mounted.press(&mut core, &clock, "Continue")?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    let mob_sent_continue = driver.lock().sent_log.iter().any(|(m, p)| {
+        *m == "chat.send" && p.get("text").and_then(Value::as_str) == Some("Continue.")
+    });
+    ensure!(
+        mob_sent_continue,
+        "Clicking Mobile 'Continue' must dispatch chat.send with text='Continue.', got {:?}",
+        driver.lock().sent_log
+    );
+    ensure!(
+        mounted.input_value(composer_id) == Some("Mobile unsent draft"),
+        "Clicking Mobile 'Continue' must NOT clobber composer draft, got {:?}",
+        mounted.input_value(composer_id)
+    );
+
+    // State-aware composer placeholder transitions: Streaming -> "Queue follow-up…", Offline -> "Message (queues offline)…".
+    let tid_stream = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.snapshot.update(|s| {
+                if let Some(t) = s.chat_threads.iter_mut().find(|t| t.id == tid_stream) {
+                    t.active_acp_state = Some(AcpSessionState::Running);
+                }
+            });
+        }),
+    )?;
+    ensure!(
+        mounted
+            .input_configs()
+            .any(|(_, cfg)| cfg.placeholder == "Queue follow-up…"),
+        "Mobile streaming composer must show 'Queue follow-up…' placeholder"
+    );
+    let mut offline_host = online_host.clone();
+    offline_host.connection = HostConnectionState::Offline {
+        error: "sim offline".to_owned(),
+        cached_at: Some(now_ms),
+    };
+    let hid_off = host_id.clone();
+    let tid_idle = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.apply_hosts(vec![offline_host.clone()]);
+            ui.snapshot.update(|s| {
+                s.client.host_summaries.insert(hid_off, offline_host);
+                if let Some(t) = s.chat_threads.iter_mut().find(|t| t.id == tid_idle) {
+                    t.active_acp_state = None;
+                }
+            });
+        }),
+    )?;
+    ensure!(
+        mounted
+            .input_configs()
+            .any(|(_, cfg)| cfg.placeholder == "Message (queues offline)…"),
+        "Mobile offline composer must show 'Message (queues offline)…' placeholder"
+    );
+    // Restore online host.
+    let hid_on = host_id.clone();
+    let on_host_restore = online_host.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.apply_hosts(vec![on_host_restore.clone()]);
+            ui.snapshot.update(|s| {
+                s.client.host_summaries.insert(hid_on, on_host_restore);
+            });
+        }),
+    )?;
+
+    // Case 3b (empty tail Interrupted -> Stopped + Retry) -> then superseded by External turn.
+    *current_msgs.lock().unwrap() = vec![
+        make_msg(
+            1,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Mobile empty stop prompt".to_owned(),
+            }],
+            None,
+        ),
+        make_msg(
+            2,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Interrupted,
+            Vec::new(),
+            None,
+        ),
+    ];
+    let reopen_chat = |core: &mut Core<ApproxTextEngine>,
+                       mounted: &mut Mounted,
+                       clear_pending: bool|
+     -> Result<()> {
+        let tid_pop = thread_id.clone();
+        act(
+            core,
+            mounted,
+            Box::new(move |ui, st| {
+                ui.chats.threads.update(|m| {
+                    m.remove(&tid_pop);
+                });
+                if clear_pending {
+                    ui.chats.pending_turns.update(|m| {
+                        m.remove(&tid_pop);
+                    });
+                }
+                st.pop();
+            }),
+        )?;
+        let tid_push = thread_id.clone();
+        act(
+            core,
+            mounted,
+            Box::new(move |_, st| {
+                st.push_chat(tid_push);
+            }),
+        )
+    };
+    reopen_chat(&mut core, &mut mounted, true)?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        count_text(&mounted, "Stopped") == 1
+            && mounted.node("Retry").is_some()
+            && mounted.node("Continue").is_none(),
+        "Mobile Case 3b (empty tail Interrupted) must show Stopped + Retry (no Continue)"
+    );
+    current_msgs.lock().unwrap().push(make_msg(
+        3,
+        "telegram:bob",
+        ChatSenderKind::External,
+        ChatMessageStatus::Completed,
+        vec![ChatContentPart::Text {
+            text: "External follow-up".to_owned(),
+        }],
+        None,
+    ));
+    reopen_chat(&mut core, &mut mounted, false)?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        count_text(&mounted, "Stopped") == 0
+            && mounted.node("Retry").is_none()
+            && mounted.node("Continue").is_none(),
+        "Mobile External follow-up must supersede empty Interrupted row and remove Retry/Continue"
+    );
+
+    // Case 4: Failed tail renders "Failed" + "Retry"; once superseded by User turn -> Mobile omits Retry!
+    *current_msgs.lock().unwrap() = vec![
+        make_msg(
+            1,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Mobile failing turn".to_owned(),
+            }],
+            None,
+        ),
+        make_msg(
+            2,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Failed,
+            vec![ChatContentPart::Text {
+                text: "Backend timeout".to_owned(),
+            }],
+            None,
+        ),
+    ];
+    reopen_chat(&mut core, &mut mounted, false)?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        count_text(&mounted, "Failed") >= 1 && mounted.node("Retry").is_some(),
+        "Mobile Case 4 tail Failed turn must render 'Failed' + 'Retry'"
+    );
+    current_msgs.lock().unwrap().push(make_msg(
+        3,
+        "user",
+        ChatSenderKind::User,
+        ChatMessageStatus::Completed,
+        vec![ChatContentPart::Text {
+            text: "User retry manually".to_owned(),
+        }],
+        None,
+    ));
+    reopen_chat(&mut core, &mut mounted, false)?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        mounted.node("Retry").is_none(),
+        "Mobile Case 4 superseded Failed turn must omit 'Retry' button"
+    );
+
+    // Mobile Task Card ACP switcher: visible ONLY on CardSegment::Conversation, hidden on CardSegment::Diff.
+    let cid_conv = card_id.to_owned();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |_, st| {
+            st.pop();
+            st.push_card(cid_conv, CardSegment::Conversation);
+        }),
+    )?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        mounted.node("Switch Engine or Model").is_some(),
+        "Mobile Task Card on CardSegment::Conversation must render 'Switch Engine or Model' ACP switcher"
+    );
+    let cid_diff = card_id.to_owned();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |_, st| {
+            st.pop();
+        }),
+    )?;
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |_, st| {
+            st.push_card(cid_diff, CardSegment::Diff);
+        }),
+    )?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        mounted.node("Switch Engine or Model").is_none(),
+        "Mobile Task Card on CardSegment::Diff must NOT render 'Switch Engine or Model' ACP switcher"
+    );
+
+    Ok(())
+}
+
+pub(super) fn verify_mobile_tool_call_zero_flicker(
+    seed: u64,
+    start_ms: u64,
+    base_snapshot: &Snapshot,
+) -> Result<()> {
+    type MobFlickerAct = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+    #[derive(Default)]
+    struct MobFlickerDriverState {
+        next: Option<MobFlickerAct>,
+    }
+    type MobFlickerDriver = SimPropHandle<MobFlickerDriverState>;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct MobFlickerProbeProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        thread_id: Prop<String>,
+        #[prop(default)]
+        sim_clock: Prop<SimPropHandle<Arc<AtomicU64>>>,
+        #[prop(default)]
+        driver: Prop<MobFlickerDriver>,
+    }
+
+    #[component]
+    fn MobileToolFlickerProbe(props: MobFlickerProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let snap: Snapshot = serde_json::from_value(props.snapshot.get_untracked()).unwrap();
+        let thread_id = props.thread_id.get_untracked();
+        let sim_clock = Arc::clone(&*props.sim_clock.get_untracked().lock());
+        let driver = props.driver.get_untracked();
+        let ui = Ui::with_clock(move || sim_clock.load(Ordering::Relaxed));
+        ui.onboarded.set(true);
+        ui.snapshot_ready.set(true);
+        let hosts: Vec<HostSummary> = snap.client.host_summaries.values().cloned().collect();
+        ui.apply_hosts(hosts);
+        ui.snapshot.set(snap);
+        let mut runtimes = AcpRuntimesState::fallback_preview();
+        runtimes.loaded = true;
+        ui.chats.acp_runtimes.set(runtimes);
+        let state = MobileState::new();
+        state.push_chat(thread_id);
+        view()
+            .size_full()
+            .relative()
+            .child(
+                view()
+                    .absolute()
+                    .label("__mob_flicker_act")
+                    .on_press(move |_: &()| {
+                        let act = driver.lock().next.take();
+                        if let Some(f) = act {
+                            f(ui, state);
+                        }
+                    }),
+            )
+            .child(mobile::screen(ui, state))
+    }
+
+    let thread_id = base_snapshot
+        .chat_threads
+        .iter()
+        .find(|t| canban_types::unqualified_entity_id(&t.id) == MAIN_THREAD_ID)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| MAIN_THREAD_ID.to_owned());
+
+    let mut snap = base_snapshot.clone();
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.active_acp_state = Some(AcpSessionState::Running);
+        t.last_sequence = t.last_sequence.max(2);
+    }
+
+    let mut long_cmd =
+        "cargo test --workspace --manifest-path /workspace/canban/Cargo.toml -- --nocapture "
+            .to_owned();
+    while long_cmd.len() < 200 {
+        long_cmd.push('x');
+    }
+    long_cmd.truncate(200);
+    let sample_cmds: [&str; 6] = [
+        "rg",
+        "git diff",
+        "bash",
+        "cargo test --workspace",
+        "rg -n summarize_tool_call_group crates/",
+        long_cmd.as_str(),
+    ];
+    let forbidden_leaks: [&str; 6] = [
+        "rg",
+        "git diff",
+        "bash",
+        "cargo test",
+        "summarize_tool_call_group",
+        &long_cmd[..32],
+    ];
+
+    let mut rng = StdRng::seed_from_u64(seed ^ 0x60B1_F11C_0001);
+    let mut sim_now_ms = start_ms;
+    let clock_atomic = Arc::new(AtomicU64::new(sim_now_ms));
+    let clock_handle = SimPropHandle::new(Arc::clone(&clock_atomic));
+    let driver = MobFlickerDriver::default();
+
+    let snap_val = json!(snap);
+    let tid_prop = thread_id.clone();
+    let probe_clock = clock_handle.clone();
+    let probe_driver = driver.clone();
+    let (mut core, mut mounted, clock) = MountedProbeSession::mount_standard(
+        412.,
+        915.,
+        sim_now_ms,
+        &Root::new::<MobileToolFlickerProbe>(move || MobFlickerProbeProps {
+            snapshot: snap_val.clone().into(),
+            thread_id: tid_prop.clone().into(),
+            sim_clock: probe_clock.clone().into(),
+            driver: probe_driver.clone().into(),
+        }),
+    )
+    .into_parts();
+    let base_instant = clock.now();
+    let _clock = clock.enter();
+
+    let apply = |core: &mut Core<ApproxTextEngine>,
+                 mounted: &mut Mounted,
+                 clock: &Clock,
+                 clock_atomic: &Arc<AtomicU64>,
+                 now_ms: u64,
+                 act: MobFlickerAct|
+     -> Result<()> {
+        clock_atomic.store(now_ms, Ordering::Relaxed);
+        clock.advance_to(base_instant + Duration::from_millis(now_ms.saturating_sub(start_ms)));
+        driver.lock().next = Some(act);
+        mounted.press_label(core, clock, "__mob_flicker_act")?;
+        mounted.pump_with_layout(core, clock)?;
+        Ok(())
+    };
+
+    let push_state = |core: &mut Core<ApproxTextEngine>,
+                      mounted: &mut Mounted,
+                      clock: &Clock,
+                      clock_atomic: &Arc<AtomicU64>,
+                      now_ms: u64,
+                      snap: &Snapshot,
+                      msgs: &[ChatMessage]|
+     -> Result<()> {
+        let snap_clone = snap.clone();
+        let msgs_clone = msgs.to_vec();
+        let tid = thread_id.clone();
+        apply(
+            core,
+            mounted,
+            clock,
+            clock_atomic,
+            now_ms,
+            Box::new(move |ui, _| {
+                batch(move || {
+                    ui.runtime_clock.set(now_ms);
+                    ui.snapshot.set(snap_clone);
+                    ui.chats.threads.update(|map| {
+                        let hw = msgs_clone.iter().map(|m| m.sequence).max().unwrap_or(0);
+                        map.insert(
+                            tid,
+                            ThreadMessagesState {
+                                messages: msgs_clone,
+                                loading: false,
+                                initialized: true,
+                                highwater_sequence: hw,
+                                has_more_before: false,
+                                loading_older: false,
+                                error: String::new(),
+                            },
+                        );
+                    });
+                });
+            }),
+        )
+    };
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MobGroupPhase {
+        None,
+        Running,
+        Completed,
+    }
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum MobFooterPhase {
+        None,
+        Thinking,
+        RunningTools,
+        AwaitingApproval,
+        Writing,
+    }
+
+    let extract_ui_phases = |m: &Mounted| -> (Option<String>, MobGroupPhase, MobFooterPhase) {
+        let texts: Vec<&str> = m
+            .nodes
+            .values()
+            .map(|n| n.text.as_str())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let group_label = texts
+            .iter()
+            .find(|t| t.starts_with("Running ") && (t.ends_with(" tool") || t.ends_with(" tools")))
+            .or_else(|| {
+                texts.iter().find(|t| {
+                    t.starts_with("Ran ")
+                        && (t.ends_with(" tool")
+                            || t.ends_with(" tools")
+                            || t.ends_with(" failed)"))
+                })
+            })
+            .map(|s| (*s).to_owned());
+        let group_phase = match group_label.as_deref() {
+            Some(l) if l.starts_with("Running ") => MobGroupPhase::Running,
+            Some(l) if l.starts_with("Ran ") => MobGroupPhase::Completed,
+            _ => MobGroupPhase::None,
+        };
+        let footer_phase = if texts.contains(&"Awaiting approval") {
+            MobFooterPhase::AwaitingApproval
+        } else if texts.contains(&"Thinking…") {
+            MobFooterPhase::Thinking
+        } else if texts.contains(&"Running tools…") {
+            MobFooterPhase::RunningTools
+        } else if texts.contains(&"Writing…") {
+            MobFooterPhase::Writing
+        } else {
+            MobFooterPhase::None
+        };
+        (group_label, group_phase, footer_phase)
+    };
+
+    let assert_no_cmd_leak = |m: &Mounted, step_desc: &str| -> Result<()> {
+        for n in m.nodes.values() {
+            if n.text.is_empty() {
+                continue;
+            }
+            for leak in forbidden_leaks {
+                ensure!(
+                    !n.text.contains(leak),
+                    "Mobile collapsed/footer leaked command token {leak:?} at {step_desc}: rendered text={:?}",
+                    n.text
+                );
+            }
+        }
+        Ok(())
+    };
+
+    let user_msg = ChatMessage {
+        id: "mob-flicker-user-1".into(),
+        thread_id: thread_id.clone(),
+        sequence: 1,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::User,
+        sender_id: "user".into(),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![ChatContentPart::Text {
+            text: "Audit mobile 50 tool burst".into(),
+        }],
+        status: ChatMessageStatus::Completed,
+        created_at: start_ms - 1_000,
+        updated_at: start_ms - 1_000,
+    };
+
+    let mut burst_msg = ChatMessage {
+        id: "mob-flicker-bot-50".into(),
+        thread_id: thread_id.clone(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: None,
+        external_sender: None,
+        parts: Vec::new(),
+        status: ChatMessageStatus::Streaming,
+        created_at: start_ms,
+        updated_at: start_ms,
+    };
+
+    let mut group_timeline: Vec<(MobGroupPhase, u64)> = Vec::new();
+    let mut footer_timeline: Vec<(MobFooterPhase, u64)> = Vec::new();
+    let mut record_timeline = |gp: MobGroupPhase, fp: MobFooterPhase, ts: u64| {
+        if group_timeline.last().map(|(p, _)| *p) != Some(gp) {
+            group_timeline.push((gp, ts));
+        }
+        if footer_timeline.last().map(|(p, _)| *p) != Some(fp) {
+            footer_timeline.push((fp, ts));
+        }
+    };
+    let mut observed_labels: Vec<String> = Vec::new();
+
+    for tool_idx in 1..=50_usize {
+        let cmd_name = sample_cmds[(tool_idx - 1 + (seed as usize)) % sample_cmds.len()].to_owned();
+        let expected_noun = if tool_idx == 1 { "tool" } else { "tools" };
+        let expected_label = format!("Running {tool_idx} {expected_noun}");
+
+        // (a) Tool starts
+        burst_msg.parts.push(ChatContentPart::ToolCall {
+            id: format!("mob-burst-tc-{tool_idx}"),
+            name: cmd_name,
+            arguments: json!({"step": tool_idx, "cmd": "bash -c rg"}),
+            status: "running".into(),
+            output: None,
+            error: None,
+        });
+        burst_msg.updated_at = sim_now_ms;
+        let msgs = vec![user_msg.clone(), burst_msg.clone()];
+
+        let summary =
+            canban_ui::chats::state::summarize_tool_call_group(&burst_msg.parts, true, true);
+        ensure!(
+            summary.tool_count == tool_idx
+                && summary.is_active
+                && summary.has_in_progress_tool
+                && summary.label == expected_label,
+            "Mobile start projection mismatch at tool {tool_idx}: {summary:?}"
+        );
+        ensure!(
+            canban_ui::chats::state::is_trailing_tool_group_active(&burst_msg),
+            "Mobile is_trailing_tool_group_active must be true on tool {tool_idx} start"
+        );
+        ensure!(
+            canban_ui::chats::state::effective_tool_call_status("running", true) == "running",
+            "Mobile effective_tool_call_status must keep 'running' while streaming"
+        );
+        let phase = canban_ui::chats::state::streaming_phase_and_start(&snap, &thread_id, &msgs);
+        ensure!(
+            phase.as_ref().map(|(p, _)| p.as_str()) == Some("Running tools…"),
+            "Mobile streaming_phase_and_start mismatch at tool {tool_idx} start: {phase:?}"
+        );
+
+        push_state(
+            &mut core,
+            &mut mounted,
+            &clock,
+            &clock_atomic,
+            sim_now_ms,
+            &snap,
+            &msgs,
+        )?;
+        assert_no_cmd_leak(&mounted, &format!("mobile tool {tool_idx} start"))?;
+        let (lbl, gp, fp) = extract_ui_phases(&mounted);
+        ensure!(
+            lbl.as_deref() == Some(expected_label.as_str())
+                && gp == MobGroupPhase::Running
+                && fp == MobFooterPhase::None,
+            "Mobile UI mismatch at tool {tool_idx} start: lbl={lbl:?} gp={gp:?} fp={fp:?}"
+        );
+        if observed_labels.last() != Some(&expected_label) {
+            observed_labels.push(expected_label.clone());
+        }
+        record_timeline(gp, fp, sim_now_ms);
+
+        // (b) Tool completes after 20ms..180ms
+        let run_dur_ms: u64 = rng.random_range(20..=180);
+        sim_now_ms += run_dur_ms;
+        if let Some(ChatContentPart::ToolCall { status, output, .. }) = burst_msg.parts.last_mut() {
+            *status = "completed".into();
+            *output = Some(json!("ok"));
+        }
+        burst_msg.updated_at = sim_now_ms;
+        let msgs = vec![user_msg.clone(), burst_msg.clone()];
+
+        let summary_done =
+            canban_ui::chats::state::summarize_tool_call_group(&burst_msg.parts, true, true);
+        ensure!(
+            summary_done.is_active && summary_done.label == expected_label,
+            "Mobile tool-complete projection must hold '{expected_label}': {summary_done:?}"
+        );
+        push_state(
+            &mut core,
+            &mut mounted,
+            &clock,
+            &clock_atomic,
+            sim_now_ms,
+            &snap,
+            &msgs,
+        )?;
+        assert_no_cmd_leak(&mounted, &format!("mobile tool {tool_idx} complete"))?;
+        let (lbl, gp, fp) = extract_ui_phases(&mounted);
+        ensure!(
+            lbl.as_deref() == Some(expected_label.as_str())
+                && gp == MobGroupPhase::Running
+                && fp == MobFooterPhase::None,
+            "Mobile <500ms flicker detected on tool {tool_idx} complete! lbl={lbl:?} gp={gp:?} fp={fp:?}"
+        );
+        record_timeline(gp, fp, sim_now_ms);
+
+        // Mid-stream WaitingPermission parity at tool 25
+        if tool_idx == 25 {
+            sim_now_ms += 40;
+            if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+                t.active_acp_state = Some(AcpSessionState::WaitingPermission);
+            }
+            let phase_wp =
+                canban_ui::chats::state::streaming_phase_and_start(&snap, &thread_id, &msgs);
+            ensure!(
+                phase_wp.as_ref().map(|(p, _)| p.as_str()) == Some("Awaiting approval"),
+                "Mobile WaitingPermission projection must be 'Awaiting approval', got {phase_wp:?}"
+            );
+            push_state(
+                &mut core,
+                &mut mounted,
+                &clock,
+                &clock_atomic,
+                sim_now_ms,
+                &snap,
+                &msgs,
+            )?;
+            assert_no_cmd_leak(&mounted, "mobile tool 25 WaitingPermission")?;
+            let (lbl_wp, gp_wp, fp_wp) = extract_ui_phases(&mounted);
+            ensure!(
+                lbl_wp.as_deref() == Some(expected_label.as_str())
+                    && gp_wp == MobGroupPhase::Running
+                    && fp_wp == MobFooterPhase::AwaitingApproval
+                    && !mounted.nodes.values().any(|n| n.text == "Thinking…"),
+                "Mobile WaitingPermission must show 'Awaiting approval' without flashing 'Thinking…': lbl={lbl_wp:?} gp={gp_wp:?} fp={fp_wp:?}"
+            );
+            record_timeline(gp_wp, fp_wp, sim_now_ms);
+
+            sim_now_ms += 40;
+            if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+                t.active_acp_state = Some(AcpSessionState::Running);
+            }
+            push_state(
+                &mut core,
+                &mut mounted,
+                &clock,
+                &clock_atomic,
+                sim_now_ms,
+                &snap,
+                &msgs,
+            )?;
+            let (lbl_res, gp_res, fp_res) = extract_ui_phases(&mounted);
+            ensure!(
+                lbl_res.as_deref() == Some(expected_label.as_str())
+                    && gp_res == MobGroupPhase::Running
+                    && fp_res == MobFooterPhase::None,
+                "Mobile resume after WaitingPermission must suppress footer cleanly: lbl={lbl_res:?} gp={gp_res:?} fp={fp_res:?}"
+            );
+            record_timeline(gp_res, fp_res, sim_now_ms);
+        }
+
+        // (c) Inter-tool gap 30ms..150ms with empty Text & Thinking frames
+        if tool_idx < 50 {
+            let total_gap_ms: u64 = rng.random_range(30..=150);
+            let gap_part_1 = total_gap_ms / 3;
+            let gap_part_2 = total_gap_ms / 3;
+            let gap_part_3 = total_gap_ms - gap_part_1 - gap_part_2;
+
+            sim_now_ms += gap_part_1;
+            burst_msg.parts.push(ChatContentPart::Text {
+                text: "  \n ".into(),
+            });
+            burst_msg.updated_at = sim_now_ms;
+            let msgs_ws = vec![user_msg.clone(), burst_msg.clone()];
+            push_state(
+                &mut core,
+                &mut mounted,
+                &clock,
+                &clock_atomic,
+                sim_now_ms,
+                &snap,
+                &msgs_ws,
+            )?;
+            assert_no_cmd_leak(&mounted, &format!("mobile tool {tool_idx} empty Text gap"))?;
+            let (lbl_ws, gp_ws, fp_ws) = extract_ui_phases(&mounted);
+            ensure!(
+                lbl_ws.as_deref() == Some(expected_label.as_str())
+                    && gp_ws == MobGroupPhase::Running
+                    && fp_ws == MobFooterPhase::None,
+                "Mobile <500ms flicker on empty Text gap after tool {tool_idx}: lbl={lbl_ws:?} gp={gp_ws:?} fp={fp_ws:?}"
+            );
+            record_timeline(gp_ws, fp_ws, sim_now_ms);
+
+            sim_now_ms += gap_part_2;
+            burst_msg.parts.push(ChatContentPart::Thinking {
+                text: format!("Mobile planning step {tool_idx}"),
+            });
+            burst_msg.updated_at = sim_now_ms;
+            let msgs_th = vec![user_msg.clone(), burst_msg.clone()];
+            push_state(
+                &mut core,
+                &mut mounted,
+                &clock,
+                &clock_atomic,
+                sim_now_ms,
+                &snap,
+                &msgs_th,
+            )?;
+            assert_no_cmd_leak(&mounted, &format!("mobile tool {tool_idx} Thinking gap"))?;
+            let (lbl_th, gp_th, fp_th) = extract_ui_phases(&mounted);
+            ensure!(
+                lbl_th.as_deref() == Some(expected_label.as_str())
+                    && gp_th == MobGroupPhase::Running
+                    && fp_th == MobFooterPhase::None,
+                "Mobile <500ms Thinking flicker after tool {tool_idx}: lbl={lbl_th:?} gp={gp_th:?} fp={fp_th:?}"
+            );
+            record_timeline(gp_th, fp_th, sim_now_ms);
+
+            sim_now_ms += gap_part_3;
+        }
+    }
+
+    // (d) Final non-empty Text arrives while Streaming -> single transition to "Ran 50 tools" + "Writing…"
+    sim_now_ms += 60;
+    burst_msg.parts.push(ChatContentPart::Text {
+        text: "Mobile 50-tool burst completed cleanly.".into(),
+    });
+    burst_msg.updated_at = sim_now_ms;
+    let msgs_final_stream = vec![user_msg.clone(), burst_msg.clone()];
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &msgs_final_stream,
+    )?;
+    assert_no_cmd_leak(&mounted, "mobile final streaming text")?;
+    let (lbl_txt, gp_txt, fp_txt) = extract_ui_phases(&mounted);
+    ensure!(
+        lbl_txt.as_deref() == Some("Ran 50 tools")
+            && gp_txt == MobGroupPhase::Completed
+            && fp_txt == MobFooterPhase::Writing,
+        "Mobile final streaming text transition mismatch: lbl={lbl_txt:?} gp={gp_txt:?} fp={fp_txt:?}"
+    );
+    observed_labels.push("Ran 50 tools".to_owned());
+    record_timeline(gp_txt, fp_txt, sim_now_ms);
+
+    // (e) Message Completed -> footer clears, group stays "Ran 50 tools"
+    sim_now_ms += 50;
+    burst_msg.status = ChatMessageStatus::Completed;
+    burst_msg.updated_at = sim_now_ms;
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.active_acp_state = None;
+    }
+    let msgs_done = vec![user_msg.clone(), burst_msg.clone()];
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &msgs_done,
+    )?;
+    assert_no_cmd_leak(&mounted, "mobile message completed")?;
+    let (lbl_done, gp_done, fp_done) = extract_ui_phases(&mounted);
+    ensure!(
+        lbl_done.as_deref() == Some("Ran 50 tools")
+            && gp_done == MobGroupPhase::Completed
+            && fp_done == MobFooterPhase::None,
+        "Mobile completed message mismatch: lbl={lbl_done:?} gp={gp_done:?} fp={fp_done:?}"
+    );
+    record_timeline(gp_done, fp_done, sim_now_ms);
+
+    let mut expected_sequence: Vec<String> = (1..=50_usize)
+        .map(|i| {
+            let noun = if i == 1 { "tool" } else { "tools" };
+            format!("Running {i} {noun}")
+        })
+        .collect();
+    expected_sequence.push("Ran 50 tools".to_owned());
+    ensure!(
+        observed_labels == expected_sequence,
+        "Mobile collapsed label sequence was not strictly monotonic: observed_len={} expected_len={}",
+        observed_labels.len(),
+        expected_sequence.len()
+    );
+    ensure!(
+        group_timeline.len() == 2
+            && group_timeline[0].0 == MobGroupPhase::Running
+            && group_timeline[1].0 == MobGroupPhase::Completed,
+        "Mobile group visual timeline must have exactly one Running -> Completed transition (ZERO <500ms flickers): {group_timeline:?}"
+    );
+    for win in group_timeline.windows(2) {
+        let dwell_ms = win[1].1.saturating_sub(win[0].1);
+        ensure!(
+            dwell_ms >= 500,
+            "Mobile group phase {:?} dwelled only {dwell_ms}ms (<500ms flicker): {group_timeline:?}",
+            win[0].0
+        );
+    }
+    ensure!(
+        !footer_timeline
+            .iter()
+            .any(|(p, _)| matches!(p, MobFooterPhase::Thinking | MobFooterPhase::RunningTools)),
+        "Mobile streaming footer must NEVER flash Thinking… or Running tools… during tool burst: {footer_timeline:?}"
+    );
+
+    // (f) Open ActionCard mid-stream WaitingPermission parity on Mobile
+    sim_now_ms += 100;
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.active_acp_state = Some(AcpSessionState::Running);
+    }
+    let ac_msg = ChatMessage {
+        id: "mob-flicker-ac".into(),
+        thread_id: thread_id.clone(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![
+            ChatContentPart::ToolCall {
+                id: "mob-ac-tc-1".into(),
+                name: "bash".into(),
+                arguments: json!({"cmd": "ls"}),
+                status: "completed".into(),
+                output: Some(json!("ok")),
+                error: None,
+            },
+            ChatContentPart::ActionCard(ActionCard {
+                action_id: "mob-perm-1".into(),
+                kind: "acp_permission".into(),
+                title: "Approve mobile action".into(),
+                body: "Allow step".into(),
+                status: "open".into(),
+                options: Vec::new(),
+                resource_ref: None,
+                payload: json!({}),
+            }),
+        ],
+        status: ChatMessageStatus::Streaming,
+        created_at: sim_now_ms - 500,
+        updated_at: sim_now_ms,
+    };
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &[user_msg.clone(), ac_msg],
+    )?;
+    let (_, _, fp_ac) = extract_ui_phases(&mounted);
+    ensure!(
+        fp_ac == MobFooterPhase::AwaitingApproval
+            && !mounted.nodes.values().any(|n| n.text == "Thinking…"),
+        "Mobile open ActionCard must render 'Awaiting approval' without flashing 'Thinking…', got {fp_ac:?}"
+    );
+
+    // (g) Failed tools summary on Mobile
+    sim_now_ms += 100;
+    if let Some(t) = snap.chat_threads.iter_mut().find(|t| t.id == thread_id) {
+        t.active_acp_state = None;
+    }
+    let fail_msg = ChatMessage {
+        id: "mob-flicker-fail".into(),
+        thread_id: thread_id.clone(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: None,
+        external_sender: None,
+        parts: vec![
+            ChatContentPart::ToolCall {
+                id: "mob-f-1".into(),
+                name: "rg".into(),
+                arguments: json!({}),
+                status: "completed".into(),
+                output: Some(json!("ok")),
+                error: None,
+            },
+            ChatContentPart::ToolCall {
+                id: "mob-f-2".into(),
+                name: "git diff".into(),
+                arguments: json!({}),
+                status: "failed".into(),
+                output: None,
+                error: Some("exit 2".into()),
+            },
+            ChatContentPart::ToolCall {
+                id: "mob-f-3".into(),
+                name: "bash".into(),
+                arguments: json!({}),
+                status: "error".into(),
+                output: None,
+                error: Some("err".into()),
+            },
+        ],
+        status: ChatMessageStatus::Completed,
+        created_at: sim_now_ms - 500,
+        updated_at: sim_now_ms,
+    };
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &[user_msg.clone(), fail_msg],
+    )?;
+    assert_no_cmd_leak(&mounted, "mobile failed tools")?;
+    let (lbl_fail, gp_fail, _) = extract_ui_phases(&mounted);
+    ensure!(
+        lbl_fail.as_deref() == Some("Ran 3 tools (2 failed)")
+            && gp_fail == MobGroupPhase::Completed,
+        "Mobile failed N-tool UI mismatch: lbl={lbl_fail:?} gp={gp_fail:?}"
+    );
+    // Recovered failure (earlier tool failed, last tool succeeded): success style (`last_tool_failed == false`)
+    // while still reporting `(1 failed)` in the collapsed label.
+    let recovered_parts = vec![
+        ChatContentPart::ToolCall {
+            id: "mob-r-1".into(),
+            name: "rg".into(),
+            arguments: json!({}),
+            status: "completed".into(),
+            output: Some(json!("ok")),
+            error: None,
+        },
+        ChatContentPart::ToolCall {
+            id: "mob-r-2".into(),
+            name: "bash".into(),
+            arguments: json!({}),
+            status: "failed".into(),
+            output: None,
+            error: Some("exit 1".into()),
+        },
+        ChatContentPart::ToolCall {
+            id: "mob-r-3".into(),
+            name: "git diff".into(),
+            arguments: json!({}),
+            status: "completed".into(),
+            output: Some(json!("ok")),
+            error: None,
+        },
+    ];
+    let rec_sum =
+        canban_ui::chats::state::summarize_tool_call_group(&recovered_parts, false, false);
+    ensure!(
+        rec_sum.label == "Ran 3 tools (1 failed)"
+            && rec_sum.failed_count == 1
+            && !rec_sum.last_tool_failed
+            && !rec_sum.is_active,
+        "Mobile recovered N-tool failure summary must keep success style with failed count: {rec_sum:?}"
+    );
+    let rec_msg = ChatMessage {
+        id: "mob-flicker-recovered".into(),
+        thread_id: thread_id.clone(),
+        sequence: 2,
+        client_request_key: None,
+        sender_kind: ChatSenderKind::Bot,
+        sender_id: MAIN_BOT_ID.into(),
+        profile_id: None,
+        external_sender: None,
+        parts: recovered_parts,
+        status: ChatMessageStatus::Completed,
+        created_at: sim_now_ms - 500,
+        updated_at: sim_now_ms,
+    };
+    push_state(
+        &mut core,
+        &mut mounted,
+        &clock,
+        &clock_atomic,
+        sim_now_ms,
+        &snap,
+        &[user_msg.clone(), rec_msg],
+    )?;
+    assert_no_cmd_leak(&mounted, "mobile recovered failed tools")?;
+    let (lbl_rec, gp_rec, _) = extract_ui_phases(&mounted);
+    ensure!(
+        lbl_rec.as_deref() == Some("Ran 3 tools (1 failed)") && gp_rec == MobGroupPhase::Completed,
+        "Mobile recovered N-tool UI mismatch: lbl={lbl_rec:?} gp={gp_rec:?}"
+    );
+
+    // (h) Terminal orphaned `status: "running"` tool on Mobile across Completed / Interrupted / Failed
+    for (idx, terminal_status) in [
+        ChatMessageStatus::Completed,
+        ChatMessageStatus::Interrupted,
+        ChatMessageStatus::Failed,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        sim_now_ms += 100;
+        let orphan_msg = ChatMessage {
+            id: format!("mob-flicker-orphan-{idx}"),
+            thread_id: thread_id.clone(),
+            sequence: 2,
+            client_request_key: None,
+            sender_kind: ChatSenderKind::Bot,
+            sender_id: MAIN_BOT_ID.into(),
+            profile_id: None,
+            external_sender: None,
+            parts: vec![ChatContentPart::ToolCall {
+                id: format!("mob-orphan-tc-{idx}"),
+                name: "git diff".into(),
+                arguments: json!({"flags": "--stat"}),
+                status: "running".into(),
+                output: Some(json!("partial-out")),
+                error: None,
+            }],
+            status: terminal_status,
+            created_at: sim_now_ms - 500,
+            updated_at: sim_now_ms,
+        };
+        ensure!(
+            canban_ui::chats::state::effective_tool_call_status("running", false) == "interrupted",
+            "Mobile terminal orphaned 'running' tool must normalize to 'interrupted'"
+        );
+        push_state(
+            &mut core,
+            &mut mounted,
+            &clock,
+            &clock_atomic,
+            sim_now_ms,
+            &snap,
+            &[user_msg.clone(), orphan_msg],
+        )?;
+        assert_no_cmd_leak(
+            &mounted,
+            &format!("mobile terminal orphan {terminal_status:?}"),
+        )?;
+        let (lbl_orph, gp_orph, fp_orph) = extract_ui_phases(&mounted);
+        ensure!(
+            lbl_orph.as_deref() == Some("Ran 1 tool")
+                && gp_orph == MobGroupPhase::Completed
+                && fp_orph == MobFooterPhase::None,
+            "Mobile terminal {terminal_status:?} orphaned tool must never render Running: lbl={lbl_orph:?} gp={gp_orph:?} fp={fp_orph:?}"
+        );
+        if idx == 0 {
+            mounted.press_text_exact(&mut core, &clock, "Ran 1 tool")?;
+            mounted.pump_with_layout(&mut core, &clock)?;
+            ensure!(
+                mounted.contains_text("git diff")
+                    && mounted.contains_text("—")
+                    && mounted.contains_text("partial-out"),
+                "Mobile expanded terminal orphaned 1-tool view must show tool name, '—' interrupted glyph, and output"
+            );
+        }
+    }
+
+    Ok(())
+}

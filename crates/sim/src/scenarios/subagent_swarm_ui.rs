@@ -9,8 +9,9 @@
 //! Mobile pushed `MobileRoute::Swarm` + `MobileSheet::AgentRun` Large Sheet, auto-collapse/pin
 //! semantics, and Desktop/Mobile sidebar `active_orchestration` badge parity.
 
+use super::ui_harness::MountedProbeSession;
 use crate::trace::{EventTrace, record_coverage_hit};
-use crate::ui_probe::{SimMountedTree, new_headless_core};
+use crate::ui_probe::SimMountedTree;
 use anyhow::{Context, Result, ensure};
 use canban_runtimes::{InteractiveControlCaps, RuntimeOrchestrationCaps};
 use canban_types::{
@@ -46,12 +47,11 @@ use canban_ui::{
     presenter::Ui,
     rail::{self, ThreadIndicator, resolve_thread_indicator},
 };
-use nsh_core::{ApproxTextEngine, Core, element::Root, geometry::size, prelude::*, time::Clock};
+use nsh_core::{ApproxTextEngine, Core, element::Root, prelude::*, time::Clock};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
-    time::{Duration, UNIX_EPOCH},
 };
 
 pub const COVERAGE_PROPERTIES: &[&str] = &[
@@ -1693,19 +1693,18 @@ fn mount_desktop_probe(
     log: RecordedRpcLog,
 ) -> (Core<ApproxTextEngine>, Clock, SimMountedTree) {
     PROBE_LOG.with(|cell| *cell.borrow_mut() = Some(log));
-    let (mut core, clock) = new_headless_core(1360.0, 900.0, NOW_MS);
-    core.set_tree_order_tracking(true);
-    let _enter = clock.enter();
     let tid = thread_id.to_owned();
     let mode_owned = mode.to_owned();
-    core.mount_root(&Root::new::<DesktopOrchProbe>(move || {
-        DesktopOrchProbeProps {
+    let (core, mounted, clock) = MountedProbeSession::mount_standard(
+        1360.0,
+        900.0,
+        NOW_MS,
+        &Root::new::<DesktopOrchProbe>(move || DesktopOrchProbeProps {
             thread_id: tid.clone().into(),
             mode: mode_owned.clone().into(),
-        }
-    }));
-    let mut mounted = SimMountedTree::default();
-    mounted.pump(&mut core, &clock);
+        }),
+    )
+    .into_parts();
     (core, clock, mounted)
 }
 
@@ -1722,18 +1721,17 @@ fn mount_mobile_probe_with(
     log: RecordedRpcLog,
 ) -> (Core<ApproxTextEngine>, Clock, SimMountedTree) {
     PROBE_LOG.with(|cell| *cell.borrow_mut() = Some(log));
-    let (mut core, clock) = new_headless_core(390.0, 844.0, NOW_MS);
-    core.set_tree_order_tracking(true);
-    let _enter = clock.enter();
     let tid = push_chat_thread.to_owned();
-    core.mount_root(&Root::new::<MobileOrchProbe>(move || {
-        MobileOrchProbeProps {
+    let (core, mounted, clock) = MountedProbeSession::mount_standard(
+        390.0,
+        844.0,
+        NOW_MS,
+        &Root::new::<MobileOrchProbe>(move || MobileOrchProbeProps {
             push_chat_thread: tid.clone().into(),
             swarm_clean: swarm_clean.into(),
-        }
-    }));
-    let mut mounted = SimMountedTree::default();
-    mounted.pump(&mut core, &clock);
+        }),
+    )
+    .into_parts();
     (core, clock, mounted)
 }
 
@@ -2873,13 +2871,14 @@ fn HardeningProbe(_props: HardeningProbeProps) -> impl IntoElement {
 fn verify_hardening_and_concurrency(trace: &mut EventTrace) -> Result<()> {
     let log = RecordedRpcLog::default();
     PROBE_LOG.with(|cell| *cell.borrow_mut() = Some(log.clone()));
-    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
+    let (mut core, mut mounted, clock) = MountedProbeSession::mount_standard(
+        800.0,
+        600.0,
+        NOW_MS,
+        &Root::new::<HardeningProbe>(|| HardeningProbeProps {}),
+    )
+    .into_parts();
     let _clock = clock.enter();
-    let mut core = Core::new(ApproxTextEngine, size(px(800.0), px(600.0)));
-    core.set_components(nsh_base::registry());
-    core.mount_root(&Root::new::<HardeningProbe>(|| HardeningProbeProps {}));
-    let mut mounted = SimMountedTree::default();
-    mounted.pump(&mut core, &clock);
 
     let read_state = |m: &SimMountedTree| -> String {
         m.all_texts()
@@ -2965,16 +2964,18 @@ fn verify_hardening_and_concurrency(trace: &mut EventTrace) -> Result<()> {
     // 7. Narrow viewport full-width Inspector render (MAJOR #7)
     let narrow_log = RecordedRpcLog::default();
     PROBE_LOG.with(|cell| *cell.borrow_mut() = Some(narrow_log));
-    let mut ncore = Core::new(ApproxTextEngine, size(px(480.0), px(844.0)));
-    ncore.set_components(nsh_base::registry());
-    ncore.set_tree_order_tracking(true);
-    ncore.mount_root(&Root::new::<DesktopOrchProbe>(|| DesktopOrchProbeProps {
-        thread_id: SWARM_THREAD_ID.to_owned().into(),
-        mode: "narrow_swarm".to_owned().into(),
-    }));
-    let mut nmounted = SimMountedTree::default();
-    nmounted.pump(&mut ncore, &clock);
-    nmounted.press_text_exact(&mut ncore, &clock, "Subagent & Swarm Design")?;
+    let (mut ncore, mut nmounted, nclock) = MountedProbeSession::mount_standard(
+        480.0,
+        844.0,
+        NOW_MS,
+        &Root::new::<DesktopOrchProbe>(|| DesktopOrchProbeProps {
+            thread_id: SWARM_THREAD_ID.to_owned().into(),
+            mode: "narrow_swarm".to_owned().into(),
+        }),
+    )
+    .into_parts();
+    let _nclock = nclock.enter();
+    nmounted.press_text_exact(&mut ncore, &nclock, "Subagent & Swarm Design")?;
     ensure!(
         nmounted
             .all_visible_texts()
@@ -3657,16 +3658,14 @@ fn verify_session_scoped_workbench_and_codex_subagents(trace: &mut EventTrace) -
 
     let wb_log = RecordedRpcLog::default();
     PROBE_LOG.with(|cell| *cell.borrow_mut() = Some(wb_log.clone()));
-    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
+    let (mut core, mut mounted, clock) = MountedProbeSession::mount_standard(
+        440.0,
+        900.0,
+        NOW_MS,
+        &Root::new::<LiveWorkbenchProbe>(|| LiveWorkbenchProbeProps {}),
+    )
+    .into_parts();
     let _clock = clock.enter();
-    let mut core = Core::new(ApproxTextEngine, size(px(440.0), px(900.0)));
-    core.set_components(nsh_base::registry());
-    core.set_tree_order_tracking(true);
-    core.mount_root(&Root::new::<LiveWorkbenchProbe>(|| {
-        LiveWorkbenchProbeProps {}
-    }));
-    let mut mounted = SimMountedTree::default();
-    mounted.pump(&mut core, &clock);
 
     let read_wb = |m: &SimMountedTree| -> String {
         m.all_texts()
@@ -4210,19 +4209,17 @@ fn verify_transcript_chat_parity_projection_and_dom(trace: &mut EventTrace) -> R
     }
 
     let items_handle = crate::ui_probe::SimPropHandle::new(dom_items);
-    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
-    let _clock = clock.enter();
-    let mut core = Core::new(ApproxTextEngine, size(px(460.0), px(900.0)));
-    core.set_components(nsh_base::registry());
-    core.set_tree_order_tracking(true);
     let handle_clone = items_handle.clone();
-    core.mount_root(&Root::new::<TranscriptDomProbe>(move || {
-        TranscriptDomProbeProps {
+    let (mut core, mut mounted, clock) = MountedProbeSession::mount_standard(
+        460.0,
+        900.0,
+        NOW_MS,
+        &Root::new::<TranscriptDomProbe>(move || TranscriptDomProbeProps {
             items: handle_clone.clone().into(),
-        }
-    }));
-    let mut mounted = SimMountedTree::default();
-    mounted.pump(&mut core, &clock);
+        }),
+    )
+    .into_parts();
+    let _clock = clock.enter();
 
     let vis = mounted.all_visible_texts();
     ensure!(
@@ -4332,14 +4329,13 @@ fn verify_ui_parity_and_approval_regressions(trace: &mut EventTrace) -> Result<(
     }
 
     {
-        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
-        let _clock = clock.enter();
-        let mut core = Core::new(ApproxTextEngine, size(px(460.0), px(600.0)));
-        core.set_components(nsh_base::registry());
-        core.set_tree_order_tracking(true);
-        core.mount_root(&Root::new::<TerminalActionCardsProbe>(|| ()));
-        let mut mounted = SimMountedTree::default();
-        mounted.pump(&mut core, &clock);
+        let (_core, mounted, _clock) = MountedProbeSession::mount_standard(
+            460.0,
+            600.0,
+            NOW_MS,
+            &Root::new::<TerminalActionCardsProbe>(|| ()),
+        )
+        .into_parts();
 
         let vis = mounted.all_visible_texts();
         ensure!(
@@ -4444,14 +4440,13 @@ fn verify_ui_parity_and_approval_regressions(trace: &mut EventTrace) -> Result<(
     }
 
     {
-        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
-        let _clock = clock.enter();
-        let mut core = Core::new(ApproxTextEngine, size(px(460.0), px(700.0)));
-        core.set_components(nsh_base::registry());
-        core.set_tree_order_tracking(true);
-        core.mount_root(&Root::new::<RosterApprovalProbe>(|| ()));
-        let mut mounted = SimMountedTree::default();
-        mounted.pump(&mut core, &clock);
+        let (_core, mounted, _clock) = MountedProbeSession::mount_standard(
+            460.0,
+            700.0,
+            NOW_MS,
+            &Root::new::<RosterApprovalProbe>(|| ()),
+        )
+        .into_parts();
 
         let vis = mounted.all_visible_texts();
         ensure!(
@@ -4555,14 +4550,13 @@ fn verify_ui_parity_and_approval_regressions(trace: &mut EventTrace) -> Result<(
     }
 
     {
-        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(NOW_MS));
-        let _clock = clock.enter();
-        let mut core = Core::new(ApproxTextEngine, size(px(390.0), px(200.0)));
-        core.set_components(nsh_base::registry());
-        core.set_tree_order_tracking(true);
-        core.mount_root(&Root::new::<MobileCardEmbedProbe>(|| ()));
-        let mut mounted = SimMountedTree::default();
-        mounted.pump(&mut core, &clock);
+        let (_core, mounted, _clock) = MountedProbeSession::mount_standard(
+            390.0,
+            200.0,
+            NOW_MS,
+            &Root::new::<MobileCardEmbedProbe>(|| ()),
+        )
+        .into_parts();
 
         let vis = mounted.all_visible_texts();
         ensure!(

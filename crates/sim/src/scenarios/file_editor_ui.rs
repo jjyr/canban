@@ -1,3 +1,4 @@
+use super::ui_harness::{MountedProbeSession, ProbeInitialPump, ProbeMountOptions};
 use crate::ui_probe::{SimMountedTree, SimPropHandle};
 use anyhow::{Context, Result, ensure};
 use canban_types::{
@@ -17,14 +18,10 @@ use canban_ui::{
 use nsh_base::editor::{EditorPosition, EditorRange, EditorSelection};
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventPayload, ROOT_ID, element::Root,
-    file_dialog::FileRequest, geometry::size, prelude::*, time::Clock,
+    file_dialog::FileRequest, prelude::*, time::Clock,
 };
 use serde_json::{Value, json};
-use std::{
-    collections::BTreeMap,
-    path::PathBuf,
-    time::{Duration, UNIX_EPOCH},
-};
+use std::{collections::BTreeMap, path::PathBuf};
 use tokio::sync::oneshot;
 
 const APPLY: &str = "Apply snapshot";
@@ -592,29 +589,35 @@ impl EditorSession {
         host_id: &str,
     ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now));
-        let _time = clock.enter();
-        let _rt = runtime.enter();
-        let mut core = Core::new(ApproxTextEngine, size(px(700.), px(500.)));
-        core.set_environment(nsh_core::element::Environment {
-            os,
-            file_requests: true,
-            ..Default::default()
-        });
-        core.set_components(nsh_base::registry());
         let driver = Driver::default();
         let capture = driver.clone();
         let host = host_id.to_owned();
-        core.mount_root(&Root::new::<FileProbe>(move || FileProbeProps {
-            file: file.clone().into(),
-            host_id: host.clone().into(),
-            now_ms: now.into(),
-            seed: seed.into(),
-            driver: capture.clone().into(),
-        }));
-        let mut mounted = SimMountedTree::default();
-        mounted.pump(&mut core, &clock);
-        drop(_rt);
+        let (core, mounted, clock) = {
+            let _rt = runtime.enter();
+            MountedProbeSession::mount_with_options(
+                700.,
+                500.,
+                now,
+                ProbeMountOptions {
+                    env: Some(nsh_core::element::Environment {
+                        os,
+                        file_requests: true,
+                        ..Default::default()
+                    }),
+                    initial_pump: ProbeInitialPump::Standard,
+                    ..Default::default()
+                },
+                &Root::new::<FileProbe>(move || FileProbeProps {
+                    file: file.clone().into(),
+                    host_id: host.clone().into(),
+                    now_ms: now.into(),
+                    seed: seed.into(),
+                    driver: capture.clone().into(),
+                }),
+                "initial mount of FileProbe",
+            )?
+            .into_parts()
+        };
         let session = Self {
             core,
             mounted,
@@ -1859,27 +1862,33 @@ impl WorkbenchSession {
 
         let snapshot_val = serde_json::to_value(&wb_snapshot)?;
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-        let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now));
-        let _time = clock.enter();
-        let _rt = runtime.enter();
-        let mut core = Core::new(ApproxTextEngine, size(px(1280.), px(1400.)));
-        core.set_content_culling(false);
-        core.set_environment(nsh_core::element::Environment {
-            os: nsh_core::platform::Os::MacOs,
-            ..Default::default()
-        });
-        core.set_components(nsh_base::registry());
         let driver = WbDriver::default();
         let capture = driver.clone();
-        core.mount_root(&Root::new::<WorkbenchProbe>(move || WorkbenchProbeProps {
-            snapshot: snapshot_val.clone().into(),
-            now_ms: now.into(),
-            seed: seed.into(),
-            driver: capture.clone().into(),
-        }));
-        let mut mounted = SimMountedTree::default();
-        mounted.pump_short(&mut core, &clock);
-        drop(_rt);
+        let (core, mounted, clock) = {
+            let _rt = runtime.enter();
+            MountedProbeSession::mount_with_options(
+                1280.,
+                1400.,
+                now,
+                ProbeMountOptions {
+                    content_culling: Some(false),
+                    env: Some(nsh_core::element::Environment {
+                        os: nsh_core::platform::Os::MacOs,
+                        ..Default::default()
+                    }),
+                    initial_pump: ProbeInitialPump::Short,
+                    ..Default::default()
+                },
+                &Root::new::<WorkbenchProbe>(move || WorkbenchProbeProps {
+                    snapshot: snapshot_val.clone().into(),
+                    now_ms: now.into(),
+                    seed: seed.into(),
+                    driver: capture.clone().into(),
+                }),
+                "initial mount of WorkbenchProbe",
+            )?
+            .into_parts()
+        };
         Ok(Self {
             core,
             mounted,
@@ -3018,21 +3027,24 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
     let expanded_val = serde_json::to_value(&expanded_keys)?;
 
     let runtime = tokio::runtime::Builder::new_current_thread().build()?;
-    let clock = Clock::manual(UNIX_EPOCH + Duration::from_millis(now));
-    let mut core = Core::new(ApproxTextEngine, size(px(1280.), px(1400.)));
-    core.set_content_culling(false);
-    core.set_environment(nsh_core::element::Environment {
-        os: nsh_core::platform::Os::MacOs,
-        ..Default::default()
-    });
-    core.set_components(nsh_base::registry());
-    {
-        let _time = clock.enter();
+    let (mut core, mut mounted, clock) = {
         let _rt = runtime.enter();
         let capture = driver.clone();
         let init_tid = remote_general_tid.clone();
-        core.mount_root(&Root::new::<DesktopChatLinksProbe>(move || {
-            DesktopChatLinksProbeProps {
+        MountedProbeSession::mount_with_options(
+            1280.,
+            1400.,
+            now,
+            ProbeMountOptions {
+                content_culling: Some(false),
+                env: Some(nsh_core::element::Environment {
+                    os: nsh_core::platform::Os::MacOs,
+                    ..Default::default()
+                }),
+                initial_pump: ProbeInitialPump::Paced,
+                ..Default::default()
+            },
+            &Root::new::<DesktopChatLinksProbe>(move || DesktopChatLinksProbeProps {
                 snapshot: snapshot_val.clone().into(),
                 messages_by_thread: messages_val.clone().into(),
                 initial_thread: init_tid.clone().into(),
@@ -3040,15 +3052,11 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
                 now_ms: now.into(),
                 seed: seed.into(),
                 driver: capture.clone().into(),
-            }
-        }));
-    }
-    let mut mounted = SimMountedTree::default();
-    {
-        let _time = clock.enter();
-        let _rt = runtime.enter();
-        mounted.pump_paced(&mut core, &clock);
-    }
+            }),
+            "initial mount of DesktopChatLinksProbe",
+        )?
+        .into_parts()
+    };
 
     let read_editor_until = |mounted: &mut SimMountedTree,
                              core: &mut Core<ApproxTextEngine>,
@@ -3491,43 +3499,51 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
     };
     let mobile_snap_val = serde_json::to_value(&snap)?;
     let mobile_msgs_val = serde_json::to_value(vec![mobile_msg])?;
-    let mut mobile_core = Core::new(ApproxTextEngine, size(px(412.), px(844.)));
-    mobile_core.set_content_culling(false);
-    mobile_core.set_environment(nsh_core::element::Environment {
-        os: nsh_core::platform::Os::Ios,
-        ..Default::default()
-    });
-    mobile_core.set_components(nsh_base::registry());
-    {
-        let _time = clock.enter();
+    let (mut mobile_core, mut mobile_mounted, mobile_clock) = {
         let _rt = runtime.enter();
         let capture = mobile_driver.clone();
         let tid = remote_general_tid;
-        mobile_core.mount_root(&Root::new::<MobileChatLinksProbe>(move || {
-            MobileChatLinksProbeProps {
+        MountedProbeSession::mount_with_options(
+            412.,
+            844.,
+            now,
+            ProbeMountOptions {
+                content_culling: Some(false),
+                env: Some(nsh_core::element::Environment {
+                    os: nsh_core::platform::Os::Ios,
+                    ..Default::default()
+                }),
+                initial_pump: ProbeInitialPump::Paced,
+                ..Default::default()
+            },
+            &Root::new::<MobileChatLinksProbe>(move || MobileChatLinksProbeProps {
                 snapshot: mobile_snap_val.clone().into(),
                 messages: mobile_msgs_val.clone().into(),
                 thread_id: tid.clone().into(),
                 now_ms: now.into(),
                 seed: seed.into(),
                 driver: capture.clone().into(),
-            }
-        }));
-    }
-    let mut mobile_mounted = SimMountedTree::default();
+            }),
+            "initial mount of MobileChatLinksProbe",
+        )?
+        .into_parts()
+    };
     {
-        let _time = clock.enter();
+        let _time = mobile_clock.enter();
         let _rt = runtime.enter();
-        mobile_mounted.pump_paced(&mut mobile_core, &clock);
-        mobile_mounted.press_link_text(&mut mobile_core, &clock, "Mobile Web")?;
-        mobile_mounted.press_link_text(&mut mobile_core, &clock, "Mobile File")?;
+        mobile_mounted.press_link_text(&mut mobile_core, &mobile_clock, "Mobile Web")?;
+        mobile_mounted.press_link_text(&mut mobile_core, &mobile_clock, "Mobile File")?;
         for blocked in [
             "file:///srv/remote/host.rs",
             "javascript:alert(1)",
             "data:text/html,hi",
         ] {
             mobile_driver.0.lock().unwrap().direct_url = blocked.into();
-            mobile_mounted.press_label_paced(&mut mobile_core, &clock, CL_DIRECT_MOBILE_OPEN)?;
+            mobile_mounted.press_label_paced(
+                &mut mobile_core,
+                &mobile_clock,
+                CL_DIRECT_MOBILE_OPEN,
+            )?;
         }
     }
     {
