@@ -4,7 +4,8 @@ use super::{
     MobileSheet, MobileState,
     chrome::{
         MOBILE_CODE, effective_keyboard_height, hairline_list, is_mobile_os, is_web_offline,
-        mobile_button, mobile_field, mobile_footnote, mobile_subhead, trigger_haptic,
+        mobile_button, mobile_button_inline, mobile_field, mobile_footnote, mobile_subhead,
+        trigger_haptic,
     },
 };
 use crate::{
@@ -817,7 +818,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                                     compact_action_with_icon(
                                                         Icon::Copy,
                                                         "Patch",
-                                                        Variant::Secondary,
+                                                        Variant::Quiet,
                                                         move |_| {
                                                             trigger_haptic(Haptic::Selection);
                                                             copy_text(ui, patch_copy.clone());
@@ -1239,7 +1240,6 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                 .border_color(BORDER)
                 .bg(SURFACE)
                 .flex_row()
-                .flex_wrap()
                 .items_center()
                 .gap_2()
                 .children(show_reviewer.then(|| {
@@ -1247,7 +1247,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                         let started = ar.started_at;
                         let rid = ar.run_id.clone();
                         let cid_c = review_card_id.clone();
-                        mobile_button(
+                        mobile_button_inline(
                             move || {
                                 let elapsed = crate::components::activity::compact_duration(
                                     ui.runtime_clock.get().saturating_sub(started),
@@ -1264,7 +1264,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                         .flex_shrink_0()
                     } else {
                         let cid_r = review_card_id.clone();
-                        mobile_button(
+                        mobile_button_inline(
                             move || {
                                 if ui.is_method_pending("review.ask") {
                                     "Starting…"
@@ -1284,16 +1284,16 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                     }
                 }))
                 .children(m.can_rework.then(|| {
-                    mobile_button("Return for Rework", Variant::Secondary, move |_| {
+                    mobile_button_inline("Return for Rework", Variant::Secondary, move |_| {
                         if run_opt_rework.is_some() {
                             state.open_sheet(MobileSheet::Rework(rework_card_id.clone()));
                         }
                     })
-                    .min_w(px(120.))
+                    .min_w(px(0.))
                     .flex_1()
                 }))
                 .children(m.can_deliver.then(|| {
-                    mobile_button("Deliver…", Variant::Primary, move |_| {
+                    mobile_button_inline("Deliver…", Variant::Primary, move |_| {
                         if !crate::backend::is_connected() {
                             ui.notify("Gallery preview · Deliver Card");
                             return;
@@ -1310,7 +1310,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                             crate::card::quick_merge_start(ui, card);
                         }
                     })
-                    .min_w(px(88.))
+                    .min_w(px(0.))
                     .flex_1()
                 }))
         }))

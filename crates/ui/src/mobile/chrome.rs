@@ -826,10 +826,19 @@ pub(crate) fn mobile_button(
     variant: Variant,
     on_press: impl Fn(&()) + 'static,
 ) -> nsh_base::ButtonElement {
+    mobile_button_inline(label_text, variant, on_press).w_full()
+}
+
+/// Same chrome as [`mobile_button`] without the full-width constraint, for
+/// horizontal button bars where siblings share one row.
+pub(crate) fn mobile_button_inline(
+    label_text: impl IntoReactive<SharedString>,
+    variant: Variant,
+    on_press: impl Fn(&()) + 'static,
+) -> nsh_base::ButtonElement {
     let (bg, border, fg) = button_colors(variant);
     press_target()
         .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-        .w_full()
         .h(px(MOBILE_BTN_H))
         .px_4()
         .rounded(px(RADIUS))

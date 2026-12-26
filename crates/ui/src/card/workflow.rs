@@ -856,22 +856,18 @@ pub(super) fn render(
                     let mut output_links = Vec::new();
                     for (step_key, output) in &run.outputs {
                         if let Some(path) = output["path"].as_str() {
-                            let path = path.to_owned();
-                            let card = card_id.clone();
                             let is_script = matches!(
                                 run.definition.steps.get(step_key),
                                 Some(WorkflowStep::Script { .. })
                             );
-                            let label_text = if is_script {
-                                if run.outputs.len() > 1 {
-                                    format!(
-                                        "Log ({})",
-                                        step_key.strip_prefix("script:").unwrap_or(step_key)
-                                    )
-                                } else {
-                                    "Script log".into()
-                                }
-                            } else if run.outputs.len() > 1 {
+                            // Script outputs are already surfaced as clickable checks with inline
+                            // bounded log drawers in the Proof Strip directly above.
+                            if is_script {
+                                continue;
+                            }
+                            let path = path.to_owned();
+                            let card = card_id.clone();
+                            let label_text = if run.outputs.len() > 1 {
                                 format!(
                                     "Report ({})",
                                     step_key.strip_prefix("agent:").unwrap_or(step_key)
@@ -1007,7 +1003,35 @@ pub(super) fn render(
                         }
                     })
                     .flatten();
-                    let wf_title_prefix = format!("{} · {state_label}", run.definition.name);
+                    let all_steps_are_scripts = run
+                        .definition
+                        .steps
+                        .values()
+                        .any(|s| matches!(s, WorkflowStep::Script { .. }))
+                        && run.definition.steps.values().all(|s| {
+                            matches!(s, WorkflowStep::Script { .. } | WorkflowStep::Complete)
+                        });
+                    let wf_title_prefix = if all_steps_are_scripts {
+                        let proofs = super::proof_strip::extract_script_proofs(
+                            std::slice::from_ref(&run),
+                            &card_id,
+                        );
+                        if proofs.is_empty() {
+                            format!("{} · {state_label}", run.definition.name)
+                        } else {
+                            let passed = proofs
+                                .iter()
+                                .filter(|p| p.state == super::proof_strip::ProofState::Passed)
+                                .count();
+                            format!(
+                                "{} · {state_label} · {passed}/{} passed",
+                                run.definition.name,
+                                proofs.len()
+                            )
+                        }
+                    } else {
+                        format!("{} · {state_label}", run.definition.name)
+                    };
                     let header_label = if let Some(start_ts) = active_step_start {
                         label(move || {
                             let dur = crate::components::activity::compact_duration(
@@ -1038,8 +1062,10 @@ pub(super) fn render(
                                 .gap_2()
                                 .child(header_label.truncate())
                                 .child(actions),
-                        )
-                        .child(stepper);
+                        );
+                    if !all_steps_are_scripts {
+                        body = body.child(stepper);
+                    }
                     if !output_links.is_empty() {
                         body = body.child(
                             view()

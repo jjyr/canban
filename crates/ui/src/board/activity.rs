@@ -139,91 +139,86 @@ fn project_tab(
         )
         .child(dynamic(move || {
             let selected = is_selected.get();
-            let mut cell = view().relative().w_full().h_full().child(
-                canban_ui_kit::press_target()
-                    .w_full()
-                    .h_full()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .px_2p5()
-                    .flex_row()
-                    .items_center()
-                    .gap_1p5()
-                    .role(Some(AccessibilityRole::Tab))
-                    .selected(selected)
-                    .bg(if selected { SELECTED } else { CLEAR })
-                    .hover(move |s| s.bg(if selected { SELECTED } else { CARD_HOVER }))
-                    .focus(|s| s.ring(px(1.)).ring_color(ACCENT))
-                    .accessibility_label(move || {
-                        let r = row.get();
-                        let name = r.display_name();
-                        let mut label_text = if r.attention == 0 {
-                            format!("Project · {name}")
-                        } else {
-                            format!("Project · {name} · Cards with updates: {}", r.attention)
-                        };
-                        if selected {
-                            label_text.push_str(" · Current");
-                        }
-                        Some(label_text.into())
-                    })
-                    .child(
-                        icon_tinted(Icon::Folder, if selected { ACCENT } else { MUTED })
-                            .w(px(12.))
-                            .h(px(12.))
-                            .flex_shrink_0(),
-                    )
-                    .child(
-                        label(move || row.get().display_name())
-                            .text_size(px(12.5))
-                            .font_weight(if selected {
-                                FontWeight::SEMIBOLD
+            view()
+                .relative()
+                .w_full()
+                .h_full()
+                .px_1()
+                .flex_row()
+                .items_center()
+                .child(
+                    canban_ui_kit::press_target()
+                        .w_full()
+                        .h(px(28.))
+                        .rounded(px(RADIUS_MD))
+                        .min_w(px(0.))
+                        .overflow_hidden()
+                        .px_2()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .role(Some(AccessibilityRole::Tab))
+                        .selected(selected)
+                        .bg(if selected { SELECTED } else { CLEAR })
+                        .hover(move |s| s.bg(if selected { SELECTED } else { INSET }))
+                        .focus(|s| s.ring(px(1.)).ring_color(ACCENT))
+                        .accessibility_label(move || {
+                            let r = row.get();
+                            let name = r.display_name();
+                            let mut label_text = if r.attention == 0 {
+                                format!("Project · {name}")
                             } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(move || {
-                                if selected || row.get().attention > 0 {
-                                    TEXT.resolve()
+                                format!("Project · {name} · Cards with updates: {}", r.attention)
+                            };
+                            if selected {
+                                label_text.push_str(" · Current");
+                            }
+                            Some(label_text.into())
+                        })
+                        .child(
+                            icon_tinted(Icon::Folder, if selected { ACCENT } else { MUTED })
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            label(move || row.get().display_name())
+                                .text_size(px(12.5))
+                                .font_weight(if selected {
+                                    FontWeight::SEMIBOLD
                                 } else {
-                                    MUTED.resolve()
-                                }
-                            })
-                            .min_w(px(0.))
-                            .flex_1()
-                            .truncate(),
-                    )
-                    .child(when(
-                        move || row.get().attention > 0,
-                        move || {
-                            view().flex_shrink_0().child(reminder_count(
-                                move || row.get().attention,
-                                move || row.get().pending,
-                            ))
-                        },
-                    ))
-                    .on_press(move |_: &()| {
-                        let pid = row.get_untracked().id;
-                        if ui.project.get_untracked() != pid
-                            || ui.page.get_untracked() != "board"
-                            || !ui.card.get_untracked().is_empty()
-                        {
-                            quick_open::switch_project(ui, &pid);
-                        }
-                    }),
-            );
-            if selected {
-                cell = cell.child(
-                    view()
-                        .absolute()
-                        .left_0()
-                        .right_0()
-                        .bottom_0()
-                        .h(px(2.))
-                        .bg(ACCENT)
-                        .pointer_events(PointerEvents::None),
-                );
-            }
-            cell
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(move || {
+                                    if selected || row.get().attention > 0 {
+                                        TEXT.resolve()
+                                    } else {
+                                        MUTED.resolve()
+                                    }
+                                })
+                                .min_w(px(0.))
+                                .flex_1()
+                                .truncate(),
+                        )
+                        .child(when(
+                            move || row.get().attention > 0,
+                            move || {
+                                view().flex_shrink_0().child(reminder_count(
+                                    move || row.get().attention,
+                                    move || row.get().pending,
+                                ))
+                            },
+                        ))
+                        .on_press(move |_: &()| {
+                            let pid = row.get_untracked().id;
+                            if ui.project.get_untracked() != pid
+                                || ui.page.get_untracked() != "board"
+                                || !ui.card.get_untracked().is_empty()
+                            {
+                                quick_open::switch_project(ui, &pid);
+                            }
+                        }),
+                )
         }))
 }
 

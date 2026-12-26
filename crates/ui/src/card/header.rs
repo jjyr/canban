@@ -641,6 +641,17 @@ pub fn render_compact(
             action_kind: CompactAttentionAction::Inspect,
         })
     });
+    // Narrow PartialEq slice: only flips when a script proof starts/stops failing.
+    let checks_failing = computed(move || {
+        let Some(id) = ui.current_card().map(|c| c.id) else {
+            return false;
+        };
+        ui.snapshot.with(|s| {
+            super::proof_strip::extract_script_proofs(&s.workflow_runs, &id)
+                .iter()
+                .any(|p| p.state == super::proof_strip::ProofState::Failed)
+        })
+    });
     let workspace_strip_model = computed(move || -> Option<CompactWorkspaceStrip> {
         let c = ui.current_card()?;
         let project = ui
@@ -846,9 +857,9 @@ pub fn render_compact(
                     .min_w(px(0.))
                     .border_t_1()
                     .border_color(BORDER_SUBTLE)
-                    .bg(INSET)
                     .child(
                         accent_rail_row(tone)
+                            .tinted()
                             .borderless()
                             .child(
                                 view()
@@ -966,11 +977,19 @@ pub fn render_compact(
                         let tip = format!("Merge into {target}");
                         actions = actions.child(
                             view().tooltip(hint_tooltip(tip)).child(
-                                split_action_button("Quick Merge", Variant::Primary, move |_| {
-                                    if let Some(card) = untracked(|| ui.current_card()) {
-                                        quick_merge::start(ui, card);
-                                    }
-                                })
+                                split_action_button(
+                                    "Quick Merge",
+                                    if checks_failing.get() {
+                                        Variant::Secondary
+                                    } else {
+                                        Variant::Primary
+                                    },
+                                    move |_| {
+                                        if let Some(card) = untracked(|| ui.current_card()) {
+                                            quick_merge::start(ui, card);
+                                        }
+                                    },
+                                )
                                 .compact()
                                 .running("Merging…", move || quick_merge::busy(ui)),
                             ),
@@ -1030,6 +1049,47 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     });
     let show_expand = computed(move || !is_review.get() && !ui.files.sidebar_open.get());
 
+    let gh_connected_slice = computed(move || {
+        ui.snapshot.with(|s| {
+            ui.github
+                .gh_status
+                .with(|gh| crate::github::active_login_from(s, gh).is_some())
+        })
+    });
+
+    let active_review_slice = computed(move || {
+        let card_id = ui.card.get();
+        if card_id.is_empty() {
+            return None;
+        }
+        ui.snapshot.with(|s| {
+            let (profile, started_at) = crate::review::active_review_run(s, &card_id)?;
+            let clean = profile.trim().trim_start_matches('@');
+            let bot_name = s
+                .bots
+                .iter()
+                .find(|b| {
+                    b.id == clean
+                        || crate::chats::state::strip_host_prefix(&b.id) == clean
+                        || b.slug.trim() == clean
+                })
+                .map(crate::chats::state::bot_display_name);
+            Some((bot_name, started_at))
+        })
+    });
+
+    let has_active_workflow_slice = computed(move || {
+        let card_id = ui.card.get();
+        if card_id.is_empty() {
+            return false;
+        }
+        ui.snapshot.with(|s| {
+            s.workflow_runs
+                .iter()
+                .any(|run| run.card_id.as_deref() == Some(card_id.as_str()) && run.active())
+        })
+    });
+
     let top_model = computed(move || {
         let c = ui.current_card()?;
         if let Some(source) = c.github_issue() {
@@ -1040,11 +1100,7 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                         .map(|i| i.state.clone())
                 })
                 .unwrap_or_else(|| "Status unavailable".into());
-            let gh_connected = ui.snapshot.with(|s| {
-                ui.github
-                    .gh_status
-                    .with(|gh| crate::github::active_login_from(s, gh).is_some())
-            });
+            let gh_connected = gh_connected_slice.get();
             Some(HeaderTopModel::GitHub {
                 is_pr: c.is_github_pr(),
                 repository: source.repository.clone(),
@@ -1168,23 +1224,8 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             || is_pr;
 
         if c.active() && !c.resolved() && is_pr {
-            let (review_draft, active_review) = ui.snapshot.with(|s| {
-                let d = ui.index.with(|idx| idx.review_draft(&c.id).cloned());
-                let r = crate::review::active_review_run(s, &c.id);
-                (d, r)
-            });
-            if let Some((profile, started_at)) = active_review {
-                let bot_name = ui.snapshot.with(|s| {
-                    let clean = profile.trim().trim_start_matches('@');
-                    s.bots
-                        .iter()
-                        .find(|b| {
-                            b.id == clean
-                                || crate::chats::state::strip_host_prefix(&b.id) == clean
-                                || b.slug.trim() == clean
-                        })
-                        .map(crate::chats::state::bot_display_name)
-                });
+            let review_draft = ui.index.with(|idx| idx.review_draft(&c.id).cloned());
+            if let Some((bot_name, started_at)) = active_review_slice.get() {
                 Some(HeaderReviewModel::PrActive {
                     card_id: c.id,
                     bot_name,
@@ -1282,14 +1323,10 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
             || c.worktree.is_some()
             || c.branch.as_ref().is_some_and(|b| !b.is_empty())
             || is_pr;
-        let (has_active_workflow, next_automation) = ui.snapshot.with(|s| {
-            let active_wf = s
-                .workflow_runs
-                .iter()
-                .any(|run| run.card_id.as_deref() == Some(c.id.as_str()) && run.active());
-            let auto = crate::workflows::project_column_automation(s, &c.project_id, &next.id);
-            (active_wf, auto)
-        });
+        let has_active_workflow = has_active_workflow_slice.get();
+        let next_automation = ui
+            .snapshot
+            .with(|s| crate::workflows::project_column_automation(s, &c.project_id, &next.id));
         let pr_primary = !review_mode
             && c.active()
             && !c.resolved()

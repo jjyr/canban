@@ -112,6 +112,41 @@ pub fn workbench(ui: Ui) -> impl IntoElement {
         };
         Arc::new(value)
     });
+    for (keys, step) in [(["j", "]"], 1_i64), (["k", "["], -1_i64)] {
+        for key in keys {
+            on_key_with(
+                key,
+                KeyOptions {
+                    when: When::NotEditing,
+                    ..Default::default()
+                },
+                move |_| {
+                    if ui.overlays.quick_open.get_untracked()
+                        || ui.overlays.native_modal.get_untracked()
+                        || ui.files.has_modal_open_untracked()
+                    {
+                        return;
+                    }
+                    let order: Vec<String> = data.with_untracked(|d| {
+                        d["files"]
+                            .as_array()
+                            .map(|fs| fs.iter().map(super::model::file_key).collect())
+                            .unwrap_or_default()
+                    });
+                    if order.is_empty() {
+                        return;
+                    }
+                    let current = st.selected_file.get_untracked();
+                    let next = match order.iter().position(|k| *k == current) {
+                        Some(i) => (i as i64 + step).clamp(0, order.len() as i64 - 1) as usize,
+                        None if step > 0 => 0,
+                        None => order.len() - 1,
+                    };
+                    super::focus_file(ui, order[next].clone());
+                },
+            );
+        }
+    }
     let refs_status_by_path: Memo<std::collections::BTreeMap<String, (bool, bool)>> =
         computed(move || {
             st.refs_data.with(|v| {
