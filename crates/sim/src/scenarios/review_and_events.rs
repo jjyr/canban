@@ -267,20 +267,25 @@ pub fn run(seed: u64) -> Result<u64> {
             card_a1["revision"].as_u64().unwrap_or(1),
         );
 
-        // 1. Launch real `review.run_agent`: prepares the Card's Git worktree (`create_worktree: true`)
-        //    and enqueues a real `diff_review` agent terminal on `SimHerdr`.
+        // 1. Launch real `review.ask`: prepares the Card's Git worktree (`create_worktree: true`)
+        //    and starts an isolated read-only ACP review session.
         let run_agent_res = world.client_call(
-            "review.run_agent",
+            "review.ask",
             json!({
                 "card_id": cid_a1,
-                "runtime_id": "codex",
+                "target": { "kind": "runtime", "runtime_id": "codex" },
                 "focus": format!("Check lock ordering and edge cases ({focus_code})"),
             }),
             Some(&pid_rev),
         )?;
         ensure!(
-            run_agent_res["state"] == "queued",
-            "Expected review.run_agent state=queued, got: {run_agent_res}"
+            run_agent_res["state"] == "running",
+            "Expected review.ask state=running, got: {run_agent_res}"
+        );
+        let _ = world.client_call(
+            "review.ask.cancel",
+            json!({ "card_id": cid_a1 }),
+            Some(&pid_rev),
         );
 
         world.wait_until(15_000, |w| {

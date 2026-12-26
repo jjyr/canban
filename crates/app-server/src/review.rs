@@ -110,7 +110,7 @@ fn normalize_review_verdict(raw: Option<&str>) -> Result<String> {
     }
 }
 
-fn validate_draft_comment_path(raw: &str) -> Result<String> {
+pub(crate) fn validate_draft_comment_path(raw: &str) -> Result<String> {
     let p = raw.trim();
     ensure!(!p.is_empty(), "Draft comment path cannot be empty");
     ensure!(
@@ -2399,170 +2399,92 @@ impl AppServer {
         }))
     }
 
-    pub(super) fn review_run_agent(&self, p: Value) -> Result<Value> {
+    pub(super) fn review_ask(&self, p: Value) -> Result<Value> {
         ensure!(
             p["execution"].is_null(),
-            "Starting an Agent review requires an explicit user action"
+            "Starting Ask Reviewer requires an explicit user action"
         );
-        let config = self.config();
-        let (card, bound_project, profile) = {
+        let card = {
             let store = self.store.lock().unwrap();
-            let db = store.db();
-            let c = super::resolve_card(db, &p)?;
-            ensure!(
-                c.active(),
-                "Restore the Card before running an Agent review"
-            );
-            ensure!(!c.resolved(), "Resolved Cards do not need a new PR review");
-            let proj: Project = db.get(&c.project_id)?;
-            let bound = self.bound_project(&proj, &c);
-            let default_acp_agent =
-                crate::bots::resolve_default_acp_agent(&config, self.platform.exec_runner.as_ref());
-            let explicit_runtime = p["runtime_id"]
+            super::resolve_card(store.db(), &p)?
+        };
+        let target = if let Some(target_obj) = p.get("target").filter(|v| v.is_object()) {
+            serde_json::from_value::<crate::review_runner::ReviewTarget>(target_obj.clone())
+                .context("Invalid 'target' for review.ask")?
+        } else if let Some(bot_id) = p["bot_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            crate::review_runner::ReviewTarget::Bot {
+                bot_id: bot_id.to_owned(),
+            }
+        } else {
+            let runtime_id = p["runtime_id"]
                 .as_str()
                 .or_else(|| p["profile_id"].as_str())
                 .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let profile = resolve_review_profile(
-                &config,
-                Some(&bound),
-                explicit_runtime,
-                &default_acp_agent,
-                &self.home,
-            )?;
-            let already_active = db.list::<TerminalEntry>()?.into_iter().any(|t| {
-                t.agent.as_ref().is_some_and(|a| {
-                    a.card_id == c.id
-                        && a.trigger == ExecutionTrigger::Custom("diff_review".into())
-                        && !a.finished()
-                        && !a.agent_stopped()
-                })
-            });
-            ensure!(
-                !already_active,
-                "An Agent review is already running for this Card"
-            );
-            (c, bound, profile)
+                .unwrap_or("")
+                .to_owned();
+            let model = p["model"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let reasoning_effort = p["reasoning_effort"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            crate::review_runner::ReviewTarget::Runtime {
+                runtime_id,
+                model,
+                reasoning_effort,
+            }
         };
-
-        let has_ready_worktree = card.worktree.as_deref().is_some_and(|wt| {
-            !wt.is_empty()
-                && card.branch.as_deref().is_some_and(|b| !b.is_empty())
-                && card
-                    .workspace
-                    .as_ref()
-                    .is_some_and(|w| w.directory == bound_project.directory && w.path == wt)
-                && self.ops().host.is_dir(Path::new(wt))
-        });
-        let (prepared_card, prepared_project) = if has_ready_worktree {
-            (card, bound_project)
-        } else {
-            let _gate = self.gates.terminal.lock().unwrap();
-            self.ensure_card_worktree(&card.id, None)?
-        };
-        let cwd = prepared_card
-            .worktree
-            .clone()
-            .unwrap_or_else(|| prepared_project.directory.clone());
-
-        let base_ref = prepared_card
-            .workspace
-            .as_ref()
-            .and_then(|w| w.target_branch.clone())
-            .or_else(|| prepared_project.target_branch.clone())
-            .unwrap_or_else(|| "main".into());
-        let compare_ref = prepared_card
-            .branch
-            .clone()
+        let request_key = p["request_key"]
+            .as_str()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "HEAD".into());
-
-        let pr_info = if prepared_card.is_github_pr() {
-            prepared_card
-                .github_issue()
-                .map(|s| (s.repository.clone(), s.number))
-        } else {
-            prepared_card
-                .pull_request
-                .as_ref()
-                .filter(|pr| pr.number > 0)
-                .map(|pr| (pr.repository.clone(), pr.number))
-        };
-        let pr_head_sha = pr_info.as_ref().and_then(|(repo, num)| {
-            self.github_cached_client()
-                .ok()
-                .and_then(|c| c.cached::<Value>(&format!("/repos/{repo}/pulls/{num}")))
-                .and_then(|v| v["head"]["sha"].as_str().map(str::to_owned))
-        });
-        let compare_sha = pr_head_sha
-            .or_else(|| self.ops().head_sha(Path::new(&cwd)))
-            .unwrap_or_else(|| "HEAD".into());
-
-        let context_label = if let Some((repo, num)) = &pr_info {
-            format!(
-                "PR {repo}#{num} (Card #{}: {})",
-                prepared_card.number, prepared_card.title
-            )
-        } else {
-            format!("Card #{}: {}", prepared_card.number, prepared_card.title)
-        };
-        let focus = p["focus"].as_str().unwrap_or("").trim();
-        let focus_section = if focus.is_empty() {
-            String::new()
-        } else {
-            format!("\nFocus areas requested by the user:\n{focus}\n")
-        };
-        let instruction = canban_context::render_template(
-            include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../prompts/runtime/diff_review.txt"
-            ))
-            .trim_end(),
-            &[
-                ("context_label", &context_label),
-                ("base_ref", &base_ref),
-                ("compare_ref", &compare_ref),
-                ("compare_sha", &compare_sha),
-                ("cwd", &cwd),
-                ("focus_section", &focus_section),
-            ],
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.next_id());
+        let mut req = crate::review_runner::ReadOnlyReviewRequest::on_demand(
+            card.id.clone(),
+            target,
+            request_key,
         );
+        req.focus = p["focus"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(ms) = p["timeout_ms"].as_u64() {
+            req.timeout_ms = ms;
+        }
+        let receipt = self.start_readonly_review(req)?;
+        Ok(json!({
+            "run_id": receipt.run_id,
+            "card_id": receipt.card_id,
+            "card": card.number,
+            "state": "running",
+            "reviewer_id": receipt.reviewer_id,
+            "author": receipt.author,
+            "enforcement": receipt.enforcement,
+            "started_at": receipt.started_at,
+            "active_review": receipt,
+        }))
+    }
 
-        let profile_id = profile.id.clone();
-        self.mutate("review.run_agent", &p, |db| {
-            let mut current: Card = db.get(&prepared_card.id)?;
-            ensure!(
-                current.active(),
-                "Restore the Card before running an Agent review"
-            );
-            let proj: Project = db.get(&current.project_id)?;
-            let stage = canban_workflow_engine::stage(&proj.workflow, &current.stage)?;
-            let entry = enqueue_runtime(
-                db,
-                &mut current,
-                RuntimeEnqueue {
-                    project: &proj,
-                    stage,
-                    trigger: ExecutionTrigger::Custom("diff_review".into()),
-                    profile: profile.clone(),
-                    is_explicit: true,
-                    instruction: Some(instruction),
-                },
-                self.now_ms(),
-            )?
-            .context("Agent review could not be queued")?;
-            current.revision += 1;
-            db.save(&current)?;
-            Ok(json!({
-                "state": "queued",
-                "card_id": current.id,
-                "card": current.number,
-                "profile_id": profile_id,
-                "terminal_id": entry.id,
-                "card_record": current,
-                "terminal": entry,
-            }))
-        })
+    pub(super) fn review_ask_cancel(&self, p: Value) -> Result<Value> {
+        let card = {
+            let store = self.store.lock().unwrap();
+            super::resolve_card(store.db(), &p)?
+        };
+        let run_id = p["run_id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        self.cancel_readonly_review(&card.id, run_id)
     }
 }
 

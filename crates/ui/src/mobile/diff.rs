@@ -280,6 +280,13 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
     let deliver_cid = card_id.clone();
     let rework_cid = card_id.clone();
     let quote_cid = card_id.clone();
+    let active_review_memo = computed({
+        let cid = card_id.clone();
+        move || {
+            ui.snapshot
+                .with(|s| crate::review::active_review_for_card(s, &cid))
+        }
+    });
 
     view()
         .flex_1()
@@ -1204,14 +1211,18 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
         )
         .child(dynamic(move || {
             let m = model.get();
-            if !m.can_deliver && !m.can_rework {
+            let active_rev = active_review_memo.get();
+            let show_reviewer = !m.empty_workspace;
+            if !m.can_deliver && !m.can_rework && !show_reviewer {
                 return view().hidden();
             }
             let deliver_card_id = deliver_cid.clone();
+            let review_card_id = deliver_cid.clone();
             let rework_card_id = rework_cid.clone();
             let run_opt_rework = m.rework_run.clone();
             let run_opt_deliver = m.rework_run;
             let rev = m.card_revision;
+            let is_offline = m.offline;
             view()
                 .w_full()
                 .flex_shrink_0()
@@ -1230,14 +1241,57 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                 .border_color(BORDER)
                 .bg(SURFACE)
                 .flex_row()
+                .flex_wrap()
                 .items_center()
-                .gap_2p5()
+                .gap_2()
+                .children(show_reviewer.then(|| {
+                    if let Some(ar) = active_rev {
+                        let started = ar.started_at;
+                        let rid = ar.run_id.clone();
+                        let cid_c = review_card_id.clone();
+                        mobile_button(
+                            move || {
+                                let elapsed = crate::components::activity::compact_duration(
+                                    ui.runtime_clock.get().saturating_sub(started),
+                                );
+                                format!("● {elapsed} ×")
+                            },
+                            Variant::Secondary,
+                            move |_| {
+                                trigger_haptic(Haptic::Selection);
+                                crate::review::cancel_ask_reviewer(ui, &cid_c, Some(rid.clone()));
+                            },
+                        )
+                        .min_w(px(88.))
+                        .flex_shrink_0()
+                    } else {
+                        let cid_r = review_card_id.clone();
+                        mobile_button(
+                            move || {
+                                if ui.is_method_pending("review.ask") {
+                                    "Starting…"
+                                } else {
+                                    "Reviewer"
+                                }
+                            },
+                            Variant::Secondary,
+                            move |_| {
+                                trigger_haptic(Haptic::Selection);
+                                crate::review::ask_reviewer(ui, &cid_r, None, None);
+                            },
+                        )
+                        .min_w(px(88.))
+                        .flex_shrink_0()
+                        .disabled(move || is_offline || ui.is_method_pending("review.ask"))
+                    }
+                }))
                 .children(m.can_rework.then(|| {
                     mobile_button("Return for Rework", Variant::Secondary, move |_| {
                         if run_opt_rework.is_some() {
                             state.open_sheet(MobileSheet::Rework(rework_card_id.clone()));
                         }
                     })
+                    .min_w(px(120.))
                     .flex_1()
                 }))
                 .children(m.can_deliver.then(|| {
@@ -1258,6 +1312,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                             crate::card::quick_merge_start(ui, card);
                         }
                     })
+                    .min_w(px(88.))
                     .flex_1()
                 }))
         }))

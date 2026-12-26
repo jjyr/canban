@@ -1216,7 +1216,7 @@ impl AppServer {
     /// Resolves a runtime ID strictly against configured direct runtimes and
     /// `canban_runtimes::resolve_engine`, never returning legacy role identities or
     /// silently falling back to `config.default_agent` or `config.runtimes.first()`.
-    pub(super) fn resolve_acp_runtime(
+    pub(crate) fn resolve_acp_runtime(
         &self,
         config: &Config,
         runtime_id: &str,
@@ -1239,7 +1239,7 @@ impl AppServer {
     }
 
     /// Resolves the ACP backend and launch configuration for a runtime + cwd + optional MCP bridge.
-    pub(super) fn build_acp_launch_config(
+    pub(crate) fn build_acp_launch_config(
         &self,
         profile: &RuntimeConfig,
         cwd: &str,

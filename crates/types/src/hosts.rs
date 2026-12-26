@@ -1735,6 +1735,7 @@ impl Snapshot {
         self.terminal_contexts = runtime.terminal_contexts;
         self.reclaim_status = runtime.reclaim_status;
         self.merging_cards = runtime.merging_cards;
+        self.active_reviews = runtime.active_reviews;
     }
 }
 
@@ -1848,6 +1849,17 @@ impl RuntimeState {
             let mapped = resolve_runtime_id(entity_hosts, host_id, &mc, &term_map);
             if !self.merging_cards.contains(&mapped) {
                 self.merging_cards.push(mapped);
+            }
+        }
+
+        for mut ar in remote.active_reviews {
+            ar.card_id = resolve_runtime_id(entity_hosts, host_id, &ar.card_id, &term_map);
+            if !self
+                .active_reviews
+                .iter()
+                .any(|existing| existing.run_id == ar.run_id)
+            {
+                self.active_reviews.push(ar);
             }
         }
     }

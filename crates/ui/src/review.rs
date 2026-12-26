@@ -165,25 +165,196 @@ pub(crate) fn card_has_pr(c: &Card) -> bool {
     card_pr_info(c).is_some()
 }
 
+pub(crate) fn active_review_for_card(
+    s: &canban_types::Snapshot,
+    card_id: &str,
+) -> Option<canban_types::ActiveReviewRun> {
+    s.active_reviews
+        .iter()
+        .find(|r| r.card_id == card_id && r.trigger == "on_demand")
+        .or_else(|| s.active_reviews.iter().find(|r| r.card_id == card_id))
+        .cloned()
+}
+
 pub(crate) fn active_review_run(
     s: &canban_types::Snapshot,
     card_id: &str,
 ) -> Option<(String, Option<u64>)> {
-    s.terminals.iter().find_map(|t| {
-        let a = t.agent.as_ref()?;
-        if a.card_id == card_id
-            && a.trigger == canban_types::ExecutionTrigger::Custom("diff_review".into())
-            && !a.finished()
-            && !a.agent_stopped()
-        {
-            Some((
-                a.profile.id.clone(),
-                crate::components::activity::agent_started_at(s, t),
-            ))
-        } else {
-            None
+    active_review_for_card(s, card_id).map(|r| (r.author, Some(r.started_at)))
+}
+
+/// Returns the remembered per-user/host Ask Reviewer target if still enabled, or falls back to
+/// a heterogeneous enabled runtime different from the Card's last Task Agent runtime.
+pub(crate) fn resolved_default_reviewer_target(
+    ui: Ui,
+    card_id: Option<&str>,
+) -> canban_types::ReviewerTargetPref {
+    let saved = ui.utility_bar.data.with_untracked(|v| {
+        serde_json::from_value::<canban_types::ReviewerTargetPref>(
+            v["preferences"]["last_reviewer_target"].clone(),
+        )
+        .ok()
+    });
+    if let Some(pref) = saved {
+        if pref.kind == "bot" {
+            let valid = ui.bots.with_untracked(|bots| {
+                bots.iter()
+                    .any(|b| b.enabled && (b.id == pref.id || b.slug == pref.id))
+            });
+            if valid {
+                return pref;
+            }
+        } else if pref.kind == "runtime" {
+            let valid = ui.runtimes.with_untracked(|profiles| {
+                profiles
+                    .iter()
+                    .any(|r| r.enabled && !r.is_identity() && r.id == pref.id)
+            });
+            if valid {
+                return pref;
+            }
         }
-    })
+    }
+
+    // Smart first-run heterogeneous default: prefer an enabled runtime different from the Card's
+    // current/last Task Agent runtime if one exists.
+    let task_runtime: Option<String> = card_id.and_then(|cid| {
+        ui.snapshot.with_untracked(|s| {
+            s.terminals.iter().rev().find_map(|t| {
+                t.agent
+                    .as_ref()
+                    .filter(|a| a.card_id == cid)
+                    .map(|a| a.profile.id.clone())
+            })
+        })
+    });
+    let enabled_runtimes: Vec<String> = ui.runtimes.with_untracked(|profiles| {
+        profiles
+            .iter()
+            .filter(|r| r.enabled && !r.is_identity())
+            .map(|r| r.id.clone())
+            .collect()
+    });
+    if let Some(ref task_rt) = task_runtime
+        && let Some(other) = enabled_runtimes.iter().find(|r| *r != task_rt)
+    {
+        return canban_types::ReviewerTargetPref {
+            kind: "runtime".to_owned(),
+            id: other.clone(),
+            model: None,
+            reasoning_effort: None,
+        };
+    }
+    let def = crate::sessions::default_profile(ui);
+    let fallback_id = if !def.is_empty() && !canban_types::is_legacy_role_id(&def) {
+        def
+    } else {
+        enabled_runtimes
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "codex".to_owned())
+    };
+    canban_types::ReviewerTargetPref {
+        kind: "runtime".to_owned(),
+        id: fallback_id,
+        model: None,
+        reasoning_effort: None,
+    }
+}
+
+pub(crate) fn reviewer_target_display_label(
+    ui: Ui,
+    pref: &canban_types::ReviewerTargetPref,
+) -> String {
+    if pref.kind == "bot" {
+        ui.bots.with_untracked(|bots| {
+            bots.iter()
+                .find(|b| b.id == pref.id || b.slug == pref.id)
+                .map(|b| b.name.clone())
+                .unwrap_or_else(|| pref.id.clone())
+        })
+    } else {
+        crate::sessions::runtime_display_label(&pref.id)
+    }
+}
+
+pub(crate) fn save_last_reviewer_target(ui: Ui, pref: &canban_types::ReviewerTargetPref) {
+    let payload = json!({ "last_reviewer_target": pref });
+    ui.utility_bar.data.update(|v| {
+        v["preferences"]["last_reviewer_target"] = json!(pref);
+    });
+    if ui.has_rpc_dispatcher() {
+        dispatch_complete(ui, "utilities.configure", payload, |_| {});
+    }
+}
+
+pub fn ask_reviewer(
+    ui: Ui,
+    card_id: &str,
+    target_override: Option<canban_types::ReviewerTargetPref>,
+    focus: Option<String>,
+) {
+    let target =
+        target_override.unwrap_or_else(|| resolved_default_reviewer_target(ui, Some(card_id)));
+    save_last_reviewer_target(ui, &target);
+    let notify_label = reviewer_target_display_label(ui, &target);
+    if !ui.has_rpc_dispatcher() {
+        ui.notify(format!("Started review · {notify_label}"));
+        return;
+    }
+    let target_json = if target.kind == "bot" {
+        json!({ "kind": "bot", "bot_id": target.id })
+    } else {
+        let mut obj = json!({ "kind": "runtime", "runtime_id": target.id });
+        if let Some(ref m) = target.model {
+            obj["model"] = json!(m);
+        }
+        if let Some(ref e) = target.reasoning_effort {
+            obj["reasoning_effort"] = json!(e);
+        }
+        obj
+    };
+    let mut payload = json!({
+        "card_id": card_id,
+        "target": target_json,
+        "request_key": canban_types::id(),
+    });
+    if let Some(f) = focus.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
+        payload["focus"] = json!(f);
+    }
+    dispatch_then(ui, "review.ask", payload, move |reply| {
+        if let Ok(run) =
+            serde_json::from_value::<canban_types::ActiveReviewRun>(reply["active_review"].clone())
+        {
+            ui.snapshot.update(|s| {
+                s.active_reviews.retain(|r| r.run_id != run.run_id);
+                s.active_reviews.push(run);
+            });
+        }
+        ui.notify(format!("Reviewing · {notify_label}"));
+    });
+}
+
+pub fn cancel_ask_reviewer(ui: Ui, card_id: &str, run_id: Option<String>) {
+    if !ui.has_rpc_dispatcher() {
+        return;
+    }
+    let mut payload = json!({ "card_id": card_id });
+    if let Some(ref rid) = run_id {
+        payload["run_id"] = json!(rid);
+    }
+    let cid_owned = card_id.to_owned();
+    dispatch_complete(ui, "review.ask.cancel", payload, move |_| {
+        ui.snapshot.update(|s| {
+            s.active_reviews.retain(|r| {
+                if let Some(ref rid) = run_id {
+                    r.run_id != *rid
+                } else {
+                    !(r.card_id == cid_owned && r.trigger == "on_demand")
+                }
+            });
+        });
+    });
 }
 
 pub fn start_agent_review(
@@ -192,46 +363,21 @@ pub fn start_agent_review(
     profile_id: Option<String>,
     focus: Option<String>,
 ) {
-    let explicit = profile_id
+    let target_override = profile_id
         .map(|s| s.trim().trim_start_matches('@').to_owned())
-        .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s));
-    let notify_label = match explicit.as_deref() {
-        Some(id) => ui
-            .bots
-            .with_untracked(|bots| crate::sessions::bot_or_runtime_label(bots, id)),
-        None => {
-            let def = crate::sessions::default_profile(ui);
-            if def.is_empty() {
-                "Agent".to_owned()
-            } else {
-                crate::sessions::runtime_display_label(&def)
+        .filter(|s| !s.is_empty() && !canban_types::is_legacy_role_id(s))
+        .map(|id| {
+            let is_bot = ui
+                .bots
+                .with_untracked(|bots| bots.iter().any(|b| b.id == id || b.slug == id));
+            canban_types::ReviewerTargetPref {
+                kind: if is_bot { "bot" } else { "runtime" }.to_owned(),
+                id,
+                model: None,
+                reasoning_effort: None,
             }
-        }
-    };
-    if !ui.has_rpc_dispatcher() {
-        ui.notify(format!("Gallery preview · started {notify_label} review"));
-        return;
-    }
-    let mut payload = json!({
-        "card_id": card_id,
-        "request_key": canban_types::id(),
-    });
-    if let Some(target) = explicit {
-        let is_bot = ui
-            .bots
-            .with_untracked(|bots| bots.iter().any(|b| b.id == target || b.slug == target));
-        if is_bot {
-            payload["bot_id"] = json!(target);
-        } else {
-            payload["runtime_id"] = json!(target);
-        }
-    }
-    if let Some(f) = focus.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()) {
-        payload["focus"] = json!(f);
-    }
-    dispatch_then(ui, "review.run_agent", payload, move |_| {
-        ui.notify(format!("Started PR review ({notify_label})"));
-    });
+        });
+    ask_reviewer(ui, card_id, target_override, focus);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

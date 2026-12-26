@@ -1583,40 +1583,10 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                                     .into_element(),
                             )
                         }
-                        HeaderReviewModel::PrDraft { card_id, .. } => Some(
-                            compact_action(
-                                move || {
-                                    if ui.is_method_pending("review.run_agent") {
-                                        "Starting…"
-                                    } else {
-                                        "↻ Re-run"
-                                    }
-                                },
-                                Variant::Quiet,
-                                move |_| {
-                                    crate::review::start_agent_review(ui, &card_id, None, None);
-                                },
-                            )
-                            .disabled(move || ui.is_method_pending("review.run_agent"))
-                            .into_element(),
-                        ),
-                        HeaderReviewModel::PrIdle { card_id, .. } => Some(
-                            compact_action(
-                                move || {
-                                    if ui.is_method_pending("review.run_agent") {
-                                        "Starting…"
-                                    } else {
-                                        "Agent Review"
-                                    }
-                                },
-                                Variant::Secondary,
-                                move |_| {
-                                    crate::review::start_agent_review(ui, &card_id, None, None)
-                                },
-                            )
-                            .disabled(move || ui.is_method_pending("review.run_agent"))
-                            .into_element(),
-                        ),
+                        // Per XF-P0-2: Ask Reviewer lives strictly on Diff toolbars (and in
+                        // Task Header `···` overflow when Workbench is closed) — never duplicated
+                        // as a second top-level Task Header button.
+                        HeaderReviewModel::PrDraft { .. } | HeaderReviewModel::PrIdle { .. } => None,
                         HeaderReviewModel::LocalDiff {
                             in_review_stage,
                             is_review_stage_id,

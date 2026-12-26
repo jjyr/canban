@@ -63,7 +63,8 @@ pub fn immediate(method: &str) -> bool {
             | "github.item.add"
             | "terminal.create"
             | "terminal.rename"
-            | "review.run_agent"
+            | "review.ask"
+            | "review.ask.cancel"
             | "review.send_agent"
             | "review.draft.set"
             | "review.draft.clear"
@@ -601,16 +602,7 @@ impl CommittedWrites {
                     self.record_terminal(terminal, host);
                 }
             }
-            "review.run_agent" => {
-                if let Ok(card) = serde_json::from_value::<Card>(reply["card_record"].clone()) {
-                    self.record_card(card);
-                }
-                if let Ok(terminal) =
-                    serde_json::from_value::<TerminalEntry>(reply["terminal"].clone())
-                {
-                    self.record_terminal(terminal, host);
-                }
-            }
+            "review.ask" | "review.ask.cancel" => {}
             "review.send_agent" => {
                 if let Ok(card) = serde_json::from_value::<Card>(reply["card_record"].clone()) {
                     self.record_card(card);
@@ -2751,9 +2743,15 @@ pub const MUTATION_POLICIES: &[(&str, MutationPolicy)] = &[
         },
     ),
     (
-        "review.run_agent",
+        "review.ask",
         MutationPolicy::ExplicitAsync {
-            reason: "Spawns review agent session on host",
+            reason: "Spawns isolated read-only ACP review session on host",
+        },
+    ),
+    (
+        "review.ask.cancel",
+        MutationPolicy::ExplicitAsync {
+            reason: "Cancels in-flight Ask Reviewer session on host",
         },
     ),
     (

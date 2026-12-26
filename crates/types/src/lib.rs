@@ -1316,6 +1316,40 @@ impl ReviewCommentStatus {
     }
 }
 
+/// Persisted user/host preference for the last selected Ask Reviewer target.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReviewerTargetPref {
+    /// `"bot"` or `"runtime"`.
+    pub kind: String,
+    /// Bot ID/slug or runtime ID.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+}
+
+/// Ephemeral live status of an in-flight read-only review run (projected via `runtime.state`).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveReviewRun {
+    pub run_id: String,
+    pub card_id: String,
+    pub reviewer_id: String,
+    pub author: String,
+    /// `"os_enforced"` or `"protocol_guarded"`.
+    #[serde(default)]
+    pub enforcement: String,
+    /// `"starting"` | `"inspecting"` | `"emitting"` | `"cancelling"`.
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_text: Option<String>,
+    pub started_at: u64,
+    /// `"on_demand"` or `"workflow_parallel"`.
+    #[serde(default)]
+    pub trigger: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReviewRunMeta {
     pub run_id: String,
@@ -1612,6 +1646,9 @@ pub struct Snapshot {
     /// Cards currently executing a merge or delivery step in AppServer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merging_cards: Vec<String>,
+    /// Ephemeral in-flight read-only review runs (hydrated via `runtime.state`, never persisted).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_reviews: Vec<ActiveReviewRun>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub projects: Vec<Project>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1691,6 +1728,8 @@ pub struct RuntimeState {
     pub reclaim_status: Vec<TerminalReclaimStatus>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merging_cards: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_reviews: Vec<ActiveReviewRun>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub terminal_hosts: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

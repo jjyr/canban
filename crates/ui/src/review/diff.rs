@@ -2867,44 +2867,41 @@ fn render_pending_comment_card_with_jump(
 ) -> View {
     let st = ui.review_state;
     let item_id = item.id.clone();
+    let toggle_id = item.id.clone();
     let edit_item = item.clone();
     let body_txt = item.body.clone();
-    let badge_label = match (&item.author, item.edited_by_user) {
-        (Some(author), true) => format!("{author} · Edited draft"),
-        (Some(author), false) => format!("{author} · Draft"),
-        (None, _) => "Pending comment".into(),
-    };
-    let tone = if item.author.is_some() && !item.edited_by_user {
-        Tone::Highlight
+    let is_included = item.status.is_included();
+    let is_reviewer = item.origin == canban_types::ReviewCommentOrigin::Reviewer
+        || (item.author.is_some() && !item.edited_by_user);
+
+    // Locked XF-P0-1 visual contract:
+    // Human = ACCENT on INSET; Blocker = DANGER on DANGER_FILL; Nit = ATTENTION on INSET;
+    // Dismissed = BORDER_SUBTLE at 0.45 opacity.
+    let (bar_color, row_bg) = if !is_included {
+        (BORDER_SUBTLE, INSET)
+    } else if item.severity == Some(canban_types::ReviewSeverity::Blocker) {
+        (DANGER, DANGER_FILL)
+    } else if item.severity == Some(canban_types::ReviewSeverity::Nit) {
+        (ATTENTION, INSET)
     } else {
-        Tone::Info
+        (ACCENT, INSET)
     };
-    let side_note = if item.side == "LEFT" { " (old)" } else { "" };
-    let file_note = if item.line == 0 { " (file)" } else { "" };
-    let section_note = if item.section.is_empty() {
-        String::new()
-    } else {
-        format!(" [{}]", item.section)
-    };
+
     let mut actions = view().flex_row().items_center().gap_1();
-    if let Some(key) = jump_key {
+    if let Some(key) = jump_key.clone() {
         let jump_label = if item.section.is_empty() {
             format!("Show {} in diff", item.path)
         } else {
             format!("Show {} {} in diff", item.section, item.path)
         };
         actions = actions.child(
-            compact_action("Show in diff", Variant::Quiet, move |_| {
+            compact_action("Show", Variant::Quiet, move |_| {
                 super::focus_file(ui, key.clone());
             })
             .accessibility_label(jump_label),
         );
     }
-    let edit_label = if item.section.is_empty() {
-        format!("Edit comment on {}", item.path)
-    } else {
-        format!("Edit comment on {} ({})", item.path, item.section)
-    };
+    let edit_label = format!("Edit comment on {}", item.path);
     actions = actions
         .child(
             compact_action("Edit", Variant::Quiet, move |_| {
@@ -2924,23 +2921,106 @@ fn render_pending_comment_card_with_jump(
             })
             .accessibility_label(edit_label),
         )
-        .child(compact_action("Discard ×", Variant::Quiet, move |_| {
-            let rm_id = item_id.clone();
-            st.pending_comments.update(|list| {
-                list.retain(|x| x.id != rm_id);
-            });
-            super::sync_pending_draft_to_server(ui);
-        }));
-    let is_compact = st.compact.get_untracked();
-    let loc_txt = format!(
-        "{}{file_note}{side_note}{section_note}",
-        item.location_display()
+        .child(
+            canban_ui_kit::press_target()
+                .p_0p5()
+                .rounded(px(4.))
+                .hover(|s| s.bg(CARD_HOVER))
+                .accessibility_label("Remove comment")
+                .on_press(move |_: &()| {
+                    let rm_id = item_id.clone();
+                    st.pending_comments.update(|list| {
+                        list.retain(|x| x.id != rm_id);
+                    });
+                    super::sync_pending_draft_to_server(ui);
+                })
+                .child(icon_tinted(Icon::Close, MUTED).w(px(11.)).h(px(11.))),
+        );
+
+    let mut header_left = view().flex_row().flex_wrap().items_center().gap_1p5();
+    // Single [✓] toggle flips active <-> dismissed (214-P1-1: no redundant [Dismiss] button).
+    header_left = header_left.child(
+        canban_ui_kit::press_target()
+            .w(px(15.))
+            .h(px(15.))
+            .rounded(px(3.))
+            .border_1()
+            .border_color(if is_included { bar_color } else { BORDER })
+            .bg(if is_included { SELECTED } else { CLEAR })
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .accessibility_label(if is_included {
+                "Exclude from Send"
+            } else {
+                "Include in Send"
+            })
+            .on_press(move |_: &()| {
+                let tid = toggle_id.clone();
+                st.pending_comments.update(|list| {
+                    if let Some(c) = list.iter_mut().find(|x| x.id == tid) {
+                        c.status = if c.status.is_included() {
+                            canban_types::ReviewCommentStatus::Dismissed
+                        } else {
+                            canban_types::ReviewCommentStatus::Active
+                        };
+                    }
+                });
+                super::sync_pending_draft_to_server(ui);
+            })
+            .children(
+                is_included.then(|| icon_tinted(Icon::Check, bar_color).w(px(10.)).h(px(10.))),
+            ),
     );
+
+    if let Some(sev) = item.severity {
+        let (sev_txt, sev_fg) = match sev {
+            canban_types::ReviewSeverity::Blocker => ("Blocker", DANGER),
+            canban_types::ReviewSeverity::Nit => ("Nit", MUTED),
+        };
+        header_left = header_left.child(
+            label(sev_txt)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(sev_fg),
+        );
+    }
+
+    let author_txt = if is_reviewer {
+        let base = item.author.as_deref().unwrap_or("Reviewer");
+        if item.edited_by_user {
+            format!("· {base} · Edited")
+        } else {
+            format!("· {base}")
+        }
+    } else {
+        "You".to_owned()
+    };
+    header_left = header_left.child(
+        label(author_txt)
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if is_included { TEXT } else { MUTED }),
+    );
+
+    // Per 214-P1-1: omit redundant inline line range when anchored directly under the line;
+    // show location in unanchored/jump views or for file-level/old-side comments.
+    if jump_key.is_some() || item.line == 0 || item.side == "LEFT" {
+        let side_note = if item.side == "LEFT" { " (old)" } else { "" };
+        let loc_txt = format!("{}{side_note}", item.location_display());
+        header_left = header_left.child(
+            muted(loc_txt)
+                .font_family(MONO_FONT)
+                .text_size(px(11.))
+                .tabular_nums(),
+        );
+    }
+
     let content_col = view()
         .flex_1()
         .min_w(px(0.))
         .flex_col()
-        .gap_1p5()
+        .gap_1()
         .child(
             view()
                 .flex_row()
@@ -2948,15 +3028,7 @@ fn render_pending_comment_card_with_jump(
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .child(
-                    view()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5()
-                        .child(status(badge_label, tone))
-                        .child(muted(loc_txt).font_family(MONO_FONT).text_size(px(11.))),
-                )
+                .child(header_left)
                 .child(actions),
         )
         .child(
@@ -2964,28 +3036,19 @@ fn render_pending_comment_card_with_jump(
                 move |e: &nsh_base::TextViewLinkPressEvent| crate::links::open(ui, &e.url),
             ),
         );
-    if is_compact {
-        view()
-            .w_full()
-            .min_w(px(0.))
-            .flex_row()
-            .border_t_1()
-            .border_b_1()
-            .border_color(BORDER)
-            .bg(SURFACE)
-            .child(view().w(px(2.)).flex_shrink_0().bg(ACCENT))
-            .child(content_col.px_2().py_1p5())
-    } else {
-        view()
-            .mx_4()
-            .my_1p5()
-            .p_2p5()
-            .rounded(px(RADIUS))
-            .border_1()
-            .border_color(ACCENT)
-            .bg(SURFACE)
-            .child(content_col)
-    }
+
+    // Flat hierarchy, zero nested borders (1px top/bottom hairline + 2px left accent rail).
+    let row = view()
+        .w_full()
+        .min_w(px(0.))
+        .flex_row()
+        .border_t_1()
+        .border_b_1()
+        .border_color(BORDER)
+        .bg(row_bg)
+        .child(view().w(px(2.)).flex_shrink_0().bg(bar_color))
+        .child(content_col.px_2p5().py_1p5());
+    if is_included { row } else { row.opacity(0.45) }
 }
 
 fn commit_inline_composer(ui: Ui, target: &LineTarget) {

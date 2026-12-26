@@ -15,6 +15,7 @@ pub enum McpActorKind {
     Bot,
     WorkflowAgent,
     CardAgent,
+    ReviewRunner,
     System,
 }
 

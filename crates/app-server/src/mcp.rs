@@ -593,6 +593,67 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             high_risk_write: false,
             annotations: non_readonly_safe_annotations,
         },
+        // --- review_readonly (scoped read-only review runner for #214 & #213) ---
+        McpToolSpec {
+            name: "canban_review_get_task".into(),
+            toolset: "review_readonly".into(),
+            domain: McpCapabilityDomain::Read,
+            description: "Read task title, description, stage, and branch metadata for the reviewed task.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" }
+                }
+            }),
+            high_risk_write: false,
+            annotations: None,
+        },
+        McpToolSpec {
+            name: "canban_review_get_diff".into(),
+            toolset: "review_readonly".into(),
+            domain: McpCapabilityDomain::Read,
+            description: "Read the git diff for the reviewed task worktree.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" }
+                }
+            }),
+            high_risk_write: false,
+            annotations: None,
+        },
+        McpToolSpec {
+            name: "canban_submit_review_findings".into(),
+            toolset: "review_readonly".into(),
+            domain: McpCapabilityDomain::Read,
+            description: "Stage structured line-anchored review findings (verdict, summary, findings) for this read-only review run.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "verdict": { "type": "string", "enum": ["approve", "request_changes", "comment"] },
+                    "summary": { "type": "string" },
+                    "findings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "path": { "type": "string" },
+                                "start_line": { "type": "integer", "minimum": 0 },
+                                "end_line": { "type": "integer", "minimum": 1 },
+                                "side": { "type": "string", "enum": ["RIGHT", "LEFT"] },
+                                "severity": { "type": "string", "enum": ["blocker", "nit"] },
+                                "body": { "type": "string" },
+                                "snippet": { "type": "string" }
+                            },
+                            "required": ["path", "start_line", "severity", "body"]
+                        }
+                    }
+                },
+                "required": ["verdict", "findings"]
+            }),
+            high_risk_write: false,
+            annotations: None,
+        },
     ];
     reg.register_many(specs)
         .expect("built-in MCP tool specs must be unique and valid");
@@ -1620,6 +1681,57 @@ impl AppMcpExecutor<'_> {
             "canban_get_diff" => {
                 let params = normalize_task_id_params(arguments, false);
                 let res = self.server.call("git.diff", params)?;
+                Ok(McpToolCallResult::json(res))
+            }
+            "canban_review_get_task" => {
+                let card_id = claims
+                    .resource_ref
+                    .as_ref()
+                    .map(|r| r.id.clone())
+                    .or_else(|| {
+                        arguments
+                            .get("task_id")
+                            .or_else(|| arguments.get("card_id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .context("Missing card_id scope for canban_review_get_task")?;
+                let res = self
+                    .server
+                    .call("card.get", json!({ "card_id": card_id }))?;
+                Ok(McpToolCallResult::json(res))
+            }
+            "canban_review_get_diff" => {
+                let card_id = claims
+                    .resource_ref
+                    .as_ref()
+                    .map(|r| r.id.clone())
+                    .or_else(|| {
+                        arguments
+                            .get("task_id")
+                            .or_else(|| arguments.get("card_id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .context("Missing card_id scope for canban_review_get_diff")?;
+                let res = self
+                    .server
+                    .call("review.preview", json!({ "card_id": card_id }))?;
+                Ok(McpToolCallResult::json(res))
+            }
+            "canban_submit_review_findings" => {
+                let run_id = claims
+                    .scope_id
+                    .as_deref()
+                    .context("canban_submit_review_findings requires a review run scope")?;
+                let card_id = claims
+                    .resource_ref
+                    .as_ref()
+                    .map(|r| r.id.as_str())
+                    .context("canban_submit_review_findings requires a card resource scope")?;
+                let res = self
+                    .server
+                    .stage_review_findings(run_id, card_id, &arguments)?;
                 Ok(McpToolCallResult::json(res))
             }
             "canban_worktree_list" => self.execute_worktree_list(&arguments, claims),

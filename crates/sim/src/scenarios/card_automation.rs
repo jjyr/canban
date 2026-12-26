@@ -2801,7 +2801,7 @@ steps:
                 Some(&pid_u),
             )?;
             let ft_res = world.client_call(
-                "review.run_agent",
+                "review.ask",
                 json!({
                     "card_id": fallthrough_card["id"],
                     "focus": "fallthrough check",
@@ -2809,10 +2809,13 @@ steps:
                 Some(&pid_u),
             )?;
             ensure!(
-                ft_res["state"] == "queued"
-                    && ft_res["profile_id"] == "codex"
-                    && ft_res["terminal"]["agent"]["profile"]["id"] == "codex",
-                "review.run_agent must fall through to enabled 'codex' when default_acp_agent='agy' is disabled: {ft_res}"
+                ft_res["state"] == "running" && ft_res["reviewer_id"] == "runtime:codex",
+                "review.ask must fall through to enabled 'codex' when default_acp_agent='agy' is disabled: {ft_res}"
+            );
+            let _ = world.client_call(
+                "review.ask.cancel",
+                json!({ "card_id": fallthrough_card["id"] }),
+                Some(&pid_u),
             );
             let _ = world.client_call(
                 "config.agents.save",

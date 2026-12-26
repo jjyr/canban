@@ -163,6 +163,7 @@ pub struct AppServer {
     swarm_observation_source: Mutex<Arc<dyn canban_runtimes::SwarmObservationSource>>,
     mcp_registry: Arc<mcp::McpSessionRegistry>,
     mcp_dispatcher: Arc<canban_mcp::McpDispatcher>,
+    pub(crate) review_runner: review_runner::ReviewRunnerState,
     #[cfg(test)]
     pub(crate) runtime_worker_ticks: AtomicU64,
     #[cfg(test)]
@@ -973,6 +974,7 @@ impl AppServer {
             swarm_observation_source: Mutex::new(swarm_observation_source),
             mcp_registry,
             mcp_dispatcher,
+            review_runner: review_runner::ReviewRunnerState::new(),
             #[cfg(test)]
             runtime_worker_ticks: AtomicU64::new(0),
             #[cfg(test)]
@@ -1521,6 +1523,7 @@ impl AppServer {
             terminal_contexts: snapshot.terminal_contexts,
             reclaim_status: snapshot.reclaim_status,
             merging_cards: snapshot.merging_cards,
+            active_reviews: self.active_review_runs(),
             terminal_hosts: std::collections::BTreeMap::new(),
             host_active_agents: std::collections::BTreeMap::from([(
                 "local".to_owned(),
@@ -1851,5 +1854,6 @@ mod tests;
 
 mod git;
 mod review;
+pub mod review_runner;
 
 mod utilities;

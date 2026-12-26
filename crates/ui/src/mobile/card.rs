@@ -1091,23 +1091,18 @@ fn conversation_view(
                             .child(
                                 mobile_inline_button(
                                     move || {
-                                        if ui.is_method_pending("review.run_agent") {
+                                        if ui.is_method_pending("review.ask") {
                                             "Reviewing…"
                                         } else {
-                                            "AI Review"
+                                            "Ask Reviewer"
                                         }
                                     },
                                     Variant::Secondary,
                                     move |_| {
-                                        crate::review::start_agent_review(
-                                            ui,
-                                            &cid_review,
-                                            None,
-                                            None,
-                                        );
+                                        crate::review::ask_reviewer(ui, &cid_review, None, None);
                                     },
                                 )
-                                .disabled(move || ui.is_method_pending("review.run_agent"))
+                                .disabled(move || ui.is_method_pending("review.ask"))
                                 .flex_1(),
                             )
                             .child(

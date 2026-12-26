@@ -198,8 +198,8 @@ pub fn items(ui: Ui, card: Card) -> Vec<MenuItem> {
         items.insert(
             insert_at,
             MenuItem::new("Agent Review PR")
-                .disabled(entity_busy || ui.is_method_pending("review.run_agent"))
-                .on_select(move || crate::review::start_agent_review(ui, &review_cid, None, None)),
+                .disabled(entity_busy || ui.is_method_pending("review.ask"))
+                .on_select(move || crate::review::ask_reviewer(ui, &review_cid, None, None)),
         );
     }
     // GitHub removal excludes a source from intake; local Cards only archive.

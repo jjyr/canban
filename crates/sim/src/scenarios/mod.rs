@@ -3,6 +3,7 @@ pub mod acp_persistent_pump;
 pub mod acp_state_machine_and_steer;
 pub mod acp_subagent_protocols;
 pub mod agy_swarm;
+pub mod ask_reviewer;
 pub mod bot_kanban_decoupling;
 pub mod bot_redesign_lifecycle;
 pub mod card_automation;
@@ -98,6 +99,7 @@ pub enum Scenario {
     AcpStateMachineAndSteer,
     AcpSubagentProtocols,
     AgySwarm,
+    AskReviewer,
     McpPermissionAndSecurity,
     BotKanbanDecoupling,
     BotRedesignLifecycle,
@@ -148,6 +150,7 @@ impl Scenario {
         Scenario::AcpStateMachineAndSteer,
         Scenario::AcpSubagentProtocols,
         Scenario::AgySwarm,
+        Scenario::AskReviewer,
         Scenario::McpPermissionAndSecurity,
         Scenario::BotKanbanDecoupling,
         Scenario::BotRedesignLifecycle,
@@ -197,6 +200,7 @@ impl Scenario {
             Scenario::AcpStateMachineAndSteer => "acp_state_machine_and_steer",
             Scenario::AcpSubagentProtocols => "acp_subagent_protocols",
             Scenario::AgySwarm => "agy_swarm",
+            Scenario::AskReviewer => "ask_reviewer",
             Scenario::McpPermissionAndSecurity => "mcp_permission_and_security",
             Scenario::BotKanbanDecoupling => "bot_kanban_decoupling",
             Scenario::BotRedesignLifecycle => "bot_redesign_lifecycle",
@@ -258,6 +262,7 @@ impl Scenario {
                 Ok(Scenario::AcpSubagentProtocols)
             }
             "agy_swarm" | "agy" => Ok(Scenario::AgySwarm),
+            "ask_reviewer" => Ok(Scenario::AskReviewer),
             "mcp_permission_and_security" | "mcp_security" | "mcp" => {
                 Ok(Scenario::McpPermissionAndSecurity)
             }
@@ -340,6 +345,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::AcpStateMachineAndSteer => acp_state_machine_and_steer::run(seed),
         Scenario::AcpSubagentProtocols => acp_subagent_protocols::run(seed),
         Scenario::AgySwarm => agy_swarm::run(seed),
+        Scenario::AskReviewer => ask_reviewer::run(seed),
         Scenario::McpPermissionAndSecurity => mcp_permission_and_security::run(seed),
         Scenario::BotKanbanDecoupling => bot_kanban_decoupling::run(seed),
         Scenario::BotRedesignLifecycle => bot_redesign_lifecycle::run(seed),

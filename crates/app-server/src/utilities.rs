@@ -23,6 +23,8 @@ struct Preferences {
     terminal_font_size: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     terminal_size: Option<[u16; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_reviewer_target: Option<canban_types::ReviewerTargetPref>,
 }
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -36,6 +38,7 @@ struct SavedPreferences {
     terminal_font_family: Option<String>,
     terminal_font_size: Option<u16>,
     terminal_size: Option<[u16; 2]>,
+    last_reviewer_target: Option<canban_types::ReviewerTargetPref>,
 }
 fn enabled(value: &bool) -> bool {
     *value
@@ -80,6 +83,7 @@ impl From<SavedPreferences> for Preferences {
             terminal_font_family: normalize_font_family(saved.terminal_font_family),
             terminal_font_size: normalize_font_size(saved.terminal_font_size),
             terminal_size: normalize_terminal_size(saved.terminal_size),
+            last_reviewer_target: normalize_reviewer_target_pref(saved.last_reviewer_target),
         }
     }
 }
@@ -93,8 +97,34 @@ impl Default for Preferences {
             terminal_font_family: None,
             terminal_font_size: None,
             terminal_size: None,
+            last_reviewer_target: None,
         }
     }
+}
+
+fn normalize_reviewer_target_pref(
+    pref: Option<canban_types::ReviewerTargetPref>,
+) -> Option<canban_types::ReviewerTargetPref> {
+    let mut p = pref?;
+    let kind = p.kind.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "bot" | "runtime") {
+        return None;
+    }
+    let id = p.id.trim().to_owned();
+    if id.is_empty() || id.len() > 128 || id.chars().any(char::is_control) {
+        return None;
+    }
+    p.kind = kind;
+    p.id = id;
+    p.model = p
+        .model
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control));
+    p.reasoning_effort = p
+        .reasoning_effort
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s.len() <= 32 && !s.chars().any(char::is_control));
+    Some(p)
 }
 
 type PowerRequest = (bool, mpsc::SyncSender<std::result::Result<(), String>>);
@@ -258,8 +288,9 @@ impl AppServer {
                         || p.get("last_project").is_some()
                         || p.get("notification_sound").is_some()
                         || p.get("terminal_font_family").is_some()
-                        || p.get("terminal_font_size").is_some(),
-                    "board_filter, theme, last_project, notification_sound, terminal_font_family or terminal_font_size required"
+                        || p.get("terminal_font_size").is_some()
+                        || p.get("last_reviewer_target").is_some(),
+                    "board_filter, theme, last_project, notification_sound, terminal_font_family, terminal_font_size or last_reviewer_target required"
                 );
                 if let Some(sound) = p.get("notification_sound") {
                     ensure!(sound.is_boolean(), "notification_sound must be a boolean");
@@ -360,6 +391,16 @@ impl AppServer {
                 }
                 if let Some(size) = p.get("terminal_font_size") {
                     next.terminal_font_size = normalize_font_size(size.as_u64().map(|n| n as u16));
+                }
+                if let Some(raw_reviewer) = p.get("last_reviewer_target") {
+                    if raw_reviewer.is_null() {
+                        next.last_reviewer_target = None;
+                    } else {
+                        let parsed: canban_types::ReviewerTargetPref =
+                            serde_json::from_value(raw_reviewer.clone())
+                                .context("Invalid last_reviewer_target preference")?;
+                        next.last_reviewer_target = normalize_reviewer_target_pref(Some(parsed));
+                    }
                 }
                 if let Some((account, project, filter)) = board_filter {
                     let filters = next.board_filters.entry(account.clone()).or_default();

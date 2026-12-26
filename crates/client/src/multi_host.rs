@@ -2108,6 +2108,7 @@ impl MultiHostClient {
                             terminal_contexts: snap.terminal_contexts,
                             reclaim_status: snap.reclaim_status,
                             merging_cards: snap.merging_cards,
+                            active_reviews: snap.active_reviews,
                             terminal_hosts: BTreeMap::new(),
                             host_active_agents: BTreeMap::from([(
                                 slot.saved.id.clone(),
@@ -2165,6 +2166,7 @@ impl MultiHostClient {
                 terminal_contexts: host_snap.terminal_contexts,
                 reclaim_status: host_snap.reclaim_status,
                 merging_cards: host_snap.merging_cards,
+                active_reviews: host_snap.active_reviews,
                 terminal_hosts: BTreeMap::new(),
                 host_active_agents: BTreeMap::from([(slot.saved.id.clone(), active_agents)]),
             };

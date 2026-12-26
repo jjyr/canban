@@ -242,6 +242,8 @@ pub struct DeviceWebPrefs {
     pub theme: String,
     #[serde(default = "default_notification_sound")]
     pub notification_sound: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_reviewer_target: Option<canban_types::ReviewerTargetPref>,
 }
 
 impl Default for DeviceWebPrefs {
@@ -249,6 +251,7 @@ impl Default for DeviceWebPrefs {
         Self {
             theme: default_theme_id(),
             notification_sound: true,
+            last_reviewer_target: None,
         }
     }
 }

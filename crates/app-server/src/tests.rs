@@ -606,18 +606,21 @@ fn pr_card_worktree_tracks_pr_branch_and_review_drafts_roundtrip_with_fallback()
         }),
     );
 
-    // Verify fallback to host default runtime when running Agent Review with no explicit target.
+    // Verify fallback to host default runtime when running Ask Reviewer with no explicit target.
     let expected_default = app.default_acp_agent();
-    let queued = app
+    let started = app
         .call(
-            "review.run_agent",
+            "review.ask",
             json!({"card_id": c.id, "focus": "Check lock ordering"}),
         )
         .unwrap();
-    assert_eq!(queued["state"], "queued");
-    assert_eq!(queued["profile_id"], expected_default);
-    assert_eq!(queued["card_record"]["id"], c.id);
-    assert_eq!(queued["terminal"]["id"], queued["terminal_id"]);
+    assert_eq!(started["state"], "running");
+    assert_eq!(
+        started["reviewer_id"],
+        format!("runtime:{expected_default}")
+    );
+    assert_eq!(started["card_id"], c.id);
+    let _ = app.call("review.ask.cancel", json!({"card_id": c.id}));
 
     let snap = app.snapshot().unwrap();
     let card_after = snap.cards.iter().find(|x| x.id == c.id).unwrap();

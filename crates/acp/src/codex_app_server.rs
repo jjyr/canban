@@ -275,6 +275,16 @@ where
         if let Some(mcp_map) = build_codex_mcp_servers_config(&params.mcp_servers) {
             req.insert("config".to_owned(), json!({ "mcp_servers": mcp_map }));
         }
+        let read_only = params
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("canban"))
+            .and_then(|c| c.get("readOnly"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if read_only {
+            req.insert("sandbox".to_owned(), Value::String("read-only".to_owned()));
+        }
         let value = self.request("thread/start", Value::Object(req)).await?;
         let thread_id = extract_thread_id(&value)
             .context("codex app-server thread/start result missing thread.id")?;
@@ -592,7 +602,20 @@ where
         if let Some(model) = selected_model {
             turn_req.insert("model".to_owned(), Value::String(model));
         }
-        if let Some(mode) = selected_mode {
+        let read_only = params
+            .meta
+            .as_ref()
+            .and_then(|m| m.get("canban"))
+            .and_then(|c| c.get("readOnly"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if read_only {
+            turn_req.insert("sandboxPolicy".to_owned(), json!({ "type": "readOnly" }));
+            turn_req.insert(
+                "approvalPolicy".to_owned(),
+                Value::String("on-request".to_owned()),
+            );
+        } else if let Some(mode) = selected_mode {
             turn_req.insert("approvalPolicy".to_owned(), Value::String(mode));
         }
         if let Some(effort) = effective_effort {

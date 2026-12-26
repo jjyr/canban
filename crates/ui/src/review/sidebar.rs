@@ -1902,77 +1902,207 @@ fn render_active_delivery_banner(ui: Ui, st: State, model: ActiveDeliveryModel) 
     let mut right_controls = view().flex_row().flex_wrap().items_center().gap_1p5();
 
     if let Some((prof, started_at)) = model.active_review {
-        let cid = c.id.clone();
+        // In-place live Reviewing morph (XF-P0-2: zero layout shift, no extra progress strip).
+        let cid_cancel = c.id.clone();
+        let author_lbl = prof.clone();
         right_controls = right_controls.child(
-            canban_ui_kit::press_target()
+            view()
                 .h(px(26.))
-                .px_2()
-                .rounded(px(13.))
+                .rounded(px(RADIUS))
                 .flex_row()
                 .items_center()
-                .gap_1p5()
                 .bg(SELECTED)
-                .hover(|s| s.bg(CARD_HOVER))
-                .on_press(move |_: &()| crate::terminals::open_card_quick(ui, &cid))
-                .child(live_dot(ACCENT))
+                .border_1()
+                .border_color(BORDER_SUBTLE)
                 .child(
-                    label(move || {
-                        let elapsed = started_at
-                            .map(|t| {
-                                format!(
-                                    " · {}",
-                                    crate::components::activity::compact_duration(
-                                        ui.runtime_clock.get().saturating_sub(t)
-                                    )
-                                )
+                    view()
+                        .px_2()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(live_dot(ACCENT))
+                        .child(
+                            label(move || {
+                                let elapsed = started_at
+                                    .map(|t| {
+                                        format!(
+                                            " · {}",
+                                            crate::components::activity::compact_duration(
+                                                ui.runtime_clock.get().saturating_sub(t)
+                                            )
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                if author_lbl.trim().is_empty() {
+                                    format!("Reviewing{elapsed}")
+                                } else {
+                                    format!("Reviewing · {author_lbl}{elapsed}")
+                                }
                             })
-                            .unwrap_or_default();
-                        let review_actor =
-                            if prof.is_empty() || canban_types::is_legacy_role_id(&prof) {
-                                None
-                            } else {
-                                let lbl = ui.bots.with(|bots| {
-                                    crate::sessions::bot_or_runtime_label(bots, &prof)
-                                });
-                                (lbl != "Task Agent").then_some(lbl)
-                            };
-                        match review_actor {
-                            Some(lbl) => format!("{lbl} reviewing{elapsed}"),
-                            None => format!("Reviewing{elapsed}"),
-                        }
-                    })
-                    .text_size(px(11.5))
-                    .text_color(ACCENT),
+                            .text_size(px(11.5))
+                            .text_color(ACCENT)
+                            .tabular_nums(),
+                        ),
+                )
+                .child(
+                    canban_ui_kit::press_target()
+                        .h_full()
+                        .px_1p5()
+                        .border_l_1()
+                        .border_color(BORDER_SUBTLE)
+                        .flex_row()
+                        .items_center()
+                        .hover(|s| s.bg(CARD_HOVER))
+                        .accessibility_label("Cancel Ask Reviewer")
+                        .on_press(move |_: &()| {
+                            super::cancel_ask_reviewer(ui, &cid_cancel, None);
+                        })
+                        .child(icon_tinted(Icon::Close, MUTED).w(px(11.)).h(px(11.))),
                 ),
         );
     } else if c.active() && !c.resolved() {
         let cid_quick = c.id.clone();
-        let default_label = if model.default_prof.is_empty()
-            || canban_types::is_legacy_role_id(&model.default_prof)
-        {
-            None
-        } else {
-            Some(crate::sessions::runtime_display_label(&model.default_prof))
-        };
+        let cid_menu = c.id.clone();
+        let default_pref = super::resolved_default_reviewer_target(ui, Some(&c.id));
+        let default_label = super::reviewer_target_display_label(ui, &default_pref);
+        let task_running = ui.snapshot.with_untracked(|s| {
+            s.terminals.iter().any(|t| {
+                t.agent
+                    .as_ref()
+                    .is_some_and(|a| a.card_id == c.id && !a.finished() && !a.agent_stopped())
+            })
+        });
+        let task_rt = ui.snapshot.with_untracked(|s| {
+            s.terminals.iter().rev().find_map(|t| {
+                t.agent
+                    .as_ref()
+                    .filter(|a| a.card_id == c.id)
+                    .map(|a| a.profile.id.clone())
+            })
+        });
         right_controls = right_controls.child(
-            compact_action(
-                move || {
-                    if ui.is_method_pending("review.run_agent") {
-                        match &default_label {
-                            Some(lbl) => format!("Starting {lbl}…"),
-                            None => "Starting…".to_owned(),
-                        }
-                    } else {
-                        match &default_label {
-                            Some(lbl) => format!("Ask {lbl}"),
-                            None => "Ask Agent".to_owned(),
-                        }
-                    }
-                },
-                Variant::Secondary,
-                move |_| super::start_agent_review(ui, &cid_quick, None, None),
-            )
-            .disabled(move || ui.is_method_pending("review.run_agent")),
+            view()
+                .h(px(26.))
+                .rounded(px(RADIUS))
+                .flex_row()
+                .items_center()
+                .bg(INSET)
+                .border_1()
+                .border_color(BORDER)
+                .child(
+                    canban_ui_kit::press_target()
+                        .h_full()
+                        .px_2()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .hover(|s| s.bg(CARD_HOVER))
+                        .disabled(move || ui.is_method_pending("review.ask"))
+                        .accessibility_label(format!("Ask Reviewer ({default_label})"))
+                        .on_press(move |_: &()| {
+                            super::ask_reviewer(ui, &cid_quick, None, None);
+                        })
+                        .child(icon_tinted(Icon::Eye, ACCENT).w(px(12.)).h(px(12.)))
+                        .child(
+                            label(move || {
+                                if ui.is_method_pending("review.ask") {
+                                    "Starting…".to_owned()
+                                } else {
+                                    format!("Ask Reviewer · {default_label}")
+                                }
+                            })
+                            .text_size(px(11.5))
+                            .text_color(TEXT),
+                        ),
+                )
+                .child(
+                    canban_ui_kit::press_target()
+                        .h_full()
+                        .px_1p5()
+                        .border_l_1()
+                        .border_color(BORDER)
+                        .flex_row()
+                        .items_center()
+                        .hover(|s| s.bg(CARD_HOVER))
+                        .disabled(move || ui.is_method_pending("review.ask"))
+                        .accessibility_label("Choose reviewer")
+                        .on_press(move |_: &()| {
+                            let mut items: Vec<nsh_core::element::desktop::MenuItem> = Vec::new();
+                            let bots = ui.bots.get_untracked();
+                            let enabled_bots: Vec<_> =
+                                bots.into_iter().filter(|b| b.enabled).collect();
+                            if !enabled_bots.is_empty() {
+                                for b in enabled_bots {
+                                    let cid_b = cid_menu.clone();
+                                    let is_codex = b.acp_agent.eq_ignore_ascii_case("codex");
+                                    let blocked = task_running && !is_codex;
+                                    let title = if let Some(ref m) = b.model {
+                                        format!("@{} · {m}", b.slug)
+                                    } else {
+                                        format!("@{}", b.slug)
+                                    };
+                                    let pref = canban_types::ReviewerTargetPref {
+                                        kind: "bot".to_owned(),
+                                        id: b.id.clone(),
+                                        model: None,
+                                        reasoning_effort: None,
+                                    };
+                                    let mut item = nsh_core::element::desktop::MenuItem::new(title)
+                                        .on_select(move || {
+                                            super::ask_reviewer(
+                                                ui,
+                                                &cid_b,
+                                                Some(pref.clone()),
+                                                None,
+                                            );
+                                        });
+                                    if blocked {
+                                        item = item.disabled(true);
+                                    }
+                                    items.push(item);
+                                }
+                                items.push(nsh_core::element::desktop::MenuItem::separator());
+                            }
+                            let runtimes: Vec<String> = ui.runtimes.with_untracked(|profiles| {
+                                profiles
+                                    .iter()
+                                    .filter(|r| r.enabled && !r.is_identity())
+                                    .map(|r| r.id.clone())
+                                    .collect()
+                            });
+                            for rt_id in runtimes {
+                                let cid_r = cid_menu.clone();
+                                let is_codex = rt_id.eq_ignore_ascii_case("codex");
+                                let blocked = task_running && !is_codex;
+                                let disp = crate::sessions::runtime_display_label(&rt_id);
+                                let title = if task_rt.as_deref() == Some(rt_id.as_str()) {
+                                    format!("{disp} · Task")
+                                } else {
+                                    disp
+                                };
+                                let pref = canban_types::ReviewerTargetPref {
+                                    kind: "runtime".to_owned(),
+                                    id: rt_id,
+                                    model: None,
+                                    reasoning_effort: None,
+                                };
+                                let mut item = nsh_core::element::desktop::MenuItem::new(title)
+                                    .on_select(move || {
+                                        super::ask_reviewer(ui, &cid_r, Some(pref.clone()), None);
+                                    });
+                                if blocked {
+                                    item = item.disabled(true);
+                                }
+                                items.push(item);
+                            }
+                            if !items.is_empty() {
+                                ui.spawn(async move {
+                                    let _ = nsh_core::element::desktop::popup_menu(items).await;
+                                });
+                            }
+                        })
+                        .child(icon_tinted(Icon::ChevronDown, MUTED).w(px(11.)).h(px(11.))),
+                ),
         );
     }
 

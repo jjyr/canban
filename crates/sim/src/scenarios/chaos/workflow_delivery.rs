@@ -1284,14 +1284,14 @@ impl ChaosRunner<'_> {
                         let raw_cid = strip_host_id(&cid);
                         match kind % 6 {
                             0 => {
-                                // `review.run_agent` -> prepares card worktree & launches diff-review agent!
+                                // `review.ask` -> prepares card worktree & launches isolated read-only review!
                                 if check_expected_chaos_err(
-                                    "review.run_agent",
+                                    "review.ask",
                                     world.client_call(
-                                        "review.run_agent",
+                                        "review.ask",
                                         json!({
                                             "card_id": cid,
-                                            "runtime_id": "codex",
+                                            "target": { "kind": "runtime", "runtime_id": "codex" },
                                             "focus": format!("chaos review focus #{tag}"),
                                         }),
                                         Some(&pid),
@@ -1300,6 +1300,11 @@ impl ChaosRunner<'_> {
                                 .is_some()
                                 {
                                     world.advance(Duration::from_millis(160))?;
+                                    let _ = world.client_call(
+                                        "review.ask.cancel",
+                                        json!({ "card_id": cid }),
+                                        Some(&pid),
+                                    );
                                     // Commit a change inside the prepared worktree so preview/merge/PR have a diff.
                                     if let Some(wt) = world
                                         .server(&self.wf.wf_host)
