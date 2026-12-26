@@ -814,8 +814,21 @@ pub(super) fn render_inline_control_bar(
         .child(when(
             move || steer_open.get(),
             move || {
+                on_key_with(
+                    "escape",
+                    KeyOptions {
+                        when: nsh_core::keymap::When::Always,
+                        over_focused: nsh_core::keymap::OverFocused::Always,
+                        ..Default::default()
+                    },
+                    move |_| {
+                        orch.inline_steer_open.set(None);
+                    },
+                );
                 let tid = tid_send.clone();
                 let rid = rid_send.clone();
+                let tid_submit = tid.clone();
+                let rid_submit = rid.clone();
                 view()
                     .w_full()
                     .flex_row()
@@ -823,8 +836,23 @@ pub(super) fn render_inline_control_bar(
                     .gap_1p5()
                     .child(
                         nsh_base::input()
+                            .auto_focus(true)
                             .value(move || orch.inline_steer_draft.get())
                             .on_change(move |v: &str| orch.inline_steer_draft.set(v.to_owned()))
+                            .on_submit(move |_: &str| {
+                                if busy.get_untracked() {
+                                    return;
+                                }
+                                let text = orch.inline_steer_draft.get_untracked();
+                                if !text.trim().is_empty() {
+                                    send_run_control(
+                                        ui,
+                                        tid_submit.clone(),
+                                        rid_submit.clone(),
+                                        AgentRunControlAction::Steer { text },
+                                    );
+                                }
+                            })
                             .placeholder("Steer worker…")
                             .flex_1()
                             .min_w(px(0.))

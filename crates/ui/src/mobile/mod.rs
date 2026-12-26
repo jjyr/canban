@@ -100,6 +100,13 @@ impl CardSegment {
     }
 }
 
+/// Detail view pushed above `MobileRoute::Swarm` (Level 3 of 3-level progressive disclosure).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MobileSwarmDetail {
+    Worker { run_id: String },
+    Board,
+}
+
 /// Pushed navigation routes above the root 3-tab view.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MobileRoute {
@@ -124,6 +131,11 @@ pub enum MobileRoute {
         swarm_id: String,
         title: String,
     },
+    SwarmDetail {
+        thread_id: String,
+        swarm_id: String,
+        detail: MobileSwarmDetail,
+    },
 }
 
 impl MobileRoute {
@@ -137,6 +149,12 @@ impl MobileRoute {
             Self::Channels => "channels".to_owned(),
             Self::Insights => "insights".to_owned(),
             Self::Swarm { swarm_id, .. } => format!("swarm:{swarm_id}"),
+            Self::SwarmDetail {
+                swarm_id, detail, ..
+            } => match detail {
+                MobileSwarmDetail::Worker { .. } => format!("swarm-worker:{swarm_id}"),
+                MobileSwarmDetail::Board => format!("swarm-board:{swarm_id}"),
+            },
         }
     }
 }
@@ -281,7 +299,8 @@ impl MobileState {
                     MobileRoute::Schedules => "Schedules",
                     MobileRoute::Channels => "Channels",
                     MobileRoute::Insights => "Insights",
-                    MobileRoute::Swarm { .. } => "Swarm",
+                    MobileRoute::Swarm { .. } => "Overview",
+                    MobileRoute::SwarmDetail { .. } => "Swarm",
                 }
             } else {
                 root_back_title(self.tab.get())
@@ -381,6 +400,14 @@ impl MobileState {
             thread_id,
             swarm_id,
             title,
+        });
+    }
+
+    pub fn push_swarm_detail(self, thread_id: String, swarm_id: String, detail: MobileSwarmDetail) {
+        self.push_route(MobileRoute::SwarmDetail {
+            thread_id,
+            swarm_id,
+            detail,
         });
     }
 
@@ -637,6 +664,16 @@ impl MobileState {
                     format!("{label} · Canban")
                 } else {
                     "Swarm · Canban".to_owned()
+                };
+                (hash, doc_title)
+            }
+            Some(MobileRoute::SwarmDetail {
+                thread_id, detail, ..
+            }) => {
+                let hash = format!("#chat/{}", encode_hash_segment(&thread_id));
+                let doc_title = match detail {
+                    MobileSwarmDetail::Board => "Board · Canban".to_owned(),
+                    MobileSwarmDetail::Worker { .. } => "Worker · Canban".to_owned(),
                 };
                 (hash, doc_title)
             }
@@ -998,10 +1035,37 @@ fn quick_search_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
 
     let raw_query = signal(String::new());
     let debounced = chrome::debounced_search_signal(raw_query, 80);
+    let highlighted_idx = signal(0usize);
 
     let index = computed(move || {
+        let configured_hosts = ui.hosts.get();
         ui.snapshot.with(|s| {
             let mut entries: Vec<QuickSearchEntry> = Vec::new();
+            let multi_host = configured_hosts.len() > 1 || s.client.host_summaries.len() > 1;
+            let host_label_for = |entity_id: &str| -> Option<String> {
+                if !multi_host {
+                    return None;
+                }
+                let hid = s.host_of(entity_id);
+                s.client
+                    .summary_for_host(hid)
+                    .map(|h| h.name.trim().to_owned())
+                    .filter(|n| !n.is_empty())
+                    .or_else(|| {
+                        configured_hosts
+                            .iter()
+                            .find(|h| h.id == hid)
+                            .map(|h| h.name.trim().to_owned())
+                            .filter(|n| !n.is_empty())
+                    })
+                    .or_else(|| (!hid.is_empty()).then(|| hid.to_owned()))
+            };
+            let with_host_tag = |base: String, host: Option<&str>| -> String {
+                match host {
+                    Some(h) if !h.is_empty() => format!("{base} · {h}"),
+                    _ => base,
+                }
+            };
             let proj_names: std::collections::BTreeMap<&str, &str> = s
                 .projects
                 .iter()
@@ -1019,14 +1083,22 @@ fn quick_search_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
                     .iter()
                     .filter(|c| c.project_id == proj.id && c.active())
                     .count();
+                let host_tag = host_label_for(&proj.id);
+                let mut search_fields = vec![name.clone(), proj.id.clone()];
+                if let Some(ref h) = host_tag {
+                    search_fields.push(h.clone());
+                }
                 entries.push(QuickSearchEntry {
                     icon: Icon::Folder,
-                    title: name.clone(),
-                    subtitle: format!(
-                        "{active_count} active card{}",
-                        if active_count == 1 { "" } else { "s" }
+                    title: name,
+                    subtitle: with_host_tag(
+                        format!(
+                            "{active_count} active card{}",
+                            if active_count == 1 { "" } else { "s" }
+                        ),
+                        host_tag.as_deref(),
                     ),
-                    search_fields: vec![name, proj.id.clone()],
+                    search_fields,
                     target: QuickSearchTarget::Project(proj.id.clone()),
                     category: "PROJECTS",
                 });
@@ -1047,16 +1119,24 @@ fn quick_search_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
                 } else {
                     card.title.clone()
                 };
+                let host_tag = host_label_for(&card.id);
+                let mut search_fields = vec![
+                    card.title.clone(),
+                    num_tag,
+                    proj_name.to_owned(),
+                    card.stage.clone(),
+                ];
+                if let Some(ref h) = host_tag {
+                    search_fields.push(h.clone());
+                }
                 entries.push(QuickSearchEntry {
                     icon: Icon::Board,
                     title,
-                    subtitle: format!("{proj_name} · {}", card.stage),
-                    search_fields: vec![
-                        card.title.clone(),
-                        num_tag,
-                        proj_name.to_owned(),
-                        card.stage.clone(),
-                    ],
+                    subtitle: with_host_tag(
+                        format!("{proj_name} · {}", card.stage),
+                        host_tag.as_deref(),
+                    ),
+                    search_fields,
                     target: QuickSearchTarget::Card(card.id.clone()),
                     category: "CARDS",
                 });
@@ -1070,11 +1150,17 @@ fn quick_search_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
                 } else {
                     bot.acp_agent.clone()
                 };
+                let host_tag = host_label_for(&bot.id);
+                let mut search_fields =
+                    vec![name.clone(), bot.slug.clone(), bot.id.clone(), sub.clone()];
+                if let Some(ref h) = host_tag {
+                    search_fields.push(h.clone());
+                }
                 entries.push(QuickSearchEntry {
                     icon: Icon::Agent,
-                    title: name.clone(),
-                    subtitle: sub.clone(),
-                    search_fields: vec![name, bot.slug.clone(), bot.id.clone(), sub],
+                    title: name,
+                    subtitle: with_host_tag(sub, host_tag.as_deref()),
+                    search_fields,
                     target: QuickSearchTarget::Chat(tid),
                     category: "BOTS",
                 });
@@ -1093,11 +1179,16 @@ fn quick_search_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
                     .filter(|p| !p.is_empty())
                     .unwrap_or("Conversation")
                     .to_owned();
+                let host_tag = host_label_for(&thread.id);
+                let mut search_fields = vec![title.clone(), sub.clone(), thread.id.clone()];
+                if let Some(ref h) = host_tag {
+                    search_fields.push(h.clone());
+                }
                 entries.push(QuickSearchEntry {
                     icon: Icon::MessageSquare,
-                    title: title.clone(),
-                    subtitle: sub.clone(),
-                    search_fields: vec![title, sub, thread.id.clone()],
+                    title,
+                    subtitle: with_host_tag(sub, host_tag.as_deref()),
+                    search_fields,
                     target: QuickSearchTarget::Chat(thread.id.clone()),
                     category: "CHATS",
                 });
@@ -1128,20 +1219,160 @@ fn quick_search_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
         scored.into_iter().take(40).map(|(_, e)| e).collect()
     });
 
+    // Flattened display order matching rendered category sections so Up/Down/Enter align 1:1.
+    let ordered_results = computed(move || {
+        let matched = results.get();
+        let mut ordered = Vec::with_capacity(matched.len());
+        for cat in ["PROJECTS", "CARDS", "BOTS", "CHATS"] {
+            ordered.extend(matched.iter().filter(|e| e.category == cat).cloned());
+        }
+        ordered
+    });
+
+    effect(move || {
+        let len = ordered_results.with(Vec::len);
+        let _ = debounced.get();
+        let cur = highlighted_idx.get_untracked();
+        if len == 0 {
+            if cur != 0 {
+                highlighted_idx.set(0);
+            }
+        } else if cur >= len {
+            highlighted_idx.set(0);
+        }
+    });
+
+    let open_target = move |target: &QuickSearchTarget| {
+        chrome::trigger_haptic(Haptic::Selection);
+        state.close_sheet();
+        match target {
+            QuickSearchTarget::Project(pid) => {
+                switch_project(ui, state, pid.clone());
+                state.select_tab(MobileTab::Board);
+            }
+            QuickSearchTarget::Card(cid) => {
+                state.navigate_deep_link(
+                    ui,
+                    DeepLinkTarget {
+                        card_id: Some(cid.clone()),
+                        ..Default::default()
+                    },
+                );
+            }
+            QuickSearchTarget::Chat(tid) => {
+                state.open_tab_route(
+                    MobileTab::Chats,
+                    MobileRoute::Chat {
+                        thread_id: tid.clone(),
+                    },
+                );
+            }
+        }
+    };
+
+    for (key, forward) in [("down", true), ("up", false)] {
+        on_key_with(
+            key,
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: nsh_core::keymap::OverFocused::Always,
+                repeat: true,
+                ..Default::default()
+            },
+            move |_| {
+                let len = ordered_results.with_untracked(Vec::len);
+                if len == 0 {
+                    return;
+                }
+                let cur = highlighted_idx.get_untracked().min(len - 1);
+                let next = if forward {
+                    (cur + 1) % len
+                } else {
+                    (cur + len - 1) % len
+                };
+                highlighted_idx.set(next);
+            },
+        );
+    }
+    on_key_with(
+        "enter",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            over_focused: nsh_core::keymap::OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| {
+            let items = ordered_results.get_untracked();
+            if items.is_empty() {
+                return;
+            }
+            let idx = highlighted_idx.get_untracked().min(items.len() - 1);
+            if let Some(entry) = items.get(idx) {
+                open_target(&entry.target);
+            }
+        },
+    );
+
     view()
         .w_full()
         .gap_4()
-        .child(chrome::mobile_field(
-            raw_query,
-            "Search projects, cards, bots, chats…",
-        ))
+        .child(
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .child(
+                    chrome::mobile_field(raw_query, "Search projects, cards, bots, chats…")
+                        .auto_focus(true)
+                        .flex_1()
+                        .min_w(px(0.))
+                        .return_key_type(ReturnKeyType::Search)
+                        .on_submit(move |_: &str| {
+                            let items = ordered_results.get_untracked();
+                            if items.is_empty() {
+                                return;
+                            }
+                            let idx = highlighted_idx.get_untracked().min(items.len() - 1);
+                            if let Some(entry) = items.get(idx) {
+                                open_target(&entry.target);
+                            }
+                        }),
+                )
+                .child(when(
+                    move || !raw_query.with(String::is_empty),
+                    move || {
+                        press_target()
+                            .w(px(44.))
+                            .h(px(44.))
+                            .min_w(px(44.))
+                            .min_h(px(44.))
+                            .rounded(px(RADIUS))
+                            .bg(INSET)
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .active(|s| s.opacity(0.72))
+                            .accessibility_label(Some(SharedString::from("Clear search")))
+                            .on_press(move |_: &()| {
+                                chrome::trigger_haptic(Haptic::Selection);
+                                raw_query.set(String::new());
+                                highlighted_idx.set(0);
+                            })
+                            .child(icon_tinted(Icon::Close, MUTED).w(px(16.)).h(px(16.)))
+                    },
+                )),
+        )
         .child(dynamic(move || {
-            let matched = results.get();
+            let matched = ordered_results.get();
+            let active_idx = highlighted_idx.get();
             if matched.is_empty() {
                 return chrome::empty_state(Icon::Search, Tone::Neutral, "No matches", "", None)
                     .into_element();
             }
             let mut sections = view().w_full().gap_5();
+            let mut flat_idx = 0usize;
             for cat in ["PROJECTS", "CARDS", "BOTS", "CHATS"] {
                 let group: Vec<QuickSearchEntry> = matched
                     .iter()
@@ -1154,12 +1385,16 @@ fn quick_search_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
                 let rows: Vec<AnyElement> = group
                     .into_iter()
                     .map(|entry| {
+                        let is_hi = flat_idx == active_idx;
+                        flat_idx += 1;
                         let target = entry.target.clone();
                         press_target()
                             .w_full()
                             .min_h(px(50.))
-                            .px_1()
+                            .px_2()
                             .py_2p5()
+                            .rounded(px(RADIUS_SM))
+                            .bg(if is_hi { SELECTED } else { CLEAR })
                             .flex_row()
                             .items_center()
                             .justify_between()
@@ -1202,33 +1437,7 @@ fn quick_search_sheet_body(ui: Ui, state: MobileState) -> impl IntoElement {
                                     ),
                             )
                             .child(chrome::disclosure_chevron())
-                            .on_press(move |_: &()| {
-                                chrome::trigger_haptic(Haptic::Selection);
-                                state.close_sheet();
-                                match &target {
-                                    QuickSearchTarget::Project(pid) => {
-                                        switch_project(ui, state, pid.clone());
-                                        state.select_tab(MobileTab::Board);
-                                    }
-                                    QuickSearchTarget::Card(cid) => {
-                                        state.navigate_deep_link(
-                                            ui,
-                                            DeepLinkTarget {
-                                                card_id: Some(cid.clone()),
-                                                ..Default::default()
-                                            },
-                                        );
-                                    }
-                                    QuickSearchTarget::Chat(tid) => {
-                                        state.open_tab_route(
-                                            MobileTab::Chats,
-                                            MobileRoute::Chat {
-                                                thread_id: tid.clone(),
-                                            },
-                                        );
-                                    }
-                                }
-                            })
+                            .on_press(move |_: &()| open_target(&target))
                             .into_element()
                     })
                     .collect();
@@ -1344,36 +1553,7 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
         }
         MobileSheet::ImagePreview(preview) => {
             let header = preview.display_name();
-            let uri = crate::image_preview::data_uri(&preview.mime_type, &preview.data_base64);
-            let dims = preview.resolved_dimensions();
-            let meta = match dims {
-                Some((w, h)) => format!("{w}×{h} · {}", preview.approx_size_label()),
-                None => format!("{} · {}", preview.mime_type, preview.approx_size_label()),
-            };
-            let (box_w, box_h) =
-                crate::image_preview::fit_image_box(dims, 340.0, 480.0, 320.0, 240.0);
-            let body = view()
-                .w_full()
-                .items_center()
-                .gap_3()
-                .py_2()
-                .child(
-                    view()
-                        .w_full()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(RADIUS))
-                        .overflow_hidden()
-                        .bg(INSET)
-                        .p_2()
-                        .child(
-                            image(uri)
-                                .w(px(box_w))
-                                .h(px(box_h))
-                                .object_fit(nsh_core::ResizeMode::Contain),
-                        ),
-                )
-                .child(chrome::mobile_footnote(meta));
+            let body = crate::image_preview::mobile_image_preview_body(ui, preview);
             (header, body.into_element())
         }
         MobileSheet::FilePreview(req) => {
@@ -1584,6 +1764,12 @@ fn render_pushed_route(ui: Ui, state: MobileState, route: MobileRoute) -> AnyEle
             swarm_id,
             title,
         } => orchestration::swarm_pushed_page(ui, state, thread_id, swarm_id, title).into_element(),
+        MobileRoute::SwarmDetail {
+            thread_id,
+            swarm_id,
+            detail,
+        } => orchestration::swarm_detail_pushed_page(ui, state, thread_id, swarm_id, detail)
+            .into_element(),
     }
 }
 
@@ -1780,9 +1966,12 @@ pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             .sheet
             .with(|s| matches!(s, Some(MobileSheet::AgentRun { .. })));
         let has_swarm_route = state.stack.with(|routes| {
-            routes
-                .iter()
-                .any(|r| matches!(r, MobileRoute::Swarm { .. }))
+            routes.iter().any(|r| {
+                matches!(
+                    r,
+                    MobileRoute::Swarm { .. } | MobileRoute::SwarmDetail { .. }
+                )
+            })
         });
         if !has_agent_sheet && !has_swarm_route && ui.chats.orchestration.is_open_untracked() {
             crate::chats::orchestration::close_inspector(ui);

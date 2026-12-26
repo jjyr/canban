@@ -767,7 +767,10 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 .child(when(
                     move || target.overlays.image_preview.with(Option::is_some),
                     move || {
-                        crate::image_preview::desktop_lightbox_dialog(target.overlays.image_preview)
+                        crate::image_preview::desktop_lightbox_dialog(
+                            ui,
+                            target.overlays.image_preview,
+                        )
                     },
                 ))
         }))

@@ -185,6 +185,158 @@ fn acp_runtime_popover_body(
     );
 
     let search_query = signal(String::new());
+    let highlighted_idx = signal(0usize);
+    #[derive(Clone, PartialEq)]
+    struct ModelChoice {
+        display: String,
+        model_id: Option<String>,
+        thread_id: String,
+        selected: bool,
+        keep_open: bool,
+    }
+    let filtered_choices: Memo<Vec<ModelChoice>> = computed(move || {
+        let Some(p) = picker.get() else {
+            return Vec::new();
+        };
+        let raw_rt = state::acp_runtimes_for_host(ui, &p.host_id);
+        let rt_state = if raw_rt.loaded {
+            raw_rt
+        } else {
+            AcpRuntimesState::fallback_preview()
+        };
+        let active_runtime = rt_state.runtime(&p.session.agent);
+        let supports_orch = active_runtime.is_some_and(|r| r.supports_orchestrator);
+        let models_list = active_runtime
+            .map(state::acp_model_options_for_runtime)
+            .unwrap_or_default();
+        let q = search_query.get().trim().to_ascii_lowercase();
+        let default_label = p.bot_default_label.clone();
+        let default_matches = q.is_empty()
+            || default_label.to_ascii_lowercase().contains(&q)
+            || "default".contains(&q);
+        let is_default_model = p.session.thread_model.is_none();
+        let current_explicit = p
+            .session
+            .thread_model
+            .as_deref()
+            .map(|raw| normalize_selected_model_id(raw, &models_list).to_owned())
+            .unwrap_or_default();
+
+        let mut choices = Vec::new();
+        if default_matches {
+            let eff_default_model = p
+                .session
+                .bot_model
+                .as_deref()
+                .or_else(|| active_runtime.and_then(AcpRuntimeEntry::effective_default_model));
+            let keep_open_for_default = (supports_orch
+                && eff_default_model.is_some_and(state::is_any_orchestrator_model_id))
+                || active_runtime.is_some_and(|rt| {
+                    !supported_efforts_for_acp_model(rt, eff_default_model).is_empty()
+                });
+            choices.push(ModelChoice {
+                display: default_label,
+                model_id: None,
+                thread_id: p.thread_id.clone(),
+                selected: is_default_model,
+                keep_open: keep_open_for_default,
+            });
+        }
+        for m in &models_list {
+            let display = if m.name.trim().is_empty() {
+                m.id.clone()
+            } else {
+                m.name.clone()
+            };
+            if !q.is_empty()
+                && !display.to_ascii_lowercase().contains(&q)
+                && !m.id.to_ascii_lowercase().contains(&q)
+            {
+                continue;
+            }
+            let is_sel = !is_default_model && current_explicit.eq_ignore_ascii_case(&m.id);
+            let keep_open = (supports_orch && state::is_any_orchestrator_model_id(&m.id))
+                || active_runtime
+                    .is_some_and(|rt| !supported_efforts_for_acp_model(rt, Some(&m.id)).is_empty());
+            choices.push(ModelChoice {
+                display,
+                model_id: Some(m.id.clone()),
+                thread_id: p.thread_id.clone(),
+                selected: is_sel,
+                keep_open,
+            });
+        }
+        choices
+    });
+    effect(move || {
+        let len = filtered_choices.with(Vec::len);
+        let _ = search_query.get();
+        let cur = highlighted_idx.get_untracked();
+        if len == 0 {
+            if cur != 0 {
+                highlighted_idx.set(0);
+            }
+        } else if cur >= len {
+            highlighted_idx.set(0);
+        }
+    });
+    let apply_choice = move |choice: &ModelChoice| {
+        if !choice.keep_open {
+            open.set(false);
+        }
+        if !choice.selected {
+            state::update_conversation(
+                ui,
+                choice.thread_id.clone(),
+                None,
+                None,
+                None,
+                Some(choice.model_id.clone()),
+            );
+        }
+    };
+    for (key, forward) in [("down", true), ("up", false)] {
+        on_key_with(
+            key,
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: nsh_core::keymap::OverFocused::Always,
+                repeat: true,
+                ..Default::default()
+            },
+            move |_| {
+                let len = filtered_choices.with_untracked(Vec::len);
+                if len == 0 {
+                    return;
+                }
+                let cur = highlighted_idx.get_untracked().min(len - 1);
+                let next = if forward {
+                    (cur + 1) % len
+                } else {
+                    (cur + len - 1) % len
+                };
+                highlighted_idx.set(next);
+            },
+        );
+    }
+    on_key_with(
+        "enter",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            over_focused: nsh_core::keymap::OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| {
+            let choices = filtered_choices.get_untracked();
+            if choices.is_empty() {
+                return;
+            }
+            let idx = highlighted_idx.get_untracked().min(choices.len() - 1);
+            if let Some(choice) = choices.get(idx) {
+                apply_choice(choice);
+            }
+        },
+    );
     let has_models = computed(move || {
         let Some(p) = picker.get() else {
             return false;
@@ -381,6 +533,7 @@ fn acp_runtime_popover_body(
             move || {
                 view().flex_shrink_0().px_2().pb_1().child(
                     nsh_base::input()
+                        .auto_focus(true)
                         .w_full()
                         .h(px(26.))
                         .px_2()
@@ -393,7 +546,10 @@ fn acp_runtime_popover_body(
                         .text_color(TEXT)
                         .placeholder("Filter models…")
                         .value(move || search_query.get())
-                        .on_change(move |v: &str| search_query.set(v.to_owned())),
+                        .on_change(move |v: &str| {
+                            search_query.set(v.to_owned());
+                            highlighted_idx.set(0);
+                        }),
                 )
             },
         ))
@@ -404,109 +560,30 @@ fn acp_runtime_popover_body(
             };
             let raw_rt = state::acp_runtimes_for_host(ui, &p.host_id);
             let is_loading = raw_rt.loading;
-            let rt_state = if raw_rt.loaded {
-                raw_rt
-            } else {
-                AcpRuntimesState::fallback_preview()
-            };
-            let active_runtime = rt_state.runtime(&p.session.agent);
-            let supports_orch = active_runtime.is_some_and(|r| r.supports_orchestrator);
-            let models_list = active_runtime
-                .map(state::acp_model_options_for_runtime)
-                .unwrap_or_default();
-
-            let q = search_query.get().trim().to_ascii_lowercase();
-            let default_label = p.bot_default_label.clone();
-            let default_matches = q.is_empty()
-                || default_label.to_ascii_lowercase().contains(&q)
-                || "default".contains(&q);
-            let is_default_model = p.session.thread_model.is_none();
-            let current_explicit = p
-                .session
-                .thread_model
-                .as_deref()
-                .map(|raw| normalize_selected_model_id(raw, &models_list).to_owned())
-                .unwrap_or_default();
+            let choices = filtered_choices.get();
+            let active_idx = highlighted_idx.get();
+            let q = search_query.get();
 
             let mut rows = view().w_full().px_1p5().pb_1p5().gap_0p5();
-            if default_matches {
-                let tid_def = p.thread_id.clone();
-                let eff_default_model =
-                    p.session.bot_model.as_deref().or_else(|| {
-                        active_runtime.and_then(AcpRuntimeEntry::effective_default_model)
-                    });
-                let keep_open_for_default = (supports_orch
-                    && eff_default_model.is_some_and(state::is_any_orchestrator_model_id))
-                    || active_runtime.is_some_and(|rt| {
-                        !supported_efforts_for_acp_model(rt, eff_default_model).is_empty()
-                    });
-                rows = rows.child(dropdown_option_row(
-                    default_label,
-                    is_default_model,
-                    move || {
-                        if !keep_open_for_default {
-                            open.set(false);
-                        }
-                        if !is_default_model {
-                            state::update_conversation(
-                                ui,
-                                tid_def.clone(),
-                                None,
-                                None,
-                                None,
-                                Some(None),
-                            );
-                        }
-                    },
+            for (idx, choice) in choices.iter().enumerate() {
+                let choice_cb = choice.clone();
+                let is_hi = idx == active_idx;
+                rows = rows.child(dropdown_option_row_highlighted(
+                    choice.display.clone(),
+                    choice.selected,
+                    is_hi,
+                    move || apply_choice(&choice_cb),
                 ));
             }
 
-            let mut matched = 0usize;
-            for m in &models_list {
-                let display = if m.name.trim().is_empty() {
-                    m.id.clone()
-                } else {
-                    m.name.clone()
-                };
-                if !q.is_empty()
-                    && !display.to_ascii_lowercase().contains(&q)
-                    && !m.id.to_ascii_lowercase().contains(&q)
-                {
-                    continue;
-                }
-                matched += 1;
-                let is_sel = !is_default_model && current_explicit.eq_ignore_ascii_case(&m.id);
-                let tid = p.thread_id.clone();
-                let mid = m.id.clone();
-                let keep_open = (supports_orch && state::is_any_orchestrator_model_id(&mid))
-                    || active_runtime.is_some_and(|rt| {
-                        !supported_efforts_for_acp_model(rt, Some(&mid)).is_empty()
-                    });
-                rows = rows.child(dropdown_option_row(display, is_sel, move || {
-                    if !keep_open {
-                        open.set(false);
-                    }
-                    if !is_sel {
-                        state::update_conversation(
-                            ui,
-                            tid.clone(),
-                            None,
-                            None,
-                            None,
-                            Some(Some(mid.clone())),
-                        );
-                    }
-                }));
-            }
-
-            if models_list.is_empty() && is_loading {
+            if choices.is_empty() && is_loading {
                 rows = rows.child(
                     view()
                         .px_2()
                         .py_1()
                         .child(muted("Loading models…").text_size(px(11.5))),
                 );
-            } else if matched == 0 && !q.is_empty() && !default_matches {
+            } else if choices.is_empty() && !q.trim().is_empty() {
                 rows = rows.child(
                     view()
                         .px_2()
@@ -700,13 +777,29 @@ fn dropdown_option_row(
     selected: bool,
     on_press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    dropdown_option_row_highlighted(title, selected, false, on_press)
+}
+
+fn dropdown_option_row_highlighted(
+    title: impl Into<SharedString>,
+    selected: bool,
+    highlighted: bool,
+    on_press: impl Fn() + 'static,
+) -> impl IntoElement {
     let title: SharedString = title.into();
+    let row_bg = if selected {
+        SELECTED
+    } else if highlighted {
+        INSET
+    } else {
+        CLEAR
+    };
     press_target()
         .w_full()
         .px_2()
         .py_1p5()
         .rounded(px(RADIUS_SM))
-        .bg(if selected { SELECTED } else { CLEAR })
+        .bg(row_bg)
         .hover(|s| s.bg(if selected { SELECTED } else { INSET }))
         .flex_row()
         .items_center()
@@ -1474,12 +1567,27 @@ pub(super) fn composer(ui: Ui) -> impl IntoElement {
                                     .child(when(
                                         move || composer_non_empty.get(),
                                         move || {
-                                            crate::components::composer::desktop_queue_button(
-                                                || false,
-                                                move |_| {
-                                                    state::enqueue_current(ui);
-                                                },
-                                            )
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .flex_shrink_0()
+                                                .child(
+                                                    crate::components::composer::desktop_steer_button(
+                                                        move || is_stopping,
+                                                        move |_| {
+                                                            state::steer_now(ui);
+                                                        },
+                                                    ),
+                                                )
+                                                .child(
+                                                    crate::components::composer::desktop_queue_button(
+                                                        || false,
+                                                        move |_| {
+                                                            state::enqueue_current(ui);
+                                                        },
+                                                    ),
+                                                )
                                         },
                                     ))
                                     .child(crate::components::composer::desktop_stop_button(

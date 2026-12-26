@@ -3,8 +3,8 @@
 
 use base64::Engine as _;
 #[cfg(not(target_arch = "wasm32"))]
-use canban_ui_kit::{Icon, chrome_button, label, muted, tokens::*};
-#[cfg(not(target_arch = "wasm32"))]
+use canban_ui_kit::{Icon, chrome_button, label, muted};
+use canban_ui_kit::{Variant, compact_action, press_target, tokens::*};
 use nsh_core::prelude::*;
 
 /// Maximum file size (10 MiB) loaded for workspace image file previews.
@@ -205,9 +205,220 @@ pub fn fit_image_box(
     (fitted_w.round(), fitted_h.round())
 }
 
+/// Computes zoomed image dimensions for lightbox toggle (`Fit` vs `100%` / `2×`).
+pub fn zoomed_image_box(natural: Option<(u32, u32)>, fitted: (f32, f32)) -> (f32, f32) {
+    if let Some((nw, nh)) = natural.filter(|&(w, h)| w > 0 && h > 0) {
+        let w = nw as f32;
+        let h = nh as f32;
+        if w > fitted.0 * 1.15 || h > fitted.1 * 1.15 {
+            return (w.min(4096.0).round(), h.min(4096.0).round());
+        }
+    }
+    (
+        (fitted.0 * 2.0).min(4096.0).round(),
+        (fitted.1 * 2.0).min(4096.0).round(),
+    )
+}
+
+/// Suggests a clean filename with extension for saving/downloading an image preview.
+pub fn download_filename(img: &ImagePreview) -> String {
+    let name = img.display_name();
+    if std::path::Path::new(&name).extension().is_some() {
+        return name;
+    }
+    let ext = match img.mime_type.trim().to_ascii_lowercase().as_str() {
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/webp" => "webp",
+        "image/gif" => "gif",
+        "image/bmp" => "bmp",
+        "image/svg+xml" => "svg",
+        "image/x-icon" => "ico",
+        _ => "png",
+    };
+    format!("{name}.{ext}")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn save_image_to_disk(
+    ui: crate::presenter::Ui,
+    filename: String,
+    data_base64: String,
+    status: Signal<String>,
+) {
+    ui.spawn(async move {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(data_base64.trim())
+            .or_else(|_| {
+                base64::engine::general_purpose::STANDARD_NO_PAD.decode(data_base64.trim())
+            });
+        let Ok(bytes) = decoded else {
+            let _ = status.try_set("Invalid image data".to_owned());
+            return;
+        };
+        let result = file_dialog()
+            .title("Save Image")
+            .button_label("Save")
+            .file_name(filename)
+            .save_file()
+            .await;
+        match result {
+            Ok(Some(path)) => match std::fs::write(&path, bytes) {
+                Ok(()) => {
+                    let _ = status.try_set("Saved".to_owned());
+                }
+                Err(err) => {
+                    let _ = status.try_set(format!("Save failed: {err}"));
+                }
+            },
+            Ok(None) => {}
+            Err(err) => {
+                let _ = status.try_set(format!("Save failed: {err}"));
+            }
+        }
+    });
+}
+
+/// Mobile viewport-responsive image viewer with zoom toggle and Copy / Download controls.
+pub fn mobile_image_preview_body(
+    ui: crate::presenter::Ui,
+    preview: ImagePreview,
+) -> impl IntoElement {
+    let uri = data_uri(&preview.mime_type, &preview.data_base64);
+    let dims = preview.resolved_dimensions();
+    let meta = match dims {
+        Some((w, h)) => format!("{w}×{h} · {}", preview.approx_size_label()),
+        None => format!("{} · {}", preview.mime_type, preview.approx_size_label()),
+    };
+    let zoomed = signal(false);
+    let feedback = signal(String::new());
+    let copy_uri = uri.clone();
+    #[cfg(not(target_arch = "wasm32"))]
+    let dl_name = download_filename(&preview);
+    #[cfg(not(target_arch = "wasm32"))]
+    let dl_b64 = preview.data_base64.clone();
+    #[cfg(target_arch = "wasm32")]
+    let dl_uri = uri.clone();
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .items_center()
+        .gap_3()
+        .py_2()
+        .child(dynamic(move || {
+            let (raw_vw, raw_vh) = ui.window_size.get();
+            let vw = if raw_vw > 100.0 { raw_vw } else { 375.0 };
+            let vh = if raw_vh > 100.0 { raw_vh } else { 667.0 };
+            // Sheet uses p_4 (32px) + image container p_2 (16px) = 48px horizontal padding.
+            let max_w = (vw - 48.0).clamp(220.0, 960.0);
+            let max_h = (vh * 0.56).clamp(200.0, 720.0);
+            let fitted = fit_image_box(dims, max_w, max_h, max_w, max_h * 0.75);
+            let is_zoomed = zoomed.get();
+            let (img_w, img_h) = if is_zoomed {
+                zoomed_image_box(dims, fitted)
+            } else {
+                fitted
+            };
+
+            let img_el = press_target()
+                .accessibility_label(Some(SharedString::from("Toggle zoom")))
+                .on_press(move |_: &()| zoomed.update(|z| *z = !*z))
+                .child(
+                    image(uri.clone())
+                        .w(px(img_w))
+                        .h(px(img_h))
+                        .object_fit(nsh_core::ResizeMode::Contain),
+                );
+
+            let stage = if is_zoomed {
+                scroll()
+                    .w_full()
+                    .max_h(px(max_h))
+                    .child(
+                        view()
+                            .min_w(px(img_w))
+                            .items_center()
+                            .justify_center()
+                            .child(img_el),
+                    )
+                    .into_element()
+            } else {
+                img_el.into_element()
+            };
+
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .items_center()
+                .justify_center()
+                .rounded(px(RADIUS))
+                .overflow_hidden()
+                .bg(INSET)
+                .p_2()
+                .child(stage)
+                .into_element()
+        }))
+        .child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(meta)
+                        .text_size(px(12.))
+                        .text_color(MUTED)
+                        .truncate()
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .flex_shrink_0()
+                        .child(dynamic(move || {
+                            let label_txt = if zoomed.get() { "Fit" } else { "100%" };
+                            compact_action(label_txt, Variant::Quiet, move |_| {
+                                zoomed.update(|z| *z = !*z);
+                            })
+                            .into_element()
+                        }))
+                        .child(compact_action("Copy", Variant::Quiet, move |_| {
+                            drop(set_clipboard_text(&copy_uri));
+                            feedback.set("Copied".to_owned());
+                        }))
+                        .child(compact_action("Download", Variant::Quiet, move |_| {
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                save_image_to_disk(ui, dl_name.clone(), dl_b64.clone(), feedback);
+                            }
+                            #[cfg(target_arch = "wasm32")]
+                            {
+                                drop(open_url(&dl_uri));
+                                feedback.set("Opened".to_owned());
+                            }
+                        })),
+                ),
+        )
+        .child(when(
+            move || !feedback.with(String::is_empty),
+            move || {
+                text(move || feedback.get())
+                    .text_size(px(11.5))
+                    .text_color(ACCENT)
+            },
+        ))
+}
+
 /// Desktop full-screen lightbox dialog for previewing chat or workspace images.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn desktop_lightbox_dialog(preview_sig: Signal<Option<ImagePreview>>) -> impl IntoElement {
+pub fn desktop_lightbox_dialog(
+    ui: crate::presenter::Ui,
+    preview_sig: Signal<Option<ImagePreview>>,
+) -> impl IntoElement {
     let close = move || {
         let _ = preview_sig.try_set(None);
     };
@@ -221,7 +432,11 @@ pub fn desktop_lightbox_dialog(preview_sig: Signal<Option<ImagePreview>>) -> imp
         Some((w, h)) => format!("{w}×{h} · {}", img.approx_size_label()),
         None => img.approx_size_label(),
     };
-    let (box_w, box_h) = fit_image_box(dims, 860.0, 620.0, 640.0, 440.0);
+    let zoomed = signal(false);
+    let feedback = signal(String::new());
+    let copy_uri = uri.clone();
+    let dl_name = download_filename(&img);
+    let dl_b64 = img.data_base64.clone();
 
     nsh_base::dialog()
         .animation(canban_ui_kit::motion::modal)
@@ -278,24 +493,103 @@ pub fn desktop_lightbox_dialog(preview_sig: Signal<Option<ImagePreview>>) -> imp
                                                 .text_size(px(13.))
                                                 .truncate(),
                                         )
-                                        .child(muted(meta).text_size(px(11.5)).flex_shrink_0()),
+                                        .child(muted(meta).text_size(px(11.5)).flex_shrink_0())
+                                        .child(when(
+                                            move || !feedback.with(String::is_empty),
+                                            move || {
+                                                text(move || feedback.get())
+                                                    .text_size(px(11.5))
+                                                    .text_color(ACCENT)
+                                                    .flex_shrink_0()
+                                            },
+                                        )),
                                 )
-                                .child(chrome_button(Icon::Close, "Close", move |_| close())),
-                        )
-                        .child(
-                            view()
-                                .p_4()
-                                .items_center()
-                                .justify_center()
-                                .bg(BACKGROUND)
                                 .child(
-                                    image(uri)
-                                        .w(px(box_w))
-                                        .h(px(box_h))
+                                    view()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_shrink_0()
+                                        .child(dynamic(move || {
+                                            let is_z = zoomed.get();
+                                            compact_action(
+                                                if is_z { "Fit" } else { "100%" },
+                                                Variant::Quiet,
+                                                move |_| zoomed.update(|z| *z = !*z),
+                                            )
+                                            .into_element()
+                                        }))
+                                        .child(chrome_button(Icon::Copy, "Copy", move |_| {
+                                            drop(set_clipboard_text(&copy_uri));
+                                            feedback.set("Copied".to_owned());
+                                        }))
+                                        .child(compact_action(
+                                            "Download",
+                                            Variant::Quiet,
+                                            move |_| {
+                                                save_image_to_disk(
+                                                    ui,
+                                                    dl_name.clone(),
+                                                    dl_b64.clone(),
+                                                    feedback,
+                                                );
+                                            },
+                                        ))
+                                        .child(chrome_button(Icon::Close, "Close", move |_| {
+                                            close()
+                                        })),
+                                ),
+                        )
+                        .child(dynamic(move || {
+                            let (raw_vw, raw_vh) = ui.window_size.get();
+                            let vw = if raw_vw > 100.0 { raw_vw } else { 1280.0 };
+                            let vh = if raw_vh > 100.0 { raw_vh } else { 800.0 };
+                            let max_w = (vw * 0.88 - 32.0).max(240.0);
+                            let max_h = (vh * 0.80 - 74.0).max(200.0);
+                            let fitted =
+                                fit_image_box(dims, max_w, max_h, max_w * 0.65, max_h * 0.65);
+                            let is_zoomed = zoomed.get();
+                            let (img_w, img_h) = if is_zoomed {
+                                zoomed_image_box(dims, fitted)
+                            } else {
+                                fitted
+                            };
+
+                            let img_btn = press_target()
+                                .accessibility_label("Toggle zoom")
+                                .on_press(move |_: &()| zoomed.update(|z| *z = !*z))
+                                .child(
+                                    image(uri.clone())
+                                        .w(px(img_w))
+                                        .h(px(img_h))
                                         .object_fit(nsh_core::ResizeMode::Contain)
                                         .rounded(px(RADIUS_SM)),
-                                ),
-                        ),
+                                );
+
+                            if is_zoomed {
+                                scroll()
+                                    .w(px(max_w.min(img_w + 32.0)))
+                                    .h(px(max_h.min(img_h + 32.0)))
+                                    .bg(BACKGROUND)
+                                    .child(
+                                        view()
+                                            .p_4()
+                                            .min_w(px(img_w))
+                                            .items_center()
+                                            .justify_center()
+                                            .child(img_btn),
+                                    )
+                                    .into_element()
+                            } else {
+                                view()
+                                    .p_4()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(BACKGROUND)
+                                    .child(img_btn)
+                                    .into_element()
+                            }
+                        })),
                 ),
         )
         .into_element()

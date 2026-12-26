@@ -310,11 +310,12 @@ impl MobileComposerDock {
         let send_or_queue = self.make_send_or_queue();
         let steer_now = self.make_steer_now();
         [
-            self.render_queue_bar(steer_now, composer_input_ref),
+            self.render_queue_bar(steer_now.clone(), composer_input_ref),
             self.render_attachment_strip(),
             self.render_trigger_picker(composer_focused),
             self.render_composer_bar(
                 send_or_queue,
+                steer_now,
                 composer_focused,
                 composer_input_ref,
                 composer_placeholder,
@@ -932,6 +933,7 @@ impl MobileComposerDock {
     fn render_composer_bar(
         &self,
         send_or_queue: Rc<dyn Fn()>,
+        steer_now: Rc<dyn Fn()>,
         composer_focused: Signal<bool>,
         composer_input_ref: ElementRef,
         composer_placeholder: Memo<String>,
@@ -946,6 +948,7 @@ impl MobileComposerDock {
         let quick_model_picker_open = self.quick_model_picker_open;
         ({
             let send_submit = send_or_queue.clone();
+            let steer_submit = steer_now.clone();
             let tid_for_stop = thread_id.clone();
             let composer_mode = computed(move || {
                 let m = model.get();
@@ -1044,6 +1047,7 @@ impl MobileComposerDock {
                             pick_mobile_images(ui, attached_images);
                         })
                 });
+                let steer_btn = steer_submit.clone();
                 let trailing_action = dynamic(move || {
                     let send_cb = send_btn.clone();
                     let tid_stop = tid_cancel.clone();
@@ -1113,6 +1117,38 @@ impl MobileComposerDock {
                                 }
                             })
                     };
+                    let make_steer_btn = move |steer_fn: Rc<dyn Fn()>| {
+                        press_target()
+                            .app_class(format!("{} canban-keep-focus", motion::CONTROL_TRANSITION))
+                            .w(px(44.))
+                            .h(px(44.))
+                            .min_w(px(44.))
+                            .min_h(px(44.))
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_center()
+                            .active(|s| s.opacity(0.82).scale(0.96))
+                            .accessibility_label(Some(SharedString::from("Steer")))
+                            .child(
+                                view()
+                                    .w(px(36.))
+                                    .h(px(36.))
+                                    .rounded_full()
+                                    .bg(SELECTED)
+                                    .items_center()
+                                    .justify_center()
+                                    .pointer_events(PointerEvents::None)
+                                    .child(icon_tinted(Icon::Zap, ACCENT).w(px(16.)).h(px(16.))),
+                            )
+                            .on_press(move |_: &()| {
+                                trigger_haptic(Haptic::Selection);
+                                let keep_focus = composer_focused.get_untracked();
+                                steer_fn();
+                                if keep_focus {
+                                    composer_input_ref.focus();
+                                }
+                            })
+                    };
                     let has_draft = move || {
                         !draft.with(|d| d.trim().is_empty()) || !attached_images.with(Vec::is_empty)
                     };
@@ -1123,6 +1159,7 @@ impl MobileComposerDock {
                         return compact_stop(true, Rc::new(|| {})).into_element();
                     }
                     if is_streaming.get() {
+                        let steer_btn_cb = steer_btn.clone();
                         return view()
                             .flex_row()
                             .items_center()
@@ -1130,7 +1167,14 @@ impl MobileComposerDock {
                             .flex_shrink_0()
                             .child(when(has_draft, move || {
                                 let send_q = send_cb.clone();
-                                make_queue_btn(send_q)
+                                let steer_s = steer_btn_cb.clone();
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .flex_shrink_0()
+                                    .child(make_steer_btn(steer_s))
+                                    .child(make_queue_btn(send_q))
                             }))
                             .child(compact_stop(
                                 false,

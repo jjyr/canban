@@ -6,9 +6,7 @@
 
 use super::{MobileSheet, MobileState, chrome::mobile_footnote};
 use crate::{
-    image_preview::{
-        ImagePreview, MAX_PREVIEW_IMAGE_BYTES, data_uri, fit_image_box, image_mime_for_path,
-    },
+    image_preview::{ImagePreview, MAX_PREVIEW_IMAGE_BYTES, image_mime_for_path},
     links::{ChatLinkTarget, parse_chat_link},
     presenter::Ui,
 };
@@ -438,36 +436,7 @@ pub(crate) fn file_preview_sheet_body(ui: Ui, req: MobileFilePreview) -> View {
                 )
                 .into_element(),
             FilePreviewLoadState::Image(preview) => {
-                let uri = data_uri(&preview.mime_type, &preview.data_base64);
-                let dims = preview.resolved_dimensions();
-                let meta = match dims {
-                    Some((w, h)) => format!("{w}×{h} · {}", preview.approx_size_label()),
-                    None => format!("{} · {}", preview.mime_type, preview.approx_size_label()),
-                };
-                let (box_w, box_h) = fit_image_box(dims, 340.0, 480.0, 320.0, 240.0);
-                view()
-                    .w_full()
-                    .items_center()
-                    .gap_3()
-                    .py_2()
-                    .child(
-                        view()
-                            .w_full()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(RADIUS))
-                            .overflow_hidden()
-                            .bg(INSET)
-                            .p_2()
-                            .child(
-                                image(uri)
-                                    .w(px(box_w))
-                                    .h(px(box_h))
-                                    .object_fit(nsh_core::ResizeMode::Contain),
-                            ),
-                    )
-                    .child(mobile_footnote(meta))
-                    .into_element()
+                crate::image_preview::mobile_image_preview_body(ui, preview).into_element()
             }
             FilePreviewLoadState::Text {
                 resolved_path,

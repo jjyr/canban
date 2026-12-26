@@ -91,7 +91,17 @@ pub fn filter_commands<'a>(
     }
     let needle = query.trim().to_ascii_lowercase();
     if needle.is_empty() {
-        return commands.iter().take(limit).collect();
+        let mut ordered: Vec<(bool, usize, &'a BotCommandInfo)> = commands
+            .iter()
+            .enumerate()
+            .map(|(idx, cmd)| (cmd.scope.as_deref() != Some("project"), idx, cmd))
+            .collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        return ordered
+            .into_iter()
+            .take(limit)
+            .map(|(_, _, cmd)| cmd)
+            .collect();
     }
 
     let mut ranked: Vec<(u8, bool, String, usize, &'a BotCommandInfo)> = commands

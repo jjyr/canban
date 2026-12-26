@@ -379,6 +379,36 @@ pub fn desktop_send_button(
         )
 }
 
+/// Desktop `28×28` circular tinted Steer (`Icon::Zap`) icon button shown while streaming.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn desktop_steer_button(
+    disabled: impl Fn() -> bool + 'static,
+    on_press: impl Fn(&()) + 'static,
+) -> View {
+    let tip = steer_tooltip();
+    let a11y = tip.clone();
+    view()
+        .flex_shrink_0()
+        .tooltip(hint_tooltip(tip).placement(Placement::Top))
+        .child(
+            press_target()
+                .app_class(motion::CONTROL_TRANSITION)
+                .w(px(28.))
+                .h(px(28.))
+                .rounded_full()
+                .items_center()
+                .justify_center()
+                .bg(SELECTED)
+                .hover(|s| s.opacity(0.9))
+                .active(|s| s.opacity(0.6))
+                .disabled_style(|s| s.opacity(0.4))
+                .accessibility_label(a11y)
+                .disabled(disabled)
+                .on_press(on_press)
+                .child(icon_tinted(Icon::Zap, ACCENT).w(px(14.)).h(px(14.))),
+        )
+}
+
 /// Desktop `28×28` circular secondary outlined Queue (`Icon::ArrowUp`) icon button shown while streaming.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn desktop_queue_button(

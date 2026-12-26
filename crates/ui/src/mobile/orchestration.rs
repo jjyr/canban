@@ -892,6 +892,7 @@ pub fn swarm_pushed_page(
     }
 
     let tid_body = thread_id;
+    let sid_body = swarm_id;
     page.child(
         view()
             .size_full()
@@ -899,53 +900,313 @@ pub fn swarm_pushed_page(
             .min_h(px(0.))
             .flex_col()
             .bg(BACKGROUND)
-            .child(dynamic(move || match orch.tab.get() {
-                InspectorTab::Roster => render_mobile_swarm_overview(ui, &tid_body).into_element(),
-                InspectorTab::Board => render_mobile_swarm_board(ui).into_element(),
-                InspectorTab::Transcript => {
-                    render_mobile_worker_detail(ui, state, &tid_body).into_element()
-                }
-            })),
+            .child(render_mobile_swarm_overview(
+                ui, state, &tid_body, &sid_body,
+            )),
     )
 }
 
-fn render_mobile_overview_back_button(
+/// Pushed Level 3 `nav_page()` for Swarm Worker Detail or Board Detail.
+///
+/// Separate from `swarm_pushed_page` (Level 2 Overview) so the navigation bar displays a single
+/// `< Overview` back button and left-edge swipe-back returns cleanly to Level 2 instead of
+/// exiting the entire Swarm.
+pub fn swarm_detail_pushed_page(
     ui: Ui,
-    on_before_back: Option<Signal<bool>>,
+    state: MobileState,
+    thread_id: String,
+    swarm_id: String,
+    detail: super::MobileSwarmDetail,
 ) -> impl IntoElement {
-    press_target()
-        .min_h(px(44.))
-        .px_2()
-        .rounded(px(RADIUS))
-        .flex_row()
-        .items_center()
-        .gap_0p5()
-        .flex_shrink_0()
-        .active(|s| s.opacity(0.72))
-        .on_press(move |_: &()| {
-            trigger_haptic(Haptic::Selection);
-            if let Some(flag) = on_before_back {
-                flag.set(false);
+    let orch = ui.chats.orchestration;
+    match detail {
+        super::MobileSwarmDetail::Worker { run_id } => {
+            let switcher_open = signal(false);
+            let header_state: Memo<WorkerHeaderState> = computed(move || {
+                let (selected_id, run_info) = orch.transcript_data.with(|td| {
+                    (
+                        td.selected_run_id.clone(),
+                        td.run
+                            .as_ref()
+                            .map(|r| (classify_agent_run_enum(r.status), run_display_label(r))),
+                    )
+                });
+                orch.swarm_data.with(|sw| {
+                    let total = sw.roster.len();
+                    let index = sw
+                        .roster
+                        .iter()
+                        .position(|w| w.id == selected_id)
+                        .map(|i| i + 1)
+                        .unwrap_or(0);
+                    let current = run_info.or_else(|| {
+                        sw.roster
+                            .iter()
+                            .find(|w| w.id == selected_id)
+                            .map(|w| (classify_agent_run_enum(w.status), run_display_label(w)))
+                    });
+                    WorkerHeaderState {
+                        current,
+                        index,
+                        total,
+                    }
+                })
+            });
+
+            // Ensure transcript is selected for this worker if not already active.
+            let needs_select = orch
+                .transcript_data
+                .with_untracked(|td| td.selected_run_id != run_id);
+            if needs_select && !run_id.is_empty() {
+                select_transcript_worker(ui, run_id);
             }
-            select_inspector_tab(ui, InspectorTab::Roster);
-        })
-        .child(
-            icon_tinted(Icon::Back, ACCENT)
-                .w(px(14.))
-                .h(px(14.))
-                .flex_shrink_0(),
-        )
-        .child(
-            text("Overview")
-                .text_size(px(13.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(ACCENT),
-        )
+
+            let page_key = format!("mobile-swarm-worker:{swarm_id}");
+            let ios_title = header_state
+                .get_untracked()
+                .current
+                .map(|(_, name)| name)
+                .unwrap_or_else(|| "Worker".to_owned());
+
+            let mut page = nav_page()
+                .key(page_key)
+                .title(ios_title)
+                .header_large_title(false)
+                .header_shadow_visible(false)
+                .header_style_with(|s| s.text_color(TEXT).tint_color(ACCENT))
+                .hides_bottom_bar_when_pushed(true)
+                .on_dismiss(move |_: &()| {
+                    switcher_open.set(false);
+                    select_inspector_tab(ui, InspectorTab::Roster);
+                    state.pop();
+                });
+
+            let switcher_trigger = dynamic(move || {
+                let state_snap = header_state.get();
+                if state_snap.total <= 1 {
+                    return view().w(px(1.)).flex_shrink_0().into_element();
+                }
+                let open = switcher_open.get();
+                let count_label = if state_snap.index > 0 {
+                    format!("{}/{}", state_snap.index, state_snap.total)
+                } else {
+                    format!("{}", state_snap.total)
+                };
+                press_target()
+                    .min_h(px(44.))
+                    .px_2()
+                    .rounded(px(RADIUS))
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .active(|s| s.opacity(0.72))
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        switcher_open.update(|v| *v = !*v);
+                    })
+                    .child(
+                        text(count_label)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if open { ACCENT } else { MUTED })
+                            .tabular_nums(),
+                    )
+                    .child(
+                        text(if open { "▴" } else { "▾" })
+                            .text_size(px(11.))
+                            .text_color(if open { ACCENT } else { MUTED }),
+                    )
+                    .into_element()
+            });
+
+            if is_ios() {
+                page = page.header_right_items(move || {
+                    ios_header_reconnect_item(ui, state, None)
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                });
+            } else {
+                let title_el = view()
+                    .flex_row()
+                    .items_center()
+                    .justify_center()
+                    .gap_1p5()
+                    .min_w(px(0.))
+                    .child(dynamic(move || match header_state.get().current {
+                        Some((st, name)) => view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w(px(0.))
+                            .child(mobile_status_indicator(st))
+                            .child(
+                                text(name)
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(TEXT)
+                                    .truncate()
+                                    .min_w(px(0.)),
+                            )
+                            .into_element(),
+                        None => text("Worker")
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT)
+                            .into_element(),
+                    }));
+                page = page.header(mobile_pushed_header(
+                    ui,
+                    state,
+                    None,
+                    move || SharedString::from(state.back_label()),
+                    move || {
+                        switcher_open.set(false);
+                        select_inspector_tab(ui, InspectorTab::Roster);
+                        state.pop();
+                    },
+                    title_el,
+                    Some(switcher_trigger.into_element()),
+                ));
+            }
+
+            let body = render_mobile_worker_detail_body(
+                ui,
+                state,
+                &thread_id,
+                header_state,
+                switcher_open,
+            );
+            page.child(
+                view()
+                    .size_full()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .flex_col()
+                    .bg(BACKGROUND)
+                    .child(body),
+            )
+            .into_element()
+        }
+        super::MobileSwarmDetail::Board => {
+            let filter_open = signal(false);
+            let filter_header: Memo<(bool, Option<String>)> = computed(move || {
+                let has_roster = orch.swarm_data.with(|sw| !sw.roster.is_empty());
+                let active_filter = orch.board_worker_filter.get();
+                (has_roster, active_filter)
+            });
+
+            if orch.tab.get_untracked() != InspectorTab::Board {
+                select_inspector_tab(ui, InspectorTab::Board);
+            }
+
+            let page_key = format!("mobile-swarm-board:{swarm_id}");
+            let mut page = nav_page()
+                .key(page_key)
+                .title("Board")
+                .header_large_title(false)
+                .header_shadow_visible(false)
+                .header_style_with(|s| s.text_color(TEXT).tint_color(ACCENT))
+                .hides_bottom_bar_when_pushed(true)
+                .on_dismiss(move |_: &()| {
+                    filter_open.set(false);
+                    select_inspector_tab(ui, InspectorTab::Roster);
+                    state.pop();
+                });
+
+            let filter_trigger = dynamic(move || {
+                let (has_roster, active_filter) = filter_header.get();
+                if !has_roster && active_filter.is_none() {
+                    return view().w(px(1.)).flex_shrink_0().into_element();
+                }
+                let open = filter_open.get();
+                let is_filtered = active_filter.is_some();
+                let filter_label = match active_filter {
+                    Some(ref handle) => format!("@{handle}"),
+                    None => "All".to_owned(),
+                };
+                press_target()
+                    .min_h(px(44.))
+                    .max_w(px(124.))
+                    .px_2()
+                    .rounded(px(RADIUS))
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .active(|s| s.opacity(0.72))
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        filter_open.update(|v| *v = !*v);
+                    })
+                    .child(
+                        text(filter_label)
+                            .text_size(px(12.5))
+                            .font_weight(if is_filtered {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if is_filtered || open { ACCENT } else { MUTED })
+                            .truncate()
+                            .min_w(px(0.)),
+                    )
+                    .child(
+                        text(if open { "▴" } else { "▾" })
+                            .text_size(px(11.))
+                            .text_color(if is_filtered || open { ACCENT } else { MUTED })
+                            .flex_shrink_0(),
+                    )
+                    .into_element()
+            });
+
+            if is_ios() {
+                page = page.header_right_items(move || {
+                    ios_header_reconnect_item(ui, state, None)
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                });
+            } else {
+                page = page.header(mobile_pushed_header(
+                    ui,
+                    state,
+                    None,
+                    move || SharedString::from(state.back_label()),
+                    move || {
+                        filter_open.set(false);
+                        select_inspector_tab(ui, InspectorTab::Roster);
+                        state.pop();
+                    },
+                    mobile_title("Board").truncate().min_w(px(0.)),
+                    Some(filter_trigger.into_element()),
+                ));
+            }
+
+            let body = render_mobile_swarm_board_body(ui, filter_header, filter_open);
+            page.child(
+                view()
+                    .size_full()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .flex_col()
+                    .bg(BACKGROUND)
+                    .child(body),
+            )
+            .into_element()
+        }
+    }
 }
 
-fn render_mobile_swarm_overview(ui: Ui, thread_id: &str) -> impl IntoElement {
+fn render_mobile_swarm_overview(
+    ui: Ui,
+    state: MobileState,
+    thread_id: &str,
+    swarm_id: &str,
+) -> impl IntoElement {
     let orch = ui.chats.orchestration;
     let tid = thread_id.to_owned();
+    let tid_nav = thread_id.to_owned();
+    let sid_nav = swarm_id.to_owned();
     let plan_expanded = signal(false);
 
     let thread_actions: Memo<Vec<PendingAction>> = computed(move || {
@@ -1245,6 +1506,8 @@ fn render_mobile_swarm_overview(ui: Ui, thread_id: &str) -> impl IntoElement {
             }
 
             // 3. Board Top Entry (MUST be ABOVE Workers; no eager `swarm.board.list` fetch).
+            let tid_board = tid_nav.clone();
+            let sid_board = sid_nav.clone();
             col = col.child(
                 press_target()
                     .app_class(canban_ui_kit::motion::COLOR_TRANSITION)
@@ -1260,6 +1523,11 @@ fn render_mobile_swarm_overview(ui: Ui, thread_id: &str) -> impl IntoElement {
                     .on_press(move |_: &()| {
                         trigger_haptic(Haptic::Selection);
                         select_inspector_tab(ui, InspectorTab::Board);
+                        state.push_swarm_detail(
+                            tid_board.clone(),
+                            sid_board.clone(),
+                            super::MobileSwarmDetail::Board,
+                        );
                     })
                     .child(dynamic(move || {
                         let BoardEntrySummary {
@@ -1338,6 +1606,8 @@ fn render_mobile_swarm_overview(ui: Ui, thread_id: &str) -> impl IntoElement {
                 let st = classify_agent_run_enum(worker.status);
                 let rail_color = agent_run_rail_color(st);
                 let wid = worker.id.clone();
+                let tid_w = tid_nav.clone();
+                let sid_w = sid_nav.clone();
                 let (summary_text, summary_color) = worker_overview_summary(worker, st);
 
                 col = col.child(
@@ -1354,6 +1624,13 @@ fn render_mobile_swarm_overview(ui: Ui, thread_id: &str) -> impl IntoElement {
                         .on_press(move |_: &()| {
                             trigger_haptic(Haptic::Selection);
                             select_transcript_worker(ui, wid.clone());
+                            state.push_swarm_detail(
+                                tid_w.clone(),
+                                sid_w.clone(),
+                                super::MobileSwarmDetail::Worker {
+                                    run_id: wid.clone(),
+                                },
+                            );
                         })
                         .child(
                             view()
@@ -1405,127 +1682,69 @@ fn render_mobile_swarm_overview(ui: Ui, thread_id: &str) -> impl IntoElement {
 }
 
 // ---------------------------------------------------------------------------
-// Level 2A: Worker Detail (`InspectorTab::Transcript` inside `swarm_pushed_page`)
+// Level 3A: Worker Detail (`MobileRoute::SwarmDetail::Worker`)
 // ---------------------------------------------------------------------------
 
-fn render_mobile_worker_detail(ui: Ui, state: MobileState, thread_id: &str) -> impl IntoElement {
+fn render_mobile_worker_detail_body(
+    ui: Ui,
+    state: MobileState,
+    thread_id: &str,
+    header_state: Memo<WorkerHeaderState>,
+    switcher_open: Signal<bool>,
+) -> impl IntoElement {
     let orch = ui.chats.orchestration;
-    let switcher_open = signal(false);
 
-    let header_state: Memo<WorkerHeaderState> = computed(move || {
-        let (selected_id, run_info) = orch.transcript_data.with(|td| {
-            (
-                td.selected_run_id.clone(),
-                td.run
-                    .as_ref()
-                    .map(|r| (classify_agent_run_enum(r.status), run_display_label(r))),
-            )
-        });
-        orch.swarm_data.with(|sw| {
-            let total = sw.roster.len();
-            let index = sw
-                .roster
-                .iter()
-                .position(|w| w.id == selected_id)
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            let current = run_info.or_else(|| {
-                sw.roster
-                    .iter()
-                    .find(|w| w.id == selected_id)
-                    .map(|w| (classify_agent_run_enum(w.status), run_display_label(w)))
-            });
-            WorkerHeaderState {
-                current,
-                index,
-                total,
-            }
-        })
-    });
-
-    let sub_nav = view()
-        .w_full()
-        .min_w(px(0.))
-        .min_h(px(44.))
-        .px_2()
-        .border_b_1()
-        .border_color(BORDER)
-        .bg(BACKGROUND)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_1p5()
-        .flex_shrink_0()
-        .child(render_mobile_overview_back_button(ui, Some(switcher_open)))
-        .child(
-            view()
-                .flex_1()
-                .min_w(px(0.))
-                .flex_row()
-                .items_center()
-                .justify_center()
-                .gap_1p5()
-                .child(dynamic(move || match header_state.get().current {
-                    Some((st, name)) => view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .min_w(px(0.))
-                        .child(mobile_status_indicator(st))
-                        .child(
-                            text(name)
-                                .text_size(px(14.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(TEXT)
-                                .truncate()
-                                .min_w(px(0.)),
-                        )
-                        .into_element(),
-                    None => text("Worker")
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(TEXT)
-                        .into_element(),
-                })),
-        )
-        .child(dynamic(move || {
+    // On iOS, native nav bar owns `< Overview` + title; render a slim switcher strip only when
+    // multiple workers exist so the user can switch workers without a duplicate back button.
+    let ios_switcher_bar = when(
+        move || is_ios() && header_state.get().total > 1,
+        move || {
             let state_snap = header_state.get();
-            if state_snap.total <= 1 {
-                return view().w(px(44.)).flex_shrink_0().into_element();
-            }
             let open = switcher_open.get();
             let count_label = if state_snap.index > 0 {
-                format!("{}/{}", state_snap.index, state_snap.total)
+                format!("Worker {}/{}", state_snap.index, state_snap.total)
             } else {
-                format!("{}", state_snap.total)
+                format!("{} workers", state_snap.total)
             };
-            press_target()
-                .min_h(px(44.))
-                .px_2()
-                .rounded(px(RADIUS))
+            view()
+                .w_full()
+                .min_h(px(40.))
+                .px_4()
+                .border_b_1()
+                .border_color(BORDER)
+                .bg(BACKGROUND)
                 .flex_row()
                 .items_center()
-                .gap_1()
+                .justify_end()
                 .flex_shrink_0()
-                .active(|s| s.opacity(0.72))
-                .on_press(move |_: &()| {
-                    trigger_haptic(Haptic::Selection);
-                    switcher_open.update(|v| *v = !*v);
-                })
                 .child(
-                    text(count_label)
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(if open { ACCENT } else { MUTED })
-                        .tabular_nums(),
+                    press_target()
+                        .min_h(px(40.))
+                        .px_2()
+                        .rounded(px(RADIUS))
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .active(|s| s.opacity(0.72))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            switcher_open.update(|v| *v = !*v);
+                        })
+                        .child(
+                            text(count_label)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if open { ACCENT } else { MUTED })
+                                .tabular_nums(),
+                        )
+                        .child(
+                            text(if open { "▴" } else { "▾" })
+                                .text_size(px(11.))
+                                .text_color(if open { ACCENT } else { MUTED }),
+                        ),
                 )
-                .child(
-                    text(if open { "▴" } else { "▾" })
-                        .text_size(px(11.))
-                        .text_color(if open { ACCENT } else { MUTED }),
-                )
-                .into_element()
-        }));
+        },
+    );
 
     let switcher_drawer = when(
         move || switcher_open.get(),
@@ -1610,93 +1829,86 @@ fn render_mobile_worker_detail(ui: Ui, state: MobileState, thread_id: &str) -> i
         .min_w(px(0.))
         .flex_col()
         .bg(BACKGROUND)
-        .child(sub_nav)
+        .child(ios_switcher_bar)
         .child(switcher_drawer)
         .child(render_mobile_transcript_view(ui, state, thread_id, true))
 }
 
 // ---------------------------------------------------------------------------
-// Level 2B: Board Detail (`InspectorTab::Board` inside `swarm_pushed_page`)
+// Level 3B: Board Detail (`MobileRoute::SwarmDetail::Board`)
 // ---------------------------------------------------------------------------
 
-fn render_mobile_swarm_board(ui: Ui) -> impl IntoElement {
+fn render_mobile_swarm_board_body(
+    ui: Ui,
+    filter_header: Memo<(bool, Option<String>)>,
+    filter_open: Signal<bool>,
+) -> impl IntoElement {
     let orch = ui.chats.orchestration;
-    let filter_open = signal(false);
 
-    let filter_header: Memo<(bool, Option<String>)> = computed(move || {
-        let has_roster = orch.swarm_data.with(|sw| !sw.roster.is_empty());
-        let active_filter = orch.board_worker_filter.get();
-        (has_roster, active_filter)
-    });
-
-    let sub_nav = view()
-        .w_full()
-        .min_w(px(0.))
-        .min_h(px(44.))
-        .px_2()
-        .border_b_1()
-        .border_color(BORDER)
-        .bg(BACKGROUND)
-        .flex_row()
-        .items_center()
-        .justify_between()
-        .gap_1p5()
-        .flex_shrink_0()
-        .child(render_mobile_overview_back_button(ui, Some(filter_open)))
-        .child(
-            text("Board")
-                .text_size(px(14.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(TEXT)
-                .flex_1()
-                .min_w(px(0.))
-                .text_center(),
-        )
-        .child(dynamic(move || {
-            let (has_roster, active_filter) = filter_header.get();
-            if !has_roster && active_filter.is_none() {
-                return view().w(px(44.)).flex_shrink_0().into_element();
+    // On iOS, native nav bar owns `< Overview` + "Board"; render a slim filter strip only when
+    // roster/filter is present without duplicating any back button.
+    let ios_filter_bar = when(
+        move || {
+            if !is_ios() {
+                return false;
             }
+            let (has_roster, active_filter) = filter_header.get();
+            has_roster || active_filter.is_some()
+        },
+        move || {
+            let (_, active_filter) = filter_header.get();
             let open = filter_open.get();
             let is_filtered = active_filter.is_some();
             let filter_label = match active_filter {
                 Some(ref handle) => format!("@{handle}"),
                 None => "All".to_owned(),
             };
-            press_target()
-                .min_h(px(44.))
-                .max_w(px(124.))
-                .px_2()
-                .rounded(px(RADIUS))
+            view()
+                .w_full()
+                .min_h(px(40.))
+                .px_4()
+                .border_b_1()
+                .border_color(BORDER)
+                .bg(BACKGROUND)
                 .flex_row()
                 .items_center()
-                .gap_1()
+                .justify_end()
                 .flex_shrink_0()
-                .active(|s| s.opacity(0.72))
-                .on_press(move |_: &()| {
-                    trigger_haptic(Haptic::Selection);
-                    filter_open.update(|v| *v = !*v);
-                })
                 .child(
-                    text(filter_label)
-                        .text_size(px(12.5))
-                        .font_weight(if is_filtered {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
+                    press_target()
+                        .min_h(px(40.))
+                        .max_w(px(140.))
+                        .px_2()
+                        .rounded(px(RADIUS))
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .active(|s| s.opacity(0.72))
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            filter_open.update(|v| *v = !*v);
                         })
-                        .text_color(if is_filtered || open { ACCENT } else { MUTED })
-                        .truncate()
-                        .min_w(px(0.)),
+                        .child(
+                            text(filter_label)
+                                .text_size(px(12.5))
+                                .font_weight(if is_filtered {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(if is_filtered || open { ACCENT } else { MUTED })
+                                .truncate()
+                                .min_w(px(0.)),
+                        )
+                        .child(
+                            text(if open { "▴" } else { "▾" })
+                                .text_size(px(11.))
+                                .text_color(if is_filtered || open { ACCENT } else { MUTED })
+                                .flex_shrink_0(),
+                        ),
                 )
-                .child(
-                    text(if open { "▴" } else { "▾" })
-                        .text_size(px(11.))
-                        .text_color(if is_filtered || open { ACCENT } else { MUTED })
-                        .flex_shrink_0(),
-                )
-                .into_element()
-        }));
+        },
+    );
 
     let filter_drawer = when(
         move || filter_open.get(),
@@ -1906,7 +2118,7 @@ fn render_mobile_swarm_board(ui: Ui) -> impl IntoElement {
         .min_w(px(0.))
         .flex_col()
         .bg(BACKGROUND)
-        .child(sub_nav)
+        .child(ios_filter_bar)
         .child(filter_drawer)
         .child(messages_scroll)
 }
