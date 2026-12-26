@@ -792,6 +792,301 @@ steps:
                 "Card-bound events must NEVER be pruned by cardless pruning"
             );
         }
+        // 10e. Insights Stage 2: Leverage ratio edge cases & delta suppression,
+        //      `insights.task_effort` full-lifecycle joins, custom Board column backward rework,
+        //      deleted/archived cache-buster navigability, and exact multi-host median merging.
+        {
+            use canban_types::{
+                CardEffortSample, ContextUsage, TaskEffortResponse, TokenUsage, TokenUsageSample,
+                is_backward_stage_transition,
+            };
+            use canban_ui::insights::model::{
+                LeverageValue, compute_leverage, compute_leverage_delta,
+                merge_task_effort_responses, summarize_task_effort,
+            };
+
+            // Leverage edge cases: 0 dwell -> Unbounded; < 60s dwell suppresses delta; >= 60s emits signed delta.
+            ensure!(compute_leverage(0, 0) == LeverageValue::None);
+            ensure!(compute_leverage(120_000, 0) == LeverageValue::Unbounded);
+            ensure!(matches!(
+                compute_leverage(300_000, 100_000),
+                LeverageValue::Ratio(r) if (r - 3.0).abs() < 1e-6
+            ));
+            ensure!(
+                compute_leverage_delta(300_000, 30_000, 200_000, 100_000, true).is_none(),
+                "Leverage delta must be suppressed when current dwell < 60s"
+            );
+            ensure!(
+                compute_leverage_delta(300_000, 100_000, 200_000, 100_000, false).is_none(),
+                "Leverage delta must be suppressed when baseline_known == false"
+            );
+            let delta = compute_leverage_delta(400_000, 100_000, 200_000, 100_000, true)
+                .context("Expected Leverage delta when both periods >= 60s")?;
+            ensure!(
+                (delta - 2.0).abs() < 1e-6,
+                "Expected +2.0x leverage delta, got {delta}"
+            );
+
+            // Board-column-order-aware backward rework (custom schema: 15 columns + column_removed exclusion).
+            let custom_cols = vec![
+                "backlog".to_owned(),
+                "in_progress".to_owned(),
+                "qa".to_owned(),
+                "staging".to_owned(),
+            ];
+            ensure!(is_backward_stage_transition(
+                &custom_cols,
+                "qa",
+                "in_progress",
+                None
+            ));
+            ensure!(!is_backward_stage_transition(
+                &custom_cols,
+                "in_progress",
+                "qa",
+                None
+            ));
+            ensure!(!is_backward_stage_transition(
+                &custom_cols,
+                "qa",
+                "in_progress",
+                Some("column_removed")
+            ));
+
+            // Seed a resolved card + full-lifecycle token_usage (crossing window start) +
+            // cache-busting warm thread + deleted-card token_usage on local-server.
+            let srv = world.server("local-server").unwrap();
+            let now = srv.now_ms();
+            let win_from = now.saturating_sub(24 * 60 * 60 * 1_000);
+            let win_to = now.saturating_add(60_000);
+            let pre_win = win_from.saturating_sub(60 * 60 * 1_000);
+
+            let resolved_card = world.client_call(
+                "card.create",
+                json!({
+                    "project_id": pid_local,
+                    "title": "Stage2 Effort Card",
+                    "description": "Resolved card for insights.task_effort",
+                }),
+                Some(&pid_local),
+            )?;
+            let cid_eff = resolved_card["id"].as_str().unwrap().to_owned();
+            let mut rev = resolved_card["revision"].as_u64().unwrap_or(1);
+            // Move Develop -> Review -> Develop (human backward rework) then resolve!
+            let r1 = world.client_call(
+                "card.move",
+                json!({ "card_id": cid_eff, "stage": "develop", "revision": rev }),
+                Some(&pid_local),
+            )?;
+            rev = r1["revision"].as_u64().unwrap_or(rev + 1);
+            let r2 = world.client_call(
+                "card.move",
+                json!({ "card_id": cid_eff, "stage": "review", "revision": rev }),
+                Some(&pid_local),
+            )?;
+            rev = r2["revision"].as_u64().unwrap_or(rev + 1);
+            let r3 = world.client_call(
+                "card.move",
+                json!({ "card_id": cid_eff, "stage": "develop", "revision": rev }),
+                Some(&pid_local),
+            )?;
+            rev = r3["revision"].as_u64().unwrap_or(rev + 1);
+            let _ = world.client_call(
+                "card.resolve",
+                json!({ "card_id": cid_eff, "revision": rev }),
+                Some(&pid_local),
+            )?;
+
+            // Persist full-lifecycle token_usage BEFORE win_from (proving full-lifecycle join)
+            // plus warm cache-busting turns inside [win_from, win_to) including a deleted card!
+            {
+                let local_home = srv.home.clone();
+                let store = canban_storage::Store::open(&local_home)?;
+                let db = store.db();
+                // Pre-window token usage on resolved card (must still be included in task_effort!).
+                db.insert_token_usage(&TokenUsageSample {
+                    id: None,
+                    thread_id: format!("thread:card:{cid_eff}"),
+                    session_id: "sess-eff-1".into(),
+                    message_id: None,
+                    project_id: Some(pid_local.clone()),
+                    card_id: Some(cid_eff.clone()),
+                    bot_id: None,
+                    runtime: "codex".into(),
+                    model: "gpt-5.4".into(),
+                    turn_index: 0,
+                    is_subagent: false,
+                    status: "completed".into(),
+                    usage: TokenUsage {
+                        uncached_input_tokens: 15_000,
+                        cached_read_tokens: 0,
+                        cached_write_tokens: 0,
+                        output_tokens: 1_000,
+                        thought_tokens: 0,
+                    },
+                    context: Some(ContextUsage {
+                        used_tokens: 16_000,
+                        window_tokens: Some(100_000),
+                    }),
+                    created_at: pre_win,
+                })?;
+                // Warm cache-busting turns inside window on a deleted card ID (navigable == false!).
+                for (seq_i, (ti, sess)) in [
+                    (0u32, "s-del-1"),
+                    (1, "s-del-1"),
+                    (2, "s-del-1"),
+                    (0, "s-del-2"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    db.insert_token_usage(&TokenUsageSample {
+                        id: None,
+                        thread_id: "thread:card:card-deleted-ghost".into(),
+                        session_id: sess.into(),
+                        message_id: None,
+                        project_id: Some(pid_local.clone()),
+                        card_id: Some("card-deleted-ghost".into()),
+                        bot_id: None,
+                        runtime: "codex".into(),
+                        model: "gpt-5.4".into(),
+                        turn_index: ti,
+                        is_subagent: false,
+                        status: "completed".into(),
+                        usage: TokenUsage {
+                            uncached_input_tokens: 12_000,
+                            cached_read_tokens: 2_000,
+                            cached_write_tokens: 0,
+                            output_tokens: 500,
+                            thought_tokens: 0,
+                        },
+                        context: Some(ContextUsage {
+                            used_tokens: 85_000,
+                            window_tokens: Some(100_000),
+                        }),
+                        created_at: now.saturating_sub(10_000) + (seq_i as u64) * 1_000,
+                    })?;
+                }
+            }
+
+            let tu_val = srv.call(
+                "insights.token_usage",
+                json!({ "boundaries": [win_from, win_to], "project_id": pid_local }),
+            )?;
+            let tu_parsed: canban_ui::insights::model::TokenUsageInput =
+                serde_json::from_value(tu_val)?;
+            ensure!(
+                tu_parsed.context_totals.near_limit_turns == 4
+                    && tu_parsed.context_totals.samples == 4
+                    && tu_parsed.context_totals.max_fill_bps == 8500,
+                "Expected 4/4 >=80% context pressure samples, got {:?}",
+                tu_parsed.context_totals
+            );
+            let ghost = tu_parsed
+                .top_cache_busters
+                .iter()
+                .find(|b| b.card_id.as_deref() == Some("card-deleted-ghost"))
+                .context("Expected cache-busting ghost card in top_cache_busters")?;
+            ensure!(
+                !ghost.navigable && ghost.session_resets == 1 && ghost.warm_turns == 2,
+                "Deleted cache-buster must have navigable=false & session_resets=1: {ghost:?}"
+            );
+
+            let eff_val = srv.call(
+                "insights.task_effort",
+                json!({
+                    "from_ms": win_from,
+                    "to_ms": win_to,
+                    "prev_from_ms": pre_win.saturating_sub(24 * 60 * 60 * 1_000),
+                    "prev_to_ms": win_from,
+                    "project_id": pid_local,
+                }),
+            )?;
+            let eff_resp: TaskEffortResponse = serde_json::from_value(eff_val)?;
+            let sample = eff_resp
+                .samples
+                .iter()
+                .find(|s| s.card_id == cid_eff)
+                .context("Expected resolved card in insights.task_effort")?;
+            ensure!(
+                sample.total_tokens == Some(16_000)
+                    && sample.main_turns == Some(1)
+                    && sample.rework_count >= 1
+                    && sample.primary_model.as_deref() == Some("gpt-5.4"),
+                "Full-lifecycle task_effort join or rework_count mismatch: {sample:?}"
+            );
+
+            // Multi-host exact median check (never median-of-medians!):
+            // Host A: [10, 20, 1000], Host B: [30, 40] -> combined sorted [10, 20, 30, 40, 1000] -> exact median = 30!
+            let host_a = TaskEffortResponse {
+                samples: vec![
+                    CardEffortSample {
+                        card_id: "a1".into(),
+                        project_id: "p1".into(),
+                        total_tokens: Some(10),
+                        main_turns: Some(1),
+                        agent_ms: Some(1_000),
+                        rework_count: 0,
+                        ..Default::default()
+                    },
+                    CardEffortSample {
+                        card_id: "a2".into(),
+                        project_id: "p1".into(),
+                        total_tokens: Some(20),
+                        main_turns: Some(2),
+                        agent_ms: Some(2_000),
+                        rework_count: 1,
+                        ..Default::default()
+                    },
+                    CardEffortSample {
+                        card_id: "a3".into(),
+                        project_id: "p1".into(),
+                        total_tokens: Some(1000),
+                        main_turns: Some(10),
+                        agent_ms: Some(10_000),
+                        rework_count: 0,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let host_b = TaskEffortResponse {
+                samples: vec![
+                    CardEffortSample {
+                        card_id: "b1".into(),
+                        project_id: "p2".into(),
+                        total_tokens: Some(30),
+                        main_turns: Some(3),
+                        agent_ms: Some(3_000),
+                        rework_count: 0,
+                        ..Default::default()
+                    },
+                    CardEffortSample {
+                        card_id: "b2".into(),
+                        project_id: "p2".into(),
+                        total_tokens: Some(40),
+                        main_turns: None,
+                        agent_ms: None,
+                        rework_count: 0,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            };
+            let merged_eff = merge_task_effort_responses(vec![host_a, host_b]);
+            let summary = summarize_task_effort(&merged_eff, &std::collections::BTreeMap::new());
+            ensure!(
+                summary.median_tokens == Some(30)
+                    && summary.n_tokens == 5
+                    && summary.n_turns == 4
+                    && summary.n_duration == 4
+                    && summary.first_pass == 4
+                    && summary.reworked == 1,
+                "Multi-host exact median or sample-count mismatch: {summary:?}"
+            );
+            world.hit("client_pages.insights_stage2");
+        }
+
         // Ack the remaining pending consumer delivery and close manual shell cleanly.
         let _ = world.client_call(
             "subscription.ack",

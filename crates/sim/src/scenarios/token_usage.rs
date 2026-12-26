@@ -610,7 +610,10 @@ pub fn run(seed: u64) -> Result<u64> {
             remote_insights.totals.turns == 3
                 && remote_insights.totals.usage().total_input_tokens() == 43000
                 && remote_insights.totals.cached_read_tokens == 31000
-                && remote_insights.totals.output_tokens == 650,
+                && remote_insights.totals.output_tokens == 650
+                && remote_insights.split.main.turns == 2
+                && remote_insights.split.subagent.turns == 1
+                && remote_insights.split.subagent.usage().total_input_tokens() == 5000,
             "Remote Codex + subagent insights mismatch: {remote_insights:?}"
         );
         world.hit("token_usage.codex_subagent_usage_verified");
@@ -624,7 +627,11 @@ pub fn run(seed: u64) -> Result<u64> {
             thought_tokens: (18 + 18) + (60 + 30 + 50),
         };
         ensure!(
-            merged.totals.usage() == expected_merged && merged.totals.turns == 7,
+            merged.totals.usage() == expected_merged
+                && merged.totals.turns == 7
+                && merged.split.main.turns == 6
+                && merged.split.subagent.turns == 1
+                && merged.split.subagent_share().is_some(),
             "Multi-host merged insights mismatch: got {:?} expected {:?}",
             merged.totals,
             expected_merged
@@ -632,6 +639,12 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(
             merged.by_runtime.len() == 2 && merged.by_model.len() == 2,
             "Expected 2 runtimes & 2 models in merged breakdown: {merged:?}"
+        );
+        ensure!(
+            merged.turn_decay.len() == 5
+                && merged.turn_decay.iter().map(|b| b.turns).sum::<u64>() == 6,
+            "Expected 5 turn-decay buckets covering strictly 6 main turns (excluding subagent): {:?}",
+            merged.turn_decay
         );
         world.hit("token_usage.multihost_insights_conservation_verified");
 

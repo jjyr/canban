@@ -13,6 +13,7 @@
 mod activity_timeline;
 mod dashboard;
 mod runs;
+mod task_effort;
 mod token_usage;
 
 #[cfg(test)]
@@ -29,9 +30,14 @@ pub use dashboard::compute;
 pub use dashboard::{
     DashboardScope, compute_dashboard, compute_dashboard_scoped, group_agents_by_model,
 };
+pub use task_effort::{
+    EffortGroup, EffortRowStat, LeverageValue, MIN_LEVERAGE_DELTA_DWELL_MS, TaskEffortSummary,
+    compute_leverage, compute_leverage_delta, format_leverage, format_leverage_delta,
+    merge_task_effort_responses, summarize_task_effort,
+};
 pub use token_usage::{
     TokenUsageBucket, TokenUsageGroup, TokenUsageInput, TokenUsageModelStat, TokenUsageRuntimeStat,
-    format_tokens_compact, merge_token_usage_inputs,
+    TokenUsageSplit, format_tokens_compact, merge_token_usage_inputs,
 };
 
 use chrono::NaiveDate;
@@ -474,6 +480,7 @@ pub struct Dashboard {
     pub model_stats: Vec<ModelAgentStat>,
     pub trigger_stats: Vec<TriggerStat>,
     pub token_usage: TokenUsageInput,
+    pub task_effort: TaskEffortSummary,
     pub has_any_history: bool,
 }
 
@@ -530,6 +537,8 @@ pub struct HostStat {
     pub offline: bool,
     pub dwell_ms: u64,
     pub agent_ms: u64,
+    pub prev_dwell_ms: u64,
+    pub prev_agent_ms: u64,
     pub agent_runs: usize,
     pub completed_runs: usize,
     pub blocked_runs: usize,
@@ -581,6 +590,8 @@ pub struct ProjectStat {
     pub human_asks: usize,
     pub dwell_ms: u64,
     pub agent_ms: u64,
+    pub prev_dwell_ms: u64,
+    pub prev_agent_ms: u64,
     pub cards: BTreeSet<String>,
     pub profiles: BTreeSet<String>,
     pub recent_merges: Vec<usize>,

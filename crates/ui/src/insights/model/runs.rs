@@ -305,29 +305,7 @@ pub(super) fn classify_card_intake(card: &Card, card_events: Option<&Vec<&Event>
 }
 
 pub(super) fn resolve_merged_at(card: &Card, card_events: Option<&Vec<&Event>>) -> Option<u64> {
-    if let Some(ts) = card.resolved_at() {
-        return Some(ts);
-    }
-    if let Some(events) = card_events
-        && let Some(ts) = events
-            .iter()
-            .rev()
-            .find(|e| {
-                matches!(
-                    e.kind.as_str(),
-                    "review.merged"
-                        | "github.pr_merged"
-                        | "github.pr_delivered"
-                        | "github.pr.merged"
-                        | "card.resolved"
-                )
-            })
-            .map(|e| e.created_at)
-            .filter(|&t| t > 0)
-    {
-        return Some(ts);
-    }
-    None
+    canban_types::resolve_card_merged_at(card, card_events.map(Vec::as_slice))
 }
 
 pub(super) fn resolve_work_started_at(

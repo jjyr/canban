@@ -3561,6 +3561,62 @@ fn check_token_usage_invariants_conn(
             "[{host_name}] INSIGHTS TOKEN USAGE BY_RUNTIME CONSERVATION VIOLATION: by_runtime=({rt_sum:?}, {rt_turns}) vs totals=({total_db_usage:?}, {total_db_rows})"
         );
 
+        // Stage 2 conservation: `split.main + split.subagent == totals`.
+        let mut split_sum = parsed.split.main.usage();
+        split_sum.add_assign(&parsed.split.subagent.usage());
+        let split_turns = parsed
+            .split
+            .main
+            .turns
+            .saturating_add(parsed.split.subagent.turns);
+        ensure!(
+            split_sum == total_db_usage && split_turns == total_db_rows,
+            "[{host_name}] INSIGHTS TOKEN USAGE SPLIT CONSERVATION VIOLATION: split=({split_sum:?}, {split_turns}) vs totals=({total_db_usage:?}, {total_db_rows})"
+        );
+
+        // Stage 2 turn-decay conservation: main turns ONLY (`is_subagent = 0`).
+        if !parsed.turn_decay.is_empty() {
+            ensure!(
+                parsed.turn_decay.len() == 5,
+                "[{host_name}] INSIGHTS TURN DECAY MUST HAVE 5 FIXED BUCKETS, got {}",
+                parsed.turn_decay.len()
+            );
+            let mut decay_in = 0u64;
+            let mut decay_cr = 0u64;
+            let mut decay_cw = 0u64;
+            let mut decay_out = 0u64;
+            let mut decay_turns = 0u64;
+            for b in &parsed.turn_decay {
+                decay_in = decay_in.saturating_add(b.uncached_input_tokens);
+                decay_cr = decay_cr.saturating_add(b.cached_read_tokens);
+                decay_cw = decay_cw.saturating_add(b.cached_write_tokens);
+                decay_out = decay_out.saturating_add(b.output_tokens);
+                decay_turns = decay_turns.saturating_add(b.turns);
+            }
+            let main_u = parsed.split.main.usage();
+            ensure!(
+                decay_in == main_u.uncached_input_tokens
+                    && decay_cr == main_u.cached_read_tokens
+                    && decay_cw == main_u.cached_write_tokens
+                    && decay_out == main_u.output_tokens
+                    && decay_turns == parsed.split.main.turns,
+                "[{host_name}] INSIGHTS TURN DECAY CONSERVATION VIOLATION (subagent leak?): decay_turns={decay_turns} main_turns={}",
+                parsed.split.main.turns
+            );
+        }
+
+        // Stage 2 context pressure bounds.
+        let ctx = parsed.context_totals;
+        ensure!(
+            ctx.near_limit_turns <= ctx.samples && ctx.samples <= parsed.split.main.turns,
+            "[{host_name}] INSIGHTS CONTEXT PRESSURE BOUNDS VIOLATION: {ctx:?} main_turns={}",
+            parsed.split.main.turns
+        );
+        ensure!(
+            ctx.max_fill_bps <= 10_000 && ctx.avg_fill_bps().unwrap_or(0) <= ctx.max_fill_bps,
+            "[{host_name}] INSIGHTS CONTEXT FILL BPS INVARIANT VIOLATION: {ctx:?}"
+        );
+
         world.hit("oracle.token_usage_invariants_checked");
     }
 

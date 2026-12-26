@@ -23,10 +23,13 @@ impl AppServer {
             "execution.input_required",
             "comment.created",
             "comment.replied",
+            "workflow.rework",
         ];
         const INSIGHTS_DATA_KEYS: &[&str] = &[
             "from",
             "to",
+            "reason",
+            "decision",
             "initial_sync",
             "source_kind",
             "queued_for_delivery",
@@ -467,6 +470,7 @@ impl AppServer {
             "insights.activity" => self.insights_activity(&p),
             "insights.activity_buckets" => self.insights_activity_buckets(&p),
             "insights.token_usage" => self.insights_token_usage(&p),
+            "insights.task_effort" => self.insights_task_effort(&p),
             "execution.get" => {
                 let s = self.snapshot()?;
                 if let Some(tid) = p["terminal_id"].as_str().filter(|v| !v.is_empty()) {

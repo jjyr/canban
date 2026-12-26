@@ -1183,8 +1183,49 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             })
             .into_element();
 
-        let pref_rows: Vec<AnyElement> =
-            vec![theme_row.into_element(), schedules_row, channels_row];
+        let insights_row = press_target()
+            .w_full()
+            .min_h(px(50.))
+            .px_4()
+            .py_2p5()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .cursor_pointer()
+            .active(|s| s.opacity(0.72))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        icon_tinted(Icon::Insights, ACCENT)
+                            .w(px(ROW_ICON_SIZE))
+                            .h(px(ROW_ICON_SIZE))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        text("Insights")
+                            .text_size(px(MOBILE_BODY))
+                            .text_color(TEXT)
+                            .truncate()
+                            .min_w(px(0.)),
+                    ),
+            )
+            .child(disclosure_chevron())
+            .on_press(move |_: &()| {
+                trigger_haptic(Haptic::Selection);
+                state.push_insights();
+            })
+            .into_element();
+
+        let pref_rows: Vec<AnyElement> = vec![
+            theme_row.into_element(),
+            insights_row,
+            schedules_row,
+            channels_row,
+        ];
         view()
             .w_full()
             .child(view().px_4().child(section_header("PREFERENCES", None)))

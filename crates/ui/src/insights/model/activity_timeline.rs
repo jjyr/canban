@@ -21,6 +21,7 @@ pub struct ActivityInput {
     pub annual_buckets: Vec<ActivityBucket>,
     pub host_totals: BTreeMap<String, (u64, u64)>,
     pub token_usage: TokenUsageInput,
+    pub task_effort: canban_types::TaskEffortResponse,
     pub loaded: bool,
 }
 

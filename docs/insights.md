@@ -1,8 +1,8 @@
 # Insights
 
-Status: active contract (reconciled 2026-12-10).
+Status: active contract (reconciled 2026-12-26, Stage 2).
 
-Insights is a streamlined multi-day cockpit (`14D` default, `30D`, `90D`) focused on four visual sections: **Projects**, **Machines**, **Agents**, and **Token Usage**. It combines personal active dwell time (`Me`), Agent working duration (`Agent`), task throughput, and token/prompt-cache efficiency across local and connected remote hosts without cluttering the screen with legacy 1D hourly swimlanes or redundant summary tables.
+Insights is a streamlined multi-day cockpit (`14D` default, `30D`, `90D`) combining a flat 4-cell **Headline KPI Strip** (`Leverage`, `First-Pass`, `Cache Hit`, `Context ≥80%`) with five visual sections: **Projects**, **Machines**, **Agents**, **Token Usage** (with Main/Subagent split and collapsible **Cache Diagnostics**), and **Delivery & Task Effort**. It combines personal active dwell time (`Me`), Agent working duration (`Agent`), task throughput, rework/effort medians, and token/prompt-cache efficiency across local and connected remote hosts without cluttering the screen with legacy 1D hourly swimlanes or redundant summary tables. A minimal read-only Mobile summary (`Settings → Insights`) reuses the same pure model with a pinned `2×2` hairline KPI strip and segmented `Overview | Tokens | Effort` tabs.
 
 ## Periods, scope, and chrome controls
 

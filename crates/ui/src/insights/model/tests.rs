@@ -1196,6 +1196,7 @@ fn activity_totals_timeline_day_rows_and_model_grouping() {
         loaded: true,
         host_totals: BTreeMap::new(),
         token_usage: TokenUsageInput::default(),
+        task_effort: Default::default(),
         period_segments: vec![
             // Split checkpoint blocks in same Card -> should merge in timeline
             ActivitySegment {
@@ -1708,6 +1709,7 @@ fn timeline_excludes_automated_terminals_filters_short_dwell_and_coalesces_withi
         loaded: true,
         host_totals: BTreeMap::new(),
         token_usage: TokenUsageInput::default(),
+        task_effort: Default::default(),
         period_segments: vec![
             // 1. Automated / managed terminals -> must be excluded from Me · Terminal and KPI totals
             dwell_term(1, t0, t0 + 3 * min, "card-1:developer"),

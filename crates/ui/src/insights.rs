@@ -11,9 +11,11 @@ use canban_types::{ActivityBucket, ActivitySegment, AgentBucketStat, DwellBucket
 use canban_ui_kit::{tokens::*, *};
 use model::{
     ActivityFetchPlan, ActivityInput, ActivityMetric, AgentGroup, ChartPoint, Comparison,
-    Dashboard, HeatmapMetric, HostStat, InsightsMetric, ProjectSort, ProjectStat, RangeWindow,
-    TokenUsageBucket, TokenUsageGroup, TokenUsageInput, ViewOptions, format_duration_compact,
-    format_tokens_compact, merge_token_usage_inputs,
+    Dashboard, EffortGroup, HeatmapMetric, HostStat, InsightsMetric, LeverageValue, ProjectSort,
+    ProjectStat, RangeWindow, TokenUsageBucket, TokenUsageGroup, TokenUsageInput, ViewOptions,
+    compute_leverage, compute_leverage_delta, format_duration_compact, format_leverage,
+    format_leverage_delta, format_tokens_compact, merge_task_effort_responses,
+    merge_token_usage_inputs,
 };
 use nsh_core::{
     element::{AdaptiveColor, ImageSrc, rgb},
@@ -76,6 +78,8 @@ pub struct State {
     pub hourly_metric: Signal<ActivityMetric>,
     pub agent_group: Signal<AgentGroup>,
     pub token_usage_group: Signal<TokenUsageGroup>,
+    pub effort_group: Signal<EffortGroup>,
+    pub diagnostics_open: Signal<bool>,
     pub trend_days: Signal<i64>,
     pub exclude_initial_sync: Signal<bool>,
     pub timeline_full_24h: Signal<bool>,
@@ -121,6 +125,8 @@ impl State {
             hourly_metric: signal(ActivityMetric::Merged),
             agent_group: signal(AgentGroup::RuntimeConfig),
             token_usage_group: signal(TokenUsageGroup::Model),
+            effort_group: signal(EffortGroup::Project),
+            diagnostics_open: signal(false),
             trend_days: signal(14),
             exclude_initial_sync: signal(true),
             timeline_full_24h: signal(false),
@@ -625,7 +631,23 @@ fn fetch_merged_token_usage(
     ) {
         match res {
             Ok(val) => {
-                if let Ok(parsed) = serde_json::from_value::<TokenUsageInput>(val) {
+                if let Ok(mut parsed) = serde_json::from_value::<TokenUsageInput>(val) {
+                    for buster in &mut parsed.top_cache_busters {
+                        if let Some(pid) = buster.project_id.as_deref() {
+                            buster.project_id = Some(remap_project_id(ctx.remaps, &hid, pid));
+                        }
+                        if hid != "local" {
+                            if let Some(cid) = buster.card_id.as_deref()
+                                && canban_types::split_qualified_host_id(cid).is_none()
+                            {
+                                buster.card_id = Some(canban_types::qualify_host_id(&hid, cid));
+                            }
+                            if canban_types::split_qualified_host_id(&buster.thread_id).is_none() {
+                                buster.thread_id =
+                                    canban_types::qualify_host_id(&hid, &buster.thread_id);
+                            }
+                        }
+                    }
                     per_host.push(parsed);
                 }
             }
@@ -640,6 +662,52 @@ fn fetch_merged_token_usage(
     merge_token_usage_inputs(per_host, boundaries)
 }
 
+fn fetch_merged_task_effort(
+    from_ms: u64,
+    to_ms: u64,
+    prev_from_ms: u64,
+    prev_to_ms: u64,
+    ctx: &InsightsFetchCtx<'_>,
+) -> canban_types::TaskEffortResponse {
+    if to_ms <= from_ms {
+        return canban_types::TaskEffortResponse::default();
+    }
+    let mut params = serde_json::json!({
+        "from_ms": from_ms,
+        "to_ms": to_ms,
+        "prev_from_ms": prev_from_ms,
+        "prev_to_ms": prev_to_ms,
+    });
+    if !ctx.scope.is_empty() {
+        params["project_id"] = serde_json::json!(ctx.scope);
+    }
+    let mut per_host = Vec::new();
+    for (hid, res) in fanout_insights_rpc(
+        "insights.task_effort",
+        params,
+        ctx.scope,
+        ctx.scope_host,
+        ctx.owner_host,
+    ) {
+        // Older remote `canband` hosts may return `Unknown method`; degrade gracefully
+        // without marking the entire host offline.
+        if let Ok(val) = res
+            && let Ok(mut parsed) = serde_json::from_value::<canban_types::TaskEffortResponse>(val)
+        {
+            for sample in &mut parsed.samples {
+                sample.project_id = remap_project_id(ctx.remaps, &hid, &sample.project_id);
+                if hid != "local"
+                    && canban_types::split_qualified_host_id(&sample.card_id).is_none()
+                {
+                    sample.card_id = canban_types::qualify_host_id(&hid, &sample.card_id);
+                }
+            }
+            per_host.push(parsed);
+        }
+    }
+    merge_task_effort_responses(per_host)
+}
+
 /// Coordinated non-blocking loader flushing pending dwell and fetching events,
 /// period/baseline activity, and optional annual buckets in a single background
 /// pass with sequence fencing.
@@ -647,6 +715,18 @@ pub fn refresh_data(ui: Ui, visit_seq: u64) {
     if !has_backend() || ui.page.get_untracked() != "insights" {
         return;
     }
+    refresh_data_inner(ui, visit_seq);
+}
+
+#[allow(dead_code)]
+pub(crate) fn refresh_data_for_mobile(ui: Ui, visit_seq: u64) {
+    if !has_backend() {
+        return;
+    }
+    refresh_data_inner(ui, visit_seq);
+}
+
+fn refresh_data_inner(ui: Ui, visit_seq: u64) {
     let scope = ui.insights.scope_project.get_untracked();
     let scope_host = ui.insights.scope_host.get_untracked();
     let hosts = ui.hosts.get_untracked();
@@ -841,6 +921,23 @@ pub fn refresh_data(ui: Ui, visit_seq: u64) {
                 plan.range_boundaries.clone()
             };
             input.token_usage = fetch_merged_token_usage(&token_bounds, &ctx, &mut failed);
+            let (eff_from, eff_to, eff_prev_from, eff_prev_to) = if range == RangeWindow::Today {
+                (
+                    plan.period_from,
+                    plan.period_until,
+                    plan.prev_from,
+                    plan.prev_until,
+                )
+            } else {
+                (
+                    plan.range_boundaries.first().copied().unwrap_or(0),
+                    plan.range_boundaries.last().copied().unwrap_or(0),
+                    plan.baseline_boundaries.first().copied().unwrap_or(0),
+                    plan.baseline_boundaries.last().copied().unwrap_or(0),
+                )
+            };
+            input.task_effort =
+                fetch_merged_task_effort(eff_from, eff_to, eff_prev_from, eff_prev_to, &ctx);
             input.host_totals = host_totals;
             (flush_res, fetched_events, input, failed)
         })
@@ -1017,6 +1114,10 @@ pub fn intent(ui: Ui, operation: &str) {
         "group-model" => ui.insights.agent_group.set(AgentGroup::Model),
         "token-group-model" => ui.insights.token_usage_group.set(TokenUsageGroup::Model),
         "token-group-runtime" => ui.insights.token_usage_group.set(TokenUsageGroup::Runtime),
+        "effort-group-project" => ui.insights.effort_group.set(EffortGroup::Project),
+        "effort-group-model" => ui.insights.effort_group.set(EffortGroup::Model),
+        "effort-group-runtime" => ui.insights.effort_group.set(EffortGroup::Runtime),
+        "toggle-diagnostics" => ui.insights.diagnostics_open.update(|v| *v = !*v),
         "sort-time" => ui.insights.project_sort.set(ProjectSort::Time),
         "sort-leverage" => ui.insights.project_sort.set(ProjectSort::Leverage),
         "sort-created" => ui.insights.project_sort.set(ProjectSort::Created),
@@ -1940,9 +2041,65 @@ fn render_two_col_grid(narrow: bool, cards: Vec<AnyElement>) -> View {
     view().w_full().gap_3().children(rows)
 }
 
-fn render_summary_bar(ui: Ui, dash: &Dashboard) -> View {
+fn render_leverage_badge(
+    agent_ms: u64,
+    dwell_ms: u64,
+    prev_agent_ms: u64,
+    prev_dwell_ms: u64,
+    baseline_known: bool,
+    highlight_primary: bool,
+) -> View {
+    let lev = compute_leverage(agent_ms, dwell_ms);
+    let delta = compute_leverage_delta(
+        agent_ms,
+        dwell_ms,
+        prev_agent_ms,
+        prev_dwell_ms,
+        baseline_known,
+    );
+    let mut tip = match lev {
+        LeverageValue::None => "No activity".into(),
+        LeverageValue::Unbounded => format!("{} Agent · 0s Me", format_duration_compact(agent_ms)),
+        LeverageValue::Ratio(r) => format!(
+            "{r:.1}× · {} Agent / {} Me",
+            format_duration_compact(agent_ms),
+            format_duration_compact(dwell_ms)
+        ),
+    };
+    if let Some(d) = delta {
+        tip.push_str(&format!(" · {} vs prior", format_leverage_delta(d)));
+    }
+
+    let mut row = view()
+        .flex_row()
+        .items_baseline()
+        .gap_1p5()
+        .flex_shrink_0()
+        .tooltip(insights_tip(tip))
+        .child(
+            text(format_leverage(lev))
+                .font_family(MONO_FONT)
+                .tabular_nums()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if highlight_primary { ACCENT } else { TEXT }),
+        );
+    if let Some(d) = delta
+        && d.abs() >= 0.05
+    {
+        row = row.child(
+            text(format_leverage_delta(d))
+                .font_family(MONO_FONT)
+                .tabular_nums()
+                .text_size(px(11.))
+                .text_color(if d > 0.0 { SUCCESS } else { ATTENTION }),
+        );
+    }
+    row
+}
+
+fn render_summary_bar(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
     let t = &dash.time_totals;
-    let total_ms = t.total_active_ms();
     let notice_text = if dash.history_start.is_none_or(|h| h > dash.selected_date) {
         Some("No retained history")
     } else if dash
@@ -1953,88 +2110,8 @@ fn render_summary_bar(ui: Ui, dash: &Dashboard) -> View {
     } else {
         None
     };
-
     let has_project_filter = !ui.insights.scope_project.get().is_empty();
     let has_host_filter = !ui.insights.scope_host.get().is_empty();
-
-    let mut left = view()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_2p5()
-        .child(
-            mono_val(format!("Total {}", format_duration_compact(total_ms)), 12.5)
-                .font_weight(FontWeight::SEMIBOLD),
-        )
-        .child(time_breakdown_inline(t.agent_total_ms, t.dwell_total_ms))
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap_1()
-                .child(
-                    view()
-                        .w(px(6.))
-                        .h(px(6.))
-                        .rounded_full()
-                        .bg(tasks_line_color()),
-                )
-                .child(mono_val(
-                    format!(
-                        "{} {}",
-                        dash.scheduled_total,
-                        if dash.scheduled_total == 1 {
-                            "task"
-                        } else {
-                            "tasks"
-                        }
-                    ),
-                    12.,
-                )),
-        )
-        .child(note("·"))
-        .child(
-            text(format!("{} merged", dash.merged_total))
-                .font_family(MONO_FONT)
-                .text_size(px(12.))
-                .text_color(if dash.merged_total > 0 {
-                    SUCCESS
-                } else {
-                    MUTED
-                }),
-        );
-
-    if let Some(cache_ratio) = dash.token_usage.totals.usage().cache_hit_ratio() {
-        left = left.child(note("·")).child(
-            text(format!("Cache {:.0}%", cache_ratio * 100.0))
-                .font_family(MONO_FONT)
-                .tabular_nums()
-                .text_size(px(12.))
-                .text_color(ACCENT),
-        );
-    }
-
-    if let Some(msg) = notice_text {
-        left = left.child(note(format!("· {msg}")));
-    }
-    if has_host_filter {
-        left = left.child(compact_action(
-            "Clear Host filter",
-            Variant::Quiet,
-            move |_| {
-                ui.insights.scope_host.set(String::new());
-            },
-        ));
-    }
-    if has_project_filter {
-        left = left.child(compact_action(
-            "Clear Project filter",
-            Variant::Quiet,
-            move |_| {
-                ui.insights.scope_project.set(String::new());
-            },
-        ));
-    }
 
     let prior = match dash.range {
         RangeWindow::Days7 => "vs prior 7d",
@@ -2044,28 +2121,299 @@ fn render_summary_bar(ui: Ui, dash: &Dashboard) -> View {
         RangeWindow::Today => "1D",
     };
 
-    view()
-        .w_full()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .child(left)
-        .child(
-            view()
-                .tooltip(insights_tip(format!(
-                    "{} · {}",
-                    dash.comparison_label, dash.timezone
-                )))
-                .child(note(prior)),
+    let lev = compute_leverage(t.agent_total_ms, t.dwell_total_ms);
+    let lev_delta = compute_leverage_delta(
+        t.agent_total_ms,
+        t.dwell_total_ms,
+        t.prev_agent_total_ms,
+        t.prev_dwell_total_ms,
+        dash.baseline_known,
+    );
+    let mut lev_tip = format!(
+        "{} Agent / {} Me · {} tasks · {} merged",
+        format_duration_compact(t.agent_total_ms),
+        format_duration_compact(t.dwell_total_ms),
+        dash.scheduled_total,
+        dash.merged_total,
+    );
+    if let Some(d) = lev_delta {
+        lev_tip.push_str(&format!(" · {} {prior}", format_leverage_delta(d)));
+    }
+    let lev_secondary = lev_delta.filter(|d| d.abs() >= 0.05).map(|d| {
+        (
+            format_leverage_delta(d),
+            if d > 0.0 { SUCCESS } else { ATTENTION },
         )
+    });
+
+    let eff = &dash.task_effort;
+    let fp_primary = eff
+        .first_pass_rate_pct()
+        .map(|p| format!("{p}%"))
+        .unwrap_or_else(|| "—".into());
+    let fp_color = match eff.first_pass_rate_pct() {
+        Some(p) if p >= 80 => SUCCESS,
+        Some(_) => ATTENTION,
+        None => MUTED,
+    };
+    let fp_secondary =
+        (eff.resolved > 0).then(|| (format!("{}/{}", eff.first_pass, eff.resolved), MUTED));
+    let mut fp_tip = if eff.resolved > 0 {
+        format!("{} first-pass · {} reworked", eff.first_pass, eff.reworked)
+    } else {
+        "No resolved tasks".into()
+    };
+    if let Some(dpp) = eff.first_pass_delta_pp()
+        && dpp != 0
+    {
+        fp_tip.push_str(&format!(
+            " · {}{}pp {prior}",
+            if dpp > 0 { "+" } else { "−" },
+            dpp.abs()
+        ));
+    }
+
+    let tu = &dash.token_usage;
+    let totals_u = tu.totals.usage();
+    let cache_primary = totals_u
+        .cache_hit_ratio()
+        .map(|r| format!("{:.1}%", r * 100.0))
+        .unwrap_or_else(|| "—".into());
+    let cache_color = if totals_u.cache_hit_ratio().is_some() {
+        ACCENT
+    } else {
+        MUTED
+    };
+    let mut cache_tip = if !tu.is_empty() {
+        let mut s = format!(
+            "{} in · {} out",
+            format_tokens_compact(totals_u.total_input_tokens()),
+            format_tokens_compact(totals_u.output_tokens),
+        );
+        if let Some(sub_share) = tu.split.subagent_share() {
+            let main_pct = ((1.0 - sub_share) * 100.0).round() as usize;
+            let sub_pct = (sub_share * 100.0).round() as usize;
+            s.push_str(&format!(" · Main {main_pct}% / Sub {sub_pct}%"));
+        }
+        s
+    } else {
+        "No token usage".into()
+    };
+    if let Some(drop_pp) = tu.warm_cache_drop_pp()
+        && drop_pp >= 15
+    {
+        cache_tip.push_str(&format!(" · −{drop_pp}pp warm decay"));
+    }
+
+    let ctx = &tu.context_totals;
+    let ctx_primary = ctx
+        .near_limit_ratio()
+        .map(|r| format!("{:.0}%", r * 100.0))
+        .unwrap_or_else(|| "—".into());
+    let ctx_color = match ctx.near_limit_ratio() {
+        Some(r) if r >= 0.40 => DANGER,
+        Some(r) if r >= 0.20 => ATTENTION,
+        Some(_) => TEXT,
+        None => MUTED,
+    };
+    let ctx_secondary =
+        (ctx.samples > 0).then(|| (format!("{}/{}", ctx.near_limit_turns, ctx.samples), MUTED));
+    let ctx_tip = if let Some(avg) = ctx.avg_fill_ratio() {
+        format!(
+            "Avg fill {:.0}% · Peak {:.0}% · {} samples",
+            avg * 100.0,
+            f64::from(ctx.max_fill_bps) / 100.0,
+            ctx.samples,
+        )
+    } else {
+        "No context telemetry".into()
+    };
+
+    let kpi_cell = |title: &'static str,
+                    val: String,
+                    val_color: ThemeColor,
+                    secondary: Option<(String, ThemeColor)>,
+                    tip: String,
+                    left_divider: bool|
+     -> View {
+        let mut val_row = view().flex_row().items_baseline().gap_1p5().child(
+            text(val)
+                .font_family(MONO_FONT)
+                .tabular_nums()
+                .text_size(px(16.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(val_color),
+        );
+        if let Some((sec_txt, sec_col)) = secondary {
+            val_row = val_row.child(
+                text(sec_txt)
+                    .font_family(MONO_FONT)
+                    .tabular_nums()
+                    .text_size(px(11.5))
+                    .text_color(sec_col),
+            );
+        }
+        let mut cell = view()
+            .flex_1()
+            .min_w(px(0.))
+            .py_2()
+            .px_3()
+            .gap_1()
+            .tooltip(insights_tip(tip))
+            .child(
+                text(title)
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(MUTED),
+            )
+            .child(val_row);
+        if left_divider {
+            cell = cell.border_l_1().border_color(BORDER_SUBTLE);
+        }
+        cell
+    };
+
+    let strip = if narrow {
+        view()
+            .w_full()
+            .border_t_1()
+            .border_b_1()
+            .border_color(BORDER_SUBTLE)
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .border_b_1()
+                    .border_color(BORDER_SUBTLE)
+                    .child(kpi_cell(
+                        "Leverage",
+                        format_leverage(lev),
+                        TEXT,
+                        lev_secondary,
+                        lev_tip,
+                        false,
+                    ))
+                    .child(kpi_cell(
+                        "First-Pass",
+                        fp_primary,
+                        fp_color,
+                        fp_secondary,
+                        fp_tip,
+                        true,
+                    )),
+            )
+            .child(
+                view()
+                    .w_full()
+                    .flex_row()
+                    .child(kpi_cell(
+                        "Cache Hit",
+                        cache_primary,
+                        cache_color,
+                        None,
+                        cache_tip,
+                        false,
+                    ))
+                    .child(kpi_cell(
+                        "Context ≥80%",
+                        ctx_primary,
+                        ctx_color,
+                        ctx_secondary,
+                        ctx_tip,
+                        true,
+                    )),
+            )
+    } else {
+        view()
+            .w_full()
+            .flex_row()
+            .border_t_1()
+            .border_b_1()
+            .border_color(BORDER_SUBTLE)
+            .child(kpi_cell(
+                "Leverage",
+                format_leverage(lev),
+                TEXT,
+                lev_secondary,
+                lev_tip,
+                false,
+            ))
+            .child(kpi_cell(
+                "First-Pass",
+                fp_primary,
+                fp_color,
+                fp_secondary,
+                fp_tip,
+                true,
+            ))
+            .child(kpi_cell(
+                "Cache Hit",
+                cache_primary,
+                cache_color,
+                None,
+                cache_tip,
+                true,
+            ))
+            .child(kpi_cell(
+                "Context ≥80%",
+                ctx_primary,
+                ctx_color,
+                ctx_secondary,
+                ctx_tip,
+                true,
+            ))
+    };
+
+    let mut out = view().w_full().gap_2();
+    if notice_text.is_some() || has_host_filter || has_project_filter {
+        let mut util_left = view().flex_row().flex_wrap().items_center().gap_2();
+        if let Some(msg) = notice_text {
+            util_left = util_left.child(note(msg));
+        }
+        if has_host_filter {
+            util_left = util_left.child(compact_action(
+                "Clear Host filter",
+                Variant::Quiet,
+                move |_| {
+                    ui.insights.scope_host.set(String::new());
+                },
+            ));
+        }
+        if has_project_filter {
+            util_left = util_left.child(compact_action(
+                "Clear Project filter",
+                Variant::Quiet,
+                move |_| {
+                    ui.insights.scope_project.set(String::new());
+                },
+            ));
+        }
+        out = out.child(
+            view()
+                .w_full()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(util_left)
+                .child(
+                    view()
+                        .tooltip(insights_tip(format!(
+                            "{} · {}",
+                            dash.comparison_label, dash.timezone
+                        )))
+                        .child(note(prior)),
+                ),
+        );
+    }
+    out.child(strip)
 }
 
 fn render_project_card(
     ui: Ui,
     p: &ProjectStat,
     total_all_ms: u64,
+    baseline_known: bool,
     dot_color: AdaptiveColor,
     is_selected: bool,
 ) -> impl IntoElement {
@@ -2089,10 +2437,16 @@ fn render_project_card(
         .map(|pt| pt.label.clone())
         .unwrap_or_default();
 
+    let duration_with_share = if total_all_ms > 0 {
+        format!("{} ({share_pct}%)", format_duration_compact(total_ms))
+    } else {
+        format_duration_compact(total_ms)
+    };
+
     let card_body = view()
         .w_full()
         .gap_2p5()
-        // Row 1: Identity + share %
+        // Row 1: Identity + Leverage (+ delta) only
         .child(
             view()
                 .w_full()
@@ -2129,20 +2483,16 @@ fn render_project_card(
                             when(move || has_badge, move || note(b.clone()).flex_shrink_0())
                         }),
                 )
-                .child(
-                    text(if total_all_ms > 0 {
-                        format!("{share_pct}%")
-                    } else {
-                        "—".into()
-                    })
-                    .font_family(MONO_FONT)
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if is_selected { ACCENT } else { MUTED })
-                    .flex_shrink_0(),
-                ),
+                .child(render_leverage_badge(
+                    p.agent_ms,
+                    p.dwell_ms,
+                    p.prev_agent_ms,
+                    p.prev_dwell_ms,
+                    baseline_known,
+                    is_selected,
+                )),
         )
-        // Row 2: Compact summary stats
+        // Row 2: Compact summary stats (duration + share % moved here)
         .child(
             view()
                 .flex_row()
@@ -2150,9 +2500,10 @@ fn render_project_card(
                 .items_baseline()
                 .gap_2p5()
                 .child(
-                    text(format_duration_compact(total_ms))
+                    text(duration_with_share)
                         .font_family(MONO_FONT)
-                        .text_size(px(14.))
+                        .tabular_nums()
+                        .text_size(px(13.5))
                         .font_weight(FontWeight::BOLD)
                         .text_color(TEXT),
                 )
@@ -2284,7 +2635,8 @@ fn render_projects(ui: Ui, dash: &Dashboard, project_order: &[String], narrow: b
             .map(|p| {
                 let is_sel = active_scope == p.id;
                 let dot_color = project_color(Some(&p.id), project_order);
-                render_project_card(ui, p, total_all_ms, dot_color, is_sel).into_element()
+                render_project_card(ui, p, total_all_ms, dash.baseline_known, dot_color, is_sel)
+                    .into_element()
             })
             .collect();
         sec = sec.child(render_two_col_grid(narrow, cards));
@@ -2296,6 +2648,7 @@ fn render_machine_card(
     ui: Ui,
     h: &HostStat,
     total_all_ms: u64,
+    baseline_known: bool,
     is_selected: bool,
 ) -> impl IntoElement {
     let hid = h.id.clone();
@@ -2328,15 +2681,22 @@ fn render_machine_card(
             .join(" · ")
     };
 
+    let duration_with_share = if total_all_ms > 0 {
+        format!("{} ({share_pct}%)", format_duration_compact(total_ms))
+    } else {
+        format_duration_compact(total_ms)
+    };
+
     let mut meta_row = view()
         .flex_row()
         .flex_wrap()
         .items_baseline()
         .gap_2p5()
         .child(
-            text(format_duration_compact(total_ms))
+            text(duration_with_share)
                 .font_family(MONO_FONT)
-                .text_size(px(14.))
+                .tabular_nums()
+                .text_size(px(13.5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(TEXT),
         )
@@ -2420,18 +2780,14 @@ fn render_machine_card(
                             }
                         }),
                 )
-                .child(
-                    text(if total_all_ms > 0 {
-                        format!("{share_pct}%")
-                    } else {
-                        "—".into()
-                    })
-                    .font_family(MONO_FONT)
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if is_selected { ACCENT } else { MUTED })
-                    .flex_shrink_0(),
-                ),
+                .child(render_leverage_badge(
+                    h.agent_ms,
+                    h.dwell_ms,
+                    h.prev_agent_ms,
+                    h.prev_dwell_ms,
+                    baseline_known,
+                    is_selected,
+                )),
         )
         // Row 2: Compact summary stats
         .child(meta_row)
@@ -2537,7 +2893,7 @@ fn render_machines(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
         .iter()
         .map(|h| {
             let is_sel = active_host == h.id;
-            render_machine_card(ui, h, total_all_ms, is_sel).into_element()
+            render_machine_card(ui, h, total_all_ms, dash.baseline_known, is_sel).into_element()
         })
         .collect();
     sec.child(render_two_col_grid(narrow, cards))
@@ -3038,6 +3394,7 @@ fn render_token_usage_chart(buckets: &[TokenUsageBucket]) -> View {
 
 fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
     let group = ui.insights.token_usage_group.get();
+    let diag_open = ui.insights.diagnostics_open.get();
     let tu = &dash.token_usage;
     let totals = tu.totals.usage();
     let total_in = totals.total_input_tokens();
@@ -3059,6 +3416,11 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
             "{} out",
             format_tokens_compact(totals.output_tokens)
         ));
+        if let Some(sub_share) = tu.split.subagent_share() {
+            let main_pct = ((1.0 - sub_share) * 100.0).round() as usize;
+            let sub_pct = (sub_share * 100.0).round() as usize;
+            summary_parts.push(format!("Main {main_pct}% / Sub {sub_pct}%"));
+        }
         header_left = header_left.child(
             mono_val(summary_parts.join(" · "), 11.5)
                 .text_color(MUTED)
@@ -3101,6 +3463,8 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
         subtitle: String,
         usage: canban_types::TokenUsage,
         turns: u64,
+        context: canban_types::ContextPressureStat,
+        subagent: TokenUsageBucket,
         color: AdaptiveColor,
     }
 
@@ -3114,6 +3478,8 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                 subtitle: m.runtime.clone(),
                 usage: m.usage(),
                 turns: m.turns,
+                context: m.context,
+                subagent: m.subagent.clone(),
                 color: host_color(idx, false),
             })
             .collect(),
@@ -3126,22 +3492,71 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                 subtitle: String::new(),
                 usage: r.usage(),
                 turns: r.turns,
+                context: r.context,
+                subagent: r.subagent.clone(),
                 color: host_color(idx, false),
             })
             .collect(),
     };
 
+    let table_header = view()
+        .w_full()
+        .pb_1()
+        .px_1()
+        .border_b_1()
+        .border_color(BORDER_SUBTLE)
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .child(
+            note(if group == TokenUsageGroup::Model {
+                "Model"
+            } else {
+                "Runtime"
+            })
+            .w(px(if narrow { 132. } else { 184. }))
+            .flex_shrink_0(),
+        )
+        .child(note("Cache").flex_1().min_w(px(0.)))
+        .child(
+            view()
+                .w(px(64.))
+                .flex_shrink_0()
+                .flex_row()
+                .justify_end()
+                .child(note("Context")),
+        )
+        .child(
+            view()
+                .w(px(72.))
+                .flex_shrink_0()
+                .flex_row()
+                .justify_end()
+                .child(note("Tokens")),
+        );
+
     let list_rows: Vec<AnyElement> = rows
         .into_iter()
         .map(|r| {
             let row_in = r.usage.total_input_tokens();
+            let row_total = r.usage.total_tokens();
             let cache_ratio = r.usage.cache_hit_ratio();
             let bar_fill = cache_ratio.unwrap_or(0.0).clamp(0.0, 1.0) as f32;
             let cache_txt = cache_ratio
                 .map(|ratio| format!("{:.0}%", ratio * 100.0))
                 .unwrap_or_else(|| "—".into());
-            let in_txt = format!("{} in", format_tokens_compact(row_in));
-            let out_txt = format!("{} out", format_tokens_compact(r.usage.output_tokens));
+            let ctx_txt = r
+                .context
+                .avg_fill_ratio()
+                .map(|avg| format!("{:.0}%", avg * 100.0))
+                .unwrap_or_else(|| "—".into());
+            let ctx_color = match r.context.near_limit_ratio() {
+                Some(nr) if nr >= 0.40 => DANGER,
+                Some(nr) if nr >= 0.20 => ATTENTION,
+                Some(_) => TEXT,
+                None => MUTED,
+            };
+            let total_txt = format_tokens_compact(row_total);
 
             let mut tip = if r.subtitle.is_empty() {
                 r.title.clone()
@@ -3169,12 +3584,28 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                 r.turns,
                 if r.turns == 1 { "turn" } else { "turns" }
             ));
+            if let Some(nr) = r.context.near_limit_ratio() {
+                tip.push_str(&format!(
+                    " · Context ≥80%: {:.0}% ({}/{}) · Peak {:.0}%",
+                    nr * 100.0,
+                    r.context.near_limit_turns,
+                    r.context.samples,
+                    f64::from(r.context.max_fill_bps) / 100.0,
+                ));
+            }
+            if r.subagent.turns > 0 {
+                tip.push_str(&format!(
+                    " · Subagent {} ({} turns)",
+                    format_tokens_compact(r.subagent.usage().total_tokens()),
+                    r.subagent.turns,
+                ));
+            }
 
             let bar = view()
                 .flex_1()
-                .min_w(px(100.))
-                .h(px(8.))
-                .rounded(px(4.))
+                .min_w(px(72.))
+                .h(px(7.))
+                .rounded(px(3.5))
                 .bg(INSET)
                 .overflow_hidden()
                 .flex_row()
@@ -3183,7 +3614,7 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                         .flex_grow(bar_fill)
                         .basis(px(0.))
                         .h_full()
-                        .rounded(px(4.))
+                        .rounded(px(3.5))
                         .bg(r.color),
                 )
                 .child(
@@ -3193,12 +3624,12 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                         .h_full(),
                 );
 
-            let mut item = view()
+            view()
                 .w_full()
                 .py_2()
                 .px_1()
                 .border_b_1()
-                .border_color(alpha_tint(BORDER, 0.45))
+                .border_color(BORDER_SUBTLE)
                 .hover(|s| s.bg(CARD_HOVER))
                 .flex_row()
                 .items_center()
@@ -3206,7 +3637,7 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                 .tooltip(insights_tip(tip))
                 .child(
                     view()
-                        .w(px(164.))
+                        .w(px(if narrow { 132. } else { 184. }))
                         .flex_shrink_0()
                         .flex_row()
                         .items_center()
@@ -3227,35 +3658,40 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                                 .flex_1()
                                 .min_w(px(0.)),
                         ),
-                );
-            if !narrow && !r.subtitle.is_empty() {
-                item = item.child(note(r.subtitle).w(px(84.)).flex_shrink_0().truncate());
-            }
-            item.child(bar)
+                )
                 .child(
                     view()
-                        .w(px(44.))
-                        .flex_shrink_0()
+                        .flex_1()
+                        .min_w(px(0.))
                         .flex_row()
-                        .justify_end()
+                        .items_center()
+                        .gap_2()
+                        .child(bar)
                         .child(
-                            mono_val(cache_txt, 12.)
-                                .font_weight(FontWeight::MEDIUM)
-                                .tabular_nums(),
+                            view()
+                                .w(px(40.))
+                                .flex_shrink_0()
+                                .flex_row()
+                                .justify_end()
+                                .child(
+                                    mono_val(cache_txt, 12.)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .tabular_nums(),
+                                ),
                         ),
                 )
                 .child(
                     view()
-                        .w(px(76.))
+                        .w(px(64.))
                         .flex_shrink_0()
                         .flex_row()
                         .justify_end()
                         .child(
-                            text(in_txt)
+                            text(ctx_txt)
                                 .font_family(MONO_FONT)
                                 .tabular_nums()
-                                .text_size(px(11.5))
-                                .text_color(MUTED),
+                                .text_size(px(12.))
+                                .text_color(ctx_color),
                         ),
                 )
                 .child(
@@ -3265,10 +3701,10 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
                         .flex_row()
                         .justify_end()
                         .child(
-                            text(out_txt)
+                            text(total_txt)
                                 .font_family(MONO_FONT)
                                 .tabular_nums()
-                                .text_size(px(11.5))
+                                .text_size(px(12.))
                                 .text_color(MUTED),
                         ),
                 )
@@ -3277,10 +3713,580 @@ fn render_token_usage(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
         .collect();
 
     let mut out = sec;
+
+    if let Some(sub_share) = tu.split.subagent_share() {
+        let main_tok = tu.split.main.usage().total_tokens();
+        let sub_tok = tu.split.subagent.usage().total_tokens();
+        let main_pct = ((1.0 - sub_share) * 100.0).round() as usize;
+        let sub_pct = (sub_share * 100.0).round() as usize;
+        let main_cache = tu
+            .split
+            .main
+            .usage()
+            .cache_hit_ratio()
+            .map(|r| format!("{:.0}%", r * 100.0))
+            .unwrap_or_else(|| "—".into());
+        let sub_cache = tu
+            .split
+            .subagent
+            .usage()
+            .cache_hit_ratio()
+            .map(|r| format!("{:.0}%", r * 100.0))
+            .unwrap_or_else(|| "—".into());
+        let split_tip = format!(
+            "Main {main_pct}% ({} · Cache {main_cache}) · Subagent {sub_pct}% ({} · Cache {sub_cache})",
+            format_tokens_compact(main_tok),
+            format_tokens_compact(sub_tok),
+        );
+        out = out.child(
+            view()
+                .w_full()
+                .h(px(8.))
+                .rounded(px(4.))
+                .bg(INSET)
+                .overflow_hidden()
+                .flex_row()
+                .tooltip(insights_tip(split_tip))
+                .child(
+                    view()
+                        .flex_grow((1.0 - sub_share).max(0.0) as f32)
+                        .basis(px(0.))
+                        .h_full()
+                        .bg(ACCENT),
+                )
+                .child(
+                    view()
+                        .flex_grow(sub_share.max(0.0) as f32)
+                        .basis(px(0.))
+                        .h_full()
+                        .bg(ATTENTION),
+                ),
+        );
+    }
+
     if tu.buckets.len() >= 2 {
         out = out.child(render_token_usage_chart(&tu.buckets));
     }
-    out.child(view().w_full().children(list_rows))
+    out = out.child(view().w_full().child(table_header).children(list_rows));
+
+    if tu.has_diagnostics() {
+        let drop_pp = tu.warm_cache_drop_pp();
+        let right_signal: Option<(String, ThemeColor)> = if let Some(pp) = drop_pp
+            && pp >= 15
+        {
+            Some((format!("−{pp}pp decay"), ATTENTION))
+        } else if !tu.top_cache_busters.is_empty() {
+            let n = tu.top_cache_busters.len().min(10);
+            Some((
+                format!("{n} {}", if n == 1 { "thread" } else { "threads" }),
+                MUTED,
+            ))
+        } else {
+            None
+        };
+
+        let mut trigger = press_target()
+            .w_full()
+            .py_2()
+            .px_1()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .hover(|s| s.bg(CARD_HOVER))
+            .on_press(move |_: &()| intent(ui, "toggle-diagnostics"))
+            .child(
+                text(if diag_open {
+                    "▾ Cache Diagnostics"
+                } else {
+                    "▸ Cache Diagnostics"
+                })
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(TEXT),
+            );
+        if let Some((sig_txt, sig_col)) = right_signal {
+            trigger = trigger.child(
+                text(sig_txt)
+                    .font_family(MONO_FONT)
+                    .tabular_nums()
+                    .text_size(px(11.5))
+                    .text_color(sig_col),
+            );
+        }
+
+        let diag_body = if diag_open {
+            let mut panel = view().w_full().gap_3().pt_2().pb_1();
+
+            if !tu.turn_decay.is_empty() {
+                let cols: Vec<AnyElement> = (0..5)
+                    .map(|idx| {
+                        let b = tu.turn_decay.get(idx);
+                        let lbl = canban_types::TURN_DECAY_LABELS[idx];
+                        let ratio = b.and_then(|x| x.cache_hit_ratio());
+                        let pct_txt = ratio
+                            .map(|r| format!("{:.0}%", r * 100.0))
+                            .unwrap_or_else(|| "—".into());
+                        let fill_h = ratio
+                            .map(|r| (r * 36.0).round().max(2.0) as f32)
+                            .unwrap_or(0.0);
+                        let turns = b.map(|x| x.turns).unwrap_or(0);
+                        let mut tip = format!("{lbl} · Cache {pct_txt} · {turns} turns");
+                        if let Some(avg) = b.and_then(|x| x.context.avg_fill_ratio()) {
+                            tip.push_str(&format!(" · Avg fill {:.0}%", avg * 100.0));
+                        }
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .items_center()
+                            .gap_1()
+                            .tooltip(insights_tip(tip))
+                            .child(
+                                view()
+                                    .w(px(28.))
+                                    .h(px(36.))
+                                    .rounded(px(3.))
+                                    .bg(INSET)
+                                    .justify_end()
+                                    .overflow_hidden()
+                                    .child(view().w_full().h(px(fill_h)).bg(if idx == 0 {
+                                        MUTED
+                                    } else {
+                                        ACCENT
+                                    })),
+                            )
+                            .child(
+                                text(pct_txt)
+                                    .font_family(MONO_FONT)
+                                    .tabular_nums()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(TEXT),
+                            )
+                            .child(note(lbl))
+                            .into_element()
+                    })
+                    .collect();
+                panel = panel.child(view().w_full().flex_row().gap_2().children(cols));
+            }
+
+            if !tu.top_cache_busters.is_empty() {
+                let buster_rows: Vec<AnyElement> = tu
+                    .top_cache_busters
+                    .iter()
+                    .take(10)
+                    .map(|b| {
+                        let warm_pct = b
+                            .warm_cache_hit_ratio()
+                            .map(|r| format!("{:.0}%", r * 100.0))
+                            .unwrap_or_else(|| "—".into());
+                        let peak_txt = if b.peak_context_fill_bps > 0 {
+                            format!("{:.0}%", f64::from(b.peak_context_fill_bps) / 100.0)
+                        } else {
+                            "—".into()
+                        };
+                        let uncached_txt = format_tokens_compact(b.warm_uncached_input);
+                        let mut tip = format!(
+                            "{} · {} · {} warm uncached · Warm cache {warm_pct} · Peak context {peak_txt} · {} warm turns",
+                            b.title, b.primary_model, uncached_txt, b.warm_turns
+                        );
+                        if b.session_resets > 0 {
+                            tip.push_str(&format!(" · {} resets", b.session_resets));
+                        }
+                        if b.archived {
+                            tip.push_str(" · archived");
+                        }
+
+                        let mut title_row = view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                label(b.title.clone())
+                                    .text_size(px(12.))
+                                    .text_color(if b.navigable { TEXT } else { MUTED })
+                                    .truncate()
+                                    .flex_1()
+                                    .min_w(px(0.)),
+                            );
+                        if b.archived {
+                            title_row = title_row.child(note("archived").flex_shrink_0());
+                        }
+                        let row_inner = view()
+                            .w_full()
+                            .py_1p5()
+                            .px_1()
+                            .border_b_1()
+                            .border_color(BORDER_SUBTLE)
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .tooltip(insights_tip(tip))
+                            .child(title_row)
+                            .child(
+                                note(b.primary_model.clone())
+                                    .w(px(110.))
+                                    .flex_shrink_0()
+                                    .truncate(),
+                            )
+                            .child(
+                                view()
+                                    .w(px(64.))
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .justify_end()
+                                    .child(
+                                        text(uncached_txt)
+                                            .font_family(MONO_FONT)
+                                            .tabular_nums()
+                                            .text_size(px(11.5))
+                                            .text_color(ATTENTION),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .w(px(40.))
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .justify_end()
+                                    .child(mono_val(warm_pct, 11.5).tabular_nums()),
+                            )
+                            .child(
+                                view()
+                                    .w(px(40.))
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .justify_end()
+                                    .child(
+                                        text(peak_txt)
+                                            .font_family(MONO_FONT)
+                                            .tabular_nums()
+                                            .text_size(px(11.5))
+                                            .text_color(if b.peak_context_fill_bps >= 8000 {
+                                                ATTENTION
+                                            } else {
+                                                MUTED
+                                            }),
+                                    ),
+                            );
+
+                        if b.navigable {
+                            let cid_opt = b.card_id.clone();
+                            let tid = b.thread_id.clone();
+                            press_target()
+                                .w_full()
+                                .hover(|s| s.bg(CARD_HOVER))
+                                .on_press(move |_: &()| {
+                                    if let Some(cid) = cid_opt.clone() {
+                                        ui.open_card(cid);
+                                    } else {
+                                        crate::chats::state::open_thread(ui, tid.clone());
+                                    }
+                                })
+                                .child(row_inner)
+                                .into_element()
+                        } else {
+                            row_inner.into_element()
+                        }
+                    })
+                    .collect();
+                panel = panel.child(view().w_full().children(buster_rows));
+            }
+            Some(panel)
+        } else {
+            None
+        };
+
+        let mut diag_wrap = view().w_full().pt_1().child(trigger);
+        if let Some(body) = diag_body {
+            diag_wrap = diag_wrap.child(body);
+        }
+        out = out.child(diag_wrap);
+    }
+
+    out
+}
+
+fn render_delivery_effort(ui: Ui, dash: &Dashboard, narrow: bool) -> View {
+    let group = ui.insights.effort_group.get();
+    let eff = &dash.task_effort;
+
+    let mut header_left = view()
+        .flex_row()
+        .flex_wrap()
+        .items_baseline()
+        .gap_2()
+        .child(heading("Delivery & Task Effort"));
+
+    if !eff.is_empty() {
+        let mut parts = vec![format!("{} resolved", eff.resolved)];
+        if let Some(fp) = eff.first_pass_rate_pct() {
+            parts.push(format!("First-Pass {fp}%"));
+        }
+        if let Some(tok) = eff.median_tokens {
+            parts.push(format!("Med {} tok", format_tokens_compact(tok)));
+        }
+        if let Some(turns) = eff.median_turns {
+            parts.push(format!("{turns} turns"));
+        }
+        if let Some(ms) = eff.median_agent_ms {
+            parts.push(format_duration_compact(ms));
+        }
+        header_left = header_left.child(
+            mono_val(parts.join(" · "), 11.5)
+                .text_color(MUTED)
+                .tabular_nums(),
+        );
+    }
+
+    let sec = section_wrap().child(
+        view()
+            .w_full()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(header_left)
+            .child(
+                row()
+                    .child(choice(
+                        ui,
+                        "Project",
+                        "effort-group-project",
+                        group == EffortGroup::Project,
+                    ))
+                    .child(choice(
+                        ui,
+                        "Model",
+                        "effort-group-model",
+                        group == EffortGroup::Model,
+                    ))
+                    .child(choice(
+                        ui,
+                        "Runtime",
+                        "effort-group-runtime",
+                        group == EffortGroup::Runtime,
+                    )),
+            ),
+    );
+
+    if eff.is_empty() {
+        return sec.child(note("No resolved tasks"));
+    }
+
+    let fp_frac = (eff.first_pass as f32 / eff.resolved.max(1) as f32).clamp(0.0, 1.0);
+    let rw_frac = (1.0 - fp_frac).max(0.0);
+    let fp_bar = view()
+        .w_full()
+        .h(px(8.))
+        .rounded(px(4.))
+        .bg(INSET)
+        .overflow_hidden()
+        .flex_row()
+        .tooltip(insights_tip(format!(
+            "First-Pass {} ({}) · Reworked {} ({})",
+            eff.first_pass,
+            eff.first_pass_rate_pct()
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| "—".into()),
+            eff.reworked,
+            eff.first_pass_rate_pct()
+                .map(|p| format!("{}%", 100usize.saturating_sub(p)))
+                .unwrap_or_else(|| "—".into()),
+        )))
+        .child(view().flex_grow(fp_frac).basis(px(0.)).h_full().bg(SUCCESS))
+        .child(
+            view()
+                .flex_grow(rw_frac)
+                .basis(px(0.))
+                .h_full()
+                .bg(ATTENTION),
+        );
+
+    let rows = match group {
+        EffortGroup::Project => &eff.by_project,
+        EffortGroup::Model => &eff.by_model,
+        EffortGroup::Runtime => &eff.by_runtime,
+    };
+
+    let scope_col_label = match group {
+        EffortGroup::Project => "Project",
+        EffortGroup::Model => "Model",
+        EffortGroup::Runtime => "Runtime",
+    };
+
+    let mut header = view()
+        .w_full()
+        .pb_1()
+        .px_1()
+        .border_b_1()
+        .border_color(BORDER_SUBTLE)
+        .flex_row()
+        .items_center()
+        .gap_3()
+        .child(note(scope_col_label).flex_1().min_w(px(0.)))
+        .child(
+            view()
+                .w(px(56.))
+                .flex_shrink_0()
+                .flex_row()
+                .justify_end()
+                .child(note("Resolved")),
+        )
+        .child(
+            view()
+                .w(px(64.))
+                .flex_shrink_0()
+                .flex_row()
+                .justify_end()
+                .child(note("1st-Pass")),
+        )
+        .child(
+            view()
+                .w(px(76.))
+                .flex_shrink_0()
+                .flex_row()
+                .justify_end()
+                .child(note("Med Tok")),
+        );
+    if !narrow {
+        header = header
+            .child(
+                view()
+                    .w(px(68.))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .justify_end()
+                    .child(note("Med Turns")),
+            )
+            .child(
+                view()
+                    .w(px(68.))
+                    .flex_shrink_0()
+                    .flex_row()
+                    .justify_end()
+                    .child(note("Med Time")),
+            );
+    }
+
+    let list_rows: Vec<AnyElement> = rows
+        .iter()
+        .map(|r| {
+            let fp_txt = r
+                .first_pass_rate_pct()
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| "—".into());
+            let fp_col = match r.first_pass_rate_pct() {
+                Some(p) if p >= 80 => SUCCESS,
+                Some(_) => ATTENTION,
+                None => MUTED,
+            };
+            let tok_txt = r
+                .median_tokens
+                .map(format_tokens_compact)
+                .unwrap_or_else(|| "—".into());
+            let turns_txt = r
+                .median_turns
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "—".into());
+            let time_txt = r
+                .median_agent_ms
+                .map(format_duration_compact)
+                .unwrap_or_else(|| "—".into());
+            let tip = format!(
+                "{} · {} resolved ({} first-pass · {} reworked) · Med tok {tok_txt} (n={}) · Med turns {turns_txt} (n={}) · Med time {time_txt} (n={})",
+                r.label, r.resolved, r.first_pass, r.reworked, r.n_tokens, r.n_turns, r.n_duration,
+            );
+            let mut item = view()
+                .w_full()
+                .py_2()
+                .px_1()
+                .border_b_1()
+                .border_color(BORDER_SUBTLE)
+                .hover(|s| s.bg(CARD_HOVER))
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .tooltip(insights_tip(tip))
+                .child(
+                    label(r.label.clone())
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .truncate()
+                        .flex_1()
+                        .min_w(px(0.)),
+                )
+                .child(
+                    view()
+                        .w(px(56.))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .justify_end()
+                        .child(mono_val(r.resolved.to_string(), 12.).tabular_nums()),
+                )
+                .child(
+                    view()
+                        .w(px(64.))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .justify_end()
+                        .child(
+                            text(fp_txt)
+                                .font_family(MONO_FONT)
+                                .tabular_nums()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fp_col),
+                        ),
+                )
+                .child(
+                    view()
+                        .w(px(76.))
+                        .flex_shrink_0()
+                        .flex_row()
+                        .justify_end()
+                        .child(mono_val(tok_txt, 12.).tabular_nums()),
+                );
+            if !narrow {
+                item = item
+                    .child(
+                        view()
+                            .w(px(68.))
+                            .flex_shrink_0()
+                            .flex_row()
+                            .justify_end()
+                            .child(
+                                text(turns_txt)
+                                    .font_family(MONO_FONT)
+                                    .tabular_nums()
+                                    .text_size(px(12.))
+                                    .text_color(MUTED),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .w(px(68.))
+                            .flex_shrink_0()
+                            .flex_row()
+                            .justify_end()
+                            .child(
+                                text(time_txt)
+                                    .font_family(MONO_FONT)
+                                    .tabular_nums()
+                                    .text_size(px(12.))
+                                    .text_color(MUTED),
+                            ),
+                    );
+            }
+            item.into_element()
+        })
+        .collect();
+
+    sec.child(fp_bar)
+        .child(view().w_full().child(header).children(list_rows))
 }
 
 fn render_unavailable_hosts(ui: Ui) -> Option<View> {
@@ -3385,6 +4391,11 @@ fn merged_insights_profiles(ui: Ui) -> Vec<canban_types::RuntimeConfig> {
         }
     }
     out
+}
+
+#[allow(dead_code)]
+pub(crate) fn compute_dashboard_for_ui(ui: Ui) -> Option<Dashboard> {
+    dashboard(ui)
 }
 
 fn dashboard(ui: Ui) -> Option<Dashboard> {
@@ -3519,7 +4530,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                 let mut body = view()
                                     .gap_5()
                                     .min_w(px(0.))
-                                    .child(render_summary_bar(ui, &dash))
+                                    .child(render_summary_bar(ui, &dash, narrow))
                                     .child(render_projects(ui, &dash, &project_order, narrow));
 
                                 if !dash.host_stats.is_empty() {
@@ -3528,7 +4539,8 @@ pub fn screen(ui: Ui) -> impl IntoElement {
 
                                 body = body
                                     .child(render_agents(ui, &dash, narrow))
-                                    .child(render_token_usage(ui, &dash, narrow));
+                                    .child(render_token_usage(ui, &dash, narrow))
+                                    .child(render_delivery_effort(ui, &dash, narrow));
 
                                 if let Some(unavail) = render_unavailable_hosts(ui) {
                                     body = body.child(unavail);

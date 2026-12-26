@@ -214,13 +214,18 @@ impl<'a> WorkflowTx<'a> {
     }
 
     fn record(&self, run: &WorkflowRun, kind: &str, message: &str) -> Result<()> {
-        let actor = if kind == "workflow.approved" {
+        let actor = if matches!(kind, "workflow.approved" | "workflow.rework") {
             "user"
         } else {
             "system"
         };
         let mut data =
             json!({"workflow_run_id":run.id,"step":run.step,"visit":run.visit,"state":run.state});
+        if kind == "workflow.rework" {
+            data["decision"] = json!("rework");
+        } else if kind == "workflow.approved" {
+            data["decision"] = json!("approved");
+        }
         if let Some(card_id) = &run.card_id {
             let card: Card = self.db.get(card_id)?;
             self.log_card(
@@ -1122,7 +1127,11 @@ impl<'a> WorkflowTx<'a> {
         self.advance_step(run, to);
         self.record(
             run,
-            "workflow.approved",
+            if rework {
+                "workflow.rework"
+            } else {
+                "workflow.approved"
+            },
             if rework {
                 clean_feedback.unwrap_or("Changes requested")
             } else {

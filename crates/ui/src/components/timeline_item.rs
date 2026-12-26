@@ -64,6 +64,7 @@ fn milestone_style(kind: &str) -> MilestoneStyle {
         | "github.pr.ci_failed"
         | "workflow.script_failed" => MilestoneStyle::Danger,
         "workflow.waiting_for_human"
+        | "workflow.rework"
         | "execution.input_required"
         | "review.merge_conflict"
         | "github.pr_merge_attention"

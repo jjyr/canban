@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 37;
+pub const CURRENT: u32 = 38;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -158,6 +158,11 @@ const STEPS: &[Migration] = &[
         version: 37,
         up: token_usage_up,
         down: token_usage_down,
+    },
+    Migration {
+        version: 38,
+        up: insights_stage2_indexes_up,
+        down: insights_stage2_indexes_down,
     },
 ];
 
@@ -1521,6 +1526,24 @@ fn token_usage_up(tx: &Transaction<'_>) -> Result<()> {
 
 fn token_usage_down(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch("DROP TABLE IF EXISTS token_usage;")?;
+    Ok(())
+}
+
+fn insights_stage2_indexes_up(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS token_usage_project_time ON token_usage(project_id, created_at);\
+         CREATE INDEX IF NOT EXISTS token_usage_card_time ON token_usage(card_id, created_at) WHERE card_id IS NOT NULL;\
+         CREATE INDEX IF NOT EXISTS activity_segments_card_kind ON activity_segments(card_id, kind, start_ms) WHERE card_id IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
+fn insights_stage2_indexes_down(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS activity_segments_card_kind;\
+         DROP INDEX IF EXISTS token_usage_card_time;\
+         DROP INDEX IF EXISTS token_usage_project_time;",
+    )?;
     Ok(())
 }
 

@@ -18,6 +18,7 @@ pub use chrome::{
 };
 pub mod diff;
 pub(crate) mod file_preview;
+pub mod insights;
 pub mod orchestration;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod pairing;
@@ -117,6 +118,7 @@ pub enum MobileRoute {
     },
     Schedules,
     Channels,
+    Insights,
     Swarm {
         thread_id: String,
         swarm_id: String,
@@ -133,6 +135,7 @@ impl MobileRoute {
             Self::HostDetail { host_id } => format!("host:{host_id}"),
             Self::Schedules => "schedules".to_owned(),
             Self::Channels => "channels".to_owned(),
+            Self::Insights => "insights".to_owned(),
             Self::Swarm { swarm_id, .. } => format!("swarm:{swarm_id}"),
         }
     }
@@ -277,6 +280,7 @@ impl MobileState {
                     MobileRoute::HostDetail { .. } => "Host",
                     MobileRoute::Schedules => "Schedules",
                     MobileRoute::Channels => "Channels",
+                    MobileRoute::Insights => "Insights",
                     MobileRoute::Swarm { .. } => "Swarm",
                 }
             } else {
@@ -366,6 +370,10 @@ impl MobileState {
 
     pub fn push_channels(self) {
         self.push_route(MobileRoute::Channels);
+    }
+
+    pub fn push_insights(self) {
+        self.push_route(MobileRoute::Insights);
     }
 
     pub fn push_swarm(self, thread_id: String, swarm_id: String, title: String) {
@@ -512,6 +520,10 @@ impl MobileState {
             self.open_tab_route(MobileTab::Settings, MobileRoute::Channels);
             return;
         }
+        if target.insights {
+            self.open_tab_route(MobileTab::Settings, MobileRoute::Insights);
+            return;
+        }
         if let Some(host_id) = target.host_id {
             self.open_tab_route(MobileTab::Settings, MobileRoute::HostDetail { host_id });
             return;
@@ -584,6 +596,10 @@ impl MobileState {
             Some(MobileRoute::Channels) => (
                 "#settings/channels".to_owned(),
                 "Channels · Canban".to_owned(),
+            ),
+            Some(MobileRoute::Insights) => (
+                "#settings/insights".to_owned(),
+                "Insights · Canban".to_owned(),
             ),
             Some(MobileRoute::HostDetail { host_id }) => {
                 let hash = format!("#settings/host/{}", encode_hash_segment(&host_id));
@@ -703,6 +719,7 @@ pub struct DeepLinkTarget {
     pub host_id: Option<String>,
     pub schedules: bool,
     pub channels: bool,
+    pub insights: bool,
 }
 
 impl DeepLinkTarget {
@@ -759,6 +776,11 @@ impl DeepLinkTarget {
                 Some("channels") => {
                     target.tab = Some(MobileTab::Settings);
                     target.channels = true;
+                    Some(target)
+                }
+                Some("insights") => {
+                    target.tab = Some(MobileTab::Settings);
+                    target.insights = true;
                     Some(target)
                 }
                 Some("host") => {
@@ -1556,6 +1578,7 @@ fn render_pushed_route(ui: Ui, state: MobileState, route: MobileRoute) -> AnyEle
         }
         MobileRoute::Schedules => schedules::pushed_page(ui, state).into_element(),
         MobileRoute::Channels => channels::screen(ui, state).into_element(),
+        MobileRoute::Insights => insights::pushed_page(ui, state).into_element(),
         MobileRoute::Swarm {
             thread_id,
             swarm_id,

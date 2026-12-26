@@ -175,6 +175,7 @@ pub fn activity_header(actor: String, kind: &str, time: u64) -> impl IntoElement
         "workspace.prepared" => "Workspace prepared",
         "workflow.waiting_for_human" => "Human review required",
         "workflow.approved" => "Workflow approved",
+        "workflow.rework" => "Changes requested",
         "workflow.script_started" => "Script started",
         "workflow.script_completed" => "Script completed",
         "workflow.script_failed" => "Script failed",

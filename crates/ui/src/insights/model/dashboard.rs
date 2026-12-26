@@ -1217,10 +1217,35 @@ pub fn compute_dashboard_scoped<Tz: TimeZone>(
     let mut host_daily_time: BTreeMap<String, BTreeMap<NaiveDate, (u64, u64)>> = BTreeMap::new();
     let mut other_dwell_ms = 0u64;
     let mut other_agent_ms = 0u64;
+    let mut prev_other_dwell_ms = 0u64;
+    let mut prev_other_agent_ms = 0u64;
     if range == RangeWindow::Today {
         let day_span = until.saturating_sub(from).max(1);
         for pid in projects.keys() {
             project_load_raw.insert(pid.clone(), vec![0u64; 8]);
+        }
+        for seg in &prev_segments {
+            let dur = seg.duration_ms();
+            if dur == 0 {
+                continue;
+            }
+            let pid = seg.project_id.as_deref().filter(|s| !s.is_empty());
+            match seg.kind {
+                ActivityKind::Dwell => {
+                    if let Some(p) = pid.and_then(|id| projects.get_mut(id)) {
+                        p.prev_dwell_ms = p.prev_dwell_ms.saturating_add(dur);
+                    } else if scope.is_none() {
+                        prev_other_dwell_ms = prev_other_dwell_ms.saturating_add(dur);
+                    }
+                }
+                ActivityKind::Agent => {
+                    if let Some(p) = pid.and_then(|id| projects.get_mut(id)) {
+                        p.prev_agent_ms = p.prev_agent_ms.saturating_add(dur);
+                    } else if scope.is_none() {
+                        prev_other_agent_ms = prev_other_agent_ms.saturating_add(dur);
+                    }
+                }
+            }
         }
         for seg in &cur_segments {
             let dur = seg.duration_ms();
@@ -1290,6 +1315,24 @@ pub fn compute_dashboard_scoped<Tz: TimeZone>(
         if n_buckets > 0 {
             for pid in projects.keys() {
                 project_load_raw.insert(pid.clone(), vec![0u64; n_buckets]);
+            }
+        }
+        for b in &prev_buckets {
+            let mut matched_dwell = 0u64;
+            let mut matched_agent = 0u64;
+            for (pid, pt) in &b.by_project {
+                if let Some(p) = projects.get_mut(pid) {
+                    p.prev_dwell_ms = p.prev_dwell_ms.saturating_add(pt.dwell_ms);
+                    p.prev_agent_ms = p.prev_agent_ms.saturating_add(pt.agent_ms);
+                    matched_dwell = matched_dwell.saturating_add(pt.dwell_ms);
+                    matched_agent = matched_agent.saturating_add(pt.agent_ms);
+                }
+            }
+            if scope.is_none() {
+                prev_other_dwell_ms = prev_other_dwell_ms
+                    .saturating_add(b.dwell.total().saturating_sub(matched_dwell));
+                prev_other_agent_ms =
+                    prev_other_agent_ms.saturating_add(b.agent_ms.saturating_sub(matched_agent));
             }
         }
         for (idx, b) in cur_buckets.iter().enumerate() {
@@ -1421,6 +1464,8 @@ pub fn compute_dashboard_scoped<Tz: TimeZone>(
             hs.active_runs = hs.active_runs.saturating_add(p.active_runs);
             hs.dwell_ms = hs.dwell_ms.saturating_add(p.dwell_ms);
             hs.agent_ms = hs.agent_ms.saturating_add(p.agent_ms);
+            hs.prev_dwell_ms = hs.prev_dwell_ms.saturating_add(p.prev_dwell_ms);
+            hs.prev_agent_ms = hs.prev_agent_ms.saturating_add(p.prev_agent_ms);
         }
         host_projects.entry(hkey.to_owned()).or_default().push((
             p.name.clone(),
@@ -1428,6 +1473,10 @@ pub fn compute_dashboard_scoped<Tz: TimeZone>(
             p.merged,
             p.agent_runs,
         ));
+    }
+    if let Some(local_host) = host_map.get_mut("local") {
+        local_host.prev_dwell_ms = local_host.prev_dwell_ms.saturating_add(prev_other_dwell_ms);
+        local_host.prev_agent_ms = local_host.prev_agent_ms.saturating_add(prev_other_agent_ms);
     }
     for (hid, (dwell, agent)) in &activity.host_totals {
         ensure_host(&mut host_map, hid);
@@ -1865,6 +1914,14 @@ pub fn compute_dashboard_scoped<Tz: TimeZone>(
         other_agent_ms,
         activity_loaded: activity.loaded,
         token_usage: activity.token_usage.clone(),
+        task_effort: {
+            let project_names: BTreeMap<String, String> = snapshot
+                .projects
+                .iter()
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect();
+            super::task_effort::summarize_task_effort(&activity.task_effort, &project_names)
+        },
         pipeline,
         intake,
         schedules,

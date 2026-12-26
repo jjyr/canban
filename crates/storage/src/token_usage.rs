@@ -3,8 +3,26 @@
 use anyhow::Result;
 use canban_types::{ContextUsage, SessionTokenUsage, TokenUsage, TokenUsageSample};
 use rusqlite::params;
+use std::collections::HashMap;
 
 use crate::Db;
+
+/// Aggregated full-lifecycle token usage for a single resolved Card.
+#[derive(Clone, Debug, Default)]
+pub struct CardTokenEffortRow {
+    pub total_tokens: u64,
+    pub main_turns: u32,
+    pub primary_model: Option<String>,
+    pub primary_runtime: Option<String>,
+}
+
+/// Aggregated full-lifecycle agent working duration for a single resolved Card.
+#[derive(Clone, Debug, Default)]
+pub struct CardAgentEffortRow {
+    pub agent_ms: u64,
+    pub primary_model: Option<String>,
+    pub primary_runtime: Option<String>,
+}
 
 impl Db<'_> {
     /// Appends a persisted per-turn [`TokenUsageSample`] row and returns its assigned row ID.
@@ -199,6 +217,167 @@ impl Db<'_> {
             params![cutoff as i64],
         )?;
         Ok(deleted)
+    }
+
+    /// Aggregates full-lifecycle `token_usage` across the given `card_ids` (bounded by caller).
+    pub fn card_token_effort(
+        &self,
+        card_ids: &[String],
+    ) -> Result<HashMap<String, CardTokenEffortRow>> {
+        if card_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids_json = serde_json::to_string(card_ids)?;
+        let mut q = self.conn.prepare(
+            "SELECT \
+                card_id, is_subagent, runtime, model,\
+                COALESCE(SUM(uncached_input_tokens), 0),\
+                COALESCE(SUM(cached_read_tokens), 0),\
+                COALESCE(SUM(cached_write_tokens), 0),\
+                COALESCE(SUM(output_tokens), 0),\
+                COUNT(*) \
+             FROM token_usage \
+             WHERE card_id IN (SELECT value FROM json_each(?1)) \
+             GROUP BY card_id, is_subagent, runtime, model",
+        )?;
+        struct Accum {
+            total_tokens: u64,
+            main_turns: u32,
+            by_mr: HashMap<(String, String), u64>,
+        }
+        let mut map: HashMap<String, Accum> = HashMap::new();
+        let rows = q.query_map(params![ids_json], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)? != 0,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, i64>(8)?,
+            ))
+        })?;
+        for row in rows {
+            let (cid, is_sub, rt, model, unc, cr, cw, out, turns) = row?;
+            let tokens = u64::try_from(unc)
+                .unwrap_or(0)
+                .saturating_add(u64::try_from(cr).unwrap_or(0))
+                .saturating_add(u64::try_from(cw).unwrap_or(0))
+                .saturating_add(u64::try_from(out).unwrap_or(0));
+            let acc = map.entry(cid).or_insert_with(|| Accum {
+                total_tokens: 0,
+                main_turns: 0,
+                by_mr: HashMap::new(),
+            });
+            acc.total_tokens = acc.total_tokens.saturating_add(tokens);
+            if !is_sub {
+                acc.main_turns = acc
+                    .main_turns
+                    .saturating_add(u32::try_from(turns).unwrap_or(0));
+            }
+            let rt_key = if rt.trim().is_empty() {
+                "unknown".to_owned()
+            } else {
+                rt.trim().to_owned()
+            };
+            let model_key = if model.trim().is_empty() {
+                rt_key.clone()
+            } else {
+                model.trim().to_owned()
+            };
+            *acc.by_mr.entry((model_key, rt_key)).or_default() += tokens;
+        }
+        let mut out = HashMap::with_capacity(map.len());
+        for (cid, acc) in map {
+            let primary = acc
+                .by_mr
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(mr, _)| mr);
+            out.insert(
+                cid,
+                CardTokenEffortRow {
+                    total_tokens: acc.total_tokens,
+                    main_turns: acc.main_turns,
+                    primary_model: primary.as_ref().map(|(m, _)| m.clone()),
+                    primary_runtime: primary.map(|(_, r)| r),
+                },
+            );
+        }
+        Ok(out)
+    }
+
+    /// Aggregates full-lifecycle `activity_segments` (`kind = 'agent'`) across `card_ids`.
+    pub fn card_agent_effort(
+        &self,
+        card_ids: &[String],
+    ) -> Result<HashMap<String, CardAgentEffortRow>> {
+        if card_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let ids_json = serde_json::to_string(card_ids)?;
+        let mut q = self.conn.prepare(
+            "SELECT card_id, start_ms, end_ms, data \
+             FROM activity_segments \
+             WHERE kind = 'agent' AND card_id IN (SELECT value FROM json_each(?1))",
+        )?;
+        struct Accum {
+            agent_ms: u64,
+            by_mr: HashMap<(String, String), u64>,
+        }
+        let mut map: HashMap<String, Accum> = HashMap::new();
+        let rows = q.query_map(params![ids_json], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (cid, start_ms, end_ms, raw_data) = row?;
+            let dur = u64::try_from(end_ms.saturating_sub(start_ms)).unwrap_or(0);
+            if dur == 0 {
+                continue;
+            }
+            let acc = map.entry(cid).or_insert_with(|| Accum {
+                agent_ms: 0,
+                by_mr: HashMap::new(),
+            });
+            acc.agent_ms = acc.agent_ms.saturating_add(dur);
+            if let Ok(agent) = serde_json::from_str::<canban_types::AgentWorkData>(&raw_data) {
+                let rt = if agent.provider.trim().is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    agent.provider.trim().to_owned()
+                };
+                let m = if agent.model.trim().is_empty() || agent.model == "unknown" {
+                    rt.clone()
+                } else {
+                    agent.model.trim().to_owned()
+                };
+                *acc.by_mr.entry((m, rt)).or_default() += dur;
+            }
+        }
+        let mut out = HashMap::with_capacity(map.len());
+        for (cid, acc) in map {
+            let primary = acc
+                .by_mr
+                .into_iter()
+                .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+                .map(|(mr, _)| mr);
+            out.insert(
+                cid,
+                CardAgentEffortRow {
+                    agent_ms: acc.agent_ms,
+                    primary_model: primary.as_ref().map(|(m, _)| m.clone()),
+                    primary_runtime: primary.map(|(_, r)| r),
+                },
+            );
+        }
+        Ok(out)
     }
 }
 
