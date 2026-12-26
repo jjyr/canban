@@ -30,7 +30,7 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, ensure};
 use canban_client::{
-    ApiMismatchError, ClientEvent, SingleHostSession,
+    ApiMismatchError, ClientEvent, SessionConnectRequest, SingleHostSession,
     format_pairing_uri as format_client_pairing_uri, parse_pairing_invite,
 };
 use canban_transport::{
@@ -1178,7 +1178,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let old_api = canban_app_server::API_VERSION.saturating_sub(2);
         world.set_desktop_api_override("remote-a", Some(old_api))?;
 
-        // Direct `SingleHostSession::connect_checked_async_with_clock` must return typed `ApiMismatchError`.
+        // Direct `SingleHostSession::connect_with_request` must return typed `ApiMismatchError`.
         let addr_check = addr_a.clone();
         let remote_a_pk_check = remote_a_pk.clone();
         let clock_check = world.servers["remote-a"].clock.clone();
@@ -1192,14 +1192,10 @@ pub fn run(seed: u64) -> Result<u64> {
                 server_pubkey: Some(remote_a_pk_check),
                 tailscale_auth: false,
             };
-            let res = SingleHostSession::connect_checked_async_with_clock(
+            let res = SingleHostSession::connect_with_request(
                 &probe_connector,
-                "remote-a",
-                &transport,
-                "ApiMismatch Probe",
-                None,
-                json!(null),
-                Some(canban_app_server::API_VERSION),
+                SessionConnectRequest::new("remote-a", &transport, "ApiMismatch Probe")
+                    .min_api_version(Some(canban_app_server::API_VERSION)),
                 clock_check.as_ref(),
             )
             .await;

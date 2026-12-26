@@ -646,19 +646,19 @@ pub(crate) fn enqueue_runtime(
     } else {
         let number = u32::try_from(db.counter(&format!("card-attempt:{}", card.id))?)?;
         let prior_agent = entry.agent.clone();
-        let mut run = canban_scheduler::agent_run_at(
+        let mut run = canban_scheduler::AgentRunSpec::new(
             &project.id,
             &card.id,
-            number,
             &stage.id,
             trigger.clone(),
             profile,
             instruction_str,
-            on_completed,
-            now_ms,
-        );
-        run.card_number = card.number;
-        run.require_human_review = require_human_review;
+        )
+        .number(number)
+        .card_number(card.number)
+        .on_completed(on_completed)
+        .require_human_review(require_human_review)
+        .build_at(now_ms);
         if let Some(prev) = prior_agent
             && is_explicit
             && context.provider_session_id.is_some()

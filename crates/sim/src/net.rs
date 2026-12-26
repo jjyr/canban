@@ -751,64 +751,94 @@ impl Drop for ActiveTcpConnGuard {
     }
 }
 
-/// Connects a Noise-encrypted `yamux/1` + JSON-RPC [`ClientTransport`] over `turmoil::net::TcpStream`,
-/// optionally wrapped in [`FaultyStream`] when `policy` is provided.
+/// Configuration for establishing a Noise-encrypted `yamux/1` + JSON-RPC [`ClientTransport`]
+/// over `turmoil::net::TcpStream`, optionally wrapped in a [`FaultyStream`].
 ///
-/// Both remote host connectors and local framed desktop transports (e.g. `SimLocalHostDriver`)
-/// can reuse this helper to route all JSON-RPC calls over real Noise-encrypted `turmoil::net` streams.
-#[allow(clippy::too_many_arguments)]
-pub async fn connect_turmoil_client_transport(
-    addr: &str,
-    client_keypair: Arc<NoiseKeypair>,
-    server_pubkey: Option<String>,
-    auth: TcpAuthMode,
-    device_name: impl Into<String>,
-    noise_rng: Arc<dyn NoiseRngFactory>,
-    policy: Option<StreamFaultPolicy>,
-    host_id: Option<String>,
-) -> Result<Arc<ClientTransport>> {
-    let normalized = canban_types::normalize_daemon_addr(addr);
-    let raw_stream = tokio::time::timeout(
-        Duration::from_secs(35),
-        turmoil::net::TcpStream::connect(normalized.as_str()),
-    )
-    .await
-    .map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("Timed out connecting to {normalized}"),
+/// Shared by both [`TurmoilConnector`] and [`FaultyTurmoilConnector`] (and any framed desktop
+/// transport driver) so address normalization, connect timeout, Noise handshake, and optional
+/// stream fault injection stay in one place.
+pub struct TurmoilClientConnect<'a> {
+    pub addr: &'a str,
+    pub client_keypair: Arc<NoiseKeypair>,
+    pub server_pubkey: Option<String>,
+    pub auth: TcpAuthMode,
+    pub device_name: String,
+    pub noise_rng: Arc<dyn NoiseRngFactory>,
+    pub fault: Option<(StreamFaultPolicy, Option<String>)>,
+}
+
+impl<'a> TurmoilClientConnect<'a> {
+    pub fn new(
+        addr: &'a str,
+        client_keypair: Arc<NoiseKeypair>,
+        auth: TcpAuthMode,
+        device_name: impl Into<String>,
+        noise_rng: Arc<dyn NoiseRngFactory>,
+    ) -> Self {
+        Self {
+            addr,
+            client_keypair,
+            server_pubkey: None,
+            auth,
+            device_name: device_name.into(),
+            noise_rng,
+            fault: None,
+        }
+    }
+
+    pub fn server_pubkey(mut self, server_pubkey: Option<String>) -> Self {
+        self.server_pubkey = server_pubkey;
+        self
+    }
+
+    pub fn with_fault(mut self, policy: StreamFaultPolicy, host_id: Option<String>) -> Self {
+        self.fault = Some((policy, host_id));
+        self
+    }
+
+    pub async fn connect(self) -> Result<Arc<ClientTransport>> {
+        let normalized = canban_types::normalize_daemon_addr(self.addr);
+        let raw_stream = tokio::time::timeout(
+            Duration::from_secs(35),
+            turmoil::net::TcpStream::connect(normalized.as_str()),
         )
-    })?
-    .with_context(|| format!("Canban is not reachable at {normalized}"))?;
-    let device_name = device_name.into();
-    let client = match policy {
-        Some(pol) => {
-            let wrapped = FaultyStream::new(raw_stream, pol, host_id);
-            ClientTransport::connect_stream_async(
-                wrapped,
-                normalized,
-                server_pubkey,
-                auth,
-                device_name,
-                client_keypair.as_ref(),
-                noise_rng.as_ref(),
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Timed out connecting to {normalized}"),
             )
-            .await?
-        }
-        None => {
-            ClientTransport::connect_stream_async(
-                raw_stream,
-                normalized,
-                server_pubkey,
-                auth,
-                device_name,
-                client_keypair.as_ref(),
-                noise_rng.as_ref(),
-            )
-            .await?
-        }
-    };
-    Ok(Arc::new(client))
+        })?
+        .with_context(|| format!("Canban is not reachable at {normalized}"))?;
+        let client = match self.fault {
+            Some((pol, host_id)) => {
+                let wrapped = FaultyStream::new(raw_stream, pol, host_id);
+                ClientTransport::connect_stream_async(
+                    wrapped,
+                    normalized,
+                    self.server_pubkey,
+                    self.auth,
+                    self.device_name,
+                    self.client_keypair.as_ref(),
+                    self.noise_rng.as_ref(),
+                )
+                .await?
+            }
+            None => {
+                ClientTransport::connect_stream_async(
+                    raw_stream,
+                    normalized,
+                    self.server_pubkey,
+                    self.auth,
+                    self.device_name,
+                    self.client_keypair.as_ref(),
+                    self.noise_rng.as_ref(),
+                )
+                .await?
+            }
+        };
+        Ok(Arc::new(client))
+    }
 }
 
 fn resolve_tcp_auth(tailscale_auth: bool, pairing_code: Option<&str>) -> TcpAuthMode {
@@ -864,17 +894,10 @@ impl HostConnector for TurmoilConnector {
                 bail!("TurmoilConnector only supports TCP hosts");
             };
             let auth = resolve_tcp_auth(tailscale_auth, pairing_code_owned.as_deref());
-            let client = connect_turmoil_client_transport(
-                &addr,
-                client_keypair,
-                server_pubkey,
-                auth,
-                device,
-                noise_rng,
-                None,
-                None,
-            )
-            .await?;
+            let client = TurmoilClientConnect::new(&addr, client_keypair, auth, device, noise_rng)
+                .server_pubkey(server_pubkey)
+                .connect()
+                .await?;
             Ok(ConnectedTransport::new(client))
         })
     }
@@ -935,17 +958,11 @@ impl HostConnector for FaultyTurmoilConnector {
                 bail!("FaultyTurmoilConnector only supports TCP hosts");
             };
             let auth = resolve_tcp_auth(tailscale_auth, pairing_code_owned.as_deref());
-            let client = connect_turmoil_client_transport(
-                &addr,
-                client_keypair,
-                server_pubkey,
-                auth,
-                device,
-                noise_rng,
-                Some(policy),
-                Some(host),
-            )
-            .await?;
+            let client = TurmoilClientConnect::new(&addr, client_keypair, auth, device, noise_rng)
+                .server_pubkey(server_pubkey)
+                .with_fault(policy, Some(host))
+                .connect()
+                .await?;
             Ok(ConnectedTransport::new(client))
         })
     }

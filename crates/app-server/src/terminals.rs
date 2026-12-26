@@ -1780,16 +1780,15 @@ mod tests {
         }))
         .unwrap();
         let profile = Config::default().runtimes[0].clone();
-        let mut run = canban_scheduler::agent_run(
+        let mut run = canban_scheduler::AgentRunSpec::new(
             "p1",
             "c1",
-            1,
             "develop",
             "interactive",
             profile,
-            "work".into(),
-            None,
-        );
+            "work",
+        )
+        .build();
         run.state = "completed".into();
         run.core_id = Some("core-1".into());
         run.terminal = Some("pty-agent".into());

@@ -630,16 +630,15 @@ mod tests {
         let mut snapshot = canban_types::Snapshot::default();
         let card: canban_types::Card = serde_json::from_value(serde_json::json!({"id":"c","project_id":"p","number":1,"title":"T","body":"","stage":"develop","revision":1,"created_at":1})).unwrap();
         let make = |num: u64, id: &str, card_id: &str, profile: &str, state: &str, at: u64| {
-            let mut a = canban_scheduler::agent_run(
+            let mut a = canban_scheduler::AgentRunSpec::new(
                 "p",
                 card_id,
-                1,
                 "develop",
                 "interactive",
                 canban_types::Config::default().runtimes[0].clone(),
-                "task".into(),
-                None,
-            );
+                "task",
+            )
+            .build();
             a.state = state.into();
             a.updated_at = at;
             a.profile.id = profile.into();
@@ -860,16 +859,16 @@ mod tests {
     fn agent_and_workflow_step_elapsed_resolve_start_and_completion_timestamps() {
         let t0 = 1_760_000_000_000_u64;
         let snapshot = canban_types::Snapshot::default();
-        let mut attempt = canban_scheduler::agent_run(
+        let mut attempt = canban_scheduler::AgentRunSpec::new(
             "p",
             "c",
-            2,
             "develop",
             "workflow",
             canban_types::Config::default().runtimes[0].clone(),
-            "task".into(),
-            None,
-        );
+            "task",
+        )
+        .number(2)
+        .build();
         attempt.state = "running".into();
         attempt.updated_at = t0 + 10_000;
         let mut entry = canban_types::TerminalEntry {

@@ -90,81 +90,114 @@ pub fn select_for_stage_in_project(
 ) -> Result<RuntimeConfig> {
     select_in_project(config, project, explicit.or(stage_profile))
 }
-#[allow(clippy::too_many_arguments)]
-pub fn agent_run(
-    project: &str,
-    card: &str,
-    number: u32,
-    stage: &str,
-    trigger: impl Into<ExecutionTrigger>,
-    profile: RuntimeConfig,
-    instruction: String,
-    on_completed: Option<String>,
-) -> AgentRun {
-    agent_run_at(
-        project,
-        card,
-        number,
-        stage,
-        trigger,
-        profile,
-        instruction,
-        on_completed,
-        now(),
-    )
+/// Specification for queuing a new [`AgentRun`] on a card.
+///
+/// Centralizes initial queued-run defaults (`number = 1`, `state = "queued"`, empty runtime
+/// connection state) so dispatchers and fixtures build [`AgentRun`] values without long
+/// positional argument lists or post-construction field patching.
+#[derive(Clone, Debug)]
+pub struct AgentRunSpec<'a> {
+    pub project: &'a str,
+    pub card: &'a str,
+    pub number: u32,
+    pub stage: &'a str,
+    pub trigger: ExecutionTrigger,
+    pub profile: RuntimeConfig,
+    pub instruction: String,
+    pub on_completed: Option<String>,
+    pub card_number: u64,
+    pub require_human_review: bool,
 }
 
-/// Pure clock-injected variant of [`agent_run`].
-#[allow(clippy::too_many_arguments)]
-pub fn agent_run_at(
-    project: &str,
-    card: &str,
-    number: u32,
-    stage: &str,
-    trigger: impl Into<ExecutionTrigger>,
-    profile: RuntimeConfig,
-    instruction: String,
-    on_completed: Option<String>,
-    now_ms: u64,
-) -> AgentRun {
-    AgentRun {
-        workflow_run_id: None,
-        workflow_step: None,
-        resume_session: false,
-        trigger: trigger.into(),
-        stage: stage.into(),
-        profile,
-        instruction,
-        on_completed,
-        require_human_review: false,
-        workspace: None,
-        directory: None,
-        lifecycle: Lifecycle::default(),
-        project_id: project.into(),
-        card_id: card.into(),
-        card_number: 0,
-        number,
-        state: "queued".into(),
-        core_id: None,
-        terminal: None,
-        cwd: String::new(),
-        input_path: String::new(),
-        output_path: None,
-        observed: None,
-        error: None,
-        started_at: None,
-        updated_at: now_ms,
-        provider_session_id: None,
-        close_state: String::new(),
-        turn_ended_at: None,
-        response_path: None,
-        completed_at: None,
-        completion_turn: None,
-        close_requested_at: None,
-        connection_state: String::new(),
-        pending: None,
-        applied_env: Default::default(),
-        applied_env_fingerprint: String::new(),
+impl<'a> AgentRunSpec<'a> {
+    pub fn new(
+        project: &'a str,
+        card: &'a str,
+        stage: &'a str,
+        trigger: impl Into<ExecutionTrigger>,
+        profile: RuntimeConfig,
+        instruction: impl Into<String>,
+    ) -> Self {
+        Self {
+            project,
+            card,
+            number: 1,
+            stage,
+            trigger: trigger.into(),
+            profile,
+            instruction: instruction.into(),
+            on_completed: None,
+            card_number: 0,
+            require_human_review: false,
+        }
+    }
+
+    pub fn number(mut self, number: u32) -> Self {
+        self.number = number;
+        self
+    }
+
+    pub fn on_completed(mut self, on_completed: Option<String>) -> Self {
+        self.on_completed = on_completed;
+        self
+    }
+
+    pub fn card_number(mut self, card_number: u64) -> Self {
+        self.card_number = card_number;
+        self
+    }
+
+    pub fn require_human_review(mut self, require_human_review: bool) -> Self {
+        self.require_human_review = require_human_review;
+        self
+    }
+
+    /// Materializes a queued [`AgentRun`] stamped with `canban_types::now()`.
+    pub fn build(self) -> AgentRun {
+        self.build_at(now())
+    }
+
+    /// Pure clock-injected variant of [`Self::build`].
+    pub fn build_at(self, now_ms: u64) -> AgentRun {
+        AgentRun {
+            workflow_run_id: None,
+            workflow_step: None,
+            resume_session: false,
+            trigger: self.trigger,
+            stage: self.stage.into(),
+            profile: self.profile,
+            instruction: self.instruction,
+            on_completed: self.on_completed,
+            require_human_review: self.require_human_review,
+            workspace: None,
+            directory: None,
+            lifecycle: Lifecycle::default(),
+            project_id: self.project.into(),
+            card_id: self.card.into(),
+            card_number: self.card_number,
+            number: self.number,
+            state: "queued".into(),
+            core_id: None,
+            terminal: None,
+            cwd: String::new(),
+            input_path: String::new(),
+            output_path: None,
+            observed: None,
+            error: None,
+            started_at: None,
+            updated_at: now_ms,
+            provider_session_id: None,
+            close_state: String::new(),
+            turn_ended_at: None,
+            response_path: None,
+            completed_at: None,
+            completion_turn: None,
+            close_requested_at: None,
+            connection_state: String::new(),
+            pending: None,
+            applied_env: Default::default(),
+            applied_env_fingerprint: String::new(),
+        }
     }
 }
 

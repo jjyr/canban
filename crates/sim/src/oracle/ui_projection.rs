@@ -713,8 +713,6 @@ impl UiProjectionOracle {
             // Bot-only `@` completion invariants: `@` autocomplete candidates contain
             // enabled Bots on the target host only (never runtimes or legacy role identities).
             {
-                let default_runtimes = canban_types::Config::default().runtimes;
-                let local_tags = BTreeSet::new();
                 for proj in &merged.projects {
                     let target_host = merged.project_host(&proj.id);
                     let expected_enabled_bot_slugs: BTreeSet<&str> = merged
@@ -727,19 +725,15 @@ impl UiProjectionOracle {
                         })
                         .map(|b| b.slug.trim())
                         .collect();
-                    let cands = canban_ui::references::local_candidates_with_format(
-                        merged,
-                        &default_runtimes,
-                        &local_tags,
-                        &proj.id,
-                        '@',
-                        "",
-                        nsh_base::EditorRange::new(
-                            nsh_base::EditorPosition::new(0, 0),
-                            nsh_base::EditorPosition::new(0, 0),
-                        ),
-                        canban_ui::references::ReferenceFormat::Markdown,
-                    );
+                    let cands = canban_ui::references::ReferenceScope::new(merged, &proj.id)
+                        .candidates(
+                            '@',
+                            "",
+                            nsh_base::EditorRange::new(
+                                nsh_base::EditorPosition::new(0, 0),
+                                nsh_base::EditorPosition::new(0, 0),
+                            ),
+                        );
                     let mut seen_slugs = BTreeSet::new();
                     for item in &cands {
                         let slug = item.label.trim_start_matches('@');

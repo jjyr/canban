@@ -329,16 +329,15 @@ mod tests {
     fn fuzzy_terms_numbers_unicode_and_agent_metadata_filter_only_matching_children() {
         let mut s = fixture();
         let profile = Config::default().runtimes[0].clone();
-        let a = canban_scheduler::agent_run(
+        let a = canban_scheduler::AgentRunSpec::new(
             "b",
             "three",
-            1,
             "review",
             "stage_entry",
             profile,
-            "Review".into(),
-            None,
-        );
+            "Review",
+        )
+        .build();
         s.terminals.push(canban_types::TerminalEntry {
             id: "three:developer".into(),
             conversation_id: Some("three:developer".into()),

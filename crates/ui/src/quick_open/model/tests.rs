@@ -38,16 +38,15 @@ fn fixture() -> Snapshot {
     });
     let profile = Config::default().runtimes[0].clone();
     let tid = Conversation::key("c1", &profile.id);
-    let att = canban_scheduler::agent_run(
+    let att = canban_scheduler::AgentRunSpec::new(
         "p1",
         "c1",
-        1,
         "develop",
         "interactive",
         profile,
-        "Discuss".into(),
-        None,
-    );
+        "Discuss",
+    )
+    .build();
     s.terminals.push(TerminalEntry {
         id: tid.clone(),
         conversation_id: Some(tid),
@@ -247,16 +246,15 @@ fn quick_open_excludes_archived_removed_and_merged_cards_and_their_sessions() {
         .enumerate()
     {
         let tid = Conversation::key(&card.id, &profile.id);
-        let att = canban_scheduler::agent_run(
+        let att = canban_scheduler::AgentRunSpec::new(
             "p1",
             &card.id,
-            1,
             "review",
             "interactive",
             profile.clone(),
-            "Inspect".into(),
-            None,
-        );
+            "Inspect",
+        )
+        .build();
         s.terminals.push(TerminalEntry {
             id: tid.clone(),
             conversation_id: Some(tid),

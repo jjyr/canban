@@ -38,16 +38,9 @@ fn fixture() -> Snapshot {
 fn agent_terminal(s: &mut Snapshot, card: &str, profile: usize, state: &str) -> String {
     let prof = Config::default().runtimes[profile].clone();
     let tid = Conversation::key(card, &prof.id);
-    let mut a = canban_scheduler::agent_run(
-        card,
-        card,
-        1,
-        "develop",
-        "stage_entry",
-        prof,
-        "Task".into(),
-        None,
-    );
+    let mut a =
+        canban_scheduler::AgentRunSpec::new(card, card, "develop", "stage_entry", prof, "Task")
+            .build();
     a.updated_at = 10;
     a.state = state.into();
     let number = s.terminals.len() as u64 + 1;

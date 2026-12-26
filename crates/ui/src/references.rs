@@ -215,16 +215,10 @@ pub fn attach_with_commands(
             let remote_first = ui
                 .current_card()
                 .is_some_and(|c| c.github_issue().is_some());
-            let mut items = local_candidates_with_format(
-                &snapshot,
-                &ui.runtimes.get_untracked(),
-                &local_tags,
-                &target,
-                trigger,
-                &query,
-                range,
-                format,
-            );
+            let mut items = ReferenceScope::new(&snapshot, &target)
+                .local_tags(&local_tags)
+                .format(format)
+                .candidates(trigger, &query, range);
             // Recompute against the complete inventory as the query grows and
             // refresh the explicit replacement range through the current caret.
             if trigger == '@' {
@@ -329,180 +323,194 @@ fn remote_source(
     Some((login, source))
 }
 
-#[cfg(test)]
-fn local_candidates(
-    snapshot: &canban_types::Snapshot,
-    runtimes: &[canban_types::RuntimeConfig],
-    target: &str,
-    trigger: char,
-    query: &str,
-    range: EditorRange,
-) -> Vec<EditorCompletionItem> {
-    local_candidates_with_format(
-        snapshot,
-        runtimes,
-        &BTreeSet::new(),
-        target,
-        trigger,
-        query,
-        range,
-        ReferenceFormat::Markdown,
-    )
+/// Scope for resolving local `@bot`, `#tag`, and `#card` completion candidates against a
+/// [`canban_types::Snapshot`] and active project.
+///
+/// Centralizes host-scoped `@` bot filtering and `#` tag/card formatting so editor completion
+/// and simulation oracles share one canonical entry point without passing empty tag sets or
+/// unused runtime slices.
+#[derive(Clone, Copy, Debug)]
+pub struct ReferenceScope<'a> {
+    pub snapshot: &'a canban_types::Snapshot,
+    pub local_tags: Option<&'a BTreeSet<String>>,
+    pub target: &'a str,
+    pub format: ReferenceFormat,
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn local_candidates_with_format(
-    snapshot: &canban_types::Snapshot,
-    _runtimes: &[canban_types::RuntimeConfig],
-    local_tags: &BTreeSet<String>,
-    target: &str,
-    trigger: char,
-    query: &str,
-    range: EditorRange,
-    format: ReferenceFormat,
-) -> Vec<EditorCompletionItem> {
-    if trigger == '@' {
-        let operating_host = crate::chats::state::operating_host_id_from_snapshot(snapshot);
-        let target_host = {
-            let trimmed = target.trim();
-            if trimmed.is_empty() {
-                operating_host.clone()
-            } else if crate::chats::state::is_global_project(trimmed) {
-                canban_types::split_qualified_host_id(trimmed)
-                    .map(|(h, _)| h.to_owned())
-                    .unwrap_or_else(|| operating_host.clone())
-            } else {
-                snapshot.project_host(trimmed).to_owned()
-            }
-        };
-        let is_multi_host = crate::chats::state::is_multi_host_workspace(snapshot, &[]);
-        let mut bots: Vec<&canban_types::Bot> = snapshot
-            .bots
-            .iter()
-            .filter(|b| b.enabled && snapshot.host_of(&b.id) == target_host)
-            .collect();
-        bots.sort_by(|a, b| {
-            crate::chats::state::is_main_bot(b)
-                .cmp(&crate::chats::state::is_main_bot(a))
-                .then_with(|| a.slug.cmp(&b.slug))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        let mut out = Vec::new();
-        let mut seen_slugs: BTreeSet<String> = BTreeSet::new();
-        for b in bots {
-            let slug = b.slug.trim();
-            if slug.is_empty() || !seen_slugs.insert(slug.to_owned()) {
-                continue;
-            }
-            let hid = snapshot.host_of(&b.id);
-            let display = crate::chats::state::bot_display_name(b);
-            let agent = b.acp_agent.trim();
-            let host_suffix = if is_multi_host {
-                let host_label = snapshot.host_display_name(hid);
-                if snapshot.is_host_offline(hid) {
-                    format!(" · {host_label} (offline)")
+impl<'a> ReferenceScope<'a> {
+    pub const fn new(snapshot: &'a canban_types::Snapshot, target: &'a str) -> Self {
+        Self {
+            snapshot,
+            local_tags: None,
+            target,
+            format: ReferenceFormat::Markdown,
+        }
+    }
+
+    pub const fn local_tags(mut self, local_tags: &'a BTreeSet<String>) -> Self {
+        self.local_tags = Some(local_tags);
+        self
+    }
+
+    pub const fn format(mut self, format: ReferenceFormat) -> Self {
+        self.format = format;
+        self
+    }
+
+    pub fn candidates(
+        &self,
+        trigger: char,
+        query: &str,
+        range: EditorRange,
+    ) -> Vec<EditorCompletionItem> {
+        let snapshot = self.snapshot;
+        let target = self.target;
+        let format = self.format;
+        let empty_tags = BTreeSet::new();
+        let local_tags = self.local_tags.unwrap_or(&empty_tags);
+        if trigger == '@' {
+            let operating_host = crate::chats::state::operating_host_id_from_snapshot(snapshot);
+            let target_host = {
+                let trimmed = target.trim();
+                if trimmed.is_empty() {
+                    operating_host.clone()
+                } else if crate::chats::state::is_global_project(trimmed) {
+                    canban_types::split_qualified_host_id(trimmed)
+                        .map(|(h, _)| h.to_owned())
+                        .unwrap_or_else(|| operating_host.clone())
                 } else {
-                    format!(" · {host_label}")
+                    snapshot.project_host(trimmed).to_owned()
                 }
-            } else {
-                String::new()
             };
-            let detail = if agent.is_empty() {
-                format!("{display}{host_suffix}")
-            } else {
-                format!("{display} · {agent}{host_suffix}")
+            let is_multi_host = crate::chats::state::is_multi_host_workspace(snapshot, &[]);
+            let mut bots: Vec<&canban_types::Bot> = snapshot
+                .bots
+                .iter()
+                .filter(|b| b.enabled && snapshot.host_of(&b.id) == target_host)
+                .collect();
+            bots.sort_by(|a, b| {
+                crate::chats::state::is_main_bot(b)
+                    .cmp(&crate::chats::state::is_main_bot(a))
+                    .then_with(|| a.slug.cmp(&b.slug))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let mut out = Vec::new();
+            let mut seen_slugs: BTreeSet<String> = BTreeSet::new();
+            for b in bots {
+                let slug = b.slug.trim();
+                if slug.is_empty() || !seen_slugs.insert(slug.to_owned()) {
+                    continue;
+                }
+                let hid = snapshot.host_of(&b.id);
+                let display = crate::chats::state::bot_display_name(b);
+                let agent = b.acp_agent.trim();
+                let host_suffix = if is_multi_host {
+                    let host_label = snapshot.host_display_name(hid);
+                    if snapshot.is_host_offline(hid) {
+                        format!(" · {host_label} (offline)")
+                    } else {
+                        format!(" · {host_label}")
+                    }
+                } else {
+                    String::new()
+                };
+                let detail = if agent.is_empty() {
+                    format!("{display}{host_suffix}")
+                } else {
+                    format!("{display} · {agent}{host_suffix}")
+                };
+                let order = out.len();
+                out.push(item(
+                    slug.to_owned(),
+                    detail,
+                    format!("@{slug} "),
+                    range,
+                    order,
+                ));
+            }
+            return out;
+        }
+
+        let query_lower = query.to_lowercase();
+        let known = crate::tags::known_map(snapshot, local_tags, Some(target));
+        let ordered_tags = crate::tags::ordered_known(snapshot, local_tags, Some(target));
+        let counts = crate::tags::tag_card_counts(snapshot, &known);
+
+        let mut out = Vec::new();
+
+        for tag in &ordered_tags {
+            if query.is_empty() || tag.to_lowercase().contains(&query_lower) {
+                let count = counts.get(&tag.to_lowercase()).copied().unwrap_or(0);
+                let detail = if count == 0 {
+                    TAG_DETAIL_PREFIX.to_owned()
+                } else {
+                    format!(
+                        "{TAG_DETAIL_PREFIX} · {count} Card{}",
+                        if count == 1 { "" } else { "s" }
+                    )
+                };
+                let order = out.len();
+                out.push(tag_item(tag, detail, range, order));
+            }
+        }
+
+        let mut cards = snapshot
+            .cards
+            .iter()
+            .filter(|c| c.removed_at.is_none())
+            .collect::<Vec<_>>();
+        cards.sort_by_key(|c| (c.project_id != target, c.archived_at.is_some(), c.number));
+        for c in cards
+            .into_iter()
+            .filter(|c| {
+                query.is_empty()
+                    || c.number.to_string().starts_with(query)
+                    || c.title.to_lowercase().contains(&query_lower)
+            })
+            .take(50)
+        {
+            let project = snapshot
+                .projects
+                .iter()
+                .find(|p| p.id == c.project_id)
+                .map(|p| p.name.as_str())
+                .unwrap_or("Project");
+            let order = out.len() + 100;
+            let insert = match format {
+                ReferenceFormat::Markdown => {
+                    format!("[{} #{}](card:{}) ", escape(project), c.number, c.id)
+                }
+                ReferenceFormat::PlainText => {
+                    if c.project_id == target {
+                        format!("#{} ", c.number)
+                    } else {
+                        format!("{project} #{} ", c.number)
+                    }
+                }
             };
-            let order = out.len();
             out.push(item(
-                slug.to_owned(),
-                detail,
-                format!("@{slug} "),
+                format!("{} {}", c.number, c.title),
+                format!("Card · {project}"),
+                insert,
                 range,
                 order,
             ));
         }
-        return out;
-    }
 
-    let query_lower = query.to_lowercase();
-    let known = crate::tags::known_map(snapshot, local_tags, Some(target));
-    let ordered_tags = crate::tags::ordered_known(snapshot, local_tags, Some(target));
-    let counts = crate::tags::tag_card_counts(snapshot, &known);
-
-    let mut out = Vec::new();
-
-    for tag in &ordered_tags {
-        if query.is_empty() || tag.to_lowercase().contains(&query_lower) {
-            let count = counts.get(&tag.to_lowercase()).copied().unwrap_or(0);
-            let detail = if count == 0 {
-                TAG_DETAIL_PREFIX.to_owned()
-            } else {
-                format!(
-                    "{TAG_DETAIL_PREFIX} · {count} Card{}",
-                    if count == 1 { "" } else { "s" }
-                )
-            };
-            let order = out.len();
-            out.push(tag_item(tag, detail, range, order));
+        if let Some(new_tag) = canban_types::normalize_tag(query)
+            && !known.contains_key(&new_tag.to_lowercase())
+        {
+            let order = out.len() + 200;
+            out.push(tag_item(
+                &new_tag,
+                CREATE_TAG_DETAIL.to_owned(),
+                range,
+                order,
+            ));
         }
-    }
 
-    let mut cards = snapshot
-        .cards
-        .iter()
-        .filter(|c| c.removed_at.is_none())
-        .collect::<Vec<_>>();
-    cards.sort_by_key(|c| (c.project_id != target, c.archived_at.is_some(), c.number));
-    for c in cards
-        .into_iter()
-        .filter(|c| {
-            query.is_empty()
-                || c.number.to_string().starts_with(query)
-                || c.title.to_lowercase().contains(&query_lower)
-        })
-        .take(50)
-    {
-        let project = snapshot
-            .projects
-            .iter()
-            .find(|p| p.id == c.project_id)
-            .map(|p| p.name.as_str())
-            .unwrap_or("Project");
-        let order = out.len() + 100;
-        let insert = match format {
-            ReferenceFormat::Markdown => {
-                format!("[{} #{}](card:{}) ", escape(project), c.number, c.id)
-            }
-            ReferenceFormat::PlainText => {
-                if c.project_id == target {
-                    format!("#{} ", c.number)
-                } else {
-                    format!("{project} #{} ", c.number)
-                }
-            }
-        };
-        out.push(item(
-            format!("{} {}", c.number, c.title),
-            format!("Card · {project}"),
-            insert,
-            range,
-            order,
-        ));
+        out
     }
-
-    if let Some(new_tag) = canban_types::normalize_tag(query)
-        && !known.contains_key(&new_tag.to_lowercase())
-    {
-        let order = out.len() + 200;
-        out.push(tag_item(
-            &new_tag,
-            CREATE_TAG_DETAIL.to_owned(),
-            range,
-            order,
-        ));
-    }
-
-    out
 }
 
 fn rank_candidates(items: &mut [EditorCompletionItem], remote_first: bool) {
@@ -584,16 +592,13 @@ mod tests {
     #[test]
     fn query_is_applied_before_the_limit_and_replacement_tracks_the_current_caret() {
         let s = snapshot();
-        let profiles = canban_types::Config::default().runtimes;
+        let scope = ReferenceScope::new(&s, "p");
         let range = EditorRange::new(
             nsh_base::editor::EditorPosition::new(0, 0),
             nsh_base::editor::EditorPosition::new(0, 7),
         );
-        assert_eq!(
-            local_candidates(&s, &profiles, "p", '#', "", range).len(),
-            50
-        );
-        let rows = local_candidates(&s, &profiles, "p", '#', "needle", range);
+        assert_eq!(scope.candidates('#', "", range).len(), 50);
+        let rows = scope.candidates('#', "needle", range);
         assert_eq!(rows.len(), 2);
         assert_eq!(
             rows[0].insert_text.as_ref().unwrap().to_string(),
@@ -603,10 +608,7 @@ mod tests {
         assert_eq!(rows[1].label.as_ref(), "#needle");
         assert_eq!(rows[1].detail.as_deref(), Some(CREATE_TAG_DETAIL));
         assert_eq!(rows[1].insert_text.as_deref(), Some("#needle "));
-        assert_eq!(
-            local_candidates(&s, &profiles, "p", '#', "65", range).len(),
-            1
-        );
+        assert_eq!(scope.candidates('#', "65", range).len(), 1);
     }
     #[test]
     fn plain_text_title_candidates_format_card_and_remote_references_without_markdown_links() {
@@ -614,7 +616,6 @@ mod tests {
         s.projects.push(serde_json::from_value(json!({"id":"p2","name":"Other","directory":"/fixture2","created_at":1,"workflow":canban_types::Workflow::default()})).unwrap());
         s.cards.push(serde_json::from_value(json!({"id":"other-card","project_id":"p2","number":9,"title":"Cross project needle","body":"Context","stage":"backlog","revision":1,"created_at":1})).unwrap());
         s.projects[0].tags = vec!["bug".into()];
-        let profiles = canban_types::Config::default().runtimes;
         let range = EditorRange::new(
             nsh_base::editor::EditorPosition::new(0, 0),
             nsh_base::editor::EditorPosition::new(0, 5),
@@ -633,16 +634,8 @@ mod tests {
         .unwrap();
         bot.enabled = true;
         s.bots.push(bot);
-        let mention_items = local_candidates_with_format(
-            &s,
-            &profiles,
-            &BTreeSet::new(),
-            "p",
-            '@',
-            "",
-            range,
-            ReferenceFormat::PlainText,
-        );
+        let plain_scope = ReferenceScope::new(&s, "p").format(ReferenceFormat::PlainText);
+        let mention_items = plain_scope.candidates('@', "", range);
         assert!(
             mention_items
                 .iter()
@@ -654,16 +647,7 @@ mod tests {
                 .any(|item| item.insert_text.as_deref() == Some("@codex "))
         );
 
-        let mut hash_items = local_candidates_with_format(
-            &s,
-            &profiles,
-            &BTreeSet::new(),
-            "p",
-            '#',
-            "needle",
-            range,
-            ReferenceFormat::PlainText,
-        );
+        let mut hash_items = plain_scope.candidates('#', "needle", range);
         assert_eq!(hash_items[0].insert_text.as_deref(), Some("#65 "));
         assert_eq!(hash_items[1].insert_text.as_deref(), Some("Other #9 "));
         assert_eq!(hash_items[2].insert_text.as_deref(), Some("#needle "));
@@ -693,14 +677,14 @@ mod tests {
         s.projects[0].tags = vec!["bug".into(), "ui-kit".into(), "前端".into()];
         s.cards[0].body = "Track #bug and #ui-kit".into();
         s.cards[1].body = "Another #bug".into();
-        let profiles = canban_types::Config::default().runtimes;
+        let scope = ReferenceScope::new(&s, "p");
         let range = EditorRange::new(
             nsh_base::editor::EditorPosition::new(0, 0),
             nsh_base::editor::EditorPosition::new(0, 4),
         );
 
         // Empty `#` query surfaces existing tags alongside the 50 local Cards.
-        let empty = local_candidates(&s, &profiles, "p", '#', "", range);
+        let empty = scope.candidates('#', "", range);
         assert_eq!(empty.len(), 53);
         assert_eq!(empty[0].label.as_ref(), "#bug");
         assert_eq!(empty[0].detail.as_deref(), Some("Tag · 2 Cards"));
@@ -710,7 +694,7 @@ mod tests {
         assert_eq!(empty[2].detail.as_deref(), Some("Tag"));
 
         // Exact case-insensitive match on an existing tag does NOT duplicate "New tag · Create".
-        let exact = local_candidates(&s, &profiles, "p", '#', "BUG", range);
+        let exact = scope.candidates('#', "BUG", range);
         assert!(exact.iter().any(|r| r.label.as_ref() == "#bug"));
         assert!(
             !exact
@@ -719,7 +703,7 @@ mod tests {
         );
 
         // Partial tag prefix suggests existing `#ui-kit` AND offers creating `#ui`.
-        let partial = local_candidates(&s, &profiles, "p", '#', "ui", range);
+        let partial = scope.candidates('#', "ui", range);
         assert_eq!(partial[0].label.as_ref(), "#ui-kit");
         let created = partial
             .iter()

@@ -244,26 +244,37 @@ impl<'a> WorkerTranscriptQuery<'a> {
         self
     }
 
+    fn matches_cursor(&self, item: &ChildTranscriptItem) -> bool {
+        if let Some(after) = self.after_sequence {
+            item.sequence > after
+        } else if let Some(before) = self.before_sequence {
+            item.sequence < before
+        } else {
+            true
+        }
+    }
+
+    fn window_range(&self, total: usize) -> std::ops::Range<usize> {
+        let capped = self.limit.clamp(1, 200);
+        if self.after_sequence.is_some() {
+            0..total.min(capped)
+        } else {
+            total.saturating_sub(capped)..total
+        }
+    }
+
     /// Slices an ordered transcript item list according to `after_sequence`, `before_sequence`,
     /// and the clamped page limit (`1..=200`).
     pub fn paginate(&self, all: Vec<ChildTranscriptItem>) -> ObservedWorkerTranscriptPage {
-        let capped = self.limit.clamp(1, 200);
-        let (items, has_more) = if let Some(after) = self.after_sequence {
-            let filtered: Vec<ChildTranscriptItem> =
-                all.into_iter().filter(|i| i.sequence > after).collect();
-            let has_more = filtered.len() > capped;
-            (filtered.into_iter().take(capped).collect(), has_more)
-        } else if let Some(before) = self.before_sequence {
-            let filtered: Vec<ChildTranscriptItem> =
-                all.into_iter().filter(|i| i.sequence < before).collect();
-            let has_more = filtered.len() > capped;
-            let start = filtered.len().saturating_sub(capped);
-            (filtered[start..].to_vec(), has_more)
-        } else {
-            let has_more = all.len() > capped;
-            let start = all.len().saturating_sub(capped);
-            (all[start..].to_vec(), has_more)
-        };
+        let mut filtered: Vec<ChildTranscriptItem> =
+            if self.after_sequence.is_some() || self.before_sequence.is_some() {
+                all.into_iter().filter(|i| self.matches_cursor(i)).collect()
+            } else {
+                all
+            };
+        let range = self.window_range(filtered.len());
+        let has_more = range.len() < filtered.len();
+        let items = filtered.drain(range).collect();
         ObservedWorkerTranscriptPage {
             child_session_id: self.child_session_id.to_owned(),
             items,
@@ -273,26 +284,11 @@ impl<'a> WorkerTranscriptQuery<'a> {
 
     /// Borrows an ordered transcript slice and materializes the paginated page for this query.
     pub fn paginate_slice(&self, all: &[ChildTranscriptItem]) -> ObservedWorkerTranscriptPage {
-        let capped = self.limit.clamp(1, 200);
-        let (items, has_more) = if let Some(after) = self.after_sequence {
-            let filtered: Vec<ChildTranscriptItem> =
-                all.iter().filter(|i| i.sequence > after).cloned().collect();
-            let has_more = filtered.len() > capped;
-            (filtered.into_iter().take(capped).collect(), has_more)
-        } else if let Some(before) = self.before_sequence {
-            let filtered: Vec<ChildTranscriptItem> = all
-                .iter()
-                .filter(|i| i.sequence < before)
-                .cloned()
-                .collect();
-            let has_more = filtered.len() > capped;
-            let start = filtered.len().saturating_sub(capped);
-            (filtered[start..].to_vec(), has_more)
-        } else {
-            let has_more = all.len() > capped;
-            let start = all.len().saturating_sub(capped);
-            (all[start..].to_vec(), has_more)
-        };
+        let filtered: Vec<&ChildTranscriptItem> =
+            all.iter().filter(|i| self.matches_cursor(i)).collect();
+        let range = self.window_range(filtered.len());
+        let has_more = range.len() < filtered.len();
+        let items = filtered[range].iter().map(|&i| i.clone()).collect();
         ObservedWorkerTranscriptPage {
             child_session_id: self.child_session_id.to_owned(),
             items,

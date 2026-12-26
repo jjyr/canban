@@ -60,16 +60,15 @@ fn ipc_preserves_large_context_and_report_frames() {
     let (_dir, app, project, initial_card) = setup();
     let body = "large context 中文\n".repeat(12000);
     let profile = app.config().runtimes[0].clone();
-    let run = canban_scheduler::agent_run(
+    let run = canban_scheduler::AgentRunSpec::new(
         &project.id,
         &initial_card.id,
-        1,
         "backlog",
         "comment:test",
         profile.clone(),
-        "Report only".into(),
-        None,
-    );
+        "Report only",
+    )
+    .build();
     let cid = Conversation::key(&initial_card.id, &profile.id);
     let queued = TerminalEntry {
         id: cid.clone(),
@@ -276,16 +275,16 @@ fn short_ids_card_number_paths_and_legacy_alias_resolution() {
 
     // Seed an active execution for this card, add a comment to create a Question, then report.
     let profile = app.config().runtimes[0].clone();
-    let run = canban_scheduler::agent_run(
+    let run = canban_scheduler::AgentRunSpec::new(
         &p.id,
         &c.id,
-        c.number as u32,
         "develop",
         "stage:develop",
         profile.clone(),
-        "Implement change".into(),
-        None,
-    );
+        "Implement change",
+    )
+    .number(c.number as u32)
+    .build();
     let cid = Conversation::key(&c.id, &profile.id);
     let queued = TerminalEntry {
         id: cid.clone(),

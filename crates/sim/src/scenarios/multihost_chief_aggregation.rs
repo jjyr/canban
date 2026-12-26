@@ -17,7 +17,6 @@
 //!    anti-collision proofs, multi-host unread/needs-you totals, and end-to-end `SimWorld`
 //!    `MultiHostClient` routing for `acp.runtimes.list`, `bot.create`, `bot.update`,
 //!    `bot.memory.*`, `bot.schedule.*`, and `chat.send`.
-use std::collections::BTreeSet;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -40,7 +39,7 @@ use canban_types::{
 use canban_ui::{
     chats::state as ui_chat_state,
     presenter::{CommittedWrites, Ui},
-    references::{ReferenceFormat, local_candidates_with_format},
+    references::ReferenceScope,
 };
 use nsh_core::{element::Root, prelude::*};
 use rusqlite::{Connection, params};
@@ -1452,7 +1451,7 @@ fn RedTeamUiProbe(props: RedTeamUiProbeProps) -> impl IntoElement {
 }
 
 /// Covers the Red-Team gaps:
-/// 1. `@` mention host scoping in `crates/ui/src/references.rs::local_candidates_with_format`.
+/// 1. `@` mention host scoping in `crates/ui/src/references.rs::ReferenceScope::candidates`.
 /// 2. Remote-only (no `"local"`) operating-host failover in `acp_runtimes_for_host` / `ensure_acp_runtimes_for_host`.
 /// 3. Colliding-ID remote `bot.create` qualification + `hydrate_and_record_created_bot` + `CommittedWrites::overlay`.
 fn verify_red_team_multihost_regressions(seed: u64) -> Result<()> {
@@ -1464,7 +1463,7 @@ fn verify_red_team_multihost_regressions(seed: u64) -> Result<()> {
         platform: String::new(),
     };
 
-    // 1. `@` mention host scoping in `references.rs::local_candidates_with_format`.
+    // 1. `@` mention host scoping in `references.rs::ReferenceScope::candidates`.
     {
         let mut local_custom = Bot::default_main(now_ms, "agy");
         local_custom.id = "bot-local-only".to_owned();
@@ -1539,37 +1538,9 @@ fn verify_red_team_multihost_regressions(seed: u64) -> Result<()> {
             nsh_base::editor::EditorPosition::new(0, 0),
             nsh_base::editor::EditorPosition::new(0, 1),
         );
-        let empty_tags = BTreeSet::new();
-        let local_items = local_candidates_with_format(
-            &snap,
-            &[],
-            &empty_tags,
-            "proj-local",
-            '@',
-            "",
-            range,
-            ReferenceFormat::Markdown,
-        );
-        let ra_items = local_candidates_with_format(
-            &snap,
-            &[],
-            &empty_tags,
-            &ra_proj_id,
-            '@',
-            "",
-            range,
-            ReferenceFormat::Markdown,
-        );
-        let default_items = local_candidates_with_format(
-            &snap,
-            &[],
-            &empty_tags,
-            "",
-            '@',
-            "",
-            range,
-            ReferenceFormat::Markdown,
-        );
+        let local_items = ReferenceScope::new(&snap, "proj-local").candidates('@', "", range);
+        let ra_items = ReferenceScope::new(&snap, &ra_proj_id).candidates('@', "", range);
+        let default_items = ReferenceScope::new(&snap, "").candidates('@', "", range);
 
         let has_slug = |items: &[nsh_base::editor::EditorCompletionItem], slug: &str| {
             items.iter().any(|item| {

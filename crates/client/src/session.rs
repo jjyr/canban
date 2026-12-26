@@ -283,33 +283,6 @@ impl SingleHostSession {
         Self::handshake_checked_async(connected, after, started, min_api_version).await
     }
 
-    /// Clock-injected variant of [`Self::connect_checked_async`] that measures handshake RTT
-    /// through `clock` instead of ambient clocks.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Retained 8-arg public signature called by crates/sim; new callers use connect_with_request"
-    )]
-    pub async fn connect_checked_async_with_clock(
-        connector: &dyn HostConnector,
-        host_id: &str,
-        transport: &HostTransport,
-        device_name: &str,
-        pairing_code: Option<&str>,
-        after: Value,
-        min_api_version: Option<u32>,
-        clock: &dyn Clock,
-    ) -> Result<Self> {
-        Self::connect_with_request(
-            connector,
-            SessionConnectRequest::new(host_id, transport, device_name)
-                .pairing_code(pairing_code)
-                .after(after)
-                .min_api_version(min_api_version),
-            clock,
-        )
-        .await
-    }
-
     /// Runs the canonical `app.ping` + `app.state` handshake over an already-connected transport.
     pub async fn handshake_async(
         connected: ConnectedTransport,
