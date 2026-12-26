@@ -1024,13 +1024,16 @@ impl MarkdownInput {
             let bind_submit = {
                 let submit = submit.clone();
                 move || {
-                    for key in ["enter", "mod+enter"] {
+                    for (key, over_focused) in [
+                        ("enter", nsh_core::keymap::OverFocused::Never),
+                        ("mod+enter", nsh_core::keymap::OverFocused::Always),
+                    ] {
                         let submit = submit.clone();
                         on_key_with(
                             key,
                             KeyOptions {
                                 when: nsh_core::keymap::When::Always,
-                                over_focused: nsh_core::keymap::OverFocused::Always,
+                                over_focused,
                                 ..Default::default()
                             },
                             move |_| {

@@ -424,6 +424,7 @@ pub(super) struct DesktopSimSession {
     pub(super) chat_deltas_delivered: usize,
     pub(super) stale_chat_list_override: Option<Value>,
     pub(super) drop_next_chat_send_ack: bool,
+    pub(super) text_input_seq: u32,
 }
 
 impl DesktopSimSession {
@@ -470,6 +471,7 @@ impl DesktopSimSession {
             chat_deltas_delivered: 0,
             stale_chat_list_override: None,
             drop_next_chat_send_ack: false,
+            text_input_seq: 0,
         })
     }
 
@@ -606,6 +608,32 @@ impl DesktopSimSession {
             }
         }
         self.pump()
+    }
+
+    /// Appends `text` into the mounted Desktop chat composer's native `Editor` input sink,
+    /// triggering NSH's real typing + caret completion pipeline (`on_completion_request` ->
+    /// `present_completions` -> `follow_completion`).
+    pub(super) fn type_in_composer(&mut self, text: &str) -> Result<()> {
+        let sink = self
+            .mounted
+            .visible_node("Message")
+            .or_else(|| self.mounted.node("Message"))
+            .context("missing mounted Desktop chat composer input sink")?;
+        let next = format!(
+            "{}{}",
+            self.mounted.input_value(sink).unwrap_or_default(),
+            text
+        );
+        self.text_input_seq = self.text_input_seq.wrapping_add(1);
+        self.mounted.set_input_value(sink, next.clone());
+        self.event(
+            sink,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: next,
+                count: self.text_input_seq,
+            },
+        )
     }
 
     pub(super) fn dispatch_key(&mut self, chord: &str) -> Result<()> {

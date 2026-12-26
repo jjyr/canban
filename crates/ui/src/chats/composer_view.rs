@@ -800,19 +800,34 @@ pub(super) fn composer(ui: Ui) -> impl IntoElement {
         );
     });
 
-    // Up/Down arrows navigate composer input history at the top/bottom line boundary
-    // (preserving queued-head pull on empty composer and normal multi-line caret movement).
+    // Up/Down arrows navigate composer input history only when the composer is empty
+    // or already browsing history. While the user has unsent text (including `/`, `#`,
+    // `@` completion triggers), we do not bind Up/Down here at all so NSH Editor's
+    // completion popup (`follow_completion`) and native caret movement own the arrows
+    // without LIFO keymap conflicts.
+    let history_arrows_active = computed(move || {
+        ui.chats.draft.with(String::is_empty) || ui.chats.input_history_browsing.get()
+    });
     effect(move || {
         let _ = editor.focus_epoch.get();
-        if !editor.active.get() || editor.held.get() || !shortcut_allowed() {
+        if !editor.active.get()
+            || editor.held.get()
+            || !shortcut_allowed()
+            || !history_arrows_active.get()
+        {
             return;
         }
         let bind_arrows = move || {
+            if !editor.active.get_untracked()
+                || editor.held.get_untracked()
+                || !history_arrows_active.get_untracked()
+            {
+                return;
+            }
             on_key_with(
                 "up",
                 KeyOptions {
                     when: nsh_core::keymap::When::Always,
-                    over_focused: nsh_core::keymap::OverFocused::Always,
                     ..Default::default()
                 },
                 move |_| {
@@ -853,7 +868,6 @@ pub(super) fn composer(ui: Ui) -> impl IntoElement {
                 "down",
                 KeyOptions {
                     when: nsh_core::keymap::When::Always,
-                    over_focused: nsh_core::keymap::OverFocused::Always,
                     ..Default::default()
                 },
                 move |_| {

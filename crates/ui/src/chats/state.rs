@@ -229,6 +229,9 @@ impl InputHistory {
         if self.entries.is_empty() {
             return None;
         }
+        if self.cursor.is_none() && !current_draft.is_empty() {
+            return None;
+        }
         let next_idx = match self.cursor {
             None => {
                 self.stashed_draft = Some(current_draft.to_owned());
@@ -420,6 +423,7 @@ pub struct State {
     pub syncing_threads: Signal<BTreeSet<String>>,
     pub offline_queued_messages: Signal<BTreeMap<String, BTreeSet<String>>>,
     pub input_history: Stored<InputHistory>,
+    pub input_history_browsing: Signal<bool>,
     pub expanded_tools: Signal<BTreeSet<String>>,
     pub threads: Signal<BTreeMap<String, ThreadMessagesState>>,
     pub acp_runtimes: Signal<AcpRuntimesState>,
@@ -455,6 +459,7 @@ impl State {
             syncing_threads: signal(BTreeSet::new()),
             offline_queued_messages: signal(BTreeMap::new()),
             input_history: stored(InputHistory::new()),
+            input_history_browsing: signal(false),
             expanded_tools: signal(BTreeSet::new()),
             threads: signal(BTreeMap::new()),
             acp_runtimes: signal(AcpRuntimesState::default()),
@@ -1585,6 +1590,7 @@ pub fn init(ui: Ui) {
             .chats
             .input_history
             .try_with(|h| h.on_draft_changed(&text));
+        sync_input_history_browsing(ui);
         if tid.is_empty() {
             return;
         }
@@ -2995,12 +3001,37 @@ pub fn caret_on_last_line(text: &str, line: u32) -> bool {
     line >= last_line
 }
 
+fn sync_input_history_browsing(ui: Ui) {
+    let browsing = is_browsing_input_history(ui);
+    if untracked(|| ui.chats.input_history_browsing.try_get()) != Some(browsing) {
+        let _ = ui.chats.input_history_browsing.try_set(browsing);
+    }
+}
+
+pub fn clear_input_history(ui: Ui) {
+    let _ = ui
+        .chats
+        .input_history
+        .try_with(|h| *h = InputHistory::new());
+    sync_input_history_browsing(ui);
+}
+
+pub fn set_slash_commands(ui: Ui, commands: Vec<canban_types::BotCommandInfo>) {
+    ui.chats.catalog.commands.update(|st| {
+        st.commands = commands;
+        st.loading = false;
+        st.generation = st.generation.wrapping_add(1);
+    });
+}
+
 pub fn push_input_history(ui: Ui, text: &str) {
     let _ = ui.chats.input_history.try_with(|h| h.push(text));
+    sync_input_history_browsing(ui);
 }
 
 pub fn reset_input_history_cursor(ui: Ui) {
     let _ = ui.chats.input_history.try_with(InputHistory::reset_cursor);
+    sync_input_history_browsing(ui);
 }
 
 pub fn is_browsing_input_history(ui: Ui) -> bool {
@@ -3011,14 +3042,19 @@ pub fn is_browsing_input_history(ui: Ui) -> bool {
 }
 
 /// Handle composer `Up` navigation:
-/// 1. When not browsing history and the composer is empty while a FIFO queue exists,
+/// 1. When not browsing history and the composer has unsent text, returns `None` so `Up`
+///    belongs to completion popups (`/`, `#`, `@`) or normal caret movement.
+/// 2. When not browsing history and the composer is empty while a FIFO queue exists,
 ///    pops the queued head back into the composer (preserving existing queued-edit UX).
-/// 2. Otherwise navigates to the previous submitted prompt in `InputHistory`, stashing
-///    the user's live draft on first entry.
+/// 3. Otherwise (empty composer or already browsing history) navigates to the previous
+///    submitted prompt in `InputHistory`.
 pub fn composer_history_up(ui: Ui) -> Option<String> {
     let tid = ui.chats.selected_thread.get_untracked();
     let current_draft = ui.chats.draft.get_untracked();
     let browsing = is_browsing_input_history(ui);
+    if !browsing && !current_draft.is_empty() {
+        return None;
+    }
     if !browsing && current_draft.is_empty() && !tid.is_empty() {
         let has_queue = ui
             .chats
@@ -3034,11 +3070,15 @@ pub fn composer_history_up(ui: Ui) -> Option<String> {
         .input_history
         .try_with(|h| h.navigate_up(&current_draft))
         .flatten()?;
-    ui.chats.draft.set(next.clone());
+    let next_for_draft = next.clone();
+    batch(move || {
+        sync_input_history_browsing(ui);
+        ui.chats.draft.set(next_for_draft);
+    });
     Some(next)
 }
 
-/// Handle composer `Down` navigation through `InputHistory`, restoring the stashed live draft
+/// Handle composer `Down` navigation through `InputHistory`, restoring the empty composer
 /// when stepping past the newest entry.
 pub fn composer_history_down(ui: Ui) -> Option<String> {
     let current_draft = ui.chats.draft.get_untracked();
@@ -3047,7 +3087,11 @@ pub fn composer_history_down(ui: Ui) -> Option<String> {
         .input_history
         .try_with(|h| h.navigate_down(&current_draft))
         .flatten()?;
-    ui.chats.draft.set(next.clone());
+    let next_for_draft = next.clone();
+    batch(move || {
+        sync_input_history_browsing(ui);
+        ui.chats.draft.set(next_for_draft);
+    });
     Some(next)
 }
 

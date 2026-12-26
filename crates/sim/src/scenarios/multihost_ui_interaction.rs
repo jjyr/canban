@@ -426,14 +426,16 @@ pub fn run(seed: u64) -> Result<u64> {
             let tid = remote_conv_tid.clone();
             s.act(move |ui| {
                 chats_state::open_thread(ui, tid);
-                ui.chats
-                    .input_history
-                    .with(|h| *h = chats_state::InputHistory::new());
-                chats_state::push_input_history(ui, "History prompt 1");
+                chats_state::clear_input_history(ui);
+                chats_state::push_input_history(ui, "/plan");
                 chats_state::push_input_history(ui, multi_entry);
                 // Consecutive duplicate must be deduplicated.
                 chats_state::push_input_history(ui, multi_entry);
                 chats_state::push_input_history(ui, "History prompt 3");
+                ui.local_tags.update(|tags| {
+                    tags.insert("aaa-tag".into());
+                    tags.insert("bbb-tag".into());
+                });
                 ui.chats.draft.set("My WIP draft text".into());
             })?;
 
@@ -445,7 +447,7 @@ pub fn run(seed: u64) -> Result<u64> {
             ensure!(
                 hist_entries
                     == vec![
-                        "History prompt 1".to_owned(),
+                        "/plan".to_owned(),
                         multi_entry.to_owned(),
                         "History prompt 3".to_owned(),
                     ],
@@ -455,7 +457,133 @@ pub fn run(seed: u64) -> Result<u64> {
             // Focus the REAL mounted Desktop composer and drive keyboard `"up"` / `"down"` events!
             s.focus_composer()?;
 
-            // 1. First Up recalls newest single-line entry (`"History prompt 3"`).
+            // 0. Non-empty composer (regular draft, `/` slash trigger, `#` hash trigger) MUST NOT
+            //    enter history on Up or Down so completion popups and normal caret movement own arrows.
+            for unsent in ["My WIP draft text", "/", "/pl", "#1"] {
+                let expected = unsent.to_owned();
+                s.act(move |ui| ui.chats.draft.set(expected))?;
+                for arrow in ["up", "down"] {
+                    s.dispatch_key(arrow)?;
+                    let (draft_after, browsing_after) = s.read(|ui| {
+                        (
+                            ui.chats.draft.get_untracked(),
+                            chats_state::is_browsing_input_history(ui),
+                        )
+                    })?;
+                    ensure!(
+                        draft_after == unsent && !browsing_after,
+                        "Issue 2: {arrow} on non-empty composer ({unsent:?}) must not trigger history, got draft={draft_after:?} browsing={browsing_after}"
+                    );
+                }
+            }
+
+            // 0b. Real `/` slash completion popup: typing `/` on empty composer opens NSH's
+            //     completion popup; Down + Enter MUST select the second command (`/beta `),
+            //     proving `follow_completion` owns arrows with zero history hijack.
+            s.act(|ui| {
+                chats_state::set_slash_commands(
+                    ui,
+                    vec![
+                        canban_types::BotCommandInfo {
+                            name: "alpha".into(),
+                            description: "First command".into(),
+                            input_hint: None,
+                            kind: None,
+                            scope: None,
+                        },
+                        canban_types::BotCommandInfo {
+                            name: "beta".into(),
+                            description: "Second command".into(),
+                            input_hint: None,
+                            kind: None,
+                            scope: None,
+                        },
+                    ],
+                );
+                ui.chats.draft.set(String::new());
+            })?;
+            s.focus_composer()?;
+            s.type_in_composer("/")?;
+            let after_type = s.read(|ui| ui.chats.draft.get_untracked())?;
+            let has_alpha = s.mounted.visible_text("/alpha");
+            let has_beta = s.mounted.visible_text("/beta");
+            ensure!(
+                after_type == "/" && has_alpha && has_beta,
+                "Issue 2: expected `/` completion popup with /alpha & /beta, got draft={after_type:?} has_alpha={has_alpha} has_beta={has_beta}"
+            );
+            s.dispatch_key("down")?;
+            let has_alpha_after_down = s.mounted.visible_text("/alpha");
+            let draft_after_down = s.read(|ui| ui.chats.draft.get_untracked())?;
+            ensure!(
+                has_alpha_after_down && draft_after_down == "/",
+                "Issue 2: Down closed `/` completion popup! has_alpha_after_down={has_alpha_after_down} draft_after_down={draft_after_down:?}"
+            );
+            s.dispatch_key("enter")?;
+            let (slash_draft, slash_browsing) = s.read(|ui| {
+                (
+                    ui.chats.draft.get_untracked(),
+                    chats_state::is_browsing_input_history(ui),
+                )
+            })?;
+            ensure!(
+                slash_draft == "/beta " && !slash_browsing,
+                "Issue 2: `/` completion Down+Enter must accept second slash command (`/beta `), got draft={slash_draft:?} browsing={slash_browsing}"
+            );
+
+            // 0c. Real `#` hash completion popup: typing `#` opens NSH's completion popup;
+            //     Down + Up + Enter selects the first candidate cleanly without history hijack.
+            s.act(|ui| ui.chats.draft.set(String::new()))?;
+            s.focus_composer()?;
+            s.type_in_composer("#")?;
+            s.dispatch_key("down")?;
+            s.dispatch_key("up")?;
+            s.dispatch_key("enter")?;
+            let (hash_draft, hash_browsing) = s.read(|ui| {
+                (
+                    ui.chats.draft.get_untracked(),
+                    chats_state::is_browsing_input_history(ui),
+                )
+            })?;
+            ensure!(
+                hash_draft.len() > 1 && hash_draft.ends_with(' ') && !hash_browsing,
+                "Issue 2: `#` completion Down+Up+Enter must accept a hash candidate, got draft={hash_draft:?} browsing={hash_browsing}"
+            );
+
+            // 0d. Typing ` #` while viewing a recalled history entry MUST exit history browsing,
+            //     open the `#` completion popup, and let Down+Enter select the second candidate.
+            s.act(|ui| ui.chats.draft.set(String::new()))?;
+            s.focus_composer()?;
+            s.dispatch_key("up")?;
+            ensure!(
+                s.read(|ui| ui.chats.draft.get_untracked() == "History prompt 3"
+                    && chats_state::is_browsing_input_history(ui))?,
+                "Issue 2: expected recalled history entry before typing ` #`"
+            );
+            s.type_in_composer(" #")?;
+            ensure!(
+                !s.read(chats_state::is_browsing_input_history)?,
+                "Issue 2: typing ` #` on recalled history entry must exit browsing immediately"
+            );
+            s.dispatch_key("down")?;
+            s.dispatch_key("enter")?;
+            let (recalled_hash_draft, recalled_hash_browsing) = s.read(|ui| {
+                (
+                    ui.chats.draft.get_untracked(),
+                    chats_state::is_browsing_input_history(ui),
+                )
+            })?;
+            ensure!(
+                recalled_hash_draft.starts_with("History prompt 3 ")
+                    && recalled_hash_draft.len() > "History prompt 3 #".len()
+                    && recalled_hash_draft.ends_with(' ')
+                    && !recalled_hash_browsing,
+                "Issue 2: typing ` #` on recalled history entry then Down+Enter must accept `#` candidate, got draft={recalled_hash_draft:?} browsing={recalled_hash_browsing}"
+            );
+
+            // Clear draft to enter history browsing from an empty composer.
+            s.act(|ui| ui.chats.draft.set(String::new()))?;
+
+            // 1. First Up on empty composer recalls newest single-line entry (`"History prompt 3"`).
             s.dispatch_key("up")?;
             let (draft_u1, browsing_u1) = s.read(|ui| {
                 (
@@ -489,7 +617,7 @@ pub fn run(seed: u64) -> Result<u64> {
             );
 
             // 4. Up from line 2 (and line 1) inside multi-line entry MUST move caret UP inside
-            //    the entry instead of jumping to `"History prompt 1"` (directly tests #13 #7 fix!).
+            //    the entry instead of jumping to `"/plan"` (directly tests #13 #7 fix!).
             s.dispatch_key("up")?;
             let draft_after_up_l2 = s.read(|ui| ui.chats.draft.get_untracked())?;
             ensure!(
@@ -503,19 +631,20 @@ pub fn run(seed: u64) -> Result<u64> {
                 "Issue 2 (#13 #7): Up on line 1 of multi-line entry must move caret to line 0 instead of recalling older entry, got {draft_after_up_l1:?}"
             );
 
-            // 5. Up NOW (from line 0) recalls `"History prompt 1"`; another Up stays at oldest boundary.
+            // 5. Up NOW (from line 0) recalls `"/plan"` (a slash-prefixed history entry); another
+            //    Up stays at oldest boundary, and Down still steps forward while browsing.
             s.dispatch_key("up")?;
             ensure!(
-                s.read(|ui| ui.chats.draft.get_untracked())? == "History prompt 1",
+                s.read(|ui| ui.chats.draft.get_untracked())? == "/plan",
                 "Issue 2: Up on line 0 of multi-line entry must recall oldest entry"
             );
             s.dispatch_key("up")?;
             ensure!(
-                s.read(|ui| ui.chats.draft.get_untracked())? == "History prompt 1",
+                s.read(|ui| ui.chats.draft.get_untracked())? == "/plan",
                 "Issue 2: Up at oldest boundary must stay at oldest entry"
             );
 
-            // 6. Walk Down across entries back to stashed WIP draft and exit browsing.
+            // 6. Walk Down across entries back to empty composer and exit browsing.
             s.dispatch_key("down")?;
             let draft_d1 = s.read(|ui| ui.chats.draft.get_untracked())?;
             ensure!(
@@ -536,11 +665,12 @@ pub fn run(seed: u64) -> Result<u64> {
                 )
             })?;
             ensure!(
-                draft_restored == "My WIP draft text" && !still_browsing,
+                draft_restored.is_empty() && !still_browsing,
                 "Issue 2: mounted Down restore mismatch: draft={draft_restored:?} browsing={still_browsing}"
             );
 
-            // 7. Manual draft edit resets history cursor via `on_draft_changed`.
+            // 7. Manual draft edit resets history cursor via `on_draft_changed` and immediately
+            //    releases Up/Down from history navigation.
             s.dispatch_key("up")?;
             ensure!(
                 s.read(chats_state::is_browsing_input_history)?,
@@ -553,10 +683,16 @@ pub fn run(seed: u64) -> Result<u64> {
                 !s.read(chats_state::is_browsing_input_history)?,
                 "Issue 2: manual draft edit must reset history cursor via on_draft_changed"
             );
+            s.dispatch_key("up")?;
+            ensure!(
+                s.read(|ui| ui.chats.draft.get_untracked())? == "History prompt 3 edited",
+                "Issue 2: Up after manual edit must not re-enter history on non-empty draft"
+            );
 
-            // 8. Switching threads while browsing history preserves `stashed_draft` (#13 #8 fix!).
+            // 8. Switching threads while browsing history restores empty draft rather than
+            //    leaking the recalled history entry as a dirty per-thread draft.
             s.act(|ui| {
-                ui.chats.draft.set("Live unsent WIP on conv".into());
+                ui.chats.draft.set(String::new());
             })?;
             s.focus_composer()?;
             s.dispatch_key("up")?;
@@ -585,8 +721,8 @@ pub fn run(seed: u64) -> Result<u64> {
                 )
             })?;
             ensure!(
-                draft_after_switch == "Live unsent WIP on conv" && !browsing_after_switch,
-                "Issue 2 (#13 #8): thread switch while browsing history must preserve stashed_draft, got draft={draft_after_switch:?} browsing={browsing_after_switch}"
+                draft_after_switch.is_empty() && !browsing_after_switch,
+                "Issue 2 (#13 #8): thread switch while browsing history must restore empty draft, got draft={draft_after_switch:?} browsing={browsing_after_switch}"
             );
 
             // 9. Empty draft with queued message: mounted Up pulls queued head without breaking history!
