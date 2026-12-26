@@ -215,11 +215,10 @@ impl AppServer {
         let result = self.ops().review_merge_with_strategy(
             &project,
             &card,
-            Some(&plan.target_branch),
-            &plan.token,
-            &message,
-            strategy,
-            message_customized,
+            &canban_workspaces::review::MergeOptions::new(&plan.token, &message)
+                .target(Some(&plan.target_branch))
+                .strategy(strategy)
+                .message_customized(message_customized),
         );
         let value=self.store.lock().unwrap().write(|db|{
             let mut current:Card=db.get(&card.id)?;
@@ -807,11 +806,9 @@ impl AppServer {
         let result = ops.review_merge_with_strategy(
             &workspace_project,
             &card,
-            Some(&plan.target_branch),
-            &plan.token,
-            &message,
-            strategy,
-            false,
+            &canban_workspaces::review::MergeOptions::new(&plan.token, &message)
+                .target(Some(&plan.target_branch))
+                .strategy(strategy),
         );
         let push_result = if result.is_ok() && sync_upstream {
             Some(ops.push_target_branch(&workspace_project, &plan.target_branch))

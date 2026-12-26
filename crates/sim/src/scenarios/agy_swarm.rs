@@ -285,15 +285,13 @@ fn verify_pure_agy_parsers_and_guards() -> Result<()> {
     );
     ensure!(
         fs_source
-            .read_worker_transcript(
+            .read_worker_transcript(&canban_runtimes::WorkerTranscriptQuery::new(
                 "agy",
                 "valid-session",
                 "../../secret",
-                None,
-                None,
                 10,
-                1_000
-            )
+                1_000,
+            ))
             .is_err(),
         "AgySwarmObservationSource must reject path traversal in worker_conversation_id"
     );
@@ -340,15 +338,13 @@ fn verify_pure_agy_parsers_and_guards() -> Result<()> {
         );
         ensure!(
             tmp_source
-                .read_worker_transcript(
+                .read_worker_transcript(&canban_runtimes::WorkerTranscriptQuery::new(
                     "agy",
                     "regular-session",
                     "worker-symlink",
-                    None,
-                    None,
                     10,
-                    1_000
-                )
+                    1_000,
+                ))
                 .is_err(),
             "AgySwarmObservationSource must reject symlinked transcript.jsonl"
         );

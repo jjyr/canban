@@ -198,6 +198,109 @@ pub struct ObservedWorkerTranscriptPage {
     pub has_more: bool,
 }
 
+/// Paginated, cursor-bounded query for reading a worker's transcript from a
+/// [`SwarmObservationSource`].
+///
+/// Centralizes cursor filtering (`after_sequence` / `before_sequence`) and bounded page sizing
+/// (`limit.clamp(1, 200)`) so production adapters and simulation fakes share identical pagination
+/// semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkerTranscriptQuery<'a> {
+    pub backend_kind: &'a str,
+    pub provider_session_id: &'a str,
+    pub child_session_id: &'a str,
+    pub after_sequence: Option<u64>,
+    pub before_sequence: Option<u64>,
+    pub limit: usize,
+    pub now_ms: u64,
+}
+
+impl<'a> WorkerTranscriptQuery<'a> {
+    pub const fn new(
+        backend_kind: &'a str,
+        provider_session_id: &'a str,
+        child_session_id: &'a str,
+        limit: usize,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            backend_kind,
+            provider_session_id,
+            child_session_id,
+            after_sequence: None,
+            before_sequence: None,
+            limit,
+            now_ms,
+        }
+    }
+
+    pub const fn after(mut self, seq: Option<u64>) -> Self {
+        self.after_sequence = seq;
+        self
+    }
+
+    pub const fn before(mut self, seq: Option<u64>) -> Self {
+        self.before_sequence = seq;
+        self
+    }
+
+    /// Slices an ordered transcript item list according to `after_sequence`, `before_sequence`,
+    /// and the clamped page limit (`1..=200`).
+    pub fn paginate(&self, all: Vec<ChildTranscriptItem>) -> ObservedWorkerTranscriptPage {
+        let capped = self.limit.clamp(1, 200);
+        let (items, has_more) = if let Some(after) = self.after_sequence {
+            let filtered: Vec<ChildTranscriptItem> =
+                all.into_iter().filter(|i| i.sequence > after).collect();
+            let has_more = filtered.len() > capped;
+            (filtered.into_iter().take(capped).collect(), has_more)
+        } else if let Some(before) = self.before_sequence {
+            let filtered: Vec<ChildTranscriptItem> =
+                all.into_iter().filter(|i| i.sequence < before).collect();
+            let has_more = filtered.len() > capped;
+            let start = filtered.len().saturating_sub(capped);
+            (filtered[start..].to_vec(), has_more)
+        } else {
+            let has_more = all.len() > capped;
+            let start = all.len().saturating_sub(capped);
+            (all[start..].to_vec(), has_more)
+        };
+        ObservedWorkerTranscriptPage {
+            child_session_id: self.child_session_id.to_owned(),
+            items,
+            has_more,
+        }
+    }
+
+    /// Borrows an ordered transcript slice and materializes the paginated page for this query.
+    pub fn paginate_slice(&self, all: &[ChildTranscriptItem]) -> ObservedWorkerTranscriptPage {
+        let capped = self.limit.clamp(1, 200);
+        let (items, has_more) = if let Some(after) = self.after_sequence {
+            let filtered: Vec<ChildTranscriptItem> =
+                all.iter().filter(|i| i.sequence > after).cloned().collect();
+            let has_more = filtered.len() > capped;
+            (filtered.into_iter().take(capped).collect(), has_more)
+        } else if let Some(before) = self.before_sequence {
+            let filtered: Vec<ChildTranscriptItem> = all
+                .iter()
+                .filter(|i| i.sequence < before)
+                .cloned()
+                .collect();
+            let has_more = filtered.len() > capped;
+            let start = filtered.len().saturating_sub(capped);
+            (filtered[start..].to_vec(), has_more)
+        } else {
+            let has_more = all.len() > capped;
+            let start = all.len().saturating_sub(capped);
+            (all[start..].to_vec(), has_more)
+        };
+        ObservedWorkerTranscriptPage {
+            child_session_id: self.child_session_id.to_owned(),
+            items,
+            has_more,
+        }
+    }
+}
+
 /// Deterministic, strictly read-only seam for observing external swarm metadata and worker
 /// transcripts (e.g., `agy` sidecar swarm directory or `crates/sim` `SimSwarmSource`).
 ///
@@ -214,17 +317,10 @@ pub trait SwarmObservationSource: Send + Sync {
         now_ms: u64,
     ) -> Result<Option<ObservedSwarmSnapshot>>;
 
-    /// Reads a paginated slice of a worker's transcript (`child_session_id`) on demand at `now_ms`.
-    #[allow(clippy::too_many_arguments)]
+    /// Reads a paginated slice of a worker's transcript described by `query`.
     fn read_worker_transcript(
         &self,
-        backend_kind: &str,
-        provider_session_id: &str,
-        child_session_id: &str,
-        after_sequence: Option<u64>,
-        before_sequence: Option<u64>,
-        limit: usize,
-        now_ms: u64,
+        query: &WorkerTranscriptQuery<'_>,
     ) -> Result<Option<ObservedWorkerTranscriptPage>>;
 }
 
@@ -245,13 +341,7 @@ impl SwarmObservationSource for NoopSwarmObservationSource {
 
     fn read_worker_transcript(
         &self,
-        _backend_kind: &str,
-        _provider_session_id: &str,
-        _child_session_id: &str,
-        _after_sequence: Option<u64>,
-        _before_sequence: Option<u64>,
-        _limit: usize,
-        _now_ms: u64,
+        _query: &WorkerTranscriptQuery<'_>,
     ) -> Result<Option<ObservedWorkerTranscriptPage>> {
         Ok(None)
     }

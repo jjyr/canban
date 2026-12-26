@@ -84,6 +84,74 @@ pub fn reveal_split_dismissible(
     )
 }
 
+/// Geometric width constraints for a resizable two-pane split.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplitBounds {
+    pub min_left: f32,
+    pub max_left: f32,
+    pub min_right: f32,
+}
+
+impl SplitBounds {
+    pub const fn new(min_left: f32, max_left: f32, min_right: f32) -> Self {
+        Self {
+            min_left,
+            max_left,
+            min_right,
+        }
+    }
+
+    /// Clamps a candidate left-pane width within `[min_left, max_left]`.
+    pub fn clamp_left(self, width: f32) -> f32 {
+        width.clamp(self.min_left, self.max_left)
+    }
+
+    /// Computes the maximum left-pane width allowed within a container of width `total`.
+    pub fn max_left_for_total(self, total: f32) -> f32 {
+        if total > 0. {
+            self.max_left
+                .min((total - self.min_right).max(self.min_left))
+        } else {
+            self.max_left
+        }
+    }
+
+    /// Clamps `width` against `[min_left, max_left_for_total(total)]`.
+    pub fn clamp_for_total(self, width: f32, total: f32) -> f32 {
+        width.clamp(self.min_left, self.max_left_for_total(total))
+    }
+}
+
+/// Reactive layout state shared across revealable split panes (`reveal_split` and
+/// `reveal_left_split`).
+#[derive(Clone, Copy)]
+pub struct RevealPaneState {
+    pub width: Signal<f32>,
+    pub full: Memo<bool>,
+    pub open: Memo<bool>,
+}
+
+impl RevealPaneState {
+    pub fn new(width: Signal<f32>, full: Memo<bool>, open: Memo<bool>) -> Self {
+        Self { width, full, open }
+    }
+
+    /// Reactive memo that is `true` when both panes are shown side-by-side (`open && !full`).
+    pub fn side_by_side(self) -> Memo<bool> {
+        computed(move || self.open.get() && !self.full.get())
+    }
+
+    /// Builds a [`super::motion::Presence`] animation controller driven by `self.open`.
+    pub fn presence(self) -> super::motion::Presence {
+        super::motion::Presence::new(self.open)
+    }
+
+    /// Returns `true` when the revealed pane occupies the full split width.
+    pub fn is_full_open(self) -> bool {
+        self.open.get() && self.full.get()
+    }
+}
+
 fn reveal_split_inner(
     left: AnyElement,
     right: impl Fn() -> AnyElement + 'static,
@@ -94,7 +162,8 @@ fn reveal_split_inner(
 ) -> impl IntoElement {
     let total = signal(0f32);
     let open = computed(move || requested.get() && total.get() > 0.);
-    let presence = super::motion::Presence::new(open);
+    let state = RevealPaneState::new(width, full, open);
+    let presence = state.presence();
     let last_extent = stored(340f32);
     let extent = computed(move || {
         if open.get() {
@@ -105,15 +174,15 @@ fn reveal_split_inner(
             last_extent.get()
         }
     });
-    let wide = computed(move || open.get() && !full.get());
+    let wide = state.side_by_side();
     let mut left_pane = view()
         .flex_1()
         .min_w(px(0.))
         .min_h(px(0.))
         .overflow_hidden()
-        .accessibility_elements_hidden(move || open.get() && full.get())
+        .accessibility_elements_hidden(move || state.is_full_open())
         .pointer_events(move || {
-            if open.get() && full.get() {
+            if state.is_full_open() {
                 PointerEvents::None
             } else {
                 PointerEvents::Auto
@@ -239,34 +308,25 @@ fn pane_extent(total: f32, left: f32, full: bool) -> f32 {
 /// `PANEL_OUT`) plus `Presence` opacity so content never reflows frame-by-frame
 /// while sliding and the right pane (e.g. live native Terminal) smoothly yields
 /// or reclaims space.
-#[allow(clippy::too_many_arguments)]
 pub fn reveal_left_split(
     left: AnyElement,
     right: AnyElement,
-    width: Signal<f32>,
-    min_left: f32,
-    max_left: f32,
-    min_right: f32,
-    full: Memo<bool>,
-    open: Memo<bool>,
+    state: RevealPaneState,
+    bounds: SplitBounds,
     handle_label: impl Into<SharedString>,
     on_resize: impl Fn(f32) + 'static,
 ) -> impl IntoElement {
     let total = signal(0f32);
     let group_ref = element_ref();
-    let presence = super::motion::Presence::new(open);
-    let last_extent = stored(width.get_untracked().clamp(min_left, max_left));
+    let presence = state.presence();
+    let last_extent = stored(bounds.clamp_left(state.width.get_untracked()));
     let extent = computed(move || {
-        if open.get() {
+        if state.open.get() {
             let t = total.get();
-            let next = if full.get() {
-                if t > 0. { t } else { min_left }
-            } else if t > 0. {
-                width
-                    .get()
-                    .clamp(min_left, max_left.min((t - min_right).max(min_left)))
+            let next = if state.full.get() {
+                if t > 0. { t } else { bounds.min_left }
             } else {
-                width.get().clamp(min_left, max_left)
+                bounds.clamp_for_total(state.width.get(), t)
             };
             last_extent.replace(next);
             next
@@ -274,9 +334,9 @@ pub fn reveal_left_split(
             last_extent.get()
         }
     });
-    let prev_open = stored(open.get_untracked());
+    let prev_open = stored(state.open.get_untracked());
     effect(move || {
-        let is_open = open.get();
+        let is_open = state.open.get();
         if prev_open.replace(is_open) != is_open {
             let ms = if is_open {
                 super::motion::PANEL_IN
@@ -286,7 +346,11 @@ pub fn reveal_left_split(
             super::motion::layout(group_ref, ms);
         }
     });
-    let wide = computed(move || open.get() && !full.get());
+    let wide = state.side_by_side();
+    let open = state.open;
+    let width = state.width;
+    let min_left = bounds.min_left;
+    let min_right = bounds.min_right;
     view()
         .element_ref(&group_ref)
         .flex_1()
@@ -324,9 +388,9 @@ pub fn reveal_left_split(
                 .child(
                     nsh_base::resizable_panel()
                         .size(move || {
-                            if open.get() && !full.get() {
+                            if wide.get() {
                                 Some(px(extent.get()))
-                            } else if open.get() && full.get() {
+                            } else if state.is_full_open() {
                                 None
                             } else {
                                 Some(px(0.))
@@ -335,12 +399,7 @@ pub fn reveal_left_split(
                         .min_size(move || px(if wide.get() { min_left } else { 0. }))
                         .max_size(move || {
                             if wide.get() {
-                                let t = total.get();
-                                Some(px(if t > 0. {
-                                    max_left.min((t - min_right).max(min_left))
-                                } else {
-                                    max_left
-                                }))
+                                Some(px(bounds.max_left_for_total(total.get())))
                             } else if open.get() {
                                 None
                             } else {
@@ -376,7 +435,7 @@ pub fn reveal_left_split(
                 .child(
                     nsh_base::resizable_panel()
                         .size(move || {
-                            if open.get() && full.get() {
+                            if state.is_full_open() {
                                 Some(px(0.))
                             } else {
                                 None
@@ -384,22 +443,22 @@ pub fn reveal_left_split(
                         })
                         .min_size(move || px(if wide.get() { min_right } else { 0. }))
                         .max_size(move || {
-                            if open.get() && full.get() {
+                            if state.is_full_open() {
                                 Some(px(0.))
                             } else {
                                 None
                             }
                         })
-                        .fixed(move || open.get() && full.get())
+                        .fixed(move || state.is_full_open())
                         .child(
                             view()
                                 .flex_1()
                                 .min_w(px(0.))
                                 .min_h(px(0.))
                                 .overflow_hidden()
-                                .accessibility_elements_hidden(move || open.get() && full.get())
+                                .accessibility_elements_hidden(move || state.is_full_open())
                                 .pointer_events(move || {
-                                    if open.get() && full.get() {
+                                    if state.is_full_open() {
                                         PointerEvents::None
                                     } else {
                                         PointerEvents::Auto
@@ -606,12 +665,8 @@ mod tests {
                         .flex_1()
                         .h_full()
                         .into_element(),
-                    width,
-                    190.0,
-                    544.0,
-                    300.0,
-                    full,
-                    open,
+                    RevealPaneState::new(width, full, open),
+                    SplitBounds::new(190.0, 544.0, 300.0),
                     "Resize",
                     |_| {},
                 ))

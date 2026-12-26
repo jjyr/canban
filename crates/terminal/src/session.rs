@@ -876,10 +876,7 @@ fn spawn_session_with_timings(
         rows,
         initial_cell.0.max(1),
         initial_cell.1.max(1),
-        6,
-        6,
-        6,
-        6,
+        crate::input::ViewportPadding::uniform(6),
     );
     if let Some(ref t) = theme {
         model.theme(t);
@@ -1006,10 +1003,7 @@ fn spawn_session_with_timings(
                         size.1,
                         prev_cell.0.max(1),
                         prev_cell.1.max(1),
-                        8,
-                        8,
-                        6,
-                        6,
+                        crate::input::ViewportPadding::new(8, 8, 6, 6),
                     );
                     if let Some(theme) = s.theme.clone() {
                         s.model.theme(&theme);

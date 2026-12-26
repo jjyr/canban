@@ -19,6 +19,7 @@ pub use orchestration::{
     InteractiveControlCaps, NoopSwarmObservationSource, ObservedSwarmBoardMessage,
     ObservedSwarmMember, ObservedSwarmSnapshot, ObservedWorkerTranscriptPage,
     RuntimeOrchestrationCaps, SubagentSupport, SwarmObservationSource, SwarmSupport,
+    WorkerTranscriptQuery,
 };
 #[cfg(feature = "local-exec")]
 mod adapters;

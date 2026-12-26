@@ -165,14 +165,21 @@ pub struct RenderSnapshot {
     pub scrollbar: RenderScrollbar,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct SurfaceGeometry {
     cell_width: u32,
     cell_height: u32,
-    pad_left: u32,
-    pad_right: u32,
-    pad_top: u32,
-    pad_bottom: u32,
+    padding: crate::input::ViewportPadding,
+}
+
+impl SurfaceGeometry {
+    fn screen_width(self, cols: u16) -> u32 {
+        self.padding.left + u32::from(cols) * self.cell_width + self.padding.right
+    }
+
+    fn screen_height(self, rows: u16) -> u32 {
+        self.padding.top + u32::from(rows) * self.cell_height + self.padding.bottom
+    }
 }
 
 impl Default for SurfaceGeometry {
@@ -180,10 +187,7 @@ impl Default for SurfaceGeometry {
         Self {
             cell_width: 8,
             cell_height: 18,
-            pad_left: 6,
-            pad_right: 6,
-            pad_top: 6,
-            pad_bottom: 6,
+            padding: crate::input::ViewportPadding::uniform(6),
         }
     }
 }
@@ -1092,72 +1096,47 @@ impl Model {
             rows,
             self.geom.cell_width,
             self.geom.cell_height,
-            self.geom.pad_left,
-            self.geom.pad_right,
-            self.geom.pad_top,
-            self.geom.pad_bottom,
+            self.geom.padding,
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn resize_with_metrics(
         &mut self,
         cols: u16,
         rows: u16,
         cell_width: u32,
         cell_height: u32,
-        pad_left: u32,
-        pad_right: u32,
-        pad_top: u32,
-        pad_bottom: u32,
+        padding: crate::input::ViewportPadding,
     ) -> bool {
         if cols == 0 || rows == 0 {
             return false;
         }
-        let cell_width = cell_width.max(1);
-        let cell_height = cell_height.max(1);
+        let next_geom = SurfaceGeometry {
+            cell_width: cell_width.max(1),
+            cell_height: cell_height.max(1),
+            padding,
+        };
         let grid_changed = (cols, rows) != (self.cols, self.height);
-        let metrics_changed = (
-            cell_width,
-            cell_height,
-            pad_left,
-            pad_right,
-            pad_top,
-            pad_bottom,
-        ) != (
-            self.geom.cell_width,
-            self.geom.cell_height,
-            self.geom.pad_left,
-            self.geom.pad_right,
-            self.geom.pad_top,
-            self.geom.pad_bottom,
-        );
+        let metrics_changed = next_geom != self.geom;
         if !grid_changed && !metrics_changed {
             return false;
         }
         self.cols = cols;
         self.height = rows;
-        self.geom = SurfaceGeometry {
-            cell_width,
-            cell_height,
-            pad_left,
-            pad_right,
-            pad_top,
-            pad_bottom,
-        };
+        self.geom = next_geom;
         self.shared.size = GhosttySizeReportSize {
             rows,
             columns: cols,
-            cell_width,
-            cell_height,
+            cell_width: next_geom.cell_width,
+            cell_height: next_geom.cell_height,
         };
         unsafe {
             ok(ghostty_terminal_resize(
                 self.term,
                 cols,
                 rows,
-                cell_width,
-                cell_height,
+                next_geom.cell_width,
+                next_geom.cell_height,
             ));
         }
         self.revision += 1;
@@ -1454,22 +1433,18 @@ impl Model {
                     &format as *const _ as *const c_void,
                 );
             }
-            let screen_width = self.geom.pad_left
-                + u32::from(self.cols) * self.geom.cell_width
-                + self.geom.pad_right;
-            let screen_height = self.geom.pad_top
-                + u32::from(self.height) * self.geom.cell_height
-                + self.geom.pad_bottom;
+            let screen_width = self.geom.screen_width(self.cols);
+            let screen_height = self.geom.screen_height(self.height);
             let enc_size = GhosttyMouseEncoderSize {
                 size: std::mem::size_of::<GhosttyMouseEncoderSize>(),
                 screen_width: screen_width.max(1),
                 screen_height: screen_height.max(1),
                 cell_width: self.geom.cell_width.max(1),
                 cell_height: self.geom.cell_height.max(1),
-                padding_top: self.geom.pad_top,
-                padding_bottom: self.geom.pad_bottom,
-                padding_right: self.geom.pad_right,
-                padding_left: self.geom.pad_left,
+                padding_top: self.geom.padding.top,
+                padding_bottom: self.geom.padding.bottom,
+                padding_right: self.geom.padding.right,
+                padding_left: self.geom.padding.left,
             };
             ok(ghostty_mouse_encoder_set(
                 self.mouse,
@@ -1627,23 +1602,21 @@ impl Model {
     fn pixel_to_viewport_cell(&self, x_px: f64, y_px: f64) -> (u16, u16) {
         let cw = f64::from(self.geom.cell_width.max(1));
         let ch = f64::from(self.geom.cell_height.max(1));
-        let col = ((x_px - f64::from(self.geom.pad_left)) / cw)
+        let col = ((x_px - f64::from(self.geom.padding.left)) / cw)
             .floor()
             .clamp(0.0, f64::from(self.cols.saturating_sub(1))) as u16;
-        let row = ((y_px - f64::from(self.geom.pad_top)) / ch)
+        let row = ((y_px - f64::from(self.geom.padding.top)) / ch)
             .floor()
             .clamp(0.0, f64::from(self.height.saturating_sub(1))) as u16;
         (col, row)
     }
 
     fn gesture_geometry(&self) -> GhosttySelectionGestureGeometry {
-        let screen_height = self.geom.pad_top
-            + u32::from(self.height) * self.geom.cell_height
-            + self.geom.pad_bottom;
+        let screen_height = self.geom.screen_height(self.height);
         GhosttySelectionGestureGeometry {
             columns: u32::from(self.cols.max(1)),
             cell_width: self.geom.cell_width.max(1),
-            padding_left: self.geom.pad_left,
+            padding_left: self.geom.padding.left,
             screen_height: screen_height.max(1),
         }
     }
@@ -3619,7 +3592,7 @@ mod tests {
     #[test]
     fn mouse_sgr_alternate_scroll_and_link_detection_work() {
         let mut model = Model::new(60, 8);
-        model.resize_with_metrics(60, 8, 8, 18, 6, 6, 6, 6);
+        model.resize_with_metrics(60, 8, 8, 18, crate::input::ViewportPadding::uniform(6));
         model.write(
             b"Visit https://example.com/docs(v1). Or \x1b]8;;https://canban.dev\x07Canban\x1b]8;;\x07!",
         );
@@ -3776,7 +3749,8 @@ mod tests {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
 
         let mut model = Model::new(20, 8);
-        let _ = model.resize_with_metrics(20, 8, 8, 18, 8, 8, 6, 6);
+        let _ =
+            model.resize_with_metrics(20, 8, 8, 18, crate::input::ViewportPadding::new(8, 8, 6, 6));
         let _ = model.replies();
 
         // 1. Kitty Graphics query action (a=q,i=31,s=1,v=1,f=24) must reply OK on model.replies().
@@ -3869,7 +3843,8 @@ mod tests {
         use base64::{Engine as _, engine::general_purpose::STANDARD};
 
         let mut model = Model::new(20, 6);
-        let _ = model.resize_with_metrics(20, 6, 8, 18, 8, 8, 6, 6);
+        let _ =
+            model.resize_with_metrics(20, 6, 8, 18, crate::input::ViewportPadding::new(8, 8, 6, 6));
 
         // Transmit virtual placement U=1 for image ID 42 spanning 2x2 cells.
         let cyan_rgba = [0u8, 210, 255, 255].repeat(16);

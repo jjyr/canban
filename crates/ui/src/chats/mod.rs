@@ -6,7 +6,11 @@ pub mod bot_drawer;
 pub mod bot_settings;
 pub mod channel_state;
 pub(crate) mod commands;
+#[cfg(not(target_arch = "wasm32"))]
+mod composer_view;
 pub(crate) mod diff_summary;
+#[cfg(not(target_arch = "wasm32"))]
+mod message_view;
 pub mod orchestration;
 pub mod parts;
 pub(crate) mod presenters;

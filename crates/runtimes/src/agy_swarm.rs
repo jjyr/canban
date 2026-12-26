@@ -1580,29 +1580,16 @@ pub fn parse_agy_transcript_jsonl(
     }
 
     let all: Vec<ChildTranscriptItem> = by_seq.into_values().collect();
-    let capped = limit.clamp(1, 200);
-    let (items, has_more) = if let Some(after) = after_sequence {
-        let filtered: Vec<ChildTranscriptItem> =
-            all.into_iter().filter(|i| i.sequence > after).collect();
-        let has_more = filtered.len() > capped;
-        (filtered.into_iter().take(capped).collect(), has_more)
-    } else if let Some(before) = before_sequence {
-        let filtered: Vec<ChildTranscriptItem> =
-            all.into_iter().filter(|i| i.sequence < before).collect();
-        let has_more = filtered.len() > capped;
-        let start = filtered.len().saturating_sub(capped);
-        (filtered[start..].to_vec(), has_more)
-    } else {
-        let has_more = all.len() > capped;
-        let start = all.len().saturating_sub(capped);
-        (all[start..].to_vec(), has_more)
-    };
-
-    ObservedWorkerTranscriptPage {
-        child_session_id: child_session_id.to_owned(),
-        items,
-        has_more,
-    }
+    crate::orchestration::WorkerTranscriptQuery::new(
+        "agy",
+        "",
+        child_session_id,
+        limit,
+        fallback_now_ms,
+    )
+    .after(after_sequence)
+    .before(before_sequence)
+    .paginate(all)
 }
 
 /// Walks every path segment from `brain_root` down to `target` using `symlink_metadata`,
@@ -2022,19 +2009,13 @@ impl SwarmObservationSource for AgySwarmObservationSource {
 
     fn read_worker_transcript(
         &self,
-        backend_kind: &str,
-        provider_session_id: &str,
-        child_session_id: &str,
-        after_sequence: Option<u64>,
-        before_sequence: Option<u64>,
-        limit: usize,
-        now_ms: u64,
+        query: &crate::orchestration::WorkerTranscriptQuery<'_>,
     ) -> Result<Option<ObservedWorkerTranscriptPage>> {
-        if !is_agy_backend(backend_kind) {
+        if !is_agy_backend(query.backend_kind) {
             return Ok(None);
         }
-        let _ = validate_safe_session_id(provider_session_id)?;
-        let Some((brain_root, path)) = self.worker_transcript_path(child_session_id)? else {
+        let _ = validate_safe_session_id(query.provider_session_id)?;
+        let Some((brain_root, path)) = self.worker_transcript_path(query.child_session_id)? else {
             return Ok(None);
         };
         let Some(raw) = read_jsonl_tail_bounded_readonly(&brain_root, &path, MAX_JSONL_FILE_BYTES)?
@@ -2042,12 +2023,12 @@ impl SwarmObservationSource for AgySwarmObservationSource {
             return Ok(None);
         };
         Ok(Some(parse_agy_transcript_jsonl(
-            child_session_id,
+            query.child_session_id,
             &raw,
-            after_sequence,
-            before_sequence,
-            limit,
-            now_ms,
+            query.after_sequence,
+            query.before_sequence,
+            query.limit,
+            query.now_ms,
         )))
     }
 }

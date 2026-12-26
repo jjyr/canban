@@ -267,9 +267,13 @@ impl Host {
         if let Some((cw_milli, ch_milli)) = session::last_cell_metrics_milli() {
             let cw = ((cw_milli + 500) / 1000).max(1);
             let ch = ((ch_milli + 500) / 1000).max(1);
-            let _ = initial_state
-                .model
-                .resize_with_metrics(init_cols, init_rows, cw, ch, 6, 6, 6, 6);
+            let _ = initial_state.model.resize_with_metrics(
+                init_cols,
+                init_rows,
+                cw,
+                ch,
+                input::ViewportPadding::uniform(6),
+            );
         }
         Self {
             state: Arc::new(Mutex::new(initial_state)),
@@ -1088,10 +1092,7 @@ impl NativeComponent for Terminal {
                         prev_rows,
                         prev_cell.0.max(1),
                         prev_cell.1.max(1),
-                        8,
-                        8,
-                        6,
-                        6,
+                        input::ViewportPadding::new(8, 8, 6, 6),
                     );
                     state.model.write(content.unwrap_or("").as_bytes());
                     if let Some(theme) = state.theme.clone() {

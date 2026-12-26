@@ -154,277 +154,317 @@ fn maybe_haptic() {
     }
 }
 
-fn accessory_button(
-    label_text: &'static str,
-    a11y: &'static str,
-    read_only: impl Fn() -> bool + Copy + 'static,
-    action: impl Fn() + 'static,
-) -> View {
-    view()
-        .focusable(false)
-        .cursor_pointer()
-        .h(px(36.))
-        .min_w(px(38.))
-        .px(px(11.))
-        .rounded(px(8.))
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(bar_color(0xffffff, 0.16))
-        .bg(bar_color(0x2c2f38, 0.94))
-        .active(|s| s.opacity(0.65))
-        .opacity(move || if read_only() { 0.4_f32 } else { 1.0_f32 })
-        .label(a11y)
-        .child(
-            text(label_text)
-                .text_size(px(13.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(bar_color(0xf0f2f7, 1.0)),
-        )
-        .on_press(move |_: &PressEvent| {
-            if read_only() {
-                return;
-            }
-            maybe_haptic();
-            action();
-        })
-}
-
-fn modifier_button(
-    name: &'static str,
-    label: &'static str,
-    active: Signal<bool>,
-    read_only: impl Fn() -> bool + Copy + 'static,
-) -> View {
-    view()
-        .focusable(false)
-        .cursor_pointer()
-        .h(px(36.))
-        .min_w(px(46.))
-        .px(px(11.))
-        .rounded(px(8.))
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(move || {
-            if active.get() {
-                bar_color(0x4c9eff, 0.95)
-            } else {
-                bar_color(0xffffff, 0.16)
-            }
-        })
-        .bg(move || {
-            if active.get() {
-                bar_color(0x2d68c4, 0.95)
-            } else {
-                bar_color(0x2c2f38, 0.94)
-            }
-        })
-        .active(|s| s.opacity(0.65))
-        .opacity(move || if read_only() { 0.4_f32 } else { 1.0_f32 })
-        .label(label)
-        .child(
-            text(name)
-                .text_size(px(13.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(bar_color(0xf5f7fa, 1.0)),
-        )
-        .on_press(move |_: &PressEvent| {
-            if read_only() {
-                return;
-            }
-            maybe_haptic();
-            active.update(|v| *v = !*v);
-        })
-}
-
 const KEYBOARD_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M6 12h.01M10 12h.01M14 12h.01M18 12h.01M7 16h10"/></svg>"#;
 const CHEVRON_DOWN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>"#;
 
-/// Renders a docked accessory strip for mobile terminals with a pinned left keyboard toggle
-/// (`Show Keyboard` when collapsed / `Hide Keyboard` when open) and a horizontally scrollable
-/// key row with one-shot modifiers. Enter stays beside the keyboard toggle.
-#[allow(clippy::too_many_arguments)]
-pub fn accessory_bar(
+/// Stateful docked accessory strip builder for mobile terminals.
+///
+/// Owns reactive read-only/keyboard state, one-shot modifier signals, and press handlers so
+/// button construction shares a single cohesive component receiver without threading closures.
+pub struct AccessoryBar {
     modifiers: MobileModifiers,
-    read_only: impl Fn() -> bool + Copy + 'static,
-    keyboard_open: impl Fn() -> bool + Copy + 'static,
-    on_key: impl Fn(AccessoryKey) + Clone + 'static,
-    on_keyboard: impl Fn(bool) + 'static,
-    on_paste: impl Fn() + 'static,
+    read_only: Rc<dyn Fn() -> bool>,
+    keyboard_open: Rc<dyn Fn() -> bool>,
+    on_key: Rc<dyn Fn(AccessoryKey)>,
+    on_keyboard: Rc<dyn Fn(bool)>,
+    on_paste: Rc<dyn Fn()>,
     on_fullscreen: Option<Rc<dyn Fn()>>,
-) -> View {
-    let key_btn = move |label_text: &'static str, a11y: &'static str, key: AccessoryKey| {
-        let on_key = on_key.clone();
-        accessory_button(label_text, a11y, read_only, move || on_key(key))
-    };
+}
 
-    let keyboard_btn = view()
-        .focusable(false)
-        .cursor_pointer()
-        .flex_shrink_0()
-        .h(px(36.))
-        .w(px(42.))
-        .rounded(px(8.))
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(move || {
-            if keyboard_open() {
-                bar_color(0xffffff, 0.16)
-            } else {
-                bar_color(0xffffff, 0.24)
-            }
-        })
-        .bg(move || {
-            if keyboard_open() {
-                bar_color(0x2c2f38, 0.94)
-            } else {
-                bar_color(0x353a47, 0.98)
-            }
-        })
-        .active(|s| s.opacity(0.65))
-        .label(move || {
-            if keyboard_open() {
-                SharedString::from("Hide Keyboard")
-            } else {
-                SharedString::from("Show Keyboard")
-            }
-        })
-        .child(dynamic(move || {
-            let markup = if keyboard_open() {
-                CHEVRON_DOWN_SVG
-            } else {
-                KEYBOARD_SVG
-            };
-            svg(ImageSrc::svg_markup(markup))
-                .w(px(18.))
-                .h(px(18.))
-                .text_color(bar_color(0xf0f2f7, 1.0))
-                .pointer_events(PointerEvents::None)
-        }))
-        .on_press(move |_: &PressEvent| {
-            let open = keyboard_open();
-            maybe_haptic();
-            on_keyboard(!open);
-        });
-
-    let paste_btn = view()
-        .focusable(false)
-        .cursor_pointer()
-        .h(px(36.))
-        .px(px(11.))
-        .rounded(px(8.))
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(bar_color(0xffffff, 0.16))
-        .bg(bar_color(0x2c2f38, 0.94))
-        .active(|s| s.opacity(0.65))
-        .opacity(move || if read_only() { 0.4_f32 } else { 1.0_f32 })
-        .label("Paste from clipboard")
-        .child(
-            text("Paste")
-                .text_size(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(bar_color(0xf0f2f7, 1.0)),
-        )
-        .on_press(move |_: &PressEvent| {
-            if read_only() {
-                return;
-            }
-            maybe_haptic();
-            on_paste();
-        });
-
-    let mut row = view()
-        .flex_row()
-        .items_center()
-        .gap(px(7.))
-        .px(px(8.))
-        .h_full()
-        .child(modifier_button(
-            "Shift",
-            "Shift modifier",
-            modifiers.shift,
-            read_only,
-        ))
-        .child(key_btn("Esc", "Escape", AccessoryKey::Esc))
-        .child(key_btn("Tab", "Tab", AccessoryKey::Tab))
-        .child(modifier_button(
-            "Ctrl",
-            "Control modifier",
-            modifiers.ctrl,
-            read_only,
-        ))
-        .child(key_btn("↑", "Up Arrow", AccessoryKey::ArrowUp))
-        .child(key_btn("↓", "Down Arrow", AccessoryKey::ArrowDown))
-        .child(key_btn("←", "Left Arrow", AccessoryKey::ArrowLeft))
-        .child(key_btn("→", "Right Arrow", AccessoryKey::ArrowRight))
-        .child(key_btn("^C", "Interrupt Ctrl+C", AccessoryKey::CtrlC))
-        .child(paste_btn);
-
-    if let Some(toggle) = on_fullscreen {
-        row = row.child(
-            view()
-                .focusable(false)
-                .cursor_pointer()
-                .h(px(36.))
-                .min_w(px(36.))
-                .px(px(9.))
-                .rounded(px(8.))
-                .items_center()
-                .justify_center()
-                .border_1()
-                .border_color(bar_color(0xffffff, 0.16))
-                .bg(bar_color(0x2c2f38, 0.94))
-                .active(|s| s.opacity(0.65))
-                .label("Toggle fullscreen")
-                .child(
-                    text("⤢")
-                        .text_size(px(14.5))
-                        .text_color(bar_color(0xf0f2f7, 1.0)),
-                )
-                .on_press(move |_: &PressEvent| {
-                    maybe_haptic();
-                    toggle();
-                }),
-        );
+impl AccessoryBar {
+    pub fn new(
+        modifiers: MobileModifiers,
+        read_only: impl Fn() -> bool + 'static,
+        keyboard_open: impl Fn() -> bool + 'static,
+    ) -> Self {
+        Self {
+            modifiers,
+            read_only: Rc::new(read_only),
+            keyboard_open: Rc::new(keyboard_open),
+            on_key: Rc::new(|_| {}),
+            on_keyboard: Rc::new(|_| {}),
+            on_paste: Rc::new(|| {}),
+            on_fullscreen: None,
+        }
     }
 
-    view()
-        .w_full()
-        .h(px(48.))
-        .flex_shrink_0()
-        .flex_row()
-        .items_center()
-        .border_t_1()
-        .border_color(bar_color(0xffffff, 0.10))
-        .bg(bar_color(0x181a20, 0.98))
-        .child(
-            view()
-                .flex_shrink_0()
-                .h_full()
-                .pl(px(8.))
-                .pr(px(8.))
-                .flex_row()
-                .items_center()
-                .border_r_1()
-                .border_color(bar_color(0xffffff, 0.10))
-                .gap(px(5.))
-                .child(keyboard_btn)
-                .child(key_btn("Enter", "Enter", AccessoryKey::Enter)),
-        )
-        .child(
-            scroll()
-                .keyboard_taps(KeyboardTaps::Always)
-                .horizontal()
-                .scrollbar(false)
-                .flex_1()
-                .min_w(px(0.))
-                .h_full()
-                .child(row),
-        )
+    pub fn on_key(mut self, handler: impl Fn(AccessoryKey) + 'static) -> Self {
+        self.on_key = Rc::new(handler);
+        self
+    }
+
+    pub fn on_keyboard(mut self, handler: impl Fn(bool) + 'static) -> Self {
+        self.on_keyboard = Rc::new(handler);
+        self
+    }
+
+    pub fn on_paste(mut self, handler: impl Fn() + 'static) -> Self {
+        self.on_paste = Rc::new(handler);
+        self
+    }
+
+    pub fn on_fullscreen(mut self, handler: Option<Rc<dyn Fn()>>) -> Self {
+        self.on_fullscreen = handler;
+        self
+    }
+
+    fn key_button(&self, label_text: &'static str, a11y: &'static str, key: AccessoryKey) -> View {
+        let on_key = self.on_key.clone();
+        let ro_opacity = self.read_only.clone();
+        let ro_press = self.read_only.clone();
+        view()
+            .focusable(false)
+            .cursor_pointer()
+            .h(px(36.))
+            .min_w(px(38.))
+            .px(px(11.))
+            .rounded(px(8.))
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(bar_color(0xffffff, 0.16))
+            .bg(bar_color(0x2c2f38, 0.94))
+            .active(|s| s.opacity(0.65))
+            .opacity(move || if ro_opacity() { 0.4_f32 } else { 1.0_f32 })
+            .label(a11y)
+            .child(
+                text(label_text)
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(bar_color(0xf0f2f7, 1.0)),
+            )
+            .on_press(move |_: &PressEvent| {
+                if ro_press() {
+                    return;
+                }
+                maybe_haptic();
+                on_key(key);
+            })
+    }
+
+    fn modifier_button(
+        &self,
+        name: &'static str,
+        label: &'static str,
+        active: Signal<bool>,
+    ) -> View {
+        let ro_opacity = self.read_only.clone();
+        let ro_press = self.read_only.clone();
+        view()
+            .focusable(false)
+            .cursor_pointer()
+            .h(px(36.))
+            .min_w(px(46.))
+            .px(px(11.))
+            .rounded(px(8.))
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(move || {
+                if active.get() {
+                    bar_color(0x4c9eff, 0.95)
+                } else {
+                    bar_color(0xffffff, 0.16)
+                }
+            })
+            .bg(move || {
+                if active.get() {
+                    bar_color(0x2d68c4, 0.95)
+                } else {
+                    bar_color(0x2c2f38, 0.94)
+                }
+            })
+            .active(|s| s.opacity(0.65))
+            .opacity(move || if ro_opacity() { 0.4_f32 } else { 1.0_f32 })
+            .label(label)
+            .child(
+                text(name)
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(bar_color(0xf5f7fa, 1.0)),
+            )
+            .on_press(move |_: &PressEvent| {
+                if ro_press() {
+                    return;
+                }
+                maybe_haptic();
+                active.update(|v| *v = !*v);
+            })
+    }
+
+    fn keyboard_toggle_button(&self) -> View {
+        let kb_border = self.keyboard_open.clone();
+        let kb_bg = self.keyboard_open.clone();
+        let kb_label = self.keyboard_open.clone();
+        let kb_icon = self.keyboard_open.clone();
+        let kb_press = self.keyboard_open.clone();
+        let on_keyboard = self.on_keyboard.clone();
+        view()
+            .focusable(false)
+            .cursor_pointer()
+            .flex_shrink_0()
+            .h(px(36.))
+            .w(px(42.))
+            .rounded(px(8.))
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(move || {
+                if kb_border() {
+                    bar_color(0xffffff, 0.16)
+                } else {
+                    bar_color(0xffffff, 0.24)
+                }
+            })
+            .bg(move || {
+                if kb_bg() {
+                    bar_color(0x2c2f38, 0.94)
+                } else {
+                    bar_color(0x353a47, 0.98)
+                }
+            })
+            .active(|s| s.opacity(0.65))
+            .label(move || {
+                if kb_label() {
+                    SharedString::from("Hide Keyboard")
+                } else {
+                    SharedString::from("Show Keyboard")
+                }
+            })
+            .child(dynamic(move || {
+                let markup = if kb_icon() {
+                    CHEVRON_DOWN_SVG
+                } else {
+                    KEYBOARD_SVG
+                };
+                svg(ImageSrc::svg_markup(markup))
+                    .w(px(18.))
+                    .h(px(18.))
+                    .text_color(bar_color(0xf0f2f7, 1.0))
+                    .pointer_events(PointerEvents::None)
+            }))
+            .on_press(move |_: &PressEvent| {
+                let open = kb_press();
+                maybe_haptic();
+                on_keyboard(!open);
+            })
+    }
+
+    fn paste_button(&self) -> View {
+        let ro_opacity = self.read_only.clone();
+        let ro_press = self.read_only.clone();
+        let on_paste = self.on_paste.clone();
+        view()
+            .focusable(false)
+            .cursor_pointer()
+            .h(px(36.))
+            .px(px(11.))
+            .rounded(px(8.))
+            .items_center()
+            .justify_center()
+            .border_1()
+            .border_color(bar_color(0xffffff, 0.16))
+            .bg(bar_color(0x2c2f38, 0.94))
+            .active(|s| s.opacity(0.65))
+            .opacity(move || if ro_opacity() { 0.4_f32 } else { 1.0_f32 })
+            .label("Paste from clipboard")
+            .child(
+                text("Paste")
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(bar_color(0xf0f2f7, 1.0)),
+            )
+            .on_press(move |_: &PressEvent| {
+                if ro_press() {
+                    return;
+                }
+                maybe_haptic();
+                on_paste();
+            })
+    }
+
+    /// Renders the docked accessory strip with a pinned left keyboard toggle + Enter key
+    /// and a horizontally scrollable modifier/navigation key row.
+    pub fn render(self) -> View {
+        let mut row = view()
+            .flex_row()
+            .items_center()
+            .gap(px(7.))
+            .px(px(8.))
+            .h_full()
+            .child(self.modifier_button("Shift", "Shift modifier", self.modifiers.shift))
+            .child(self.key_button("Esc", "Escape", AccessoryKey::Esc))
+            .child(self.key_button("Tab", "Tab", AccessoryKey::Tab))
+            .child(self.modifier_button("Ctrl", "Control modifier", self.modifiers.ctrl))
+            .child(self.key_button("↑", "Up Arrow", AccessoryKey::ArrowUp))
+            .child(self.key_button("↓", "Down Arrow", AccessoryKey::ArrowDown))
+            .child(self.key_button("←", "Left Arrow", AccessoryKey::ArrowLeft))
+            .child(self.key_button("→", "Right Arrow", AccessoryKey::ArrowRight))
+            .child(self.key_button("^C", "Interrupt Ctrl+C", AccessoryKey::CtrlC))
+            .child(self.paste_button());
+
+        if let Some(toggle) = self.on_fullscreen.clone() {
+            row = row.child(
+                view()
+                    .focusable(false)
+                    .cursor_pointer()
+                    .h(px(36.))
+                    .min_w(px(36.))
+                    .px(px(9.))
+                    .rounded(px(8.))
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(bar_color(0xffffff, 0.16))
+                    .bg(bar_color(0x2c2f38, 0.94))
+                    .active(|s| s.opacity(0.65))
+                    .label("Toggle fullscreen")
+                    .child(
+                        text("⤢")
+                            .text_size(px(14.5))
+                            .text_color(bar_color(0xf0f2f7, 1.0)),
+                    )
+                    .on_press(move |_: &PressEvent| {
+                        maybe_haptic();
+                        toggle();
+                    }),
+            );
+        }
+
+        view()
+            .w_full()
+            .h(px(48.))
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .border_t_1()
+            .border_color(bar_color(0xffffff, 0.10))
+            .bg(bar_color(0x181a20, 0.98))
+            .child(
+                view()
+                    .flex_shrink_0()
+                    .h_full()
+                    .pl(px(8.))
+                    .pr(px(8.))
+                    .flex_row()
+                    .items_center()
+                    .border_r_1()
+                    .border_color(bar_color(0xffffff, 0.10))
+                    .gap(px(5.))
+                    .child(self.keyboard_toggle_button())
+                    .child(self.key_button("Enter", "Enter", AccessoryKey::Enter)),
+            )
+            .child(
+                scroll()
+                    .keyboard_taps(KeyboardTaps::Always)
+                    .horizontal()
+                    .scrollbar(false)
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .child(row),
+            )
+    }
 }
 
 #[cfg(test)]

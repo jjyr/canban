@@ -40,6 +40,47 @@ pub fn contains_non_ascii(text: &str) -> bool {
     !text.is_ascii()
 }
 
+/// Cursor position and viewport grid dimensions shared across optimistic IME commit holds
+/// and cursor-position reconciliation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalCursorGrid {
+    pub visible: bool,
+    pub x: u16,
+    pub y: u16,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl TerminalCursorGrid {
+    pub const fn new(visible: bool, x: u16, y: u16, cols: u16, rows: u16) -> Self {
+        Self {
+            visible,
+            x,
+            y,
+            cols,
+            rows,
+        }
+    }
+
+    /// Returns the cursor `(x, y)` clamped within the active grid, or `None` for an empty grid.
+    pub fn clamped_pos(self) -> Option<(u16, u16)> {
+        if self.cols == 0 || self.rows == 0 {
+            return None;
+        }
+        Some((self.x.min(self.cols - 1), self.y.min(self.rows - 1)))
+    }
+
+    /// Clamps a target `(x, y)` coordinate to this grid's bounds.
+    pub fn clamp_point(self, x: u16, y: u16) -> (u16, u16) {
+        (x.min(self.cols - 1), y.min(self.rows - 1))
+    }
+
+    /// Advances `base_x` by `cells`, clamping to the rightmost column of this grid.
+    pub fn advance_col(self, base_x: u16, cells: usize) -> u16 {
+        ((base_x as usize).saturating_add(cells)).min((self.cols - 1) as usize) as u16
+    }
+}
+
 /// Optimistic CJK/IME commit cursor hold state.
 ///
 /// When an IME commits CJK text or punctuation, the PTY echo can lag by a few milliseconds.
@@ -79,20 +120,16 @@ impl CommitCursorHold {
     ///
     /// Returns `Some(row)` when a row should be invalidated (either because the hold was
     /// activated/updated or because a non-printable commit cleared an existing hold).
-    #[allow(clippy::too_many_arguments)]
     pub fn record_commit(
         &mut self,
         text: &str,
         cell_width: usize,
         had_marked: bool,
-        cursor_visible: bool,
-        cursor_x: u16,
-        cursor_y: u16,
-        cols: u16,
-        rows: u16,
+        grid: TerminalCursorGrid,
         now: f64,
     ) -> Option<u16> {
-        if !cursor_visible || cols == 0 || rows == 0 {
+        let (cur_x, cur_y) = grid.clamped_pos()?;
+        if !grid.visible {
             return None;
         }
         if !is_single_line_printable(text) {
@@ -105,8 +142,6 @@ impl CommitCursorHold {
             return None;
         }
 
-        let cur_x = cursor_x.min(cols - 1);
-        let cur_y = cursor_y.min(rows - 1);
         let base_x = if self.active
             && now < self.hold_until
             && cur_x == self.origin_x
@@ -118,8 +153,7 @@ impl CommitCursorHold {
             self.origin_y = cur_y;
             cur_x
         };
-        let next_x = ((base_x as usize).saturating_add(cell_width)).min((cols - 1) as usize) as u16;
-        self.target_x = next_x;
+        self.target_x = grid.advance_col(base_x, cell_width);
         self.target_y = cur_y;
         self.hold_until = now + COMMIT_HOLD_GRACE_SECS;
         self.active = true;
@@ -127,31 +161,18 @@ impl CommitCursorHold {
     }
 
     /// Computes the effective `(x, y, is_optimistic)` cursor position for drawing and IME rects.
-    pub fn effective_cursor(
-        &self,
-        cursor_visible: bool,
-        cursor_x: u16,
-        cursor_y: u16,
-        cols: u16,
-        rows: u16,
-        now: f64,
-    ) -> (u16, u16, bool) {
-        if cols == 0 || rows == 0 {
+    pub fn effective_cursor(&self, grid: TerminalCursorGrid, now: f64) -> (u16, u16, bool) {
+        let Some((cur_x, cur_y)) = grid.clamped_pos() else {
             return (0, 0, false);
-        }
-        let cur_x = cursor_x.min(cols - 1);
-        let cur_y = cursor_y.min(rows - 1);
+        };
         if self.active
-            && cursor_visible
+            && grid.visible
             && now < self.hold_until
             && cur_x == self.origin_x
             && cur_y == self.origin_y
         {
-            return (
-                self.target_x.min(cols - 1),
-                self.target_y.min(rows - 1),
-                true,
-            );
+            let (tx, ty) = grid.clamp_point(self.target_x, self.target_y);
+            return (tx, ty, true);
         }
         (cur_x, cur_y, false)
     }
@@ -466,67 +487,43 @@ mod tests {
         let t0 = 10.0;
 
         // 1. Commit "你好" (4 cells) from col 2 with prior marked text.
-        let dirty = hold.record_commit("你好", 4, true, true, 2, 0, 80, 24, t0);
+        let g2 = TerminalCursorGrid::new(true, 2, 0, 80, 24);
+        let dirty = hold.record_commit("你好", 4, true, g2, t0);
         assert_eq!(dirty, Some(0));
         assert!(hold.active);
-        assert_eq!(
-            hold.effective_cursor(true, 2, 0, 80, 24, t0 + 0.02),
-            (6, 0, true)
-        );
+        assert_eq!(hold.effective_cursor(g2, t0 + 0.02), (6, 0, true));
 
         // 2. Consecutive CJK punctuation "，" (2 cells, no prior marked text) accumulates to col 8.
-        let dirty2 = hold.record_commit("，", 2, false, true, 2, 0, 80, 24, t0 + 0.03);
+        let dirty2 = hold.record_commit("，", 2, false, g2, t0 + 0.03);
         assert_eq!(dirty2, Some(0));
-        assert_eq!(
-            hold.effective_cursor(true, 2, 0, 80, 24, t0 + 0.04),
-            (8, 0, true)
-        );
+        assert_eq!(hold.effective_cursor(g2, t0 + 0.04), (8, 0, true));
 
         // 3. When PTY echo moves cursor to col 8, reconcile clears hold cleanly.
+        let g8 = TerminalCursorGrid::new(true, 8, 0, 80, 24);
         assert_eq!(hold.reconcile_snapshot(true, 8, 0, t0 + 0.05), Some((0, 0)));
         assert!(!hold.active);
-        assert_eq!(
-            hold.effective_cursor(true, 8, 0, 80, 24, t0 + 0.05),
-            (8, 0, false)
-        );
+        assert_eq!(hold.effective_cursor(g8, t0 + 0.05), (8, 0, false));
 
         // 4. Two-step XPC IME commit: unmarkText followed by insertText within 60ms.
         hold.record_unmark(t0 + 1.0);
-        assert_eq!(
-            hold.record_commit("a", 1, false, true, 8, 0, 80, 24, t0 + 1.02),
-            Some(0)
-        );
-        assert_eq!(
-            hold.effective_cursor(true, 8, 0, 80, 24, t0 + 1.05),
-            (9, 0, true)
-        );
+        assert_eq!(hold.record_commit("a", 1, false, g8, t0 + 1.02), Some(0));
+        assert_eq!(hold.effective_cursor(g8, t0 + 1.05), (9, 0, true));
 
         // 5. Non-echo timeout expires hold back to VT cursor.
         assert_eq!(hold.expire_if_due(t0 + 1.20), Some((0, 0)));
         assert!(!hold.active);
-        assert_eq!(
-            hold.effective_cursor(true, 8, 0, 80, 24, t0 + 1.20),
-            (8, 0, false)
-        );
+        assert_eq!(hold.effective_cursor(g8, t0 + 1.20), (8, 0, false));
     }
 
     #[test]
     fn commit_cursor_hold_clears_on_control_chars_and_clamps_to_cols() {
         let mut hold = CommitCursorHold::default();
-        assert_eq!(
-            hold.record_commit("你好", 4, true, true, 78, 3, 80, 24, 5.0),
-            Some(3)
-        );
-        assert_eq!(
-            hold.effective_cursor(true, 78, 3, 80, 24, 5.01),
-            (79, 3, true)
-        );
+        let g_edge = TerminalCursorGrid::new(true, 78, 3, 80, 24);
+        assert_eq!(hold.record_commit("你好", 4, true, g_edge, 5.0), Some(3));
+        assert_eq!(hold.effective_cursor(g_edge, 5.01), (79, 3, true));
 
         // Non-printable text (newline) clears active hold.
-        assert_eq!(
-            hold.record_commit("\n", 1, false, true, 78, 3, 80, 24, 5.02),
-            Some(3)
-        );
+        assert_eq!(hold.record_commit("\n", 1, false, g_edge, 5.02), Some(3));
         assert!(!hold.active);
     }
 

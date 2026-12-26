@@ -1646,13 +1646,15 @@ impl AppServer {
             if let Some(ref sess) = sess_opt
                 && let Some(ref parent_prov_id) = sess.provider_session_id
                 && let Ok(Some(page)) = self.swarm_observation_source().read_worker_transcript(
-                    &sess.backend_kind,
-                    parent_prov_id,
-                    child_session_id,
-                    after_sequence,
-                    before_sequence,
-                    limit,
-                    self.now_ms(),
+                    &canban_runtimes::WorkerTranscriptQuery::new(
+                        &sess.backend_kind,
+                        parent_prov_id,
+                        child_session_id,
+                        limit,
+                        self.now_ms(),
+                    )
+                    .after(after_sequence)
+                    .before(before_sequence),
                 )
             {
                 return Ok(TranscriptPrep::Ready(json!({

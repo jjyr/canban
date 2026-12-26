@@ -449,66 +449,39 @@ impl SwarmObservationSource for SimSwarmSource {
 
     fn read_worker_transcript(
         &self,
-        backend_kind: &str,
-        provider_session_id: &str,
-        child_session_id: &str,
-        after_sequence: Option<u64>,
-        before_sequence: Option<u64>,
-        limit: usize,
-        now_ms: u64,
+        query: &canban_runtimes::WorkerTranscriptQuery<'_>,
     ) -> Result<Option<ObservedWorkerTranscriptPage>> {
         self.transcript_calls.fetch_add(1, Ordering::SeqCst);
         let map = self.swarms.lock().unwrap();
-        let key = if is_agy_backend(backend_kind) {
-            ("agy".to_owned(), provider_session_id.to_owned())
+        let key = if is_agy_backend(query.backend_kind) {
+            ("agy".to_owned(), query.provider_session_id.to_owned())
         } else {
-            (backend_kind.to_owned(), provider_session_id.to_owned())
+            (
+                query.backend_kind.to_owned(),
+                query.provider_session_id.to_owned(),
+            )
         };
         let Some(entry) = map.get(&key) else {
             return Ok(None);
         };
-        if now_ms < entry.visible_after_ms {
+        if query.now_ms < entry.visible_after_ms {
             return Ok(None);
         }
         if let Some(ref raw) = entry.agy_raw
-            && let Some(raw_jsonl) = raw.raw_worker_transcripts.get(child_session_id)
+            && let Some(raw_jsonl) = raw.raw_worker_transcripts.get(query.child_session_id)
         {
             return Ok(Some(parse_agy_transcript_jsonl(
-                child_session_id,
+                query.child_session_id,
                 raw_jsonl,
-                after_sequence,
-                before_sequence,
-                limit,
-                now_ms,
+                query.after_sequence,
+                query.before_sequence,
+                query.limit,
+                query.now_ms,
             )));
         }
-        let Some(all) = entry.worker_transcripts.get(child_session_id) else {
+        let Some(all) = entry.worker_transcripts.get(query.child_session_id) else {
             return Ok(None);
         };
-        let capped = limit.clamp(1, 200);
-        let (items, has_more) = if let Some(after) = after_sequence {
-            let filtered: Vec<ChildTranscriptItem> =
-                all.iter().filter(|i| i.sequence > after).cloned().collect();
-            let has_more = filtered.len() > capped;
-            (filtered.into_iter().take(capped).collect(), has_more)
-        } else if let Some(before) = before_sequence {
-            let filtered: Vec<ChildTranscriptItem> = all
-                .iter()
-                .filter(|i| i.sequence < before)
-                .cloned()
-                .collect();
-            let has_more = filtered.len() > capped;
-            let start = filtered.len().saturating_sub(capped);
-            (filtered[start..].to_vec(), has_more)
-        } else {
-            let has_more = all.len() > capped;
-            let start = all.len().saturating_sub(capped);
-            (all[start..].to_vec(), has_more)
-        };
-        Ok(Some(ObservedWorkerTranscriptPage {
-            child_session_id: child_session_id.to_owned(),
-            items,
-            has_more,
-        }))
+        Ok(Some(query.paginate_slice(all)))
     }
 }

@@ -204,16 +204,9 @@ pub fn apply_resize(
         let became_ready = !s.size_ready;
         let prev_cell = s.model.cell_size();
         s.size_ready = true;
-        let grid_changed = s.model.resize_with_metrics(
-            cols,
-            rows,
-            cell_width,
-            cell_height,
-            pads.left,
-            pads.right,
-            pads.top,
-            pads.bottom,
-        );
+        let grid_changed = s
+            .model
+            .resize_with_metrics(cols, rows, cell_width, cell_height, pads);
         let facts = if s.connected && s.model.cell_size() != prev_cell {
             Some(display_facts_for_model(&s.model, s.theme.as_ref()))
         } else {

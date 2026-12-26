@@ -416,8 +416,14 @@ fn schedule_resize_settle(
     });
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn mount_mobile_terminal(
+/// Cohesive reactive handle for a mounted mobile terminal viewport and its hidden soft-keyboard
+/// input sink.
+///
+/// Privately owns the frame revision signal and sink/rows `ElementRef` handles so callers in
+/// `portable` drive repaints, keyboard focus, and accessory keys through domain operations
+/// rather than threading raw element handles.
+#[derive(Clone)]
+pub(crate) struct MobileTerminalSurface {
     slot: Rc<RefCell<ControllerSlot>>,
     rev: Signal<u64>,
     sink_ref: ElementRef,
@@ -425,346 +431,411 @@ pub(crate) fn mount_mobile_terminal(
     modifiers: crate::mobile_bar::MobileModifiers,
     font_memo: Memo<FontSpec>,
     theme_memo: Memo<Value>,
-) -> View {
-    let sink_state = Rc::new(RefCell::new(MobileTerminalSink::default()));
-    let focused = signal(false);
-    let composition = signal(Option::<String>::None);
-    let rows_frame = signal(Bounds::<Points>::default());
-    let size_cell = Rc::new(Cell::new(Option::<TerminalSize>::None));
-    let pending_resize = Rc::new(Cell::new(Option::<(TerminalSize, Instant)>::None));
+}
 
-    let family = move || font_family(font_memo.get().family);
-    let font_size = move || Points(font_memo.get().size);
-    let line_height = move || Points(font_memo.get().line_height);
-    let font_css_memo = computed(move || font_css(&family(), font_size()));
-    let cell_width = computed(move || {
-        let css = font_css(&family(), font_size());
-        measure_text(&css, "0000000000") / 10.0
-    });
-
-    // Bind hardware keyboard keys while our mobile sink holds focus (Bluetooth keyboards, emulators).
-    {
-        let slot_keys = slot.clone();
-        effect(move || {
-            if !focused.get() {
-                return;
-            }
-            for (keys, bytes) in hardware_key_bindings() {
-                let slot_k = slot_keys.clone();
-                on_key_with(
-                    keys,
-                    KeyOptions {
-                        when: nsh_core::keymap::When::Always,
-                        repeat: true,
-                        for_focus: true,
-                        ..Default::default()
-                    },
-                    move |_| {
-                        let modes = slot_k.borrow().terminal_modes();
-                        let encoded = bytes.encode(modes);
-                        slot_k.borrow().send_user_input(&encoded, modifiers);
-                    },
-                );
-            }
-        });
+impl MobileTerminalSurface {
+    pub(crate) fn new(
+        slot: Rc<RefCell<ControllerSlot>>,
+        modifiers: crate::mobile_bar::MobileModifiers,
+        font_memo: Memo<FontSpec>,
+        theme_memo: Memo<Value>,
+    ) -> Self {
+        Self {
+            slot,
+            rev: signal(0_u64),
+            sink_ref: element_ref(),
+            rows_ref: element_ref(),
+            modifiers,
+            font_memo,
+            theme_memo,
+        }
     }
 
-    let count = {
-        let slot_c = slot.clone();
-        move || {
-            rev.get();
-            slot_c.borrow().line_count()
+    pub(crate) fn flush_frame(&self) {
+        self.slot.borrow_mut().flush_mobile_frame();
+        self.rev.update(|r| *r += 1);
+    }
+
+    pub(crate) fn focus_keyboard(&self) {
+        self.sink_ref.focus();
+    }
+
+    pub(crate) fn set_keyboard_open(&self, open: bool) {
+        if open {
+            self.sink_ref.focus();
+        } else {
+            self.sink_ref.blur();
         }
-    };
+    }
 
-    let rows = list(count, {
-        let slot_row = slot.clone();
-        move |at| {
-            let cells = {
-                let slot_l = slot_row.clone();
-                computed(move || {
-                    rev.get();
-                    slot_l.borrow().row_cells(at.index())
-                })
-            };
-            let caret_col = {
-                let slot_cur = slot_row.clone();
-                computed(move || {
-                    rev.get();
-                    slot_cur.borrow().cursor_col_for_row(at.index())
-                })
-            };
-            let composing_text = computed(move || {
-                caret_col.get()?;
-                composition.get().filter(|t| !t.is_empty())
-            });
-            let cursor_col = {
-                let slot_cur = slot_row.clone();
-                computed(move || {
-                    if composition.with(Option::is_some) {
-                        return None;
-                    }
-                    rev.get();
-                    slot_cur.borrow().active_cursor_col_for_row(at.index())
-                })
-            };
-            let bg_cells = cells;
-            view()
-                .h(move || Length::from(line_height()))
-                .justify_center()
-                .child(dynamic(move || {
-                    let cw = cell_width.get();
-                    let mut col = 0usize;
-                    let mut boxes = Vec::new();
-                    for cell in bg_cells.get() {
-                        let w = usize::from(cell.width.max(1));
-                        if let (_, Some(bg)) = cell_colors(cell.style) {
-                            boxes.push(
-                                view()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(Length::from(cw * col as f32))
-                                    .w(Length::from(cw * w as f32))
-                                    .bg(bg)
-                                    .into_element(),
-                            );
-                        }
-                        col += w;
-                    }
-                    view()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .pointer_events(PointerEvents::None)
-                        .children(boxes)
-                }))
-                .child(dynamic(move || {
-                    let cw = cell_width.get().0;
-                    let css = font_css_memo.get();
-                    let row_cells = cells.get();
-                    let parts = build_segments(&row_cells, cw, &css);
-                    if parts.is_empty() {
-                        return text("").select_text().into_element();
-                    }
-                    view()
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .left_0()
-                        .right_0()
-                        .justify_center()
-                        .children(
-                            parts
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, part)| {
-                                    text("")
-                                        .select_text()
-                                        .when(i > 0, |t| t.continues_text(true))
-                                        .absolute()
-                                        .left(px(part.x))
-                                        .when(part.spacing != 0.0, |t| {
-                                            t.letter_spacing(px(part.spacing))
-                                        })
-                                        .children(
-                                            part.runs.into_iter().map(run_view).collect::<Vec<_>>(),
-                                        )
-                                        .into_element()
-                                })
-                                .collect::<Vec<_>>(),
-                        )
-                        .into_element()
-                }))
-                .child(when(
-                    move || composing_text.with(Option::is_some),
-                    move || {
-                        view()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(move || {
-                                Length::from(cell_width.get() * caret_col.get().unwrap_or(0) as f32)
-                            })
-                            .justify_center()
-                            .bg(move || nsh_base::theme().background)
-                            .pointer_events(PointerEvents::None)
-                            .child(
-                                text(move || {
-                                    SharedString::from(composing_text.get().unwrap_or_default())
-                                })
-                                .underline(),
-                            )
-                    },
-                ))
-                .child(when(
-                    move || cursor_col.get().is_some(),
-                    move || {
-                        view()
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .left(move || {
-                                Length::from(
-                                    cell_width.get() * cursor_col.get().unwrap_or(0) as f32,
-                                )
-                            })
-                            .w(move || Length::from(cell_width.get()))
-                            .pointer_events(PointerEvents::None)
-                            .bg(move || {
-                                let cur =
-                                    parse_rgb_or(&theme_memo.get()["cursor"], [224, 228, 236]);
-                                adaptive_rgba(cur, 0.45)
-                            })
-                    },
-                ))
+    pub(crate) fn send_accessory_key(&self, key: crate::mobile_bar::AccessoryKey) {
+        let guard = self.slot.borrow();
+        if guard.is_input_disabled() {
+            return;
         }
-    })
-    .alignment(ListAlignment::Bottom)
-    .estimated_item_size(Points(font_memo.get_untracked().line_height));
+        let bytes = crate::mobile_bar::encode_accessory_key(key, guard.terminal_modes());
+        guard.send_user_input(
+            std::str::from_utf8(bytes).expect("ASCII accessory key"),
+            self.modifiers,
+        );
+        self.rows_ref.scroll_to_end(false);
+    }
 
-    let sink_place = {
-        let slot_p = slot.clone();
-        computed(move || {
-            rev.get();
-            let (col, row, view_rows) = slot_p.borrow().cursor_position();
-            let frame = rows_frame.get();
-            let lh = line_height();
-            let above = (frame.size.height - lh * view_rows as f32).max(Points(0.0));
-            point(
-                frame.origin.x + cell_width.get() * col as f32,
-                frame.origin.y + above + lh * row as f32,
-            )
-        })
-    };
+    pub(crate) fn mount(&self) -> View {
+        let slot = self.slot.clone();
+        let rev = self.rev;
+        let sink_ref = self.sink_ref;
+        let rows_ref = self.rows_ref;
+        let modifiers = self.modifiers;
+        let font_memo = self.font_memo;
+        let theme_memo = self.theme_memo;
+        let sink_state = Rc::new(RefCell::new(MobileTerminalSink::default()));
+        let focused = signal(false);
+        let composition = signal(Option::<String>::None);
+        let rows_frame = signal(Bounds::<Points>::default());
+        let size_cell = Rc::new(Cell::new(Option::<TerminalSize>::None));
+        let pending_resize = Rc::new(Cell::new(Option::<(TerminalSize, Instant)>::None));
 
-    let (slot_change, slot_comp, slot_submit, slot_key, slot_paste) = (
-        slot.clone(),
-        slot.clone(),
-        slot.clone(),
-        slot.clone(),
-        slot.clone(),
-    );
-    let (st_change, st_comp, st_submit, st_key) = (
-        sink_state.clone(),
-        sink_state.clone(),
-        sink_state.clone(),
-        sink_state,
-    );
+        let family = move || font_family(font_memo.get().family);
+        let font_size = move || Points(font_memo.get().size);
+        let line_height = move || Points(font_memo.get().line_height);
+        let font_css_memo = computed(move || font_css(&family(), font_size()));
+        let cell_width = computed(move || {
+            let css = font_css(&family(), font_size());
+            measure_text(&css, "0000000000") / 10.0
+        });
 
-    let mobile_sink = input()
-        .element_ref(&sink_ref)
-        .absolute()
-        .left(move || Length::from(sink_place.get().x))
-        .top(move || Length::from(sink_place.get().y))
-        .w(px(1.0))
-        .h(move || Length::from(line_height()))
-        .pointer_events(PointerEvents::None)
-        .p_0()
-        .border(px(0.0))
-        .bg(AdaptiveColor::TRANSPARENT)
-        .text_color(AdaptiveColor::TRANSPARENT)
-        .opacity(0.02)
-        .caret(false)
-        .multiline(true)
-        .scrollbar(false)
-        .submit_behavior(SubmitBehavior::Submit)
-        .auto_correct(false)
-        .auto_capitalize(AutoCapitalize::None)
-        .paste_behavior(PasteBehavior::Report)
-        .value(String::new())
-        .label("Terminal")
-        .on_change(move |text: &str| {
-            let out = st_change.borrow_mut().changed(text);
-            if !out.is_empty() {
-                slot_change.borrow().send_user_input(&out, modifiers);
-                rows_ref.scroll_to_end(false);
-            }
-        })
-        .on_composition_change(move |c: &Composition| {
-            composition.set(c.composing.then(|| c.text.clone()));
-            let out = st_comp.borrow_mut().composed(c.composing);
-            if !out.is_empty() {
-                slot_comp.borrow().send_user_input(&out, modifiers);
-                rows_ref.scroll_to_end(false);
-            }
-        })
-        .on_submit(move |_: &str| {
-            let out = st_submit.borrow_mut().submitted();
-            if !out.is_empty() {
-                slot_submit.borrow().send_user_input(&out, modifiers);
-                rows_ref.scroll_to_end(false);
-            }
-        })
-        .on_key_press(move |key: &str| {
-            if let Some(bytes) = st_key.borrow_mut().key_press(key) {
-                slot_key.borrow().send_user_input(bytes, modifiers);
-                rows_ref.scroll_to_end(false);
-            }
-        })
-        .on_paste(move |p: &PasteEvent| {
-            slot_paste.borrow().paste_text_to_pty(&p.text);
-        })
-        .on_focus(move || focused.set(true))
-        .on_blur(move || focused.set(false));
-
-    let slot_layout = slot;
-    let size_layout = size_cell;
-    let pending_layout = pending_resize;
-    let press_sink = sink_ref;
-
-    view()
-        .size_full()
-        .overflow_hidden()
-        .font_family(family)
-        .text_size(move || Length::from(font_size()))
-        .text_color(move || nsh_base::theme().foreground)
-        .focusable(false)
-        .on_press(move |_: &PressEvent| press_sink.focus())
-        .child(
-            rows.element_ref(&rows_ref)
-                .selectable(true)
-                .flex_1()
-                .min_h(px(0.0))
-                .on_layout(move |b: &Bounds<Points>| {
-                    if rows_frame.get_untracked() != *b {
-                        rows_frame.set(*b);
-                    }
-                    let (cw, lh) = (
-                        cell_width.get_untracked(),
-                        Points(font_memo.get_untracked().line_height),
+        // Bind hardware keyboard keys while our mobile sink holds focus (Bluetooth keyboards, emulators).
+        {
+            let slot_keys = slot.clone();
+            effect(move || {
+                if !focused.get() {
+                    return;
+                }
+                for (keys, bytes) in hardware_key_bindings() {
+                    let slot_k = slot_keys.clone();
+                    on_key_with(
+                        keys,
+                        KeyOptions {
+                            when: nsh_core::keymap::When::Always,
+                            repeat: true,
+                            for_focus: true,
+                            ..Default::default()
+                        },
+                        move |_| {
+                            let modes = slot_k.borrow().terminal_modes();
+                            let encoded = bytes.encode(modes);
+                            slot_k.borrow().send_user_input(&encoded, modifiers);
+                        },
                     );
-                    if cw.0 <= 0.0 || lh.0 <= 0.0 {
-                        return;
-                    }
-                    let cols = (b.size.width.0 / cw.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-                    let rows = (b.size.height.0 / lh.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-                    let next = TerminalSize::new(cols, rows);
-                    if size_layout.get().is_none() {
-                        apply_settled_resize(
-                            &slot_layout,
-                            &size_layout,
-                            &pending_layout,
-                            rev,
-                            next,
-                        );
-                    } else if size_layout.get() == Some(next) {
-                        pending_layout.set(None);
-                    } else {
-                        let at = now() + RESIZE_SETTLE;
-                        if pending_layout.replace(Some((next, at))).is_none() {
-                            schedule_resize_settle(
-                                slot_layout.clone(),
-                                size_layout.clone(),
-                                pending_layout.clone(),
-                                rev,
-                                RESIZE_SETTLE,
-                            );
+                }
+            });
+        }
+
+        let count = {
+            let slot_c = slot.clone();
+            move || {
+                rev.get();
+                slot_c.borrow().line_count()
+            }
+        };
+
+        let rows = list(count, {
+            let slot_row = slot.clone();
+            move |at| {
+                let cells = {
+                    let slot_l = slot_row.clone();
+                    computed(move || {
+                        rev.get();
+                        slot_l.borrow().row_cells(at.index())
+                    })
+                };
+                let caret_col = {
+                    let slot_cur = slot_row.clone();
+                    computed(move || {
+                        rev.get();
+                        slot_cur.borrow().cursor_col_for_row(at.index())
+                    })
+                };
+                let composing_text = computed(move || {
+                    caret_col.get()?;
+                    composition.get().filter(|t| !t.is_empty())
+                });
+                let cursor_col = {
+                    let slot_cur = slot_row.clone();
+                    computed(move || {
+                        if composition.with(Option::is_some) {
+                            return None;
                         }
-                    }
-                }),
-        )
-        .child(mobile_sink)
+                        rev.get();
+                        slot_cur.borrow().active_cursor_col_for_row(at.index())
+                    })
+                };
+                let bg_cells = cells;
+                view()
+                    .h(move || Length::from(line_height()))
+                    .justify_center()
+                    .child(dynamic(move || {
+                        let cw = cell_width.get();
+                        let mut col = 0usize;
+                        let mut boxes = Vec::new();
+                        for cell in bg_cells.get() {
+                            let w = usize::from(cell.width.max(1));
+                            if let (_, Some(bg)) = cell_colors(cell.style) {
+                                boxes.push(
+                                    view()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(Length::from(cw * col as f32))
+                                        .w(Length::from(cw * w as f32))
+                                        .bg(bg)
+                                        .into_element(),
+                                );
+                            }
+                            col += w;
+                        }
+                        view()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .pointer_events(PointerEvents::None)
+                            .children(boxes)
+                    }))
+                    .child(dynamic(move || {
+                        let cw = cell_width.get().0;
+                        let css = font_css_memo.get();
+                        let row_cells = cells.get();
+                        let parts = build_segments(&row_cells, cw, &css);
+                        if parts.is_empty() {
+                            return text("").select_text().into_element();
+                        }
+                        view()
+                            .absolute()
+                            .top_0()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .justify_center()
+                            .children(
+                                parts
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(i, part)| {
+                                        text("")
+                                            .select_text()
+                                            .when(i > 0, |t| t.continues_text(true))
+                                            .absolute()
+                                            .left(px(part.x))
+                                            .when(part.spacing != 0.0, |t| {
+                                                t.letter_spacing(px(part.spacing))
+                                            })
+                                            .children(
+                                                part.runs
+                                                    .into_iter()
+                                                    .map(run_view)
+                                                    .collect::<Vec<_>>(),
+                                            )
+                                            .into_element()
+                                    })
+                                    .collect::<Vec<_>>(),
+                            )
+                            .into_element()
+                    }))
+                    .child(when(
+                        move || composing_text.with(Option::is_some),
+                        move || {
+                            view()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(move || {
+                                    Length::from(
+                                        cell_width.get() * caret_col.get().unwrap_or(0) as f32,
+                                    )
+                                })
+                                .justify_center()
+                                .bg(move || nsh_base::theme().background)
+                                .pointer_events(PointerEvents::None)
+                                .child(
+                                    text(move || {
+                                        SharedString::from(composing_text.get().unwrap_or_default())
+                                    })
+                                    .underline(),
+                                )
+                        },
+                    ))
+                    .child(when(
+                        move || cursor_col.get().is_some(),
+                        move || {
+                            view()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .left(move || {
+                                    Length::from(
+                                        cell_width.get() * cursor_col.get().unwrap_or(0) as f32,
+                                    )
+                                })
+                                .w(move || Length::from(cell_width.get()))
+                                .pointer_events(PointerEvents::None)
+                                .bg(move || {
+                                    let cur =
+                                        parse_rgb_or(&theme_memo.get()["cursor"], [224, 228, 236]);
+                                    adaptive_rgba(cur, 0.45)
+                                })
+                        },
+                    ))
+            }
+        })
+        .alignment(ListAlignment::Bottom)
+        .estimated_item_size(Points(font_memo.get_untracked().line_height));
+
+        let sink_place = {
+            let slot_p = slot.clone();
+            computed(move || {
+                rev.get();
+                let (col, row, view_rows) = slot_p.borrow().cursor_position();
+                let frame = rows_frame.get();
+                let lh = line_height();
+                let above = (frame.size.height - lh * view_rows as f32).max(Points(0.0));
+                point(
+                    frame.origin.x + cell_width.get() * col as f32,
+                    frame.origin.y + above + lh * row as f32,
+                )
+            })
+        };
+
+        let (slot_change, slot_comp, slot_submit, slot_key, slot_paste) = (
+            slot.clone(),
+            slot.clone(),
+            slot.clone(),
+            slot.clone(),
+            slot.clone(),
+        );
+        let (st_change, st_comp, st_submit, st_key) = (
+            sink_state.clone(),
+            sink_state.clone(),
+            sink_state.clone(),
+            sink_state,
+        );
+
+        let mobile_sink = input()
+            .element_ref(&sink_ref)
+            .absolute()
+            .left(move || Length::from(sink_place.get().x))
+            .top(move || Length::from(sink_place.get().y))
+            .w(px(1.0))
+            .h(move || Length::from(line_height()))
+            .pointer_events(PointerEvents::None)
+            .p_0()
+            .border(px(0.0))
+            .bg(AdaptiveColor::TRANSPARENT)
+            .text_color(AdaptiveColor::TRANSPARENT)
+            .opacity(0.02)
+            .caret(false)
+            .multiline(true)
+            .scrollbar(false)
+            .submit_behavior(SubmitBehavior::Submit)
+            .auto_correct(false)
+            .auto_capitalize(AutoCapitalize::None)
+            .paste_behavior(PasteBehavior::Report)
+            .value(String::new())
+            .label("Terminal")
+            .on_change(move |text: &str| {
+                let out = st_change.borrow_mut().changed(text);
+                if !out.is_empty() {
+                    slot_change.borrow().send_user_input(&out, modifiers);
+                    rows_ref.scroll_to_end(false);
+                }
+            })
+            .on_composition_change(move |c: &Composition| {
+                composition.set(c.composing.then(|| c.text.clone()));
+                let out = st_comp.borrow_mut().composed(c.composing);
+                if !out.is_empty() {
+                    slot_comp.borrow().send_user_input(&out, modifiers);
+                    rows_ref.scroll_to_end(false);
+                }
+            })
+            .on_submit(move |_: &str| {
+                let out = st_submit.borrow_mut().submitted();
+                if !out.is_empty() {
+                    slot_submit.borrow().send_user_input(&out, modifiers);
+                    rows_ref.scroll_to_end(false);
+                }
+            })
+            .on_key_press(move |key: &str| {
+                if let Some(bytes) = st_key.borrow_mut().key_press(key) {
+                    slot_key.borrow().send_user_input(bytes, modifiers);
+                    rows_ref.scroll_to_end(false);
+                }
+            })
+            .on_paste(move |p: &PasteEvent| {
+                slot_paste.borrow().paste_text_to_pty(&p.text);
+            })
+            .on_focus(move || focused.set(true))
+            .on_blur(move || focused.set(false));
+
+        let slot_layout = slot;
+        let size_layout = size_cell;
+        let pending_layout = pending_resize;
+        let press_sink = sink_ref;
+
+        view()
+            .size_full()
+            .overflow_hidden()
+            .font_family(family)
+            .text_size(move || Length::from(font_size()))
+            .text_color(move || nsh_base::theme().foreground)
+            .focusable(false)
+            .on_press(move |_: &PressEvent| press_sink.focus())
+            .child(
+                rows.element_ref(&rows_ref)
+                    .selectable(true)
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .on_layout(move |b: &Bounds<Points>| {
+                        if rows_frame.get_untracked() != *b {
+                            rows_frame.set(*b);
+                        }
+                        let (cw, lh) = (
+                            cell_width.get_untracked(),
+                            Points(font_memo.get_untracked().line_height),
+                        );
+                        if cw.0 <= 0.0 || lh.0 <= 0.0 {
+                            return;
+                        }
+                        let cols =
+                            (b.size.width.0 / cw.0).floor().clamp(1.0, u16::MAX as f32) as u16;
+                        let rows =
+                            (b.size.height.0 / lh.0).floor().clamp(1.0, u16::MAX as f32) as u16;
+                        let next = TerminalSize::new(cols, rows);
+                        if size_layout.get().is_none() {
+                            apply_settled_resize(
+                                &slot_layout,
+                                &size_layout,
+                                &pending_layout,
+                                rev,
+                                next,
+                            );
+                        } else if size_layout.get() == Some(next) {
+                            pending_layout.set(None);
+                        } else {
+                            let at = now() + RESIZE_SETTLE;
+                            if pending_layout.replace(Some((next, at))).is_none() {
+                                schedule_resize_settle(
+                                    slot_layout.clone(),
+                                    size_layout.clone(),
+                                    pending_layout.clone(),
+                                    rev,
+                                    RESIZE_SETTLE,
+                                );
+                            }
+                        }
+                    }),
+            )
+            .child(mobile_sink)
+    }
 }

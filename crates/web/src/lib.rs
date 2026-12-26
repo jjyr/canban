@@ -324,15 +324,85 @@ struct CachedAssetHash {
     hash: String,
 }
 
+#[derive(Clone)]
+struct PrecompressedAsset {
+    raw: Bytes,
+    gzip: Option<Bytes>,
+    br: Option<Bytes>,
+    etag: HeaderValue,
+}
+
+impl PrecompressedAsset {
+    fn from_embedded(raw_slice: &'static [u8], br_slice: &'static [u8]) -> Self {
+        let raw = Bytes::from_static(raw_slice);
+        let etag = compute_asset_etag(&raw);
+        let br = (!br_slice.is_empty() && br_slice.len() < raw.len())
+            .then(|| Bytes::from_static(br_slice));
+        Self {
+            raw,
+            gzip: None,
+            br,
+            etag,
+        }
+    }
+
+    fn into_response(
+        self,
+        headers: &HeaderMap,
+        content_type: &'static str,
+        cache_control: &'static str,
+    ) -> Response {
+        if if_none_match_matches(headers, &self.etag) {
+            let mut resp = StatusCode::NOT_MODIFIED.into_response();
+            resp.headers_mut().insert(header::ETAG, self.etag);
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(cache_control),
+            );
+            resp.headers_mut()
+                .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+            return resp;
+        }
+        let raw_len = self.raw.len();
+        let (body, content_encoding) = if accepts_encoding(headers, "br")
+            && let Some(br) = self.br
+        {
+            (br, Some("br"))
+        } else if accepts_encoding(headers, "gzip")
+            && let Some(gz) = self.gzip
+        {
+            (gz, Some("gzip"))
+        } else {
+            (self.raw, None)
+        };
+        let mut resp = (StatusCode::OK, body).into_response();
+        resp.headers_mut()
+            .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(cache_control),
+        );
+        resp.headers_mut().insert(header::ETAG, self.etag);
+        if let Ok(val) = HeaderValue::from_str(&raw_len.to_string()) {
+            resp.headers_mut()
+                .insert(header::HeaderName::from_static("x-canban-raw-size"), val);
+        }
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        if let Some(encoding) = content_encoding {
+            resp.headers_mut()
+                .insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
+        }
+        resp
+    }
+}
+
 struct CachedStaticAsset {
     source_path: Option<PathBuf>,
     raw_len: usize,
     modified: Option<SystemTime>,
     br_modified: Option<SystemTime>,
-    etag: HeaderValue,
-    raw_bytes: Bytes,
-    gzip_bytes: Option<Bytes>,
-    br_bytes: Option<Bytes>,
+    asset: PrecompressedAsset,
 }
 
 struct GatewayState {
@@ -1213,66 +1283,6 @@ fn if_none_match_matches(headers: &HeaderMap, etag: &HeaderValue) -> bool {
         })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_precompressed_response(
-    headers: &HeaderMap,
-    status: StatusCode,
-    content_type: &'static str,
-    cache_control: Option<&'static str>,
-    etag: Option<&HeaderValue>,
-    raw_bytes: Bytes,
-    gzip_bytes: Option<Bytes>,
-    br_bytes: Option<Bytes>,
-) -> Response {
-    if status == StatusCode::OK
-        && let Some(tag) = etag
-        && if_none_match_matches(headers, tag)
-    {
-        let mut resp = StatusCode::NOT_MODIFIED.into_response();
-        resp.headers_mut().insert(header::ETAG, tag.clone());
-        if let Some(cc) = cache_control {
-            resp.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
-        }
-        resp.headers_mut()
-            .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-        return resp;
-    }
-    let raw_len = raw_bytes.len();
-    let (body, content_encoding) = if accepts_encoding(headers, "br")
-        && let Some(br) = br_bytes
-    {
-        (br, Some("br"))
-    } else if accepts_encoding(headers, "gzip")
-        && let Some(gz) = gzip_bytes
-    {
-        (gz, Some("gzip"))
-    } else {
-        (raw_bytes, None)
-    };
-    let mut resp = (status, body).into_response();
-    resp.headers_mut()
-        .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    if let Some(cc) = cache_control {
-        resp.headers_mut()
-            .insert(header::CACHE_CONTROL, HeaderValue::from_static(cc));
-    }
-    if let Some(tag) = etag {
-        resp.headers_mut().insert(header::ETAG, tag.clone());
-    }
-    if let Ok(val) = HeaderValue::from_str(&raw_len.to_string()) {
-        resp.headers_mut()
-            .insert(header::HeaderName::from_static("x-canban-raw-size"), val);
-    }
-    resp.headers_mut()
-        .insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
-    if let Some(encoding) = content_encoding {
-        resp.headers_mut()
-            .insert(header::CONTENT_ENCODING, HeaderValue::from_static(encoding));
-    }
-    resp
-}
-
 fn fnv1a_128_update(mut hash: u128, bytes: &[u8]) -> u128 {
     const FNV1A_128_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
     for &b in bytes {
@@ -1518,7 +1528,7 @@ fn load_cached_static_asset(
     modified: Option<SystemTime>,
     embedded: Option<&'static [u8]>,
     embedded_br: Option<&'static [u8]>,
-) -> Option<(Bytes, Option<Bytes>, Option<Bytes>, HeaderValue)> {
+) -> Option<PrecompressedAsset> {
     let expected_br_modified = sibling_br_modified(source_path.as_deref(), expected_len, modified);
     if let Ok(guard) = cache.lock()
         && let Some(entry) = guard.as_ref()
@@ -1527,24 +1537,19 @@ fn load_cached_static_asset(
         && entry.modified == modified
         && entry.br_modified == expected_br_modified
     {
-        return Some((
-            entry.raw_bytes.clone(),
-            entry.gzip_bytes.clone(),
-            entry.br_bytes.clone(),
-            entry.etag.clone(),
-        ));
+        return Some(entry.asset.clone());
     }
 
-    let raw_bytes = match &source_path {
+    let raw = match &source_path {
         Some(path) => Bytes::from(std::fs::read(path).ok()?),
         None => Bytes::from_static(embedded?),
     };
-    let actual_len = raw_bytes.len();
-    let etag = compute_asset_etag(&raw_bytes);
-    let gzip_bytes = gzip_compress_best(&raw_bytes)
+    let actual_len = raw.len();
+    let etag = compute_asset_etag(&raw);
+    let gzip = gzip_compress_best(&raw)
         .filter(|gz| gz.len() < actual_len)
         .map(Bytes::from);
-    let (br_bytes, br_modified) = match source_path.as_deref() {
+    let (br, br_modified) = match source_path.as_deref() {
         Some(path) => load_sibling_br(Some(path), actual_len, modified),
         None => (
             embedded_br
@@ -1553,6 +1558,12 @@ fn load_cached_static_asset(
             None,
         ),
     };
+    let asset = PrecompressedAsset {
+        raw,
+        gzip,
+        br,
+        etag,
+    };
 
     if let Ok(mut guard) = cache.lock() {
         *guard = Some(CachedStaticAsset {
@@ -1560,13 +1571,10 @@ fn load_cached_static_asset(
             raw_len: actual_len,
             modified,
             br_modified,
-            etag: etag.clone(),
-            raw_bytes: raw_bytes.clone(),
-            gzip_bytes: gzip_bytes.clone(),
-            br_bytes: br_bytes.clone(),
+            asset: asset.clone(),
         });
     }
-    Some((raw_bytes, gzip_bytes, br_bytes, etag))
+    Some(asset)
 }
 
 async fn serve_versioned_asset(
@@ -1656,7 +1664,7 @@ fn serve_nsh_js_with_cache(
             Some(EMBEDDED_NSH_JS_BR),
         ),
     };
-    let (raw_bytes, gzip_bytes, br_bytes, etag) = load_cached_static_asset(
+    let asset = load_cached_static_asset(
         &state.nsh_js_cache,
         source_path,
         expected_len,
@@ -1664,22 +1672,11 @@ fn serve_nsh_js_with_cache(
         embedded,
         embedded_br,
     )
-    .unwrap_or_else(|| {
-        let raw = Bytes::from_static(EMBEDDED_NSH_JS);
-        let tag = compute_asset_etag(&raw);
-        let br = (!EMBEDDED_NSH_JS_BR.is_empty() && EMBEDDED_NSH_JS_BR.len() < raw.len())
-            .then(|| Bytes::from_static(EMBEDDED_NSH_JS_BR));
-        (raw, None, br, tag)
-    });
-    build_precompressed_response(
+    .unwrap_or_else(|| PrecompressedAsset::from_embedded(EMBEDDED_NSH_JS, EMBEDDED_NSH_JS_BR));
+    asset.into_response(
         headers,
-        StatusCode::OK,
         "application/javascript; charset=utf-8",
-        Some(cache_control),
-        Some(&etag),
-        raw_bytes,
-        gzip_bytes,
-        br_bytes,
+        cache_control,
     )
 }
 
@@ -1708,12 +1705,7 @@ async fn serve_wasm_with_cache(
                 && entry.modified == modified
                 && entry.br_modified == expected_br_modified
             {
-                Some((
-                    entry.raw_bytes.clone(),
-                    entry.gzip_bytes.clone(),
-                    entry.br_bytes.clone(),
-                    entry.etag.clone(),
-                ))
+                Some(entry.asset.clone())
             } else {
                 None
             }
@@ -1752,16 +1744,7 @@ async fn serve_wasm_with_cache(
         }
     };
     match asset {
-        Some((raw_bytes, gzip_bytes, br_bytes, etag)) => build_precompressed_response(
-            headers,
-            StatusCode::OK,
-            "application/wasm",
-            Some(cache_control),
-            Some(&etag),
-            raw_bytes,
-            gzip_bytes,
-            br_bytes,
-        ),
+        Some(asset) => asset.into_response(headers, "application/wasm", cache_control),
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
             "canban_web.wasm is not available; build canban-web-app for wasm32-unknown-unknown or pass --assets-dir",

@@ -61,6 +61,52 @@ pub fn is_main_checkout_busy_reason(reason: &str) -> bool {
     reason.starts_with("Main repository checkout (")
 }
 
+/// Explicit integration parameters for [`Ops::review_merge_with_strategy`].
+///
+/// Bundles the review freshness token, commit message, target branch override, merge strategy,
+/// and whether the caller explicitly customized the commit message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MergeOptions<'a> {
+    pub target: Option<&'a str>,
+    pub token: &'a str,
+    pub message: &'a str,
+    pub strategy: MergeStrategy,
+    pub message_customized: bool,
+}
+
+impl<'a> MergeOptions<'a> {
+    pub const fn new(token: &'a str, message: &'a str) -> Self {
+        Self {
+            target: None,
+            token,
+            message,
+            strategy: MergeStrategy::Rebase,
+            message_customized: false,
+        }
+    }
+
+    pub const fn target(mut self, target: Option<&'a str>) -> Self {
+        self.target = target;
+        self
+    }
+
+    pub const fn strategy(mut self, strategy: MergeStrategy) -> Self {
+        self.strategy = strategy;
+        self
+    }
+
+    pub const fn message_customized(mut self, customized: bool) -> Self {
+        self.message_customized = customized;
+        self
+    }
+
+    pub fn validated_message(&self) -> Result<&'a str> {
+        let trimmed = self.message.trim();
+        ensure!(!trimmed.is_empty(), "Commit message is empty");
+        Ok(trimmed)
+    }
+}
+
 impl Ops {
     pub(crate) fn r_checked(&self, dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
         let out = self.git(dir, args)?;
@@ -450,34 +496,23 @@ impl Ops {
         self.review_merge_with_strategy(
             project,
             card,
-            target,
-            token,
-            message,
-            MergeStrategy::Rebase,
-            false,
+            &MergeOptions::new(token, message).target(target),
         )
     }
 
-    /// Integrates the reviewed Card worktree into `target` using `strategy` (`rebase`, `squash`,
-    /// or forward `merge`). Any conflict or integration failure leaves `source` untouched and
-    /// returns a typed [`DeliveryError::Conflict`] so Queue Merge routes through the conflict resolution Agent.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Delivery operation threads preview token, strategy, and explicit customization state"
-    )]
+    /// Integrates the reviewed Card worktree into `options.target` using `options.strategy`
+    /// (`rebase`, `squash`, or forward `merge`). Any conflict or integration failure leaves
+    /// `source` untouched and returns a typed [`DeliveryError::Conflict`] so Queue Merge routes
+    /// through the conflict resolution Agent.
     pub fn review_merge_with_strategy(
         &self,
         project: &Project,
         card: &Card,
-        target: Option<&str>,
-        token: &str,
-        message: &str,
-        strategy: MergeStrategy,
-        message_customized: bool,
+        options: &MergeOptions<'_>,
     ) -> Result<String> {
-        let plan = self.review_preview(project, card, target)?;
+        let plan = self.review_preview(project, card, options.target)?;
         ensure!(
-            plan.token == token,
+            plan.token == options.token,
             "Review is stale: files or branch heads changed. Refresh the diff before accepting."
         );
         ensure!(
@@ -487,8 +522,9 @@ impl Ops {
         );
         let cwd = Path::new(&plan.worktree);
         let source = Path::new(&project.directory);
-        let trimmed_msg = message.trim();
-        ensure!(!trimmed_msg.is_empty(), "Commit message is empty");
+        let trimmed_msg = options.validated_message()?;
+        let strategy = options.strategy;
+        let message_customized = options.message_customized;
         if plan.dirty {
             // Explicit Commit and merge accepts the complete reviewed Card checkout.
             self.r_checked(cwd, &["add", "-A", "--", "."])?;
@@ -1173,11 +1209,7 @@ mod tests {
             .review_merge_with_strategy(
                 &f.project,
                 &f.card,
-                None,
-                &p.token,
-                "Canban #1: Task",
-                MergeStrategy::Rebase,
-                false,
+                &MergeOptions::new(&p.token, "Canban #1: Task").strategy(MergeStrategy::Rebase),
             )
             .unwrap();
         assert_eq!(text(f.source(), &["rev-parse", "HEAD"]).unwrap(), head);
@@ -1208,11 +1240,7 @@ mod tests {
             .review_merge_with_strategy(
                 &f.project,
                 &f.card,
-                None,
-                &p.token,
-                "Canban #1: Task",
-                MergeStrategy::Rebase,
-                false,
+                &MergeOptions::new(&p.token, "Canban #1: Task").strategy(MergeStrategy::Rebase),
             )
             .unwrap_err();
         assert!(matches!(
@@ -1245,11 +1273,7 @@ mod tests {
             .review_merge_with_strategy(
                 &f.project,
                 &f.card,
-                None,
-                &p2.token,
-                "Canban #1: Task",
-                MergeStrategy::Rebase,
-                false,
+                &MergeOptions::new(&p2.token, "Canban #1: Task").strategy(MergeStrategy::Rebase),
             )
             .unwrap();
         assert_eq!(text(f.source(), &["rev-parse", "HEAD"]).unwrap(), head);
@@ -1282,11 +1306,7 @@ mod tests {
             .review_merge_with_strategy(
                 &f.project,
                 &f.card,
-                None,
-                &p.token,
-                "Canban #1: Task",
-                MergeStrategy::Squash,
-                false,
+                &MergeOptions::new(&p.token, "Canban #1: Task").strategy(MergeStrategy::Squash),
             )
             .unwrap_err();
         assert!(matches!(
@@ -1315,11 +1335,7 @@ mod tests {
             .review_merge_with_strategy(
                 &f.project,
                 &f.card,
-                None,
-                &p2.token,
-                "Canban #1: Task",
-                MergeStrategy::Squash,
-                false,
+                &MergeOptions::new(&p2.token, "Canban #1: Task").strategy(MergeStrategy::Squash),
             )
             .unwrap();
         assert_eq!(text(f.source(), &["rev-parse", "HEAD"]).unwrap(), head);
@@ -1356,11 +1372,7 @@ mod tests {
             .review_merge_with_strategy(
                 &f.project,
                 &f.card,
-                None,
-                &p.token,
-                "Canban #1: Task",
-                MergeStrategy::Merge,
-                false,
+                &MergeOptions::new(&p.token, "Canban #1: Task").strategy(MergeStrategy::Merge),
             )
             .unwrap();
         assert_eq!(text(f.source(), &["rev-parse", "HEAD"]).unwrap(), head);

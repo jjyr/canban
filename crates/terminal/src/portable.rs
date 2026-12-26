@@ -332,6 +332,10 @@ pub(crate) struct ControllerSlot {
 }
 
 impl ControllerSlot {
+    pub(crate) fn is_input_disabled(&self) -> bool {
+        self.is_preview || self.read_only
+    }
+
     fn new(is_preview: bool) -> Self {
         Self {
             state: Arc::new(Mutex::new(State::new(80, 24))),
@@ -740,18 +744,33 @@ pub enum SurfaceKind {
 ///
 /// Replaces telescoping `live_terminal*` / `preview_terminal*` forwarding chains with a single
 /// typed specification where live bindings and static previews are mutually exclusive by type.
+///
+/// # Reactivity & Lifecycle Invariants
+/// - Reactive closures (`theme`, `font`, `focus`, `read_only`, `input_status`, `notice_status`)
+///   are sampled inside NSH `computed`/`effect` scopes owned by the mounted surface.
+/// - Mounting detaches pooled `LiveSession` listeners automatically on unmount while keeping
+///   the underlying PTY session alive in the shared pool.
 pub struct TerminalSurfaceSpec {
+    /// Live PTY session binding or static preview byte stream.
     pub kind: SurfaceKind,
+    /// Reactive JSON terminal palette (`background`, `foreground`, `cursor`, ANSI slots).
     pub theme: Rc<dyn Fn() -> Value>,
+    /// Reactive JSON font descriptor parsed via [`parse_font_value`].
     pub font: Rc<dyn Fn() -> Value>,
+    /// Reactive focus request (`ticket` + `enabled`) synced to the terminal surface and PTY.
     pub focus: Rc<dyn Fn() -> FocusRequest>,
+    /// When `true`, keyboard, wheel, paste, and accessory inputs are suppressed.
     pub read_only: Rc<dyn Fn() -> bool>,
+    /// Optional status pill override shown while input is blocked or paused.
     pub input_status: Rc<dyn Fn() -> String>,
+    /// Optional informational notice pill shown when no higher-priority status is active.
     pub notice_status: Rc<dyn Fn() -> String>,
+    /// Platform and interaction options (mobile controls, fullscreen toggle, file links, focus).
     pub options: PortableOptions,
 }
 
 impl TerminalSurfaceSpec {
+    /// Creates a live Herdr-backed terminal surface specification with interactive defaults.
     pub fn live(
         binding: impl Fn() -> Option<LiveBinding> + 'static,
         theme: impl Fn() -> Value + 'static,
@@ -770,6 +789,7 @@ impl TerminalSurfaceSpec {
         }
     }
 
+    /// Creates a read-only static VT preview surface specification initialized with `content`.
     pub fn preview(
         content: impl Into<String>,
         theme: impl Fn() -> Value + 'static,
@@ -788,26 +808,31 @@ impl TerminalSurfaceSpec {
         }
     }
 
+    /// Overrides the reactive read-only predicate for this surface.
     pub fn read_only(mut self, read_only: impl Fn() -> bool + 'static) -> Self {
         self.read_only = Rc::new(read_only);
         self
     }
 
+    /// Overrides the reactive input-status pill text.
     pub fn input_status(mut self, input_status: impl Fn() -> String + 'static) -> Self {
         self.input_status = Rc::new(input_status);
         self
     }
 
+    /// Overrides the reactive notice-status pill text.
     pub fn notice_status(mut self, notice_status: impl Fn() -> String + 'static) -> Self {
         self.notice_status = Rc::new(notice_status);
         self
     }
 
+    /// Applies platform and interaction [`PortableOptions`] to this surface.
     pub fn options(mut self, options: PortableOptions) -> Self {
         self.options = options;
         self
     }
 
+    /// Consumes this specification and mounts the configured terminal [`View`].
     pub fn mount(self) -> View {
         mount_terminal_surface(self)
     }
@@ -866,9 +891,6 @@ pub fn mount_terminal_surface(spec: TerminalSurfaceSpec) -> View {
         }));
 
         let term_ref = component_ref::<Terminal>();
-        let mobile_sink_ref = element_ref();
-        let mobile_rows_ref = element_ref();
-        let mobile_rev = signal(0_u64);
         let status_sig = signal(String::new());
 
         let theme_memo = computed({
@@ -886,6 +908,14 @@ pub fn mount_terminal_surface(spec: TerminalSurfaceSpec) -> View {
                 }
                 spec
             }
+        });
+        let mobile_surface = mobile_controls.then(|| {
+            crate::mobile_term::MobileTerminalSurface::new(
+                slot.clone(),
+                modifiers,
+                font_memo,
+                theme_memo,
+            )
         });
         let ro_memo = computed({
             let read_only = read_only.clone();
@@ -919,13 +949,13 @@ pub fn mount_terminal_surface(spec: TerminalSurfaceSpec) -> View {
         {
             let slot_theme = slot.clone();
             let term_ref_theme = term_ref;
+            let mobile_theme = mobile_surface.clone();
             effect(move || {
                 let next_theme = theme_memo.get();
                 let changed = slot_theme.borrow_mut().apply_theme(&next_theme);
                 if changed {
-                    if mobile_controls {
-                        slot_theme.borrow_mut().flush_mobile_frame();
-                        mobile_rev.update(|r| *r += 1);
+                    if let Some(ref mobile) = mobile_theme {
+                        mobile.flush_frame();
                     } else if let Some(api) = term_ref_theme.api::<TerminalApi>() {
                         api.write_bytes(&[]);
                     }
@@ -961,6 +991,7 @@ pub fn mount_terminal_surface(spec: TerminalSurfaceSpec) -> View {
             });
             let slot_bind = slot.clone();
             let term_ref_bind = term_ref;
+            let mobile_bind = mobile_surface.clone();
             effect(move || {
                 let next = binding_memo.get();
                 let rebound = slot_bind.borrow_mut().rebind(next);
@@ -969,9 +1000,8 @@ pub fn mount_terminal_surface(spec: TerminalSurfaceSpec) -> View {
                     if status_sig.get_untracked() != next_pill {
                         status_sig.set(next_pill);
                     }
-                    if mobile_controls {
-                        slot_bind.borrow_mut().flush_mobile_frame();
-                        mobile_rev.update(|r| *r += 1);
+                    if let Some(ref mobile) = mobile_bind {
+                        mobile.flush_frame();
                     } else if let Some(api) = term_ref_bind.api::<TerminalApi>() {
                         api.write_bytes(&[]);
                     } else {
@@ -1056,6 +1086,7 @@ pub fn mount_terminal_surface(spec: TerminalSurfaceSpec) -> View {
             let wake = slot.borrow().wake.clone();
             let slot_wake = slot.clone();
             let term_ref_wake = term_ref;
+            let mobile_wake = mobile_surface.clone();
             spawn(async move {
                 while NextWake(wake.clone()).await {
                     let (need_write, next_pill, clip) = {
@@ -1081,9 +1112,8 @@ pub fn mount_terminal_surface(spec: TerminalSurfaceSpec) -> View {
                         status_sig.set(next_pill);
                     }
                     if need_write {
-                        if mobile_controls {
-                            slot_wake.borrow_mut().flush_mobile_frame();
-                            mobile_rev.update(|r| *r += 1);
+                        if let Some(ref mobile) = mobile_wake {
+                            mobile.flush_frame();
                         } else if let Some(api) = term_ref_wake.api::<TerminalApi>() {
                             api.write_bytes(&[]);
                         }
@@ -1107,17 +1137,8 @@ pub fn mount_terminal_surface(spec: TerminalSurfaceSpec) -> View {
         let slot_wheel = slot.clone();
         let term_ref_drop = term_ref;
 
-        let term_el: AnyElement = if mobile_controls {
-            crate::mobile_term::mount_mobile_terminal(
-                slot.clone(),
-                mobile_rev,
-                mobile_sink_ref,
-                mobile_rows_ref,
-                modifiers,
-                font_memo,
-                theme_memo,
-            )
-            .into_element()
+        let term_el: AnyElement = if let Some(ref mobile) = mobile_surface {
+            mobile.mount().into_element()
         } else {
             terminal()
                 .component_ref(&term_ref)
@@ -1137,11 +1158,11 @@ pub fn mount_terminal_surface(spec: TerminalSurfaceSpec) -> View {
                 .into_element()
         };
 
-        let slot_bar_key = slot.clone();
         let slot_bar_paste = slot.clone();
         let ro_bar = ro_memo;
         let on_fullscreen_cb = on_fullscreen.clone();
         let offline_notice_cb = offline_notice.clone();
+        let mobile_drop = mobile_surface.clone();
 
         let mut surface = view()
             .flex_1()
@@ -1157,8 +1178,8 @@ pub fn mount_terminal_surface(spec: TerminalSurfaceSpec) -> View {
                 let escaped = crate::shell_escape_paths(paths);
                 if !escaped.is_empty() {
                     slot_drop.borrow().paste_text_to_pty(&escaped);
-                    if mobile_controls {
-                        mobile_sink_ref.focus();
+                    if let Some(ref mobile) = mobile_drop {
+                        mobile.focus_keyboard();
                     } else if let Some(api) = term_ref_drop.api::<TerminalApi>() {
                         api.focus();
                     }
@@ -1287,40 +1308,27 @@ pub fn mount_terminal_surface(spec: TerminalSurfaceSpec) -> View {
             )
         });
 
-        let bar = crate::mobile_bar::accessory_bar(
+        let mobile_surface = mobile_surface.expect("mobile_surface present when mobile_controls");
+        let mobile_bar_key = mobile_surface.clone();
+        let mobile_bar_kb = mobile_surface.clone();
+        let bar = crate::mobile_bar::AccessoryBar::new(
             modifiers,
             move || ro_bar.get(),
             move || keyboard_height().0 > 1.0,
-            move |key| {
-                let guard = slot_bar_key.borrow();
-                if guard.is_preview || guard.read_only {
-                    return;
+        )
+        .on_key(move |key| mobile_bar_key.send_accessory_key(key))
+        .on_keyboard(move |show| mobile_bar_kb.set_keyboard_open(show))
+        .on_paste(move || {
+            let slot_async = slot_bar_paste.clone();
+            spawn(async move {
+                let text = clipboard_text().await;
+                if !text.is_empty() {
+                    slot_async.borrow().paste_text_to_pty(&text);
                 }
-                let bytes = crate::mobile_bar::encode_accessory_key(key, guard.terminal_modes());
-                guard.send_user_input(
-                    std::str::from_utf8(bytes).expect("ASCII accessory key"),
-                    modifiers,
-                );
-                mobile_rows_ref.scroll_to_end(false);
-            },
-            move |show| {
-                if show {
-                    mobile_sink_ref.focus();
-                } else {
-                    mobile_sink_ref.blur();
-                }
-            },
-            move || {
-                let slot_async = slot_bar_paste.clone();
-                spawn(async move {
-                    let text = clipboard_text().await;
-                    if !text.is_empty() {
-                        slot_async.borrow().paste_text_to_pty(&text);
-                    }
-                });
-            },
-            on_fullscreen_cb,
-        );
+            });
+        })
+        .on_fullscreen(on_fullscreen_cb)
+        .render();
 
         view()
             .size_full()

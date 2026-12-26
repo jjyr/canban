@@ -23,7 +23,7 @@ pub fn create_at(
     actor: &str,
     now_ms: u64,
 ) -> Result<Card> {
-    create_inner(db, project, title, body, actor, None, None, now_ms)
+    CardDraft::new(title, body, actor, now_ms).insert(db, project)
 }
 /// Create a Card with an optional client-supplied identifier (`1..=64` `[A-Za-z0-9_-]`).
 pub fn create_with_id(
@@ -46,7 +46,9 @@ pub fn create_with_id_at(
     explicit_id: Option<&str>,
     now_ms: u64,
 ) -> Result<Card> {
-    create_inner(db, project, title, body, actor, None, explicit_id, now_ms)
+    CardDraft::new(title, body, actor, now_ms)
+        .with_explicit_id(explicit_id)
+        .insert(db, project)
 }
 /// Intake can supply an append rank from its transaction-local Board index.
 pub(crate) fn create_ranked_at(
@@ -58,50 +60,75 @@ pub(crate) fn create_ranked_at(
     rank: Option<i64>,
     now_ms: u64,
 ) -> Result<Card> {
-    create_inner(db, project, title, body, actor, rank, None, now_ms)
+    CardDraft::new(title, body, actor, now_ms)
+        .with_rank(rank)
+        .insert(db, project)
 }
-#[allow(clippy::too_many_arguments)]
-fn create_inner(
-    db: canban_storage::Db<'_>,
-    project: &Project,
-    title: &str,
-    body: &str,
-    actor: &str,
+
+struct CardDraft<'a> {
+    title: &'a str,
+    body: &'a str,
+    actor: &'a str,
     rank: Option<i64>,
-    explicit_id: Option<&str>,
+    explicit_id: Option<&'a str>,
     now_ms: u64,
-) -> Result<Card> {
-    if let Some(custom_id) = explicit_id {
-        ensure!(
-            canban_types::is_valid_client_id(custom_id),
-            "Invalid Card ID: expected 1..=64 ASCII alphanumeric, '_' or '-' characters"
-        );
-        ensure!(
-            db.get::<Card>(custom_id).is_err(),
-            "Card '{custom_id}' already exists"
-        );
+}
+
+impl<'a> CardDraft<'a> {
+    fn new(title: &'a str, body: &'a str, actor: &'a str, now_ms: u64) -> Self {
+        Self {
+            title,
+            body,
+            actor,
+            rank: None,
+            explicit_id: None,
+            now_ms,
+        }
     }
-    let number = db.counter(&format!("cards:{}", project.id))?;
-    let mut c = card_at(project, number, title, body, now_ms)?;
-    if let Some(custom_id) = explicit_id {
-        c.id = custom_id.to_owned();
+
+    fn with_rank(mut self, rank: Option<i64>) -> Self {
+        self.rank = rank;
+        self
     }
-    if let Some(rank) = rank {
-        c.board_order = Some(rank);
-    } else {
-        order::place(db, &mut c, None)?;
+
+    fn with_explicit_id(mut self, explicit_id: Option<&'a str>) -> Self {
+        self.explicit_id = explicit_id;
+        self
     }
-    db.save(&c)?;
-    db.append(canban_timeline::event_at(
-        &c.project_id,
-        &c.id,
-        "card.created",
-        actor,
-        "Card created",
-        serde_json::json!({"title":c.title,"body":c.body}),
-        now_ms,
-    ))?;
-    Ok(c)
+
+    fn insert(self, db: canban_storage::Db<'_>, project: &Project) -> Result<Card> {
+        if let Some(custom_id) = self.explicit_id {
+            ensure!(
+                canban_types::is_valid_client_id(custom_id),
+                "Invalid Card ID: expected 1..=64 ASCII alphanumeric, '_' or '-' characters"
+            );
+            ensure!(
+                db.get::<Card>(custom_id).is_err(),
+                "Card '{custom_id}' already exists"
+            );
+        }
+        let number = db.counter(&format!("cards:{}", project.id))?;
+        let mut c = card_at(project, number, self.title, self.body, self.now_ms)?;
+        if let Some(custom_id) = self.explicit_id {
+            c.id = custom_id.to_owned();
+        }
+        if let Some(rank) = self.rank {
+            c.board_order = Some(rank);
+        } else {
+            order::place(db, &mut c, None)?;
+        }
+        db.save(&c)?;
+        db.append(canban_timeline::event_at(
+            &c.project_id,
+            &c.id,
+            "card.created",
+            self.actor,
+            "Card created",
+            serde_json::json!({"title":c.title,"body":c.body}),
+            self.now_ms,
+        ))?;
+        Ok(c)
+    }
 }
 pub fn project(name: &str, directory: &str, workflow: Workflow) -> Result<Project> {
     project_at(name, directory, workflow, now())
