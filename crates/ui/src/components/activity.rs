@@ -144,14 +144,27 @@ pub fn workflow_step_elapsed(
     }
 }
 
+thread_local! {
+    static FIXED_NOW_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Overrides the relative-age clock on the current UI thread for deterministic rendering.
+pub fn set_fixed_now_ms(now: Option<u64>) {
+    FIXED_NOW_MS.with(|cell| cell.set(now));
+}
+
 #[cfg(target_arch = "wasm32")]
 fn wall_now_ms() -> u64 {
-    nsh_core::time::unix_ms().max(0.0) as u64
+    FIXED_NOW_MS
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(|| nsh_core::time::unix_ms().max(0.0) as u64)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn wall_now_ms() -> u64 {
-    canban_types::now()
+    FIXED_NOW_MS
+        .with(std::cell::Cell::get)
+        .unwrap_or_else(canban_types::now)
 }
 
 pub fn age(time: u64) -> String {

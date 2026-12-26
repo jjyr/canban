@@ -94,15 +94,22 @@ def ensure_desktop_binary() -> Path:
 
 
 def ensure_web_wasm() -> Path:
+    env = os.environ.copy()
+    env["RUSTFLAGS"] = '--cfg getrandom_backend="custom" -C link-arg=-s'
+    cmd = [
+        "cargo",
+        "build",
+        "--profile",
+        "wasm-release",
+        "--locked",
+        "-p",
+        "canban-web-app",
+        "--target",
+        "wasm32-unknown-unknown",
+    ]
+    subprocess.run(cmd, cwd=REPO_ROOT, env=env, check=True, stdout=sys.stderr)
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target"))
     wasm_path = target_dir / "wasm32-unknown-unknown" / "wasm-release" / "canban_web.wasm"
-    if not wasm_path.exists():
-        subprocess.run(
-            ["mise", "run", "build-web-wasm"],
-            cwd=REPO_ROOT,
-            check=True,
-            stdout=sys.stderr,
-        )
     if not wasm_path.exists():
         raise RuntimeError(f"Expected canban_web.wasm at {wasm_path}")
     return wasm_path

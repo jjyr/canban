@@ -1833,7 +1833,26 @@ fn ui_kit_gallery_screen() -> impl IntoElement {
 }
 
 #[cfg(target_os = "linux")]
-fn capture_window_png() -> std::result::Result<Vec<u8>, String> {
+fn ensure_window_size(width: i32, height: i32) {
+    use nsh_platform_linux::gtk4::prelude::*;
+
+    if let Some(window) = nsh_platform_linux::presenting_window() {
+        window.set_default_size(width, height);
+        window.set_size_request(width, height);
+        window.allocate(width, height, -1, None);
+        if let Some(child) = window.child() {
+            child.set_size_request(width, height);
+            child.queue_resize();
+            child.queue_draw();
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_window_size(_width: i32, _height: i32) {}
+
+#[cfg(target_os = "linux")]
+fn capture_window_png(target_w: i32, target_h: i32) -> std::result::Result<Vec<u8>, String> {
     use nsh_platform_linux::gtk4::{self as gtk, gdk, prelude::*};
 
     let window = nsh_platform_linux::presenting_window()
@@ -1842,10 +1861,12 @@ fn capture_window_png() -> std::result::Result<Vec<u8>, String> {
         .child()
         .ok_or_else(|| "GTK window has no child widget".to_owned())?;
 
-    let w = window.width().max(1);
-    let h = window.height().max(1);
+    let w = target_w.max(1);
+    let h = target_h.max(1);
+    window.set_default_size(w, h);
+    window.set_size_request(w, h);
+    child.set_size_request(w, h);
     window.allocate(w, h, -1, None);
-    let (cw, ch) = (child.width().max(w), child.height().max(h));
     let scale = f64::from(window.scale_factor().max(1));
 
     let snapshot = gtk::Snapshot::new();
@@ -1856,10 +1877,7 @@ fn capture_window_png() -> std::result::Result<Vec<u8>, String> {
     snapshot.translate(&gtk::graphene::Point::new(-origin.x(), -origin.y()));
     window.snapshot_child(&child, &snapshot);
 
-    let (pw, ph) = (
-        (f64::from(cw) * scale) as f32,
-        (f64::from(ch) * scale) as f32,
-    );
+    let (pw, ph) = ((f64::from(w) * scale) as f32, (f64::from(h) * scale) as f32);
     let node = snapshot.to_node().unwrap_or_else(|| {
         gtk::gsk::ColorNode::new(
             &gdk::RGBA::TRANSPARENT,
@@ -1876,7 +1894,7 @@ fn capture_window_png() -> std::result::Result<Vec<u8>, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn capture_window_png() -> std::result::Result<Vec<u8>, String> {
+fn capture_window_png(_target_w: i32, _target_h: i32) -> std::result::Result<Vec<u8>, String> {
     use nsh_platform_macos::objc2::MainThreadMarker;
     use nsh_platform_macos::objc2_app_kit::NSBitmapImageFileType;
     use nsh_platform_macos::objc2_foundation::NSDictionary;
@@ -1897,7 +1915,7 @@ fn capture_window_png() -> std::result::Result<Vec<u8>, String> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn capture_window_png() -> std::result::Result<Vec<u8>, String> {
+fn capture_window_png(_target_w: i32, _target_h: i32) -> std::result::Result<Vec<u8>, String> {
     Err("Offscreen desktop capture is supported on Linux and macOS".to_owned())
 }
 
@@ -1917,6 +1935,7 @@ async fn wait_ms(ms: u64) {
 #[component]
 fn SnapRoot() -> impl IntoElement {
     canban_ui_kit::tokens::install_theme();
+    canban_ui::components::activity::set_fixed_now_ms(Some(FIXED_NOW_MS));
     let cfg = SNAP_CONFIG.get().expect("SNAP_CONFIG initialized").clone();
     let backend = FIXTURE_BACKEND
         .get()
@@ -1924,12 +1943,13 @@ fn SnapRoot() -> impl IntoElement {
         .clone();
 
     let show_gallery = signal(false);
-    let ui = Ui::new();
+    let ui = Ui::with_clock(|| FIXED_NOW_MS);
     let init_backend = backend.clone();
     batch(move || {
         ui.apply_config(&init_backend.config_for_host("local"));
         ui.apply_hosts(init_backend.host_summaries());
         ui.project.set(PROJECT_ID.to_owned());
+        ui.github.filter_account.set(Some(String::new()));
         ui.runtime_clock.set(FIXED_NOW_MS);
         ui.utility_clock.set(FIXED_NOW_MS / 1_000);
         ui.insights.anchor_ms.set(Some(FIXED_NOW_MS));
@@ -1937,12 +1957,16 @@ fn SnapRoot() -> impl IntoElement {
         ui.snapshot_ready.set(true);
     });
     canban_ui::chats::init(ui);
+    canban_ui::review::init(ui);
     canban_ui::frame::configure_window_chrome();
 
     spawn(async move {
-        // Wait for initial window mount & layout (timer-based so headless broadwayd
-        // never stalls waiting for a compositor vsync frame clock).
-        wait_ms(300).await;
+        // Force exact target viewport size (overrides GTK4 Broadway's 1024x768 default)
+        // and warm up async SVG icon decoding before taking the first capture.
+        let (target_w, target_h) = (cfg.width, cfg.height);
+        wait_ms(200).await;
+        let _ = run_on_main_thread(move || ensure_window_size(target_w, target_h)).await;
+        wait_ms(700).await;
 
         let run_result: Result<()> = async {
             fs::create_dir_all(&cfg.out_dir)
@@ -2000,13 +2024,18 @@ fn SnapRoot() -> impl IntoElement {
                         other => bail!("Unhandled page: {other}"),
                     }
 
-                    // Give async RPC loaders and NSH layout/paint passes time to settle.
-                    wait_ms(280).await;
+                    // Give async RPC loaders, SVG icon decoding, and NSH layout/paint passes time to settle.
+                    let settle_ms = if page_name == "diff-review" { 700 } else { 450 };
+                    wait_ms(settle_ms).await;
+                    let _ =
+                        run_on_main_thread(move || ensure_window_size(target_w, target_h)).await;
+                    wait_ms(120).await;
 
-                    let png_bytes = run_on_main_thread(capture_window_png)
-                        .await
-                        .map_err(|e| anyhow::anyhow!("main thread capture failed: {e}"))?
-                        .map_err(|e| anyhow::anyhow!("PNG capture failed: {e}"))?;
+                    let png_bytes =
+                        run_on_main_thread(move || capture_window_png(target_w, target_h))
+                            .await
+                            .map_err(|e| anyhow::anyhow!("main thread capture failed: {e}"))?
+                            .map_err(|e| anyhow::anyhow!("PNG capture failed: {e}"))?;
 
                     let filename = format!("{page_name}-{theme_label}.png");
                     let out_path = cfg.out_dir.join(&filename);

@@ -1537,7 +1537,7 @@ fn reads_busy(st: State) -> bool {
 
 /// One trailing refresh for a burst; reads already running are allowed to finish.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn init(ui: Ui) {
+pub fn init(ui: Ui) {
     effect(move || {
         if ui.page.get() == "review"
             && ui.review_state.refresh_pending.get()

@@ -863,6 +863,7 @@ fn refresh_data_inner(ui: Ui, visit_seq: u64) {
         let remaps = build_project_remaps(&snap);
         let pending_for_req = pending_dwell.clone();
         let mut unavailable = skipped_offline;
+        #[cfg(not(target_arch = "wasm32"))]
         let fetched = blocking(move || -> FetchedInsightsBatch {
             let flush_res = crate::activity::flush_batch_blocking(&pending_for_req);
             let mut failed = Vec::new();
@@ -942,6 +943,171 @@ fn refresh_data_inner(ui: Ui, visit_seq: u64) {
             (flush_res, fetched_events, input, failed)
         })
         .await;
+        #[cfg(target_arch = "wasm32")]
+        let fetched: Result<FetchedInsightsBatch, &'static str> = {
+            let _ = (&pending_for_req, &scope_host_req, &owner_host_req, &hosts);
+            let mut failed = Vec::new();
+            let scope_opt = (!scope_req.is_empty()).then_some(scope_req.as_str());
+            let fetched_events = if need_events {
+                let mut params = serde_json::json!({});
+                if let Some(pid) = scope_opt {
+                    params["project_id"] = serde_json::json!(pid);
+                }
+                match crate::backend::call_routed_async("insights.events", params, scope_opt).await
+                {
+                    Ok(val) => {
+                        let mut evs = Vec::new();
+                        if let Some(arr) = val["events"].as_array() {
+                            for v in arr {
+                                if let Ok(mut ev) =
+                                    serde_json::from_value::<canban_types::Event>(v.clone())
+                                {
+                                    ev.project_id =
+                                        remap_project_id(&remaps, "local", &ev.project_id);
+                                    evs.push(ev);
+                                }
+                            }
+                        }
+                        Some(evs)
+                    }
+                    Err(_) => {
+                        failed.push((
+                            snap.host_display_name("local").to_owned(),
+                            "Insights request failed".to_owned(),
+                        ));
+                        Some(Vec::new())
+                    }
+                }
+            } else {
+                None
+            };
+
+            let mut host_totals: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+            let mut input = ActivityInput {
+                loaded: true,
+                annual_buckets: existing_annual,
+                ..Default::default()
+            };
+
+            if range == RangeWindow::Today {
+                let mut p = serde_json::json!({
+                    "from_ms": plan.period_from,
+                    "to_ms": plan.period_until,
+                });
+                if let Some(pid) = scope_opt {
+                    p["project_id"] = serde_json::json!(pid);
+                }
+                if let Ok(val) =
+                    crate::backend::call_routed_async("insights.activity", p, scope_opt).await
+                    && let Ok(segs) = serde_json::from_value::<Vec<ActivitySegment>>(
+                        val.get("segments")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    )
+                {
+                    let (mut d, mut a) = (0u64, 0u64);
+                    for s in &segs {
+                        match s.kind {
+                            canban_types::ActivityKind::Dwell => {
+                                d = d.saturating_add(s.duration_ms())
+                            }
+                            canban_types::ActivityKind::Agent => {
+                                a = a.saturating_add(s.duration_ms())
+                            }
+                        }
+                    }
+                    host_totals.insert("local".to_owned(), (d, a));
+                    input.period_segments = segs;
+                }
+            } else {
+                let mut p = serde_json::json!({ "boundaries": plan.range_boundaries });
+                if let Some(pid) = scope_opt {
+                    p["project_id"] = serde_json::json!(pid);
+                }
+                if let Ok(val) =
+                    crate::backend::call_routed_async("insights.activity_buckets", p, scope_opt)
+                        .await
+                    && let Ok(buckets) = serde_json::from_value::<Vec<ActivityBucket>>(
+                        val.get("buckets")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    )
+                {
+                    let (mut d, mut a) = (0u64, 0u64);
+                    for b in &buckets {
+                        d = d.saturating_add(b.dwell.total());
+                        a = a.saturating_add(b.agent_ms);
+                    }
+                    host_totals.insert("local".to_owned(), (d, a));
+                    input.range_buckets = buckets;
+                }
+                let mut bp = serde_json::json!({ "boundaries": plan.baseline_boundaries });
+                if let Some(pid) = scope_opt {
+                    bp["project_id"] = serde_json::json!(pid);
+                }
+                if let Ok(val) =
+                    crate::backend::call_routed_async("insights.activity_buckets", bp, scope_opt)
+                        .await
+                    && let Ok(buckets) = serde_json::from_value::<Vec<ActivityBucket>>(
+                        val.get("buckets")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
+                    )
+                {
+                    input.baseline_buckets = buckets;
+                }
+            }
+
+            let token_bounds: Vec<u64> = if range == RangeWindow::Today {
+                vec![plan.period_from, plan.period_until]
+            } else {
+                plan.range_boundaries.clone()
+            };
+            let mut tp = serde_json::json!({ "boundaries": token_bounds });
+            if let Some(pid) = scope_opt {
+                tp["project_id"] = serde_json::json!(pid);
+            }
+            if let Ok(val) =
+                crate::backend::call_routed_async("insights.token_usage", tp, scope_opt).await
+                && let Ok(parsed) = serde_json::from_value::<TokenUsageInput>(val)
+            {
+                input.token_usage = merge_token_usage_inputs(vec![parsed], &token_bounds);
+            }
+
+            let (eff_from, eff_to, eff_prev_from, eff_prev_to) = if range == RangeWindow::Today {
+                (
+                    plan.period_from,
+                    plan.period_until,
+                    plan.prev_from,
+                    plan.prev_until,
+                )
+            } else {
+                (
+                    plan.range_boundaries.first().copied().unwrap_or(0),
+                    plan.range_boundaries.last().copied().unwrap_or(0),
+                    plan.baseline_boundaries.first().copied().unwrap_or(0),
+                    plan.baseline_boundaries.last().copied().unwrap_or(0),
+                )
+            };
+            let mut ep = serde_json::json!({
+                "from_ms": eff_from,
+                "to_ms": eff_to,
+                "prev_from_ms": eff_prev_from,
+                "prev_to_ms": eff_prev_to,
+            });
+            if let Some(pid) = scope_opt {
+                ep["project_id"] = serde_json::json!(pid);
+            }
+            if let Ok(val) =
+                crate::backend::call_routed_async("insights.task_effort", ep, scope_opt).await
+                && let Ok(parsed) = serde_json::from_value::<canban_types::TaskEffortResponse>(val)
+            {
+                input.task_effort = merge_task_effort_responses(vec![parsed]);
+            }
+
+            input.host_totals = host_totals;
+            Ok(((true, 0), fetched_events, input, failed))
+        };
 
         let (flush_ok, flush_recorded) = match &fetched {
             Ok((res, _, _, _)) => *res,
