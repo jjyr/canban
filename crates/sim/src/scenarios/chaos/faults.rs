@@ -1,0 +1,2305 @@
+//! Fault injection, auth session lifecycle, secondary archive project, and cross-host bundle
+//! transfer state and operations for Chaos DST.
+//!
+//! Encapsulates [`FaultState`] with explicit state enums ([`AuthSessionState`] and
+//! [`ArchiveProjectState`]) so invalid boolean/option combinations are unrepresentable.
+
+use super::{
+    ChaosFault, ChaosFeature, ChaosOp, ChaosProfile, ChaosRunner, GH_REPO, RPC_READ_TIMEOUT_MS,
+    SECONDARY_CLIENT, TrackedCard, check_expected_chaos_err, host_is_connected, is_offline_queued,
+    server_key, strip_host_id,
+};
+use crate::{
+    fault_scope::FaultScope,
+    herdr::RunFault,
+    net::StreamFaultConfig,
+    oracle::InvariantOracle,
+    world::{PRIMARY_CLIENT, SIM_PORT, SimWorld, StorageFaultKind},
+};
+use anyhow::{Context, Result, ensure};
+use canban_pty::PtyBackend as _;
+use canban_types::{
+    FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE, FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB,
+    FP_HERDR_AFTER_SEND_BEFORE_DB, FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB,
+    FP_OUTBOX_MID_WRITE_TRUNCATE, FailpointAction, HostConnectionState, HostTransport, SavedHost,
+};
+use serde_json::json;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Explicit lifecycle state of the revocable paired device token on the auth target host.
+/// Eliminates loose `(Option<device_id>, auth_revoked: bool)` combinations.
+#[derive(Clone, Debug)]
+pub(super) enum AuthSessionState {
+    Disabled,
+    Paired { host: String, device_id: String },
+    RevokeAttempted,
+    Revoked { host: String },
+}
+
+impl AuthSessionState {
+    pub(super) fn is_revoked(&self) -> bool {
+        matches!(self, Self::Revoked { .. })
+    }
+
+    pub(super) fn revoked_host(&self) -> Option<&str> {
+        match self {
+            Self::Revoked { host } => Some(host.as_str()),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_host_revoked(&self, host: &str) -> bool {
+        self.revoked_host() == Some(host)
+    }
+}
+
+/// Metadata for the dedicated secondary project exercised by `project.archive` / `project.restore`.
+#[derive(Clone, Debug)]
+pub(super) struct ArchiveProjectInfo {
+    pub(super) host: String,
+    pub(super) qualified_pid: String,
+    pub(super) raw_pid: String,
+    pub(super) raw_card_id: String,
+    pub(super) raw_note_id: Option<String>,
+}
+
+/// Explicit lifecycle state of the secondary archive/restore project.
+/// Eliminates loose `(Option<tuple>, archive_proj_archived: bool)` combinations.
+#[derive(Clone, Debug)]
+pub(super) enum ArchiveProjectState {
+    Disabled,
+    Active(ArchiveProjectInfo),
+    Archived(ArchiveProjectInfo),
+}
+
+/// State for cross-host `project.export` -> `project.import` bundle roundtrips.
+#[derive(Clone, Debug)]
+pub(super) struct BundleTransferState {
+    pub(super) src_host: String,
+    pub(super) dst_host: Option<String>,
+    pub(super) src_pid: Option<String>,
+    pub(super) exported_path: Option<String>,
+    pub(super) imported_hosts: BTreeSet<String>,
+}
+
+/// Cohesive domain owner for chaos fault injection, auth revocation, project archival, and bundles.
+pub(super) struct FaultState {
+    pub(super) partitioned_remotes: BTreeSet<String>,
+    pub(super) offline_herdr_hosts: BTreeSet<String>,
+    pub(super) auth: AuthSessionState,
+    pub(super) archive: ArchiveProjectState,
+    pub(super) bundle: BundleTransferState,
+}
+
+impl FaultState {
+    pub(super) fn setup(
+        world: &mut SimWorld,
+        oracle: &mut InvariantOracle,
+        profile: &ChaosProfile,
+        seed: u64,
+        all_hosts: &[String],
+        remotes: &[String],
+    ) -> Result<Self> {
+        let auth_host = remotes
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "remote-a".to_owned());
+        let auth = if profile.has_fault(ChaosFault::Auth) && !remotes.is_empty() {
+            let device_id = pair_host_on_primary_client(world, &auth_host)?;
+            AuthSessionState::Paired {
+                host: auth_host,
+                device_id,
+            }
+        } else {
+            AuthSessionState::Disabled
+        };
+
+        let archive_host = if remotes.len() >= 2 {
+            "remote-b".to_owned()
+        } else if profile.is_desktop_local() {
+            "local".to_owned()
+        } else {
+            "remote-a".to_owned()
+        };
+        let archive = if profile.has_feature(ChaosFeature::ProjectArchive) {
+            let arch_dir = world.project_dir("chaos-archive-secondary")?;
+            let ap = world.client_call(
+                "project.create",
+                json!({
+                    "host_id": archive_host,
+                    "name": format!("Chaos Secondary {seed}"),
+                    "directory": arch_dir,
+                }),
+                None,
+            )?;
+            let arch_pid = ap["id"].as_str().unwrap().to_owned();
+            let arch_raw_pid = strip_host_id(&arch_pid);
+            let arch_card = world.client_call(
+                "card.create",
+                json!({
+                    "project_id": arch_pid,
+                    "title": format!("Secondary Archive Card {seed}"),
+                    "body": "must survive archive/restore",
+                }),
+                Some(&arch_pid),
+            )?;
+            let arch_cid = arch_card["id"].as_str().unwrap().to_owned();
+            let arch_raw_cid = strip_host_id(&arch_cid);
+            oracle.record_committed_card(
+                server_key(&archive_host),
+                &arch_raw_cid,
+                &arch_raw_pid,
+                arch_card["revision"].as_u64().unwrap_or(1),
+            );
+            let arch_note = world.client_call(
+                "note.save",
+                json!({
+                    "project_id": arch_pid,
+                    "title": "Chaos Archive Note",
+                    "body": format!("seed-{seed}-initial-note"),
+                }),
+                Some(&arch_pid),
+            )?;
+            let arch_raw_nid = arch_note["id"].as_str().map(strip_host_id);
+            if let Some(ref nid) = arch_raw_nid {
+                oracle.record_committed_note(
+                    server_key(&archive_host),
+                    nid,
+                    &arch_raw_pid,
+                    arch_note["revision"].as_u64().unwrap_or(1),
+                );
+            }
+            ArchiveProjectState::Active(ArchiveProjectInfo {
+                host: archive_host,
+                qualified_pid: arch_pid,
+                raw_pid: arch_raw_pid,
+                raw_card_id: arch_raw_cid,
+                raw_note_id: arch_raw_nid,
+            })
+        } else {
+            ArchiveProjectState::Disabled
+        };
+
+        let bundle_src_host = if profile.is_desktop_local() {
+            "local".to_owned()
+        } else {
+            "remote-a".to_owned()
+        };
+        let bundle_dst_host: Option<String> =
+            all_hosts.iter().find(|h| *h != &bundle_src_host).cloned();
+        let mut bundle_src_pid: Option<String> = None;
+        if profile.has_feature(ChaosFeature::BundleOps) && bundle_dst_host.is_some() {
+            let b_dir = world.project_dir("chaos-bundle-src")?;
+            let bp = world.client_call(
+                "project.create",
+                json!({
+                    "host_id": bundle_src_host,
+                    "name": format!("Chaos Bundle Src {seed}"),
+                    "directory": b_dir,
+                }),
+                None,
+            )?;
+            let b_pid = bp["id"].as_str().unwrap().to_owned();
+            let bc = world.client_call(
+                "card.create",
+                json!({
+                    "project_id": b_pid,
+                    "title": format!("Bundle Card {seed}"),
+                    "body": "exported across hosts",
+                }),
+                Some(&b_pid),
+            )?;
+            let b_cid = bc["id"].as_str().unwrap().to_owned();
+            oracle.record_committed_card(
+                server_key(&bundle_src_host),
+                &b_cid,
+                &b_pid,
+                bc["revision"].as_u64().unwrap_or(1),
+            );
+            let _ = world.client_call(
+                "note.save",
+                json!({
+                    "project_id": b_pid,
+                    "title": "Bundle Note",
+                    "body": format!("bundle-note-{seed}"),
+                }),
+                Some(&b_pid),
+            )?;
+            bundle_src_pid = Some(b_pid);
+        }
+
+        Ok(Self {
+            partitioned_remotes: BTreeSet::new(),
+            offline_herdr_hosts: BTreeSet::new(),
+            auth,
+            archive,
+            bundle: BundleTransferState {
+                src_host: bundle_src_host,
+                dst_host: bundle_dst_host,
+                src_pid: bundle_src_pid,
+                exported_path: None,
+                imported_hosts: BTreeSet::new(),
+            },
+        })
+    }
+}
+
+impl ChaosRunner<'_> {
+    pub(super) fn exec_fault_op(&mut self, world: &mut SimWorld, op: &ChaosOp) -> Result<()> {
+        let seed = self.seed;
+        let gh_repo = GH_REPO;
+        match op {
+            ChaosOp::HerdrFault {
+                host_idx,
+                kind,
+                tag,
+            } => {
+                let host = self.core.all_hosts[*host_idx % self.core.all_hosts.len()].clone();
+                let srv_name = server_key(&host).to_owned();
+                let host_pid = self
+                    .core
+                    .host_projects
+                    .iter()
+                    .find(|(h, _)| h == &host)
+                    .map(|(_, p)| p.clone())
+                    .unwrap();
+                if world.server(&srv_name).is_some()
+                    && let Some(herdr) = world.herdr(&srv_name)
+                {
+                    let addrs = herdr.terminal_addresses();
+                    let live_addr = addrs
+                        .iter()
+                        .find(|a| {
+                            herdr
+                                .terminal_record(a)
+                                .is_some_and(|r| r["state"].as_str() == Some("live"))
+                        })
+                        .cloned();
+                    match kind {
+                        0..=3 => {
+                            if let Some(addr) = live_addr
+                                .as_deref()
+                                .or_else(|| addrs.first().map(String::as_str))
+                            {
+                                let st = match kind {
+                                    0 => "working",
+                                    1 => "idle",
+                                    2 => "done",
+                                    _ => "blocked",
+                                };
+                                herdr.set_status(addr, st, Some(u64::from(*tag)));
+                            }
+                        }
+                        4 => {
+                            if let Some(addr) = addrs.first() {
+                                let stale = herdr.seq().saturating_sub(2).max(1);
+                                herdr.inject_stale_event(addr, stale, "error");
+                            }
+                        }
+                        5 => herdr.emit_missed_snapshot(),
+                        6 => herdr.drop_subscribers(),
+                        7 => {
+                            let now_off = !self.faults.offline_herdr_hosts.contains(&host);
+                            if now_off {
+                                self.faults.offline_herdr_hosts.insert(host.clone());
+                                crate::trace::record_fault_armed("herdr.offline");
+                                herdr.set_offline(true);
+                                // Trigger a real Herdr-dependent RPC over `MultiHostClient` so offline error fires.
+                                let r = if world.client_named(PRIMARY_CLIENT).is_some() {
+                                    check_expected_chaos_err(
+                                        "terminal.create(herdr_offline)",
+                                        world.client_call(
+                                            "terminal.create",
+                                            json!({
+                                                "host_id": host,
+                                                "project_id": host_pid,
+                                                "name": format!("Offline Probe {tag}"),
+                                            }),
+                                            Some(&host_pid),
+                                        ),
+                                    )?
+                                } else {
+                                    None
+                                };
+                                world.advance(Duration::from_millis(120))?;
+                                if r.is_none() || herdr.subscriber_count() == 0 {
+                                    crate::trace::record_fault_fired("herdr.offline");
+                                    world.hit("chaos.herdr_offline_toggle");
+                                }
+                            } else {
+                                self.faults.offline_herdr_hosts.remove(&host);
+                                herdr.set_offline(false);
+                                world.hit("chaos.herdr_offline_toggle");
+                            }
+                        }
+                        8 => {
+                            if !self.faults.offline_herdr_hosts.contains(&host)
+                                && herdr.subscriber_count() > 0
+                            {
+                                let prev_core = herdr.core_id();
+                                let new_core = format!("chaos-core-{host}-{seed}-{tag}");
+                                crate::trace::record_fault_armed("herdr.restart_core");
+                                if tag % 3 == 0 {
+                                    herdr.restart_core_silent(&new_core);
+                                    world.advance(Duration::from_millis(250))?;
+                                    if herdr.core_id() != prev_core {
+                                        crate::trace::record_fault_fired("herdr.restart_core");
+                                        world.hit("chaos.herdr_restart_core");
+                                    }
+                                } else {
+                                    herdr.restart_core(&new_core);
+                                    let evicted = herdr.core_id() != prev_core
+                                        && herdr.subscriber_count() == 0;
+                                    world.advance(Duration::from_millis(250))?;
+                                    if evicted {
+                                        crate::trace::record_fault_fired("herdr.restart_core");
+                                        world.hit("chaos.herdr_restart_core");
+                                    }
+                                }
+                            }
+                        }
+                        9 => {
+                            let host_reachable = world.client_named(PRIMARY_CLIENT).is_some()
+                                && (host == "local"
+                                    || (!self.faults.partitioned_remotes.contains(&host)
+                                        && !self.faults.auth.is_host_revoked(&host)
+                                        && host_is_connected(world, PRIMARY_CLIENT, &host)));
+                            if !self.faults.offline_herdr_hosts.contains(&host) && host_reachable {
+                                let fault = match tag % 3 {
+                                    0 => RunFault::FailBeforeCreate(
+                                        "simulated herdr run failure".into(),
+                                    ),
+                                    1 => RunFault::OrphanAfterCreate(
+                                        "simulated herdr orphan timeout".into(),
+                                    ),
+                                    _ => RunFault::FirstMessageUnsent,
+                                };
+                                let terms_before = herdr.terminal_addresses().len();
+                                crate::trace::record_fault_armed("herdr.run_fault");
+                                herdr.inject_next_run_fault(fault.clone());
+                                // Immediately launch a shell terminal over `MultiHostClient` so
+                                // `terminal.run` executes and consumes the armed RunFault!
+                                let res = check_expected_chaos_err(
+                                    "terminal.create(run_fault)",
+                                    world.client_call(
+                                        "terminal.create",
+                                        json!({
+                                            "host_id": host,
+                                            "project_id": host_pid,
+                                            "name": format!("RunFault Probe {tag}"),
+                                        }),
+                                        Some(&host_pid),
+                                    ),
+                                )?;
+                                world.advance(Duration::from_millis(200))?;
+                                let terms_after = herdr.terminal_addresses().len();
+                                let fired = match fault {
+                                    RunFault::FailBeforeCreate(_) => {
+                                        res.is_none() || terms_after == terms_before
+                                    }
+                                    RunFault::OrphanAfterCreate(_)
+                                    | RunFault::FirstMessageUnsent => {
+                                        res.is_none() || terms_after > terms_before
+                                    }
+                                };
+                                if fired {
+                                    crate::trace::record_fault_fired("herdr.run_fault");
+                                    world.hit("chaos.herdr_run_fault");
+                                }
+                                herdr.clear_injected_faults();
+                            }
+                        }
+                        10 => {
+                            if !self.faults.offline_herdr_hosts.contains(&host)
+                                && herdr.subscriber_count() > 0
+                                && let Some(addr) = live_addr.as_deref()
+                            {
+                                crate::trace::record_fault_armed("herdr.event_drop");
+                                herdr.drop_next_events(1);
+                                // Emit a real event immediately so the drop fires now!
+                                herdr.set_status(addr, "working", Some(u64::from(*tag)));
+                                crate::trace::record_fault_fired("herdr.event_drop");
+                                world.hit("chaos.herdr_drop_events");
+                            }
+                        }
+                        11 => {
+                            if !self.faults.offline_herdr_hosts.contains(&host)
+                                && herdr.subscriber_count() > 0
+                                && let Some(addr) = live_addr.as_deref()
+                            {
+                                crate::trace::record_fault_armed("herdr.event_dup");
+                                herdr.duplicate_next_events(1);
+                                // Emit a real event immediately so duplication fires now!
+                                herdr.set_status(addr, "idle", Some(u64::from(*tag)));
+                                crate::trace::record_fault_fired("herdr.event_dup");
+                                world.hit("chaos.herdr_dup_events");
+                            }
+                        }
+                        12 => {
+                            if !self.faults.offline_herdr_hosts.contains(&host)
+                                && herdr.subscriber_count() > 0
+                                && let Some(addr) = live_addr.as_deref()
+                            {
+                                crate::trace::record_fault_armed("herdr.event_reorder");
+                                herdr.buffer_next_events_for_reorder(2);
+                                herdr.set_status(addr, "working", Some(u64::from(*tag)));
+                                herdr.set_status(addr, "idle", Some(u64::from(*tag) + 1));
+                                herdr.flush_reordered_events();
+                                crate::trace::record_fault_fired("herdr.event_reorder");
+                                world.hit("chaos.herdr_reorder_events");
+                            }
+                        }
+                        13 => {
+                            if !self.faults.offline_herdr_hosts.contains(&host)
+                                && herdr.subscriber_count() > 0
+                                && let Some(addr) = live_addr.as_deref()
+                            {
+                                let drops_before = herdr.overflow_drop_count();
+                                crate::trace::record_fault_armed("herdr.sub_overflow");
+                                herdr.simulate_subscriber_overflow(addr);
+                                if herdr.overflow_drop_count() > drops_before {
+                                    crate::trace::record_fault_fired("herdr.sub_overflow");
+                                    world.hit("chaos.herdr_sub_overflow");
+                                }
+                            }
+                        }
+                        14 => {
+                            // Only arm `hang_kill` when we have an owned shell terminal on
+                            // this host whose live Herdr address we immediately invoke
+                            // `terminal.end` on so `terminal.kill` genuinely fires!
+                            let host_reachable = world.client_named(PRIMARY_CLIENT).is_some()
+                                && (host == "local"
+                                    || (!self.faults.partitioned_remotes.contains(&host)
+                                        && !self.faults.auth.is_host_revoked(&host)
+                                        && host_is_connected(world, PRIMARY_CLIENT, &host)));
+                            if !self.faults.offline_herdr_hosts.contains(&host)
+                                && host_reachable
+                                && let Some(pos) = self
+                                    .core
+                                    .shell_terms
+                                    .iter()
+                                    .position(|(h, _, _)| h == &host)
+                            {
+                                let (_, pid, q_tid) = self.core.shell_terms[pos].clone();
+                                let raw_tid = strip_host_id(&q_tid);
+                                let target_addr = world
+                                    .server(&srv_name)
+                                    .and_then(|s| s.snapshot().ok())
+                                    .and_then(|snap| {
+                                        snap.terminals
+                                            .into_iter()
+                                            .find(|t| t.id == raw_tid)
+                                            .and_then(|t| t.runtime)
+                                            .and_then(|r| r.terminal)
+                                    });
+                                if let Some(addr) = target_addr {
+                                    let kills_before = herdr.killed_terminals().len();
+                                    crate::trace::record_fault_armed("herdr.hang_kill");
+                                    herdr.set_hang_kill(&addr, true);
+                                    let _ = check_expected_chaos_err(
+                                        "terminal.end(hang_kill)",
+                                        world.client_call(
+                                            "terminal.end",
+                                            json!({
+                                                "host_id": host,
+                                                "terminal_id": q_tid,
+                                            }),
+                                            Some(&pid),
+                                        ),
+                                    )?;
+                                    world.advance(Duration::from_millis(120))?;
+                                    herdr.set_hang_kill(&addr, false);
+                                    if herdr.killed_terminals().len() > kills_before {
+                                        crate::trace::record_fault_fired("herdr.hang_kill");
+                                        world.hit("chaos.herdr_hang_kill");
+                                        self.core.shell_terms.remove(pos);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            if !self.faults.offline_herdr_hosts.contains(&host)
+                                && let Some(addr) = live_addr.as_deref()
+                                && herdr
+                                    .terminal_record(addr)
+                                    .is_some_and(|r| !r["pid"].is_null())
+                            {
+                                herdr.clear_injected_faults();
+                                crate::trace::record_fault_armed("herdr.lose_terminal");
+                                herdr.lose_terminal(addr, "simulated_pty_lost");
+                                world.advance(Duration::from_millis(200))?;
+                                if herdr.terminal_record(addr).is_none_or(|r| {
+                                    r["state"].as_str() != Some("live")
+                                        || r["pid"].is_null()
+                                        || r["reason"].as_str() == Some("simulated_pty_lost")
+                                }) {
+                                    crate::trace::record_fault_fired("herdr.lose_terminal");
+                                    world.hit("chaos.herdr_lose_terminal");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ChaosOp::NetworkFault {
+                remote_idx,
+                kind,
+                second_client,
+            } => {
+                if !self.core.remotes.is_empty() {
+                    let target = &self.core.remotes[*remote_idx % self.core.remotes.len()];
+                    let client_name =
+                        if *second_client && self.profile.has_feature(ChaosFeature::MultiClient) {
+                            SECONDARY_CLIENT
+                        } else {
+                            PRIMARY_CLIENT
+                        };
+                    match kind {
+                        0 => {
+                            world.partition(client_name, target);
+                            if client_name == PRIMARY_CLIENT {
+                                self.faults.partitioned_remotes.insert(target.clone());
+                            }
+                            world.hit("chaos.net_partition");
+                        }
+                        1 => {
+                            world.partition_oneway(target, client_name);
+                            if client_name == PRIMARY_CLIENT {
+                                self.faults.partitioned_remotes.insert(target.clone());
+                            }
+                            world.hit("chaos.net_oneway");
+                        }
+                        2 => {
+                            world.repair(client_name, target);
+                            if client_name == PRIMARY_CLIENT {
+                                self.faults.partitioned_remotes.remove(target);
+                            }
+                        }
+                        3 => {
+                            world.hold(client_name, target);
+                            world.advance(Duration::from_millis(60))?;
+                            world.release(client_name, target);
+                            if client_name == PRIMARY_CLIENT {
+                                // Turmoil's `hold` + `release` resets both link directions to
+                                // `State::Healthy`, clearing any prior partition.
+                                self.faults.partitioned_remotes.remove(target);
+                            }
+                        }
+                        _ => {
+                            world.set_link_fail_rate(client_name, target, 0.05);
+                            world.advance(Duration::from_millis(80))?;
+                            world.set_link_fail_rate(
+                                client_name,
+                                target,
+                                self.profile.base_fail_rate,
+                            );
+                        }
+                    }
+                }
+            }
+            ChaosOp::CrashAndBounceServer { host_idx } => {
+                let target = &self.core.all_hosts[*host_idx % self.core.all_hosts.len()];
+                let srv_name = server_key(target);
+                if world.server(srv_name).is_some() {
+                    world.crash_server(srv_name)?;
+                    world.advance(Duration::from_millis(120))?;
+                    world.bounce_server(srv_name)?;
+                    world.hit("chaos.server_crash_bounce");
+                    if target == "local" {
+                        world.hit("chaos.local_server_bounce");
+                    }
+                }
+            }
+            ChaosOp::RemoteHostReboot {
+                host_idx,
+                downtime_ms,
+                drop_acp_sessions,
+            } => {
+                let target = if !self.profile.remote_hosts.is_empty() {
+                    &self.profile.remote_hosts[*host_idx % self.profile.remote_hosts.len()]
+                } else {
+                    &self.core.all_hosts[*host_idx % self.core.all_hosts.len()]
+                };
+                let srv_name = server_key(target);
+                if world.server(srv_name).is_some() {
+                    world.reboot_host(
+                        srv_name,
+                        crate::world::RebootHostOptions {
+                            downtime_ms: *downtime_ms,
+                            reset_herdr: true,
+                            acp_disk_sessions: if *drop_acp_sessions {
+                                crate::world::AcpDiskSessionSurvival::DropSessions
+                            } else {
+                                crate::world::AcpDiskSessionSurvival::Preserve
+                            },
+                            tear_swarm_sidecar: *drop_acp_sessions,
+                        },
+                    )?;
+                    world.hit("chaos.remote_host_reboot");
+                    if *drop_acp_sessions {
+                        world.hit("chaos.remote_host_reboot_drop_acp");
+                    }
+                }
+            }
+            ChaosOp::BounceClient { second_client } => {
+                if *second_client && self.profile.has_feature(ChaosFeature::MultiClient) {
+                    world.crash_client_named(SECONDARY_CLIENT)?;
+                    self.oracle.reset_ui_shadow_client(SECONDARY_CLIENT);
+                    world.advance(Duration::from_millis(120))?;
+                    world.bounce_client_named(SECONDARY_CLIENT)?;
+                } else {
+                    world.crash_client()?;
+                    self.oracle.reset_ui_shadow_client(PRIMARY_CLIENT);
+                    world.advance(Duration::from_millis(120))?;
+                    world.bounce_client()?;
+                    if let Some(revoked_host) = self.faults.auth.revoked_host() {
+                        self.oracle
+                            .clear_auth_failed_baseline(PRIMARY_CLIENT, revoked_host);
+                    }
+                }
+                world.hit("chaos.client_bounce");
+            }
+            ChaosOp::AdvanceTime { secs } => {
+                if *secs >= 60 {
+                    let mut remaining = *secs;
+                    while remaining > 0 {
+                        let chunk = remaining.min(15);
+                        world.advance(Duration::from_secs(chunk))?;
+                        remaining -= chunk;
+                    }
+                    world.hit("chaos.reclaim_time_jump");
+                } else {
+                    world.advance(Duration::from_secs(*secs))?;
+                }
+            }
+            ChaosOp::ClockFault {
+                host_idx,
+                kind,
+                delta_ms,
+                drift_ppm,
+            } => {
+                let host = &self.core.all_hosts[*host_idx % self.core.all_hosts.len()];
+                let srv_name = server_key(host);
+                if let Some(handle) = world.servers.get(srv_name) {
+                    if *kind == 0 {
+                        handle.clock.jump_ms(*delta_ms);
+                        world.hit("chaos.clock_jump");
+                    } else {
+                        handle.clock.set_drift_ppm(*drift_ppm);
+                        world.hit("chaos.clock_drift");
+                    }
+                }
+            }
+            ChaosOp::StreamFault {
+                remote_idx,
+                kind,
+                byte_limit,
+                mutate,
+                card_pick,
+                tag,
+            } => {
+                if self.profile.has_fault(ChaosFault::Stream) && !self.core.remotes.is_empty() {
+                    let start = *remote_idx % self.core.remotes.len();
+                    let live_target = (0..self.core.remotes.len()).find_map(|offset| {
+                        let cand = &self.core.remotes[(start + offset) % self.core.remotes.len()];
+                        let ok = !self.faults.partitioned_remotes.contains(cand)
+                            && !self.faults.auth.is_host_revoked(cand)
+                            && world.server(cand).is_some()
+                            && host_is_connected(world, PRIMARY_CLIENT, cand);
+                        ok.then(|| cand.clone())
+                    });
+                    let target = live_target
+                        .clone()
+                        .unwrap_or_else(|| self.core.remotes[start].clone());
+                    let target_pid = self
+                        .core
+                        .host_projects
+                        .iter()
+                        .find(|(h, _)| h == &target)
+                        .map(|(_, p)| p.clone())
+                        .unwrap();
+                    let blocked_cards_on_target: BTreeSet<String> = world
+                        .client_sync_items()
+                        .into_iter()
+                        .filter(|item| item.host_id == target)
+                        .map(|item| strip_host_id(&item.card_id))
+                        .collect();
+                    let unblocked_cards: Vec<_> = self
+                        .core
+                        .cards
+                        .iter()
+                        .filter(|c| {
+                            c.shared
+                                && c.host == target
+                                && !self.core.archived_cards.contains(&c.cid)
+                                && !blocked_cards_on_target.contains(&strip_host_id(&c.cid))
+                        })
+                        .collect();
+                    let target_card = (!unblocked_cards.is_empty()).then(|| {
+                        unblocked_cards[*card_pick % unblocked_cards.len()]
+                            .cid
+                            .clone()
+                    });
+                    // Strictly gate stream faults & coverage hits on a live connected stream!
+                    let can_drive_live = live_target.is_some();
+
+                    let spawn_probe = |w: &mut SimWorld| -> Result<crate::world::ClientCallHandle> {
+                        if *mutate && let Some(ref cid) = target_card {
+                            w.client_spawn(
+                                "comment.add",
+                                json!({
+                                    "card_id": cid,
+                                    "body": format!("stream-fault-comment-{tag}"),
+                                }),
+                                Some(&target_pid),
+                            )
+                        } else {
+                            w.client_spawn(
+                                "card.list",
+                                json!({ "project_id": target_pid, "limit": 5 }),
+                                Some(&target_pid),
+                            )
+                        }
+                    };
+
+                    if can_drive_live {
+                        match kind % 7 {
+                            0 | 6 => {
+                                // 1-byte framing chunking across live yamux + JSON-RPC frames.
+                                crate::trace::record_fault_armed("net.stream_chunk");
+                                let before =
+                                    crate::trace::coverage_hit_count("net.fault.read_chunk");
+                                world.stream_fault_policy().set_for_host(
+                                    target.clone(),
+                                    StreamFaultConfig {
+                                        max_read_chunk: Some(1),
+                                        ..StreamFaultConfig::default()
+                                    },
+                                );
+                                let h = spawn_probe(world)?;
+                                check_expected_chaos_err(
+                                    "stream_fault.chunk",
+                                    world.await_call(h, 60_000),
+                                )?;
+                                world.stream_fault_policy().clear_for_host(&target);
+                                if crate::trace::coverage_hit_count("net.fault.read_chunk") > before
+                                {
+                                    crate::trace::record_fault_fired("net.stream_chunk");
+                                    world.hit("chaos.faulty_stream_chunk");
+                                }
+                            }
+                            1 => {
+                                // Mid-stream TCP RST during write.
+                                crate::trace::record_fault_armed("net.stream_write_rst");
+                                let before =
+                                    crate::trace::coverage_hit_count("net.fault.write_rst");
+                                world.stream_fault_policy().set_for_host(
+                                    target.clone(),
+                                    StreamFaultConfig {
+                                        rst_after_write_bytes: Some(*byte_limit),
+                                        ..StreamFaultConfig::default()
+                                    },
+                                );
+                                let h = spawn_probe(world)?;
+                                check_expected_chaos_err(
+                                    "stream_fault.write_rst",
+                                    world.await_call(h, 15_000),
+                                )?;
+                                world.stream_fault_policy().clear_for_host(&target);
+                                if crate::trace::coverage_hit_count("net.fault.write_rst") > before
+                                {
+                                    crate::trace::record_fault_fired("net.stream_write_rst");
+                                    world.hit("chaos.faulty_stream_rst");
+                                    world.hit("chaos.faulty_stream_rst_or_eof");
+                                }
+                            }
+                            2 => {
+                                // Mid-stream TCP RST during read.
+                                crate::trace::record_fault_armed("net.stream_read_rst");
+                                let before = crate::trace::coverage_hit_count("net.fault.read_rst");
+                                world.stream_fault_policy().set_for_host(
+                                    target.clone(),
+                                    StreamFaultConfig {
+                                        rst_after_read_bytes: Some(*byte_limit),
+                                        ..StreamFaultConfig::default()
+                                    },
+                                );
+                                let h = spawn_probe(world)?;
+                                check_expected_chaos_err(
+                                    "stream_fault.read_rst",
+                                    world.await_call(h, 15_000),
+                                )?;
+                                world.stream_fault_policy().clear_for_host(&target);
+                                if crate::trace::coverage_hit_count("net.fault.read_rst") > before {
+                                    crate::trace::record_fault_fired("net.stream_read_rst");
+                                    world.hit("chaos.faulty_stream_rst");
+                                    world.hit("chaos.faulty_stream_rst_or_eof");
+                                }
+                            }
+                            3 => {
+                                // Mid-stream clean 0-byte EOF truncation.
+                                crate::trace::record_fault_armed("net.stream_read_eof");
+                                let before = crate::trace::coverage_hit_count("net.fault.read_eof");
+                                world.stream_fault_policy().set_for_host(
+                                    target.clone(),
+                                    StreamFaultConfig {
+                                        eof_after_read_bytes: Some(*byte_limit),
+                                        ..StreamFaultConfig::default()
+                                    },
+                                );
+                                let h = spawn_probe(world)?;
+                                check_expected_chaos_err(
+                                    "stream_fault.read_eof",
+                                    world.await_call(h, 15_000),
+                                )?;
+                                world.stream_fault_policy().clear_for_host(&target);
+                                if crate::trace::coverage_hit_count("net.fault.read_eof") > before {
+                                    crate::trace::record_fault_fired("net.stream_read_eof");
+                                    world.hit("chaos.faulty_stream_eof");
+                                    world.hit("chaos.faulty_stream_rst_or_eof");
+                                }
+                            }
+                            4 => {
+                                // Transient half-open read blackhole stall -> clear to resume.
+                                crate::trace::record_fault_armed("net.stream_stall_reads");
+                                let before =
+                                    crate::trace::coverage_hit_count("net.fault.read_blackhole");
+                                world.stream_fault_policy().set_for_host(
+                                    target.clone(),
+                                    StreamFaultConfig {
+                                        stall_reads: true,
+                                        ..StreamFaultConfig::default()
+                                    },
+                                );
+                                let h = spawn_probe(world)?;
+                                // Wait until the probe's inbound read actually hits the
+                                // blackhole (covering variable RTT or packet-loss retransmits),
+                                // then hold the stall for 240ms before clearing to resume.
+                                let _ = world.wait_until(5_000, |_| {
+                                    Ok(crate::trace::coverage_hit_count("net.fault.read_blackhole")
+                                        > before)
+                                });
+                                world.advance(Duration::from_millis(240))?;
+                                world.stream_fault_policy().clear_for_host(&target);
+                                check_expected_chaos_err(
+                                    "stream_fault.stall_reads",
+                                    world.await_call(h, 60_000),
+                                )?;
+                                if crate::trace::coverage_hit_count("net.fault.read_blackhole")
+                                    > before
+                                {
+                                    crate::trace::record_fault_fired("net.stream_stall_reads");
+                                    world.hit("chaos.faulty_stream_stall");
+                                }
+                            }
+                            5 => {
+                                // Transient half-open write blackhole stall -> clear to resume.
+                                crate::trace::record_fault_armed("net.stream_stall_writes");
+                                let before =
+                                    crate::trace::coverage_hit_count("net.fault.write_blackhole");
+                                world.stream_fault_policy().set_for_host(
+                                    target.clone(),
+                                    StreamFaultConfig {
+                                        stall_writes: true,
+                                        ..StreamFaultConfig::default()
+                                    },
+                                );
+                                let h = spawn_probe(world)?;
+                                let _ = world.wait_until(5_000, |_| {
+                                    Ok(crate::trace::coverage_hit_count(
+                                        "net.fault.write_blackhole",
+                                    ) > before)
+                                });
+                                world.advance(Duration::from_millis(240))?;
+                                world.stream_fault_policy().clear_for_host(&target);
+                                check_expected_chaos_err(
+                                    "stream_fault.stall_writes",
+                                    world.await_call(h, 60_000),
+                                )?;
+                                if crate::trace::coverage_hit_count("net.fault.write_blackhole")
+                                    > before
+                                {
+                                    crate::trace::record_fault_fired("net.stream_stall_writes");
+                                    world.hit("chaos.faulty_stream_stall");
+                                }
+                            }
+                            _ => unreachable!(),
+                        }
+                    } else if kind % 7 == 6 {
+                        world.stream_fault_policy().clear_for_host(&target);
+                    }
+                }
+            }
+
+            ChaosOp::StorageFault {
+                host_idx,
+                is_io_error,
+                mutate_kind,
+                card_pick,
+                tag,
+            } => {
+                if self.profile.has_fault(ChaosFault::Storage)
+                    && world.client_named(PRIMARY_CLIENT).is_some()
+                {
+                    // Select a live host currently reachable over `MultiHostClient` so the
+                    // user write RPC routes through real Noise_XX+zstd+yamux / framed local
+                    // transport with zero `server_call` bypasses.
+                    let picked = (0..self.core.host_projects.len()).find_map(|offset| {
+                        let (h, p) = &self.core.host_projects
+                            [(*host_idx + offset) % self.core.host_projects.len()];
+                        let sn = server_key(h);
+                        let reachable = world.server(sn).is_some()
+                            && (h == "local"
+                                || (!self.faults.partitioned_remotes.contains(h)
+                                    && !self.faults.auth.is_host_revoked(h)
+                                    && host_is_connected(world, PRIMARY_CLIENT, h)));
+                        reachable.then(|| (h.clone(), p.clone()))
+                    });
+                    if let Some((host, pid)) = picked
+                        && let srv_name = server_key(&host).to_owned()
+                        && let Some(faults) = world.storage_faults(&srv_name).map(Arc::clone)
+                    {
+                        let fault_kind = if *is_io_error {
+                            StorageFaultKind::IoError
+                        } else {
+                            StorageFaultKind::Busy
+                        };
+                        let fault_name = if *is_io_error {
+                            "storage.io_error"
+                        } else {
+                            "storage.busy"
+                        };
+                        let req_key = format!("chaos-sf-{seed}-{tag}");
+
+                        // Pick a concrete write RPC (card.create, comment.add, or draft.save)
+                        // that executes immediately via `MultiHostClient` while the storage fault is armed!
+                        let host_card = self
+                            .core
+                            .cards
+                            .iter()
+                            .filter(|c| {
+                                c.shared
+                                    && c.host == host
+                                    && !self.core.archived_cards.contains(&c.cid)
+                            })
+                            .nth(
+                                *card_pick
+                                    % self
+                                        .core
+                                        .cards
+                                        .iter()
+                                        .filter(|c| {
+                                            c.shared
+                                                && c.host == host
+                                                && !self.core.archived_cards.contains(&c.cid)
+                                        })
+                                        .count()
+                                        .max(1),
+                            )
+                            .map(|c| c.cid.clone());
+
+                        let before_triggers = faults.triggered_count();
+                        faults.inject_next(fault_kind);
+                        crate::trace::record_fault_armed(fault_name);
+
+                        let sf_card_title = format!("SF Card #{tag}");
+                        let (method, client_params, comment_meta) = match mutate_kind % 3 {
+                            1 if host_card.is_some() => {
+                                let q_cid = host_card.unwrap();
+                                let raw_cid = strip_host_id(&q_cid);
+                                let body = format!("sf-comment-{seed}-{tag}");
+                                (
+                                    "comment.add",
+                                    canban_ui::with_ui_projection(
+                                        "comment.add",
+                                        json!({
+                                            "card_id": q_cid,
+                                            "body": body,
+                                            "request_key": req_key,
+                                        }),
+                                    ),
+                                    Some((raw_cid, body)),
+                                )
+                            }
+                            2 => {
+                                let draft_id = format!("new-card:chaos-sf-{seed}-{tag}");
+                                let data = json!({ "body": format!("sf-draft-{tag}") });
+                                (
+                                    "draft.save",
+                                    json!({
+                                        "host_id": host,
+                                        "id": draft_id,
+                                        "revision": 0,
+                                        "data": data,
+                                    }),
+                                    None,
+                                )
+                            }
+                            _ => (
+                                "card.create",
+                                canban_ui::with_ui_projection(
+                                    "card.create",
+                                    json!({
+                                        "project_id": pid,
+                                        "title": sf_card_title,
+                                        "body": format!("sf-rollback-{seed}-{tag}"),
+                                        "request_key": req_key,
+                                    }),
+                                ),
+                                None,
+                            ),
+                        };
+
+                        let first_res = check_expected_chaos_err(
+                            "storage_fault.write",
+                            world.client_call(method, client_params.clone(), Some(&pid)),
+                        )?;
+                        faults.clear();
+
+                        let fired = faults.triggered_count() > before_triggers;
+                        if fired {
+                            crate::trace::record_fault_fired(fault_name);
+                            world.hit(if *is_io_error {
+                                "chaos.storage_fault_io_error"
+                            } else {
+                                "chaos.storage_fault_busy"
+                            });
+                            // Idempotent retry after clean SQLite rollback!
+                            if method == "card.create" {
+                                self.oracle.record_request_key_attempt_with_marker(
+                                    &srv_name,
+                                    &req_key,
+                                    "card.create",
+                                    first_res.as_ref().is_some_and(|v| !is_offline_queued(v)),
+                                    sf_card_title.clone(),
+                                );
+                            } else if method == "comment.add"
+                                && let Some((_, ref body)) = comment_meta
+                            {
+                                self.oracle.record_request_key_attempt_with_marker(
+                                    &srv_name,
+                                    &req_key,
+                                    "comment.add",
+                                    first_res.as_ref().is_some_and(|v| !is_offline_queued(v)),
+                                    body.clone(),
+                                );
+                            }
+                            if first_res.is_none() {
+                                let retry_res = check_expected_chaos_err(
+                                    "storage_fault.retry",
+                                    world.client_call(method, client_params, Some(&pid)),
+                                )?;
+                                if let Some(val) = retry_res {
+                                    let acked = !is_offline_queued(&val);
+                                    if method == "card.create"
+                                        && let Some(cid) = val["id"].as_str()
+                                    {
+                                        if acked {
+                                            self.oracle.observe_write_receipt(
+                                                PRIMARY_CLIENT,
+                                                &host,
+                                                &val,
+                                            )?;
+                                            self.oracle.record_ui_write_receipt(
+                                                PRIMARY_CLIENT,
+                                                "card.create",
+                                                &host,
+                                                &val,
+                                            );
+                                        }
+                                        self.oracle.record_request_key_attempt_with_marker(
+                                            &srv_name,
+                                            &req_key,
+                                            "card.create",
+                                            acked,
+                                            sf_card_title.clone(),
+                                        );
+                                        let raw_cid = strip_host_id(cid);
+                                        if let Some(srv_card) = world
+                                            .server(&srv_name)
+                                            .and_then(|s| s.snapshot().ok())
+                                            .and_then(|snap| {
+                                                snap.cards.into_iter().find(|c| c.id == raw_cid)
+                                            })
+                                        {
+                                            self.oracle.record_committed_card(
+                                                &srv_name,
+                                                &srv_card.id,
+                                                &srv_card.project_id,
+                                                srv_card.revision,
+                                            );
+                                            let q_cid = if host == "local" {
+                                                srv_card.id
+                                            } else {
+                                                canban_types::qualify_host_id(&host, &srv_card.id)
+                                            };
+                                            self.core.cards.push(TrackedCard {
+                                                host: host.clone(),
+                                                pid: pid.clone(),
+                                                cid: q_cid,
+                                                creator: PRIMARY_CLIENT,
+                                                shared: true,
+                                            });
+                                        }
+                                    } else if method == "comment.add"
+                                        && let Some((raw_cid, body)) = comment_meta
+                                    {
+                                        if acked {
+                                            self.oracle.record_ui_write_receipt(
+                                                PRIMARY_CLIENT,
+                                                "comment.add",
+                                                &host,
+                                                &val,
+                                            );
+                                        }
+                                        self.oracle.record_request_key_attempt_with_marker(
+                                            &srv_name,
+                                            &req_key,
+                                            "comment.add",
+                                            acked,
+                                            body.clone(),
+                                        );
+                                        if world
+                                            .server(&srv_name)
+                                            .and_then(|s| s.events().ok())
+                                            .is_some_and(|evs| {
+                                                evs.iter().any(|e| {
+                                                    e.card_id == raw_cid
+                                                        && e.kind == "comment.created"
+                                                        && (e.data["body"].as_str()
+                                                            == Some(body.as_str())
+                                                            || e.message == body)
+                                                })
+                                            })
+                                        {
+                                            self.oracle.record_committed_comment(
+                                                &srv_name, &raw_cid, body,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ChaosOp::HalfOpenBlackhole {
+                remote_idx,
+                duration_ms,
+                mutate,
+                card_pick,
+                tag,
+            } => {
+                if self.profile.has_fault(ChaosFault::HalfOpenBlackhole)
+                    && !self.core.remotes.is_empty()
+                {
+                    let start = *remote_idx % self.core.remotes.len();
+                    let live_target = (0..self.core.remotes.len()).find_map(|offset| {
+                        let cand = &self.core.remotes[(start + offset) % self.core.remotes.len()];
+                        let ok = !self.faults.partitioned_remotes.contains(cand)
+                            && !self.faults.auth.is_host_revoked(cand)
+                            && world.server(cand).is_some()
+                            && host_is_connected(world, PRIMARY_CLIENT, cand);
+                        ok.then(|| cand.clone())
+                    });
+                    if let Some(target) = live_target {
+                        let target_pid = self
+                            .core
+                            .host_projects
+                            .iter()
+                            .find(|(h, _)| h == &target)
+                            .map(|(_, p)| p.clone())
+                            .unwrap();
+                        let target_card = self
+                            .core
+                            .cards
+                            .iter()
+                            .filter(|c| {
+                                c.shared
+                                    && c.host == target
+                                    && !self.core.archived_cards.contains(&c.cid)
+                            })
+                            .nth(
+                                *card_pick
+                                    % self
+                                        .core
+                                        .cards
+                                        .iter()
+                                        .filter(|c| {
+                                            c.shared
+                                                && c.host == target
+                                                && !self.core.archived_cards.contains(&c.cid)
+                                        })
+                                        .count()
+                                        .max(1),
+                            )
+                            .map(|c| c.cid.clone());
+
+                        crate::trace::record_fault_armed("net.half_open_blackhole");
+                        world
+                            .stream_fault_policy()
+                            .arm_half_open_blackhole(&target, Some(*duration_ms));
+
+                        let client = world.client_named(PRIMARY_CLIENT).unwrap();
+                        let before_timeout = client.heartbeat_timeouts(&target);
+                        let blackhole_hits = || {
+                            crate::trace::coverage_hit_count("net.fault.read_blackhole")
+                                + crate::trace::coverage_hit_count("net.fault.write_blackhole")
+                        };
+                        let before_blackhole = blackhole_hits();
+
+                        // Leave the subscription in charge of detecting this fault. A routed
+                        // RPC has its own deadline and can disconnect the transport earlier.
+                        let start_ms = world.elapsed_ms();
+                        while world.elapsed_ms() - start_ms < 48_000
+                            && client.heartbeat_timeouts(&target) == before_timeout
+                        {
+                            world.advance(Duration::from_millis(500))?;
+                        }
+                        let saw_keepalive_timeout =
+                            client.heartbeat_timeouts(&target) > before_timeout;
+                        let blackhole_fired = blackhole_hits() > before_blackhole;
+                        world.stream_fault_policy().heal_host(&target);
+                        let h = if *mutate && let Some(ref cid) = target_card {
+                            world.client_spawn(
+                                "comment.add",
+                                json!({
+                                    "card_id": cid,
+                                    "body": format!("blackhole-comment-{tag}"),
+                                }),
+                                Some(&target_pid),
+                            )?
+                        } else {
+                            world.client_spawn(
+                                "card.list",
+                                json!({ "project_id": target_pid, "limit": 5 }),
+                                Some(&target_pid),
+                            )?
+                        };
+
+                        // Other active faults can still affect this host. The end-of-run
+                        // natural gate checks recovery once all faults have been repaired.
+                        check_expected_chaos_err(
+                            "half_open_blackhole.probe",
+                            world.await_call(h, 60_000),
+                        )?;
+                        if blackhole_fired {
+                            crate::trace::record_fault_fired("net.half_open_blackhole");
+                            world.hit("chaos.half_open_blackhole");
+                            world.hit("chaos.faulty_stream_stall");
+                        }
+                        if saw_keepalive_timeout {
+                            world.hit("chaos.keepalive_timeout_fired");
+                        }
+                    }
+                }
+            }
+
+            ChaosOp::ProjectBundleOp { kind, tag } => {
+                if self.profile.has_feature(ChaosFeature::BundleOps)
+                    && let Some(ref b_pid) = self.faults.bundle.src_pid
+                    && let Some(ref dst_host) = self.faults.bundle.dst_host
+                {
+                    match kind % 3 {
+                        0 => {
+                            // `project.export` + verify bundle exists & zero leaked secrets.
+                            let path = world.temp_file_path(&format!(
+                                "chaos-bundle-{seed}-{tag}.canban.tar.zst"
+                            ))?;
+                            let path_str = path.to_string_lossy().into_owned();
+                            if let Some(exp) = check_expected_chaos_err(
+                                "project.export",
+                                world.client_call(
+                                    "project.export",
+                                    json!({
+                                        "project_id": b_pid,
+                                        "output": path_str,
+                                        "include_archived": true,
+                                        "overwrite": true,
+                                    }),
+                                    Some(b_pid),
+                                ),
+                            )? && exp["exported"].as_bool() == Some(true)
+                                && path.exists()
+                            {
+                                let raw_bytes = std::fs::read(&path)?;
+                                for secret in self.oracle.tracked_secrets() {
+                                    ensure!(
+                                        !raw_bytes
+                                            .windows(secret.len())
+                                            .any(|w| w == secret.as_bytes()),
+                                        "SECURITY VIOLATION: tracked secret leaked into exported chaos bundle!"
+                                    );
+                                }
+                                self.faults.bundle.exported_path = Some(path_str);
+                                world.hit("chaos.bundle_export");
+                            }
+                        }
+                        1 => {
+                            // `project.import` onto distinct destination host (with `pause_github: true`).
+                            if let Some(ref b_path) = self.faults.bundle.exported_path
+                                && !self.faults.bundle.imported_hosts.contains(dst_host)
+                            {
+                                let imp_dir =
+                                    world.project_dir(&format!("chaos-bundle-imp-{tag}"))?;
+                                if let Some(imp) = check_expected_chaos_err(
+                                    "project.import",
+                                    world.client_call(
+                                        "project.import",
+                                        json!({
+                                            "host_id": dst_host,
+                                            "file": b_path,
+                                            "directory": imp_dir,
+                                            "name": format!("Chaos Imported {seed}-{tag}"),
+                                            "pause_github": true,
+                                        }),
+                                        None,
+                                    ),
+                                )? && imp["imported"].as_bool() == Some(true)
+                                {
+                                    self.faults.bundle.imported_hosts.insert(dst_host.clone());
+                                    world.hit("chaos.bundle_import");
+                                }
+                            } else if self.faults.bundle.exported_path.is_none() {
+                                // Export first if not yet exported.
+                                let path = world.temp_file_path(&format!(
+                                    "chaos-bundle-init-{seed}-{tag}.canban.tar.zst"
+                                ))?;
+                                let path_str = path.to_string_lossy().into_owned();
+                                if let Some(exp) = check_expected_chaos_err(
+                                    "project.export(auto)",
+                                    world.client_call(
+                                        "project.export",
+                                        json!({
+                                            "project_id": b_pid,
+                                            "output": path_str,
+                                            "include_archived": true,
+                                            "overwrite": true,
+                                        }),
+                                        Some(b_pid),
+                                    ),
+                                )? && exp["exported"].as_bool() == Some(true)
+                                {
+                                    self.faults.bundle.exported_path = Some(path_str);
+                                    world.hit("chaos.bundle_export");
+                                }
+                            }
+                        }
+                        _ => {
+                            // Test duplicate-import rejection onto `self.faults.bundle.src_host`!
+                            if let Some(ref b_path) = self.faults.bundle.exported_path {
+                                let dup_dir =
+                                    world.project_dir(&format!("chaos-bundle-dup-{tag}"))?;
+                                let _ = check_expected_chaos_err(
+                                    "project.import(duplicate)",
+                                    world.client_call(
+                                        "project.import",
+                                        json!({
+                                            "host_id": self.faults.bundle.src_host,
+                                            "file": b_path,
+                                            "directory": dup_dir,
+                                            "name": format!("Dup {tag}"),
+                                            "pause_github": true,
+                                        }),
+                                        None,
+                                    ),
+                                )?;
+                                world.hit("chaos.bundle_ops");
+                            }
+                        }
+                    }
+                }
+            }
+            ChaosOp::DualWriteFailpoint {
+                kind,
+                host_idx,
+                card_pick,
+                tag,
+            } => {
+                if self.profile.has_fault(ChaosFault::DualWriteFailpoints) {
+                    match kind % 5 {
+                        0 => {
+                            // FP #1: `FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB`
+                            let picked = world.client_named(PRIMARY_CLIENT).and_then(|_| {
+                                (0..self.core.host_projects.len()).find_map(|offset| {
+                                    let (h, p) = &self.core.host_projects
+                                        [(*host_idx + offset) % self.core.host_projects.len()];
+                                    let sn = server_key(h);
+                                    let reachable = world.server(sn).is_some()
+                                        && !self.faults.offline_herdr_hosts.contains(h)
+                                        && (h == "local"
+                                            || (!self.faults.partitioned_remotes.contains(h)
+                                                && !self.faults.auth.is_host_revoked(h)
+                                                && host_is_connected(world, PRIMARY_CLIENT, h)));
+                                    reachable.then(|| (h.clone(), p.clone()))
+                                })
+                            });
+                            if let Some((host, pid)) = picked {
+                                let srv_name = server_key(&host);
+                                let fp1 = FaultScope::arm(
+                                    world.failpoints(srv_name),
+                                    FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB,
+                                    FailpointAction::FailOnce(format!("chaos-fp1-{seed}-{tag}")),
+                                );
+                                let res = check_expected_chaos_err(
+                                    "fp1.terminal.create",
+                                    world.client_call(
+                                        "terminal.create",
+                                        json!({
+                                            "host_id": host,
+                                            "project_id": pid,
+                                            "name": format!("Chaos FP1 Shell {tag}"),
+                                            "request_key": format!("chaos-fp1-term-{seed}-{tag}"),
+                                        }),
+                                        Some(&pid),
+                                    ),
+                                )?;
+                                let fp1_fired = fp1.finish();
+                                if let Some(val) = res
+                                    && !is_offline_queued(&val)
+                                    && let Some(tid) = val["id"].as_str()
+                                {
+                                    let _ = check_expected_chaos_err(
+                                            "fp1.terminal.close",
+                                            world.client_call(
+                                                "terminal.close",
+                                                json!({
+                                                    "host_id": host,
+                                                    "terminal_id": tid,
+                                                    "request_key": format!("chaos-fp1-close-{seed}-{tag}"),
+                                                }),
+                                                Some(&pid),
+                                            ),
+                                        )?;
+                                }
+                                if fp1_fired {
+                                    world.hit("chaos.failpoint_herdr_terminal_run");
+                                }
+                            }
+                        }
+                        1 => {
+                            // FP #2: `FP_HERDR_AFTER_SEND_BEFORE_DB`
+                            let wf_reachable = world.client_named(PRIMARY_CLIENT).is_some()
+                                && (self.wf.wf_host == "local"
+                                    || (!self
+                                        .faults
+                                        .partitioned_remotes
+                                        .contains(&self.wf.wf_host)
+                                        && !self.faults.auth.is_host_revoked(&self.wf.wf_host)
+                                        && host_is_connected(
+                                            world,
+                                            PRIMARY_CLIENT,
+                                            &self.wf.wf_host,
+                                        )));
+                            if wf_reachable
+                                && world.server(&self.wf.wf_host).is_some()
+                                && !self.faults.offline_herdr_hosts.contains(&self.wf.wf_host)
+                                && let Some(herdr) = world.herdr(&self.wf.wf_host)
+                            {
+                                let cur_core_id = herdr.core_id();
+                                let target = world
+                                    .server(&self.wf.wf_host)
+                                    .and_then(|s| s.snapshot().ok())
+                                    .and_then(|snap| {
+                                        snap.terminals.into_iter().find_map(|t| {
+                                            let a = t.agent?;
+                                            if a.state != "running"
+                                                || a.connection_state != "connected"
+                                                || a.core_id.as_deref()
+                                                    != Some(cur_core_id.as_str())
+                                            {
+                                                return None;
+                                            }
+                                            let addr = a.terminal?;
+                                            let live = herdr
+                                                .call("terminal.get", json!({ "terminal": addr }))
+                                                .ok()
+                                                .is_some_and(|v| v["state"] == "live");
+                                            if !live {
+                                                return None;
+                                            }
+                                            let card_active = snap
+                                                .cards
+                                                .iter()
+                                                .any(|c| c.id == a.card_id && c.active());
+                                            let has_open_q = snap.questions.iter().any(|q| {
+                                                q.card_id == a.card_id
+                                                    && q.profile_id == a.profile.id
+                                                    && matches!(
+                                                        q.state.as_str(),
+                                                        "pending" | "delivering"
+                                                    )
+                                            });
+                                            if card_active && !has_open_q {
+                                                Some((a.card_id, a.profile.id))
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                    });
+                                if let Some((raw_cid, prof_id)) = target {
+                                    let fp2_key = format!("chaos-fp2-mention-{seed}-{tag}");
+                                    let body = format!("@{prof_id} chaos fp2 mention #{tag}");
+                                    let q_cid = if self.wf.wf_host == "local" {
+                                        raw_cid.clone()
+                                    } else {
+                                        canban_types::qualify_host_id(&self.wf.wf_host, &raw_cid)
+                                    };
+                                    let fp2 = FaultScope::arm(
+                                        world.failpoints(&self.wf.wf_host),
+                                        FP_HERDR_AFTER_SEND_BEFORE_DB,
+                                        FailpointAction::FailOnce(format!(
+                                            "chaos-fp2-{seed}-{tag}"
+                                        )),
+                                    );
+                                    let res = check_expected_chaos_err(
+                                        "fp2.comment.add",
+                                        world.client_call(
+                                            "comment.add",
+                                            json!({
+                                                "host_id": self.wf.wf_host,
+                                                "card_id": q_cid,
+                                                "body": body,
+                                                "mentions": [prof_id],
+                                                "request_key": fp2_key,
+                                            }),
+                                            Some(&self.wf.wf_pid),
+                                        ),
+                                    )?;
+                                    let _ = world.wait_until(3_000, |_| Ok(fp2.fired()));
+                                    let fp2_fired = fp2.finish();
+                                    if res.as_ref().is_some_and(|v| !is_offline_queued(v)) {
+                                        self.oracle.record_request_key_attempt_with_marker(
+                                            &self.wf.wf_host,
+                                            &fp2_key,
+                                            "comment.add",
+                                            true,
+                                            body.clone(),
+                                        );
+                                        self.oracle.record_committed_comment(
+                                            &self.wf.wf_host,
+                                            &raw_cid,
+                                            body,
+                                        );
+                                    }
+                                    if fp2_fired {
+                                        world.hit("chaos.failpoint_herdr_send");
+                                    }
+                                }
+                            }
+                        }
+                        2 => {
+                            // FP #3: `FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB`
+                            let wf_reachable = world.client_named(PRIMARY_CLIENT).is_some()
+                                && (self.wf.wf_host == "local"
+                                    || (!self
+                                        .faults
+                                        .partitioned_remotes
+                                        .contains(&self.wf.wf_host)
+                                        && !self.faults.auth.is_host_revoked(&self.wf.wf_host)
+                                        && host_is_connected(
+                                            world,
+                                            PRIMARY_CLIENT,
+                                            &self.wf.wf_host,
+                                        )));
+                            if self.profile.has_feature(ChaosFeature::ReviewPr)
+                                && wf_reachable
+                                && self.wf.gh_host == self.wf.wf_host
+                                && world.server(&self.wf.wf_host).is_some()
+                            {
+                                let raw_wf_pid = strip_host_id(&self.wf.wf_pid);
+                                let candidate = world
+                                    .server(&self.wf.wf_host)
+                                    .and_then(|s| s.snapshot().ok())
+                                    .and_then(|snap| {
+                                        let gh_ready = snap
+                                            .projects
+                                            .iter()
+                                            .find(|p| p.id == raw_wf_pid)
+                                            .and_then(|p| p.github.as_ref())
+                                            .and_then(|g| g.synced_at)
+                                            .is_some();
+                                        if !gh_ready {
+                                            return None;
+                                        }
+                                        let eligible: Vec<_> = snap
+                                            .cards
+                                            .iter()
+                                            .filter(|c| {
+                                                let has_live_agent =
+                                                    snap.terminals.iter().any(|t| {
+                                                        t.agent.as_ref().is_some_and(|a| {
+                                                            a.card_id == c.id && !a.finished()
+                                                        })
+                                                    });
+                                                c.active()
+                                                    && !has_live_agent
+                                                    && c.pull_request.is_none()
+                                                    && c.worktree
+                                                        .as_deref()
+                                                        .is_some_and(|w| Path::new(w).is_dir())
+                                                    && c.branch.as_deref().is_some_and(|b| {
+                                                        !self.wf.published_pr_branches.contains(b)
+                                                    })
+                                            })
+                                            .collect();
+                                        if eligible.is_empty() {
+                                            return None;
+                                        }
+                                        let c = eligible[*card_pick % eligible.len()];
+                                        Some((
+                                            c.id.clone(),
+                                            c.revision,
+                                            c.worktree.clone().unwrap(),
+                                            c.branch.clone().unwrap(),
+                                        ))
+                                    });
+                                if let Some((raw_cid, _rev, wt_path, branch)) = candidate
+                                    && let Some(exec) = world.exec_runner(&self.wf.wf_host)
+                                {
+                                    let q_cid = if self.wf.wf_host == "local" {
+                                        raw_cid.clone()
+                                    } else {
+                                        canban_types::qualify_host_id(&self.wf.wf_host, &raw_cid)
+                                    };
+                                    world.github.clear_injected_faults();
+                                    if let Ok(head) = exec.commit_in_worktree(
+                                        &wt_path,
+                                        &format!("feat(fp3): chaos pr {tag}"),
+                                    ) {
+                                        world.github.set_branch_head(gh_repo, &branch, &head);
+                                        if let Some(prev) = check_expected_chaos_err(
+                                            "fp3.review.preview",
+                                            world.client_call(
+                                                "review.preview",
+                                                json!({
+                                                    "host_id": self.wf.wf_host,
+                                                    "card_id": q_cid,
+                                                }),
+                                                Some(&self.wf.wf_pid),
+                                            ),
+                                        )? && prev["merge_allowed"] == true
+                                            && let Some(token) = prev["token"].as_str()
+                                            && let Some(fresh_rev) = world
+                                                .server(&self.wf.wf_host)
+                                                .and_then(|s| s.snapshot().ok())
+                                                .and_then(|snap| {
+                                                    snap.cards
+                                                        .into_iter()
+                                                        .find(|c| c.id == raw_cid)
+                                                        .map(|c| c.revision)
+                                                })
+                                        {
+                                            let fp3 = FaultScope::arm(
+                                                world.failpoints(&self.wf.wf_host),
+                                                FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB,
+                                                FailpointAction::FailOnce(format!(
+                                                    "chaos-fp3-{seed}-{tag}"
+                                                )),
+                                            );
+                                            let pub_res = check_expected_chaos_err(
+                                                    "fp3.github.pr.publish",
+                                                    world.client_call(
+                                                        "github.pr.publish",
+                                                        json!({
+                                                            "host_id": self.wf.wf_host,
+                                                            "card_id": q_cid,
+                                                            "revision": fresh_rev,
+                                                            "token": token,
+                                                            "request_key": format!("chaos-fp3-pr-{seed}-{tag}"),
+                                                        }),
+                                                        Some(&self.wf.wf_pid),
+                                                    ),
+                                                )?;
+                                            let fp3_fired = fp3.finish();
+                                            if pub_res.is_some() {
+                                                self.wf.published_pr_branches.insert(branch);
+                                                let _ = check_expected_chaos_err(
+                                                    "fp3.github.pr.refresh",
+                                                    world.client_call(
+                                                        "github.pr.refresh",
+                                                        json!({
+                                                            "host_id": self.wf.wf_host,
+                                                            "card_id": q_cid,
+                                                        }),
+                                                        Some(&self.wf.wf_pid),
+                                                    ),
+                                                )?;
+                                            }
+                                            if fp3_fired {
+                                                world.hit("chaos.failpoint_github_pr_write");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        3 => {
+                            // FP #4: `FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE`
+                            if self.profile.has_feature(ChaosFeature::WorktreeDelivery)
+                                && let Some(srv) = world.server(&self.wf.wf_host)
+                                && let Some(exec) = world.exec_runner(&self.wf.wf_host)
+                            {
+                                let snap = srv.snapshot()?;
+                                let batch = snap.merge_batches.into_iter().find(|b| {
+                                    b.state == "running"
+                                        && b.sync_upstream
+                                        && Path::new(&b.worktree).is_dir()
+                                });
+                                let ran_test_cmds = exec
+                                    .recorded_commands()
+                                    .iter()
+                                    .filter(|c| c.args.iter().any(|a| a.contains("sim-chaos-test")))
+                                    .count();
+                                if let Some(batch) = batch
+                                    && ran_test_cmds >= self.wf.queued_shell_test_fails
+                                    && exec.head_sha(&self.wf.wf_dir).as_deref()
+                                        == Some(batch.target_head.as_str())
+                                {
+                                    self.oracle.record_committed_merge_batch(
+                                        &self.wf.wf_host,
+                                        &batch.id,
+                                        &batch.project_id,
+                                    );
+                                    let _ = exec.resolve_worktree_and_commit(&batch.worktree);
+                                    let rkey = format!("chaos-fp4-batch-{seed}-{tag}");
+                                    let params = json!({
+                                        "batch_id": batch.id,
+                                        "state": "completed",
+                                        "message": format!("chaos fp4 resolve {tag}"),
+                                        "request_key": rkey,
+                                    });
+                                    let fp4 = FaultScope::arm(
+                                        world.failpoints(&self.wf.wf_host),
+                                        FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE,
+                                        FailpointAction::FailOnce(format!(
+                                            "chaos-fp4-{seed}-{tag}"
+                                        )),
+                                    );
+                                    // [B-WORKER] Local @merger worker reports merge batch completion to its host AppServer.
+                                    let first = check_expected_chaos_err(
+                                        "fp4.batch.report",
+                                        world.server_call(
+                                            &self.wf.wf_host,
+                                            "batch.report",
+                                            params.clone(),
+                                        ),
+                                    )?;
+                                    let fp4_fired = fp4.finish();
+                                    self.oracle.record_request_key_attempt(
+                                        &self.wf.wf_host,
+                                        &rkey,
+                                        "batch.report",
+                                        first.is_some(),
+                                    );
+                                    if first.is_none() {
+                                        // [B-WORKER] Local @merger worker idempotent retry of batch.report.
+                                        let retry = check_expected_chaos_err(
+                                            "fp4.batch.report.retry",
+                                            world.server_call(
+                                                &self.wf.wf_host,
+                                                "batch.report",
+                                                params,
+                                            ),
+                                        )?;
+                                        self.oracle.record_request_key_attempt(
+                                            &self.wf.wf_host,
+                                            &rkey,
+                                            "batch.report",
+                                            retry.is_some(),
+                                        );
+                                    }
+                                    if fp4_fired {
+                                        world.hit("chaos.failpoint_git_after_push");
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            // FP #5: `FP_OUTBOX_MID_WRITE_TRUNCATE`
+                            // Only arm against an empty outbox. Host summaries count the
+                            // internal Global Env sync pointers that the sync list hides.
+                            // A torn production temp file preserves the previous outbox.
+                            let outbox_is_empty = |world: &SimWorld, host: &str| {
+                                world.client_host_summaries().iter().any(|summary| {
+                                    summary.id == host && summary.pending_mutations == 0
+                                })
+                            };
+                            if !self.core.remotes.is_empty() {
+                                let candidate = self
+                                    .core
+                                    .remotes
+                                    .iter()
+                                    .rev()
+                                    .find(|r| {
+                                        !self.faults.auth.is_host_revoked(r)
+                                            && outbox_is_empty(world, r)
+                                            && ((self.faults.partitioned_remotes.contains(*r)
+                                                && !host_is_connected(world, PRIMARY_CLIENT, r))
+                                                || (self.profile.has_fault(ChaosFault::Partitions)
+                                                    && world.server(r).is_some()))
+                                    })
+                                    .cloned();
+                                if let Some(target) = candidate
+                                    && let Some((_, target_pid)) = self
+                                        .core
+                                        .host_projects
+                                        .iter()
+                                        .find(|(h, _)| h == &target)
+                                        .cloned()
+                                {
+                                    let was_partitioned =
+                                        self.faults.partitioned_remotes.contains(&target);
+                                    let mut crashed_for_fp5 = false;
+                                    if !was_partitioned {
+                                        world.crash_server(&target)?;
+                                        crashed_for_fp5 = true;
+                                        world.partition(PRIMARY_CLIENT, &target);
+                                        let _ = world.wait_until(8_000, |w| {
+                                            Ok(!host_is_connected(w, PRIMARY_CLIENT, &target))
+                                        });
+                                    }
+                                    let still_disconnected =
+                                        !host_is_connected(world, PRIMARY_CLIENT, &target)
+                                            && !world
+                                                .client_host_summaries_on(PRIMARY_CLIENT)
+                                                .iter()
+                                                .any(|s| {
+                                                    s.id == target
+                                                        && matches!(
+                                                            s.connection,
+                                                            HostConnectionState::AuthFailed { .. }
+                                                        )
+                                                });
+                                    if still_disconnected && outbox_is_empty(world, &target) {
+                                        let fp5 = FaultScope::arm(
+                                            world.client_failpoints(PRIMARY_CLIENT),
+                                            FP_OUTBOX_MID_WRITE_TRUNCATE,
+                                            FailpointAction::FailOnce(format!(
+                                                "chaos-fp5-{seed}-{tag}"
+                                            )),
+                                        );
+                                        let _ = check_expected_chaos_err(
+                                                "fp5.outbox.card.create",
+                                                world.client_call(
+                                                    "card.create",
+                                                    json!({
+                                                        "project_id": target_pid,
+                                                        "title": format!("Chaos FP5 Torn {tag}"),
+                                                        "request_key": format!("chaos-fp5-{seed}-{tag}"),
+                                                    }),
+                                                    Some(&target_pid),
+                                                ),
+                                            )?;
+                                        let fp5_fired = fp5.finish();
+                                        // Bounce primary client to quarantine torn `.outbox.json`.
+                                        self.oracle.reset_ui_shadow_client(PRIMARY_CLIENT);
+                                        world.bounce_client()?;
+                                        if let Some(revoked_host) = self.faults.auth.revoked_host()
+                                        {
+                                            self.oracle.clear_auth_failed_baseline(
+                                                PRIMARY_CLIENT,
+                                                revoked_host,
+                                            );
+                                        }
+                                        if fp5_fired {
+                                            world.hit("chaos.failpoint_outbox_truncate");
+                                        }
+                                    }
+                                    if !was_partitioned {
+                                        world.repair(PRIMARY_CLIENT, &target);
+                                    }
+                                    if crashed_for_fp5 {
+                                        world.bounce_server(&target)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            ChaosOp::AuthRevokeRecover { recover, tag: _ } => {
+                self.exec_auth_revoke_recover(world, *recover)?;
+            }
+            ChaosOp::ProjectArchiveRestore { archive, tag } => {
+                self.exec_project_archive_restore(world, *archive, *tag)?;
+            }
+            _ => unreachable!("non-fault ChaosOp routed to exec_fault_op"),
+        }
+        Ok(())
+    }
+
+    fn exec_auth_revoke_recover(&mut self, world: &mut SimWorld, recover: bool) -> Result<()> {
+        if !self.profile.has_fault(ChaosFault::Auth) {
+            return Ok(());
+        }
+        match &self.faults.auth {
+            AuthSessionState::Paired { host, device_id } => {
+                let auth_host = host.clone();
+                let dev_id = device_id.clone();
+                if world.server(&auth_host).is_none() {
+                    return Ok(());
+                }
+                // [B-ADMIN] Server-side host revocation of paired desktop device.
+                let res =
+                    world.server_call(&auth_host, "device.revoke", json!({ "device_id": dev_id }));
+                if check_expected_chaos_err("device.revoke", res)?.is_some() {
+                    self.faults.auth = AuthSessionState::Revoked {
+                        host: auth_host.clone(),
+                    };
+                    world.advance(Duration::from_millis(200))?;
+                    if !self.faults.partitioned_remotes.contains(&auth_host) {
+                        let _ = world.wait_until(5_000, |w| {
+                            Ok(w.client_host_summaries_on(PRIMARY_CLIENT).iter().any(|s| {
+                                s.id == auth_host
+                                    && matches!(
+                                        s.connection,
+                                        HostConnectionState::AuthFailed { .. }
+                                    )
+                            }))
+                        });
+                    }
+                    self.oracle.check_auth_failed_zero_dials(world)?;
+                    let _ = check_expected_chaos_err(
+                        "project.list(revoked)",
+                        world.client_call("project.list", json!({ "host_id": auth_host }), None),
+                    )?;
+                    self.oracle.check_auth_failed_zero_dials(world)?;
+                } else {
+                    self.faults.auth = AuthSessionState::RevokeAttempted;
+                }
+            }
+            AuthSessionState::Revoked { host } => {
+                let auth_host = host.clone();
+                if world.server(&auth_host).is_none()
+                    || !recover
+                    || self.faults.partitioned_remotes.contains(&auth_host)
+                {
+                    return Ok(());
+                }
+                self.oracle.check_auth_failed_zero_dials(world)?;
+                world.stream_fault_policy().clear_for_host(&auth_host);
+                let repair_res = pair_host_on_primary_client(world, &auth_host)
+                    .map(|dev_id| json!({ "device_id": dev_id }));
+                if let Some(val) = check_expected_chaos_err("auth.re_pair", repair_res)?
+                    && let Some(new_dev_id) = val["device_id"].as_str()
+                {
+                    self.faults.auth = AuthSessionState::Paired {
+                        host: auth_host,
+                        device_id: new_dev_id.to_owned(),
+                    };
+                    self.oracle.check_auth_failed_zero_dials(world)?;
+                    world.hit("chaos.auth_revoke_recover");
+                } else {
+                    // Explicit user re-pair attempt may dial once before failing under
+                    // transient packet loss; refresh the AuthFailed baseline so future
+                    // steps strictly verify zero *background* dials.
+                    self.oracle
+                        .clear_auth_failed_baseline(PRIMARY_CLIENT, &auth_host);
+                    self.oracle.check_auth_failed_zero_dials(world)?;
+                }
+            }
+            AuthSessionState::Disabled | AuthSessionState::RevokeAttempted => {}
+        }
+        Ok(())
+    }
+
+    fn exec_project_archive_restore(
+        &mut self,
+        world: &mut SimWorld,
+        archive: bool,
+        tag: u32,
+    ) -> Result<()> {
+        let seed = self.seed;
+        let state = std::mem::replace(&mut self.faults.archive, ArchiveProjectState::Disabled);
+        self.faults.archive = match state {
+            ArchiveProjectState::Disabled => ArchiveProjectState::Disabled,
+            ArchiveProjectState::Active(mut info) => {
+                let srv_name = server_key(&info.host);
+                if archive {
+                    let arch_ok = check_expected_chaos_err(
+                        "project.archive",
+                        world.client_call(
+                            "project.archive",
+                            json!({ "project_id": info.qualified_pid }),
+                            Some(&info.qualified_pid),
+                        ),
+                    )?
+                    .is_some();
+                    let gone_on_srv = world
+                        .server(srv_name)
+                        .and_then(|s| s.snapshot().ok())
+                        .is_some_and(|snap| !snap.projects.iter().any(|p| p.id == info.raw_pid));
+                    if arch_ok || gone_on_srv {
+                        self.oracle.clear_committed_project(srv_name, &info.raw_pid);
+                        let _ = check_expected_chaos_err(
+                            "project.archived.list",
+                            world.client_call(
+                                "project.archived.list",
+                                json!({ "host_id": info.host }),
+                                None,
+                            ),
+                        )?;
+                        ArchiveProjectState::Archived(info)
+                    } else {
+                        ArchiveProjectState::Active(info)
+                    }
+                } else {
+                    if let Some(res) = check_expected_chaos_err(
+                        "note.save",
+                        world.client_call(
+                            "note.save",
+                            json!({
+                                "project_id": info.qualified_pid,
+                                "title": "Chaos Archive Note",
+                                "body": format!("seed-{seed}-note-{tag}"),
+                            }),
+                            Some(&info.qualified_pid),
+                        ),
+                    )? && let Some(nid) = res["id"].as_str()
+                    {
+                        let raw_nid = strip_host_id(nid);
+                        info.raw_note_id = Some(raw_nid.clone());
+                        if let Some(n) = world
+                            .server(srv_name)
+                            .and_then(|s| s.snapshot().ok())
+                            .and_then(|snap| snap.notes.into_iter().find(|n| n.id == raw_nid))
+                        {
+                            self.oracle.record_committed_note(
+                                srv_name,
+                                &n.id,
+                                &n.project_id,
+                                n.revision,
+                            );
+                        }
+                    }
+                    ArchiveProjectState::Active(info)
+                }
+            }
+            ArchiveProjectState::Archived(info) => {
+                let srv_name = server_key(&info.host);
+                let rest_ok = check_expected_chaos_err(
+                    "project.restore",
+                    world.client_call(
+                        "project.restore",
+                        json!({ "host_id": info.host, "project_id": info.raw_pid }),
+                        None,
+                    ),
+                )?
+                .is_some();
+                let back_on_srv = world
+                    .server(srv_name)
+                    .and_then(|s| s.snapshot().ok())
+                    .is_some_and(|snap| snap.projects.iter().any(|p| p.id == info.raw_pid));
+                if rest_ok || back_on_srv {
+                    self.oracle.mark_project_restored(srv_name, &info.raw_pid);
+                    if let Some(snap) = world.server(srv_name).and_then(|s| s.snapshot().ok()) {
+                        ensure!(
+                            snap.cards.iter().any(|c| c.id == info.raw_card_id),
+                            "[{srv_name}] Secondary archive card {} vanished across project.archive -> project.restore!",
+                            info.raw_card_id
+                        );
+                        if let Some(c) = snap.cards.iter().find(|c| c.id == info.raw_card_id) {
+                            self.oracle.record_committed_card(
+                                srv_name,
+                                &c.id,
+                                &c.project_id,
+                                c.revision,
+                            );
+                        }
+                        if let Some(nid) = info.raw_note_id.as_deref() {
+                            ensure!(
+                                snap.notes.iter().any(|n| n.id == nid),
+                                "[{srv_name}] Secondary archive note {nid} vanished across project.archive -> project.restore!"
+                            );
+                            if let Some(n) = snap.notes.iter().find(|n| n.id == nid) {
+                                self.oracle.record_committed_note(
+                                    srv_name,
+                                    &n.id,
+                                    &n.project_id,
+                                    n.revision,
+                                );
+                            }
+                        }
+                    }
+                    world.hit("chaos.project_archive_restore");
+                    ArchiveProjectState::Active(info)
+                } else {
+                    ArchiveProjectState::Archived(info)
+                }
+            }
+        };
+        Ok(())
+    }
+
+    pub(super) fn repair_all_and_recover_auth(&mut self, world: &mut SimWorld) -> Result<()> {
+        // 1. Repair links/stream/storage/failpoints/GitHub/Herdr/clock faults and ensure all
+        //    servers/clients are running WITHOUT manually calling `reconnect` or
+        //    `poll_remotes_once_async` yet!
+        world.repair_all();
+        world.github.clear_injected_faults();
+        for h in world.servers.values() {
+            h.storage_faults.clear();
+            h.failpoints.clear();
+            h.clock.reset_adjustments();
+            h.herdr.clear_injected_faults();
+            h.herdr.set_offline(false);
+        }
+        for c in world.clients.values() {
+            c.failpoints.clear();
+        }
+        let crashed_servers: Vec<String> = world
+            .servers
+            .iter()
+            .filter(|(_, h)| h.server().is_none())
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in crashed_servers {
+            world.bounce_server(&name)?;
+        }
+        let crashed_clients: Vec<String> = world
+            .clients
+            .iter()
+            .filter(|(_, h)| h.client().is_none())
+            .map(|(n, _)| n.clone())
+            .collect();
+        for name in crashed_clients {
+            world.bounce_client_named(&name)?;
+        }
+
+        // 2. Re-pair `auth_host` if still revoked so strict `Connected` + convergence checks run,
+        //    and let `PRIMARY_CLIENT` naturally reconnect to healed remotes before sending final
+        //    user-facing cleanup RPCs over real `MultiHostClient` (zero `server_call` bypasses).
+        if let Some(auth_host) = self.faults.auth.revoked_host().map(str::to_owned) {
+            self.oracle.check_auth_failed_zero_dials(world)?;
+            let new_dev_id = pair_host_on_primary_client(world, &auth_host)?;
+            self.faults.auth = AuthSessionState::Paired {
+                host: auth_host,
+                device_id: new_dev_id,
+            };
+            self.oracle.check_auth_failed_zero_dials(world)?;
+            world.hit("chaos.auth_revoke_recover");
+        }
+        if !self.core.remotes.is_empty() {
+            let remotes = &self.core.remotes;
+            let _ = world.wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
+                Ok(remotes
+                    .iter()
+                    .all(|r| host_is_connected(w, PRIMARY_CLIENT, r)))
+            });
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_archived_project_before_quiesce(
+        &mut self,
+        world: &mut SimWorld,
+    ) -> Result<()> {
+        let ArchiveProjectState::Archived(ref info) = self.faults.archive else {
+            return Ok(());
+        };
+        let srv_name = server_key(&info.host);
+        let restore_params = json!({
+            "host_id": info.host,
+            "project_id": info.qualified_pid,
+        });
+        if world
+            .client_call(
+                "project.restore",
+                restore_params.clone(),
+                Some(&info.qualified_pid),
+            )
+            .is_err()
+        {
+            let arch_host = info.host.clone();
+            let _ = world.wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
+                Ok(host_is_connected(w, PRIMARY_CLIENT, &arch_host))
+            });
+            let _ =
+                world.client_call("project.restore", restore_params, Some(&info.qualified_pid))?;
+        }
+        self.oracle.mark_project_restored(srv_name, &info.raw_pid);
+        let snap = world.server(srv_name).unwrap().snapshot()?;
+        ensure!(
+            snap.cards.iter().any(|c| c.id == info.raw_card_id),
+            "[{srv_name}] Secondary archive card {} vanished after pre-quiescence restore!",
+            info.raw_card_id
+        );
+        if let Some(c) = snap.cards.iter().find(|c| c.id == info.raw_card_id) {
+            self.oracle
+                .record_committed_card(srv_name, &c.id, &c.project_id, c.revision);
+        }
+        if let Some(nid) = info.raw_note_id.as_deref() {
+            ensure!(
+                snap.notes.iter().any(|n| n.id == nid),
+                "[{srv_name}] Secondary archive note {nid} vanished after pre-quiescence restore!"
+            );
+            if let Some(n) = snap.notes.iter().find(|n| n.id == nid) {
+                self.oracle
+                    .record_committed_note(srv_name, &n.id, &n.project_id, n.revision);
+            }
+        }
+        world.hit("chaos.project_archive_restore");
+        Ok(())
+    }
+}
+
+fn pair_host_on_primary_client(world: &mut SimWorld, remote_host: &str) -> Result<String> {
+    let client_fp = world.client_keypair(PRIMARY_CLIENT)?.fingerprint();
+
+    // [B-ADMIN] Server-side host pairing invite creation.
+    let invite = world.server_call(
+        remote_host,
+        "device.invite.create",
+        json!({ "ttl_secs": 300 }),
+    )?;
+    let code = invite["code"]
+        .as_str()
+        .context("device.invite.create missing code")?
+        .to_owned();
+    let server_pubkey = invite["server_pubkey"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| world.servers[remote_host].server_pubkey());
+    let host_owned = remote_host.to_owned();
+    let addr = format!("{remote_host}:{SIM_PORT}");
+    let _summary = world.client_run_on(PRIMARY_CLIENT, 30_000, move |client| async move {
+        client
+            .add_host_with_pairing_code_async(
+                SavedHost {
+                    id: host_owned.clone(),
+                    name: host_owned,
+                    transport: HostTransport::Tcp {
+                        addr,
+                        server_pubkey,
+                        tailscale_auth: false,
+                    },
+                    ssh_target: None,
+                    server_id: None,
+                    enabled: true,
+                    added_at: 0,
+                },
+                Some(code),
+            )
+            .await
+    })?;
+
+    // [B-ADMIN] Server-side host device list verification for paired fingerprint.
+    let after = world.server_call(remote_host, "device.list", json!({}))?;
+    let dev_id = after["devices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|d| d["pubkey_fingerprint"].as_str() == Some(client_fp.as_str()))
+        .and_then(|d| d["id"].as_str().map(str::to_owned))
+        .with_context(|| {
+            format!(
+                "No paired device matching client fingerprint {client_fp} found on {remote_host}"
+            )
+        })?;
+    Ok(dev_id)
+}

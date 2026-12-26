@@ -1,9 +1,12 @@
-//! Reusable mounted headless Desktop (`frame::screen`) and Mobile (`mobile::screen`) UI
-//! simulation harness shared across `multihost_ui_interaction`, `ui_stuck_writing_recovery`,
-//! `ui_wire_to_dom_parity`, and `ui_wan_swarm_chaos`.
+//! Reusable mounted headless Desktop (`frame::screen`), Mobile (`mobile::screen`), and
+//! standalone probe UI simulation harness shared across `multihost_ui_interaction`,
+//! `ui_stuck_writing_recovery`, `ui_wire_to_dom_parity`, `ui_wan_swarm_chaos`,
+//! `ui_hover_stability`, `ui_desktop_chrome_rail`, `ui_desktop_chat_geometry`,
+//! `ui_perf_async`, `ui_conversation_create_async`, and `ui_reconcile_outbox_async`.
 //!
 //! Owns per-`Ui` injectable [`SimUiBackend`], headless `nsh_core::Core` drivers
-//! ([`DesktopSimSession`], [`MobileSimSession`]), `devpc` mounted-UI bootstrap
+//! ([`DesktopSimSession`], [`MobileSimSession`], [`PerfDesktopSession`],
+//! [`PerfMobileSession`], [`MountedProbeSession`]), `devpc` mounted-UI bootstrap
 //! ([`bootstrap_devpc_mounted_ui`]), and shared cross-scenario transcript / sleep-resume
 //! parity verifiers.
 
@@ -26,7 +29,7 @@ use canban_ui::{
     mobile::{self, MobileState, MobileTab},
     navigation,
     presenter::Ui,
-    terminals,
+    review, terminals,
 };
 use nsh_core::{
     ApproxTextEngine, Core, EventKind, EventPayload, NodeId, element::Root, prelude::*, time::Clock,
@@ -35,12 +38,13 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::{
-    ui_probe::{SimMountedTree, SimPropHandle, new_headless_core},
+    ui_probe::{OpCounts, SimMountedTree, SimPropHandle, new_headless_core},
     webui_sim::WebUiSimSession,
     world::{ClientCallHandle, PRIMARY_CLIENT, SimClientLocalDispatcher, SimWorld},
 };
 
 const ACT_CONTROL: &str = "__multihost_ui_control";
+const PERF_ACT_CONTROL: &str = "__perf_control";
 
 /// Thin `UiBackend` wrapper around real `ClientBackend(world.client())` that keeps
 /// `poll_remotes_once()` non-blocking (avoiding `block_on` inside single-threaded `turmoil`)
@@ -1859,4 +1863,627 @@ pub(super) fn assert_desktop_sleep_resume_webui_sync(
         );
     }
     Ok(())
+}
+
+/// Mount options for [`MountedProbeSession::mount_with_options`].
+#[derive(Default)]
+pub(super) struct ProbeMountOptions {
+    pub(super) with_layout: bool,
+    pub(super) projected_state_mounting: bool,
+    pub(super) env: Option<nsh_core::element::Environment>,
+}
+
+/// Standalone headless `nsh_core::Core` mount harness for isolated UI probe components.
+///
+/// Invariants:
+/// - Constructs `Core<ApproxTextEngine>` via [`new_headless_core`] with a manual virtual [`Clock`]
+///   and `tree_order_tracking = true`.
+/// - Every mount, pump, and event dispatch enters `self.clock` cleanly so no wall-clock calls leak
+///   and every probe runs deterministically without duplicating `Core::new` boilerplate.
+pub(super) struct MountedProbeSession {
+    pub(super) core: Core<ApproxTextEngine>,
+    pub(super) mounted: MountedTree,
+    pub(super) clock: Clock,
+}
+
+impl MountedProbeSession {
+    /// Mounts `root` at `(width, height)` and `now_ms`, then runs an initial `pump_changes`.
+    pub(super) fn mount(
+        width: f32,
+        height: f32,
+        now_ms: u64,
+        root: &Root,
+        context: &str,
+    ) -> Result<Self> {
+        Self::mount_with_options(
+            width,
+            height,
+            now_ms,
+            ProbeMountOptions::default(),
+            root,
+            context,
+        )
+    }
+
+    /// Mounts `root` at `(width, height)` and `now_ms`, then runs an initial `pump_with_layout`.
+    pub(super) fn mount_with_layout(
+        width: f32,
+        height: f32,
+        now_ms: u64,
+        root: &Root,
+        context: &str,
+    ) -> Result<Self> {
+        Self::mount_with_options(
+            width,
+            height,
+            now_ms,
+            ProbeMountOptions {
+                with_layout: true,
+                ..Default::default()
+            },
+            root,
+            context,
+        )
+    }
+
+    /// Mounts `root` with an explicit `nsh_core::element::Environment` (e.g. macOS Desktop for
+    /// platform shortcut tests) and runs an initial `pump_with_layout`.
+    pub(super) fn mount_with_env_and_layout(
+        width: f32,
+        height: f32,
+        now_ms: u64,
+        env: nsh_core::element::Environment,
+        root: &Root,
+        context: &str,
+    ) -> Result<Self> {
+        Self::mount_with_options(
+            width,
+            height,
+            now_ms,
+            ProbeMountOptions {
+                with_layout: true,
+                env: Some(env),
+                ..Default::default()
+            },
+            root,
+            context,
+        )
+    }
+
+    /// Mounts `root` with explicit [`ProbeMountOptions`].
+    pub(super) fn mount_with_options(
+        width: f32,
+        height: f32,
+        now_ms: u64,
+        opts: ProbeMountOptions,
+        root: &Root,
+        context: &str,
+    ) -> Result<Self> {
+        let (mut core, clock) = new_headless_core(width, height, now_ms);
+        let _guard = clock.enter();
+        if let Some(env) = opts.env {
+            core.set_environment(env);
+        }
+        core.set_tree_order_tracking(true);
+        if opts.projected_state_mounting {
+            core.set_projected_state_mounting(true);
+        }
+        core.mount_root(root);
+        let mut mounted = MountedTree::default();
+        if opts.with_layout {
+            mounted
+                .pump_with_layout(&mut core, &clock)
+                .with_context(|| context.to_owned())?;
+        } else {
+            mounted
+                .pump_changes(&mut core, &clock)
+                .with_context(|| context.to_owned())?;
+        }
+        drop(_guard);
+        Ok(Self {
+            core,
+            mounted,
+            clock,
+        })
+    }
+
+    pub(super) fn into_parts(self) -> (Core<ApproxTextEngine>, MountedTree, Clock) {
+        (self.core, self.mounted, self.clock)
+    }
+}
+
+/// Queued RPC request captured by [`PerfDesktopSession`] or [`PerfMobileSession`].
+pub(super) struct StandaloneRpcRequest {
+    pub(super) method: &'static str,
+    pub(super) params: Value,
+    pub(super) project: String,
+    pub(super) response: oneshot::Sender<Result<Value>>,
+}
+
+type PerfUiAction = Box<dyn FnOnce(Ui) + Send>;
+
+#[derive(Default)]
+pub(super) struct PerfDriverState {
+    next: Option<PerfUiAction>,
+    pub(super) requests: VecDeque<StandaloneRpcRequest>,
+    pub(super) clock: Clock,
+}
+
+pub(super) type PerfDriver = SimPropHandle<PerfDriverState>;
+
+#[derive(Clone, PartialEq, Props)]
+struct PerfAppProps {
+    #[prop(default)]
+    initial_snapshot: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    seed: Prop<u64>,
+    #[prop(default)]
+    initial_page: Prop<String>,
+    #[prop(default)]
+    snapshot_ready: Prop<bool>,
+    #[prop(default)]
+    driver: Prop<PerfDriver>,
+    #[prop(default)]
+    viewport_w: Prop<f32>,
+    #[prop(default)]
+    viewport_h: Prop<f32>,
+}
+
+#[component]
+fn PerfApp(props: PerfAppProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let driver = props.driver.get_untracked();
+    let clock_ms = driver.lock().clock.clone();
+    let ui = Ui::with_clock(move || clock_ms.unix_ms() as u64);
+    let req_driver = driver.clone();
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(props.seed.get_untracked()),
+        move |method, params, project| {
+            let (response, receive) = oneshot::channel();
+            req_driver.lock().requests.push_back(StandaloneRpcRequest {
+                method,
+                params,
+                project,
+                response,
+            });
+            async move { receive.await? }
+        },
+    );
+
+    let initial: Snapshot =
+        serde_json::from_value(props.initial_snapshot.get_untracked()).expect("initial snapshot");
+    let first_proj = initial
+        .projects
+        .first()
+        .map(|p| p.id.clone())
+        .unwrap_or_default();
+    let first_term = initial
+        .terminals
+        .first()
+        .map(|t| t.id.clone())
+        .unwrap_or_default();
+    let start_page = props.initial_page.get_untracked();
+    let ready = props.snapshot_ready.get_untracked();
+
+    let vw = props.viewport_w.get_untracked();
+    let vh = props.viewport_h.get_untracked();
+    let initial_size = if vw > 0. && vh > 0. {
+        (vw, vh)
+    } else {
+        (1440.0, 900.0)
+    };
+
+    batch(move || {
+        ui.onboarded.set(true);
+        ui.window_size.set(initial_size);
+        ui.narrow.set(false);
+        ui.runtime_clock.set(now_ms);
+        ui.project.set(first_proj);
+        ui.terminal_selection.set(first_term.clone());
+        if !first_term.is_empty() {
+            ui.terminal_tabs.set(vec![first_term]);
+        }
+        ui.page.set(start_page);
+        ui.snapshot.set(initial);
+        ui.snapshot_ready.set(ready);
+    });
+
+    chats_state::init(ui);
+    navigation::watch(ui);
+    terminals::watch(ui);
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .w(px(0.))
+                .h(px(0.))
+                .label(PERF_ACT_CONTROL)
+                .on_press(move |_: &()| {
+                    let action = driver.lock().next.take().expect("queued UI action");
+                    action(ui);
+                }),
+        )
+        .child(frame::screen(ui))
+}
+
+/// Standalone snapshot-driven mounted Desktop UI driver with deterministic manual RPC queues and
+/// [`OpCounts`] performance telemetry.
+///
+/// Invariants:
+/// - Mounts real `canban_ui::frame::screen(ui)` via [`new_headless_core`] with a manual [`Clock`]
+///   and a per-session current-thread Tokio runtime.
+/// - All outbound RPCs are captured deterministically in `driver.requests` without touching
+///   process-global state or wall-clock time.
+pub(super) struct PerfDesktopSession {
+    pub(super) core: Core<ApproxTextEngine>,
+    pub(super) mounted: MountedTree,
+    pub(super) clock: Clock,
+    pub(super) runtime: tokio::runtime::Runtime,
+    pub(super) driver: PerfDriver,
+}
+
+impl PerfDesktopSession {
+    pub(super) fn new(
+        now_ms: u64,
+        seed: u64,
+        initial: Snapshot,
+        initial_page: &str,
+        snapshot_ready: bool,
+    ) -> Result<Self> {
+        Self::new_with_size(
+            now_ms,
+            seed,
+            initial,
+            initial_page,
+            snapshot_ready,
+            (1440., 3600.),
+        )
+    }
+
+    pub(super) fn new_with_size(
+        now_ms: u64,
+        seed: u64,
+        initial: Snapshot,
+        initial_page: &str,
+        snapshot_ready: bool,
+        viewport: (f32, f32),
+    ) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (mut core, clock) = new_headless_core(viewport.0, viewport.1, now_ms);
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        core.set_tree_order_tracking(true);
+        let driver = PerfDriver::new(PerfDriverState {
+            clock: clock.clone(),
+            ..Default::default()
+        });
+        let capture = driver.clone();
+        let initial_val = serde_json::to_value(initial)?;
+        let page = initial_page.to_owned();
+        core.mount_root(&Root::new::<PerfApp>(move || PerfAppProps {
+            initial_snapshot: initial_val.clone().into(),
+            now_ms: now_ms.into(),
+            seed: seed.into(),
+            initial_page: page.clone().into(),
+            snapshot_ready: snapshot_ready.into(),
+            driver: capture.clone().into(),
+            viewport_w: viewport.0.into(),
+            viewport_h: viewport.1.into(),
+        }));
+        let mut mounted = MountedTree::default();
+        mounted.pump_perf(&mut core, &clock)?;
+        drop(_rt);
+        Ok(Self {
+            core,
+            mounted,
+            clock,
+            runtime,
+            driver,
+        })
+    }
+
+    pub(super) fn event(
+        &mut self,
+        node: NodeId,
+        kind: EventKind,
+        payload: &EventPayload,
+    ) -> Result<OpCounts> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        ensure!(
+            self.core.component_event(node, kind, payload),
+            "{kind:?} handler missing on {node:?}"
+        );
+        self.mounted.pump_perf(&mut self.core, &self.clock)
+    }
+
+    pub(super) fn press(&mut self, label: &str) -> Result<OpCounts> {
+        let node = self
+            .action_node(label)
+            .with_context(|| format!("missing control {label:?}"))?;
+        self.event(node, EventKind::Press, &EventPayload::None)
+    }
+
+    pub(super) fn action_node(&self, label: &str) -> Option<NodeId> {
+        self.mounted
+            .node(label)
+            .or_else(|| self.text_action(label, None))
+    }
+
+    pub(super) fn text_action(&self, label: &str, within: Option<NodeId>) -> Option<NodeId> {
+        self.mounted.order.iter().copied().find_map(|id| {
+            if self.mounted.visible(id)
+                && self.mounted.text_of(id).is_some_and(|text| text == label)
+                && within.is_none_or(|root| self.mounted.ancestors(id).any(|id| id == root))
+            {
+                self.mounted
+                    .ancestors(id)
+                    .find(|id| self.core.listens(*id, EventKind::Press))
+            } else {
+                None
+            }
+        })
+    }
+
+    pub(super) fn pump(&mut self) -> Result<OpCounts> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        self.mounted.pump_perf(&mut self.core, &self.clock)
+    }
+
+    pub(super) fn act(&mut self, action: impl FnOnce(Ui) + Send + 'static) -> Result<OpCounts> {
+        self.driver.lock().next.replace(Box::new(action));
+        self.press(PERF_ACT_CONTROL)
+    }
+
+    pub(super) fn read<T: Send + 'static>(
+        &mut self,
+        read: impl FnOnce(Ui) -> T + Send + 'static,
+    ) -> Result<T> {
+        let result = Arc::new(Mutex::new(None));
+        let out = result.clone();
+        self.act(move |ui| {
+            out.lock().unwrap().replace(read(ui));
+        })?;
+        result
+            .lock()
+            .unwrap()
+            .take()
+            .context("UI observation missing")
+    }
+
+    pub(super) fn apply_snapshot(&mut self, snapshot: Snapshot) -> Result<OpCounts> {
+        self.act(move |ui| ui.accept_snapshot(snapshot))
+    }
+
+    pub(super) fn tick_clock(&mut self, delta_ms: u64) -> Result<OpCounts> {
+        self.clock
+            .advance_to(self.clock.now() + Duration::from_millis(delta_ms));
+        let now = self.clock.unix_ms() as u64;
+        self.act(move |ui| {
+            batch(|| {
+                ui.runtime_clock.set(now);
+                ui.utility_clock.set(now / 1000);
+            })
+        })
+    }
+
+    pub(super) fn navigate(&mut self, page: &'static str) -> Result<OpCounts> {
+        self.act(move |ui| {
+            if page == "review" {
+                review::open_compare(ui)
+            } else {
+                ui.navigate(page)
+            }
+        })
+    }
+
+    pub(super) fn requests(&self) -> Vec<StandaloneRpcRequest> {
+        self.driver.lock().requests.drain(..).collect()
+    }
+
+    pub(super) fn request(&self, method: &str) -> Result<StandaloneRpcRequest> {
+        let mut requests = self.requests();
+        ensure!(
+            requests.len() == 1 && requests[0].method == method,
+            "expected exactly {method}, got {:?}",
+            requests.iter().map(|r| r.method).collect::<Vec<_>>()
+        );
+        Ok(requests.pop().unwrap())
+    }
+
+    pub(super) fn respond(
+        &mut self,
+        request: StandaloneRpcRequest,
+        reply: Result<Value>,
+    ) -> Result<OpCounts> {
+        ensure!(
+            request.response.send(reply).is_ok(),
+            "{} response receiver dropped",
+            request.method
+        );
+        self.pump()
+    }
+
+    pub(super) fn idle(&self) -> Result<()> {
+        let driver = self.driver.lock();
+        ensure!(
+            driver.requests.is_empty(),
+            "unexpected queued RPCs: {:?}",
+            driver.requests.iter().map(|r| r.method).collect::<Vec<_>>()
+        );
+        Ok(())
+    }
+}
+
+type PerfMobileUiAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+#[derive(Default)]
+struct PerfMobileDriverState {
+    next: Option<PerfMobileUiAction>,
+    requests: VecDeque<StandaloneRpcRequest>,
+    clock: Clock,
+}
+
+type PerfMobileDriver = SimPropHandle<PerfMobileDriverState>;
+
+#[derive(Clone, PartialEq, Props)]
+struct MobilePerfAppProps {
+    #[prop(default)]
+    initial_snapshot: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    seed: Prop<u64>,
+    #[prop(default)]
+    driver: Prop<PerfMobileDriver>,
+}
+
+#[component]
+fn MobilePerfApp(props: MobilePerfAppProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let driver = props.driver.get_untracked();
+    let clock_ms = driver.lock().clock.clone();
+    let ui = Ui::with_clock(move || clock_ms.unix_ms() as u64);
+    let state = MobileState::new();
+    let req_driver = driver.clone();
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(props.seed.get_untracked()),
+        move |method, params, project| {
+            let (response, receive) = oneshot::channel();
+            req_driver.lock().requests.push_back(StandaloneRpcRequest {
+                method,
+                params,
+                project,
+                response,
+            });
+            async move { receive.await? }
+        },
+    );
+    let initial: Snapshot =
+        serde_json::from_value(props.initial_snapshot.get_untracked()).expect("initial snapshot");
+    let hosts: Vec<HostSummary> = initial.host_summaries.values().cloned().collect();
+    batch(move || {
+        ui.onboarded.set(true);
+        ui.window_size.set((412.0, 915.0));
+        ui.narrow.set(true);
+        ui.runtime_clock.set(now_ms);
+        ui.apply_hosts(hosts);
+        ui.snapshot.set(initial);
+        ui.snapshot_ready.set(true);
+    });
+    state.select_tab(MobileTab::Chats);
+    chats_state::init(ui);
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .w(px(0.))
+                .h(px(0.))
+                .label(PERF_ACT_CONTROL)
+                .on_press(move |_: &()| {
+                    let action = driver.lock().next.take().expect("queued mobile UI action");
+                    action(ui, state);
+                }),
+        )
+        .child(mobile::screen(ui, state))
+}
+
+/// Standalone snapshot-driven mounted Mobile UI (`canban_ui::mobile::screen`) driver with
+/// deterministic manual RPC queues and [`OpCounts`] telemetry.
+pub(super) struct PerfMobileSession {
+    core: Core<ApproxTextEngine>,
+    pub(super) mounted: MountedTree,
+    clock: Clock,
+    runtime: tokio::runtime::Runtime,
+    driver: PerfMobileDriver,
+}
+
+impl PerfMobileSession {
+    pub(super) fn new(now_ms: u64, seed: u64, initial: Snapshot) -> Result<Self> {
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (mut core, clock) = new_headless_core(412.0, 1800.0, now_ms);
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        core.set_tree_order_tracking(true);
+        let driver = PerfMobileDriver::new(PerfMobileDriverState {
+            clock: clock.clone(),
+            ..Default::default()
+        });
+        let capture = driver.clone();
+        let initial_val = serde_json::to_value(initial)?;
+        core.mount_root(&Root::new::<MobilePerfApp>(move || MobilePerfAppProps {
+            initial_snapshot: initial_val.clone().into(),
+            now_ms: now_ms.into(),
+            seed: seed.into(),
+            driver: capture.clone().into(),
+        }));
+        let mut mounted = MountedTree::default();
+        mounted.pump_perf(&mut core, &clock)?;
+        drop(_rt);
+        Ok(Self {
+            core,
+            mounted,
+            clock,
+            runtime,
+            driver,
+        })
+    }
+
+    pub(super) fn press(&mut self, label: &str) -> Result<OpCounts> {
+        let node = self
+            .mounted
+            .node(label)
+            .with_context(|| format!("missing mobile control {label:?}"))?;
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        ensure!(
+            self.core
+                .component_event(node, EventKind::Press, &EventPayload::None),
+            "Press handler missing on {node:?} ({label:?})"
+        );
+        self.mounted.pump_perf(&mut self.core, &self.clock)
+    }
+
+    pub(super) fn pump(&mut self) -> Result<OpCounts> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        self.mounted.pump_perf(&mut self.core, &self.clock)
+    }
+
+    pub(super) fn act(
+        &mut self,
+        action: impl FnOnce(Ui, MobileState) + Send + 'static,
+    ) -> Result<OpCounts> {
+        self.driver.lock().next.replace(Box::new(action));
+        self.press(PERF_ACT_CONTROL)
+    }
+
+    pub(super) fn read<T: Send + 'static>(
+        &mut self,
+        read: impl FnOnce(Ui, MobileState) -> T + Send + 'static,
+    ) -> Result<T> {
+        let result = Arc::new(Mutex::new(None));
+        let out = result.clone();
+        self.act(move |ui, st| {
+            out.lock().unwrap().replace(read(ui, st));
+        })?;
+        result
+            .lock()
+            .unwrap()
+            .take()
+            .context("mobile UI observation missing")
+    }
+
+    pub(super) fn requests(&self) -> Vec<StandaloneRpcRequest> {
+        self.driver.lock().requests.drain(..).collect()
+    }
 }

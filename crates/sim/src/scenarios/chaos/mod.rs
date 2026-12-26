@@ -1,0 +1,2350 @@
+//! Swarm-Testing Randomized Chaos DST + Deterministic Shrinker (`chaos::shrink`):
+//! - 6 focused deterministic Swarm Sub-Profiles (`ChaosSubProfile`: `DeliveryAndStorage`,
+//!   `WorkflowAndSchedule`, `AuthMultiClientBlackhole`, `SessionsMentionReclaimClock`,
+//!   `BundleGitHubPartition`, `FullMix`) selected deterministically from `seed` and preserved
+//!   verbatim by `chaos::shrink`.
+//! - Decomposed by domain ownership across:
+//!   - [`profile`]: typed [`ChaosProfile`] (`TopologyMode`, `DurabilityMode`, `FaultFlags`,
+//!     `FeatureFlags`), materialized [`ChaosStep`]/[`ChaosOp`] generator, and generic shrinker.
+//!   - [`faults`]: [`FaultState`] with explicit [`AuthSessionState`] & [`ArchiveProjectState`]
+//!     state machines, stream/storage/herdr/network/clock faults, dual-write failpoints & bundles.
+//!   - [`workflow_delivery`]: [`WorkflowDeliveryState`], worktree delivery batches, review/PR,
+//!     GitHub sync/polling, cron schedules, and interactive agent sessions.
+//!   - [`web_client`]: full-stack [`ChaosWebClient`] (`WebClientEngine`) participant.
+
+mod faults;
+mod profile;
+mod web_client;
+mod workflow_delivery;
+
+pub use profile::{
+    ChaosFault, ChaosFeature, ChaosOp, ChaosProfile, ChaosStep, ChaosSubProfile, DurabilityMode,
+    FaultFlags, FeatureFlags, ShrinkReport, TopologyMode, WebChaosOp, error_class_fingerprint,
+    generate_ops, profile_name, shrink_ops,
+};
+
+use self::{
+    faults::FaultState, profile::EditorInteraction, web_client::ChaosWebClient,
+    workflow_delivery::WorkflowDeliveryState,
+};
+use crate::{
+    oracle::InvariantOracle,
+    scenarios::finalize_digest,
+    world::{FsDurability, PRIMARY_CLIENT, SimWorld, SimWorldConfig, run_with_world},
+};
+use anyhow::{Context, Result, bail, ensure};
+use canban_types::{EnvEntryMeta, SyncAction, SyncItemState, unqualified_entity_id};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
+
+pub(super) const SECONDARY_CLIENT: &str = "ui-client-2";
+pub(super) const RPC_READ_TIMEOUT_MS: u64 =
+    canban_transport::DEFAULT_RPC_READ_TIMEOUT.as_millis() as u64;
+pub(super) const GH_REPO: &str = "acme/canban-sim";
+pub(super) const WEB_CHAOS_THEMES: [&str; 6] = [
+    "canban",
+    "dracula",
+    "nord",
+    "gruvbox",
+    "tokyo-night",
+    "one-dark",
+];
+
+pub(super) fn check_expected_chaos_err(op: &str, res: Result<Value>) -> Result<Option<Value>> {
+    match res {
+        Ok(val) => Ok(Some(val)),
+        Err(err) => {
+            let msg = format!("{err:#}").to_ascii_lowercase();
+            let expected = [
+                "offline",
+                "unavailable",
+                "connecting",
+                "reconnecting",
+                "partition",
+                "disconnected",
+                "not connected",
+                "connection",
+                "timed out",
+                "timeout",
+                "broken pipe",
+                "reset by peer",
+                "unexpected eof",
+                "closed",
+                "unreachable",
+                "not reachable",
+                "channel",
+                "auth_failed",
+                "revoked",
+                "unauthorized",
+                "re-authentication",
+                "revision",
+                "stale",
+                "conflict",
+                "draft_conflict",
+                "sqlite_busy",
+                "database is locked",
+                "sqlite_ioerr",
+                "disk i/o error",
+                "failpoint",
+                "outbox.mid_write_truncate",
+                "herdr.after_terminal_run_before_db_commit",
+                "herdr.after_send_before_db_commit",
+                "github.after_pr_write_before_db_commit",
+                "git.after_push_before_batch_finalize",
+                "archived",
+                "removed",
+                "restore the card before",
+                "terminal has no core binding",
+                "terminal has no runtime binding",
+                "terminal has no card agent run",
+                "agent has no terminal",
+                "original herdr core is unavailable",
+                "caller terminal",
+                "caller runtime",
+                "caller directory",
+                "already adopted",
+                "not live",
+                "provider conversation changed",
+                "already replied",
+                "end the previous agent",
+                "not retryable",
+                "not found",
+                "unknown card",
+                "unknown terminal",
+                "unknown workflow",
+                "unknown project",
+                "already active",
+                "already has an active",
+                "already running",
+                "already completed",
+                "already stopped",
+                "already ended",
+                "already exists",
+                "already merged",
+                "resolve the existing human decision",
+                "human review must be approved",
+                "resolve the existing pr delivery",
+                "resolved cards do not",
+                "resolved cards cannot",
+                "cannot be reopened",
+                "drop target changed",
+                "placed before itself",
+                "review is stale",
+                "merge unavailable",
+                "no commits",
+                "nothing to merge",
+                "no worktree",
+                "worktree",
+                "pull request",
+                "not linked",
+                "has no branch",
+                "only failed deliveries can be retried",
+                "only pending",
+                "not waiting",
+                "not active",
+                "workflow run is not",
+                "batch is not",
+                "batch test command",
+                "live terminal",
+                "unresolved",
+                "cherry-pick",
+                "schedule is disabled",
+                "terminal finished",
+                "finished",
+                "rate limit",
+                "403",
+                "409",
+                "422",
+                "429",
+                "500",
+                "503",
+                "simulated github",
+                "simulated herdr",
+                "herdr",
+                "no live",
+                "cursor_stale",
+            ]
+            .iter()
+            .any(|needle| msg.contains(needle));
+            if expected {
+                Ok(None)
+            } else {
+                bail!("Unexpected non-operational error during chaos op `{op}`: {err:#}");
+            }
+        }
+    }
+}
+
+/// Run the randomized Chaos DST scenario for `(seed, ops)`.
+pub fn run(seed: u64, ops: usize) -> Result<u64> {
+    let (profile, generated) = generate_ops(seed, ops);
+    run_ops(seed, &profile, &generated)
+}
+
+fn comment_snapshot(snapshot: &canban_types::Snapshot, id: &str) -> canban_types::Snapshot {
+    let mut frame = canban_types::Snapshot::default();
+    if let Some(card) = snapshot.cards.iter().find(|c| c.id == id) {
+        frame.projects.extend(
+            snapshot
+                .projects
+                .iter()
+                .filter(|p| p.id == card.project_id)
+                .cloned(),
+        );
+        frame.cards.push(card.clone());
+        if let Some(summary) = snapshot.card_summaries.get(id) {
+            frame.card_summaries.insert(id.to_owned(), summary.clone());
+        }
+        frame
+            .entity_hosts
+            .insert(id.to_owned(), snapshot.card_host(id).to_owned());
+    }
+    frame.host_summaries.clone_from(&snapshot.host_summaries);
+    frame
+}
+
+/// Core Kanban/Card/Terminal/Env/Draft/Subscription state owned by [`ChaosRunner`].
+struct ChaosCoreState {
+    all_hosts: Vec<String>,
+    remotes: Vec<String>,
+    host_projects: Vec<(String, String)>,
+    cards: Vec<TrackedCard>,
+    shell_terms: Vec<(String, String, String)>,
+    archived_cards: BTreeSet<String>,
+    draft_revs: BTreeMap<(String, String), u64>,
+    tracked_subs: Vec<(String, String, String)>,
+    env_secret_saved_count: u32,
+}
+
+/// Orchestrates a single Chaos DST execution across its cohesive domain sub-owners:
+/// [`ChaosCoreState`], [`FaultState`], and [`WorkflowDeliveryState`].
+struct ChaosRunner<'a> {
+    seed: u64,
+    profile: &'a ChaosProfile,
+    oracle: InvariantOracle,
+    core: ChaosCoreState,
+    faults: FaultState,
+    wf: WorkflowDeliveryState,
+}
+
+impl<'a> ChaosRunner<'a> {
+    fn setup(world: &mut SimWorld, seed: u64, profile: &'a ChaosProfile) -> Result<Self> {
+        let mut oracle = InvariantOracle::default();
+        let all_hosts = profile.hosts();
+        let remotes = profile.remote_hosts.clone();
+        let wf_host = "remote-a".to_owned();
+        let mut wf_dir = String::new();
+        let needs_git_repo = profile.has_feature(ChaosFeature::WorktreeDelivery)
+            || profile.has_feature(ChaosFeature::ReviewPr);
+
+        // Create one active project per host in deterministic order.
+        let mut host_projects: Vec<(String, String)> = Vec::new();
+        for host in &all_hosts {
+            let dir = world.project_dir(&format!("chaos-{host}"))?;
+            if host == &wf_host {
+                wf_dir = dir.clone();
+                WorkflowDeliveryState::configure_wf_git_repo(world, profile, seed, &wf_host, &dir);
+            }
+            let mut create_params = json!({
+                "host_id": host,
+                "name": format!("Chaos {host}"),
+                "directory": dir,
+            });
+            if host == &wf_host && needs_git_repo {
+                create_params["target_branch"] = json!("main");
+            }
+            let p = world.client_call("project.create", create_params, None)?;
+            let pid = p["id"].as_str().unwrap().to_owned();
+            let _ = world.client_call(
+                "scheduler.configure",
+                json!({ "max_agents": profile.max_agents, "idle_minutes": 1 }),
+                Some(&pid),
+            )?;
+            host_projects.push((host.clone(), pid));
+        }
+
+        let mut wf = WorkflowDeliveryState::setup(
+            world,
+            profile,
+            wf_host.clone(),
+            wf_dir,
+            &host_projects,
+            &remotes,
+        )?;
+        let faults = FaultState::setup(world, &mut oracle, profile, seed, &all_hosts, &remotes)?;
+        wf.setup_github(world, profile)?;
+
+        // Seed 1 initial card per host (2 on `wf_host` in delivery/review profiles) so early ops
+        // always have targets without risking exhausting the last active card.
+        let mut cards: Vec<TrackedCard> = Vec::new();
+        for (idx, (host, pid)) in host_projects.iter().enumerate() {
+            let seed_count = if host == &wf_host && needs_git_repo {
+                2
+            } else {
+                1
+            };
+            for sub in 0..seed_count {
+                let c = world.client_call(
+                    "card.create",
+                    canban_ui::with_ui_projection(
+                        "card.create",
+                        json!({
+                            "project_id": pid,
+                            "title": format!("Seed Card {idx}-{sub}"),
+                            "body": "initial",
+                        }),
+                    ),
+                    Some(pid),
+                )?;
+                let cid = c["id"].as_str().unwrap().to_owned();
+                oracle.observe_write_receipt(PRIMARY_CLIENT, host, &c)?;
+                oracle.record_ui_write_receipt(PRIMARY_CLIENT, "card.create", host, &c);
+                oracle.record_committed_card(
+                    server_key(host),
+                    &cid,
+                    pid,
+                    c["revision"].as_u64().unwrap_or(1),
+                );
+                cards.push(TrackedCard {
+                    host: host.clone(),
+                    pid: pid.clone(),
+                    cid,
+                    creator: PRIMARY_CLIENT,
+                    shared: true,
+                });
+            }
+        }
+
+        world.advance(Duration::from_millis(200))?;
+        oracle.check_step_invariants(world)?;
+
+        Ok(Self {
+            seed,
+            profile,
+            oracle,
+            core: ChaosCoreState {
+                all_hosts,
+                remotes,
+                host_projects,
+                cards,
+                shell_terms: Vec::new(),
+                archived_cards: BTreeSet::new(),
+                draft_revs: BTreeMap::new(),
+                tracked_subs: Vec::new(),
+                env_secret_saved_count: 0,
+            },
+            faults,
+            wf,
+        })
+    }
+
+    fn dispatch_op(&mut self, world: &mut SimWorld, step_idx: usize, op: &ChaosOp) -> Result<()> {
+        match op {
+            ChaosOp::HerdrFault { .. }
+            | ChaosOp::NetworkFault { .. }
+            | ChaosOp::CrashAndBounceServer { .. }
+            | ChaosOp::RemoteHostReboot { .. }
+            | ChaosOp::BounceClient { .. }
+            | ChaosOp::AdvanceTime { .. }
+            | ChaosOp::ClockFault { .. }
+            | ChaosOp::StreamFault { .. }
+            | ChaosOp::AuthRevokeRecover { .. }
+            | ChaosOp::ProjectArchiveRestore { .. }
+            | ChaosOp::StorageFault { .. }
+            | ChaosOp::HalfOpenBlackhole { .. }
+            | ChaosOp::ProjectBundleOp { .. }
+            | ChaosOp::DualWriteFailpoint { .. } => self.exec_fault_op(world, op),
+
+            ChaosOp::StartWorkflow { .. }
+            | ChaosOp::DecideWorkflow { .. }
+            | ChaosOp::StopWorkflow { .. }
+            | ChaosOp::ReportExecution { .. }
+            | ChaosOp::GitHubUpsertAndSync { .. }
+            | ChaosOp::ScheduleOp { .. }
+            | ChaosOp::WorktreeDeliveryOp { .. }
+            | ChaosOp::AgentSessionOp { .. }
+            | ChaosOp::WorkflowHotUpdate { .. }
+            | ChaosOp::ReviewAndPrOp { .. }
+            | ChaosOp::GitHubPollingOp { .. } => {
+                self.exec_workflow_delivery_op(world, step_idx, op)
+            }
+
+            _ => self.exec_core_op(world, op),
+        }
+    }
+
+    fn exec_core_op(&mut self, world: &mut SimWorld, op: &ChaosOp) -> Result<()> {
+        let seed = self.seed;
+        let stages = ["backlog", "develop", "review"];
+        match op {
+            ChaosOp::CreateCard { host_idx, tag } => {
+                let (host, pid) =
+                    &self.core.host_projects[*host_idx % self.core.host_projects.len()];
+                let rkey = format!("chaos-card-{seed}-{tag}");
+                let card_title = format!("Chaos Card #{tag}");
+                if let Some(res) = check_expected_chaos_err(
+                    "card.create",
+                    world.client_call(
+                        "card.create",
+                        canban_ui::with_ui_projection(
+                            "card.create",
+                            json!({
+                                "project_id": pid,
+                                "title": card_title,
+                                "body": format!("seed-{seed}-tag-{tag}"),
+                                "request_key": rkey,
+                            }),
+                        ),
+                        Some(pid),
+                    ),
+                )? && let Some(cid) = res["id"].as_str()
+                {
+                    let srv_name = server_key(host);
+                    let raw_cid = strip_host_id(cid);
+                    let offline_q = is_offline_queued(&res);
+                    if !offline_q {
+                        self.oracle
+                            .observe_write_receipt(PRIMARY_CLIENT, host, &res)?;
+                        self.oracle.record_ui_write_receipt(
+                            PRIMARY_CLIENT,
+                            "card.create",
+                            host,
+                            &res,
+                        );
+                    }
+                    let confirmed = if let Some(srv_card) = world
+                        .server(srv_name)
+                        .and_then(|s| s.snapshot().ok())
+                        .and_then(|snap| snap.cards.into_iter().find(|c| c.id == raw_cid))
+                    {
+                        self.oracle.record_committed_card(
+                            srv_name,
+                            &srv_card.id,
+                            &srv_card.project_id,
+                            srv_card.revision,
+                        );
+                        true
+                    } else {
+                        false
+                    };
+                    self.oracle.record_request_key_attempt_with_marker(
+                        srv_name,
+                        &rkey,
+                        "card.create",
+                        !offline_q && confirmed,
+                        card_title,
+                    );
+                    self.core.cards.push(TrackedCard {
+                        host: host.clone(),
+                        pid: pid.clone(),
+                        cid: cid.to_owned(),
+                        creator: PRIMARY_CLIENT,
+                        shared: confirmed,
+                    });
+                }
+            }
+            ChaosOp::UpdateCard { card_pick, tag } => {
+                if let Some((host, pid, cid)) = pick_active_card(
+                    world,
+                    PRIMARY_CLIENT,
+                    &self.core.cards,
+                    &self.core.archived_cards,
+                    *card_pick,
+                ) {
+                    let rev = lookup_card_rev(world, &cid);
+                    if let Some(res) = check_expected_chaos_err(
+                        "card.update",
+                        world.client_call(
+                            "card.update",
+                            canban_ui::with_ui_projection(
+                                "card.update",
+                                json!({
+                                    "card_id": cid,
+                                    "revision": rev,
+                                    "title": format!("Updated #{tag}"),
+                                    "body": format!("body-{tag}"),
+                                }),
+                            ),
+                            Some(&pid),
+                        ),
+                    )? && !is_offline_queued(&res)
+                    {
+                        self.oracle
+                            .observe_write_receipt(PRIMARY_CLIENT, &host, &res)?;
+                        self.oracle.record_ui_write_receipt(
+                            PRIMARY_CLIENT,
+                            "card.update",
+                            &host,
+                            &res,
+                        );
+                    }
+                }
+            }
+            ChaosOp::MoveCard {
+                card_pick,
+                stage_idx,
+                rank_mode,
+                before_pick,
+            } => {
+                if let Some((host, pid, cid)) = pick_active_card(
+                    world,
+                    PRIMARY_CLIENT,
+                    &self.core.cards,
+                    &self.core.archived_cards,
+                    *card_pick,
+                ) {
+                    let merged_snap = world.client_merged_snapshot()?;
+                    // Tracked remote IDs can be qualified even when the merged snapshot
+                    // uses raw IDs. Compare the host and raw identity before placing a Card.
+                    let raw_cid = unqualified_entity_id(&cid);
+                    let raw_pid = unqualified_entity_id(&pid);
+                    let cur_card = merged_snap.cards.iter().find(|c| {
+                        merged_snap.card_host(&c.id) == host
+                            && unqualified_entity_id(&c.id) == raw_cid
+                    });
+                    let rev = cur_card.map(|c| c.revision).unwrap_or(1);
+                    let cur_stage = cur_card
+                        .map(|c| c.stage.as_str())
+                        .unwrap_or("backlog")
+                        .to_owned();
+                    let mode = *rank_mode % 3;
+                    let target_stage = if mode == 2 {
+                        cur_stage.as_str()
+                    } else {
+                        stages[*stage_idx % stages.len()]
+                    };
+                    let mut params = json!({
+                        "card_id": cid,
+                        "revision": rev,
+                        "stage": target_stage,
+                    });
+                    let mut ranked_target: Option<Option<String>> = None;
+                    if mode != 0 {
+                        let mut peers: Vec<&canban_types::Card> = merged_snap
+                            .cards
+                            .iter()
+                            .filter(|c| {
+                                c.active()
+                                    && !c.resolved()
+                                    && merged_snap.card_host(&c.id) == host
+                                    && unqualified_entity_id(&c.project_id) == raw_pid
+                                    && c.stage == target_stage
+                                    && unqualified_entity_id(&c.id) != raw_cid
+                            })
+                            .collect();
+                        peers.sort_by(|a, b| a.board_cmp(b));
+                        let before_id = if peers.is_empty() || (mode == 2 && before_pick % 3 == 0) {
+                            None
+                        } else {
+                            Some(peers[*before_pick % peers.len()].id.clone())
+                        };
+                        params["before_card_id"] = match &before_id {
+                            Some(id) => json!(id),
+                            None => Value::Null,
+                        };
+                        ranked_target = Some(before_id);
+                    }
+                    let stream_cfg = world.stream_fault_policy().effective_config(Some(&host));
+                    let host_healthy_for_latency = !self.faults.partitioned_remotes.contains(&host)
+                        && !world.link_has_active_net_fault(PRIMARY_CLIENT, server_key(&host))
+                        && !stream_cfg.is_half_open_blackhole()
+                        && stream_cfg.extra_read_latency_ms == 0
+                        && stream_cfg.extra_write_latency_ms == 0;
+                    let t0_move = world.now_ms();
+                    if let Some(res) = check_expected_chaos_err(
+                        "card.move",
+                        world.client_call(
+                            "card.move",
+                            canban_ui::with_ui_projection("card.move", params),
+                            Some(&pid),
+                        ),
+                    )? && !is_offline_queued(&res)
+                    {
+                        if host_healthy_for_latency {
+                            let elapsed = world.now_ms().saturating_sub(t0_move);
+                            self.oracle.record_interactive_latency(
+                                world,
+                                "card.move",
+                                &host,
+                                elapsed,
+                                5_000,
+                            )?;
+                        }
+                        self.oracle
+                            .observe_write_receipt(PRIMARY_CLIENT, &host, &res)?;
+                        self.oracle.record_ui_write_receipt(
+                            PRIMARY_CLIENT,
+                            "card.move",
+                            &host,
+                            &res,
+                        );
+                        if ranked_target.is_some() {
+                            world.hit("chaos.ranked_card_move");
+                        }
+                    }
+                }
+            }
+            ChaosOp::ArchiveCard { card_pick } => {
+                // Always preserve at least 1 active server-confirmed card per host.
+                let mut host_active_counts: BTreeMap<String, usize> = BTreeMap::new();
+                for c in self
+                    .core
+                    .cards
+                    .iter()
+                    .filter(|c| c.shared && !self.core.archived_cards.contains(&c.cid))
+                {
+                    *host_active_counts.entry(c.host.clone()).or_insert(0) += 1;
+                }
+                let eligible_cards: Vec<TrackedCard> = self
+                    .core
+                    .cards
+                    .iter()
+                    .filter(|c| {
+                        c.shared
+                            && !self.core.archived_cards.contains(&c.cid)
+                            && host_active_counts.get(&c.host).copied().unwrap_or(0) > 1
+                    })
+                    .cloned()
+                    .collect();
+                if let Some((host, pid, cid)) = pick_active_card(
+                    world,
+                    PRIMARY_CLIENT,
+                    &eligible_cards,
+                    &self.core.archived_cards,
+                    *card_pick,
+                ) {
+                    {
+                        let rev = lookup_card_rev(world, &cid);
+                        let srv_name = server_key(&host);
+                        let raw_cid = strip_host_id(&cid);
+                        let stream_cfg = world.stream_fault_policy().effective_config(Some(&host));
+                        let host_healthy_for_latency =
+                            !self.faults.partitioned_remotes.contains(&host)
+                                && !world.link_has_active_net_fault(PRIMARY_CLIENT, srv_name)
+                                && !stream_cfg.is_half_open_blackhole()
+                                && stream_cfg.extra_read_latency_ms == 0
+                                && stream_cfg.extra_write_latency_ms == 0;
+                        let t0_arch = world.now_ms();
+                        let archive_res = check_expected_chaos_err(
+                            "card.archive",
+                            world.client_call(
+                                "card.archive",
+                                canban_ui::with_ui_projection(
+                                    "card.archive",
+                                    json!({ "card_id": cid, "revision": rev, "view": "full" }),
+                                ),
+                                Some(&pid),
+                            ),
+                        )?;
+                        if let Some(ref res) = archive_res
+                            && !is_offline_queued(res)
+                        {
+                            if host_healthy_for_latency {
+                                let elapsed = world.now_ms().saturating_sub(t0_arch);
+                                self.oracle.record_interactive_latency(
+                                    world,
+                                    "card.archive",
+                                    &host,
+                                    elapsed,
+                                    5_000,
+                                )?;
+                            }
+                            self.oracle
+                                .observe_write_receipt(PRIMARY_CLIENT, &host, res)?;
+                            self.oracle.record_ui_write_receipt(
+                                PRIMARY_CLIENT,
+                                "card.archive",
+                                &host,
+                                res,
+                            );
+                        }
+                        let archived_ok = archive_res.is_some();
+                        let server_archived = world
+                            .server(srv_name)
+                            .and_then(|s| s.snapshot().ok())
+                            .and_then(|snap| snap.cards.into_iter().find(|c| c.id == raw_cid))
+                            .is_some_and(|c| !c.active());
+                        if archived_ok || server_archived {
+                            self.core.archived_cards.insert(cid);
+                        }
+                    }
+                }
+            }
+            ChaosOp::AddComment { card_pick, tag } => {
+                if let Some((host, pid, cid)) = pick_active_card(
+                    world,
+                    PRIMARY_CLIENT,
+                    &self.core.cards,
+                    &self.core.archived_cards,
+                    *card_pick,
+                ) {
+                    let (body, params) = match *tag % 5 {
+                        0 => {
+                            let b = format!("@reviewer chaos-comment-{tag}");
+                            (b.clone(), json!({ "card_id": cid, "body": b }))
+                        }
+                        1 => {
+                            let b = format!("chaos-comment-suppressed-{tag}");
+                            (
+                                b.clone(),
+                                json!({ "card_id": cid, "body": b, "mentions": [] }),
+                            )
+                        }
+                        _ => {
+                            let b = format!("chaos-comment-{tag}");
+                            (b.clone(), json!({ "card_id": cid, "body": b }))
+                        }
+                    };
+                    if let Some(res) = check_expected_chaos_err(
+                        "comment.add",
+                        world.client_call(
+                            "comment.add",
+                            canban_ui::with_ui_projection("comment.add", params),
+                            Some(&pid),
+                        ),
+                    )? {
+                        if !is_offline_queued(&res) {
+                            self.oracle.record_ui_write_receipt(
+                                PRIMARY_CLIENT,
+                                "comment.add",
+                                &host,
+                                &res,
+                            );
+                        }
+                        let srv_name = server_key(&host);
+                        let raw_cid = strip_host_id(&cid);
+                        if world
+                            .server(srv_name)
+                            .and_then(|s| s.events().ok())
+                            .is_some_and(|evs| {
+                                evs.iter().any(|e| {
+                                    e.card_id == raw_cid
+                                        && e.kind == "comment.created"
+                                        && (e.data["body"].as_str() == Some(body.as_str())
+                                            || e.message == body)
+                                })
+                            })
+                        {
+                            self.oracle
+                                .record_committed_comment(srv_name, &raw_cid, body);
+                        }
+                    }
+                }
+            }
+            ChaosOp::ListCards { host_idx } => {
+                let (_host, pid) =
+                    &self.core.host_projects[*host_idx % self.core.host_projects.len()];
+                let _ = check_expected_chaos_err(
+                    "card.list",
+                    world.client_call(
+                        "card.list",
+                        json!({ "project_id": pid, "limit": 5 }),
+                        Some(pid),
+                    ),
+                )?;
+                world.hit("chaos.card_list");
+            }
+            ChaosOp::ReadTimeline { card_pick } => {
+                if let Some((_host, pid, cid)) = pick_active_card(
+                    world,
+                    PRIMARY_CLIENT,
+                    &self.core.cards,
+                    &self.core.archived_cards,
+                    *card_pick,
+                ) && let Some(val) = check_expected_chaos_err(
+                    "timeline.list",
+                    world.client_call(
+                        "timeline.list",
+                        canban_ui::with_ui_projection(
+                            "timeline.list",
+                            json!({ "card_id": cid, "tail": true, "limit": 30 }),
+                        ),
+                        Some(&pid),
+                    ),
+                )? {
+                    let parsed = canban_ui::presenter::parse_timeline_page(&val);
+                    let mut tl_state = canban_ui::presenter::CardTimelineState::default();
+                    let writes = self.oracle.shadow_ui_writes_mut(PRIMARY_CLIENT);
+                    canban_ui::presenter::apply_tail_page(
+                        &mut tl_state,
+                        parsed.events,
+                        parsed.highwater,
+                        parsed.has_more_before,
+                        parsed.oldest_sequence,
+                        writes,
+                        &cid,
+                    );
+                    ensure!(
+                        tl_state.initialized
+                            && tl_state.highwater < u64::MAX
+                            && tl_state
+                                .events
+                                .windows(2)
+                                .all(|w| w[0].sequence <= w[1].sequence),
+                        "UI CardTimelineState invariant failed on {cid}: highwater={} len={}",
+                        tl_state.highwater,
+                        tl_state.events.len()
+                    );
+                }
+            }
+            ChaosOp::OpenAndCheckCard { card_pick } => {
+                if let Some((host, pid, cid)) = pick_active_card(
+                    world,
+                    PRIMARY_CLIENT,
+                    &self.core.cards,
+                    &self.core.archived_cards,
+                    *card_pick,
+                ) {
+                    let visible = world
+                        .client_merged_snapshot()?
+                        .cards
+                        .iter()
+                        .any(|c| c.id == cid && c.active());
+                    if visible {
+                        let res =
+                            InvariantOracle::assert_card_complete_and_readable(world, &cid, &pid)
+                                .map(|_| Value::Null);
+                        if self.faults.auth.is_host_revoked(&host) {
+                            let _ = check_expected_chaos_err("open_card(revoked)", res)?;
+                        } else {
+                            let _ = res?;
+                        }
+                    }
+                }
+            }
+            ChaosOp::CreateShellTerminal { host_idx, tag } => {
+                let (host, pid) =
+                    &self.core.host_projects[*host_idx % self.core.host_projects.len()];
+                if let Some(res) = check_expected_chaos_err(
+                    "terminal.create",
+                    world.client_call(
+                        "terminal.create",
+                        json!({ "project_id": pid, "name": format!("Chaos Shell {tag}") }),
+                        Some(pid),
+                    ),
+                )? && let Some(tid) = res["id"].as_str()
+                {
+                    if !is_offline_queued(&res) {
+                        self.oracle.record_ui_write_receipt(
+                            PRIMARY_CLIENT,
+                            "terminal.create",
+                            host,
+                            &res,
+                        );
+                    }
+                    let tid = tid.to_owned();
+                    let runtime = &res["runtime"];
+                    // Failed launches retain an error row but have no observed terminal
+                    // location. Project placement applies to a successfully launched shell.
+                    let failed_launch = runtime["state"] == "unknown"
+                        && runtime["connection"] == "unavailable"
+                        && runtime["terminal"].is_null()
+                        && runtime["error"].as_str().is_some_and(|e| !e.is_empty());
+                    if !failed_launch
+                        && world
+                            .client_merged_snapshot()?
+                            .terminals
+                            .iter()
+                            .any(|t| t.id == tid)
+                    {
+                        InvariantOracle::assert_terminal_in_project(world, &tid, pid)?;
+                    }
+                    self.core.shell_terms.push((host.clone(), pid.clone(), tid));
+                }
+            }
+            ChaosOp::EndShellTerminal { term_pick } => {
+                if !self.core.shell_terms.is_empty() {
+                    let idx = *term_pick % self.core.shell_terms.len();
+                    let (_host, pid, tid) = self.core.shell_terms.remove(idx);
+                    let snap = world.client_merged_snapshot()?;
+                    let rows = canban_ui::terminals::entries(&snap);
+                    if rows.iter().any(|e| e.saved.id == tid) {
+                        let _ = InvariantOracle::assert_close_fallback_priority(
+                            &snap,
+                            &rows,
+                            &BTreeSet::new(),
+                            &tid,
+                        )?;
+                    }
+                    let _ = check_expected_chaos_err(
+                        "terminal.end",
+                        world.client_call(
+                            "terminal.end",
+                            json!({ "terminal_id": tid }),
+                            Some(&pid),
+                        ),
+                    )?;
+                }
+            }
+            ChaosOp::SaveGlobalEnv { tag, with_secret } => {
+                if self.profile.is_desktop_local() {
+                    let mut entries = serde_json::Map::new();
+                    entries.insert(
+                        "CHAOS_PLAIN".into(),
+                        json!({ "kind": "plain", "value": format!("val-{tag}") }),
+                    );
+                    if *with_secret {
+                        let sec = format!("sk-chaos-{seed}-{tag}");
+                        self.oracle.track_secret(sec.clone());
+                        entries.insert(
+                            "CHAOS_SECRET".into(),
+                            json!({ "kind": "secret", "value": sec }),
+                        );
+                        self.core.env_secret_saved_count += 1;
+                        if !self.faults.partitioned_remotes.is_empty() {
+                            self.oracle.mark_secret_queued_offline();
+                        }
+                    }
+                    let expected_plain = EnvEntryMeta::Plain {
+                        value: format!("val-{tag}"),
+                    };
+                    if let Some(res) = check_expected_chaos_err(
+                        "env.save",
+                        world.client_call(
+                            "env.save",
+                            json!({
+                                "scope": "global",
+                                "target_id": "",
+                                "entries": Value::Object(entries),
+                            }),
+                            None,
+                        ),
+                    )? {
+                        if !is_offline_queued(&res) {
+                            self.oracle.record_ui_write_receipt(
+                                PRIMARY_CLIENT,
+                                "env.save",
+                                "local",
+                                &res,
+                            );
+                        }
+                        if world
+                            .server("local-server")
+                            .and_then(|s| s.snapshot().ok())
+                            .is_some_and(|snap| {
+                                snap.global_env.get("CHAOS_PLAIN") == Some(&expected_plain)
+                            })
+                        {
+                            self.oracle.record_committed_env(
+                                "local-server",
+                                "CHAOS_PLAIN",
+                                expected_plain,
+                            );
+                        }
+                    }
+                    let _ = check_expected_chaos_err(
+                        "env.sync",
+                        world.client_sync_global_env_now().map(|()| Value::Null),
+                    )?;
+                    world.hit("chaos.env_save");
+                }
+            }
+            ChaosOp::ViewerPresence { card_pick, attach } => {
+                if let Some((_host, pid, cid)) = pick_active_card(
+                    world,
+                    PRIMARY_CLIENT,
+                    &self.core.cards,
+                    &self.core.archived_cards,
+                    *card_pick,
+                ) {
+                    let payload = if *attach {
+                        json!({
+                            "client_id": "chaos-viewer",
+                            "card_id": cid,
+                            "terminal_id": null,
+                        })
+                    } else {
+                        json!({
+                            "client_id": "chaos-viewer",
+                            "card_id": null,
+                            "terminal_id": null,
+                        })
+                    };
+                    let _ = check_expected_chaos_err(
+                        "viewer.presence",
+                        world.client_call("viewer.presence", payload, Some(&pid)),
+                    )?;
+                    world.hit("chaos.viewer_presence");
+                }
+            }
+            ChaosOp::NotificationsReadAll => {
+                let _ = check_expected_chaos_err(
+                    "notifications.read_all",
+                    world.client_call("notifications.read_all", json!({}), None),
+                )?;
+            }
+            ChaosOp::MultiClientRace {
+                kind,
+                remote_idx,
+                card_pick,
+                stage_idx,
+                tag,
+            } => {
+                if self.profile.has_feature(ChaosFeature::MultiClient)
+                    && !self.core.remotes.is_empty()
+                {
+                    let target_host =
+                        self.core.remotes[*remote_idx % self.core.remotes.len()].clone();
+                    let target_pid = self
+                        .core
+                        .host_projects
+                        .iter()
+                        .find(|(h, _)| h == &target_host)
+                        .map(|(_, p)| p.clone())
+                        .unwrap();
+                    let remote_active: Vec<(String, String, String)> = self
+                        .core
+                        .cards
+                        .iter()
+                        .filter(|c| {
+                            c.shared
+                                && c.host != "local"
+                                && !self.core.archived_cards.contains(&c.cid)
+                        })
+                        .map(|c| (c.host.clone(), c.pid.clone(), c.cid.clone()))
+                        .collect();
+
+                    match kind % 5 {
+                        0 => {
+                            let h1 = world.client_spawn_on(
+                                PRIMARY_CLIENT,
+                                "card.create",
+                                canban_ui::with_ui_projection(
+                                    "card.create",
+                                    json!({
+                                        "project_id": target_pid,
+                                        "title": format!("Race C1 #{tag}"),
+                                        "body": format!("c1-{seed}-{tag}"),
+                                    }),
+                                ),
+                                Some(&target_pid),
+                            )?;
+                            let h2 = world.client_spawn_on(
+                                SECONDARY_CLIENT,
+                                "card.create",
+                                canban_ui::with_ui_projection(
+                                    "card.create",
+                                    json!({
+                                        "project_id": target_pid,
+                                        "title": format!("Race C2 #{tag}"),
+                                        "body": format!("c2-{seed}-{tag}"),
+                                    }),
+                                ),
+                                Some(&target_pid),
+                            )?;
+                            world.advance(Duration::from_millis(20))?;
+                            let r1 = check_expected_chaos_err(
+                                "race.c1.card.create",
+                                world.await_call(h1, 60_000),
+                            )?;
+                            let r2 = check_expected_chaos_err(
+                                "race.c2.card.create",
+                                world.await_call(h2, 60_000),
+                            )?;
+                            for (creator, res_opt) in [(PRIMARY_CLIENT, r1), (SECONDARY_CLIENT, r2)]
+                            {
+                                if let Some(res) = res_opt
+                                    && let Some(cid) = res["id"].as_str()
+                                {
+                                    if !is_offline_queued(&res) {
+                                        self.oracle.observe_write_receipt(
+                                            creator,
+                                            &target_host,
+                                            &res,
+                                        )?;
+                                        self.oracle.record_ui_write_receipt(
+                                            creator,
+                                            "card.create",
+                                            &target_host,
+                                            &res,
+                                        );
+                                    }
+                                    let raw_cid = strip_host_id(cid);
+                                    let confirmed = if let Some(srv_card) = world
+                                        .server(&target_host)
+                                        .and_then(|s| s.snapshot().ok())
+                                        .and_then(|snap| {
+                                            snap.cards.into_iter().find(|c| c.id == raw_cid)
+                                        }) {
+                                        self.oracle.record_committed_card(
+                                            &target_host,
+                                            &srv_card.id,
+                                            &srv_card.project_id,
+                                            srv_card.revision,
+                                        );
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    self.core.cards.push(TrackedCard {
+                                        host: target_host.clone(),
+                                        pid: target_pid.clone(),
+                                        cid: cid.to_owned(),
+                                        creator,
+                                        shared: confirmed,
+                                    });
+                                }
+                            }
+                            world.hit("chaos.multi_client_race");
+                        }
+                        1 if !remote_active.is_empty() => {
+                            let (host, pid, cid) =
+                                remote_active[*card_pick % remote_active.len()].clone();
+                            let rev1 = lookup_card_rev_on(world, PRIMARY_CLIENT, &cid);
+                            let rev2 = lookup_card_rev_on(world, SECONDARY_CLIENT, &cid);
+                            let p1 = json!({
+                                "card_id": cid,
+                                "revision": rev1,
+                                "title": format!("Race Title C1 #{tag}"),
+                            });
+                            let p2 = if tag.is_multiple_of(2) {
+                                json!({
+                                    "card_id": cid,
+                                    "revision": rev2,
+                                    "body": format!("Race Disjoint Body C2 #{tag}"),
+                                })
+                            } else {
+                                json!({
+                                    "card_id": cid,
+                                    "revision": rev2,
+                                    "title": format!("Race Title C2 #{tag}"),
+                                })
+                            };
+                            let h1 = world.client_spawn_on(
+                                PRIMARY_CLIENT,
+                                "card.update",
+                                canban_ui::with_ui_projection("card.update", p1),
+                                Some(&pid),
+                            )?;
+                            let h2 = world.client_spawn_on(
+                                SECONDARY_CLIENT,
+                                "card.update",
+                                canban_ui::with_ui_projection("card.update", p2),
+                                Some(&pid),
+                            )?;
+                            world.advance(Duration::from_millis(20))?;
+                            if let Some(res1) = check_expected_chaos_err(
+                                "race.c1.card.update",
+                                world.await_call(h1, 60_000),
+                            )? && !is_offline_queued(&res1)
+                            {
+                                self.oracle
+                                    .observe_write_receipt(PRIMARY_CLIENT, &host, &res1)?;
+                                self.oracle.record_ui_write_receipt(
+                                    PRIMARY_CLIENT,
+                                    "card.update",
+                                    &host,
+                                    &res1,
+                                );
+                            }
+                            if let Some(res2) = check_expected_chaos_err(
+                                "race.c2.card.update",
+                                world.await_call(h2, 60_000),
+                            )? && !is_offline_queued(&res2)
+                            {
+                                self.oracle.observe_write_receipt(
+                                    SECONDARY_CLIENT,
+                                    &host,
+                                    &res2,
+                                )?;
+                                self.oracle.record_ui_write_receipt(
+                                    SECONDARY_CLIENT,
+                                    "card.update",
+                                    &host,
+                                    &res2,
+                                );
+                            }
+                            world.hit("chaos.multi_client_race");
+                        }
+                        2 if !remote_active.is_empty() => {
+                            let (host, pid, cid) =
+                                remote_active[*card_pick % remote_active.len()].clone();
+                            let rev1 = lookup_card_rev_on(world, PRIMARY_CLIENT, &cid);
+                            let rev2 = lookup_card_rev_on(world, SECONDARY_CLIENT, &cid);
+                            let s1 = stages[*stage_idx % stages.len()];
+                            let s2 = stages[(*stage_idx + 1) % stages.len()];
+                            let h1 = world.client_spawn_on(
+                                PRIMARY_CLIENT,
+                                "card.move",
+                                canban_ui::with_ui_projection(
+                                    "card.move",
+                                    json!({ "card_id": cid, "revision": rev1, "stage": s1 }),
+                                ),
+                                Some(&pid),
+                            )?;
+                            let h2 = world.client_spawn_on(
+                                SECONDARY_CLIENT,
+                                "card.move",
+                                canban_ui::with_ui_projection(
+                                    "card.move",
+                                    json!({ "card_id": cid, "revision": rev2, "stage": s2 }),
+                                ),
+                                Some(&pid),
+                            )?;
+                            world.advance(Duration::from_millis(20))?;
+                            if let Some(res1) = check_expected_chaos_err(
+                                "race.c1.card.move",
+                                world.await_call(h1, 60_000),
+                            )? && !is_offline_queued(&res1)
+                            {
+                                self.oracle
+                                    .observe_write_receipt(PRIMARY_CLIENT, &host, &res1)?;
+                                self.oracle.record_ui_write_receipt(
+                                    PRIMARY_CLIENT,
+                                    "card.move",
+                                    &host,
+                                    &res1,
+                                );
+                            }
+                            if let Some(res2) = check_expected_chaos_err(
+                                "race.c2.card.move",
+                                world.await_call(h2, 60_000),
+                            )? && !is_offline_queued(&res2)
+                            {
+                                self.oracle.observe_write_receipt(
+                                    SECONDARY_CLIENT,
+                                    &host,
+                                    &res2,
+                                )?;
+                                self.oracle.record_ui_write_receipt(
+                                    SECONDARY_CLIENT,
+                                    "card.move",
+                                    &host,
+                                    &res2,
+                                );
+                            }
+                            world.hit("chaos.multi_client_race");
+                        }
+                        3 if !remote_active.is_empty() => {
+                            let (host, pid, cid) =
+                                remote_active[*card_pick % remote_active.len()].clone();
+                            let body1 = format!("race-c1-comment-{tag}");
+                            let body2 = format!("race-c2-comment-{tag}");
+                            let h1 = world.client_spawn_on(
+                                PRIMARY_CLIENT,
+                                "comment.add",
+                                json!({ "card_id": cid, "body": body1 }),
+                                Some(&pid),
+                            )?;
+                            let h2 = world.client_spawn_on(
+                                SECONDARY_CLIENT,
+                                "comment.add",
+                                json!({ "card_id": cid, "body": body2 }),
+                                Some(&pid),
+                            )?;
+                            world.advance(Duration::from_millis(20))?;
+                            let r1 = check_expected_chaos_err(
+                                "race.c1.comment.add",
+                                world.await_call(h1, 60_000),
+                            )?;
+                            let r2 = check_expected_chaos_err(
+                                "race.c2.comment.add",
+                                world.await_call(h2, 60_000),
+                            )?;
+                            let raw_cid = strip_host_id(&cid);
+                            if let Some(evs) = world.server(&host).and_then(|s| s.events().ok()) {
+                                for (ok, body) in [(r1.is_some(), body1), (r2.is_some(), body2)] {
+                                    if ok
+                                        && evs.iter().any(|e| {
+                                            e.card_id == raw_cid
+                                                && e.kind == "comment.created"
+                                                && (e.data["body"].as_str() == Some(body.as_str())
+                                                    || e.message == body)
+                                        })
+                                    {
+                                        self.oracle.record_committed_comment(&host, &raw_cid, body);
+                                    }
+                                }
+                            }
+                            world.hit("chaos.multi_client_race");
+                        }
+                        _ if remote_active.len() > self.core.remotes.len() => {
+                            let (host, pid, cid) =
+                                remote_active[*card_pick % remote_active.len()].clone();
+                            let rev1 = lookup_card_rev_on(world, PRIMARY_CLIENT, &cid);
+                            let rev2 = lookup_card_rev_on(world, SECONDARY_CLIENT, &cid);
+                            let h1 = world.client_spawn_on(
+                                PRIMARY_CLIENT,
+                                "card.update",
+                                json!({
+                                    "card_id": cid,
+                                    "revision": rev1,
+                                    "body": format!("race-vs-archive-{tag}"),
+                                }),
+                                Some(&pid),
+                            )?;
+                            let stream_cfg =
+                                world.stream_fault_policy().effective_config(Some(&host));
+                            let host_healthy_for_latency = !self
+                                .faults
+                                .partitioned_remotes
+                                .contains(&host)
+                                && !world
+                                    .link_has_active_net_fault(PRIMARY_CLIENT, server_key(&host))
+                                && !stream_cfg.is_half_open_blackhole()
+                                && stream_cfg.extra_read_latency_ms == 0
+                                && stream_cfg.extra_write_latency_ms == 0;
+                            let t0_race_arch = world.now_ms();
+                            let h2 = world.client_spawn_on(
+                                SECONDARY_CLIENT,
+                                "card.archive",
+                                json!({ "card_id": cid, "revision": rev2 }),
+                                Some(&pid),
+                            )?;
+                            world.advance(Duration::from_millis(20))?;
+                            let _ = check_expected_chaos_err(
+                                "race.c1.update_vs_archive",
+                                world.await_call(h1, 60_000),
+                            )?;
+                            let arch_res = check_expected_chaos_err(
+                                "race.c2.card.archive",
+                                world.await_call(h2, 60_000),
+                            )?;
+                            if let Some(ref res) = arch_res
+                                && !is_offline_queued(res)
+                                && host_healthy_for_latency
+                            {
+                                let elapsed = world.now_ms().saturating_sub(t0_race_arch);
+                                self.oracle.record_interactive_latency(
+                                    world,
+                                    "card.archive",
+                                    &host,
+                                    elapsed,
+                                    5_000,
+                                )?;
+                            }
+                            let arch_ok = arch_res.is_some();
+                            let raw_cid = strip_host_id(&cid);
+                            let server_archived = world
+                                .server(&host)
+                                .and_then(|s| s.snapshot().ok())
+                                .and_then(|snap| snap.cards.into_iter().find(|c| c.id == raw_cid))
+                                .is_some_and(|c| !c.active());
+                            if arch_ok || server_archived {
+                                self.core.archived_cards.insert(cid);
+                            }
+                            world.hit("chaos.multi_client_race");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ChaosOp::DraftOp {
+                kind,
+                host_idx,
+                draft_pick,
+                tag,
+            } => {
+                if self.profile.has_feature(ChaosFeature::Drafts) {
+                    let (host, pid) =
+                        self.core.host_projects[*host_idx % self.core.host_projects.len()].clone();
+                    let draft_id = format!("new-card:chaos-{seed}-{}", *draft_pick % 3);
+                    let key = (host.clone(), draft_id.clone());
+                    let cur_rev = self.core.draft_revs.get(&key).copied().unwrap_or(0);
+                    match kind % 4 {
+                        0 | 1 => {
+                            // Create or update draft at expected revision.
+                            if let Some(saved) = check_expected_chaos_err(
+                                "draft.save",
+                                world.client_call(
+                                    "draft.save",
+                                    json!({
+                                        "host_id": host,
+                                        "id": draft_id,
+                                        "revision": cur_rev,
+                                        "data": {
+                                            "title": format!("Chaos Draft {tag}"),
+                                            "body": format!("draft-body-{seed}-{tag}"),
+                                        },
+                                    }),
+                                    Some(&pid),
+                                ),
+                            )? {
+                                if let Some(new_rev) = saved["revision"].as_u64() {
+                                    self.core.draft_revs.insert(key, new_rev);
+                                }
+                                world.hit("chaos.draft_ops");
+                            }
+                        }
+                        2 => {
+                            // Intentionally test stale revision conflict (or tombstone if rev >= 2).
+                            let (rev_to_send, data) = if cur_rev >= 2 && tag.is_multiple_of(2) {
+                                (cur_rev, Value::Null)
+                            } else {
+                                (
+                                    cur_rev.saturating_sub(1),
+                                    json!({ "title": format!("Stale Draft {tag}") }),
+                                )
+                            };
+                            if let Some(saved) = check_expected_chaos_err(
+                                "draft.save(conflict_or_tombstone)",
+                                world.client_call(
+                                    "draft.save",
+                                    json!({
+                                        "host_id": host,
+                                        "id": draft_id,
+                                        "revision": rev_to_send,
+                                        "data": data,
+                                    }),
+                                    Some(&pid),
+                                ),
+                            )? && let Some(new_rev) = saved["revision"].as_u64()
+                            {
+                                self.core.draft_revs.insert(key, new_rev);
+                            }
+                            world.hit("chaos.draft_ops");
+                        }
+                        _ => {
+                            // `draft.list`
+                            if check_expected_chaos_err(
+                                "draft.list",
+                                world.client_call(
+                                    "draft.list",
+                                    json!({ "host_id": host }),
+                                    Some(&pid),
+                                ),
+                            )?
+                            .is_some()
+                            {
+                                world.hit("chaos.draft_ops");
+                            }
+                        }
+                    }
+                }
+            }
+            ChaosOp::SubscriptionOp {
+                kind,
+                card_pick,
+                tag,
+            } => {
+                if self.profile.has_feature(ChaosFeature::Subscriptions) {
+                    match kind % 5 {
+                        0 => {
+                            // Register a durable consumer subscription on an active card.
+                            if let Some((host, pid, cid)) = pick_active_card(
+                                world,
+                                PRIMARY_CLIENT,
+                                &self.core.cards,
+                                &self.core.archived_cards,
+                                *card_pick,
+                            ) && self.core.tracked_subs.len() < 6
+                                && let Some(sub) = check_expected_chaos_err(
+                                    "subscription.save",
+                                    world.client_call(
+                                        "subscription.save",
+                                        json!({
+                                            "host_id": host,
+                                            "revision": 0,
+                                            "enabled": true,
+                                            "selector": {
+                                                "card_id": cid,
+                                                "types": ["comment.*", "card.*"],
+                                            },
+                                            "target": { "type": "consumer" },
+                                        }),
+                                        Some(&pid),
+                                    ),
+                                )?
+                                && let Some(sid) = sub["id"].as_str()
+                            {
+                                self.core.tracked_subs.push((host, pid, sid.to_owned()));
+                                world.hit("chaos.subscription_ops");
+                            }
+                        }
+                        1 => {
+                            // `subscription.list` on `self.wf.wf_host`.
+                            if check_expected_chaos_err(
+                                "subscription.list",
+                                world.client_call(
+                                    "subscription.list",
+                                    json!({ "host_id": self.wf.wf_host }),
+                                    Some(&self.wf.wf_pid),
+                                ),
+                            )?
+                            .is_some()
+                            {
+                                world.hit("chaos.subscription_ops");
+                            }
+                        }
+                        2 => {
+                            // `event.list` on `self.wf.wf_host`.
+                            if check_expected_chaos_err(
+                                "event.list",
+                                world.client_call(
+                                    "event.list",
+                                    json!({
+                                        "host_id": self.wf.wf_host,
+                                        "after": 0,
+                                        "limit": 50,
+                                    }),
+                                    Some(&self.wf.wf_pid),
+                                ),
+                            )?
+                            .is_some()
+                            {
+                                world.hit("chaos.subscription_ops");
+                            }
+                        }
+                        3 => {
+                            // `subscription.deliveries` + `subscription.ack` on pending deliveries.
+                            if !self.core.tracked_subs.is_empty() {
+                                let (host, pid, sid) = self.core.tracked_subs
+                                    [*card_pick % self.core.tracked_subs.len()]
+                                .clone();
+                                if let Some(deliv) = check_expected_chaos_err(
+                                    "subscription.deliveries",
+                                    world.client_call(
+                                        "subscription.deliveries",
+                                        json!({ "host_id": host, "subscription_id": sid }),
+                                        Some(&pid),
+                                    ),
+                                )? {
+                                    world.hit("chaos.subscription_ops");
+                                    if let Some(pending_id) = deliv.as_array().and_then(|arr| {
+                                        arr.iter()
+                                            .find(|d| d["state"] == "pending")
+                                            .and_then(|d| d["id"].as_str())
+                                    }) {
+                                        let _ = check_expected_chaos_err(
+                                            "subscription.ack",
+                                            world.client_call(
+                                                "subscription.ack",
+                                                json!({
+                                                    "host_id": host,
+                                                    "delivery_id": pending_id,
+                                                }),
+                                                Some(&pid),
+                                            ),
+                                        )?;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            // `subscription.retry` if any failed delivery exists, else emit a
+                            // comment on a subscribed card to drive delivery generation.
+                            if !self.core.tracked_subs.is_empty() {
+                                let (host, pid, sid) = self.core.tracked_subs
+                                    [*card_pick % self.core.tracked_subs.len()]
+                                .clone();
+                                if let Some(deliv) = check_expected_chaos_err(
+                                    "subscription.deliveries(retry_scan)",
+                                    world.client_call(
+                                        "subscription.deliveries",
+                                        json!({ "host_id": host, "subscription_id": sid }),
+                                        Some(&pid),
+                                    ),
+                                )? {
+                                    if let Some(failed_id) = deliv.as_array().and_then(|arr| {
+                                        arr.iter()
+                                            .find(|d| d["state"] == "failed")
+                                            .and_then(|d| d["id"].as_str())
+                                    }) {
+                                        let _ = check_expected_chaos_err(
+                                            "subscription.retry",
+                                            world.client_call(
+                                                "subscription.retry",
+                                                json!({
+                                                    "host_id": host,
+                                                    "delivery_id": failed_id,
+                                                }),
+                                                Some(&pid),
+                                            ),
+                                        )?;
+                                    }
+                                    world.hit("chaos.subscription_ops");
+                                }
+                            } else if let Some((_host, pid, cid)) = pick_active_card(
+                                world,
+                                PRIMARY_CLIENT,
+                                &self.core.cards,
+                                &self.core.archived_cards,
+                                *card_pick,
+                            ) {
+                                let _ = check_expected_chaos_err(
+                                    "comment.add(sub_seed)",
+                                    world.client_call(
+                                        "comment.add",
+                                        json!({
+                                            "card_id": cid,
+                                            "body": format!("sub-event-comment-{tag}"),
+                                        }),
+                                        Some(&pid),
+                                    ),
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            ChaosOp::ResolveReopenCard {
+                card_pick,
+                resolve,
+                tag,
+            } => {
+                let merged_snap = world.client_merged_snapshot()?;
+                let candidates: Vec<(String, String, String, u64, bool)> = self
+                    .core
+                    .cards
+                    .iter()
+                    .filter(|c| c.shared && !self.core.archived_cards.contains(&c.cid))
+                    .filter_map(|tc| {
+                        let c = merged_snap.cards.iter().find(|sc| sc.id == tc.cid)?;
+                        if !c.active() || c.merged() {
+                            return None;
+                        }
+                        Some((
+                            tc.host.clone(),
+                            tc.pid.clone(),
+                            tc.cid.clone(),
+                            c.revision,
+                            c.resolved(),
+                        ))
+                    })
+                    .collect();
+                let preferred: Vec<_> = candidates
+                    .iter()
+                    .filter(|(_, _, _, _, is_res)| *is_res != *resolve)
+                    .collect();
+                let chosen = if !preferred.is_empty() {
+                    Some(preferred[*card_pick % preferred.len()])
+                } else if !candidates.is_empty() {
+                    Some(&candidates[*card_pick % candidates.len()])
+                } else {
+                    None
+                };
+                if let Some((host, pid, cid, rev, is_resolved)) = chosen {
+                    let (method, params) = if *is_resolved {
+                        (
+                            "card.reopen",
+                            canban_ui::with_ui_projection(
+                                "card.reopen",
+                                json!({
+                                    "card_id": cid,
+                                    "revision": rev,
+                                }),
+                            ),
+                        )
+                    } else {
+                        (
+                            "card.resolve",
+                            canban_ui::with_ui_projection(
+                                "card.resolve",
+                                json!({
+                                    "card_id": cid,
+                                    "revision": rev,
+                                    "reason": format!("chaos resolve #{tag}"),
+                                }),
+                            ),
+                        )
+                    };
+                    if let Some(res) = check_expected_chaos_err(
+                        method,
+                        world.client_call(method, params, Some(pid)),
+                    )? && !is_offline_queued(&res)
+                    {
+                        self.oracle
+                            .observe_write_receipt(PRIMARY_CLIENT, host, &res)?;
+                        self.oracle
+                            .record_ui_write_receipt(PRIMARY_CLIENT, method, host, &res);
+                        world.hit("chaos.card_resolve_reopen");
+                    }
+                }
+            }
+            ChaosOp::AssignCard {
+                card_pick,
+                profile_idx,
+            } => {
+                if let Some((host, pid, cid)) = pick_active_card(
+                    world,
+                    PRIMARY_CLIENT,
+                    &self.core.cards,
+                    &self.core.archived_cards,
+                    *card_pick,
+                ) {
+                    let rev = lookup_card_rev(world, &cid);
+                    let profs = ["developer", "codex", "reviewer"];
+                    let assignee = profs[*profile_idx % profs.len()];
+                    if let Some(res) = check_expected_chaos_err(
+                        "card.update",
+                        world.client_call(
+                            "card.update",
+                            canban_ui::with_ui_projection(
+                                "card.update",
+                                json!({
+                                    "card_id": cid,
+                                    "revision": rev,
+                                    "assignee": assignee,
+                                }),
+                            ),
+                            Some(&pid),
+                        ),
+                    )? && !is_offline_queued(&res)
+                    {
+                        ensure!(
+                            res.get("assignee").is_none(),
+                            "legacy assignee must never persist on card.update: {res}"
+                        );
+                        self.oracle
+                            .observe_write_receipt(PRIMARY_CLIENT, &host, &res)?;
+                        self.oracle.record_ui_write_receipt(
+                            PRIMARY_CLIENT,
+                            "card.update",
+                            &host,
+                            &res,
+                        );
+                    }
+                }
+            }
+            ChaosOp::UnassignCard { card_pick } => {
+                if let Some((host, pid, cid)) = pick_active_card(
+                    world,
+                    PRIMARY_CLIENT,
+                    &self.core.cards,
+                    &self.core.archived_cards,
+                    *card_pick,
+                ) {
+                    let rev = lookup_card_rev(world, &cid);
+                    if let Some(res) = check_expected_chaos_err(
+                        "card.update",
+                        world.client_call(
+                            "card.update",
+                            canban_ui::with_ui_projection(
+                                "card.update",
+                                json!({
+                                    "card_id": cid,
+                                    "revision": rev,
+                                    "assignee": Value::Null,
+                                }),
+                            ),
+                            Some(&pid),
+                        ),
+                    )? && !is_offline_queued(&res)
+                    {
+                        self.oracle
+                            .observe_write_receipt(PRIMARY_CLIENT, &host, &res)?;
+                        self.oracle.record_ui_write_receipt(
+                            PRIMARY_CLIENT,
+                            "card.update",
+                            &host,
+                            &res,
+                        );
+                    }
+                }
+            }
+            ChaosOp::AppFocus {
+                project_pick,
+                focused,
+            } => {
+                let target_pid = if *project_pick == 0 {
+                    Some(self.wf.gh_pid.clone())
+                } else if *project_pick == 1 {
+                    self.core
+                        .host_projects
+                        .get(*project_pick as usize % self.core.host_projects.len())
+                        .map(|(_, p)| p.clone())
+                } else {
+                    None
+                };
+                let route_pid = target_pid.as_deref().unwrap_or(&self.wf.gh_pid);
+                let _ = check_expected_chaos_err(
+                    "app.focus",
+                    world.client_call(
+                        "app.focus",
+                        json!({
+                            "project_id": target_pid,
+                            "focused": *focused,
+                        }),
+                        Some(route_pid),
+                    ),
+                )?;
+                world.hit("chaos.app_focus");
+            }
+            ChaosOp::BotChaos(bot_op) => {
+                crate::chaos_bots::execute_bot_chaos_op(world, &mut self.oracle, bot_op)?;
+            }
+
+            _ => unreachable!("non-core ChaosOp routed to exec_core_op"),
+        }
+        Ok(())
+    }
+
+    fn resolve_open_permissions_before_quiesce(&mut self, world: &mut SimWorld) -> Result<()> {
+        let seed = self.seed;
+        let perm_hosts: Vec<(String, String)> = {
+            let mut hs = Vec::new();
+            if self.profile.is_desktop_local() && world.server("local-server").is_some() {
+                hs.push(("local".to_owned(), "local-server".to_owned()));
+            }
+            for remote in &self.core.remotes {
+                if world.server(remote).is_some() {
+                    hs.push((remote.clone(), remote.clone()));
+                }
+            }
+            hs
+        };
+        let mut resolved_perm_ids: BTreeSet<String> = BTreeSet::new();
+        for round in 0..8usize {
+            let mut open_perms: Vec<(String, String, u64)> = Vec::new();
+            let mut has_active_acp = false;
+            for (client_hid, srv_name) in &perm_hosts {
+                // [B-ORACLE] Read-only snapshot inspection to locate open human permission prompts.
+                if let Some(srv) = world.server(srv_name)
+                    && let Ok(snap) = srv.snapshot()
+                {
+                    if snap
+                        .chat_threads
+                        .iter()
+                        .any(|t| t.active_acp_state.is_some_and(|s| s.is_active()))
+                    {
+                        has_active_acp = true;
+                    }
+                    for act in snap.pending_actions {
+                        if act.status.is_open()
+                            && act.kind == "permission"
+                            && !resolved_perm_ids.contains(&act.id)
+                        {
+                            open_perms.push((client_hid.clone(), act.id, act.created_at));
+                        }
+                    }
+                }
+            }
+            open_perms.sort_by(|a, b| {
+                (a.0.as_str(), a.2, a.1.as_str()).cmp(&(b.0.as_str(), b.2, b.1.as_str()))
+            });
+            let mut resolved_any = false;
+            for (idx, (client_hid, action_id, _)) in open_perms.into_iter().enumerate() {
+                let params = json!({
+                    "host_id": client_hid,
+                    "action_id": action_id,
+                    "resolution_request_key": format!("chaos-quiesce-perm-{seed}-{round}-{idx}"),
+                    "decision": "approve",
+                    "option_id": "allow_once",
+                    "choice": "approve",
+                });
+                let res = match world.client_call("action.resolve", params.clone(), None) {
+                    Ok(v) => Ok(v),
+                    Err(_) if client_hid != "local" => {
+                        let _ = world.wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
+                            Ok(host_is_connected(w, PRIMARY_CLIENT, &client_hid))
+                        });
+                        world.client_call("action.resolve", params, None)
+                    }
+                    Err(e) => Err(e),
+                };
+                if res.as_ref().is_ok_and(|v| v["offline_queued"] != true) {
+                    resolved_perm_ids.insert(action_id);
+                    resolved_any = true;
+                }
+            }
+            let has_queued_chat = world.client_names().into_iter().any(|cname| {
+                world.client_sync_items_on(&cname).iter().any(|item| {
+                    matches!(item.state, SyncItemState::Queued | SyncItemState::InFlight)
+                        && matches!(item.kind.as_str(), "Send Chat Message" | "Steer Chat Turn")
+                })
+            });
+            if !resolved_any && !has_queued_chat && !has_active_acp {
+                break;
+            }
+            let _ = world.wait_until(2_500, |w| {
+                let new_open_perm = perm_hosts.iter().any(|(_, srv_name)| {
+                    w.server(srv_name)
+                        .and_then(|s| s.snapshot().ok())
+                        .is_some_and(|snap| {
+                            snap.pending_actions.iter().any(|a| {
+                                a.status.is_open()
+                                    && a.kind == "permission"
+                                    && !resolved_perm_ids.contains(&a.id)
+                            })
+                        })
+                });
+                if new_open_perm {
+                    return Ok(true);
+                }
+                let still_queued_chat = w.client_names().into_iter().any(|cname| {
+                    w.client_sync_items_on(&cname).iter().any(|item| {
+                        matches!(item.state, SyncItemState::Queued | SyncItemState::InFlight)
+                            && matches!(item.kind.as_str(), "Send Chat Message" | "Steer Chat Turn")
+                    })
+                });
+                let still_active_acp = perm_hosts.iter().any(|(_, srv_name)| {
+                    w.server(srv_name)
+                        .and_then(|s| s.snapshot().ok())
+                        .is_some_and(|snap| {
+                            snap.chat_threads
+                                .iter()
+                                .any(|t| t.active_acp_state.is_some_and(|s| s.is_active()))
+                        })
+                });
+                Ok(!still_queued_chat && !still_active_acp)
+            });
+        }
+        Ok(())
+    }
+
+    fn verify_quiescence_and_budgets(
+        &mut self,
+        world: &mut SimWorld,
+        web_client: &mut ChaosWebClient,
+        op_count: usize,
+    ) -> Result<()> {
+        // Observe recovery before any forced polling or conflict resolution.
+        world.hit("chaos.natural_quiesce_checked");
+        let check_global_env =
+            self.profile.is_desktop_local() && self.core.env_secret_saved_count > 0;
+        let remotes = &self.core.remotes;
+        let oracle = &self.oracle;
+        world.quiesce_natural_with(2 * RPC_READ_TIMEOUT_MS, |world| {
+            oracle.check_client_server_convergence_with(world, |item| {
+                archived_edit_race(world, item)
+            })?;
+            if check_global_env {
+                let local_env = world.server("local-server").unwrap().snapshot()?.global_env;
+                for remote in remotes {
+                    let remote_env = world.server(remote).unwrap().snapshot()?.global_env;
+                    ensure!(
+                        remote_env == local_env,
+                        "Chaos remote host `{remote}` global_env diverged during natural recovery"
+                    );
+                }
+            }
+            Ok(())
+        })?;
+        world.hit("chaos.natural_quiesce_recovered");
+        if check_global_env {
+            world.hit("chaos.global_env_converged");
+        }
+
+        // Resolve ONLY genuine `SyncItemState::Conflict` items (cycling through ALL SyncAction
+        // variants: Retry, UseMine, UseEdited, Discard!) plus the specific expected offline-edit
+        // vs server-archive race across ALL live simulated clients.
+        let mut retry_used = false;
+        for round in 0..8usize {
+            let mut any_resolved = false;
+            for cname in world.client_names() {
+                let sync_items = world.client_sync_items_on(&cname);
+                let conflicts: Vec<_> = sync_items
+                    .iter()
+                    .filter(|i| matches!(i.state, SyncItemState::Conflict))
+                    .cloned()
+                    .collect();
+                let expected_archived_fails: Vec<_> = sync_items
+                    .iter()
+                    .filter(|item| archived_edit_race(world, item))
+                    .cloned()
+                    .collect();
+                if conflicts.is_empty() && expected_archived_fails.is_empty() {
+                    continue;
+                }
+                any_resolved = true;
+                for item in expected_archived_fails {
+                    world.client_sync_action_on(
+                        &cname,
+                        &item.host_id,
+                        &item.mutation_id,
+                        SyncAction::Discard,
+                    )?;
+                    world.hit("chaos.archived_edit_race_discarded");
+                }
+                for (idx, item) in conflicts.into_iter().enumerate() {
+                    let action = if !retry_used && round == 0 {
+                        retry_used = true;
+                        SyncAction::Retry
+                    } else {
+                        match (idx + round) % 3 {
+                            0 => SyncAction::UseMine,
+                            1 => SyncAction::UseEdited {
+                                fields: BTreeMap::from([(
+                                    "title".into(),
+                                    format!("Chaos Resolved {round}-{idx}"),
+                                )]),
+                            },
+                            _ => SyncAction::Discard,
+                        }
+                    };
+                    world.client_sync_action_on(
+                        &cname,
+                        &item.host_id,
+                        &item.mutation_id,
+                        action,
+                    )?;
+                }
+            }
+            if !any_resolved {
+                break;
+            }
+            let oracle = &self.oracle;
+            world.quiesce_natural_with(RPC_READ_TIMEOUT_MS + 30_000, |world| {
+                oracle.check_client_server_convergence_with(world, |item| {
+                    archived_edit_race(world, item)
+                })
+            })?;
+        }
+
+        self.observe_delivery_batches_if_enabled(world);
+
+        // Mounted Desktop + Native Mobile + WebUI (`WebSyncEngine`) Randomized Swarm UI/WAN Chaos
+        // Driver (runs on full chaos runs with >= 15 ops so shrink stays fast).
+        if op_count >= 15 {
+            world.repair_all();
+            let target_remote = self.core.remotes.first().map(String::as_str);
+            crate::scenarios::ui_wan_swarm_chaos::run_ui_wan_swarm_chaos_slice(
+                world,
+                self.seed,
+                self.profile.is_desktop_local(),
+                target_remote,
+            )?;
+            world.heal_and_quiesce(20_000)?;
+        }
+
+        web_client.verify_quiescence(world)?;
+
+        self.oracle.check_read_your_writes(world)?;
+        self.oracle.check_at_most_once(world)?;
+        self.oracle.check_quiescent_invariants(world)?;
+
+        // Enforce strict multi-host wire-byte and `app_state_call_count()` budgets across all seeds.
+        let wire_snaps = world.sample_remote_transport_wire_stats();
+        for (host_id, ws) in &wire_snaps {
+            ensure!(
+                ws.stats.wire_bytes <= 32 * 1024 * 1024,
+                "[{host_id}] CHAOS WIRE BUDGET VIOLATION: remote transport wire_bytes={} exceeded 32 MiB",
+                ws.stats.wire_bytes
+            );
+        }
+        let max_app_state_per_server = (op_count as u64).saturating_mul(6).max(80);
+        for (host_name, handle) in &world.servers {
+            if let Some(srv) = handle.server() {
+                let calls = srv.app_state_call_count();
+                ensure!(
+                    calls <= max_app_state_per_server,
+                    "[{host_name}] CHAOS APP_STATE BUDGET VIOLATION: app_state_call_count={calls} exceeded budget {max_app_state_per_server} for {op_count} ops"
+                );
+            }
+        }
+        world.hit("chaos.wire_and_app_state_budget_checked");
+        Ok(())
+    }
+}
+
+/// Execute an explicit `(profile, ops)` sequence deterministically.
+pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u64> {
+    let mut cfg = if profile.is_desktop_local() {
+        SimWorldConfig::desktop_default(seed, "chaos")
+    } else {
+        SimWorldConfig::mobile_default(seed, "chaos")
+    };
+    cfg.remote_hosts = profile.remote_hosts.clone();
+    cfg.host_clock_skew_ms = profile.host_clock_skew_ms.clone();
+    cfg.min_latency_ms = profile.min_latency_ms;
+    cfg.max_latency_ms = profile.max_latency_ms;
+    cfg.fail_rate = 0.0;
+    if profile.has_feature(ChaosFeature::MultiClient) {
+        cfg.extra_clients = vec![SECONDARY_CLIENT.into()];
+    }
+    cfg.framed_local_transport = profile.uses_framed_local_transport();
+    if profile.is_full_durability() {
+        cfg.fs_durability = FsDurability::Full;
+        cfg.sqlite_synchronous_off = false;
+    }
+
+    run_with_world(cfg, |world| {
+        world.trace.set_ops(ops.len());
+        world.trace.mix_str(if profile.is_desktop_local() {
+            "profile:desktop"
+        } else {
+            "profile:mobile"
+        });
+        if profile.uses_framed_local_transport() {
+            world.trace.mix_str("transport:local_framed");
+        }
+        world
+            .trace
+            .mix_str(&format!("sub_profile:{}", profile.sub_profile.snake_name()));
+        world.hit(if profile.is_desktop_local() {
+            "chaos.profile.desktop"
+        } else {
+            "chaos.profile.mobile"
+        });
+        world.hit(&format!(
+            "chaos.profile.{}",
+            profile.sub_profile.snake_name()
+        ));
+        if profile.has_feature(ChaosFeature::ColocateWorkflowAndGitHub) {
+            world.hit("chaos.profile.colocated_wf_github");
+        }
+        if profile.is_full_durability() {
+            world.hit("chaos.full_durability_profile");
+        }
+
+        let mut runner = ChaosRunner::setup(world, seed, profile)?;
+        let web_server_key: &'static str = if profile.is_desktop_local() {
+            "local-server"
+        } else {
+            "remote-a"
+        };
+        let mut web_client = ChaosWebClient::new(world, web_server_key, seed)?;
+
+        if profile.base_fail_rate > 0.0 {
+            for r in &runner.core.remotes {
+                world.set_link_fail_rate(PRIMARY_CLIENT, r, profile.base_fail_rate);
+                if profile.has_feature(ChaosFeature::MultiClient) {
+                    world.set_link_fail_rate(SECONDARY_CLIENT, r, profile.base_fail_rate);
+                }
+            }
+        }
+
+        let mut editor = super::file_editor_ui::EditorSession::new(
+            world.now_ms(),
+            seed,
+            json!({"path":"/sim/reading.txt","text":super::file_editor_ui::fixture(),"revision":"1"}),
+        )?;
+        editor.edit(48)?;
+        let mut terminal = super::terminal_reading::TerminalReading::new();
+        let first = world.client_merged_snapshot()?;
+        let comment_card = first
+            .cards
+            .first()
+            .context("no Card for conversation replay")?
+            .id
+            .clone();
+        let mut comment_frames = vec![comment_snapshot(&first, &comment_card)];
+        let mut typing = vec![Some(0)];
+
+        for (step_idx, step) in ops.iter().enumerate() {
+            let op = &step.backend;
+            if let Some((history, count)) = step.output {
+                terminal.output(history, count)?;
+                world.hit(if history {
+                    "chaos.terminal_history_held"
+                } else {
+                    "chaos.terminal_followed"
+                });
+            }
+            match step.editor {
+                Some(EditorInteraction::EditAt(line)) => {
+                    editor.edit(line)?;
+                    world.hit("chaos.editor_draft_selection");
+                }
+                Some(EditorInteraction::SwitchWithPendingRead) => {
+                    editor.late_read(world.client_merged_snapshot()?)?;
+                    world.hit("chaos.editor_late_read");
+                }
+                Some(EditorInteraction::Download(tag)) => {
+                    editor.download_current(tag)?;
+                    world.hit("chaos.editor_download");
+                }
+                None => {}
+            }
+            world.trace.mix_u64(step_idx as u64);
+
+            runner.dispatch_op(world, step_idx, op)?;
+
+            if let Some(ref web_op) = step.web {
+                web_client.execute_op(world, web_op)?;
+            }
+
+            world.advance(Duration::from_millis(80))?;
+            for cname in world.client_names() {
+                let raw_evs = world.drain_client_events_named(&cname);
+                if !raw_evs.is_empty() {
+                    let backend_evs: Vec<canban_ui::backend::BackendEvent> = raw_evs
+                        .into_iter()
+                        .map(canban_ui::backend::BackendEvent::from_client_event)
+                        .collect();
+                    let runtime_only = canban_ui::is_runtime_only_event_batch(&backend_evs);
+                    let plan = canban_ui::plan_backend_events(backend_evs, true);
+                    if runtime_only && !plan.host_events.is_empty() {
+                        ensure!(
+                            plan.refresh_action == canban_ui::BackendRefreshAction::Runtime,
+                            "[{cname}] runtime-only event batch did not plan Runtime refresh: {plan:?}"
+                        );
+                    }
+                }
+            }
+            runner.observe_delivery_batches_if_enabled(world);
+            if runner.faults.auth.is_revoked() {
+                runner.oracle.check_auth_failed_zero_dials(world)?;
+            }
+            let snapshot = world.client_merged_snapshot()?;
+            if comment_frames.len() == step_idx + 1
+                && snapshot.cards.iter().any(|c| c.id == comment_card)
+            {
+                comment_frames.push(comment_snapshot(&snapshot, &comment_card));
+                typing.push(step.reply);
+            }
+            editor
+                .refresh(snapshot)
+                .with_context(|| format!("Editor refresh after step {step_idx}: {op:?}"))?;
+            world.hit("chaos.editor_snapshot_stable");
+            runner.oracle.check_step_invariants(world)?;
+        }
+
+        if comment_frames.len() > 1 {
+            super::mobile_ui::verify_comment(
+                world.now_ms(),
+                &comment_card,
+                &comment_frames,
+                &typing,
+            )?;
+            world.hit("chaos.comment_draft_survives_sync");
+        }
+
+        runner.repair_all_and_recover_auth(world)?;
+        runner.cleanup_schedules_and_github_before_quiesce(world)?;
+        runner.restore_archived_project_before_quiesce(world)?;
+        runner.resolve_open_permissions_before_quiesce(world)?;
+        runner.verify_quiescence_and_budgets(world, &mut web_client, ops.len())?;
+
+        Ok(finalize_digest(world))
+    })
+}
+
+pub(super) fn archived_edit_race(world: &SimWorld, item: &canban_types::SyncItemView) -> bool {
+    if item.state != SyncItemState::Failed {
+        return false;
+    }
+    let message = item.message.to_ascii_lowercase();
+    let Some(snapshot) = world
+        .server(server_key(&item.host_id))
+        .and_then(|server| server.snapshot().ok())
+    else {
+        return false;
+    };
+    if message.contains("archived or removed") || message.contains("restore the card before") {
+        let raw_card = strip_host_id(&item.card_id);
+        return snapshot
+            .cards
+            .into_iter()
+            .find(|card| card.id == raw_card)
+            .is_some_and(|card| !card.active());
+    }
+    if message.contains("cards with merged code cannot be reopened") {
+        let raw_card = strip_host_id(&item.card_id);
+        return snapshot
+            .cards
+            .into_iter()
+            .find(|card| card.id == raw_card)
+            .is_some_and(|card| card.resolution.is_some());
+    }
+    if message.contains("chat thread")
+        && (message.contains("is archived") || message.contains("not found"))
+    {
+        let raw_tid = strip_host_id(&item.card_id);
+        return snapshot
+            .chat_threads
+            .into_iter()
+            .find(|t| t.id == raw_tid)
+            .is_none_or(|t| t.archived);
+    }
+    false
+}
+
+pub(super) fn is_offline_queued(val: &Value) -> bool {
+    val.get("offline_queued").and_then(Value::as_bool) == Some(true)
+}
+
+pub(super) fn host_is_connected(world: &SimWorld, client_id: &str, host_id: &str) -> bool {
+    world
+        .client_host_summaries_on(client_id)
+        .iter()
+        .find(|s| s.id == host_id)
+        .is_some_and(|s| s.is_connected())
+}
+
+pub(super) fn server_key(host: &str) -> &str {
+    if host == "local" {
+        "local-server"
+    } else {
+        host
+    }
+}
+
+pub(super) fn strip_host_id(id: &str) -> String {
+    canban_types::split_qualified_host_id(id)
+        .map(|(_, r)| r.to_owned())
+        .unwrap_or_else(|| id.to_owned())
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct TrackedCard {
+    host: String,
+    pid: String,
+    cid: String,
+    creator: &'static str,
+    shared: bool,
+}
+
+pub(super) fn pick_active_card(
+    world: &SimWorld,
+    client_id: &str,
+    cards: &[TrackedCard],
+    archived: &BTreeSet<String>,
+    pick: usize,
+) -> Option<(String, String, String)> {
+    let client_snap = world.client_merged_snapshot_on(client_id).ok();
+    let active: Vec<&TrackedCard> = cards
+        .iter()
+        .filter(|c| {
+            if archived.contains(&c.cid) {
+                return false;
+            }
+            if c.shared {
+                true
+            } else {
+                c.creator == client_id
+                    && client_snap
+                        .as_ref()
+                        .is_some_and(|s| s.cards.iter().any(|sc| sc.id == c.cid && sc.active()))
+            }
+        })
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    let chosen = active[pick % active.len()];
+    Some((chosen.host.clone(), chosen.pid.clone(), chosen.cid.clone()))
+}
+
+pub(super) fn lookup_card_rev(world: &SimWorld, qualified_cid: &str) -> u64 {
+    lookup_card_rev_on(world, PRIMARY_CLIENT, qualified_cid)
+}
+
+pub(super) fn lookup_card_rev_on(world: &SimWorld, client_id: &str, qualified_cid: &str) -> u64 {
+    world
+        .client_merged_snapshot_on(client_id)
+        .ok()
+        .and_then(|snap| {
+            snap.cards
+                .iter()
+                .find(|c| c.id == qualified_cid)
+                .map(|c| c.revision)
+        })
+        .unwrap_or(1)
+}
+
+/// Deterministically shrink a failing `(seed, max_ops)` Chaos trace via prefix binary search
+/// followed by delta-debugging (`ddmin`) chunk and single-op deletion.
+/// Returns `Ok(None)` if the seed passes without failing.
+pub fn shrink(seed: u64, max_ops: usize) -> Result<Option<ShrinkReport>> {
+    let (profile, ops) = generate_ops(seed, max_ops);
+    let original_len = ops.len();
+    let initial_err = match run_ops(seed, &profile, &ops) {
+        Ok(_) => return Ok(None),
+        Err(e) => format!("{e:#}"),
+    };
+    let (minimized, attempts, final_err) = shrink_ops(ops, initial_err, 64, |candidate| {
+        run_ops(seed, &profile, candidate)
+            .err()
+            .map(|e| format!("{e:#}"))
+    });
+    Ok(Some(ShrinkReport {
+        seed,
+        original_len,
+        minimized_len: minimized.len(),
+        attempts: attempts + 1,
+        ops: minimized,
+        error: final_err,
+    }))
+}
