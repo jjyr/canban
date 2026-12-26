@@ -17,6 +17,7 @@
 //!   resolution and final `InvariantOracle` checks.
 use crate::{
     exec::{SimGitRepo, SimShellOutcome},
+    fault_scope::FaultScope,
     github::SimIssue,
     herdr::RunFault,
     net::StreamFaultConfig,
@@ -4098,13 +4099,8 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                     && exec.head_sha(&wf_dir).as_deref()
                                                         == Some(batch.target_head.as_str());
                                                 if can_fire_fp4 {
-                                                    let fp = world.failpoints(&wf_host);
-                                                    let before_fired = fp
-                                                        .stats_for(
-                                                            FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE,
-                                                        )
-                                                        .fired;
-                                                    fp.arm(
+                                                    let fp4 = FaultScope::arm(
+                                                        world.failpoints(&wf_host),
                                                         FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE,
                                                         FailpointAction::FailOnce(format!(
                                                             "chaos-fp4-{seed}-{tag}"
@@ -4119,15 +4115,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                             params.clone(),
                                                         ),
                                                     )?;
-                                                    fp.disarm(
-                                                        FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE,
-                                                    );
-                                                    let fp4_fired = fp
-                                                        .stats_for(
-                                                            FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE,
-                                                        )
-                                                        .fired
-                                                        > before_fired;
+                                                    let fp4_fired = fp4.finish();
                                                     oracle.record_request_key_attempt(
                                                         &wf_host,
                                                         &rkey,
@@ -5758,10 +5746,8 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                 });
                                 if let Some((host, pid)) = picked {
                                     let srv_name = server_key(&host);
-                                    let fp = world.failpoints(srv_name);
-                                    let before_fired =
-                                        fp.stats_for(FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB).fired;
-                                    fp.arm(
+                                    let fp1 = FaultScope::arm(
+                                        world.failpoints(srv_name),
                                         FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB,
                                         FailpointAction::FailOnce(format!(
                                             "chaos-fp1-{seed}-{tag}"
@@ -5780,10 +5766,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                             Some(&pid),
                                         ),
                                     )?;
-                                    fp.disarm(FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB);
-                                    let fp1_fired =
-                                        fp.stats_for(FP_HERDR_AFTER_TERMINAL_RUN_BEFORE_DB).fired
-                                            > before_fired;
+                                    let fp1_fired = fp1.finish();
                                     if let Some(val) = res
                                         && !is_offline_queued(&val)
                                         && let Some(tid) = val["id"].as_str()
@@ -5863,9 +5846,6 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                             })
                                         });
                                     if let Some((raw_cid, prof_id)) = target {
-                                        let fp = world.failpoints(&wf_host);
-                                        let before_fired =
-                                            fp.stats_for(FP_HERDR_AFTER_SEND_BEFORE_DB).fired;
                                         let fp2_key = format!("chaos-fp2-mention-{seed}-{tag}");
                                         let body = format!("@{prof_id} chaos fp2 mention #{tag}");
                                         let q_cid = if wf_host == "local" {
@@ -5873,7 +5853,8 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                         } else {
                                             canban_types::qualify_host_id(&wf_host, &raw_cid)
                                         };
-                                        fp.arm(
+                                        let fp2 = FaultScope::arm(
+                                            world.failpoints(&wf_host),
                                             FP_HERDR_AFTER_SEND_BEFORE_DB,
                                             FailpointAction::FailOnce(format!(
                                                 "chaos-fp2-{seed}-{tag}"
@@ -5893,13 +5874,8 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                 Some(&wf_pid),
                                             ),
                                         )?;
-                                        let _ = world.wait_until(3_000, |w| {
-                                            Ok(w.failpoints(&wf_host)
-                                                .stats_for(FP_HERDR_AFTER_SEND_BEFORE_DB)
-                                                .fired
-                                                > before_fired)
-                                        });
-                                        fp.disarm(FP_HERDR_AFTER_SEND_BEFORE_DB);
+                                        let _ = world.wait_until(3_000, |_| Ok(fp2.fired()));
+                                        let fp2_fired = fp2.finish();
                                         if res.as_ref().is_some_and(|v| !is_offline_queued(v)) {
                                             oracle.record_request_key_attempt_with_marker(
                                                 &wf_host,
@@ -5911,9 +5887,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                             oracle
                                                 .record_committed_comment(&wf_host, &raw_cid, body);
                                         }
-                                        if fp.stats_for(FP_HERDR_AFTER_SEND_BEFORE_DB).fired
-                                            > before_fired
-                                        {
+                                        if fp2_fired {
                                             world.hit("chaos.failpoint_herdr_send");
                                         }
                                     }
@@ -6014,11 +5988,8 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                             .map(|c| c.revision)
                                                     })
                                             {
-                                                let fp = world.failpoints(&wf_host);
-                                                let before_fired = fp
-                                                    .stats_for(FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB)
-                                                    .fired;
-                                                fp.arm(
+                                                let fp3 = FaultScope::arm(
+                                                    world.failpoints(&wf_host),
                                                     FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB,
                                                     FailpointAction::FailOnce(format!(
                                                         "chaos-fp3-{seed}-{tag}"
@@ -6038,11 +6009,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                         Some(&wf_pid),
                                                     ),
                                                 )?;
-                                                fp.disarm(FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB);
-                                                let fp3_fired = fp
-                                                    .stats_for(FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB)
-                                                    .fired
-                                                    > before_fired;
+                                                let fp3_fired = fp3.finish();
                                                 if pub_res.is_some() {
                                                     published_pr_branches.insert(branch);
                                                     let _ = check_expected_chaos_err(
@@ -6102,11 +6069,8 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                             "message": format!("chaos fp4 resolve {tag}"),
                                             "request_key": rkey,
                                         });
-                                        let fp = world.failpoints(&wf_host);
-                                        let before_fired = fp
-                                            .stats_for(FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE)
-                                            .fired;
-                                        fp.arm(
+                                        let fp4 = FaultScope::arm(
+                                            world.failpoints(&wf_host),
                                             FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE,
                                             FailpointAction::FailOnce(format!(
                                                 "chaos-fp4-{seed}-{tag}"
@@ -6121,11 +6085,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                 params.clone(),
                                             ),
                                         )?;
-                                        fp.disarm(FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE);
-                                        let fp4_fired = fp
-                                            .stats_for(FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE)
-                                            .fired
-                                            > before_fired;
+                                        let fp4_fired = fp4.finish();
                                         oracle.record_request_key_attempt(
                                             &wf_host,
                                             &rkey,
@@ -6209,10 +6169,8 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                     )
                                             });
                                         if still_disconnected && outbox_is_empty(world, &target) {
-                                            let fp = world.client_failpoints(PRIMARY_CLIENT);
-                                            let before_fired =
-                                                fp.stats_for(FP_OUTBOX_MID_WRITE_TRUNCATE).fired;
-                                            fp.arm(
+                                            let fp5 = FaultScope::arm(
+                                                world.client_failpoints(PRIMARY_CLIENT),
                                                 FP_OUTBOX_MID_WRITE_TRUNCATE,
                                                 FailpointAction::FailOnce(format!(
                                                     "chaos-fp5-{seed}-{tag}"
@@ -6230,10 +6188,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                                     Some(&target_pid),
                                                 ),
                                             )?;
-                                            fp.disarm(FP_OUTBOX_MID_WRITE_TRUNCATE);
-                                            let fp5_fired =
-                                                fp.stats_for(FP_OUTBOX_MID_WRITE_TRUNCATE).fired
-                                                    > before_fired;
+                                            let fp5_fired = fp5.finish();
                                             // Bounce primary client to quarantine torn `.outbox.json`.
                                             oracle.reset_ui_shadow_client(PRIMARY_CLIENT);
                                             world.bounce_client()?;
@@ -6984,7 +6939,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         if ops.len() >= 15 {
             world.repair_all();
             let target_remote = remotes.first().map(String::as_str);
-            crate::scenarios::multihost_ui_interaction::run_ui_wan_swarm_chaos_slice(
+            crate::scenarios::ui_wan_swarm_chaos::run_ui_wan_swarm_chaos_slice(
                 world,
                 seed,
                 profile.desktop_local,

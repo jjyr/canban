@@ -1,0 +1,1830 @@
+//! Reusable mounted headless Desktop (`frame::screen`) and Mobile (`mobile::screen`) UI
+//! simulation harness shared across `multihost_ui_interaction`, `ui_stuck_writing_recovery`,
+//! `ui_wire_to_dom_parity`, and `ui_wan_swarm_chaos`.
+//!
+//! Owns per-`Ui` injectable [`SimUiBackend`], headless `nsh_core::Core` drivers
+//! ([`DesktopSimSession`], [`MobileSimSession`]), `devpc` mounted-UI bootstrap
+//! ([`bootstrap_devpc_mounted_ui`]), and shared cross-scenario transcript / sleep-resume
+//! parity verifiers.
+
+use std::{
+    collections::VecDeque,
+    path::PathBuf,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use canban_types::{ChatMessage, HostSummary, Snapshot, SyncItemView, unqualified_entity_id};
+use canban_ui::{
+    backend::{BackendEvent, ClientBackend, UiBackend},
+    chats::state::{self as chats_state, AcpRuntimesState},
+    frame,
+    mobile::{self, MobileState, MobileTab},
+    navigation,
+    presenter::Ui,
+    terminals,
+};
+use nsh_core::{
+    ApproxTextEngine, Core, EventKind, EventPayload, NodeId, element::Root, prelude::*, time::Clock,
+};
+use serde_json::{Value, json};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::{
+    ui_probe::{SimMountedTree, SimPropHandle, new_headless_core},
+    webui_sim::WebUiSimSession,
+    world::{ClientCallHandle, PRIMARY_CLIENT, SimClientLocalDispatcher, SimWorld},
+};
+
+const ACT_CONTROL: &str = "__multihost_ui_control";
+
+/// Thin `UiBackend` wrapper around real `ClientBackend(world.client())` that keeps
+/// `poll_remotes_once()` non-blocking (avoiding `block_on` inside single-threaded `turmoil`)
+/// while recording `reconnect_host` invocations for strict UI assertion.
+pub(crate) struct SimUiBackend {
+    inner: ClientBackend,
+    local_dispatcher: Option<SimClientLocalDispatcher>,
+    reconnect_calls: Arc<Mutex<Vec<Option<String>>>>,
+    blocking_done: Arc<(Mutex<u64>, Condvar)>,
+    blocking_gate: Arc<(Mutex<bool>, Condvar)>,
+}
+
+struct BlockingGateGuard {
+    backend: Arc<SimUiBackend>,
+}
+
+impl BlockingGateGuard {
+    fn close(backend: Arc<SimUiBackend>) -> Self {
+        backend.set_blocking_gate(false);
+        Self { backend }
+    }
+}
+
+impl Drop for BlockingGateGuard {
+    fn drop(&mut self) {
+        self.backend.set_blocking_gate(true);
+    }
+}
+
+impl SimUiBackend {
+    fn new(
+        client: Arc<canban_client::MultiHostClient>,
+        local_dispatcher: Option<SimClientLocalDispatcher>,
+    ) -> Self {
+        Self {
+            inner: ClientBackend::new(client),
+            local_dispatcher,
+            reconnect_calls: Arc::new(Mutex::new(Vec::new())),
+            blocking_done: Arc::new((Mutex::new(0), Condvar::new())),
+            blocking_gate: Arc::new((Mutex::new(true), Condvar::new())),
+        }
+    }
+
+    fn set_blocking_gate(&self, open: bool) {
+        let mut guard = self.blocking_gate.0.lock().unwrap();
+        *guard = open;
+        if open {
+            self.blocking_gate.1.notify_all();
+        }
+    }
+
+    fn wait_blocking_gate(&self) {
+        let mut guard = self.blocking_gate.0.lock().unwrap();
+        while !*guard {
+            guard = self.blocking_gate.1.wait(guard).unwrap();
+        }
+    }
+
+    pub(crate) fn take_reconnect_calls(&self) -> Vec<Option<String>> {
+        self.reconnect_calls.lock().unwrap().drain(..).collect()
+    }
+
+    pub(crate) fn blocking_epoch(&self) -> u64 {
+        *self.blocking_done.0.lock().unwrap()
+    }
+
+    fn notify_blocking_done(&self) {
+        let mut epoch = self.blocking_done.0.lock().unwrap();
+        *epoch = epoch.wrapping_add(1);
+        self.blocking_done.1.notify_all();
+    }
+
+    pub(crate) fn wait_blocking_tick(&self, seen: &mut u64, wait: Duration) {
+        let guard = self.blocking_done.0.lock().unwrap();
+        if *guard != *seen {
+            *seen = *guard;
+            return;
+        }
+        let (next, _) = self.blocking_done.1.wait_timeout(guard, wait).unwrap();
+        *seen = *next;
+    }
+}
+
+impl UiBackend for SimUiBackend {
+    fn call_routed(
+        &self,
+        method: &str,
+        params: Value,
+        active_project_id: Option<&str>,
+    ) -> Result<Value> {
+        if let Some(dispatcher) = self.local_dispatcher.as_ref().filter(|d| d.is_framed())
+            && self
+                .inner
+                .resolve_target_host(method, &params, active_project_id)
+                == "local"
+        {
+            return dispatcher.call_local_blocking(method, params);
+        }
+        self.inner.call_routed(method, params, active_project_id)
+    }
+
+    fn call_local(&self, method: &str, params: Value) -> Result<Value> {
+        if let Some(dispatcher) = self.local_dispatcher.as_ref().filter(|d| d.is_framed()) {
+            return dispatcher.call_local_blocking(method, params);
+        }
+        self.inner.call_local(method, params)
+    }
+
+    fn call_all_hosts(&self, method: &str, params: Value) -> Vec<(String, Result<Value>)> {
+        if let Some(dispatcher) = self.local_dispatcher.as_ref().filter(|d| d.is_framed()) {
+            return dispatcher.call_all_hosts_blocking(method, params);
+        }
+        self.inner.call_all_hosts(method, params)
+    }
+
+    fn merged_snapshot(&self) -> Result<Snapshot> {
+        self.wait_blocking_gate();
+        let res = self.inner.merged_snapshot();
+        self.notify_blocking_done();
+        res
+    }
+
+    fn merged_runtime_state(&self) -> Result<Option<canban_types::RuntimeState>> {
+        self.wait_blocking_gate();
+        let res = self.inner.merged_runtime_state();
+        self.notify_blocking_done();
+        res
+    }
+
+    fn host_summaries(&self) -> Vec<HostSummary> {
+        let res = self.inner.host_summaries();
+        self.notify_blocking_done();
+        res
+    }
+
+    fn config_for_host(&self, host_id: &str) -> canban_types::Config {
+        self.inner.config_for_host(host_id)
+    }
+
+    fn resolve_target_host(
+        &self,
+        method: &str,
+        params: &Value,
+        active_project_id: Option<&str>,
+    ) -> String {
+        self.inner
+            .resolve_target_host(method, params, active_project_id)
+    }
+
+    fn cached_read(
+        &self,
+        method: &str,
+        params: &Value,
+        active_project_id: Option<&str>,
+    ) -> Option<Value> {
+        self.inner.cached_read(method, params, active_project_id)
+    }
+
+    fn server_notice(&self) -> Option<String> {
+        self.inner.server_notice()
+    }
+
+    fn subscribe(&self) -> mpsc::UnboundedReceiver<BackendEvent> {
+        self.inner.subscribe()
+    }
+
+    fn home_for(&self, host_id: &str) -> String {
+        self.inner.home_for(host_id)
+    }
+
+    fn local_home(&self) -> Option<PathBuf> {
+        self.inner.local_home()
+    }
+
+    fn has_host_registry(&self) -> bool {
+        self.inner.has_host_registry()
+    }
+
+    fn saved_hosts(&self) -> Vec<canban_types::SavedHost> {
+        self.inner.saved_hosts()
+    }
+
+    fn reconnect_host(&self, host_id: Option<&str>) {
+        self.reconnect_calls
+            .lock()
+            .unwrap()
+            .push(host_id.map(str::to_owned));
+        self.inner.reconnect_host(host_id);
+        self.notify_blocking_done();
+    }
+
+    fn poll_remotes_once(&self) {
+        // Deliberately non-blocking in `turmoil`: `SimWorld::step_once()` advances the
+        // supervisor woken by `reconnect_host()`.
+    }
+
+    fn sync_items(&self) -> Vec<SyncItemView> {
+        self.inner.sync_items()
+    }
+
+    fn sync_action(
+        &self,
+        host_id: &str,
+        mutation_id: &str,
+        action: canban_types::SyncAction,
+    ) -> Result<()> {
+        self.inner.sync_action(host_id, mutation_id, action)
+    }
+
+    fn capabilities(&self) -> canban_client::ClientCapabilities {
+        self.inner.capabilities()
+    }
+
+    fn on_foreground(&self) {
+        self.inner.on_foreground();
+    }
+
+    fn remote_client(&self) -> Option<Arc<canban_client::RemoteClient>> {
+        self.inner.remote_client()
+    }
+}
+
+pub(crate) type MountedTree = SimMountedTree;
+
+pub(crate) struct RpcRequest {
+    pub(crate) method: &'static str,
+    pub(crate) params: Value,
+    pub(crate) project: String,
+    response: oneshot::Sender<Result<Value>>,
+}
+
+pub(crate) struct InFlightRpc {
+    pub(crate) method: &'static str,
+    started_at_ms: u64,
+    handle: ClientCallHandle,
+    response: oneshot::Sender<Result<Value>>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedRpc {
+    pub(crate) method: &'static str,
+    pub(crate) params: Value,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CompletedRpc {
+    pub(crate) method: &'static str,
+    pub(crate) elapsed_ms: u64,
+}
+
+type DesktopAction = Box<dyn FnOnce(Ui) + Send>;
+
+#[derive(Default)]
+pub(crate) struct DesktopDriverState {
+    pub(crate) backend: Option<Arc<SimUiBackend>>,
+    next: Option<DesktopAction>,
+    pub(crate) requests: VecDeque<RpcRequest>,
+    backend_rx: Option<mpsc::UnboundedReceiver<BackendEvent>>,
+    world_now_ms: Arc<AtomicU64>,
+}
+
+pub(crate) type DesktopDriver = SimPropHandle<DesktopDriverState>;
+
+#[derive(Clone, PartialEq, Props)]
+struct DesktopAppProps {
+    #[prop(default)]
+    initial_snapshot: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    seed: Prop<u64>,
+    driver: Prop<DesktopDriver>,
+}
+
+#[component]
+fn DesktopSimApp(props: DesktopAppProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let driver = props.driver.get_untracked();
+    let (world_now_ms, backend) = {
+        let state = driver.lock();
+        (
+            state.world_now_ms.clone(),
+            state
+                .backend
+                .clone()
+                .expect("DesktopDriver backend initialized"),
+        )
+    };
+    let ui = Ui::with_clock(move || world_now_ms.load(Ordering::SeqCst));
+    let backend_arc: Arc<dyn UiBackend> = backend.clone();
+    ui.set_backend(backend_arc);
+    let req_driver = driver.clone();
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(props.seed.get_untracked()),
+        move |method, params, project| {
+            let (response, receive) = oneshot::channel();
+            req_driver.lock().requests.push_back(RpcRequest {
+                method,
+                params,
+                project,
+                response,
+            });
+            async move { receive.await? }
+        },
+    );
+    if let Some(rx) = ui.subscribe_backend() {
+        driver.lock().backend_rx = Some(rx);
+    }
+
+    let initial: Snapshot =
+        serde_json::from_value(props.initial_snapshot.get_untracked()).expect("initial snapshot");
+    let first_proj = initial
+        .projects
+        .first()
+        .map(|p| p.id.clone())
+        .unwrap_or_default();
+    let hosts = backend.host_summaries();
+
+    batch(move || {
+        ui.onboarded.set(true);
+        ui.window_size.set((1440.0, 900.0));
+        ui.narrow.set(false);
+        ui.runtime_clock.set(now_ms);
+        ui.utility_clock.set(now_ms / 1000);
+        ui.project.set(first_proj);
+        ui.hosts.set(hosts);
+        ui.page.set("chats".into());
+        ui.chats.sidebar_collapsed.set(false);
+        ui.chats
+            .acp_runtimes
+            .set(AcpRuntimesState::fallback_preview());
+        ui.snapshot.set(initial);
+        ui.snapshot_ready.set(true);
+    });
+
+    chats_state::init(ui);
+    navigation::watch(ui);
+    terminals::watch(ui);
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .w(px(0.))
+                .h(px(0.))
+                .label(ACT_CONTROL)
+                .on_press(move |_: &()| {
+                    let action = driver.lock().next.take().expect("queued Desktop UI action");
+                    action(ui);
+                }),
+        )
+        .child(frame::screen(ui))
+}
+
+pub(crate) struct DesktopSimSession {
+    core: Core<ApproxTextEngine>,
+    pub(crate) mounted: MountedTree,
+    clock: Clock,
+    runtime: tokio::runtime::Runtime,
+    pub(crate) driver: DesktopDriver,
+    pub(crate) in_flight: Vec<InFlightRpc>,
+    pub(crate) rpc_log: Vec<RecordedRpc>,
+    pub(crate) completed_rpcs: Vec<CompletedRpc>,
+    pub(crate) chat_deltas_delivered: usize,
+    pub(crate) stale_chat_list_override: Option<Value>,
+    pub(crate) drop_next_chat_send_ack: bool,
+}
+
+impl DesktopSimSession {
+    pub(crate) fn new(world: &SimWorld, seed: u64) -> Result<Self> {
+        let now_ms = world.now_ms();
+        let initial = world.client_merged_snapshot()?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (mut core, clock) = new_headless_core(1440., 1800., now_ms);
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        core.set_tree_order_tracking(true);
+        let backend = Arc::new(SimUiBackend::new(
+            world.client(),
+            world.client_local_dispatcher(PRIMARY_CLIENT),
+        ));
+        let driver = DesktopDriver::new(DesktopDriverState {
+            backend: Some(backend),
+            next: None,
+            requests: VecDeque::new(),
+            backend_rx: None,
+            world_now_ms: Arc::new(AtomicU64::new(now_ms)),
+        });
+        let capture = driver.clone();
+        let initial_val = serde_json::to_value(initial)?;
+        core.mount_root(&Root::new::<DesktopSimApp>(move || DesktopAppProps {
+            initial_snapshot: initial_val.clone().into(),
+            now_ms: now_ms.into(),
+            seed: seed.into(),
+            driver: capture.clone().into(),
+        }));
+        let mut mounted = MountedTree::default();
+        mounted.pump_settled(&mut core, &clock)?;
+        drop(_rt);
+        Ok(Self {
+            core,
+            mounted,
+            clock,
+            runtime,
+            driver,
+            in_flight: Vec::new(),
+            rpc_log: Vec::new(),
+            completed_rpcs: Vec::new(),
+            chat_deltas_delivered: 0,
+            stale_chat_list_override: None,
+            drop_next_chat_send_ack: false,
+        })
+    }
+
+    pub(crate) fn pump(&mut self) -> Result<()> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        self.mounted.pump_settled(&mut self.core, &self.clock)
+    }
+
+    pub(crate) fn pump_at_now(&mut self) -> Result<()> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        self.mounted
+            .pump_settled_at_now(&mut self.core, &self.clock)
+    }
+
+    pub(crate) fn event(
+        &mut self,
+        node: NodeId,
+        kind: EventKind,
+        payload: &EventPayload,
+    ) -> Result<()> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        ensure!(
+            self.core.component_event(node, kind, payload),
+            "{kind:?} handler missing on {node:?}"
+        );
+        self.mounted.pump_settled(&mut self.core, &self.clock)
+    }
+
+    pub(crate) fn event_at_now(
+        &mut self,
+        node: NodeId,
+        kind: EventKind,
+        payload: &EventPayload,
+    ) -> Result<()> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        ensure!(
+            self.core.component_event(node, kind, payload),
+            "{kind:?} handler missing on {node:?}"
+        );
+        self.mounted
+            .pump_settled_at_now(&mut self.core, &self.clock)
+    }
+
+    pub(crate) fn press(&mut self, label: &str) -> Result<()> {
+        let node = self
+            .mounted
+            .node(label)
+            .with_context(|| format!("missing desktop control {label:?}"))?;
+        self.event(node, EventKind::Press, &EventPayload::None)
+    }
+
+    pub(crate) fn press_prefix(&mut self, prefix: &str) -> Result<()> {
+        let node = self
+            .mounted
+            .node_prefix(prefix)
+            .with_context(|| format!("missing desktop control prefix {prefix:?}"))?;
+        self.event(node, EventKind::Press, &EventPayload::None)
+    }
+
+    pub(crate) fn press_enabled_button(&mut self, label: &str) -> Result<()> {
+        let node = self
+            .mounted
+            .find_button(label)
+            .with_context(|| format!("missing mounted desktop button {label:?}"))?;
+        ensure!(
+            !self.mounted.is_disabled(node),
+            "mounted desktop button {label:?} is disabled (expected enabled)"
+        );
+        self.event(node, EventKind::Press, &EventPayload::None)
+    }
+
+    pub(crate) fn act(&mut self, action: impl FnOnce(Ui) + Send + 'static) -> Result<()> {
+        self.driver.lock().next.replace(Box::new(action));
+        self.press(ACT_CONTROL)
+    }
+
+    pub(crate) fn act_at_now(&mut self, action: impl FnOnce(Ui) + Send + 'static) -> Result<()> {
+        self.driver.lock().next.replace(Box::new(action));
+        let node = self
+            .mounted
+            .node(ACT_CONTROL)
+            .context("missing desktop ACT_CONTROL")?;
+        self.event_at_now(node, EventKind::Press, &EventPayload::None)
+    }
+
+    pub(crate) fn read<T: Send + 'static>(
+        &mut self,
+        read: impl FnOnce(Ui) -> T + Send + 'static,
+    ) -> Result<T> {
+        let result = Arc::new(Mutex::new(None));
+        let out = result.clone();
+        self.act(move |ui| {
+            out.lock().unwrap().replace(read(ui));
+        })?;
+        result
+            .lock()
+            .unwrap()
+            .take()
+            .context("Desktop UI observation missing")
+    }
+
+    pub(crate) fn read_at_now<T: Send + 'static>(
+        &mut self,
+        read: impl FnOnce(Ui) -> T + Send + 'static,
+    ) -> Result<T> {
+        let result = Arc::new(Mutex::new(None));
+        let out = result.clone();
+        self.act_at_now(move |ui| {
+            out.lock().unwrap().replace(read(ui));
+        })?;
+        result
+            .lock()
+            .unwrap()
+            .take()
+            .context("Desktop UI observation missing")
+    }
+
+    pub(crate) fn focus_composer(&mut self) -> Result<()> {
+        self.act(|ui| {
+            ui.chats.composer_focus.update(|n| *n = n.wrapping_add(1));
+        })?;
+        let focusable = self.mounted.focusable_nodes();
+        {
+            let _time = self.clock.enter();
+            let _rt = self.runtime.enter();
+            for id in focusable {
+                let _ = self
+                    .core
+                    .component_event(id, EventKind::Focus, &EventPayload::None);
+            }
+        }
+        self.pump()
+    }
+
+    pub(crate) fn dispatch_key(&mut self, chord: &str) -> Result<()> {
+        let stroke = nsh_core::keymap::Keystroke::parse_with(chord, true)
+            .with_context(|| format!("invalid keystroke {chord:?}"))?;
+        let nsh_core::keymap::KeyMatch::Fire(id) = self.mounted.keymap.find(stroke, true, false)
+        else {
+            bail!("shortcut {chord:?} did not match any active desktop keymap binding");
+        };
+        self.event(
+            nsh_core::ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(nsh_core::PayloadValue::Number(id as f64)),
+        )
+    }
+
+    pub(crate) fn clear_rpc_log(&mut self) {
+        self.rpc_log.clear();
+        self.completed_rpcs.clear();
+    }
+
+    pub(crate) fn rpc_count(&self, method: &str) -> usize {
+        self.rpc_log.iter().filter(|r| r.method == method).count()
+    }
+
+    pub(crate) fn completed_rpc_count(&self, method: &str) -> usize {
+        self.completed_rpcs
+            .iter()
+            .filter(|r| r.method == method)
+            .count()
+    }
+
+    pub(crate) fn last_completed_rpc_elapsed(&self, method: &str) -> Option<u64> {
+        self.completed_rpcs
+            .iter()
+            .rev()
+            .find(|r| r.method == method)
+            .map(|r| r.elapsed_ms)
+    }
+
+    pub(crate) fn queued_rpc_count(&self, method: &str) -> usize {
+        self.driver
+            .lock()
+            .requests
+            .iter()
+            .filter(|r| r.method == method)
+            .count()
+    }
+
+    pub(crate) fn flush_queued_rpcs_to_world(&mut self, world: &mut SimWorld) -> Result<usize> {
+        let queued: Vec<RpcRequest> = self.driver.lock().requests.drain(..).collect();
+        let count = queued.len();
+        let now_ms = world.now_ms();
+        let mut delivered_override = false;
+        for req in queued {
+            self.rpc_log.push(RecordedRpc {
+                method: req.method,
+                params: req.params.clone(),
+            });
+            let active = (!req.project.is_empty()).then_some(req.project.as_str());
+            if req.method == "chat.messages.list"
+                && let Some(stale) = self.stale_chat_list_override.take()
+            {
+                let _ = req.response.send(Ok(stale));
+                delivered_override = true;
+                continue;
+            }
+            let projected = canban_ui::with_ui_projection(req.method, req.params);
+            let handle = world.client_spawn(req.method, projected, active)?;
+            self.in_flight.push(InFlightRpc {
+                method: req.method,
+                started_at_ms: now_ms,
+                handle,
+                response: req.response,
+            });
+        }
+        if delivered_override {
+            self.pump()?;
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn drop_backend_events(&mut self) -> usize {
+        let mut dropped = 0;
+        let mut guard = self.driver.lock();
+        if let Some(rx) = guard.backend_rx.as_mut() {
+            while rx.try_recv().is_ok() {
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
+    pub(crate) fn drain_backend_events(&mut self, include_host_events: bool) -> Result<usize> {
+        let mut drained = Vec::new();
+        {
+            let mut guard = self.driver.lock();
+            if let Some(rx) = guard.backend_rx.as_mut() {
+                while let Ok(ev) = rx.try_recv() {
+                    if matches!(ev, BackendEvent::ChatDelta { .. }) {
+                        self.chat_deltas_delivered += 1;
+                        drained.push(ev);
+                    } else if include_host_events {
+                        drained.push(ev);
+                    }
+                }
+            }
+        }
+        let count = drained.len();
+        if !drained.is_empty() {
+            if include_host_events {
+                let backend = self
+                    .driver
+                    .lock()
+                    .backend
+                    .clone()
+                    .context("Desktop backend missing")?;
+                let mut seen = backend.blocking_epoch();
+                let refreshing_after = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let refreshing_flag = refreshing_after.clone();
+                {
+                    let _gate = BlockingGateGuard::close(backend.clone());
+                    self.act(move |ui| {
+                        canban_ui::handle_backend_events(ui, drained);
+                        refreshing_flag.store(ui.refreshing.get_untracked(), Ordering::SeqCst);
+                    })?;
+                }
+                if refreshing_after.load(Ordering::SeqCst) {
+                    backend.wait_blocking_tick(&mut seen, Duration::from_secs(5));
+                    self.wait_refresh_settled()?;
+                }
+            } else {
+                self.act(move |ui| {
+                    canban_ui::handle_backend_events(ui, drained);
+                })?;
+            }
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn wait_refresh_settled(&mut self) -> Result<()> {
+        let backend = self
+            .driver
+            .lock()
+            .backend
+            .clone()
+            .context("Desktop backend missing")?;
+        let mut seen = backend.blocking_epoch();
+        for _ in 0..500 {
+            self.pump_at_now()?;
+            if !self.read_at_now(|ui| ui.refreshing.get_untracked())? {
+                return Ok(());
+            }
+            backend.wait_blocking_tick(&mut seen, Duration::from_millis(10));
+        }
+        bail!("Desktop UI refresh task did not settle deterministically within 5s")
+    }
+
+    pub(crate) fn sync_clock_to(&self, target_ms: u64) {
+        self.driver
+            .lock()
+            .world_now_ms
+            .store(target_ms, Ordering::SeqCst);
+        let cur = self.clock.unix_ms() as u64;
+        if target_ms > cur {
+            self.clock
+                .advance_to(self.clock.now() + Duration::from_millis(target_ms - cur));
+        }
+    }
+
+    pub(crate) fn step_world(
+        &mut self,
+        world: &mut SimWorld,
+        include_host_events: bool,
+    ) -> Result<()> {
+        self.flush_queued_rpcs_to_world(world)?;
+        world.step_once()?;
+        self.sync_clock_to(world.now_ms());
+
+        let now_ms = world.now_ms();
+        let mut completed = Vec::new();
+        let mut remaining = Vec::new();
+        for mut item in self.in_flight.drain(..) {
+            if let Some(res) = item.handle.try_recv() {
+                self.completed_rpcs.push(CompletedRpc {
+                    method: item.method,
+                    elapsed_ms: now_ms.saturating_sub(item.started_at_ms),
+                });
+                let delivered = if item.method == "chat.send" && self.drop_next_chat_send_ack {
+                    self.drop_next_chat_send_ack = false;
+                    Err(anyhow!(
+                        "simulated dropped chat.send ACK after server commit"
+                    ))
+                } else {
+                    res
+                };
+                completed.push((item.response, delivered));
+            } else {
+                remaining.push(item);
+            }
+        }
+        self.in_flight = remaining;
+        for (tx, res) in completed {
+            let _ = tx.send(res);
+        }
+        self.pump()?;
+        self.drain_backend_events(include_host_events)?;
+        self.flush_queued_rpcs_to_world(world)?;
+        Ok(())
+    }
+
+    #[track_caller]
+    pub(crate) fn pump_until<F>(
+        &mut self,
+        world: &mut SimWorld,
+        timeout_ms: u64,
+        include_host_events: bool,
+        mut pred: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&mut Self, &SimWorld) -> Result<bool>,
+    {
+        let caller = std::panic::Location::caller();
+        let start = world.now_ms();
+        loop {
+            if pred(self, world)? {
+                return Ok(());
+            }
+            if world.now_ms().saturating_sub(start) >= timeout_ms {
+                bail!(
+                    "DesktopSimSession::pump_until timed out after {timeout_ms}ms virtual time at {}:{}",
+                    caller.file(),
+                    caller.line()
+                );
+            }
+            self.step_world(world, include_host_events)?;
+        }
+    }
+
+    pub(crate) fn sync_world_snapshot(&mut self, world: &SimWorld) -> Result<()> {
+        let snap = world.client_merged_snapshot()?;
+        let hosts = world.client_host_summaries();
+        let now_ms = world.now_ms();
+        self.sync_clock_to(now_ms);
+        self.act(move |ui| {
+            ui.snapshot_epoch.update(|v| *v += 1);
+            ui.hosts.set(hosts);
+            ui.runtime_clock.set(now_ms);
+            ui.utility_clock.set(now_ms / 1000);
+            ui.accept_snapshot(snap);
+        })
+    }
+}
+
+type MobileAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
+
+#[derive(Default)]
+pub(crate) struct MobileDriverState {
+    pub(crate) backend: Option<Arc<SimUiBackend>>,
+    next: Option<MobileAction>,
+    pub(crate) requests: VecDeque<RpcRequest>,
+    backend_rx: Option<mpsc::UnboundedReceiver<BackendEvent>>,
+    world_now_ms: Arc<AtomicU64>,
+}
+
+pub(crate) type MobileDriver = SimPropHandle<MobileDriverState>;
+
+#[derive(Clone, PartialEq, Props)]
+struct MobileAppProps {
+    #[prop(default)]
+    initial_snapshot: Prop<Value>,
+    #[prop(default)]
+    now_ms: Prop<u64>,
+    #[prop(default)]
+    seed: Prop<u64>,
+    driver: Prop<MobileDriver>,
+}
+
+#[component]
+fn MobileSimApp(props: MobileAppProps) -> impl IntoElement {
+    canban_ui_kit::tokens::install_theme();
+    let now_ms = props.now_ms.get_untracked();
+    let driver = props.driver.get_untracked();
+    let (world_now_ms, backend) = {
+        let state = driver.lock();
+        (
+            state.world_now_ms.clone(),
+            state
+                .backend
+                .clone()
+                .expect("MobileDriver backend initialized"),
+        )
+    };
+    let ui = Ui::with_clock(move || world_now_ms.load(Ordering::SeqCst));
+    let state = MobileState::new();
+    let backend_arc: Arc<dyn UiBackend> = backend.clone();
+    ui.set_backend(backend_arc);
+    let req_driver = driver.clone();
+    ui.set_rpc_dispatcher(
+        canban_types::deterministic_id_gen(props.seed.get_untracked()),
+        move |method, params, project| {
+            let (response, receive) = oneshot::channel();
+            req_driver.lock().requests.push_back(RpcRequest {
+                method,
+                params,
+                project,
+                response,
+            });
+            async move { receive.await? }
+        },
+    );
+    if let Some(rx) = ui.subscribe_backend() {
+        driver.lock().backend_rx = Some(rx);
+    }
+
+    let initial: Snapshot =
+        serde_json::from_value(props.initial_snapshot.get_untracked()).expect("initial snapshot");
+    let first_proj = initial
+        .projects
+        .first()
+        .map(|p| p.id.clone())
+        .unwrap_or_default();
+    let hosts = backend.host_summaries();
+
+    batch(move || {
+        ui.onboarded.set(true);
+        ui.window_size.set((393.0, 852.0));
+        ui.narrow.set(true);
+        ui.runtime_clock.set(now_ms);
+        ui.utility_clock.set(now_ms / 1000);
+        ui.project.set(first_proj);
+        ui.hosts.set(hosts);
+        ui.chats
+            .acp_runtimes
+            .set(AcpRuntimesState::fallback_preview());
+        ui.snapshot.set(initial);
+        ui.snapshot_ready.set(true);
+        state.select_tab(MobileTab::Chats);
+    });
+
+    chats_state::init(ui);
+    navigation::watch(ui);
+    terminals::watch(ui);
+
+    view()
+        .size_full()
+        .child(
+            view()
+                .absolute()
+                .w(px(0.))
+                .h(px(0.))
+                .label(ACT_CONTROL)
+                .on_press(move |_: &()| {
+                    let action = driver.lock().next.take().expect("queued Mobile UI action");
+                    action(ui, state);
+                }),
+        )
+        .child(mobile::screen(ui, state))
+}
+
+pub(crate) struct MobileSimSession {
+    core: Core<ApproxTextEngine>,
+    pub(crate) mounted: MountedTree,
+    clock: Clock,
+    runtime: tokio::runtime::Runtime,
+    pub(crate) driver: MobileDriver,
+    pub(crate) in_flight: Vec<InFlightRpc>,
+    pub(crate) rpc_log: Vec<RecordedRpc>,
+    pub(crate) completed_rpcs: Vec<&'static str>,
+    pub(crate) chat_deltas_delivered: usize,
+    text_input_seq: u32,
+    pub(crate) stale_chat_list_override: Option<Value>,
+}
+
+impl MobileSimSession {
+    pub(crate) fn new(world: &SimWorld, seed: u64) -> Result<Self> {
+        let now_ms = world.now_ms();
+        let initial = world.client_merged_snapshot()?;
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+        let (mut core, clock) = new_headless_core(393., 852., now_ms);
+        let _time = clock.enter();
+        let _rt = runtime.enter();
+        core.set_tree_order_tracking(true);
+        let backend = Arc::new(SimUiBackend::new(
+            world.client(),
+            world.client_local_dispatcher(PRIMARY_CLIENT),
+        ));
+        let driver = MobileDriver::new(MobileDriverState {
+            backend: Some(backend),
+            next: None,
+            requests: VecDeque::new(),
+            backend_rx: None,
+            world_now_ms: Arc::new(AtomicU64::new(now_ms)),
+        });
+        let capture = driver.clone();
+        let initial_val = serde_json::to_value(initial)?;
+        core.mount_root(&Root::new::<MobileSimApp>(move || MobileAppProps {
+            initial_snapshot: initial_val.clone().into(),
+            now_ms: now_ms.into(),
+            seed: seed.into(),
+            driver: capture.clone().into(),
+        }));
+        let mut mounted = MountedTree::default();
+        mounted.pump_settled(&mut core, &clock)?;
+        drop(_rt);
+        Ok(Self {
+            core,
+            mounted,
+            clock,
+            runtime,
+            driver,
+            in_flight: Vec::new(),
+            rpc_log: Vec::new(),
+            completed_rpcs: Vec::new(),
+            chat_deltas_delivered: 0,
+            text_input_seq: 0,
+            stale_chat_list_override: None,
+        })
+    }
+
+    pub(crate) fn pump(&mut self) -> Result<()> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        self.mounted.pump_settled(&mut self.core, &self.clock)
+    }
+
+    pub(crate) fn pump_at_now(&mut self) -> Result<()> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        self.mounted
+            .pump_settled_at_now(&mut self.core, &self.clock)
+    }
+
+    pub(crate) fn event(
+        &mut self,
+        node: NodeId,
+        kind: EventKind,
+        payload: &EventPayload,
+    ) -> Result<()> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        ensure!(
+            self.core.component_event(node, kind, payload),
+            "{kind:?} handler missing on {node:?}"
+        );
+        self.mounted.pump_settled(&mut self.core, &self.clock)
+    }
+
+    pub(crate) fn event_at_now(
+        &mut self,
+        node: NodeId,
+        kind: EventKind,
+        payload: &EventPayload,
+    ) -> Result<()> {
+        let _time = self.clock.enter();
+        let _rt = self.runtime.enter();
+        ensure!(
+            self.core.component_event(node, kind, payload),
+            "{kind:?} handler missing on {node:?}"
+        );
+        self.mounted
+            .pump_settled_at_now(&mut self.core, &self.clock)
+    }
+
+    pub(crate) fn press(&mut self, label: &str) -> Result<()> {
+        let node = self
+            .mounted
+            .node(label)
+            .with_context(|| format!("missing mobile control {label:?}"))?;
+        self.event(node, EventKind::Press, &EventPayload::None)
+    }
+
+    pub(crate) fn press_enabled_button(&mut self, label: &str) -> Result<()> {
+        let node = self
+            .mounted
+            .find_button(label)
+            .with_context(|| format!("missing mounted mobile button {label:?}"))?;
+        ensure!(
+            !self.mounted.is_disabled(node),
+            "mounted mobile button {label:?} is disabled (expected enabled)"
+        );
+        self.event(node, EventKind::Press, &EventPayload::None)
+    }
+
+    pub(crate) fn type_composer(&mut self, text: &str) -> Result<()> {
+        let input = self
+            .mounted
+            .input_by_placeholder("Message, #Task, @agent, /command…")
+            .or_else(|| self.mounted.input_by_placeholder("Queue follow-up…"))
+            .or_else(|| {
+                self.mounted
+                    .input_by_placeholder("Message (queues offline)…")
+            })
+            .or_else(|| self.mounted.input_by_placeholder("Reply as @"))
+            .context("missing mounted Mobile chat composer input")?;
+        self.text_input_seq = self.text_input_seq.wrapping_add(1);
+        self.mounted.set_input_value(input, text);
+        self.event(
+            input,
+            EventKind::ChangeText,
+            &EventPayload::Text {
+                text: text.to_owned(),
+                count: self.text_input_seq,
+            },
+        )
+    }
+
+    pub(crate) fn act(
+        &mut self,
+        action: impl FnOnce(Ui, MobileState) + Send + 'static,
+    ) -> Result<()> {
+        self.driver.lock().next.replace(Box::new(action));
+        self.press(ACT_CONTROL)
+    }
+
+    pub(crate) fn act_at_now(
+        &mut self,
+        action: impl FnOnce(Ui, MobileState) + Send + 'static,
+    ) -> Result<()> {
+        self.driver.lock().next.replace(Box::new(action));
+        let node = self
+            .mounted
+            .node(ACT_CONTROL)
+            .context("missing mobile ACT_CONTROL")?;
+        self.event_at_now(node, EventKind::Press, &EventPayload::None)
+    }
+
+    pub(crate) fn read<T: Send + 'static>(
+        &mut self,
+        read: impl FnOnce(Ui, MobileState) -> T + Send + 'static,
+    ) -> Result<T> {
+        let result = Arc::new(Mutex::new(None));
+        let out = result.clone();
+        self.act(move |ui, st| {
+            out.lock().unwrap().replace(read(ui, st));
+        })?;
+        result
+            .lock()
+            .unwrap()
+            .take()
+            .context("Mobile UI observation missing")
+    }
+
+    pub(crate) fn read_at_now<T: Send + 'static>(
+        &mut self,
+        read: impl FnOnce(Ui, MobileState) -> T + Send + 'static,
+    ) -> Result<T> {
+        let result = Arc::new(Mutex::new(None));
+        let out = result.clone();
+        self.act_at_now(move |ui, st| {
+            out.lock().unwrap().replace(read(ui, st));
+        })?;
+        result
+            .lock()
+            .unwrap()
+            .take()
+            .context("Mobile UI observation missing")
+    }
+
+    pub(crate) fn clear_rpc_log(&mut self) {
+        self.rpc_log.clear();
+    }
+
+    pub(crate) fn rpc_count(&self, method: &str) -> usize {
+        self.rpc_log.iter().filter(|r| r.method == method).count()
+    }
+
+    pub(crate) fn completed_rpc_count(&self, method: &str) -> usize {
+        self.completed_rpcs.iter().filter(|m| **m == method).count()
+    }
+
+    pub(crate) fn flush_queued_rpcs_to_world(&mut self, world: &mut SimWorld) -> Result<usize> {
+        let queued: Vec<RpcRequest> = self.driver.lock().requests.drain(..).collect();
+        let count = queued.len();
+        let now_ms = world.now_ms();
+        let mut delivered_override = false;
+        for req in queued {
+            self.rpc_log.push(RecordedRpc {
+                method: req.method,
+                params: req.params.clone(),
+            });
+            let active = (!req.project.is_empty()).then_some(req.project.as_str());
+            if req.method == "chat.messages.list"
+                && let Some(stale) = self.stale_chat_list_override.take()
+            {
+                let _ = req.response.send(Ok(stale));
+                delivered_override = true;
+                continue;
+            }
+            let projected = canban_ui::with_ui_projection(req.method, req.params);
+            let handle = world.client_spawn(req.method, projected, active)?;
+            self.in_flight.push(InFlightRpc {
+                method: req.method,
+                started_at_ms: now_ms,
+                handle,
+                response: req.response,
+            });
+        }
+        if delivered_override {
+            self.pump()?;
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn drop_backend_events(&mut self) -> usize {
+        let mut dropped = 0;
+        let mut guard = self.driver.lock();
+        if let Some(rx) = guard.backend_rx.as_mut() {
+            while rx.try_recv().is_ok() {
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
+    pub(crate) fn drain_backend_events(&mut self, include_host_events: bool) -> Result<usize> {
+        let mut drained = Vec::new();
+        {
+            let mut guard = self.driver.lock();
+            if let Some(rx) = guard.backend_rx.as_mut() {
+                while let Ok(ev) = rx.try_recv() {
+                    if matches!(ev, BackendEvent::ChatDelta { .. }) {
+                        self.chat_deltas_delivered += 1;
+                        drained.push(ev);
+                    } else if include_host_events {
+                        drained.push(ev);
+                    }
+                }
+            }
+        }
+        let count = drained.len();
+        if !drained.is_empty() {
+            if include_host_events {
+                let backend = self
+                    .driver
+                    .lock()
+                    .backend
+                    .clone()
+                    .context("Mobile backend missing")?;
+                let mut seen = backend.blocking_epoch();
+                let refreshing_after = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let refreshing_flag = refreshing_after.clone();
+                {
+                    let _gate = BlockingGateGuard::close(backend.clone());
+                    self.act(move |ui, _| {
+                        canban_ui::handle_backend_events(ui, drained);
+                        refreshing_flag.store(ui.refreshing.get_untracked(), Ordering::SeqCst);
+                    })?;
+                }
+                if refreshing_after.load(Ordering::SeqCst) {
+                    backend.wait_blocking_tick(&mut seen, Duration::from_secs(5));
+                    self.wait_refresh_settled()?;
+                }
+            } else {
+                self.act(move |ui, _| {
+                    canban_ui::handle_backend_events(ui, drained);
+                })?;
+            }
+        }
+        Ok(count)
+    }
+
+    pub(crate) fn wait_refresh_settled(&mut self) -> Result<()> {
+        let backend = self
+            .driver
+            .lock()
+            .backend
+            .clone()
+            .context("Mobile backend missing")?;
+        let mut seen = backend.blocking_epoch();
+        for _ in 0..500 {
+            self.pump_at_now()?;
+            if !self.read_at_now(|ui, _| ui.refreshing.get_untracked())? {
+                return Ok(());
+            }
+            backend.wait_blocking_tick(&mut seen, Duration::from_millis(10));
+        }
+        bail!("Mobile UI refresh task did not settle deterministically within 5s")
+    }
+
+    pub(crate) fn sync_clock_to(&self, target_ms: u64) {
+        self.driver
+            .lock()
+            .world_now_ms
+            .store(target_ms, Ordering::SeqCst);
+        let cur = self.clock.unix_ms() as u64;
+        if target_ms > cur {
+            self.clock
+                .advance_to(self.clock.now() + Duration::from_millis(target_ms - cur));
+        }
+    }
+
+    pub(crate) fn step_world(
+        &mut self,
+        world: &mut SimWorld,
+        include_host_events: bool,
+    ) -> Result<()> {
+        self.flush_queued_rpcs_to_world(world)?;
+        world.step_once()?;
+        self.sync_clock_to(world.now_ms());
+
+        let mut completed = Vec::new();
+        let mut remaining = Vec::new();
+        for mut item in self.in_flight.drain(..) {
+            if let Some(res) = item.handle.try_recv() {
+                self.completed_rpcs.push(item.method);
+                completed.push((item.response, res));
+            } else {
+                remaining.push(item);
+            }
+        }
+        self.in_flight = remaining;
+        for (tx, res) in completed {
+            let _ = tx.send(res);
+        }
+        self.pump()?;
+        self.drain_backend_events(include_host_events)?;
+        self.flush_queued_rpcs_to_world(world)?;
+        Ok(())
+    }
+
+    pub(crate) fn pump_until<F>(
+        &mut self,
+        world: &mut SimWorld,
+        timeout_ms: u64,
+        include_host_events: bool,
+        mut pred: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&mut Self, &SimWorld) -> Result<bool>,
+    {
+        let start = world.now_ms();
+        loop {
+            if pred(self, world)? {
+                return Ok(());
+            }
+            if world.now_ms().saturating_sub(start) >= timeout_ms {
+                bail!("MobileSimSession::pump_until timed out after {timeout_ms}ms virtual time");
+            }
+            self.step_world(world, include_host_events)?;
+        }
+    }
+
+    pub(crate) fn sync_world_snapshot(&mut self, world: &SimWorld) -> Result<()> {
+        let snap = world.client_merged_snapshot()?;
+        let hosts = world.client_host_summaries();
+        let now_ms = world.now_ms();
+        self.sync_clock_to(now_ms);
+        self.act(move |ui, _| {
+            ui.snapshot_epoch.update(|v| *v += 1);
+            ui.hosts.set(hosts);
+            ui.runtime_clock.set(now_ms);
+            ui.utility_clock.set(now_ms / 1000);
+            ui.accept_snapshot(snap);
+        })
+    }
+}
+
+pub(crate) fn msg_text(msg: &ChatMessage) -> String {
+    msg.parts
+        .iter()
+        .filter_map(|p| match p {
+            canban_types::ChatContentPart::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+pub(crate) fn wait_reconnect_recorded(
+    backend: &SimUiBackend,
+    pump_and_toast: &mut impl FnMut() -> Result<String>,
+) -> Result<Vec<Option<String>>> {
+    let mut recorded = Vec::new();
+    let mut seen = backend.blocking_epoch();
+    for _ in 0..500 {
+        recorded.extend(backend.take_reconnect_calls());
+        let toast = pump_and_toast()?;
+        if !recorded.is_empty() && toast.contains("Reconnecting") {
+            return Ok(recorded);
+        }
+        backend.wait_blocking_tick(&mut seen, Duration::from_millis(10));
+    }
+    bail!("reconnect_host task did not settle deterministically within 5s (recorded={recorded:?})")
+}
+
+pub(crate) struct DevpcMountedUiHarness {
+    pub(crate) desktop: DesktopSimSession,
+    pub(crate) mobile: MobileSimSession,
+    pub(crate) devpc_proj: String,
+}
+
+/// Minimal `SimWorld` + mounted Desktop/Mobile UI bootstrap for `devpc`-focused
+/// UI regression scenarios (`ui_stuck_writing_recovery`, `ui_wire_to_dom_parity`).
+pub(crate) fn bootstrap_devpc_mounted_ui(
+    world: &mut SimWorld,
+    seed: u64,
+) -> Result<DevpcMountedUiHarness> {
+    // Register simulated ACP binaries on both hosts so host-scoped `acp.runtimes.list`
+    // (triggered when selecting remote `devpc` threads) reports installed runtimes matching
+    // the attached `SimAcpTransport`.
+    for host_name in ["local-server", "devpc"] {
+        if let Some(exec) = world.exec_runner(host_name) {
+            for bin in ["agy", "codex", "claude", "pi", "pi-acp"] {
+                exec.register_executable(bin, format!("/sim/bin/{bin}"));
+            }
+        }
+    }
+
+    world.heal_and_quiesce(15_000)?;
+
+    let devpc_dir = world.project_dir("ui-int-devpc")?;
+    let devpc_proj = world.client_call(
+        "project.create",
+        json!({
+            "host_id": "devpc",
+            "name": "DevPCRemote",
+            "directory": devpc_dir,
+        }),
+        None,
+    )?["id"]
+        .as_str()
+        .context("devpc project.create missing id")?
+        .to_owned();
+
+    world.heal_and_quiesce(15_000)?;
+
+    let desktop = DesktopSimSession::new(world, seed ^ 0x207_D357)?;
+    ensure!(
+        canban_ui::backend::get().is_none(),
+        "DST must NEVER populate global OnceLock backend::BACKEND"
+    );
+    let mobile = MobileSimSession::new(world, seed ^ 0x207_A0B1)?;
+
+    Ok(DevpcMountedUiHarness {
+        desktop,
+        mobile,
+        devpc_proj,
+    })
+}
+
+/// Assert rendered DOM transcript completeness, zero cancelled-tail leakage, zero duplicate
+/// transcript entries, and strict top-to-bottom causal order starting at `ordered_markers[0]`
+/// (the first user prompt of a fresh thread, which never appears in the thread-list preview).
+pub(crate) fn assert_rendered_dom_causal_order(
+    dom: &[String],
+    ordered_markers: &[(&str, &str)],
+    forbidden_markers: &[&str],
+    ctx: &str,
+) -> Result<()> {
+    for forbid in forbidden_markers {
+        ensure!(
+            !dom.iter().any(|t| t.contains(forbid)),
+            "{ctx}: forbidden/cancelled text {forbid:?} leaked into rendered DOM: {dom:?}"
+        );
+    }
+    ensure!(
+        !ordered_markers.is_empty(),
+        "{ctx}: ordered_markers must be non-empty"
+    );
+    let (first_label, first_needle) = ordered_markers[0];
+    let transcript_start = dom
+        .iter()
+        .position(|t| t.contains(first_needle))
+        .with_context(|| {
+            format!(
+                "{ctx}: anchor marker {first_label} ({first_needle:?}) missing from rendered DOM: {dom:?}"
+            )
+        })?;
+    let transcript = &dom[transcript_start..];
+    let mut prev: Option<(&str, usize)> = None;
+    for &(label, needle) in ordered_markers {
+        let matches_marker = |t: &&String| {
+            t.contains(needle)
+                && !ordered_markers.iter().any(|&(_, other)| {
+                    other != needle && other.contains(needle) && t.contains(other)
+                })
+        };
+        let occurrences: usize = transcript
+            .iter()
+            .filter(matches_marker)
+            .map(|t| t.matches(needle).count())
+            .sum();
+        ensure!(
+            occurrences == 1,
+            "{ctx}: expected exact 1 transcript DOM substring occurrence of {label} ({needle:?}), got {occurrences} | transcript={transcript:?}"
+        );
+        let pos = transcript
+            .iter()
+            .position(|t| matches_marker(&t))
+            .with_context(|| format!("{ctx}: {label} ({needle:?}) missing"))?;
+        if let Some((prev_label, prev_pos)) = prev {
+            ensure!(
+                prev_pos < pos,
+                "{ctx}: RENDERED DOM CAUSAL ORDER VIOLATION: {prev_label} (idx={prev_pos}) must precede {label} (idx={pos}) | transcript={transcript:?}"
+            );
+        }
+        prev = Some((label, pos));
+    }
+    Ok(())
+}
+
+/// Deterministic verifier for Issue #2 (Desktop sleep/suspend -> WebUI writes during sleep ->
+/// Desktop wake/reconnect auto-catches up ALL intermediate messages BEFORE any post-wake op,
+/// plus post-wake op arrives with zero gaps or duplicates).
+///
+/// Called both from `multihost_ui_interaction` (Phase 12) and from `run_ui_wan_swarm_chaos_slice`
+/// (random `chaos` swarm seeds) with randomized sleep duration and intermediate message count.
+pub(crate) fn assert_desktop_sleep_resume_webui_sync(
+    world: &mut SimWorld,
+    desk: &mut DesktopSimSession,
+    server_key: &str,
+    client_host: &str,
+    seed: u64,
+    label: &str,
+) -> Result<()> {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+
+    let mut rng = StdRng::seed_from_u64(seed ^ 0x51EE_CAFE_1234_5678);
+    let sleep_ms: u64 = rng.random_range(45_000..=180_000);
+    let missed_count: usize = rng.random_range(2..=4);
+
+    // Pair a real authenticated WebUI session against `server_key`.
+    let web_sess = WebUiSimSession::new(world, server_key, seed ^ 0x77EB, 15, 15)
+        .with_context(|| format!("{label}: WebUiSimSession::new({server_key}) failed"))?;
+    let web_token = web_sess.session_token().to_owned();
+
+    // Create a dedicated thread via WebUI so both Desktop and WebUI share the exact same thread.
+    let created = world.web_rpc(
+        server_key,
+        &web_token,
+        "chat.thread.create",
+        json!({
+            "scope_id": canban_types::GLOBAL_PROJECT_ID,
+            "title": format!("Sleep Sync Thread {seed}"),
+        }),
+    )?;
+    let raw_tid = created["thread"]["id"]
+        .as_str()
+        .context("chat.thread.create missing thread.id")?
+        .to_owned();
+
+    // Seed an initial pre-sleep message M0 via WebUI and settle Desktop on `ui_tid`.
+    let m0_marker = format!("PRE-SLEEP-M0-{seed}");
+    let _ = world.web_rpc(
+        server_key,
+        &web_token,
+        "chat.send",
+        json!({
+            "thread_id": raw_tid,
+            "text": m0_marker,
+            "client_request_key": format!("sleep-m0-{seed}"),
+        }),
+    )?;
+    world.heal_and_quiesce(15_000)?;
+    let ui_tid = world
+        .client_merged_snapshot()?
+        .chat_threads
+        .iter()
+        .find(|t| unqualified_entity_id(&t.id) == raw_tid)
+        .map(|t| t.id.clone())
+        .unwrap_or_else(|| {
+            if client_host == "local" {
+                raw_tid.clone()
+            } else {
+                canban_types::qualify_host_id(client_host, &raw_tid)
+            }
+        });
+    // Refresh Desktop snapshot first so the newly created thread exists in `ui.snapshot`,
+    // then open it and settle pre-sleep baseline M0.
+    let init_host = client_host.to_owned();
+    desk.act(move |ui| {
+        canban_ui::handle_backend_events(
+            ui,
+            vec![canban_ui::backend::BackendEvent::Host {
+                host_id: init_host,
+                event: canban_types::AppEvent::Changed {
+                    topic: "resync",
+                    card_id: None,
+                },
+            }],
+        );
+    })?;
+    desk.wait_refresh_settled()?;
+    {
+        let tid = ui_tid.clone();
+        desk.act(move |ui| chats_state::open_thread(ui, tid))?;
+    }
+    desk.pump_until(world, 25_000, true, |sess, _| {
+        let tid = ui_tid.clone();
+        let needle = m0_marker.clone();
+        let in_state = sess.read(move |ui| {
+            ui.chats.threads.with_untracked(|m| {
+                m.get(&tid).is_some_and(|st| {
+                    st.initialized
+                        && st.messages.iter().any(|msg| {
+                            msg.parts.iter().any(|p| match p {
+                                canban_types::ChatContentPart::Text { text } => {
+                                    text.contains(&needle)
+                                }
+                                _ => false,
+                            })
+                        })
+                })
+            })
+        })?;
+        Ok(in_state && sess.mounted.text(&m0_marker))
+    })
+    .with_context(|| format!("{label}: Desktop failed to sync pre-sleep baseline M0"))?;
+
+    // =========================================================================
+    // DESKTOP ENTERS OS SLEEP:
+    //   - Desktop event loop is suspended (no pumping, no live ChatDelta delivery).
+    //   - Clock jumps forward by `sleep_ms`.
+    //   - User operates via WebUI, sending `missed_count` distinct messages M1..MK.
+    // =========================================================================
+    let mut missed_markers = Vec::with_capacity(missed_count);
+    for idx in 1..=missed_count {
+        world.advance(Duration::from_millis(sleep_ms / (missed_count as u64 + 1)))?;
+        let marker = format!("DURING-SLEEP-M{idx}-{seed}");
+        let _ = world.web_rpc(
+            server_key,
+            &web_token,
+            "chat.send",
+            json!({
+                "thread_id": raw_tid,
+                "text": marker,
+                "client_request_key": format!("sleep-m{idx}-{seed}"),
+            }),
+        )?;
+        missed_markers.push(marker);
+    }
+    world.advance(Duration::from_millis(sleep_ms / (missed_count as u64 + 1)))?;
+    world.heal_and_quiesce(15_000)?;
+
+    // Drop any queued live push events that occurred while the computer was asleep.
+    let _dropped = desk.drop_backend_events();
+
+    // =========================================================================
+    // DESKTOP WAKES UP FROM OS SLEEP:
+    //   - Clock syncs to post-sleep `world.now_ms()`.
+    //   - Push stream reconnects and delivers a reconnect `resync` event (the exact race
+    //     where `handle_backend_events` bumps `chats.epoch` BEFORE async `refresh(ui)` updates
+    //     `ui.snapshot`!).
+    //   - NO post-wake WebUI message has been sent yet!
+    // =========================================================================
+    desk.sync_clock_to(world.now_ms());
+    let wakeup_host = client_host.to_owned();
+    desk.act(move |ui| {
+        ui.on_foreground();
+        canban_ui::handle_backend_events(
+            ui,
+            vec![canban_ui::backend::BackendEvent::Host {
+                host_id: wakeup_host,
+                event: canban_types::AppEvent::Changed {
+                    topic: "resync",
+                    card_id: None,
+                },
+            }],
+        );
+    })?;
+    desk.wait_refresh_settled()?;
+    desk.pump_until(world, 25_000, true, |sess, _| {
+        Ok(sess.in_flight.is_empty() && sess.driver.lock().requests.is_empty())
+    })?;
+
+    // STRICT ASSERTION #1: ALL intermediate WebUI messages M1..MK MUST ALREADY BE SYNCED
+    // to Desktop state AND rendered Desktop DOM upon wakeup — BEFORE any new post-wake op!
+    // [B-ORACLE] Read authoritative server DB messages after wakeup for parity assertion.
+    let db_after_wake = world.server_call(
+        server_key,
+        "chat.messages.list",
+        json!({ "thread_id": raw_tid, "limit": 200 }),
+    )?;
+    let db_wake_texts: Vec<String> = db_after_wake["messages"]
+        .as_array()
+        .context("chat.messages.list missing messages")?
+        .iter()
+        .filter_map(|m| {
+            m["parts"].as_array().and_then(|parts| {
+                parts
+                    .iter()
+                    .find_map(|p| p["text"].as_str().map(str::to_owned))
+            })
+        })
+        .collect();
+    let desk_wake_texts: Vec<String> = {
+        let tid = ui_tid.clone();
+        desk.read(move |ui| {
+            ui.chats.threads.with_untracked(|m| {
+                m.get(&tid)
+                    .map(|st| {
+                        st.messages
+                            .iter()
+                            .filter_map(|msg| {
+                                msg.parts.iter().find_map(|p| match p {
+                                    canban_types::ChatContentPart::Text { text } => {
+                                        Some(text.clone())
+                                    }
+                                    _ => None,
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+        })?
+    };
+    for marker in &missed_markers {
+        ensure!(
+            db_wake_texts.iter().any(|t| t.contains(marker)),
+            "{label}: server DB missing expected WebUI sleep message {marker:?}"
+        );
+        ensure!(
+            desk_wake_texts.iter().any(|t| t.contains(marker)),
+            "{label}: DESKTOP SLEEP-RESUME SYNC GAP! After wakeup (before any new op), Desktop \
+             ui.chats.threads is MISSING intermediate WebUI message {marker:?}!\n  \
+             desktop_msgs={desk_wake_texts:?}\n  server_db_msgs={db_wake_texts:?}"
+        );
+        ensure!(
+            desk.mounted.text(marker),
+            "{label}: DESKTOP SLEEP-RESUME DOM GAP! After wakeup, Desktop rendered DOM is \
+             MISSING intermediate WebUI message {marker:?}!"
+        );
+    }
+
+    // =========================================================================
+    // POST-WAKE NEW WEBUI OPERATION:
+    //   - Let the woken client's push stream finish re-subscribing, then send a
+    //     brand-new message M_after via WebUI after Desktop resumed.
+    //   - Assert M0, ALL M1..MK, and M_after are ALL present in exact causal order with
+    //     zero missing intermediate entries and zero duplicates.
+    // =========================================================================
+    world.heal_and_quiesce(5_000)?;
+    desk.step_world(world, true)?;
+    let after_marker = format!("POST-WAKE-M-AFTER-{seed}");
+    let after_resp = world.web_rpc(
+        server_key,
+        &web_token,
+        "chat.send",
+        json!({
+            "thread_id": raw_tid,
+            "text": after_marker,
+            "client_request_key": format!("sleep-after-{seed}"),
+        }),
+    )?;
+    if let Err(err) = desk.pump_until(world, 25_000, true, |sess, _| {
+        Ok(sess.mounted.text(&after_marker))
+    }) {
+        // [B-ORACLE] Read authoritative server DB messages for failure diagnostics.
+        let db_now = world.server_call(
+            server_key,
+            "chat.messages.list",
+            json!({ "thread_id": raw_tid, "limit": 200 }),
+        )?;
+        let db_len = db_now["messages"].as_array().map_or(0, Vec::len);
+        let diag = {
+            let tid = ui_tid.clone();
+            desk.read(move |ui| {
+                let snap_seq = ui.snapshot.with_untracked(|s| {
+                    s.chat_threads
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| (t.last_sequence, t.unread_count))
+                });
+                let st = ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid)
+                        .map(|e| (e.initialized, e.highwater_sequence, e.messages.len()))
+                });
+                (snap_seq, st)
+            })
+            .ok()
+        };
+        bail!(
+            "{label}: Desktop did not receive post-wake WebUI message ({err}); \
+             after_resp={after_resp}, db_len={db_len}, diag={diag:?}"
+        );
+    }
+
+    let final_desk_seqs_and_texts: Vec<(u64, String)> = {
+        let tid = ui_tid.clone();
+        desk.read(move |ui| {
+            ui.chats.threads.with_untracked(|m| {
+                m.get(&tid)
+                    .map(|st| {
+                        st.messages
+                            .iter()
+                            .map(|msg| {
+                                let txt = msg
+                                    .parts
+                                    .iter()
+                                    .find_map(|p| match p {
+                                        canban_types::ChatContentPart::Text { text } => {
+                                            Some(text.clone())
+                                        }
+                                        _ => None,
+                                    })
+                                    .unwrap_or_default();
+                                (msg.sequence, txt)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default()
+            })
+        })?
+    };
+    let mut expected_order = Vec::with_capacity(missed_markers.len() + 2);
+    expected_order.push(m0_marker);
+    expected_order.extend(missed_markers);
+    expected_order.push(after_marker);
+
+    let mut prev_pos: Option<usize> = None;
+    for needle in &expected_order {
+        let matches: Vec<usize> = final_desk_seqs_and_texts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, t))| t.contains(needle).then_some(i))
+            .collect();
+        ensure!(
+            matches.len() == 1,
+            "{label}: expected exactly 1 occurrence of {needle:?} in Desktop thread after post-wake op, got {}: {final_desk_seqs_and_texts:?}",
+            matches.len()
+        );
+        let pos = matches[0];
+        if let Some(p) = prev_pos {
+            ensure!(
+                pos > p,
+                "{label}: causal order violated for {needle:?} (pos={pos} <= prev={p}): {final_desk_seqs_and_texts:?}"
+            );
+        }
+        prev_pos = Some(pos);
+        ensure!(
+            desk.mounted.text(needle),
+            "{label}: Desktop rendered DOM missing {needle:?} after post-wake op"
+        );
+    }
+    Ok(())
+}

@@ -38,8 +38,12 @@ pub mod subagent_swarm_ui;
 mod terminal_reading;
 pub mod token_usage;
 pub mod transport_auth;
+pub(crate) mod ui_harness;
 mod ui_hover_stability;
 pub mod ui_perf_async;
+pub mod ui_stuck_writing_recovery;
+pub(crate) mod ui_wan_swarm_chaos;
+pub mod ui_wire_to_dom_parity;
 pub mod web_flaky_reconnect_and_stream;
 pub mod web_gateway_lifecycle;
 pub mod workbench_annotations;
@@ -339,10 +343,8 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::MultihostChiefAggregation => multihost_chief_aggregation::run(seed),
         Scenario::MultihostChatFastpath => multihost_chat_fastpath::run(seed),
         Scenario::MultihostUiInteraction => multihost_ui_interaction::run(seed),
-        Scenario::UiStuckWritingRecovery => {
-            multihost_ui_interaction::run_stuck_writing_recovery(seed)
-        }
-        Scenario::UiWireToDomParity => multihost_ui_interaction::run_wire_to_dom_parity(seed),
+        Scenario::UiStuckWritingRecovery => ui_stuck_writing_recovery::run(seed),
+        Scenario::UiWireToDomParity => ui_wire_to_dom_parity::run(seed),
         Scenario::MultiHostWebPayload => multi_host_web_payload::run(seed),
         Scenario::WebFlakyReconnectAndStream => web_flaky_reconnect_and_stream::run(seed),
         Scenario::WebGatewayLifecycle => web_gateway_lifecycle::run(seed),

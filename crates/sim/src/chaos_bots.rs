@@ -3,7 +3,7 @@
 //! Materialized into [`BotChaosOp`] so `chaos::shrink` can replay and minimize failing sequences
 //! deterministically. Records honest coverage counters (`chaos.bots.*`) only when each operation
 //! genuinely executes.
-use std::{collections::BTreeSet, path::Path};
+use std::{collections::BTreeSet, path::Path, sync::Arc};
 
 use anyhow::{Result, ensure};
 use canban_bots::{
@@ -30,6 +30,7 @@ use crate::{
         opencode_task_turn, pi_normal_task_tool_turn, pi_rich_acp_v1_turn,
     },
     exec::SimGitRepo,
+    fault_scope::FaultScope,
     oracle_bots,
     scenarios::multi_host_web_payload::{
         MOBILE_FORBIDDEN_SNAPSHOT_FIELDS, assert_mobile_snapshot_stripped,
@@ -3103,22 +3104,25 @@ pub fn execute_bot_chaos_op(
                                 })],
                                 ..SimAcpScriptedTurn::default()
                             });
-                            fp.arm(
+                            let cancel_err_fp = FaultScope::arm(
+                                Arc::clone(&fp),
                                 FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR,
                                 canban_types::FailpointAction::FailOnce(
                                     "chaos cancel jsonrpc err".into(),
                                 ),
                             );
-                            if let Some(srv_fp) =
-                                world.server(&host).and_then(|s| s.failpoints().cloned())
-                            {
-                                srv_fp.arm(
-                                    "acp.steer.concurrent_competitor_after_cancel",
-                                    canban_types::FailpointAction::FailOnce(
-                                        "chaos steer slot atomicity".into(),
-                                    ),
-                                );
-                            }
+                            let competitor_fp = world
+                                .server(&host)
+                                .and_then(|s| s.failpoints().cloned())
+                                .map(|srv_fp| {
+                                    FaultScope::arm(
+                                        srv_fp,
+                                        "acp.steer.concurrent_competitor_after_cancel",
+                                        canban_types::FailpointAction::FailOnce(
+                                            "chaos steer slot atomicity".into(),
+                                        ),
+                                    )
+                                });
                             let steer_ok = matches!(
                                 world.client_call(
                                     "chat.steer",
@@ -3134,14 +3138,11 @@ pub fn execute_bot_chaos_op(
                                 Ok(ref r) if r["offline_queued"] != true && r["cancelled_previous"] == true
                             );
                             if steer_ok {
-                                executed = true;
-                            } else {
-                                fp.disarm(FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR);
-                                if let Some(srv_fp) =
-                                    world.server(&host).and_then(|s| s.failpoints().cloned())
-                                {
-                                    srv_fp.disarm("acp.steer.concurrent_competitor_after_cancel");
+                                cancel_err_fp.commit();
+                                if let Some(scope) = competitor_fp {
+                                    scope.commit();
                                 }
+                                executed = true;
                             }
                         }
                     }
@@ -3333,14 +3334,15 @@ pub fn execute_bot_chaos_op(
                                 })],
                                 ..SimAcpScriptedTurn::default()
                             });
-                            if inject_inflight {
-                                fp.arm(
+                            let inflight_fp = inject_inflight.then(|| {
+                                FaultScope::arm(
+                                    Arc::clone(&fp),
                                     FP_ACP_INFLIGHT_PRE_STEER_CHUNK,
                                     canban_types::FailpointAction::FailOnce(
                                         "chaos agy inflight pre-steer chunk".into(),
                                     ),
-                                );
-                            }
+                                )
+                            });
                             let steer_res = world.client_call(
                                 "chat.steer",
                                 json!({
@@ -3386,9 +3388,7 @@ pub fn execute_bot_chaos_op(
                                         Ok(!any_streaming)
                                     })
                                     .is_ok();
-                                if inject_inflight {
-                                    fp.disarm(FP_ACP_INFLIGHT_PRE_STEER_CHUNK);
-                                }
+                                drop(inflight_fp);
                                 let healthy_link =
                                     !world.link_has_active_net_fault(PRIMARY_CLIENT, &host);
                                 if let (Some(send_uid), Some(steer_uid), Some(srv)) = (
@@ -3492,8 +3492,6 @@ pub fn execute_bot_chaos_op(
                                         }
                                     }
                                 }
-                            } else if inject_inflight {
-                                fp.disarm(FP_ACP_INFLIGHT_PRE_STEER_CHUNK);
                             }
                         }
                     }
@@ -3546,7 +3544,7 @@ pub fn execute_bot_chaos_op(
                             })
                             .is_ok();
                         if in_prompt {
-                            if inject_reject {
+                            let reject_fp = inject_reject.then(|| {
                                 acp.enqueue_turn(SimAcpScriptedTurn {
                                     updates: vec![json!({
                                         "sessionUpdate": "agent_message_chunk",
@@ -3554,21 +3552,23 @@ pub fn execute_bot_chaos_op(
                                     })],
                                     ..SimAcpScriptedTurn::default()
                                 });
-                                fp.arm(
+                                FaultScope::arm(
+                                    Arc::clone(&fp),
                                     FP_ACP_NATIVE_STEER_REJECT,
                                     canban_types::FailpointAction::FailOnce(
                                         "chaos codex native steer reject".into(),
                                     ),
-                                );
-                            }
-                            if inject_inflight {
-                                fp.arm(
+                                )
+                            });
+                            let inflight_fp = inject_inflight.then(|| {
+                                FaultScope::arm(
+                                    Arc::clone(&fp),
                                     FP_ACP_INFLIGHT_PRE_STEER_CHUNK,
                                     canban_types::FailpointAction::FailOnce(
                                         "chaos codex inflight pre-steer chunk".into(),
                                     ),
-                                );
-                            }
+                                )
+                            });
                             let steer_res = world.client_call(
                                 "chat.steer",
                                 json!({
@@ -3607,12 +3607,8 @@ pub fn execute_bot_chaos_op(
                                         }))
                                     })
                                     .is_ok();
-                                if inject_reject {
-                                    fp.disarm(FP_ACP_NATIVE_STEER_REJECT);
-                                }
-                                if inject_inflight {
-                                    fp.disarm(FP_ACP_INFLIGHT_PRE_STEER_CHUNK);
-                                }
+                                drop(reject_fp);
+                                drop(inflight_fp);
                                 let healthy_link =
                                     !world.link_has_active_net_fault(PRIMARY_CLIENT, &host);
                                 if let (Some(send_uid), Some(steer_uid), Some(srv)) = (
@@ -3720,13 +3716,6 @@ pub fn execute_bot_chaos_op(
                                             executed = true;
                                         }
                                     }
-                                }
-                            } else {
-                                if inject_reject {
-                                    fp.disarm(FP_ACP_NATIVE_STEER_REJECT);
-                                }
-                                if inject_inflight {
-                                    fp.disarm(FP_ACP_INFLIGHT_PRE_STEER_CHUNK);
                                 }
                             }
                         }
@@ -4013,7 +4002,8 @@ pub fn execute_bot_chaos_op(
                                 })
                                 .is_ok();
                             if in_prompt {
-                                fp.arm(
+                                let _post_cancel_fp = FaultScope::arm(
+                                    Arc::clone(&fp),
                                     FP_ACP_POST_CANCEL_TRAILING_UPDATE,
                                     canban_types::FailpointAction::FailOnce(
                                         "chaos pi post-cancel trailing update".into(),
@@ -4034,7 +4024,6 @@ pub fn execute_bot_chaos_op(
                                     let _ = world.advance(std::time::Duration::from_millis(300));
                                     world.hit("chaos.bots.pi_cancel_trailing_update");
                                 }
-                                fp.disarm(FP_ACP_POST_CANCEL_TRAILING_UPDATE);
                             }
                         }
                     }
@@ -4102,7 +4091,8 @@ pub fn execute_bot_chaos_op(
                         None,
                     ) && reset_res["offline_queued"] != true
                     {
-                        fp.arm(
+                        let handshake_fp = FaultScope::arm(
+                            Arc::clone(&fp),
                             fp_name,
                             canban_types::FailpointAction::FailOnce("chaos handshake eof".into()),
                         );
@@ -4120,9 +4110,8 @@ pub fn execute_bot_chaos_op(
                             Ok(ref r) if r["offline_queued"] != true && r["assistant_message_id"].is_string()
                         );
                         if send_ok {
+                            handshake_fp.commit();
                             executed = true;
-                        } else {
-                            fp.disarm(fp_name);
                         }
                     }
                 }
@@ -4151,7 +4140,8 @@ pub fn execute_bot_chaos_op(
                         permission_request: Some(SimAcpPermissionSpec::default()),
                         ..SimAcpScriptedTurn::default()
                     });
-                    fp.arm(
+                    let perm_eof_fp = FaultScope::arm(
+                        Arc::clone(&fp),
                         FP_ACP_EOF_WAITING_PERMISSION,
                         canban_types::FailpointAction::FailOnce("chaos perm eof".into()),
                     );
@@ -4169,9 +4159,8 @@ pub fn execute_bot_chaos_op(
                         Ok(ref r) if r["offline_queued"] != true && r["assistant_message_id"].is_string()
                     );
                     if send_ok {
+                        perm_eof_fp.commit();
                         executed = true;
-                    } else {
-                        fp.disarm(FP_ACP_EOF_WAITING_PERMISSION);
                     }
                 }
             }

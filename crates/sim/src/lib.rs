@@ -4,6 +4,7 @@ pub mod channel_fake;
 pub mod chaos_bots;
 pub mod clock;
 pub mod exec;
+pub mod fault_scope;
 pub mod github;
 pub mod herdr;
 pub mod net;
