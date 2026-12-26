@@ -92,6 +92,8 @@ pub(super) struct FaultState {
     pub(super) auth: AuthSessionState,
     pub(super) archive: ArchiveProjectState,
     pub(super) bundle: BundleTransferState,
+    /// Virtual time of the most recent connectivity-affecting op (start and end).
+    pub(super) last_conn_fault_ms: Option<u64>,
 }
 
 impl FaultState {
@@ -243,6 +245,7 @@ impl FaultState {
                 exported_path: None,
                 imported_hosts: BTreeSet::new(),
             },
+            last_conn_fault_ms: None,
         })
     }
 }

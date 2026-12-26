@@ -299,21 +299,24 @@ fn matches_transport_err(msg: &str) -> bool {
     contains_any(
         msg,
         &[
-            "offline",
-            "unavailable",
-            "connecting",
-            "reconnecting",
-            "partition",
-            "disconnected",
-            "not connected",
+            "remote host is offline",
+            "is currently unavailable (",
+            "appserver unavailable;",
+            "(connecting",
+            "(reconnecting",
+            "network partition",
+            "host disconnected",
+            "not connected to",
             "connection refused",
             "connection reset",
             "connection closed",
             "connection aborted",
             "connection lost",
-            "connection error",
-            "timed out",
-            "timeout",
+            "timed out connecting to",
+            "ms virtual time",
+            "timed out sending rpc request to",
+            "timed out waiting for rpc reply to",
+            "timed out waiting for multiplexed rpc reply to",
             "broken pipe",
             "reset by peer",
             "unexpected eof",
@@ -845,21 +848,8 @@ impl<'a> ChaosRunner<'a> {
             world.stream_fault_policy().effective_config(Some(h))
                 != crate::net::StreamFaultConfig::default()
         };
-        // Profiles that arm connectivity-affecting injectors can leave transient reconnect
-        // windows after repair, so transport-class errors stay plausible for those profiles.
-        let connectivity_profile = [
-            ChaosFault::Partitions,
-            ChaosFault::Crashes,
-            ChaosFault::ClientBounce,
-            ChaosFault::Stream,
-            ChaosFault::HalfOpenBlackhole,
-            ChaosFault::Auth,
-            ChaosFault::DualWriteFailpoints,
-        ]
-        .into_iter()
-        .any(|f| self.profile.has_fault(f));
         let transport = extra.transport
-            || connectivity_profile
+            || self.within_connectivity_grace(world)
             || match (client_id, target_host) {
                 (Some(cid), Some(host)) => {
                     world.client_named(cid).is_none()
@@ -944,7 +934,42 @@ impl<'a> ChaosRunner<'a> {
         }
     }
 
+    /// Bounded virtual-time reconnect window after a connectivity-affecting op ran.
+    fn within_connectivity_grace(&self, world: &SimWorld) -> bool {
+        const GRACE_MS: u64 = 2 * RPC_READ_TIMEOUT_MS + 30_000;
+        self.faults
+            .last_conn_fault_ms
+            .is_some_and(|t| world.now_ms().saturating_sub(t) <= GRACE_MS)
+    }
+
     fn dispatch_op(&mut self, world: &mut SimWorld, step_idx: usize, op: &ChaosOp) -> Result<()> {
+        let connectivity_op = matches!(
+            op,
+            ChaosOp::NetworkFault { .. }
+                | ChaosOp::CrashAndBounceServer { .. }
+                | ChaosOp::RemoteHostReboot { .. }
+                | ChaosOp::BounceClient { .. }
+                | ChaosOp::StreamFault { .. }
+                | ChaosOp::HalfOpenBlackhole { .. }
+                | ChaosOp::AuthRevokeRecover { .. }
+                | ChaosOp::DualWriteFailpoint { .. }
+        );
+        if connectivity_op {
+            self.faults.last_conn_fault_ms = Some(world.now_ms());
+        }
+        let res = self.dispatch_op_inner(world, step_idx, op);
+        if connectivity_op {
+            self.faults.last_conn_fault_ms = Some(world.now_ms());
+        }
+        res
+    }
+
+    fn dispatch_op_inner(
+        &mut self,
+        world: &mut SimWorld,
+        step_idx: usize,
+        op: &ChaosOp,
+    ) -> Result<()> {
         match op {
             ChaosOp::HerdrFault { .. }
             | ChaosOp::NetworkFault { .. }
