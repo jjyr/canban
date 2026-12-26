@@ -52,6 +52,7 @@ const DESKTOP_PAGES: &[&str] = &[
     "board",
     "task-proof",
     "diff-review",
+    "workbench-notes",
     "insights",
     "workflow-studio",
     "chats",
@@ -2063,6 +2064,7 @@ fn SnapRoot() -> impl IntoElement {
                         "board" => {
                             show_gallery.set(false);
                             ui.close_split_pane();
+                            canban_ui::files::sidebar::close(ui);
                             ui.card.set(String::new());
                             ui.card_standalone.set(false);
                             ui.navigate("board");
@@ -2070,18 +2072,62 @@ fn SnapRoot() -> impl IntoElement {
                         "task-proof" => {
                             show_gallery.set(false);
                             ui.close_split_pane();
+                            canban_ui::files::sidebar::close(ui);
                             ui.card_standalone.set(true);
                             ui.open_card(CARD_PROOF_ID.to_owned());
                         }
                         "diff-review" => {
                             show_gallery.set(false);
                             ui.close_split_pane();
+                            canban_ui::files::sidebar::close(ui);
                             ui.card_standalone.set(false);
                             canban_ui::review::open_card(ui, CARD_PROOF_ID);
+                        }
+                        "workbench-notes" => {
+                            show_gallery.set(false);
+                            ui.close_split_pane();
+                            ui.card_standalone.set(false);
+                            ui.card.set(CARD_PROOF_ID.to_owned());
+                            ui.chats.selected_thread.set(THREAD_CARD_ID.to_owned());
+                            ui.navigate("chats");
+                            let proof_worktree =
+                                format!("{PROJECT_DIR}/.worktrees/card-42-review-proof");
+                            canban_ui::files::sidebar::open_worktree_tab(
+                                ui,
+                                canban_ui::files::WorkbenchWorktreeTarget {
+                                    project_id: PROJECT_ID.to_owned(),
+                                    worktree_path: proof_worktree,
+                                    branch: "feat/review-proof-strip".to_owned(),
+                                },
+                                canban_ui::files::sidebar::WorkbenchTab::Diff,
+                            );
+                            let st = canban_ui::files::workbench_review_state(ui);
+                            let mut snap_comments = ui.snapshot.with_untracked(|s| {
+                                s.review_drafts
+                                    .iter()
+                                    .find(|d| d.card_id == CARD_PROOF_ID)
+                                    .map(|d| {
+                                        canban_ui::review::model::ReviewDraftSnapshot::from_server_draft(
+                                            d,
+                                        )
+                                        .pending_comments
+                                    })
+                                    .unwrap_or_default()
+                            });
+                            // Dismiss the 3rd (Nit) finding to demonstrate `[✓]` toggle,
+                            // 0.45 dimmed dismissed styling, and `Notes (2/3)` count parity.
+                            if let Some(nit) = snap_comments.get_mut(2) {
+                                nit.status = ReviewCommentStatus::Dismissed;
+                            }
+                            st.pending_comments.set(snap_comments);
+                            canban_ui::files::workbench_annotations::set_workbench_notes_drawer_open(
+                                ui, true,
+                            );
                         }
                         "insights" => {
                             show_gallery.set(false);
                             ui.close_split_pane();
+                            canban_ui::files::sidebar::close(ui);
                             ui.insights.anchor_ms.set(Some(FIXED_NOW_MS));
                             ui.navigate("insights");
                             canban_ui::insights::refresh_data(ui, 1);
@@ -2089,11 +2135,13 @@ fn SnapRoot() -> impl IntoElement {
                         "workflow-studio" => {
                             show_gallery.set(false);
                             ui.close_split_pane();
+                            canban_ui::files::sidebar::close(ui);
                             ui.navigate("workflows");
                         }
                         "chats" => {
                             show_gallery.set(false);
                             ui.close_split_pane();
+                            canban_ui::files::sidebar::close(ui);
                             ui.chats.selected_thread.set(THREAD_BOT_ID.to_owned());
                             ui.navigate("chats");
                         }
@@ -2105,7 +2153,12 @@ fn SnapRoot() -> impl IntoElement {
                     }
 
                     // Give async RPC loaders, SVG icon decoding, and NSH layout/paint passes time to settle.
-                    let settle_ms = if page_name == "diff-review" { 700 } else { 450 };
+                    let settle_ms = if page_name == "diff-review" || page_name == "workbench-notes"
+                    {
+                        700
+                    } else {
+                        450
+                    };
                     wait_ms(settle_ms).await;
                     let _ =
                         run_on_main_thread(move || ensure_window_size(target_w, target_h)).await;

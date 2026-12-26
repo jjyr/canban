@@ -27,6 +27,7 @@ DESKTOP_PAGES = [
     "board",
     "task-proof",
     "diff-review",
+    "workbench-notes",
     "insights",
     "workflow-studio",
     "chats",

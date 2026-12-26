@@ -257,6 +257,11 @@ pub(crate) fn ranked_targets_for_workbench(
     })
 }
 
+/// Opens or closes the Workbench Notes Drawer (used by UI snapshots and tests).
+pub fn set_workbench_notes_drawer_open(ui: Ui, open: bool) {
+    let _ = ui.files.workbench_notes_drawer_open.try_set(open);
+}
+
 /// Copies the current checkout's unified annotations as Agent-ready Markdown without clearing.
 pub fn copy_workbench_annotations(ui: Ui) -> String {
     let checkout = super::sidebar::resolve_workbench_checkout_untracked(ui);
@@ -1490,7 +1495,7 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                         let (tone, bar_color, row_bg) = if !is_included {
                             (Tone::Neutral, BORDER_SUBTLE, INSET)
                         } else if item.severity == Some(canban_types::ReviewSeverity::Blocker) {
-                            (Tone::Danger, DANGER, DANGER_FILL)
+                            (Tone::Danger, DANGER, DANGER_SURFACE)
                         } else if item.severity == Some(canban_types::ReviewSeverity::Nit) {
                             (Tone::Attention, ATTENTION, INSET)
                         } else {
@@ -1560,7 +1565,7 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                             label(author_txt)
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_included { MUTED } else { BORDER_SUBTLE })
+                                .text_color(MUTED)
                                 .truncate()
                                 .min_w(px(0.)),
                         );

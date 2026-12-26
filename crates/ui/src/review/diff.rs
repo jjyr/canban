@@ -2874,7 +2874,7 @@ fn render_pending_comment_card_with_jump(
     let (tone, bar_color, row_bg) = if !is_included {
         (Tone::Neutral, BORDER_SUBTLE, INSET)
     } else if item.severity == Some(canban_types::ReviewSeverity::Blocker) {
-        (Tone::Danger, DANGER, DANGER_FILL)
+        (Tone::Danger, DANGER, DANGER_SURFACE)
     } else if item.severity == Some(canban_types::ReviewSeverity::Nit) {
         (Tone::Attention, ATTENTION, INSET)
     } else {
