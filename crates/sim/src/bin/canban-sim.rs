@@ -43,52 +43,121 @@ struct Cli {
     command: Option<Command>,
 }
 
+/// Configuration arguments for `canban-sim run`.
+#[derive(clap::Args, Clone, Debug)]
+struct RunArgs {
+    /// Optional scenario name (e.g. `remote_faults`, `transport_auth`, `workspaces_delivery`, `project_import_export`, `sessions_and_adoption`, `review_and_events`, `scheduler_cross_contention`, `ui_hover_stability`, `chaos`).
+    /// Omit to run one complete round (all 18 scripted scenarios + chaos).
+    #[arg(long)]
+    scenario: Option<String>,
+    /// Deterministic seed (default: 2026). Pass a failing seed to replay it exactly.
+    #[arg(long, default_value_t = 2026)]
+    seed: u64,
+    /// Number of consecutive seeds per scenario (default: 1).
+    #[arg(long, default_value_t = 1)]
+    seeds: u64,
+    /// Parallel worker threads (default: 1; e.g. `--jobs 4`).
+    #[arg(long, default_value_t = 1, overrides_with = "jobs")]
+    jobs: usize,
+    /// Operations per chaos run.
+    #[arg(long, default_value_t = 40)]
+    ops: usize,
+    /// When a `chaos` seed fails, automatically run deterministic prefix+ddmin shrinking.
+    #[arg(long)]
+    shrink: bool,
+    /// Optional file of previously recorded failing seeds (e.g. `failed-seeds.txt`) to replay.
+    #[arg(long)]
+    replay_file: Option<PathBuf>,
+    /// Keep running remaining seeds after a failure instead of stopping immediately.
+    #[arg(long)]
+    continue_on_error: bool,
+    /// Optional per-seed wall-clock watchdog timeout in seconds (aborts & logs hung seeds).
+    #[arg(long)]
+    seed_timeout: Option<u64>,
+    /// Print aggregated property coverage and assert required properties were hit.
+    #[arg(long)]
+    assert_coverage: bool,
+    /// Additional required coverage property names to verify (repeatable).
+    #[arg(long)]
+    require_coverage: Vec<String>,
+    /// Directory where failure logs and `failed-seeds.txt` are persisted.
+    #[arg(long, default_value = ".local/sim-failures")]
+    trace_dir: PathBuf,
+    /// Optional path to write a structured JSON summary report (written on both pass and fail).
+    #[arg(long)]
+    report_json: Option<PathBuf>,
+}
+
+impl Default for RunArgs {
+    fn default() -> Self {
+        Self {
+            scenario: None,
+            seed: 2026,
+            seeds: 1,
+            jobs: 1,
+            ops: 40,
+            shrink: false,
+            replay_file: None,
+            continue_on_error: false,
+            seed_timeout: None,
+            assert_coverage: false,
+            require_coverage: Vec::new(),
+            trace_dir: PathBuf::from(".local/sim-failures"),
+            report_json: None,
+        }
+    }
+}
+
+/// Configuration arguments for `canban-sim random`.
+#[derive(clap::Args, Clone, Debug)]
+struct RandomArgs {
+    /// Stop immediately on the first failing seed instead of continuing until Ctrl-C.
+    #[arg(long, short = 'x')]
+    fail_fast: bool,
+    /// Target scenario: `chaos` (default), `all` (random mix of all 18 scripted + chaos), or a specific scenario name.
+    #[arg(long, default_value = "chaos")]
+    scenario: String,
+    /// Optional cap on total seeds (omit to run continuously until Ctrl-C).
+    #[arg(long)]
+    seeds: Option<u64>,
+    /// Optional wall-clock budget in seconds.
+    #[arg(long)]
+    duration: Option<u64>,
+    /// Parallel worker threads (default: 1; e.g. `--jobs 4`).
+    #[arg(long, default_value_t = 1, overrides_with = "jobs")]
+    jobs: usize,
+    /// Number of random operations per chaos seed.
+    #[arg(long, default_value_t = 40)]
+    ops: usize,
+    /// Optional deterministic master seed controlling the generated `(scenario, seed)` sequence.
+    #[arg(long)]
+    master_seed: Option<u64>,
+    /// Optional per-seed wall-clock watchdog timeout in seconds (aborts & logs hung seeds).
+    #[arg(long)]
+    seed_timeout: Option<u64>,
+    /// Print aggregated property coverage and assert required properties were hit.
+    #[arg(long)]
+    assert_coverage: bool,
+    /// Additional required coverage property names to verify (repeatable).
+    #[arg(long)]
+    require_coverage: Vec<String>,
+    /// Automatically shrink failing `chaos` seeds (with bounded step/time budget) and print
+    /// the minimized op sequence + exact repro command.
+    #[arg(long)]
+    auto_shrink: bool,
+    /// Directory where failure logs and `failed-seeds.txt` are persisted.
+    #[arg(long, default_value = ".local/sim-failures")]
+    trace_dir: PathBuf,
+    /// Optional path to write a structured JSON summary report (written on both pass and fail).
+    #[arg(long)]
+    report_json: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run one complete deterministic simulation round (all 18 scripted scenarios + chaos),
     /// or replay a specific `--seed` / `--scenario` or `--replay-file`.
-    Run {
-        /// Optional scenario name (e.g. `remote_faults`, `transport_auth`, `workspaces_delivery`, `project_import_export`, `sessions_and_adoption`, `review_and_events`, `scheduler_cross_contention`, `ui_hover_stability`, `chaos`).
-        /// Omit to run one complete round (all 18 scripted scenarios + chaos).
-        #[arg(long)]
-        scenario: Option<String>,
-        /// Deterministic seed (default: 2026). Pass a failing seed to replay it exactly.
-        #[arg(long, default_value_t = 2026)]
-        seed: u64,
-        /// Number of consecutive seeds per scenario (default: 1).
-        #[arg(long, default_value_t = 1)]
-        seeds: u64,
-        /// Parallel worker threads (default: 1; e.g. `--jobs 4`).
-        #[arg(long, default_value_t = 1, overrides_with = "jobs")]
-        jobs: usize,
-        /// Operations per chaos run.
-        #[arg(long, default_value_t = 40)]
-        ops: usize,
-        /// When a `chaos` seed fails, automatically run deterministic prefix+ddmin shrinking.
-        #[arg(long)]
-        shrink: bool,
-        /// Optional file of previously recorded failing seeds (e.g. `failed-seeds.txt`) to replay.
-        #[arg(long)]
-        replay_file: Option<PathBuf>,
-        /// Keep running remaining seeds after a failure instead of stopping immediately.
-        #[arg(long)]
-        continue_on_error: bool,
-        /// Optional per-seed wall-clock watchdog timeout in seconds (aborts & logs hung seeds).
-        #[arg(long)]
-        seed_timeout: Option<u64>,
-        /// Print aggregated property coverage and assert required properties were hit.
-        #[arg(long)]
-        assert_coverage: bool,
-        /// Additional required coverage property names to verify (repeatable).
-        #[arg(long)]
-        require_coverage: Vec<String>,
-        /// Directory where failure logs and `failed-seeds.txt` are persisted.
-        #[arg(long, default_value = ".local/sim-failures")]
-        trace_dir: PathBuf,
-        /// Optional path to write a structured JSON summary report (written on both pass and fail).
-        #[arg(long)]
-        report_json: Option<PathBuf>,
-    },
+    Run(RunArgs),
     /// Shrink a failing `chaos` seed down to a minimal reproducing operation sequence.
     Shrink {
         /// Failing chaos seed to minimize.
@@ -100,48 +169,7 @@ enum Command {
     },
     /// Continuously run random-seed simulations until Ctrl-C, printing failing seeds
     /// (pass `--fail-fast` to stop immediately on the first failure).
-    Random {
-        /// Stop immediately on the first failing seed instead of continuing until Ctrl-C.
-        #[arg(long, short = 'x')]
-        fail_fast: bool,
-        /// Target scenario: `chaos` (default), `all` (random mix of all 18 scripted + chaos), or a specific scenario name.
-        #[arg(long, default_value = "chaos")]
-        scenario: String,
-        /// Optional cap on total seeds (omit to run continuously until Ctrl-C).
-        #[arg(long)]
-        seeds: Option<u64>,
-        /// Optional wall-clock budget in seconds.
-        #[arg(long)]
-        duration: Option<u64>,
-        /// Parallel worker threads (default: 1; e.g. `--jobs 4`).
-        #[arg(long, default_value_t = 1, overrides_with = "jobs")]
-        jobs: usize,
-        /// Number of random operations per chaos seed.
-        #[arg(long, default_value_t = 40)]
-        ops: usize,
-        /// Optional deterministic master seed controlling the generated `(scenario, seed)` sequence.
-        #[arg(long)]
-        master_seed: Option<u64>,
-        /// Optional per-seed wall-clock watchdog timeout in seconds (aborts & logs hung seeds).
-        #[arg(long)]
-        seed_timeout: Option<u64>,
-        /// Print aggregated property coverage and assert required properties were hit.
-        #[arg(long)]
-        assert_coverage: bool,
-        /// Additional required coverage property names to verify (repeatable).
-        #[arg(long)]
-        require_coverage: Vec<String>,
-        /// Automatically shrink failing `chaos` seeds (with bounded step/time budget) and print
-        /// the minimized op sequence + exact repro command.
-        #[arg(long)]
-        auto_shrink: bool,
-        /// Directory where failure logs and `failed-seeds.txt` are persisted.
-        #[arg(long, default_value = ".local/sim-failures")]
-        trace_dir: PathBuf,
-        /// Optional path to write a structured JSON summary report (written on both pass and fail).
-        #[arg(long)]
-        report_json: Option<PathBuf>,
-    },
+    Random(RandomArgs),
     /// Replay every regression seed recorded in a corpus file (`<scenario> <seed> [ops]`).
     Corpus {
         /// Path to the corpus file (default: `crates/sim/corpus/regressions.txt`).
@@ -2166,22 +2194,22 @@ fn run_shrink_cmd(seed: u64, ops: usize) -> Result<()> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_suite(
-    scenario: Option<String>,
-    base_seed: u64,
-    seeds: u64,
-    jobs: usize,
-    ops: usize,
-    shrink_on_fail: bool,
-    replay_file: Option<PathBuf>,
-    continue_on_error: bool,
-    seed_timeout: Option<u64>,
-    assert_coverage: bool,
-    require_coverage: Vec<String>,
-    trace_dir: PathBuf,
-    report_json: Option<PathBuf>,
-) -> Result<()> {
+fn run_suite(args: RunArgs) -> Result<()> {
+    let RunArgs {
+        scenario,
+        seed: base_seed,
+        seeds,
+        jobs,
+        ops,
+        shrink: shrink_on_fail,
+        replay_file,
+        continue_on_error,
+        seed_timeout,
+        assert_coverage,
+        require_coverage,
+        trace_dir,
+        report_json,
+    } = args;
     let is_full_suite = replay_file.is_none() && scenario.is_none();
     let single_scenario = match (&replay_file, &scenario) {
         (None, Some(name)) => Some(Scenario::parse(name)?),
@@ -2700,22 +2728,22 @@ fn random_required_coverage(
     random_req
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_random(
-    fail_fast: bool,
-    scenario_arg: String,
-    max_seeds: Option<u64>,
-    duration_secs: Option<u64>,
-    jobs: usize,
-    ops: usize,
-    master_seed: Option<u64>,
-    seed_timeout: Option<u64>,
-    assert_coverage: bool,
-    require_coverage: Vec<String>,
-    auto_shrink: bool,
-    trace_dir: PathBuf,
-    report_json: Option<PathBuf>,
-) -> Result<()> {
+fn run_random(args: RandomArgs) -> Result<()> {
+    let RandomArgs {
+        fail_fast,
+        scenario: scenario_arg,
+        seeds: max_seeds,
+        duration: duration_secs,
+        jobs,
+        ops,
+        master_seed,
+        seed_timeout,
+        assert_coverage,
+        require_coverage,
+        auto_shrink,
+        trace_dir,
+        report_json,
+    } = args;
     let target = Arc::new(RandomTarget::parse(&scenario_arg)?);
     let workers = jobs.max(1);
     let resolved_master_seed = master_seed.unwrap_or_else(|| rand::rng().random());
@@ -3061,80 +3089,10 @@ fn run_random(
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        None => run_suite(
-            None,
-            2026,
-            1,
-            1,
-            40,
-            false,
-            None,
-            false,
-            None,
-            false,
-            Vec::new(),
-            PathBuf::from(".local/sim-failures"),
-            None,
-        ),
-        Some(Command::Run {
-            scenario,
-            seed,
-            seeds,
-            jobs,
-            ops,
-            shrink,
-            replay_file,
-            continue_on_error,
-            seed_timeout,
-            assert_coverage,
-            require_coverage,
-            trace_dir,
-            report_json,
-        }) => run_suite(
-            scenario,
-            seed,
-            seeds,
-            jobs,
-            ops,
-            shrink,
-            replay_file,
-            continue_on_error,
-            seed_timeout,
-            assert_coverage,
-            require_coverage,
-            trace_dir,
-            report_json,
-        ),
+        None => run_suite(RunArgs::default()),
+        Some(Command::Run(args)) => run_suite(args),
         Some(Command::Shrink { seed, ops }) => run_shrink_cmd(seed, ops),
-        Some(Command::Random {
-            fail_fast,
-            scenario,
-            seeds,
-            duration,
-            jobs,
-            ops,
-            master_seed,
-            seed_timeout,
-            assert_coverage,
-            require_coverage,
-            auto_shrink,
-            trace_dir,
-            report_json,
-        }) => run_random(
-            fail_fast,
-            scenario,
-            seeds,
-            duration,
-            jobs,
-            ops,
-            master_seed,
-            seed_timeout,
-            assert_coverage,
-            require_coverage,
-            auto_shrink,
-            trace_dir,
-            report_json,
-        ),
+        Some(Command::Random(args)) => run_random(args),
         Some(Command::Corpus {
             file,
             jobs,
@@ -3442,8 +3400,8 @@ mod tests {
         ])
         .expect("parse run with --report-json");
         match cli_run.command {
-            Some(Command::Run { report_json, .. }) => {
-                assert_eq!(report_json, Some(PathBuf::from("out/gate-a.json")));
+            Some(Command::Run(args)) => {
+                assert_eq!(args.report_json, Some(PathBuf::from("out/gate-a.json")));
             }
             _ => panic!("expected Run command"),
         }
@@ -3451,7 +3409,7 @@ mod tests {
         let cli_run_default =
             Cli::try_parse_from(["canban-sim", "run"]).expect("parse run without --report-json");
         match cli_run_default.command {
-            Some(Command::Run { report_json, .. }) => assert_eq!(report_json, None),
+            Some(Command::Run(args)) => assert_eq!(args.report_json, None),
             _ => panic!("expected Run command"),
         }
 
@@ -3467,8 +3425,8 @@ mod tests {
         ])
         .expect("parse random with --report-json");
         match cli_random.command {
-            Some(Command::Random { report_json, .. }) => {
-                assert_eq!(report_json, Some(PathBuf::from("out/soak.json")));
+            Some(Command::Random(args)) => {
+                assert_eq!(args.report_json, Some(PathBuf::from("out/soak.json")));
             }
             _ => panic!("expected Random command"),
         }

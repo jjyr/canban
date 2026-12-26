@@ -2374,10 +2374,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                     {
                         let parsed = canban_ui::presenter::parse_timeline_page(&val);
                         let mut tl_state = canban_ui::presenter::CardTimelineState::default();
-                        let writes = oracle
-                            .shadow_ui_writes
-                            .entry(PRIMARY_CLIENT.to_owned())
-                            .or_default();
+                        let writes = oracle.shadow_ui_writes_mut(PRIMARY_CLIENT);
                         canban_ui::presenter::apply_tail_page(
                             &mut tl_state,
                             parsed.events,
@@ -2550,12 +2547,15 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                 }
                 ChaosOp::StartWorkflow { card_pick, tag } => {
                     if profile.enable_workflows {
+                        let pool = ChaosWorkflowPool {
+                            wf_host: &wf_host,
+                            cards: &cards,
+                            archived_cards: &archived_cards,
+                        };
                         start_workflow_on_wf_host(
                             world,
                             &mut oracle,
-                            &wf_host,
-                            &cards,
-                            &archived_cards,
+                            &pool,
                             &mut tracked_wf_runs,
                             *card_pick,
                             seed,
@@ -3226,9 +3226,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                         if auth_revoked {
                             // A freshly restarted client legitimately performs 1 initial dial to
                             // re-discover AuthFailed before halting again.
-                            oracle
-                                .auth_failed_baselines
-                                .remove(&(PRIMARY_CLIENT.to_owned(), auth_host.clone()));
+                            oracle.clear_auth_failed_baseline(PRIMARY_CLIENT, &auth_host);
                         }
                     }
                     world.hit("chaos.client_bounce");
@@ -4299,12 +4297,15 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                     *tag,
                                 )?;
                                 if !advanced {
+                                    let pool = ChaosWorkflowPool {
+                                        wf_host: &wf_host,
+                                        cards: &cards,
+                                        archived_cards: &archived_cards,
+                                    };
                                     start_workflow_on_wf_host(
                                         world,
                                         &mut oracle,
-                                        &wf_host,
-                                        &cards,
-                                        &archived_cards,
+                                        &pool,
                                         &mut tracked_wf_runs,
                                         *card_pick,
                                         seed,
@@ -4370,9 +4371,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                 // Explicit user re-pair attempt may dial once before failing under
                                 // transient packet loss; refresh the AuthFailed baseline so future
                                 // steps strictly verify zero *background* dials.
-                                oracle
-                                    .auth_failed_baselines
-                                    .remove(&(PRIMARY_CLIENT.to_owned(), auth_host.clone()));
+                                oracle.clear_auth_failed_baseline(PRIMARY_CLIENT, &auth_host);
                                 oracle.check_auth_failed_zero_dials(world)?;
                             }
                         }
@@ -5629,7 +5628,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                     && path.exists()
                                 {
                                     let raw_bytes = std::fs::read(&path)?;
-                                    for secret in &oracle.tracked_secrets {
+                                    for secret in oracle.tracked_secrets() {
                                         ensure!(
                                             !raw_bytes
                                                 .windows(secret.len())
@@ -6193,10 +6192,10 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                                             oracle.reset_ui_shadow_client(PRIMARY_CLIENT);
                                             world.bounce_client()?;
                                             if auth_revoked {
-                                                oracle.auth_failed_baselines.remove(&(
-                                                    PRIMARY_CLIENT.to_owned(),
-                                                    auth_host.clone(),
-                                                ));
+                                                oracle.clear_auth_failed_baseline(
+                                                    PRIMARY_CLIENT,
+                                                    &auth_host,
+                                                );
                                             }
                                             if fp5_fired {
                                                 world.hit("chaos.failpoint_outbox_truncate");
@@ -8042,26 +8041,41 @@ fn host_is_connected(world: &SimWorld, client_id: &str, host_id: &str) -> bool {
         .is_some_and(|s| s.is_connected())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Live shared cards eligible for starting a workflow on `wf_host`.
+struct ChaosWorkflowPool<'a> {
+    wf_host: &'a str,
+    cards: &'a [TrackedCard],
+    archived_cards: &'a BTreeSet<String>,
+}
+
+impl<'a> ChaosWorkflowPool<'a> {
+    fn pick_eligible_card(&self, card_pick: usize) -> Option<&'a TrackedCard> {
+        let wf_cards: Vec<&TrackedCard> = self
+            .cards
+            .iter()
+            .filter(|c| c.shared && c.host == self.wf_host && !self.archived_cards.contains(&c.cid))
+            .collect();
+        if wf_cards.is_empty() {
+            None
+        } else {
+            Some(wf_cards[card_pick % wf_cards.len()])
+        }
+    }
+}
+
 fn start_workflow_on_wf_host(
     world: &mut SimWorld,
     oracle: &mut InvariantOracle,
-    wf_host: &str,
-    cards: &[TrackedCard],
-    archived_cards: &BTreeSet<String>,
+    pool: &ChaosWorkflowPool<'_>,
     tracked_wf_runs: &mut Vec<(String, String, String)>,
     card_pick: usize,
     seed: u64,
     tag: u32,
 ) -> Result<bool> {
-    let wf_cards: Vec<_> = cards
-        .iter()
-        .filter(|c| c.shared && c.host == wf_host && !archived_cards.contains(&c.cid))
-        .collect();
-    if wf_cards.is_empty() {
+    let Some(tc) = pool.pick_eligible_card(card_pick) else {
         return Ok(false);
-    }
-    let tc = wf_cards[card_pick % wf_cards.len()];
+    };
+    let wf_host = pool.wf_host;
     let (pid, cid) = (&tc.pid, &tc.cid);
     if let Some(res) = check_expected_chaos_err(
         "workflow.start",

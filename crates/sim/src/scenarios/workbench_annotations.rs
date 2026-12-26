@@ -745,46 +745,85 @@ fn fixture_bot(id: &str, name: &str, enabled: bool, builtin: bool, now_ms: u64) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn fixture_thread(
-    id: &str,
+/// Builder for `ChatThreadSummary` test fixtures in workbench annotation scenarios.
+struct ThreadFixture<'a> {
+    id: &'a str,
     owner: ThreadOwner,
-    scope_id: Option<&str>,
-    bot_id: Option<&str>,
-    title: &str,
+    scope_id: Option<&'a str>,
+    bot_id: Option<&'a str>,
+    title: &'a str,
     last_message_at: u64,
     archived: bool,
-    external_channel: Option<&str>,
-) -> ChatThreadSummary {
-    ChatThreadSummary {
-        id: id.into(),
-        owner,
-        scope_id: scope_id.map(str::to_owned),
-        bot_id: bot_id.map(str::to_owned),
-        title: title.into(),
-        acp_agent: None,
-        acp_model: None,
-        reasoning_effort: None,
-        orchestrator: None,
-        pinned: false,
-        last_message_at,
-        last_sequence: 1,
-        last_read_sequence: 1,
-        unread_count: 0,
-        has_unread_error: false,
-        last_error: None,
-        last_preview: None,
-        active_acp_state: None,
-        active_orchestration: None,
-        archived,
-        external_channel: external_channel.map(|ch| canban_types::ExternalChannelMeta {
-            platform: ch.into(),
-            account_handle: None,
-            chat_title: None,
-            trigger_mode: "mention".into(),
-            bound_bot_id: MAIN_BOT_ID.into(),
-        }),
-        created_at: last_message_at.saturating_sub(5_000),
+    external_channel: Option<&'a str>,
+}
+
+impl<'a> ThreadFixture<'a> {
+    fn new(id: &'a str, owner: ThreadOwner, title: &'a str, last_message_at: u64) -> Self {
+        Self {
+            id,
+            owner,
+            scope_id: None,
+            bot_id: None,
+            title,
+            last_message_at,
+            archived: false,
+            external_channel: None,
+        }
+    }
+
+    fn scope(mut self, scope_id: &'a str) -> Self {
+        self.scope_id = Some(scope_id);
+        self
+    }
+
+    fn bot(mut self, bot_id: &'a str) -> Self {
+        self.bot_id = Some(bot_id);
+        self
+    }
+
+    fn archived(mut self) -> Self {
+        self.archived = true;
+        self
+    }
+
+    fn external_channel(mut self, channel: &'a str) -> Self {
+        self.external_channel = Some(channel);
+        self
+    }
+
+    fn build(self) -> ChatThreadSummary {
+        ChatThreadSummary {
+            id: self.id.into(),
+            owner: self.owner,
+            scope_id: self.scope_id.map(str::to_owned),
+            bot_id: self.bot_id.map(str::to_owned),
+            title: self.title.into(),
+            acp_agent: None,
+            acp_model: None,
+            reasoning_effort: None,
+            orchestrator: None,
+            pinned: false,
+            last_message_at: self.last_message_at,
+            last_sequence: 1,
+            last_read_sequence: 1,
+            unread_count: 0,
+            has_unread_error: false,
+            last_error: None,
+            last_preview: None,
+            active_acp_state: None,
+            active_orchestration: None,
+            archived: self.archived,
+            external_channel: self
+                .external_channel
+                .map(|ch| canban_types::ExternalChannelMeta {
+                    platform: ch.into(),
+                    account_handle: None,
+                    chat_title: None,
+                    trigger_mode: "mention".into(),
+                    bound_bot_id: MAIN_BOT_ID.into(),
+                }),
+            created_at: self.last_message_at.saturating_sub(5_000),
+        }
     }
 }
 
@@ -854,114 +893,96 @@ fn verify_pure_ranking_and_guards(now_ms: u64) -> Result<()> {
             fixture_bot(disabled_bot_id, "Sleeping Bot", false, false, now_ms),
         ],
         chat_threads: vec![
-            fixture_thread(
+            ThreadFixture::new(
                 MAIN_THREAD_ID,
                 ThreadOwner::Bot {
                     bot_id: MAIN_BOT_ID.into(),
                 },
-                None,
-                Some(MAIN_BOT_ID),
                 "Chief",
                 now_ms - 20_000,
-                false,
-                None,
-            ),
-            fixture_thread(
+            )
+            .bot(MAIN_BOT_ID)
+            .build(),
+            ThreadFixture::new(
                 &enabled_bot_tid,
                 ThreadOwner::Bot {
                     bot_id: enabled_bot_id.into(),
                 },
-                None,
-                Some(enabled_bot_id),
                 "Reviewer Bot",
                 now_ms - 30_000,
-                false,
-                None,
-            ),
-            fixture_thread(
+            )
+            .bot(enabled_bot_id)
+            .build(),
+            ThreadFixture::new(
                 &disabled_bot_tid,
                 ThreadOwner::Bot {
                     bot_id: disabled_bot_id.into(),
                 },
-                None,
-                Some(disabled_bot_id),
                 "Sleeping Bot",
                 now_ms - 15_000,
-                false,
-                None,
-            ),
-            fixture_thread(
+            )
+            .bot(disabled_bot_id)
+            .build(),
+            ThreadFixture::new(
                 &wt_card_tid,
                 ThreadOwner::Resource(ResourceRef::new("card", wt_card_id, Some(proj_a.into()))),
-                Some(proj_a),
-                None,
                 "Task #208",
                 now_ms - 40_000,
-                false,
-                None,
-            ),
-            fixture_thread(
+            )
+            .scope(proj_a)
+            .build(),
+            ThreadFixture::new(
                 conv_recent_tid,
                 ThreadOwner::conversation("conv-recent", proj_a),
-                Some(proj_a),
-                None,
                 "Recent Proj A Conv",
                 now_ms - 1_000,
-                false,
-                None,
-            ),
-            fixture_thread(
+            )
+            .scope(proj_a)
+            .build(),
+            ThreadFixture::new(
                 conv_older_tid,
                 ThreadOwner::conversation("conv-older", proj_a),
-                Some(proj_a),
-                None,
                 "Older Proj A Conv",
                 now_ms - 9_000,
-                false,
-                None,
-            ),
-            fixture_thread(
+            )
+            .scope(proj_a)
+            .build(),
+            ThreadFixture::new(
                 conv_other_proj_tid,
                 ThreadOwner::conversation("conv-other-proj", proj_b),
-                Some(proj_b),
-                None,
                 "Other Project Conv",
                 now_ms - 500,
-                false,
-                None,
-            ),
-            fixture_thread(
+            )
+            .scope(proj_b)
+            .build(),
+            ThreadFixture::new(
                 conv_archived_tid,
                 ThreadOwner::conversation("conv-archived", proj_a),
-                Some(proj_a),
-                None,
                 "Archived Conv",
                 now_ms - 100,
-                true,
-                None,
-            ),
-            fixture_thread(
+            )
+            .scope(proj_a)
+            .archived()
+            .build(),
+            ThreadFixture::new(
                 conv_external_tid,
                 ThreadOwner::conversation("conv-external", proj_a),
-                Some(proj_a),
-                None,
                 "Telegram Bridge",
                 now_ms - 50,
-                false,
-                Some("telegram"),
-            ),
-            fixture_thread(
+            )
+            .scope(proj_a)
+            .external_channel("telegram")
+            .build(),
+            ThreadFixture::new(
                 offline_thread_tid,
                 ThreadOwner::Bot {
                     bot_id: "host::remote-off::main".into(),
                 },
-                None,
-                Some("host::remote-off::main"),
                 "Offline Chief",
                 now_ms - 10,
-                false,
-                None,
-            ),
+            )
+            .bot("host::remote-off::main")
+            .build(),
         ],
         ..Snapshot::default()
     };

@@ -1,0 +1,764 @@
+//! Universal Invariant Oracle checking data correctness, durability, SQLite integrity,
+//! workflow/Herdr safety, UI projection fidelity, ACP/channel protocol invariants, and
+//! canonical state digests across all Canban DST domains.
+//!
+//! Decomposed by domain ownership into cohesive sub-oracles:
+//! - [`SyncDurabilityOracle`] (`sync_durability.rs`): RYW, monotonicity, durability, outbox, SQLite, ranks.
+//! - [`UiProjectionOracle`] (`ui_projection.rs`): shadow `CommittedWrites`, `SnapshotIndex`, overview, quick-merge, host epochs.
+//! - [`RuntimeWorkflowOracle`] (`runtime_workflow.rs`): Herdr, scheduler slots, GitHub polling, workflows, reboot, timeline parity.
+//! - `convergence.rs`: multi-host/client/WebUI convergence and canonical state digesting.
+//! - `acp_channels.rs`: ACP payload, Telegram HTML, and channel protocol invariants.
+
+mod acp_channels;
+mod convergence;
+mod runtime_workflow;
+mod sync_durability;
+mod ui_projection;
+
+pub use acp_channels::{
+    check_acp_payload_invariants, check_channel_protocol_invariants, validate_telegram_html,
+};
+pub use convergence::{
+    assert_host_converged, assert_webui_snapshot_converged, canonical_state_digest,
+};
+pub use runtime_workflow::{
+    RuntimeWorkflowOracle, assert_task_timeline_events_parity, check_task_timeline_parity,
+};
+pub use sync_durability::{
+    CommittedCardExpectation, CommittedNoteExpectation, CommittedWorkflowRunExpectation,
+    RequestKeyAttempt, SyncDurabilityOracle,
+};
+pub use ui_projection::UiProjectionOracle;
+
+use anyhow::{Context, Result, ensure};
+use canban_types::{Card, EnvEntryMeta, Snapshot};
+use rusqlite::{Connection, OpenFlags};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
+
+use crate::world::SimWorld;
+
+/// Deterministic virtual latency sample recorded for an interactive RPC under DST.
+#[derive(Clone, Debug)]
+pub struct InteractiveOpTiming {
+    pub method: String,
+    pub host: String,
+    pub elapsed_ms: u64,
+    pub budget_ms: u64,
+}
+
+/// Oracle enforcing deterministic virtual latency budgets for interactive operations
+/// (non-blocking async receipts) across randomized chaos runs.
+#[derive(Default, Debug)]
+pub struct InteractiveLatencyBudgetOracle {
+    pub samples: Vec<InteractiveOpTiming>,
+    pub max_observed_ms: BTreeMap<String, u64>,
+}
+
+impl InteractiveLatencyBudgetOracle {
+    pub fn record(
+        &mut self,
+        world: &SimWorld,
+        method: &str,
+        host: &str,
+        elapsed_ms: u64,
+        budget_ms: u64,
+    ) -> Result<()> {
+        ensure!(
+            elapsed_ms <= budget_ms,
+            "INTERACTIVE LATENCY BUDGET VIOLATION: {method} on host '{host}' took {elapsed_ms}ms > budget {budget_ms}ms (expected fast non-blocking async receipt)"
+        );
+        self.samples.push(InteractiveOpTiming {
+            method: method.to_owned(),
+            host: host.to_owned(),
+            elapsed_ms,
+            budget_ms,
+        });
+        self.max_observed_ms
+            .entry(method.to_owned())
+            .and_modify(|cur| *cur = (*cur).max(elapsed_ms))
+            .or_insert(elapsed_ms);
+        world.hit("oracle.interactive_latency_budget_checked");
+        world.hit(&format!("oracle.latency_budget.{method}"));
+        Ok(())
+    }
+
+    pub fn verify_all(&self, world: &SimWorld) -> Result<()> {
+        for s in &self.samples {
+            ensure!(
+                s.elapsed_ms <= s.budget_ms,
+                "INTERACTIVE LATENCY BUDGET VIOLATION (quiescence audit): {} on '{}' took {}ms > budget {}ms",
+                s.method,
+                s.host,
+                s.elapsed_ms,
+                s.budget_ms
+            );
+        }
+        if !self.samples.is_empty() {
+            world.hit("oracle.interactive_latency_budget_verified");
+        }
+        Ok(())
+    }
+}
+
+/// Coordinates all domain-owned invariant sub-oracles across simulation steps and quiescence.
+///
+/// Tracks historical observations across simulation steps to detect regressions
+/// (e.g., revision rollback, `CardRead` regression, lost durable writes, resurrected read
+/// notifications, plaintext secret leaks, UI projection drift, or unsafe idle reclamation).
+#[derive(Default)]
+pub struct InvariantOracle {
+    /// Sync monotonicity, RYW, archive-epoch, at-most-once, durability, outbox, and SQLite invariants.
+    pub sync: SyncDurabilityOracle,
+    /// Shadow UI projection (`CommittedWrites`, `SnapshotIndex`, overview, quick-merge, host epochs).
+    pub ui: UiProjectionOracle,
+    /// Herdr runtime parity, scheduler slots, GitHub backoff/polling, workflow, and post-bounce invariants.
+    pub runtime: RuntimeWorkflowOracle,
+    /// Deterministic virtual latency budget tracker for interactive operations.
+    pub interactive_latency: InteractiveLatencyBudgetOracle,
+}
+
+impl InvariantOracle {
+    pub fn record_interactive_latency(
+        &mut self,
+        world: &SimWorld,
+        method: &str,
+        host: &str,
+        elapsed_ms: u64,
+        budget_ms: u64,
+    ) -> Result<()> {
+        self.interactive_latency
+            .record(world, method, host, elapsed_ms, budget_ms)
+    }
+
+    pub fn track_secret(&mut self, secret: impl Into<String>) {
+        self.sync.track_secret(secret);
+    }
+
+    pub fn tracked_secrets(&self) -> &[String] {
+        self.sync.tracked_secrets()
+    }
+
+    pub fn outbox_files_scanned(&self) -> usize {
+        self.sync.outbox_files_scanned()
+    }
+
+    pub fn clear_auth_failed_baseline(&mut self, client_id: &str, host_id: &str) {
+        self.sync.clear_auth_failed_baseline(client_id, host_id);
+    }
+
+    /// Marks that at least one tracked secret was queued offline, so quiescence MUST verify
+    /// that at least one `.outbox.json` file was actually scanned on disk.
+    pub fn mark_secret_queued_offline(&mut self) {
+        self.sync.mark_secret_queued_offline();
+    }
+
+    pub fn allow_failed_mutation(&mut self, mutation_id: impl Into<String>) {
+        self.sync.allow_failed_mutation(mutation_id);
+    }
+
+    pub fn record_notice_read(&mut self, host_id: &str, notice_id: impl Into<String>) {
+        self.sync.record_notice_read(host_id, notice_id);
+    }
+
+    /// Registers a Herdr terminal as protected against unsolicited inputs or kills, snapshotting
+    /// its current `sent_inputs` count on `host_name`.
+    pub fn protect_terminal(
+        &mut self,
+        world: &SimWorld,
+        host_name: &str,
+        herdr_addr: impl Into<String>,
+    ) {
+        self.runtime.protect_terminal(world, host_name, herdr_addr);
+    }
+
+    pub fn unprotect_terminal(&mut self, host_name: &str, herdr_addr: &str) {
+        self.runtime.unprotect_terminal(host_name, herdr_addr);
+    }
+
+    /// Records a committed Card write that must remain durable across server bounces.
+    pub fn record_committed_card(
+        &mut self,
+        host_name: &str,
+        card_id: &str,
+        project_id: &str,
+        revision: u64,
+    ) {
+        self.sync
+            .record_committed_card(host_name, card_id, project_id, revision);
+    }
+
+    /// Records a committed Comment body on a Card that must remain durable across bounces.
+    pub fn record_committed_comment(
+        &mut self,
+        host_name: &str,
+        card_id: &str,
+        body: impl Into<String>,
+    ) {
+        self.sync.record_committed_comment(host_name, card_id, body);
+    }
+
+    /// Records a committed global env entry that must remain durable across bounces.
+    pub fn record_committed_env(
+        &mut self,
+        host_name: &str,
+        key: impl Into<String>,
+        meta: EnvEntryMeta,
+    ) {
+        self.sync.record_committed_env(host_name, key, meta);
+    }
+
+    /// Removes a committed global env entry after an intentional `env.delete`.
+    pub fn remove_committed_env(&mut self, host_name: &str, key: &str) {
+        self.sync.remove_committed_env(host_name, key);
+    }
+
+    /// Records a committed `WorkflowRun` that must survive crashes/bounces with monotonic `visit`.
+    pub fn record_committed_workflow_run(
+        &mut self,
+        host_name: &str,
+        run_id: &str,
+        project_id: &str,
+        workflow_id: &str,
+        visit: u32,
+    ) {
+        self.sync
+            .record_committed_workflow_run(host_name, run_id, project_id, workflow_id, visit);
+    }
+
+    /// Records a committed persistent `MergeBatch` that must survive crashes/bounces.
+    pub fn record_committed_merge_batch(
+        &mut self,
+        host_name: &str,
+        batch_id: &str,
+        project_id: &str,
+    ) {
+        self.sync
+            .record_committed_merge_batch(host_name, batch_id, project_id);
+    }
+
+    /// Records a committed `ScheduledRun` that must survive crashes/bounces.
+    pub fn record_committed_scheduled_run(
+        &mut self,
+        host_name: &str,
+        run_id: &str,
+        project_id: &str,
+        rule_id: &str,
+    ) {
+        self.sync
+            .record_committed_scheduled_run(host_name, run_id, project_id, rule_id);
+    }
+
+    /// Records a committed Project `Note` that must survive crashes/bounces.
+    pub fn record_committed_note(
+        &mut self,
+        host_name: &str,
+        note_id: &str,
+        project_id: &str,
+        revision: u64,
+    ) {
+        self.sync
+            .record_committed_note(host_name, note_id, project_id, revision);
+    }
+
+    /// Clears committed durability expectations belonging to a project intentionally archived via `project.archive`.
+    pub fn clear_committed_project(&mut self, host_name: &str, project_id: &str) {
+        let removed_cards = self.sync.clear_committed_project(host_name, project_id);
+        self.ui.clear_archived_project_cards(&removed_cards);
+    }
+
+    /// Resets per-client in-memory shadow UI state when that client process crashes and bounces.
+    pub fn reset_ui_shadow_client(&mut self, client_id: &str) {
+        self.ui.reset_ui_shadow_client(client_id);
+    }
+
+    /// Feeds a real acknowledged write receipt (from an RPC wrapped with `canban_ui::with_ui_projection`)
+    /// into the shadow `canban_ui::presenter::CommittedWrites` overlay for `client_id`.
+    pub fn record_ui_write_receipt(
+        &mut self,
+        client_id: &str,
+        method: &str,
+        host_id: &str,
+        receipt: &serde_json::Value,
+    ) {
+        self.ui
+            .record_ui_write_receipt(client_id, method, host_id, receipt);
+    }
+
+    /// Returns (or initializes) the shadow `CommittedWrites` overlay for `client_id`.
+    pub fn shadow_ui_writes_mut(
+        &mut self,
+        client_id: &str,
+    ) -> &mut canban_ui::presenter::CommittedWrites {
+        self.ui.shadow_ui_writes_mut(client_id)
+    }
+
+    /// Marks an archived project as restored via `project.restore`.
+    pub fn mark_project_restored(&mut self, host_name: &str, project_id: &str) {
+        self.sync.mark_project_restored(host_name, project_id);
+    }
+
+    /// Records a client-acknowledged or client-observed `Card.revision` floor for Read-Your-Writes
+    /// and monotonic-read verification. Fails immediately if `rev` regresses below a previously
+    /// observed revision for the same `(client_id, host_id, raw_card_id)`.
+    pub fn observe_card_revision(
+        &mut self,
+        client_id: &str,
+        host_id: &str,
+        card_id: &str,
+        rev: i64,
+    ) -> Result<()> {
+        self.sync
+            .observe_card_revision(client_id, host_id, card_id, rev)
+    }
+
+    /// Extracts `(id, revision)` from a mutating card RPC response (`card.create`, `card.update`,
+    /// `card.move`, `card.resolve`, `card.reopen`, `card.archive`, `card.restore`,
+    /// `card.review.set_status`, `card.review.set_note`, etc.) and updates `min_seen_rev`.
+    pub fn observe_write_receipt(
+        &mut self,
+        client_id: &str,
+        host_id: &str,
+        receipt: &serde_json::Value,
+    ) -> Result<()> {
+        self.sync.observe_write_receipt(client_id, host_id, receipt)
+    }
+
+    /// Verifies Read-Your-Writes (RYW) and Monotonic Reads across all live clients and servers.
+    pub fn check_read_your_writes(&mut self, world: &SimWorld) -> Result<()> {
+        self.sync.check_read_your_writes(world)
+    }
+
+    /// Mid-step monotonic read check (non-blocking write receipts allowed to still be in flight).
+    pub fn check_read_your_writes_step(&mut self, world: &SimWorld) -> Result<()> {
+        self.sync.check_read_your_writes_step(world)
+    }
+
+    /// Records a mutating RPC `request_key` attempt on `host` (idempotent across retries, dropped
+    /// replies, `SQLITE_IOERR`, failpoint crashes, and `bounce_server`).
+    pub fn record_request_key_attempt(
+        &mut self,
+        host: &str,
+        request_key: &str,
+        kind: &str,
+        acknowledged: bool,
+    ) {
+        self.sync
+            .record_request_key_attempt(host, request_key, kind, acknowledged);
+    }
+
+    /// Records a mutating RPC `request_key` attempt together with a unique domain effect marker
+    /// (e.g., Card title, Comment body, Note title) so `check_at_most_once` also asserts
+    /// materialized domain-table multiplicity (`<= 1` before ack, `== 1` after ack).
+    pub fn record_request_key_attempt_with_marker(
+        &mut self,
+        host: &str,
+        request_key: &str,
+        kind: &str,
+        acknowledged: bool,
+        effect_marker: impl Into<String>,
+    ) {
+        self.sync.record_request_key_attempt_with_marker(
+            host,
+            request_key,
+            kind,
+            acknowledged,
+            effect_marker,
+        );
+    }
+
+    /// Verifies At-Most-Once execution for every tracked `(host, request_key)` directly against
+    /// SQLite `operations` AND materialized domain tables (`cards`, `events`, `project_notes`,
+    /// `workflow_runs`) on every live server.
+    pub fn check_at_most_once(&self, world: &SimWorld) -> Result<()> {
+        self.sync.check_at_most_once(world)
+    }
+
+    /// Verifies that every remote host slot currently in `HostConnectionState::AuthFailed`
+    /// issues 0 background reconnect attempts (`client_dial_count` and `reconnect_count` stay flat)
+    /// while halted.
+    pub fn check_auth_failed_zero_dials(&mut self, world: &SimWorld) -> Result<()> {
+        self.sync.check_auth_failed_zero_dials(world)
+    }
+
+    /// Explicitly asserts that `(client_name, host_id)` is currently in `AuthFailed` (or
+    /// `KeyMismatch`) and has performed 0 additional dials and 0 reconnects since the caller's
+    /// recorded baseline.
+    pub fn assert_auth_failed_zero_dials_for(
+        &mut self,
+        world: &SimWorld,
+        client_name: &str,
+        host_id: &str,
+        baseline_dials: u64,
+        baseline_reconnects: u32,
+    ) -> Result<()> {
+        self.sync.assert_auth_failed_zero_dials_for(
+            world,
+            client_name,
+            host_id,
+            baseline_dials,
+            baseline_reconnects,
+        )
+    }
+
+    /// Snapshots the baseline PR + `reviews` + `comments` request count for a PR once it is
+    /// observed closed so subsequent steps can verify it is not re-polled for reviews/comments.
+    pub fn record_closed_pr(&mut self, world: &SimWorld, repo: &str, number: u64) {
+        self.runtime.record_closed_pr(world, repo, number);
+    }
+
+    /// Verifies GitHub API polling safety invariants across every live server host.
+    pub fn check_github_polling_invariants(&mut self, world: &SimWorld) -> Result<()> {
+        self.runtime.check_github_polling_invariants(world)
+    }
+
+    /// Runs invariants that MUST hold at every step (even mid-partition or mid-chaos).
+    pub fn check_step_invariants(&mut self, world: &SimWorld) -> Result<()> {
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_step_invariants_cached(world, &cache)
+    }
+
+    fn check_step_invariants_cached(
+        &mut self,
+        world: &SimWorld,
+        cache: &StepSnapshotCache,
+    ) -> Result<()> {
+        self.runtime.check_github_polling_invariants(world)?;
+        self.sync
+            .check_server_monotonicity_and_notifications(world, cache)?;
+        self.sync
+            .check_no_plaintext_secrets_in_outbox(world, cache)?;
+        self.ui.check_client_merged_view_invariants(world, cache)?;
+        self.runtime
+            .check_herdr_runtime_parity_cached(world, cache)?;
+        self.runtime.check_workflow_invariants(world, cache)?;
+        acp_channels::check_step_invariants_cached(world, cache)?;
+        self.runtime.check_snapshot_boundedness(world, cache)?;
+        self.sync.check_committed_durability_cached(world, cache)?;
+        self.sync.check_column_ranks_ordered_cached(world, cache)?;
+        self.ui
+            .check_step_projection_invariants_cached(world, cache, &self.sync)?;
+        self.sync
+            .check_step_ryw_auth_and_wire_cached(world, cache)?;
+        Ok(())
+    }
+
+    /// Verifies the universal wire-level zero-duplicate transmission oracle (`WireDedupAudit`)
+    /// across all `MultiHostClient` and WebUI wire streams, recording coverage when any wire
+    /// frames or audited RPCs were observed.
+    pub fn check_wire_dedup_invariants(world: &SimWorld) -> Result<()> {
+        SyncDurabilityOracle::check_wire_dedup_invariants(world)
+    }
+
+    /// Runs convergence, durability, recovery, wire-dedup, and SQLite integrity invariants that
+    /// MUST hold once network faults are healed and drained.
+    pub fn check_quiescent_invariants(&mut self, world: &SimWorld) -> Result<()> {
+        let cache = StepSnapshotCache::capture(world)?;
+        self.check_step_invariants_cached(world, &cache)?;
+        self.sync
+            .check_quiescent_ryw_amo_and_outbox_cached(world, &cache)?;
+        convergence::check_client_server_convergence_cached(
+            world,
+            &cache,
+            self.sync.allow_failed_ids(),
+            |_| false,
+        )?;
+        crate::oracle_bots::check_bots_client_server_parity_cached(world, &cache)?;
+        RuntimeWorkflowOracle::check_task_timeline_parity_cached(world, &cache)?;
+        self.interactive_latency.verify_all(world)?;
+        self.ui
+            .check_ui_quick_merge_oracle_cached(world, true, &cache)?;
+        if self.ui.has_tracked_writes() {
+            self.ui
+                .check_ui_committed_writes_cached(world, true, &cache, &self.sync)?;
+        }
+        RuntimeWorkflowOracle::check_no_zombie_replaced_schedules(world, &cache)?;
+        crate::oracle_bots::check_bots_quiescent_reboot_invariants_cached(world, &cache)?;
+        RuntimeWorkflowOracle::check_quiescent_reboot_invariants_cached(world, &cache)?;
+        Self::check_wire_dedup_invariants(world)?;
+        SyncDurabilityOracle::check_sqlite_integrity_cached(world, &cache)?;
+        RuntimeWorkflowOracle::check_post_bounce_recovery_all(world, &cache)?;
+        world.hit("oracle.quiescent_invariants_checked");
+        Ok(())
+    }
+
+    /// Alias for end-of-scenario universal invariants (convergence + durability + wire-dedup + SQLite).
+    pub fn check_final_invariants(&mut self, world: &SimWorld) -> Result<()> {
+        self.check_quiescent_invariants(world)
+    }
+
+    /// Verifies that all recorded committed writes (cards, comments, global env, workflow runs,
+    /// persistent merge batches, scheduled runs, and notes) remain durable on every live server.
+    pub fn check_committed_durability(&self, world: &SimWorld) -> Result<()> {
+        self.sync.check_committed_durability(world)
+    }
+
+    /// Runs SQLite `PRAGMA foreign_key_check` and `PRAGMA quick_check` read-only on every
+    /// simulated server's `canban.sqlite` database.
+    pub fn check_sqlite_integrity(world: &SimWorld) -> Result<()> {
+        SyncDurabilityOracle::check_sqlite_integrity(world)
+    }
+
+    /// Post-bounce startup recovery check on a single server host: asserts zero `AgentRun`s stuck
+    /// in `"starting"` and zero `Question`s stuck in `"delivering"`.
+    pub fn check_post_bounce_recovery(world: &SimWorld, host_name: &str) -> Result<()> {
+        RuntimeWorkflowOracle::check_post_bounce_recovery(world, host_name)
+    }
+
+    /// Verifies that a visible Card is completely readable via `MultiHostClient`.
+    pub fn assert_card_complete_and_readable(
+        world: &mut SimWorld,
+        card_id: &str,
+        project_id: &str,
+    ) -> Result<Card> {
+        RuntimeWorkflowOracle::assert_card_complete_and_readable(world, card_id, project_id)
+    }
+
+    /// Verifies that a newly created project terminal is immediately placed under its Project
+    /// in the pure UI terminal projection.
+    pub fn assert_terminal_in_project(
+        world: &SimWorld,
+        terminal_id: &str,
+        expected_project_id: &str,
+    ) -> Result<()> {
+        RuntimeWorkflowOracle::assert_terminal_in_project(world, terminal_id, expected_project_id)
+    }
+
+    /// Verifies that `canban_ui::terminals::fallback_after_close` obeys the 4-tier priority order.
+    pub fn assert_close_fallback_priority(
+        snapshot: &Snapshot,
+        rows: &[canban_ui::terminals::Entry],
+        closing: &BTreeSet<String>,
+        closed_id: &str,
+    ) -> Result<Option<String>> {
+        RuntimeWorkflowOracle::assert_close_fallback_priority(snapshot, rows, closing, closed_id)
+    }
+
+    /// At quiescence, verifies client `merged_snapshot()` matches every enabled live server.
+    pub(crate) fn check_client_server_convergence_with<F>(
+        &self,
+        world: &SimWorld,
+        allow_pending: F,
+    ) -> Result<()>
+    where
+        F: Fn(&canban_types::SyncItemView) -> bool,
+    {
+        let cache = StepSnapshotCache::capture(world)?;
+        convergence::check_client_server_convergence_cached(
+            world,
+            &cache,
+            self.sync.allow_failed_ids(),
+            allow_pending,
+        )
+    }
+
+    /// Shadow UI `CommittedWrites` write-receipt overlay oracle.
+    pub fn check_ui_committed_writes(
+        &mut self,
+        world: &SimWorld,
+        at_quiescence: bool,
+    ) -> Result<()> {
+        self.ui
+            .check_ui_committed_writes(world, at_quiescence, &self.sync)
+    }
+
+    /// Shadow UI `SnapshotIndex` / `build_card_status` / `LinkLookup` / `KnownTagsIndex` parity oracle.
+    pub fn check_ui_index_oracle(&mut self, world: &SimWorld) -> Result<()> {
+        self.ui.check_ui_index_oracle(world)
+    }
+
+    /// Shadow UI `OverviewSnapshot` (`build_overview` + `overview_badge_counts`) parity oracle.
+    pub fn check_ui_overview_oracle(&self, world: &SimWorld) -> Result<()> {
+        self.ui.check_ui_overview_oracle(world)
+    }
+
+    /// Shadow UI `quick_merge` eligibility & commit-message parity oracle.
+    pub fn check_ui_quick_merge_oracle(&self, world: &SimWorld, at_quiescence: bool) -> Result<()> {
+        self.ui.check_ui_quick_merge_oracle(world, at_quiescence)
+    }
+
+    /// Shadow UI `apply_host_summaries` (`HostSummary.reconnect_count -> host_connect_epochs`) check.
+    pub fn check_ui_host_connect_epochs(&mut self, world: &SimWorld) -> Result<()> {
+        self.ui.check_ui_host_connect_epochs(world)
+    }
+
+    /// Verifies per-column `Card::board_cmp` strict total ordering and non-overflowing ranks.
+    pub fn check_column_ranks_ordered(&self, world: &SimWorld) -> Result<()> {
+        self.sync.check_column_ranks_ordered(world)
+    }
+}
+
+type CachedThreadMessages = (Rc<Vec<canban_bots::ChatMessage>>, u64);
+
+/// Per-step read-only cache of every live server's `Snapshot` and every live client's
+/// `merged_snapshot`, populated once per `check_step_invariants` / `check_quiescent_invariants`
+/// pass so sub-checks share identical immutable snapshots without redundant SQLite reads or
+/// snapshot merges/clones.
+pub(crate) struct StepSnapshotCache {
+    servers: BTreeMap<String, Snapshot>,
+    clients: BTreeMap<String, Snapshot>,
+    server_homes: BTreeMap<String, std::path::PathBuf>,
+    server_json_bytes: std::cell::RefCell<BTreeMap<String, Rc<Vec<u8>>>>,
+    server_ro_conns: std::cell::RefCell<BTreeMap<String, Option<Connection>>>,
+    thread_messages: std::cell::RefCell<BTreeMap<(String, String), CachedThreadMessages>>,
+}
+
+impl StepSnapshotCache {
+    pub(crate) fn capture(world: &SimWorld) -> Result<Self> {
+        let mut servers = BTreeMap::new();
+        let mut server_homes = BTreeMap::new();
+        for (host_name, handle) in &world.servers {
+            server_homes.insert(host_name.clone(), handle.home.clone());
+            if let Some(server) = handle.server() {
+                servers.insert(host_name.clone(), server.snapshot()?);
+            }
+        }
+        let mut clients = BTreeMap::new();
+        for client_name in world.client_names() {
+            clients.insert(
+                client_name.clone(),
+                world.client_merged_snapshot_on(&client_name)?,
+            );
+        }
+        Ok(Self {
+            servers,
+            clients,
+            server_homes,
+            server_json_bytes: std::cell::RefCell::new(BTreeMap::new()),
+            server_ro_conns: std::cell::RefCell::new(BTreeMap::new()),
+            thread_messages: std::cell::RefCell::new(BTreeMap::new()),
+        })
+    }
+
+    pub(crate) fn server(&self, host_name: &str) -> Option<&Snapshot> {
+        self.servers.get(host_name)
+    }
+
+    pub(crate) fn client(&self, client_name: &str) -> Option<&Snapshot> {
+        self.clients.get(client_name)
+    }
+
+    pub(crate) fn server_snapshot_json(&self, host_name: &str) -> Result<Option<Rc<Vec<u8>>>> {
+        if let Some(existing) = self.server_json_bytes.borrow().get(host_name) {
+            return Ok(Some(Rc::clone(existing)));
+        }
+        let Some(snap) = self.servers.get(host_name) else {
+            return Ok(None);
+        };
+        let bytes = Rc::new(
+            serde_json::to_vec(snap)
+                .with_context(|| format!("[{host_name}] failed to serialize server Snapshot"))?,
+        );
+        self.server_json_bytes
+            .borrow_mut()
+            .insert(host_name.to_owned(), Rc::clone(&bytes));
+        Ok(Some(bytes))
+    }
+
+    pub(crate) fn with_server_ro_conn<T>(
+        &self,
+        host_name: &str,
+        f: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if !self.server_ro_conns.borrow().contains_key(host_name) {
+            let conn = if let Some(home) = self.server_homes.get(host_name) {
+                let db_path = home.join("canban.sqlite");
+                if db_path.exists() {
+                    Some(
+                        Connection::open_with_flags(
+                            &db_path,
+                            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                        )
+                        .with_context(|| {
+                            format!(
+                                "[{host_name}] failed to open {} read-only",
+                                db_path.display()
+                            )
+                        })?,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            self.server_ro_conns
+                .borrow_mut()
+                .insert(host_name.to_owned(), conn);
+        }
+        let guard = self.server_ro_conns.borrow();
+        let Some(conn) = guard.get(host_name).and_then(Option::as_ref) else {
+            return Ok(None);
+        };
+        f(conn).map(Some)
+    }
+
+    pub(crate) fn cached_thread_messages(
+        &self,
+        server: &canban_app_server::AppServer,
+        host_name: &str,
+        thread_id: &str,
+    ) -> Result<(Rc<Vec<canban_bots::ChatMessage>>, u64)> {
+        let key = (host_name.to_owned(), thread_id.to_owned());
+        if let Some((existing, read_seq)) = self.thread_messages.borrow().get(&key) {
+            return Ok((Rc::clone(existing), *read_seq));
+        }
+        let page = server.call(
+            "chat.messages.list",
+            serde_json::json!({ "thread_id": thread_id, "limit": 1000 }),
+        )?;
+        let read_seq = page
+            .get("read_cursor")
+            .and_then(|v| v.get("last_read_sequence"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let messages: Vec<canban_bots::ChatMessage> = serde_json::from_value(
+            page.get("messages")
+                .cloned()
+                .unwrap_or_else(|| serde_json::json!([])),
+        )?;
+        let rc = Rc::new(messages);
+        self.thread_messages
+            .borrow_mut()
+            .insert(key, (Rc::clone(&rc), read_seq));
+        Ok((rc, read_seq))
+    }
+}
+
+pub(super) fn strip_host_prefix(id: &str) -> String {
+    canban_types::split_qualified_host_id(id)
+        .map(|(_, raw)| raw.to_owned())
+        .unwrap_or_else(|| id.to_owned())
+}
+
+pub(super) fn normalize_client_host_id(host: &str) -> String {
+    if host == "local-server" {
+        "local".to_owned()
+    } else {
+        host.to_owned()
+    }
+}
+
+pub(super) fn normalize_server_host_name(host: &str) -> String {
+    if host == "local" {
+        "local-server".to_owned()
+    } else {
+        host.to_owned()
+    }
+}
+
+pub(super) fn entity_belongs_to_host(snap: &Snapshot, id: &str, host_id: &str) -> bool {
+    let target = normalize_client_host_id(host_id);
+    if let Some((h, _)) = canban_types::split_qualified_host_id(id) {
+        return normalize_client_host_id(h) == target;
+    }
+    if snap.entity_hosts.is_empty() {
+        return true;
+    }
+    snap.entity_hosts
+        .get(id)
+        .map(|h| normalize_client_host_id(h) == target)
+        .unwrap_or(target == "local")
+}

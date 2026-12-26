@@ -28,37 +28,76 @@ use crate::{
     world::{SimWorld, SimWorldConfig, run_with_world},
 };
 
-#[allow(clippy::too_many_arguments)]
-fn make_event(
-    account_id: &str,
-    update_id: i64,
-    chat_id: &str,
-    topic_id: Option<&str>,
+/// Target Telegram chat context (DM, group, or forum topic) for a simulated inbound event.
+struct TelegramChat<'a> {
+    account_id: &'a str,
+    chat_id: &'a str,
+    topic_id: Option<&'a str>,
     is_group: bool,
-    sender_user_id: &str,
-    sender_display_name: &str,
+}
+
+impl<'a> TelegramChat<'a> {
+    fn dm(account_id: &'a str, chat_id: &'a str) -> Self {
+        Self {
+            account_id,
+            chat_id,
+            topic_id: None,
+            is_group: false,
+        }
+    }
+
+    fn group(account_id: &'a str, chat_id: &'a str, topic_id: Option<&'a str>) -> Self {
+        Self {
+            account_id,
+            chat_id,
+            topic_id,
+            is_group: true,
+        }
+    }
+}
+
+/// Sender identity for a simulated Telegram inbound event.
+#[derive(Clone, Copy)]
+struct TelegramPeer<'a> {
+    user_id: &'a str,
+    display_name: &'a str,
+}
+
+const OWNER_PEER: TelegramPeer<'static> = TelegramPeer {
+    user_id: "owner-100",
+    display_name: "Owner",
+};
+const PAIRED_PEER: TelegramPeer<'static> = TelegramPeer {
+    user_id: "peer-200",
+    display_name: "Paired Peer",
+};
+
+fn make_event(
+    chat: TelegramChat<'_>,
+    peer: TelegramPeer<'_>,
+    update_id: i64,
     text: &str,
     now_ms: u64,
 ) -> InboundEvent {
     InboundEvent {
         update_id,
-        account_id: account_id.to_owned(),
+        account_id: chat.account_id.to_owned(),
         platform: ChannelPlatform::Telegram,
-        chat_id: chat_id.to_owned(),
-        topic_id: topic_id.map(str::to_owned),
-        chat_title: if is_group {
-            Some(format!("Group {chat_id}"))
+        chat_id: chat.chat_id.to_owned(),
+        topic_id: chat.topic_id.map(str::to_owned),
+        chat_title: if chat.is_group {
+            Some(format!("Group {}", chat.chat_id))
         } else {
             None
         },
-        is_group,
+        is_group: chat.is_group,
         message_id: format!("in-msg-{update_id}"),
-        sender_user_id: sender_user_id.to_owned(),
-        sender_username: Some(sender_user_id.to_owned()),
-        sender_display_name: sender_display_name.to_owned(),
+        sender_user_id: peer.user_id.to_owned(),
+        sender_username: Some(peer.user_id.to_owned()),
+        sender_display_name: peer.display_name.to_owned(),
         sender_is_bot: false,
         bot_hop_count: 0,
-        mentions_bot: is_group,
+        mentions_bot: chat.is_group,
         reply_to_bot: false,
         text: text.to_owned(),
         received_at_ms: now_ms,
@@ -183,24 +222,16 @@ pub fn run(seed: u64) -> Result<u64> {
         // =========================================================================
         let now_ms = world.server(TARGET_HOST).unwrap().now_ms();
         channel.push_inbound(make_event(
-            &account_id,
+            TelegramChat::dm(&account_id, "dm-owner"),
+            OWNER_PEER,
             101,
-            "dm-owner",
-            None,
-            false,
-            "owner-100",
-            "Owner",
             "First update before crash",
             now_ms,
         ));
         channel.push_inbound(make_event(
-            &account_id,
+            TelegramChat::dm(&account_id, "dm-peer-200"),
+            PAIRED_PEER,
             102,
-            "dm-peer-200",
-            None,
-            false,
-            "peer-200",
-            "Paired Peer",
             "Second update before crash",
             now_ms + 1,
         ));
@@ -330,13 +361,9 @@ pub fn run(seed: u64) -> Result<u64> {
         let peer_thread_id = channel_thread_id(&account_id, MAIN_BOT_ID, "dm-peer-200", None);
         let now_ms = world.server(TARGET_HOST).unwrap().now_ms();
         channel.push_inbound(make_event(
-            &account_id,
+            TelegramChat::dm(&account_id, "dm-peer-200"),
+            PAIRED_PEER,
             103,
-            "dm-peer-200",
-            None,
-            false,
-            "peer-200",
-            "Paired Peer",
             "Hello from non-owner under unified_main",
             now_ms,
         ));
@@ -390,13 +417,9 @@ pub fn run(seed: u64) -> Result<u64> {
         let owner_per_peer_thread = channel_thread_id(&account_id, MAIN_BOT_ID, "dm-owner", None);
         let now_ms = world.server(TARGET_HOST).unwrap().now_ms();
         channel.push_inbound(make_event(
-            &account_id,
+            TelegramChat::dm(&account_id, "dm-owner"),
+            OWNER_PEER,
             104,
-            "dm-owner",
-            None,
-            false,
-            "owner-100",
-            "Owner",
             "Owner DM under per_peer scope",
             now_ms,
         ));
@@ -450,13 +473,9 @@ pub fn run(seed: u64) -> Result<u64> {
         // 3a. DefaultBot (no bindings yet) -> `MAIN_BOT_ID`
         let default_thread = channel_thread_id(&account_id, MAIN_BOT_ID, "dm-default", None);
         channel.push_inbound(make_event(
-            &account_id,
+            TelegramChat::dm(&account_id, "dm-default"),
+            OWNER_PEER,
             105,
-            "dm-default",
-            None,
-            false,
-            "owner-100",
-            "Owner",
             "Route to DefaultBot",
             world.server(TARGET_HOST).unwrap().now_ms(),
         ));
@@ -477,13 +496,9 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         let acct_thread = channel_thread_id(&account_id, &bot_account, "dm-acct", None);
         channel.push_inbound(make_event(
-            &account_id,
+            TelegramChat::dm(&account_id, "dm-acct"),
+            OWNER_PEER,
             106,
-            "dm-acct",
-            None,
-            false,
-            "owner-100",
-            "Owner",
             "Route to Account binding",
             world.server(TARGET_HOST).unwrap().now_ms(),
         ));
@@ -505,13 +520,9 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         let direct_thread = channel_thread_id(&account_id, &bot_direct, "dm-direct", None);
         channel.push_inbound(make_event(
-            &account_id,
+            TelegramChat::dm(&account_id, "dm-direct"),
+            OWNER_PEER,
             107,
-            "dm-direct",
-            None,
-            false,
-            "owner-100",
-            "Owner",
             "Route to Direct binding",
             world.server(TARGET_HOST).unwrap().now_ms(),
         ));
@@ -533,13 +544,9 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
         let group_thread = channel_thread_id(&account_id, &bot_group, "grp-prec", None);
         channel.push_inbound(make_event(
-            &account_id,
+            TelegramChat::group(&account_id, "grp-prec", None),
+            OWNER_PEER,
             108,
-            "grp-prec",
-            None,
-            true,
-            "owner-100",
-            "Owner",
             "Route to Group binding",
             world.server(TARGET_HOST).unwrap().now_ms(),
         ));
@@ -563,13 +570,9 @@ pub fn run(seed: u64) -> Result<u64> {
         let topic_thread = channel_thread_id(&account_id, &bot_topic, "grp-prec", Some("42"));
         let outbound_before_topic = channel.recorded_for(&account_id).len();
         channel.push_inbound(make_event(
-            &account_id,
+            TelegramChat::group(&account_id, "grp-prec", Some("42")),
+            OWNER_PEER,
             109,
-            "grp-prec",
-            Some("42"),
-            true,
-            "owner-100",
-            "Owner",
             "Route to Topic binding",
             world.server(TARGET_HOST).unwrap().now_ms(),
         ));
@@ -604,13 +607,9 @@ pub fn run(seed: u64) -> Result<u64> {
             FailpointAction::FailOnce("sim fail after msg before dispatch".to_owned()),
         );
         channel.push_inbound(make_event(
-            &account_id,
+            TelegramChat::dm(&account_id, "dm-acct"),
+            OWNER_PEER,
             110,
-            "dm-acct",
-            None,
-            false,
-            "owner-100",
-            "Owner",
             "Message committed before dispatch failpoint",
             world.server(TARGET_HOST).unwrap().now_ms(),
         ));
@@ -642,13 +641,9 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         let outbound_before_ack_fp = channel.recorded_for(&account_id).len();
         channel.push_inbound(make_event(
-            &account_id,
+            TelegramChat::dm(&account_id, "dm-acct"),
+            OWNER_PEER,
             111,
-            "dm-acct",
-            None,
-            false,
-            "owner-100",
-            "Owner",
             "Trigger outbound send before ack failpoint",
             world.server(TARGET_HOST).unwrap().now_ms(),
         ));

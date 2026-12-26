@@ -33,7 +33,7 @@ use crate::{
 /// thread, card move/update, action.resolve, offline/reload/reconnect) under randomized WAN
 /// latency and faults, asserting `t=0ms` non-blocking optimistic TTFF and global zero-duplicate
 /// ACP delivery.
-pub(crate) fn run_ui_wan_swarm_chaos_slice(
+pub(super) fn run_ui_wan_swarm_chaos_slice(
     world: &mut SimWorld,
     seed: u64,
     desktop_local: bool,

@@ -1,0 +1,1021 @@
+//! Multi-host, client, and WebUI snapshot convergence assertions plus deterministic
+//! canonical state digesting.
+
+use anyhow::{Context, Result, bail, ensure};
+use canban_types::{
+    Card, EnvEntryMeta, HostConnectionState, HumanGate, Snapshot, SyncItemState, WorkflowRun,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+};
+
+use super::{StepSnapshotCache, entity_belongs_to_host, strip_host_prefix};
+use crate::world::SimWorld;
+
+pub(super) fn check_client_server_convergence_cached(
+    world: &SimWorld,
+    cache: &StepSnapshotCache,
+    allow_failed_ids: &BTreeSet<String>,
+    allow_failed: impl Fn(&canban_types::SyncItemView) -> bool,
+) -> Result<()> {
+    let local_global_env = cache.server("local-server").map(|s| &s.global_env);
+
+    for client_name in world.client_names() {
+        let has_local = world
+            .client_named(&client_name)
+            .is_some_and(|c| c.capabilities().local_host);
+        let merged = cache
+            .client(&client_name)
+            .with_context(|| format!("missing cached snapshot for client '{client_name}'"))?;
+        let summaries = world.client_host_summaries_on(&client_name);
+        let sync_items = world.client_sync_items_on(&client_name);
+
+        let mut conflict_cards: BTreeSet<(String, String)> = BTreeSet::new();
+        for item in &sync_items {
+            match item.state {
+                SyncItemState::Conflict => {
+                    let raw_cid = strip_host_prefix(&item.card_id);
+                    conflict_cards.insert((item.host_id.clone(), raw_cid));
+                }
+                SyncItemState::Failed => {
+                    if !allow_failed_ids.contains(&item.mutation_id) && !allow_failed(item) {
+                        bail!(
+                            "[{client_name}] Unexpected Failed sync item {} on host {} during convergence check: {:?}",
+                            item.mutation_id,
+                            item.host_id,
+                            item.message
+                        );
+                    }
+                    let raw_cid = strip_host_prefix(&item.card_id);
+                    conflict_cards.insert((item.host_id.clone(), raw_cid));
+                }
+                SyncItemState::Queued | SyncItemState::InFlight => {}
+            }
+        }
+
+        let env_status = world.client_global_env_status_on(&client_name);
+
+        for (host_name, handle) in &world.servers {
+            if handle.server().is_none() {
+                continue;
+            }
+            let client_host_id = if host_name == "local-server" {
+                "local"
+            } else {
+                host_name.as_str()
+            };
+            if client_host_id == "local" && !has_local {
+                continue;
+            }
+            if let Some(summary) = summaries.iter().find(|s| s.id == client_host_id) {
+                let is_disabled = matches!(
+                    &summary.connection,
+                    HostConnectionState::Offline { error, .. }
+                        if error.eq_ignore_ascii_case("disabled")
+                );
+                if is_disabled {
+                    continue;
+                }
+                ensure!(
+                    matches!(summary.connection, HostConnectionState::Connected { .. }),
+                    "[{client_name}][{client_host_id}] enabled server is NOT Connected at quiescence (state={:?})",
+                    summary.connection
+                );
+            } else if client_host_id != "local" {
+                bail!(
+                    "[{client_name}][{client_host_id}] live remote host missing from client host_summaries at quiescence"
+                );
+            }
+
+            let Some(srv_snap) = cache.server(host_name) else {
+                continue;
+            };
+            assert_host_converged(client_host_id, srv_snap, merged, &conflict_cards)
+                .with_context(|| format!("client '{client_name}' convergence check failed"))?;
+
+            if has_local
+                && client_host_id != "local"
+                && env_status.synced_hosts.iter().any(|h| h == client_host_id)
+                && let Some(local_env) = local_global_env
+            {
+                ensure!(
+                    &srv_snap.global_env == local_env,
+                    "[{client_name}][{client_host_id}] global_env diverged from local-server despite synced_hosts membership: server={:?} local={:?}",
+                    srv_snap.global_env,
+                    local_env
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_human_gate(
+    gate: &Option<HumanGate>,
+) -> Option<(String, Option<String>, Option<String>)> {
+    gate.as_ref().map(|g| {
+        (
+            g.reason.clone(),
+            g.terminal_id.as_deref().map(strip_host_prefix),
+            g.next_stage.clone(),
+        )
+    })
+}
+
+fn normalize_workflow_history_entry(val: &serde_json::Value) -> serde_json::Value {
+    match val {
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for key in [
+                "step", "visit", "event", "decision", "outcome", "status", "error", "feedback",
+                "outputs",
+            ] {
+                if let Some(v) = map.get(key) {
+                    out.insert(key.to_owned(), v.clone());
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn assert_card_substantive_parity(ctx: &str, raw_id: &str, sc: &Card, mc: &Card) -> Result<()> {
+    let sc_proj = strip_host_prefix(&sc.project_id);
+    let mc_proj = strip_host_prefix(&mc.project_id);
+    ensure!(
+        mc_proj == sc_proj
+            && mc.title == sc.title
+            && mc.body == sc.body
+            && mc.stage == sc.stage
+            && mc.revision == sc.revision
+            && mc.archived_at == sc.archived_at
+            && mc.removed_at == sc.removed_at
+            && mc.resolution == sc.resolution
+            && mc.attention == sc.attention
+            && normalize_human_gate(&mc.human_gate) == normalize_human_gate(&sc.human_gate)
+            && mc.delivery == sc.delivery
+            && mc.pull_request == sc.pull_request
+            && mc.board_order == sc.board_order
+            && mc.hold_auto_merge == sc.hold_auto_merge
+            && mc.content == sc.content
+            && mc.workspace == sc.workspace
+            && mc.worktree == sc.worktree
+            && mc.branch == sc.branch
+            && mc.base_commit == sc.base_commit
+            && mc.delivery_mode == sc.delivery_mode
+            && mc.pull_request_history == sc.pull_request_history
+            && mc.github_links == sc.github_links
+            && mc.context_notes == sc.context_notes
+            && mc.archive_error == sc.archive_error,
+        "[{ctx}] Card {raw_id} diverged at quiescence:\n  server: proj={:?} title={:?} body_len={} stage={:?} rev={} archived={:?} removed={:?} res={:?} attn={:?} gate={:?} delivery={:?} mode={:?} pr={:?} pr_hist={} gh_links={} notes={:?} content={:?} ws={:?} wt={:?} branch={:?} base={:?} archive_err={:?} order={:?} hold={}\n  client: proj={:?} title={:?} body_len={} stage={:?} rev={} archived={:?} removed={:?} res={:?} attn={:?} gate={:?} delivery={:?} mode={:?} pr={:?} pr_hist={} gh_links={} notes={:?} content={:?} ws={:?} wt={:?} branch={:?} base={:?} archive_err={:?} order={:?} hold={}",
+        sc_proj,
+        sc.title,
+        sc.body.len(),
+        sc.stage,
+        sc.revision,
+        sc.archived_at,
+        sc.removed_at,
+        sc.resolution,
+        sc.attention,
+        sc.human_gate,
+        sc.delivery,
+        sc.delivery_mode,
+        sc.pull_request,
+        sc.pull_request_history.len(),
+        sc.github_links.len(),
+        sc.context_notes,
+        sc.content,
+        sc.workspace,
+        sc.worktree,
+        sc.branch,
+        sc.base_commit,
+        sc.archive_error,
+        sc.board_order,
+        sc.hold_auto_merge,
+        mc_proj,
+        mc.title,
+        mc.body.len(),
+        mc.stage,
+        mc.revision,
+        mc.archived_at,
+        mc.removed_at,
+        mc.resolution,
+        mc.attention,
+        mc.human_gate,
+        mc.delivery,
+        mc.delivery_mode,
+        mc.pull_request,
+        mc.pull_request_history.len(),
+        mc.github_links.len(),
+        mc.context_notes,
+        mc.content,
+        mc.workspace,
+        mc.worktree,
+        mc.branch,
+        mc.base_commit,
+        mc.archive_error,
+        mc.board_order,
+        mc.hold_auto_merge,
+    );
+    Ok(())
+}
+
+fn assert_workflow_run_substantive_parity(
+    ctx: &str,
+    raw_id: &str,
+    sr: &WorkflowRun,
+    mr: &WorkflowRun,
+) -> Result<()> {
+    let srv_card = sr.card_id.as_deref().map(strip_host_prefix);
+    let cli_card = mr.card_id.as_deref().map(strip_host_prefix);
+    ensure!(
+        mr.state == sr.state
+            && mr.step == sr.step
+            && mr.visit == sr.visit
+            && cli_card == srv_card
+            && mr.outputs == sr.outputs
+            && mr.error == sr.error
+            && mr.history.len() == sr.history.len(),
+        "[{ctx}] WorkflowRun {raw_id} diverged:\n  server=(state={}, step={:?}, visit={}, card={:?}, error={:?}, outputs={:?}, history_len={})\n  client=(state={}, step={:?}, visit={}, card={:?}, error={:?}, outputs={:?}, history_len={})",
+        sr.state,
+        sr.step,
+        sr.visit,
+        srv_card,
+        sr.error,
+        sr.outputs,
+        sr.history.len(),
+        mr.state,
+        mr.step,
+        mr.visit,
+        cli_card,
+        mr.error,
+        mr.outputs,
+        mr.history.len(),
+    );
+    for (idx, (sh, mh)) in sr.history.iter().zip(mr.history.iter()).enumerate() {
+        let norm_s = normalize_workflow_history_entry(sh);
+        let norm_m = normalize_workflow_history_entry(mh);
+        ensure!(
+            norm_s == norm_m,
+            "[{ctx}] WorkflowRun {raw_id} history[{idx}] step outcome diverged:\n  server={norm_s}\n  client={norm_m}",
+        );
+    }
+    Ok(())
+}
+
+/// Reusable quiescent Server <-> WebUI (`WebUiSimSession` / `WebSyncEngine`) convergence oracle.
+///
+/// Compares substantive Tasks (`projects`, `cards`, `workflow_runs`) + Conversations & Bots
+/// (`chat_threads`, `bots`, `bot_schedules`, `pending_actions`, `acp_sessions`,
+/// `channel_accounts`, `channel_bindings`, `channel_pairings`) with bidirectional set equality —
+/// catching BOTH missing items AND ghost deleted items AND duplicate rows on WebUI!
+pub fn assert_webui_snapshot_converged(
+    server_snap: &Snapshot,
+    webui_snap: &Snapshot,
+    host_id: &str,
+) -> Result<()> {
+    let ctx = format!("webui][{host_id}");
+
+    // 1. Projects bidirectional parity.
+    let srv_projects: BTreeMap<String, &canban_types::Project> = server_snap
+        .projects
+        .iter()
+        .map(|p| (strip_host_prefix(&p.id), p))
+        .collect();
+    let mut web_projects: BTreeMap<String, &canban_types::Project> = BTreeMap::new();
+    for p in &webui_snap.projects {
+        if !entity_belongs_to_host(webui_snap, &p.id, host_id) {
+            continue;
+        }
+        let raw_id = strip_host_prefix(&p.id);
+        ensure!(
+            web_projects.insert(raw_id.clone(), p).is_none(),
+            "[{ctx}] WEBUI DUPLICATE PROJECT ID: '{raw_id}'"
+        );
+    }
+    let srv_proj_ids: BTreeSet<&str> = srv_projects.keys().map(String::as_str).collect();
+    let web_proj_ids: BTreeSet<&str> = web_projects.keys().map(String::as_str).collect();
+    ensure!(
+        srv_proj_ids == web_proj_ids,
+        "[{ctx}] WEBUI PROJECT SET MISMATCH (missing={:?}, ghost={:?})",
+        srv_proj_ids.difference(&web_proj_ids).collect::<Vec<_>>(),
+        web_proj_ids.difference(&srv_proj_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, sp) in &srv_projects {
+        let wp = web_projects[raw_id];
+        ensure!(
+            wp.name == sp.name && wp.directory == sp.directory,
+            "[{ctx}] WEBUI PROJECT '{raw_id}' DIVERGED: server=({:?},{:?}) webui=({:?},{:?})",
+            sp.name,
+            sp.directory,
+            wp.name,
+            wp.directory
+        );
+    }
+
+    // 2. Cards bidirectional set equality + full substantive content parity.
+    let srv_cards: BTreeMap<String, &Card> = server_snap
+        .cards
+        .iter()
+        .map(|c| (strip_host_prefix(&c.id), c))
+        .collect();
+    let mut web_cards: BTreeMap<String, &Card> = BTreeMap::new();
+    for c in &webui_snap.cards {
+        if !entity_belongs_to_host(webui_snap, &c.id, host_id) {
+            continue;
+        }
+        let raw_id = strip_host_prefix(&c.id);
+        ensure!(
+            web_cards.insert(raw_id.clone(), c).is_none(),
+            "[{ctx}] WEBUI DUPLICATE CARD ID: '{raw_id}'"
+        );
+    }
+    let srv_card_ids: BTreeSet<&str> = srv_cards.keys().map(String::as_str).collect();
+    let web_card_ids: BTreeSet<&str> = web_cards.keys().map(String::as_str).collect();
+    ensure!(
+        srv_card_ids == web_card_ids,
+        "[{ctx}] WEBUI CARD SET MISMATCH (missing={:?}, ghost={:?})",
+        srv_card_ids.difference(&web_card_ids).collect::<Vec<_>>(),
+        web_card_ids.difference(&srv_card_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, sc) in &srv_cards {
+        let wc = web_cards[raw_id];
+        assert_card_substantive_parity(&ctx, raw_id, sc, wc)?;
+    }
+
+    // 3. WorkflowRuns bidirectional set equality + substantive content parity.
+    let srv_runs: BTreeMap<String, &WorkflowRun> = server_snap
+        .workflow_runs
+        .iter()
+        .map(|r| (strip_host_prefix(&r.id), r))
+        .collect();
+    let mut web_runs: BTreeMap<String, &WorkflowRun> = BTreeMap::new();
+    for r in &webui_snap.workflow_runs {
+        if !entity_belongs_to_host(webui_snap, &r.id, host_id) {
+            continue;
+        }
+        let raw_id = strip_host_prefix(&r.id);
+        ensure!(
+            web_runs.insert(raw_id.clone(), r).is_none(),
+            "[{ctx}] WEBUI DUPLICATE WORKFLOW_RUN ID: '{raw_id}'"
+        );
+    }
+    let srv_run_ids: BTreeSet<&str> = srv_runs.keys().map(String::as_str).collect();
+    let web_run_ids: BTreeSet<&str> = web_runs.keys().map(String::as_str).collect();
+    ensure!(
+        srv_run_ids == web_run_ids,
+        "[{ctx}] WEBUI WORKFLOW_RUN SET MISMATCH (missing={:?}, ghost={:?})",
+        srv_run_ids.difference(&web_run_ids).collect::<Vec<_>>(),
+        web_run_ids.difference(&srv_run_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, sr) in &srv_runs {
+        let wr = web_runs[raw_id];
+        assert_workflow_run_substantive_parity(&ctx, raw_id, sr, wr)?;
+    }
+
+    // 4. Conversations & Bots bidirectional set equality + substantive content parity.
+    crate::oracle_bots::assert_bots_snapshot_parity(server_snap, webui_snap, host_id, "webui")?;
+
+    Ok(())
+}
+
+pub fn assert_host_converged(
+    host_id: &str,
+    server_snap: &Snapshot,
+    merged: &Snapshot,
+    conflict_cards: &BTreeSet<(String, String)>,
+) -> Result<()> {
+    let owner_of = |entity_id: &str| -> &str {
+        merged
+            .entity_hosts
+            .get(entity_id)
+            .map(String::as_str)
+            .unwrap_or("local")
+    };
+
+    // 1. Projects convergence.
+    let srv_projects: BTreeMap<&str, &canban_types::Project> = server_snap
+        .projects
+        .iter()
+        .map(|p| (p.id.as_str(), p))
+        .collect();
+    let mut merged_projects: BTreeMap<String, &canban_types::Project> = BTreeMap::new();
+    for p in &merged.projects {
+        if owner_of(&p.id) == host_id {
+            merged_projects.insert(strip_host_prefix(&p.id), p);
+        }
+    }
+    ensure!(
+        srv_projects.len() == merged_projects.len(),
+        "[{host_id}] project count mismatch at quiescence: server={} client_merged={}",
+        srv_projects.len(),
+        merged_projects.len()
+    );
+    for (raw_id, sp) in &srv_projects {
+        let Some(mp) = merged_projects.get(*raw_id) else {
+            bail!("[{host_id}] Project {raw_id} missing from client merged_snapshot at quiescence");
+        };
+        ensure!(
+            mp.name == sp.name && mp.directory == sp.directory,
+            "[{host_id}] Project {raw_id} diverged: server=({:?},{:?}) client=({:?},{:?})",
+            sp.name,
+            sp.directory,
+            mp.name,
+            mp.directory
+        );
+    }
+
+    // 2. Full normalized Card fields convergence (exempting only specific conflict cards).
+    let srv_cards: BTreeMap<&str, &Card> = server_snap
+        .cards
+        .iter()
+        .map(|c| (c.id.as_str(), c))
+        .collect();
+    let mut merged_cards: BTreeMap<String, &Card> = BTreeMap::new();
+    for c in &merged.cards {
+        if owner_of(&c.id) == host_id {
+            let raw_id = strip_host_prefix(&c.id);
+            ensure!(
+                merged_cards.insert(raw_id.clone(), c).is_none(),
+                "[{host_id}] duplicate Card ID '{raw_id}' in client merged_snapshot at quiescence"
+            );
+        }
+    }
+    let non_conflict_srv: BTreeSet<&str> = srv_cards
+        .keys()
+        .copied()
+        .filter(|cid| !conflict_cards.contains(&(host_id.to_owned(), (*cid).to_owned())))
+        .collect();
+    let non_conflict_merged: BTreeSet<&str> = merged_cards
+        .keys()
+        .map(String::as_str)
+        .filter(|cid| !conflict_cards.contains(&(host_id.to_owned(), (*cid).to_owned())))
+        .collect();
+    ensure!(
+        non_conflict_srv == non_conflict_merged,
+        "[{host_id}] non-conflict card ID set mismatch at quiescence: server={non_conflict_srv:?} client_merged={non_conflict_merged:?}"
+    );
+    for raw_id in non_conflict_srv {
+        let sc = srv_cards[raw_id];
+        let mc = merged_cards[raw_id];
+        assert_card_substantive_parity(host_id, raw_id, sc, mc)?;
+    }
+
+    // Per-column board_cmp ordering convergence for non-conflict cards.
+    let mut srv_cols: BTreeMap<(&str, &str), Vec<&Card>> = BTreeMap::new();
+    for c in &server_snap.cards {
+        if c.active() && !conflict_cards.contains(&(host_id.to_owned(), c.id.clone())) {
+            srv_cols
+                .entry((c.project_id.as_str(), c.stage.as_str()))
+                .or_default()
+                .push(c);
+        }
+    }
+    let mut cli_cols: BTreeMap<(String, String), Vec<(String, &Card)>> = BTreeMap::new();
+    for c in &merged.cards {
+        if owner_of(&c.id) != host_id || !c.active() {
+            continue;
+        }
+        let raw_cid = strip_host_prefix(&c.id);
+        if conflict_cards.contains(&(host_id.to_owned(), raw_cid.clone())) {
+            continue;
+        }
+        cli_cols
+            .entry((strip_host_prefix(&c.project_id), c.stage.clone()))
+            .or_default()
+            .push((raw_cid, c));
+    }
+    for ((pid, stage), mut scards) in srv_cols {
+        scards.sort_by(|a, b| a.board_cmp(b));
+        let srv_order: Vec<&str> = scards.iter().map(|c| c.id.as_str()).collect();
+        let mut ccards = cli_cols
+            .remove(&(pid.to_owned(), stage.to_owned()))
+            .unwrap_or_default();
+        ccards.sort_by(|a, b| a.1.board_cmp(b.1));
+        let cli_order: Vec<&str> = ccards.iter().map(|(raw, _)| raw.as_str()).collect();
+        ensure!(
+            srv_order == cli_order,
+            "[{host_id}] column ({pid}, {stage}) board_cmp order diverged at quiescence: server={srv_order:?} client={cli_order:?}"
+        );
+    }
+
+    // 3. WorkflowRuns convergence.
+    let srv_runs: BTreeMap<&str, &WorkflowRun> = server_snap
+        .workflow_runs
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+    let mut merged_runs: BTreeMap<String, &WorkflowRun> = BTreeMap::new();
+    for r in &merged.workflow_runs {
+        if owner_of(&r.id) == host_id {
+            let raw_id = strip_host_prefix(&r.id);
+            ensure!(
+                merged_runs.insert(raw_id, r).is_none(),
+                "[{host_id}] duplicate WorkflowRun ID {} in client merged_snapshot",
+                r.id
+            );
+        }
+    }
+    ensure!(
+        srv_runs.len() == merged_runs.len(),
+        "[{host_id}] workflow_runs count mismatch: server={} client={}",
+        srv_runs.len(),
+        merged_runs.len()
+    );
+    for (raw_id, sr) in &srv_runs {
+        let Some(mr) = merged_runs.get(*raw_id) else {
+            bail!("[{host_id}] WorkflowRun {raw_id} missing from client merged_snapshot");
+        };
+        assert_workflow_run_substantive_parity(host_id, raw_id, sr, mr)?;
+    }
+
+    // 4. Terminals convergence.
+    let srv_terms: BTreeMap<&str, &canban_types::TerminalEntry> = server_snap
+        .terminals
+        .iter()
+        .map(|t| (t.id.as_str(), t))
+        .collect();
+    let mut merged_terms: BTreeMap<String, &canban_types::TerminalEntry> = BTreeMap::new();
+    for t in &merged.terminals {
+        if owner_of(&t.id) == host_id {
+            let raw_id = strip_host_prefix(&t.id);
+            ensure!(
+                merged_terms.insert(raw_id, t).is_none(),
+                "[{host_id}] duplicate Terminal ID {} in client merged_snapshot",
+                t.id
+            );
+        }
+    }
+    ensure!(
+        srv_terms.len() == merged_terms.len(),
+        "[{host_id}] terminals count mismatch: server={} client={}",
+        srv_terms.len(),
+        merged_terms.len()
+    );
+    for (raw_id, st) in &srv_terms {
+        let Some(mt) = merged_terms.get(*raw_id) else {
+            bail!("[{host_id}] Terminal {raw_id} missing from client merged_snapshot");
+        };
+        let srv_agent = st
+            .agent
+            .as_ref()
+            .map(|a| (&a.state, &a.connection_state, &a.terminal));
+        let cli_agent = mt
+            .agent
+            .as_ref()
+            .map(|a| (&a.state, &a.connection_state, &a.terminal));
+        ensure!(
+            srv_agent == cli_agent,
+            "[{host_id}] Terminal {raw_id} agent diverged: server={srv_agent:?} client={cli_agent:?}"
+        );
+    }
+
+    // 5. CardReads convergence (for non-conflict cards).
+    let mut merged_reads: BTreeMap<String, u64> = BTreeMap::new();
+    for cr in &merged.card_reads {
+        if owner_of(&cr.card_id) == host_id {
+            merged_reads.insert(strip_host_prefix(&cr.card_id), cr.sequence);
+        }
+    }
+    for sr in &server_snap.card_reads {
+        if conflict_cards.contains(&(host_id.to_owned(), sr.card_id.clone())) {
+            continue;
+        }
+        let cli_seq = merged_reads.get(&sr.card_id).copied().unwrap_or(0);
+        ensure!(
+            cli_seq == sr.sequence,
+            "[{host_id}] CardRead for {} diverged: server={} client={}",
+            sr.card_id,
+            sr.sequence,
+            cli_seq
+        );
+    }
+
+    // 6. Reminders convergence (excluding conflict cards).
+    let srv_rems: BTreeSet<(String, String, bool, bool)> =
+        canban_notifications::reminders(server_snap)
+            .into_iter()
+            .filter(|r| !conflict_cards.contains(&(host_id.to_owned(), r.card_id.clone())))
+            .map(|r| (r.id, r.card_id, r.unread, r.pending))
+            .collect();
+    let merged_rems: BTreeSet<(String, String, bool, bool)> =
+        canban_notifications::reminders(merged)
+            .into_iter()
+            .filter(|r| owner_of(&r.card_id) == host_id)
+            .map(|r| {
+                (
+                    strip_host_prefix(&r.id),
+                    strip_host_prefix(&r.card_id),
+                    r.unread,
+                    r.pending,
+                )
+            })
+            .filter(|(_, raw_cid, _, _)| {
+                !conflict_cards.contains(&(host_id.to_owned(), raw_cid.clone()))
+            })
+            .collect();
+    ensure!(
+        srv_rems == merged_rems,
+        "[{host_id}] reminders diverged at quiescence:\n  server={srv_rems:?}\n  client={merged_rems:?}"
+    );
+
+    // 7. Empty `pending_sync` for all non-conflict cards owned by `host_id`.
+    for (cid, mark) in &merged.pending_sync {
+        if owner_of(cid) != host_id {
+            continue;
+        }
+        let raw_cid = strip_host_prefix(cid);
+        if !conflict_cards.contains(&(host_id.to_owned(), raw_cid.clone())) {
+            bail!(
+                "[{host_id}] non-conflict Card {raw_cid} still has pending_sync={mark:?} at quiescence"
+            );
+        }
+    }
+
+    // 8. MergeBatches convergence.
+    let srv_batches: BTreeMap<&str, &canban_types::MergeBatch> = server_snap
+        .merge_batches
+        .iter()
+        .map(|b| (b.id.as_str(), b))
+        .collect();
+    let mut merged_batches: BTreeMap<String, &canban_types::MergeBatch> = BTreeMap::new();
+    for b in &merged.merge_batches {
+        if owner_of(&b.id) == host_id {
+            merged_batches.insert(strip_host_prefix(&b.id), b);
+        }
+    }
+    ensure!(
+        srv_batches.len() == merged_batches.len(),
+        "[{host_id}] merge_batches count mismatch: server={} client={}",
+        srv_batches.len(),
+        merged_batches.len()
+    );
+    for (raw_id, sb) in &srv_batches {
+        let Some(mb) = merged_batches.get(*raw_id) else {
+            bail!("[{host_id}] MergeBatch {raw_id} missing from client merged_snapshot");
+        };
+        ensure!(
+            mb.state == sb.state
+                && mb.failure_kind == sb.failure_kind
+                && mb.items.len() == sb.items.len()
+                && mb.thread_id.as_deref().map(strip_host_prefix)
+                    == sb.thread_id.as_deref().map(str::to_owned),
+            "[{host_id}] MergeBatch {raw_id} diverged: server=({},{:?},{},{:?}) client=({},{:?},{},{:?})",
+            sb.state,
+            sb.failure_kind,
+            sb.items.len(),
+            sb.thread_id,
+            mb.state,
+            mb.failure_kind,
+            mb.items.len(),
+            mb.thread_id
+        );
+    }
+
+    // 9. ScheduledRuns convergence.
+    let srv_scheds: BTreeMap<&str, &canban_types::ScheduledRun> = server_snap
+        .scheduled_runs
+        .iter()
+        .map(|r| (r.id.as_str(), r))
+        .collect();
+    let mut merged_scheds: BTreeMap<String, &canban_types::ScheduledRun> = BTreeMap::new();
+    for r in &merged.scheduled_runs {
+        let owner = if !r.host_id.is_empty() {
+            r.host_id.as_str()
+        } else {
+            owner_of(&r.id)
+        };
+        if owner == host_id {
+            merged_scheds.insert(strip_host_prefix(&r.id), r);
+        }
+    }
+    ensure!(
+        srv_scheds.len() == merged_scheds.len(),
+        "[{host_id}] scheduled_runs count mismatch: server={} client={}",
+        srv_scheds.len(),
+        merged_scheds.len()
+    );
+    for (raw_id, sr) in &srv_scheds {
+        let Some(mr) = merged_scheds.get(*raw_id) else {
+            bail!("[{host_id}] ScheduledRun {raw_id} missing from client merged_snapshot");
+        };
+        ensure!(
+            mr.state == sr.state && mr.rule_id == sr.rule_id,
+            "[{host_id}] ScheduledRun {raw_id} diverged: server=({},{}) client=({},{})",
+            sr.state,
+            sr.rule_id,
+            mr.state,
+            mr.rule_id
+        );
+    }
+
+    // 10. Project Notes convergence.
+    let srv_notes: BTreeMap<&str, &canban_types::Note> = server_snap
+        .notes
+        .iter()
+        .map(|n| (n.id.as_str(), n))
+        .collect();
+    let mut merged_notes: BTreeMap<String, &canban_types::Note> = BTreeMap::new();
+    for n in &merged.notes {
+        if owner_of(&n.id) == host_id {
+            merged_notes.insert(strip_host_prefix(&n.id), n);
+        }
+    }
+    ensure!(
+        srv_notes.len() == merged_notes.len(),
+        "[{host_id}] notes count mismatch: server={} client={}",
+        srv_notes.len(),
+        merged_notes.len()
+    );
+    for (raw_id, sn) in &srv_notes {
+        let Some(mn) = merged_notes.get(*raw_id) else {
+            bail!("[{host_id}] Note {raw_id} missing from client merged_snapshot");
+        };
+        ensure!(
+            mn.title == sn.title && mn.body == sn.body && mn.revision == sn.revision,
+            "[{host_id}] Note {raw_id} diverged: server=({:?},rev={}) client=({:?},rev={})",
+            sn.title,
+            sn.revision,
+            mn.title,
+            mn.revision
+        );
+    }
+
+    Ok(())
+}
+
+/// Computes a UUID-normalized deterministic canonical state fingerprint across all live servers
+/// in `world` (projects, cards, stages, revisions, workflows, terminals, reminders, `global_env`).
+///
+/// Strips random entity UUIDs and temporary directory prefixes so two deterministic runs with the
+/// same seed produce the exact same 64-bit digest.
+pub fn canonical_state_digest(world: &SimWorld) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix_u64 = |state: &mut u64, v: u64| {
+        for b in v.to_le_bytes() {
+            *state ^= u64::from(b);
+            *state = state.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    let mix_str = |state: &mut u64, s: &str| {
+        mix_u64(state, s.len() as u64);
+        for b in s.as_bytes() {
+            *state ^= u64::from(*b);
+            *state = state.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+
+    for (host_name, handle) in &world.servers {
+        mix_str(&mut h, host_name);
+        let Some(server) = handle.server() else {
+            mix_u64(&mut h, 0);
+            continue;
+        };
+        mix_u64(&mut h, 1);
+        let Ok(snap) = server.snapshot() else {
+            continue;
+        };
+
+        let mut proj_list: Vec<(&str, &str, &str)> = snap
+            .projects
+            .iter()
+            .map(|p| {
+                let base = Path::new(&p.directory)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("");
+                (p.name.as_str(), base, p.id.as_str())
+            })
+            .collect();
+        proj_list.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+        let mut proj_idx_map: BTreeMap<&str, usize> = BTreeMap::new();
+        mix_u64(&mut h, proj_list.len() as u64);
+        for (idx, (name, base, pid)) in proj_list.iter().enumerate() {
+            proj_idx_map.insert(*pid, idx);
+            mix_str(&mut h, name);
+            mix_str(&mut h, base);
+        }
+
+        let mut cards_sorted: Vec<(usize, u64, &Card)> = snap
+            .cards
+            .iter()
+            .map(|c| {
+                let pidx = proj_idx_map
+                    .get(c.project_id.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                (pidx, c.number, c)
+            })
+            .collect();
+        cards_sorted.sort_by_key(|a| (a.0, a.1));
+        let mut card_key_map: BTreeMap<&str, (usize, u64)> = BTreeMap::new();
+        mix_u64(&mut h, cards_sorted.len() as u64);
+        for (pidx, num, c) in &cards_sorted {
+            card_key_map.insert(c.id.as_str(), (*pidx, *num));
+            mix_u64(&mut h, *pidx as u64);
+            mix_u64(&mut h, *num);
+            mix_str(&mut h, &c.title);
+            mix_str(&mut h, &c.body);
+            mix_str(&mut h, &c.stage);
+            mix_u64(&mut h, c.revision);
+            mix_u64(&mut h, u64::from(c.archived_at.is_some()));
+            mix_u64(&mut h, u64::from(c.removed_at.is_some()));
+            mix_str(&mut h, c.attention.as_deref().unwrap_or(""));
+            mix_str(
+                &mut h,
+                c.human_gate
+                    .as_ref()
+                    .map(|g| g.reason.as_str())
+                    .unwrap_or(""),
+            );
+            mix_str(
+                &mut h,
+                c.resolution.as_ref().map(|r| r.kind.as_str()).unwrap_or(""),
+            );
+            if let Some(pr) = &c.pull_request {
+                mix_u64(&mut h, pr.number);
+                mix_str(&mut h, &pr.state);
+                mix_u64(&mut h, u64::from(pr.merged));
+            }
+        }
+
+        type CardKey = (usize, u64);
+        type WfDigestRow<'a> = (CardKey, &'a str, u64, u32, &'a str, &'a str);
+        let mut wf_rows: Vec<WfDigestRow<'_>> = snap
+            .workflow_runs
+            .iter()
+            .map(|r| {
+                let ckey = r
+                    .card_id
+                    .as_deref()
+                    .and_then(|cid| card_key_map.get(cid).copied())
+                    .unwrap_or((usize::MAX, 0));
+                (
+                    ckey,
+                    r.workflow_id.as_str(),
+                    r.definition_revision,
+                    r.visit,
+                    r.state.as_str(),
+                    r.step.as_deref().unwrap_or(""),
+                )
+            })
+            .collect();
+        wf_rows.sort();
+        mix_u64(&mut h, wf_rows.len() as u64);
+        for ((pidx, num), wfid, drev, visit, state, step) in wf_rows {
+            mix_u64(&mut h, pidx as u64);
+            mix_u64(&mut h, num);
+            mix_str(&mut h, wfid);
+            mix_u64(&mut h, drev);
+            mix_u64(&mut h, u64::from(visit));
+            mix_str(&mut h, state);
+            mix_str(&mut h, step);
+        }
+
+        let mut term_rows: Vec<(CardKey, &str, &str, &str)> = snap
+            .terminals
+            .iter()
+            .map(|t| {
+                if let Some(a) = &t.agent {
+                    let ckey = card_key_map
+                        .get(a.card_id.as_str())
+                        .copied()
+                        .unwrap_or((usize::MAX, 0));
+                    (
+                        ckey,
+                        a.profile.id.as_str(),
+                        a.state.as_str(),
+                        a.connection_state.as_str(),
+                    )
+                } else {
+                    let pidx = snap
+                        .terminal_project_id(t)
+                        .and_then(|p| proj_idx_map.get(p).copied())
+                        .unwrap_or(usize::MAX);
+                    ((pidx, 0), "shell", "shell", "")
+                }
+            })
+            .collect();
+        term_rows.sort();
+        mix_u64(&mut h, term_rows.len() as u64);
+        for ((pidx, num), prof, state, conn) in term_rows {
+            mix_u64(&mut h, pidx as u64);
+            mix_u64(&mut h, num);
+            mix_str(&mut h, prof);
+            mix_str(&mut h, state);
+            mix_str(&mut h, conn);
+        }
+
+        type ReminderDigestRow = (CardKey, String, bool, bool, String);
+        let mut events = server.events().unwrap_or_default();
+        events.retain(|e| card_key_map.contains_key(e.card_id.as_str()));
+        let mut rem_rows: Vec<ReminderDigestRow> =
+            canban_notifications::reminders_from_events_at(&snap, &events, server.now_ms())
+                .into_iter()
+                .map(|r| {
+                    let ckey = card_key_map
+                        .get(r.card_id.as_str())
+                        .copied()
+                        .unwrap_or((usize::MAX, 0));
+                    let prefix = r.id.split(':').next().unwrap_or("other").to_owned();
+                    (ckey, prefix, r.unread, r.pending, r.message)
+                })
+                .collect();
+        rem_rows.sort();
+        mix_u64(&mut h, rem_rows.len() as u64);
+        for ((pidx, num), prefix, unread, pending, msg) in rem_rows {
+            mix_u64(&mut h, pidx as u64);
+            mix_u64(&mut h, num);
+            mix_str(&mut h, &prefix);
+            mix_u64(&mut h, u64::from(unread));
+            mix_u64(&mut h, u64::from(pending));
+            mix_str(&mut h, &msg);
+        }
+
+        mix_u64(&mut h, snap.global_env.len() as u64);
+        for (k, meta) in &snap.global_env {
+            mix_str(&mut h, k);
+            match meta {
+                EnvEntryMeta::Plain { value } => {
+                    mix_u64(&mut h, 1);
+                    mix_str(&mut h, value);
+                }
+                EnvEntryMeta::Secret { configured, .. } => {
+                    mix_u64(&mut h, 2);
+                    mix_u64(&mut h, u64::from(*configured));
+                }
+                EnvEntryMeta::Unset => {
+                    mix_u64(&mut h, 3);
+                }
+            }
+        }
+
+        let mut batch_rows: Vec<(usize, &str, &str, usize)> = snap
+            .merge_batches
+            .iter()
+            .map(|b| {
+                let pidx = proj_idx_map
+                    .get(b.project_id.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                (
+                    pidx,
+                    b.state.as_str(),
+                    b.failure_kind.as_deref().unwrap_or(""),
+                    b.items.len(),
+                )
+            })
+            .collect();
+        batch_rows.sort();
+        mix_u64(&mut h, batch_rows.len() as u64);
+        for (pidx, state, fail_kind, items_len) in batch_rows {
+            mix_u64(&mut h, pidx as u64);
+            mix_str(&mut h, state);
+            mix_str(&mut h, fail_kind);
+            mix_u64(&mut h, items_len as u64);
+        }
+
+        let mut sched_rows: Vec<(usize, &str, u64, &str)> = snap
+            .scheduled_runs
+            .iter()
+            .map(|r| {
+                let pidx = proj_idx_map
+                    .get(r.project_id.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                (pidx, r.rule_id.as_str(), r.number, r.state.as_str())
+            })
+            .collect();
+        sched_rows.sort();
+        mix_u64(&mut h, sched_rows.len() as u64);
+        for (pidx, rule_id, num, state) in sched_rows {
+            mix_u64(&mut h, pidx as u64);
+            mix_str(&mut h, rule_id);
+            mix_u64(&mut h, num);
+            mix_str(&mut h, state);
+        }
+
+        let mut note_rows: Vec<(usize, &str, u64, &str)> = snap
+            .notes
+            .iter()
+            .map(|n| {
+                let pidx = proj_idx_map
+                    .get(n.project_id.as_str())
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                (pidx, n.title.as_str(), n.revision, n.body.as_str())
+            })
+            .collect();
+        note_rows.sort();
+        mix_u64(&mut h, note_rows.len() as u64);
+        for (pidx, title, rev, body) in note_rows {
+            mix_u64(&mut h, pidx as u64);
+            mix_str(&mut h, title);
+            mix_u64(&mut h, rev);
+            mix_str(&mut h, body);
+        }
+    }
+    h
+}

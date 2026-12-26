@@ -2054,12 +2054,12 @@ pub fn execute_bot_chaos_op(
             let Some(target_host) = pick_live_host(world, *host_pick) else {
                 return Ok(());
             };
-            let (probe_session_id, probe_session_token) =
-                match world.web_pair_via_desktop(&target_host, &format!("Chaos Probe {tag}")) {
-                    Ok(v) => v,
-                    Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-                    Err(err) => return Err(err),
-                };
+            let Some(probe_session) =
+                WebProbeSession::pair(world, target_host, &format!("Chaos Probe {tag}"))?
+            else {
+                return Ok(());
+            };
+            let target_host = probe_session.host().to_owned();
             let full_req = json!({});
             let full_resp =
                 match client_rpc_for_host(world, &target_host, "app.state", full_req.clone()) {
@@ -2076,15 +2076,10 @@ pub fn execute_bot_chaos_op(
                 world.record_wire_rpc(full_channel, "app.state", &full_req, &full_resp);
 
             let mobile_req = json!({ "view": "mobile" });
-            let mobile_resp = match world.web_rpc(
-                &target_host,
-                &probe_session_token,
-                "app.state",
-                mobile_req.clone(),
-            ) {
-                Ok(v) => v,
-                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-                Err(err) => return Err(err),
+            let Some(mobile_resp) =
+                probe_session.rpc_optional(world, "app.state", mobile_req.clone())?
+            else {
+                return Ok(());
             };
             let mobile_sample = world.record_wire_rpc(
                 WireChannel::WebMobile,
@@ -2157,15 +2152,9 @@ pub fn execute_bot_chaos_op(
 
             // Immediate `if_none_match` unchanged check over real cross-host `turmoil` TCP HTTP.
             let inm_req = json!({ "view": "mobile", "if_none_match": state_hash });
-            let inm_resp = match world.web_rpc(
-                &target_host,
-                &probe_session_token,
-                "app.state",
-                inm_req.clone(),
-            ) {
-                Ok(v) => v,
-                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-                Err(err) => return Err(err),
+            let Some(inm_resp) = probe_session.rpc_optional(world, "app.state", inm_req.clone())?
+            else {
+                return Ok(());
             };
             let inm_sample =
                 world.record_wire_rpc(WireChannel::WebMobile, "app.state", &inm_req, &inm_resp);
@@ -2189,12 +2178,8 @@ pub fn execute_bot_chaos_op(
 
             // Paginated chat history fetch over real cross-host `turmoil` TCP HTTP.
             let chat_req = json!({ "thread_id": MAIN_THREAD_ID, "limit": 50 });
-            if let Ok(chat_resp) = world.web_rpc(
-                &target_host,
-                &probe_session_token,
-                "chat.messages.list",
-                chat_req.clone(),
-            ) {
+            if let Ok(chat_resp) = probe_session.rpc(world, "chat.messages.list", chat_req.clone())
+            {
                 let _ = world.record_wire_rpc(
                     WireChannel::WebMobile,
                     "chat.messages.list",
@@ -2267,15 +2252,10 @@ pub fn execute_bot_chaos_op(
             let ready = engine
                 .next_ready_replay(now_ms)
                 .expect("restored chaos WebSyncEngine outbox item must be ready");
-            let first_send = match world.web_rpc(
-                &target_host,
-                &probe_session_token,
-                ready.method,
-                ready.params.clone(),
-            ) {
-                Ok(v) => v,
-                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-                Err(err) => return Err(err),
+            let Some(first_send) =
+                probe_session.rpc_optional(world, ready.method, ready.params.clone())?
+            else {
+                return Ok(());
             };
             // Simulate dropped ACK -> transport failure -> reconnect -> idempotent replay over `turmoil` TCP HTTP.
             let stop_outcome =
@@ -2288,15 +2268,10 @@ pub fn execute_bot_chaos_op(
             let retry_item = engine
                 .next_ready_replay(now_ms + 50)
                 .expect("reconnected WebSyncEngine outbox item must be ready immediately");
-            let retry_send = match world.web_rpc(
-                &target_host,
-                &probe_session_token,
-                retry_item.method,
-                retry_item.params,
-            ) {
-                Ok(v) => v,
-                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-                Err(err) => return Err(err),
+            let Some(retry_send) =
+                probe_session.rpc_optional(world, retry_item.method, retry_item.params)?
+            else {
+                return Ok(());
             };
             ensure!(
                 retry_send["idempotent"].as_bool() == Some(true)
@@ -2392,11 +2367,8 @@ pub fn execute_bot_chaos_op(
             }
             world.hit("chaos.web.mobile_payload_budget");
 
-            run_web_chat_cache_sync_and_outbox(
+            probe_session.run_chat_cache_sync_and_outbox(
                 world,
-                &target_host,
-                &probe_session_id,
-                &probe_session_token,
                 host_pick.wrapping_add(*tag as usize),
                 1 + ((*tag % 3) as u8),
                 2 + ((*tag % 2) as u8),
@@ -2405,12 +2377,7 @@ pub fn execute_bot_chaos_op(
             )?;
 
             // Clean up ephemeral probe session via Desktop `MultiHostClient`.
-            let _ = client_rpc_for_host(
-                world,
-                &target_host,
-                "web.session.revoke",
-                json!({ "id": probe_session_id }),
-            );
+            probe_session.revoke(world);
         }
         BotChaosOp::ChannelChaosOp { op_pick, tag } => {
             let Some(account_id) = ensure_chaos_channel_account(world, &host)? else {
@@ -5193,450 +5160,482 @@ fn ensure_chaos_channel_account(world: &mut SimWorld, host: &str) -> Result<Opti
     Ok(created["account"]["id"].as_str().map(str::to_owned))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_web_chat_cache_sync_and_outbox(
-    world: &mut SimWorld,
-    host: &str,
-    session_id: &str,
-    session_token: &str,
-    thread_pick: usize,
-    delta_count: u8,
-    offline_count: u8,
-    inject_remote_gap: bool,
-    tag: u32,
-) -> Result<()> {
-    let Some(srv) = world.server(host) else {
-        return Ok(());
-    };
-    let Ok(snap) = srv.snapshot() else {
-        return Ok(());
-    };
-    let active_threads: Vec<&str> = snap
-        .chat_threads
-        .iter()
-        .filter(|t| !t.archived)
-        .map(|t| t.id.as_str())
-        .collect();
-    let thread_id = if active_threads.is_empty() {
-        MAIN_THREAD_ID.to_owned()
-    } else {
-        active_threads[thread_pick % active_threads.len()].to_owned()
-    };
+/// Authenticated ephemeral WebUI session paired against a simulated host for chaos
+/// mobile-payload, ReadCache, and offline-outbox probes.
+struct WebProbeSession {
+    host: String,
+    session_id: String,
+    session_token: String,
+}
 
-    // Phase 1: Unified `WebSyncEngine` Zero-Duplicate-Bandwidth Incremental ReadCache Sync
-    // over real cross-host `turmoil` TCP HTTP (`POST /api/rpc`).
-    let list_params = json!({ "thread_id": thread_id, "limit": MAX_MESSAGES_PER_THREAD });
-    let mut init_resp = match world.web_rpc(
-        host,
-        session_token,
-        "chat.messages.list",
-        list_params.clone(),
-    ) {
-        Ok(v) => v,
-        Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    let mut initial_msgs: Vec<ChatMessage> = serde_json::from_value(init_resp["messages"].clone())?;
-    assert_wire_chat_messages_no_dups(
-        &initial_msgs,
-        &format!("web_cache_init {host}/{thread_id} tag={tag}"),
-    )?;
-
-    if initial_msgs.is_empty() {
-        match world.web_rpc(
-            host,
-            session_token,
-            "chat.send",
-            json!({
-                "thread_id": thread_id,
-                "client_request_key": format!("chaos-cache-seed-{tag}"),
-                "text": format!("Chaos cache seed {tag}"),
-                "trigger_turn": false,
-            }),
-        ) {
-            Ok(_) => {}
-            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-            Err(err) => return Err(err),
+impl WebProbeSession {
+    fn pair(world: &mut SimWorld, host: String, label: &str) -> Result<Option<Self>> {
+        match world.web_pair_via_desktop(&host, label) {
+            Ok((session_id, session_token)) => Ok(Some(Self {
+                host,
+                session_id,
+                session_token,
+            })),
+            Err(err) if is_transient_chaos_err(&err) => Ok(None),
+            Err(err) => Err(err),
         }
-        init_resp = match world.web_rpc(
-            host,
-            session_token,
-            "chat.messages.list",
-            list_params.clone(),
-        ) {
-            Ok(v) => v,
-            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-            Err(err) => return Err(err),
+    }
+
+    fn host(&self) -> &str {
+        &self.host
+    }
+
+    fn rpc(&self, world: &mut SimWorld, method: &str, params: Value) -> Result<Value> {
+        world.web_rpc(&self.host, &self.session_token, method, params)
+    }
+
+    fn rpc_optional(
+        &self,
+        world: &mut SimWorld,
+        method: &str,
+        params: Value,
+    ) -> Result<Option<Value>> {
+        match self.rpc(world, method, params) {
+            Ok(v) => Ok(Some(v)),
+            Err(err) if is_transient_chaos_err(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    fn revoke(self, world: &mut SimWorld) {
+        let _ = client_rpc_for_host(
+            world,
+            &self.host,
+            "web.session.revoke",
+            json!({ "id": self.session_id }),
+        );
+    }
+
+    fn run_chat_cache_sync_and_outbox(
+        &self,
+        world: &mut SimWorld,
+        thread_pick: usize,
+        delta_count: u8,
+        offline_count: u8,
+        inject_remote_gap: bool,
+        tag: u32,
+    ) -> Result<()> {
+        let host = self.host.as_str();
+        let Some(srv) = world.server(host) else {
+            return Ok(());
         };
-        initial_msgs = serde_json::from_value(init_resp["messages"].clone())?;
+        let Ok(snap) = srv.snapshot() else {
+            return Ok(());
+        };
+        let active_threads: Vec<&str> = snap
+            .chat_threads
+            .iter()
+            .filter(|t| !t.archived)
+            .map(|t| t.id.as_str())
+            .collect();
+        let thread_id = if active_threads.is_empty() {
+            MAIN_THREAD_ID.to_owned()
+        } else {
+            active_threads[thread_pick % active_threads.len()].to_owned()
+        };
+
+        // Phase 1: Unified `WebSyncEngine` Zero-Duplicate-Bandwidth Incremental ReadCache Sync
+        // over real cross-host `turmoil` TCP HTTP (`POST /api/rpc`).
+        let list_params = json!({ "thread_id": thread_id, "limit": MAX_MESSAGES_PER_THREAD });
+        let Some(mut init_resp) =
+            self.rpc_optional(world, "chat.messages.list", list_params.clone())?
+        else {
+            return Ok(());
+        };
+        let mut initial_msgs: Vec<ChatMessage> =
+            serde_json::from_value(init_resp["messages"].clone())?;
         assert_wire_chat_messages_no_dups(
             &initial_msgs,
-            &format!("web_cache_seed_init {host}/{thread_id} tag={tag}"),
+            &format!("web_cache_init {host}/{thread_id} tag={tag}"),
         )?;
+
         if initial_msgs.is_empty() {
-            return Ok(());
-        }
-    }
-
-    if initial_msgs
-        .iter()
-        .any(|m| m.status == ChatMessageStatus::Streaming)
-    {
-        return Ok(());
-    }
-
-    let mut engine = WebSyncEngine::new();
-    engine.reset_for_session(Some(session_id.to_owned()));
-    engine.update_server_snapshot(snap);
-    ensure!(
-        engine.record_online_read(
-            "chat.messages.list",
-            &list_params,
-            &init_resp,
-            world.now_ms()
-        ),
-        "CHAOS WEB SYNC: record_online_read failed for initial full page on {host}/{thread_id}"
-    );
-    let persisted_blob = engine
-        .export_cache_json()
-        .expect("WebSyncEngine ReadCache must export JSON after caching thread");
-    let mut engine = WebSyncEngine::new();
-    engine.reset_for_session(Some(session_id.to_owned()));
-    ensure!(
-        engine.import_cache_json(&persisted_blob),
-        "CHAOS WEB SYNC: import_cache_json failed on {host}/{thread_id}"
-    );
-    let reloaded_val = engine
-        .cached_read("chat.messages.list", &list_params, world.now_ms())
-        .expect("reloaded WebSyncEngine ReadCache missed cached thread");
-    let reloaded_msgs: Vec<ChatMessage> = serde_json::from_value(reloaded_val["messages"].clone())?;
-    ensure!(
-        reloaded_msgs == initial_msgs,
-        "CHAOS WEB SYNC: reloaded ReadCache diverged from initial full page on {host}/{thread_id}"
-    );
-
-    let cached_max_seq_0 = reloaded_msgs.last().map(|m| m.sequence).unwrap_or(0);
-    let pre_sync_ids: BTreeSet<String> = reloaded_msgs.into_iter().map(|m| m.id).collect();
-
-    // Append `k` (1..=3) new messages over real cross-host `turmoil` TCP HTTP.
-    let k = delta_count.clamp(1, 3);
-    for i in 0..k {
-        match world.web_rpc(
-            host,
-            session_token,
-            "chat.send",
-            json!({
-                "thread_id": thread_id,
-                "client_request_key": format!("chaos-cache-inc-{tag}-{i}"),
-                "text": format!("Chaos incremental msg {tag}-{i}"),
-                "trigger_turn": false,
-            }),
-        ) {
-            Ok(_) => {}
-            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-            Err(err) => return Err(err),
-        }
-    }
-
-    let Some(srv) = world.server(host) else {
-        return Ok(());
-    };
-    let Ok(snap1) = srv.snapshot() else {
-        return Ok(());
-    };
-    let Some(server_last_seq_1) = snap1
-        .chat_threads
-        .iter()
-        .find(|t| t.id == thread_id)
-        .map(|t| t.last_sequence)
-    else {
-        return Ok(());
-    };
-    ensure!(
-        server_last_seq_1 >= cached_max_seq_0.saturating_add(u64::from(k)),
-        "CHAOS WEB SYNC: server_last_seq did not advance by at least {k} on {host}/{thread_id}"
-    );
-
-    let seq_delta = server_last_seq_1.saturating_sub(cached_max_seq_0);
-    if seq_delta <= MAX_MESSAGES_PER_THREAD as u64 {
-        let inc_params = json!({
-            "thread_id": thread_id,
-            "after_sequence": cached_max_seq_0,
-            "limit": MAX_MESSAGES_PER_THREAD,
-        });
-        let inc_resp = match world.web_rpc(
-            host,
-            session_token,
-            "chat.messages.list",
-            inc_params.clone(),
-        ) {
-            Ok(v) => v,
-            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-            Err(err) => return Err(err),
-        };
-        let fetched: Vec<ChatMessage> = serde_json::from_value(inc_resp["messages"].clone())?;
-        assert_wire_chat_messages_no_dups(
-            &fetched,
-            &format!("web_cache_inc {host}/{thread_id} tag={tag}"),
-        )?;
-
-        // Zero-Duplicate-Bandwidth Assertions: 0 already-cached messages re-transmitted.
-        ensure!(
-            fetched.len() == seq_delta as usize && fetched.len() >= k as usize,
-            "CHAOS WEB SYNC: incremental fetch returned {} msgs, expected exact delta {seq_delta} on {host}/{thread_id}",
-            fetched.len()
-        );
-        for (idx, msg) in fetched.iter().enumerate() {
-            let expected_seq = cached_max_seq_0 + 1 + idx as u64;
-            ensure!(
-                msg.sequence > cached_max_seq_0 && msg.sequence == expected_seq,
-                "CHAOS WEB SYNC: incremental page out-of-order at idx={idx}: expected seq {expected_seq}, got {}",
-                msg.sequence
-            );
-            ensure!(
-                !pre_sync_ids.contains(&msg.id),
-                "CHAOS WEB SYNC: zero-duplicate-bandwidth violation! already-cached msg '{}' was re-transmitted",
-                msg.id
-            );
-        }
-
-        ensure!(
-            engine.record_online_read("chat.messages.list", &inc_params, &inc_resp, world.now_ms()),
-            "CHAOS WEB SYNC: record_online_read failed for incremental tail page"
-        );
-
-        let web_auth_resp_1 = match world.web_rpc(
-            host,
-            session_token,
-            "chat.messages.list",
-            list_params.clone(),
-        ) {
-            Ok(v) => v,
-            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-            Err(err) => return Err(err),
-        };
-        let web_tail_1: Vec<ChatMessage> =
-            serde_json::from_value(web_auth_resp_1["messages"].clone())?;
-        assert_wire_chat_messages_no_dups(
-            &web_tail_1,
-            &format!("web_cache_auth1 {host}/{thread_id} tag={tag}"),
-        )?;
-        // [B-ORACLE] Read authoritative Server DB tail directly to verify ReadCache content completeness.
-        let Some(srv_db_1) = world.server(host) else {
-            return Ok(());
-        };
-        let Ok(db_resp_1) = srv_db_1.call("chat.messages.list", list_params.clone()) else {
-            return Ok(());
-        };
-        let db_tail_1: Vec<ChatMessage> = serde_json::from_value(db_resp_1["messages"].clone())?;
-        let cached_after_inc = engine
-            .cached_read("chat.messages.list", &list_params, world.now_ms())
-            .expect("WebSyncEngine ReadCache missing after incremental merge");
-        let cached_tail_1: Vec<ChatMessage> =
-            serde_json::from_value(cached_after_inc["messages"].clone())?;
-        // Only assert exact parity if no concurrent background ACP message landed between the two reads.
-        if db_tail_1.last().map(|m| m.sequence) == cached_tail_1.last().map(|m| m.sequence) {
-            oracle_bots::assert_chat_messages_content_complete(
-                &db_tail_1,
-                &cached_tail_1,
-                &format!("chaos web inc cache vs DB {host}/{thread_id} tag={tag}"),
-            )?;
-        }
-        world.hit("chaos.web.chat_cache_zero_dup_sync");
-    }
-
-    // Phase 2: Offline Multi-Send + Reload + Contiguous & Gap-Recovery Outbox Flush via REAL
-    // `WebSyncEngine` over real cross-host `turmoil` TCP HTTP (`POST /api/rpc`).
-    // Exercise both transition orders (`[gap, contiguous]` vs `[contiguous, gap]`) on the same
-    // persisted `WebSyncEngine` and thread so sequential reload + flush composition is verified.
-    let m = offline_count.clamp(2, 3);
-    for (phase_idx, with_remote_gap) in [inject_remote_gap, !inject_remote_gap]
-        .into_iter()
-        .enumerate()
-    {
-        let pre_offline_max_seq = engine
-            .cached_read("chat.messages.list", &list_params, world.now_ms())
-            .and_then(|v| serde_json::from_value::<Vec<ChatMessage>>(v["messages"].clone()).ok())
-            .and_then(|msgs| msgs.last().map(|m| m.sequence))
-            .unwrap_or(0);
-        let offline_now = world.now_ms();
-        let key_prefix = format!("chaos-offline-fifo-{tag}-p{phase_idx}-");
-        let mut offline_keys = Vec::with_capacity(m as usize);
-        for i in 0..m {
-            let key = format!("{key_prefix}{i}");
-            let _ = engine
-                .try_enqueue_offline(
+            if self
+                .rpc_optional(
+                    world,
                     "chat.send",
-                    &json!({
+                    json!({
                         "thread_id": thread_id,
-                        "client_request_key": key,
-                        "text": format!("Chaos offline multi msg {tag}-p{phase_idx}-{i}"),
+                        "client_request_key": format!("chaos-cache-seed-{tag}"),
+                        "text": format!("Chaos cache seed {tag}"),
                         "trigger_turn": false,
                     }),
-                    offline_now + u64::from(i),
-                )
-                .expect("chat.send must queue offline")?;
-            offline_keys.push(key);
-        }
-        // Simulate a transient offline send failure on head item before browser reload.
-        let head = engine
-            .next_ready_replay(offline_now)
-            .expect("head offline item must be ready");
-        let _ = engine.record_replay_err(&head.mutation_id, "offline", true, offline_now);
-        ensure!(
-            engine.sync_items().len() == m as usize,
-            "CHAOS WEB SYNC: sync_items() count mismatch before reload"
-        );
-
-        // Persist & reload both outbox and ReadCache (browser reload while offline).
-        let outbox_blob = engine
-            .export_outbox_json()
-            .expect("WebSyncEngine outbox JSON missing");
-        let cache_blob = engine
-            .export_cache_json()
-            .expect("WebSyncEngine ReadCache JSON missing");
-        engine = WebSyncEngine::new();
-        engine.reset_for_session(Some(session_id.to_owned()));
-        ensure!(engine.import_outbox_json(&outbox_blob));
-        ensure!(engine.import_cache_json(&cache_blob));
-        ensure!(
-            engine.pending_count() == m as usize,
-            "CHAOS WEB SYNC: reloaded outbox lost items (expected {m}, got {})",
-            engine.pending_count()
-        );
-
-        if with_remote_gap {
-            match world.web_rpc(
-                host,
-                session_token,
-                "chat.send",
-                json!({
-                    "thread_id": thread_id,
-                    "client_request_key": format!("chaos-offline-remote-gap-{tag}-p{phase_idx}"),
-                    "text": format!("Chaos remote offline gap msg {tag}-p{phase_idx}"),
-                    "trigger_turn": false,
-                }),
-            ) {
-                Ok(_) => {}
-                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-                Err(err) => return Err(err),
+                )?
+                .is_none()
+            {
+                return Ok(());
+            }
+            let Some(seeded_resp) =
+                self.rpc_optional(world, "chat.messages.list", list_params.clone())?
+            else {
+                return Ok(());
+            };
+            init_resp = seeded_resp;
+            initial_msgs = serde_json::from_value(init_resp["messages"].clone())?;
+            assert_wire_chat_messages_no_dups(
+                &initial_msgs,
+                &format!("web_cache_seed_init {host}/{thread_id} tag={tag}"),
+            )?;
+            if initial_msgs.is_empty() {
+                return Ok(());
             }
         }
 
-        let rec_now = world.now_ms().saturating_add(100);
-        engine.on_reconnect(rec_now);
-        let mut flushed_count = 0usize;
-        while let Some(replay) = engine.next_ready_replay(rec_now) {
-            let send_resp =
-                match world.web_rpc(host, session_token, replay.method, replay.params.clone()) {
-                    Ok(v) => v,
-                    Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-                    Err(err) => return Err(err),
-                };
-            let outcome = engine.record_replay_ok(&replay.mutation_id, &send_resp, rec_now);
-            ensure!(
-                matches!(outcome, ReplayOutcome::Applied { .. }),
-                "CHAOS WEB SYNC: record_replay_ok unexpected outcome {outcome:?}"
-            );
-            flushed_count += 1;
+        if initial_msgs
+            .iter()
+            .any(|m| m.status == ChatMessageStatus::Streaming)
+        {
+            return Ok(());
         }
+
+        let mut engine = WebSyncEngine::new();
+        engine.reset_for_session(Some(self.session_id.clone()));
+        engine.update_server_snapshot(snap);
         ensure!(
-            engine.pending_count() == 0 && flushed_count == m as usize,
-            "CHAOS WEB SYNC: outbox did not flush all {m} items cleanly (flushed={flushed_count}, remaining={})",
-            engine.pending_count()
+            engine.record_online_read(
+                "chat.messages.list",
+                &list_params,
+                &init_resp,
+                world.now_ms()
+            ),
+            "CHAOS WEB SYNC: record_online_read failed for initial full page on {host}/{thread_id}"
+        );
+        let persisted_blob = engine
+            .export_cache_json()
+            .expect("WebSyncEngine ReadCache must export JSON after caching thread");
+        let mut engine = WebSyncEngine::new();
+        engine.reset_for_session(Some(self.session_id.clone()));
+        ensure!(
+            engine.import_cache_json(&persisted_blob),
+            "CHAOS WEB SYNC: import_cache_json failed on {host}/{thread_id}"
+        );
+        let reloaded_val = engine
+            .cached_read("chat.messages.list", &list_params, world.now_ms())
+            .expect("reloaded WebSyncEngine ReadCache missed cached thread");
+        let reloaded_msgs: Vec<ChatMessage> =
+            serde_json::from_value(reloaded_val["messages"].clone())?;
+        ensure!(
+            reloaded_msgs == initial_msgs,
+            "CHAOS WEB SYNC: reloaded ReadCache diverged from initial full page on {host}/{thread_id}"
         );
 
-        if with_remote_gap {
-            let gap_params = json!({
+        let cached_max_seq_0 = reloaded_msgs.last().map(|m| m.sequence).unwrap_or(0);
+        let pre_sync_ids: BTreeSet<String> = reloaded_msgs.into_iter().map(|m| m.id).collect();
+
+        // Append `k` (1..=3) new messages over real cross-host `turmoil` TCP HTTP.
+        let k = delta_count.clamp(1, 3);
+        for i in 0..k {
+            if self
+                .rpc_optional(
+                    world,
+                    "chat.send",
+                    json!({
+                        "thread_id": thread_id,
+                        "client_request_key": format!("chaos-cache-inc-{tag}-{i}"),
+                        "text": format!("Chaos incremental msg {tag}-{i}"),
+                        "trigger_turn": false,
+                    }),
+                )?
+                .is_none()
+            {
+                return Ok(());
+            }
+        }
+
+        let Some(srv) = world.server(host) else {
+            return Ok(());
+        };
+        let Ok(snap1) = srv.snapshot() else {
+            return Ok(());
+        };
+        let Some(server_last_seq_1) = snap1
+            .chat_threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .map(|t| t.last_sequence)
+        else {
+            return Ok(());
+        };
+        ensure!(
+            server_last_seq_1 >= cached_max_seq_0.saturating_add(u64::from(k)),
+            "CHAOS WEB SYNC: server_last_seq did not advance by at least {k} on {host}/{thread_id}"
+        );
+
+        let seq_delta = server_last_seq_1.saturating_sub(cached_max_seq_0);
+        if seq_delta <= MAX_MESSAGES_PER_THREAD as u64 {
+            let inc_params = json!({
                 "thread_id": thread_id,
-                "after_sequence": pre_offline_max_seq,
+                "after_sequence": cached_max_seq_0,
                 "limit": MAX_MESSAGES_PER_THREAD,
             });
-            let gap_resp = match world.web_rpc(
-                host,
-                session_token,
-                "chat.messages.list",
-                gap_params.clone(),
-            ) {
-                Ok(v) => v,
-                Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-                Err(err) => return Err(err),
+            let Some(inc_resp) =
+                self.rpc_optional(world, "chat.messages.list", inc_params.clone())?
+            else {
+                return Ok(());
             };
-            let gap_fetched: Vec<ChatMessage> =
-                serde_json::from_value(gap_resp["messages"].clone())?;
+            let fetched: Vec<ChatMessage> = serde_json::from_value(inc_resp["messages"].clone())?;
             assert_wire_chat_messages_no_dups(
-                &gap_fetched,
-                &format!("web_cache_gap {host}/{thread_id} tag={tag} p{phase_idx}"),
+                &fetched,
+                &format!("web_cache_inc {host}/{thread_id} tag={tag}"),
             )?;
-            let expected_gap_len = 1usize + m as usize;
+
+            // Zero-Duplicate-Bandwidth Assertions: 0 already-cached messages re-transmitted.
             ensure!(
-                gap_fetched.len() >= expected_gap_len,
-                "CHAOS WEB SYNC: gap incremental fetch expected at least {expected_gap_len} msgs (1 remote + {m} outbox), got {}",
-                gap_fetched.len()
+                fetched.len() == seq_delta as usize && fetched.len() >= k as usize,
+                "CHAOS WEB SYNC: incremental fetch returned {} msgs, expected exact delta {seq_delta} on {host}/{thread_id}",
+                fetched.len()
             );
+            for (idx, msg) in fetched.iter().enumerate() {
+                let expected_seq = cached_max_seq_0 + 1 + idx as u64;
+                ensure!(
+                    msg.sequence > cached_max_seq_0 && msg.sequence == expected_seq,
+                    "CHAOS WEB SYNC: incremental page out-of-order at idx={idx}: expected seq {expected_seq}, got {}",
+                    msg.sequence
+                );
+                ensure!(
+                    !pre_sync_ids.contains(&msg.id),
+                    "CHAOS WEB SYNC: zero-duplicate-bandwidth violation! already-cached msg '{}' was re-transmitted",
+                    msg.id
+                );
+            }
+
             ensure!(
                 engine.record_online_read(
                     "chat.messages.list",
-                    &gap_params,
-                    &gap_resp,
+                    &inc_params,
+                    &inc_resp,
                     world.now_ms()
                 ),
-                "CHAOS WEB SYNC: record_online_read failed for gap recovery"
+                "CHAOS WEB SYNC: record_online_read failed for incremental tail page"
             );
-        }
 
-        let web_auth_resp_2 = match world.web_rpc(
-            host,
-            session_token,
-            "chat.messages.list",
-            list_params.clone(),
-        ) {
-            Ok(v) => v,
-            Err(err) if is_transient_chaos_err(&err) => return Ok(()),
-            Err(err) => return Err(err),
-        };
-        let web_tail_2: Vec<ChatMessage> =
-            serde_json::from_value(web_auth_resp_2["messages"].clone())?;
-        assert_wire_chat_messages_no_dups(
-            &web_tail_2,
-            &format!("web_cache_auth2 {host}/{thread_id} tag={tag} p{phase_idx}"),
-        )?;
-        // [B-ORACLE] Read authoritative Server DB tail directly to verify ReadCache content completeness.
-        let Some(srv_db_2) = world.server(host) else {
-            return Ok(());
-        };
-        let Ok(db_resp_2) = srv_db_2.call("chat.messages.list", list_params.clone()) else {
-            return Ok(());
-        };
-        let db_tail_2: Vec<ChatMessage> = serde_json::from_value(db_resp_2["messages"].clone())?;
-        let cached_final = engine
-            .cached_read("chat.messages.list", &list_params, world.now_ms())
-            .expect("WebSyncEngine ReadCache missing final cached thread");
-        let cached_tail_2: Vec<ChatMessage> =
-            serde_json::from_value(cached_final["messages"].clone())?;
-        if db_tail_2.last().map(|m| m.sequence) == cached_tail_2.last().map(|m| m.sequence) {
-            oracle_bots::assert_chat_messages_content_complete(
-                &db_tail_2,
-                &cached_tail_2,
-                &format!("chaos web final cache vs DB {host}/{thread_id} tag={tag} p{phase_idx}"),
+            let Some(web_auth_resp_1) =
+                self.rpc_optional(world, "chat.messages.list", list_params.clone())?
+            else {
+                return Ok(());
+            };
+            let web_tail_1: Vec<ChatMessage> =
+                serde_json::from_value(web_auth_resp_1["messages"].clone())?;
+            assert_wire_chat_messages_no_dups(
+                &web_tail_1,
+                &format!("web_cache_auth1 {host}/{thread_id} tag={tag}"),
             )?;
+            // [B-ORACLE] Read authoritative Server DB tail directly to verify ReadCache content completeness.
+            let Some(srv_db_1) = world.server(host) else {
+                return Ok(());
+            };
+            let Ok(db_resp_1) = srv_db_1.call("chat.messages.list", list_params.clone()) else {
+                return Ok(());
+            };
+            let db_tail_1: Vec<ChatMessage> =
+                serde_json::from_value(db_resp_1["messages"].clone())?;
+            let cached_after_inc = engine
+                .cached_read("chat.messages.list", &list_params, world.now_ms())
+                .expect("WebSyncEngine ReadCache missing after incremental merge");
+            let cached_tail_1: Vec<ChatMessage> =
+                serde_json::from_value(cached_after_inc["messages"].clone())?;
+            // Only assert exact parity if no concurrent background ACP message landed between the two reads.
+            if db_tail_1.last().map(|m| m.sequence) == cached_tail_1.last().map(|m| m.sequence) {
+                oracle_bots::assert_chat_messages_content_complete(
+                    &db_tail_1,
+                    &cached_tail_1,
+                    &format!("chaos web inc cache vs DB {host}/{thread_id} tag={tag}"),
+                )?;
+            }
+            world.hit("chaos.web.chat_cache_zero_dup_sync");
         }
-        let flushed_keys: Vec<&str> = db_tail_2
-            .iter()
-            .filter_map(|m| m.client_request_key.as_deref())
-            .filter(|k| k.starts_with(&key_prefix))
-            .collect();
-        ensure!(
-            flushed_keys == offline_keys.iter().map(String::as_str).collect::<Vec<_>>(),
-            "CHAOS WEB SYNC: FIFO order/uniqueness mismatch on {host}/{thread_id}: expected {offline_keys:?}, got {flushed_keys:?}"
-        );
 
-        world.hit("chaos.web.offline_outbox_fifo_parity");
-        if with_remote_gap {
-            world.hit("chaos.web.offline_outbox_gap_recovery");
-        } else {
-            world.hit("chaos.web.offline_outbox_contiguous_flush");
+        // Phase 2: Offline Multi-Send + Reload + Contiguous & Gap-Recovery Outbox Flush via REAL
+        // `WebSyncEngine` over real cross-host `turmoil` TCP HTTP (`POST /api/rpc`).
+        // Exercise both transition orders (`[gap, contiguous]` vs `[contiguous, gap]`) on the same
+        // persisted `WebSyncEngine` and thread so sequential reload + flush composition is verified.
+        let m = offline_count.clamp(2, 3);
+        for (phase_idx, with_remote_gap) in [inject_remote_gap, !inject_remote_gap]
+            .into_iter()
+            .enumerate()
+        {
+            let pre_offline_max_seq = engine
+                .cached_read("chat.messages.list", &list_params, world.now_ms())
+                .and_then(|v| {
+                    serde_json::from_value::<Vec<ChatMessage>>(v["messages"].clone()).ok()
+                })
+                .and_then(|msgs| msgs.last().map(|m| m.sequence))
+                .unwrap_or(0);
+            let offline_now = world.now_ms();
+            let key_prefix = format!("chaos-offline-fifo-{tag}-p{phase_idx}-");
+            let mut offline_keys = Vec::with_capacity(m as usize);
+            for i in 0..m {
+                let key = format!("{key_prefix}{i}");
+                let _ = engine
+                    .try_enqueue_offline(
+                        "chat.send",
+                        &json!({
+                            "thread_id": thread_id,
+                            "client_request_key": key,
+                            "text": format!("Chaos offline multi msg {tag}-p{phase_idx}-{i}"),
+                            "trigger_turn": false,
+                        }),
+                        offline_now + u64::from(i),
+                    )
+                    .expect("chat.send must queue offline")?;
+                offline_keys.push(key);
+            }
+            // Simulate a transient offline send failure on head item before browser reload.
+            let head = engine
+                .next_ready_replay(offline_now)
+                .expect("head offline item must be ready");
+            let _ = engine.record_replay_err(&head.mutation_id, "offline", true, offline_now);
+            ensure!(
+                engine.sync_items().len() == m as usize,
+                "CHAOS WEB SYNC: sync_items() count mismatch before reload"
+            );
+
+            // Persist & reload both outbox and ReadCache (browser reload while offline).
+            let outbox_blob = engine
+                .export_outbox_json()
+                .expect("WebSyncEngine outbox JSON missing");
+            let cache_blob = engine
+                .export_cache_json()
+                .expect("WebSyncEngine ReadCache JSON missing");
+            engine = WebSyncEngine::new();
+            engine.reset_for_session(Some(self.session_id.clone()));
+            ensure!(engine.import_outbox_json(&outbox_blob));
+            ensure!(engine.import_cache_json(&cache_blob));
+            ensure!(
+                engine.pending_count() == m as usize,
+                "CHAOS WEB SYNC: reloaded outbox lost items (expected {m}, got {})",
+                engine.pending_count()
+            );
+
+            if with_remote_gap
+                && self
+                    .rpc_optional(
+                        world,
+                        "chat.send",
+                        json!({
+                            "thread_id": thread_id,
+                            "client_request_key": format!("chaos-offline-remote-gap-{tag}-p{phase_idx}"),
+                            "text": format!("Chaos remote offline gap msg {tag}-p{phase_idx}"),
+                            "trigger_turn": false,
+                        }),
+                    )?
+                    .is_none()
+            {
+                return Ok(());
+            }
+
+            let rec_now = world.now_ms().saturating_add(100);
+            engine.on_reconnect(rec_now);
+            let mut flushed_count = 0usize;
+            while let Some(replay) = engine.next_ready_replay(rec_now) {
+                let Some(send_resp) =
+                    self.rpc_optional(world, replay.method, replay.params.clone())?
+                else {
+                    return Ok(());
+                };
+                let outcome = engine.record_replay_ok(&replay.mutation_id, &send_resp, rec_now);
+                ensure!(
+                    matches!(outcome, ReplayOutcome::Applied { .. }),
+                    "CHAOS WEB SYNC: record_replay_ok unexpected outcome {outcome:?}"
+                );
+                flushed_count += 1;
+            }
+            ensure!(
+                engine.pending_count() == 0 && flushed_count == m as usize,
+                "CHAOS WEB SYNC: outbox did not flush all {m} items cleanly (flushed={flushed_count}, remaining={})",
+                engine.pending_count()
+            );
+
+            if with_remote_gap {
+                let gap_params = json!({
+                    "thread_id": thread_id,
+                    "after_sequence": pre_offline_max_seq,
+                    "limit": MAX_MESSAGES_PER_THREAD,
+                });
+                let Some(gap_resp) =
+                    self.rpc_optional(world, "chat.messages.list", gap_params.clone())?
+                else {
+                    return Ok(());
+                };
+                let gap_fetched: Vec<ChatMessage> =
+                    serde_json::from_value(gap_resp["messages"].clone())?;
+                assert_wire_chat_messages_no_dups(
+                    &gap_fetched,
+                    &format!("web_cache_gap {host}/{thread_id} tag={tag} p{phase_idx}"),
+                )?;
+                let expected_gap_len = 1usize + m as usize;
+                ensure!(
+                    gap_fetched.len() >= expected_gap_len,
+                    "CHAOS WEB SYNC: gap incremental fetch expected at least {expected_gap_len} msgs (1 remote + {m} outbox), got {}",
+                    gap_fetched.len()
+                );
+                ensure!(
+                    engine.record_online_read(
+                        "chat.messages.list",
+                        &gap_params,
+                        &gap_resp,
+                        world.now_ms()
+                    ),
+                    "CHAOS WEB SYNC: record_online_read failed for gap recovery"
+                );
+            }
+
+            let Some(web_auth_resp_2) =
+                self.rpc_optional(world, "chat.messages.list", list_params.clone())?
+            else {
+                return Ok(());
+            };
+            let web_tail_2: Vec<ChatMessage> =
+                serde_json::from_value(web_auth_resp_2["messages"].clone())?;
+            assert_wire_chat_messages_no_dups(
+                &web_tail_2,
+                &format!("web_cache_auth2 {host}/{thread_id} tag={tag} p{phase_idx}"),
+            )?;
+            // [B-ORACLE] Read authoritative Server DB tail directly to verify ReadCache content completeness.
+            let Some(srv_db_2) = world.server(host) else {
+                return Ok(());
+            };
+            let Ok(db_resp_2) = srv_db_2.call("chat.messages.list", list_params.clone()) else {
+                return Ok(());
+            };
+            let db_tail_2: Vec<ChatMessage> =
+                serde_json::from_value(db_resp_2["messages"].clone())?;
+            let cached_final = engine
+                .cached_read("chat.messages.list", &list_params, world.now_ms())
+                .expect("WebSyncEngine ReadCache missing final cached thread");
+            let cached_tail_2: Vec<ChatMessage> =
+                serde_json::from_value(cached_final["messages"].clone())?;
+            if db_tail_2.last().map(|m| m.sequence) == cached_tail_2.last().map(|m| m.sequence) {
+                oracle_bots::assert_chat_messages_content_complete(
+                    &db_tail_2,
+                    &cached_tail_2,
+                    &format!(
+                        "chaos web final cache vs DB {host}/{thread_id} tag={tag} p{phase_idx}"
+                    ),
+                )?;
+            }
+            let flushed_keys: Vec<&str> = db_tail_2
+                .iter()
+                .filter_map(|m| m.client_request_key.as_deref())
+                .filter(|k| k.starts_with(&key_prefix))
+                .collect();
+            ensure!(
+                flushed_keys == offline_keys.iter().map(String::as_str).collect::<Vec<_>>(),
+                "CHAOS WEB SYNC: FIFO order/uniqueness mismatch on {host}/{thread_id}: expected {offline_keys:?}, got {flushed_keys:?}"
+            );
+
+            world.hit("chaos.web.offline_outbox_fifo_parity");
+            if with_remote_gap {
+                world.hit("chaos.web.offline_outbox_gap_recovery");
+            } else {
+                world.hit("chaos.web.offline_outbox_contiguous_flush");
+            }
         }
+        Ok(())
     }
-    Ok(())
 }

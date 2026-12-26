@@ -45,7 +45,7 @@ const ACT_CONTROL: &str = "__multihost_ui_control";
 /// Thin `UiBackend` wrapper around real `ClientBackend(world.client())` that keeps
 /// `poll_remotes_once()` non-blocking (avoiding `block_on` inside single-threaded `turmoil`)
 /// while recording `reconnect_host` invocations for strict UI assertion.
-pub(crate) struct SimUiBackend {
+pub(super) struct SimUiBackend {
     inner: ClientBackend,
     local_dispatcher: Option<SimClientLocalDispatcher>,
     reconnect_calls: Arc<Mutex<Vec<Option<String>>>>,
@@ -99,11 +99,11 @@ impl SimUiBackend {
         }
     }
 
-    pub(crate) fn take_reconnect_calls(&self) -> Vec<Option<String>> {
+    pub(super) fn take_reconnect_calls(&self) -> Vec<Option<String>> {
         self.reconnect_calls.lock().unwrap().drain(..).collect()
     }
 
-    pub(crate) fn blocking_epoch(&self) -> u64 {
+    pub(super) fn blocking_epoch(&self) -> u64 {
         *self.blocking_done.0.lock().unwrap()
     }
 
@@ -113,7 +113,7 @@ impl SimUiBackend {
         self.blocking_done.1.notify_all();
     }
 
-    pub(crate) fn wait_blocking_tick(&self, seen: &mut u64, wait: Duration) {
+    pub(super) fn wait_blocking_tick(&self, seen: &mut u64, wait: Duration) {
         let guard = self.blocking_done.0.lock().unwrap();
         if *guard != *seen {
             *seen = *guard;
@@ -263,46 +263,50 @@ impl UiBackend for SimUiBackend {
     }
 }
 
-pub(crate) type MountedTree = SimMountedTree;
+pub(super) type MountedTree = SimMountedTree;
 
-pub(crate) struct RpcRequest {
-    pub(crate) method: &'static str,
-    pub(crate) params: Value,
-    pub(crate) project: String,
+/// Queued UI-dispatched JSON-RPC request awaiting [`DesktopSimSession::flush_queued_rpcs_to_world`]
+/// or [`MobileSimSession::flush_queued_rpcs_to_world`].
+pub(super) struct RpcRequest {
+    pub(super) method: &'static str,
+    pub(super) params: Value,
+    pub(super) project: String,
     response: oneshot::Sender<Result<Value>>,
 }
 
-pub(crate) struct InFlightRpc {
-    pub(crate) method: &'static str,
+/// Dispatched async RPC currently executing inside `SimWorld`, paired with its virtual start timestamp
+/// and completion channel back into the mounted UI runtime.
+pub(super) struct InFlightRpc {
+    pub(super) method: &'static str,
     started_at_ms: u64,
     handle: ClientCallHandle,
     response: oneshot::Sender<Result<Value>>,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct RecordedRpc {
-    pub(crate) method: &'static str,
-    pub(crate) params: Value,
+pub(super) struct RecordedRpc {
+    pub(super) method: &'static str,
+    pub(super) params: Value,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct CompletedRpc {
-    pub(crate) method: &'static str,
-    pub(crate) elapsed_ms: u64,
+pub(super) struct CompletedRpc {
+    pub(super) method: &'static str,
+    pub(super) elapsed_ms: u64,
 }
 
 type DesktopAction = Box<dyn FnOnce(Ui) + Send>;
 
 #[derive(Default)]
-pub(crate) struct DesktopDriverState {
-    pub(crate) backend: Option<Arc<SimUiBackend>>,
+pub(super) struct DesktopDriverState {
+    pub(super) backend: Option<Arc<SimUiBackend>>,
     next: Option<DesktopAction>,
-    pub(crate) requests: VecDeque<RpcRequest>,
+    pub(super) requests: VecDeque<RpcRequest>,
     backend_rx: Option<mpsc::UnboundedReceiver<BackendEvent>>,
     world_now_ms: Arc<AtomicU64>,
 }
 
-pub(crate) type DesktopDriver = SimPropHandle<DesktopDriverState>;
+pub(super) type DesktopDriver = SimPropHandle<DesktopDriverState>;
 
 #[derive(Clone, PartialEq, Props)]
 struct DesktopAppProps {
@@ -397,22 +401,30 @@ fn DesktopSimApp(props: DesktopAppProps) -> impl IntoElement {
         .child(frame::screen(ui))
 }
 
-pub(crate) struct DesktopSimSession {
+/// Mounted headless Desktop UI (`canban_ui::frame::screen`) simulation session.
+///
+/// Invariants:
+/// - Uses an isolated per-`Ui` [`SimUiBackend`] (never populates the global `OnceLock` backend).
+/// - Virtual UI clock (`clock` + `driver.world_now_ms`) stays synchronized with `SimWorld::now_ms()`
+///   via [`Self::step_world`] / [`Self::sync_clock_to`].
+/// - Queued RPCs and backend events are pumped deterministically without wall-clock sleeps.
+pub(super) struct DesktopSimSession {
     core: Core<ApproxTextEngine>,
-    pub(crate) mounted: MountedTree,
+    pub(super) mounted: MountedTree,
     clock: Clock,
     runtime: tokio::runtime::Runtime,
-    pub(crate) driver: DesktopDriver,
-    pub(crate) in_flight: Vec<InFlightRpc>,
-    pub(crate) rpc_log: Vec<RecordedRpc>,
-    pub(crate) completed_rpcs: Vec<CompletedRpc>,
-    pub(crate) chat_deltas_delivered: usize,
-    pub(crate) stale_chat_list_override: Option<Value>,
-    pub(crate) drop_next_chat_send_ack: bool,
+    pub(super) driver: DesktopDriver,
+    pub(super) in_flight: Vec<InFlightRpc>,
+    pub(super) rpc_log: Vec<RecordedRpc>,
+    pub(super) completed_rpcs: Vec<CompletedRpc>,
+    pub(super) chat_deltas_delivered: usize,
+    pub(super) stale_chat_list_override: Option<Value>,
+    pub(super) drop_next_chat_send_ack: bool,
 }
 
 impl DesktopSimSession {
-    pub(crate) fn new(world: &SimWorld, seed: u64) -> Result<Self> {
+    /// Mounts a fresh headless Desktop UI rooted at `world.client_merged_snapshot()` at `world.now_ms()`.
+    pub(super) fn new(world: &SimWorld, seed: u64) -> Result<Self> {
         let now_ms = world.now_ms();
         let initial = world.client_merged_snapshot()?;
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
@@ -457,20 +469,20 @@ impl DesktopSimSession {
         })
     }
 
-    pub(crate) fn pump(&mut self) -> Result<()> {
+    pub(super) fn pump(&mut self) -> Result<()> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
         self.mounted.pump_settled(&mut self.core, &self.clock)
     }
 
-    pub(crate) fn pump_at_now(&mut self) -> Result<()> {
+    pub(super) fn pump_at_now(&mut self) -> Result<()> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
         self.mounted
             .pump_settled_at_now(&mut self.core, &self.clock)
     }
 
-    pub(crate) fn event(
+    pub(super) fn event(
         &mut self,
         node: NodeId,
         kind: EventKind,
@@ -485,7 +497,7 @@ impl DesktopSimSession {
         self.mounted.pump_settled(&mut self.core, &self.clock)
     }
 
-    pub(crate) fn event_at_now(
+    pub(super) fn event_at_now(
         &mut self,
         node: NodeId,
         kind: EventKind,
@@ -501,7 +513,7 @@ impl DesktopSimSession {
             .pump_settled_at_now(&mut self.core, &self.clock)
     }
 
-    pub(crate) fn press(&mut self, label: &str) -> Result<()> {
+    pub(super) fn press(&mut self, label: &str) -> Result<()> {
         let node = self
             .mounted
             .node(label)
@@ -509,7 +521,7 @@ impl DesktopSimSession {
         self.event(node, EventKind::Press, &EventPayload::None)
     }
 
-    pub(crate) fn press_prefix(&mut self, prefix: &str) -> Result<()> {
+    pub(super) fn press_prefix(&mut self, prefix: &str) -> Result<()> {
         let node = self
             .mounted
             .node_prefix(prefix)
@@ -517,7 +529,7 @@ impl DesktopSimSession {
         self.event(node, EventKind::Press, &EventPayload::None)
     }
 
-    pub(crate) fn press_enabled_button(&mut self, label: &str) -> Result<()> {
+    pub(super) fn press_enabled_button(&mut self, label: &str) -> Result<()> {
         let node = self
             .mounted
             .find_button(label)
@@ -529,12 +541,12 @@ impl DesktopSimSession {
         self.event(node, EventKind::Press, &EventPayload::None)
     }
 
-    pub(crate) fn act(&mut self, action: impl FnOnce(Ui) + Send + 'static) -> Result<()> {
+    pub(super) fn act(&mut self, action: impl FnOnce(Ui) + Send + 'static) -> Result<()> {
         self.driver.lock().next.replace(Box::new(action));
         self.press(ACT_CONTROL)
     }
 
-    pub(crate) fn act_at_now(&mut self, action: impl FnOnce(Ui) + Send + 'static) -> Result<()> {
+    pub(super) fn act_at_now(&mut self, action: impl FnOnce(Ui) + Send + 'static) -> Result<()> {
         self.driver.lock().next.replace(Box::new(action));
         let node = self
             .mounted
@@ -543,7 +555,7 @@ impl DesktopSimSession {
         self.event_at_now(node, EventKind::Press, &EventPayload::None)
     }
 
-    pub(crate) fn read<T: Send + 'static>(
+    pub(super) fn read<T: Send + 'static>(
         &mut self,
         read: impl FnOnce(Ui) -> T + Send + 'static,
     ) -> Result<T> {
@@ -559,7 +571,7 @@ impl DesktopSimSession {
             .context("Desktop UI observation missing")
     }
 
-    pub(crate) fn read_at_now<T: Send + 'static>(
+    pub(super) fn read_at_now<T: Send + 'static>(
         &mut self,
         read: impl FnOnce(Ui) -> T + Send + 'static,
     ) -> Result<T> {
@@ -575,7 +587,7 @@ impl DesktopSimSession {
             .context("Desktop UI observation missing")
     }
 
-    pub(crate) fn focus_composer(&mut self) -> Result<()> {
+    pub(super) fn focus_composer(&mut self) -> Result<()> {
         self.act(|ui| {
             ui.chats.composer_focus.update(|n| *n = n.wrapping_add(1));
         })?;
@@ -592,7 +604,7 @@ impl DesktopSimSession {
         self.pump()
     }
 
-    pub(crate) fn dispatch_key(&mut self, chord: &str) -> Result<()> {
+    pub(super) fn dispatch_key(&mut self, chord: &str) -> Result<()> {
         let stroke = nsh_core::keymap::Keystroke::parse_with(chord, true)
             .with_context(|| format!("invalid keystroke {chord:?}"))?;
         let nsh_core::keymap::KeyMatch::Fire(id) = self.mounted.keymap.find(stroke, true, false)
@@ -606,23 +618,23 @@ impl DesktopSimSession {
         )
     }
 
-    pub(crate) fn clear_rpc_log(&mut self) {
+    pub(super) fn clear_rpc_log(&mut self) {
         self.rpc_log.clear();
         self.completed_rpcs.clear();
     }
 
-    pub(crate) fn rpc_count(&self, method: &str) -> usize {
+    pub(super) fn rpc_count(&self, method: &str) -> usize {
         self.rpc_log.iter().filter(|r| r.method == method).count()
     }
 
-    pub(crate) fn completed_rpc_count(&self, method: &str) -> usize {
+    pub(super) fn completed_rpc_count(&self, method: &str) -> usize {
         self.completed_rpcs
             .iter()
             .filter(|r| r.method == method)
             .count()
     }
 
-    pub(crate) fn last_completed_rpc_elapsed(&self, method: &str) -> Option<u64> {
+    pub(super) fn last_completed_rpc_elapsed(&self, method: &str) -> Option<u64> {
         self.completed_rpcs
             .iter()
             .rev()
@@ -630,7 +642,7 @@ impl DesktopSimSession {
             .map(|r| r.elapsed_ms)
     }
 
-    pub(crate) fn queued_rpc_count(&self, method: &str) -> usize {
+    pub(super) fn queued_rpc_count(&self, method: &str) -> usize {
         self.driver
             .lock()
             .requests
@@ -639,7 +651,9 @@ impl DesktopSimSession {
             .count()
     }
 
-    pub(crate) fn flush_queued_rpcs_to_world(&mut self, world: &mut SimWorld) -> Result<usize> {
+    /// Drains UI-queued RPCs, applies `canban_ui::with_ui_projection`, and spawns them on `world`
+    /// (tracking each as in-flight unless satisfied by `stale_chat_list_override`).
+    pub(super) fn flush_queued_rpcs_to_world(&mut self, world: &mut SimWorld) -> Result<usize> {
         let queued: Vec<RpcRequest> = self.driver.lock().requests.drain(..).collect();
         let count = queued.len();
         let now_ms = world.now_ms();
@@ -672,7 +686,7 @@ impl DesktopSimSession {
         Ok(count)
     }
 
-    pub(crate) fn drop_backend_events(&mut self) -> usize {
+    pub(super) fn drop_backend_events(&mut self) -> usize {
         let mut dropped = 0;
         let mut guard = self.driver.lock();
         if let Some(rx) = guard.backend_rx.as_mut() {
@@ -683,7 +697,9 @@ impl DesktopSimSession {
         dropped
     }
 
-    pub(crate) fn drain_backend_events(&mut self, include_host_events: bool) -> Result<usize> {
+    /// Delivers queued `BackendEvent`s into `canban_ui::handle_backend_events`, deterministically
+    /// awaiting any triggered background refresh when `include_host_events` is true.
+    pub(super) fn drain_backend_events(&mut self, include_host_events: bool) -> Result<usize> {
         let mut drained = Vec::new();
         {
             let mut guard = self.driver.lock();
@@ -730,7 +746,7 @@ impl DesktopSimSession {
         Ok(count)
     }
 
-    pub(crate) fn wait_refresh_settled(&mut self) -> Result<()> {
+    pub(super) fn wait_refresh_settled(&mut self) -> Result<()> {
         let backend = self
             .driver
             .lock()
@@ -748,7 +764,7 @@ impl DesktopSimSession {
         bail!("Desktop UI refresh task did not settle deterministically within 5s")
     }
 
-    pub(crate) fn sync_clock_to(&self, target_ms: u64) {
+    pub(super) fn sync_clock_to(&self, target_ms: u64) {
         self.driver
             .lock()
             .world_now_ms
@@ -760,7 +776,9 @@ impl DesktopSimSession {
         }
     }
 
-    pub(crate) fn step_world(
+    /// Advances one deterministic UI+network tick: flushes queued RPCs, steps `world`, syncs the
+    /// virtual clock, delivers completed RPC replies, pumps layout/effects, and drains backend events.
+    pub(super) fn step_world(
         &mut self,
         world: &mut SimWorld,
         include_host_events: bool,
@@ -801,8 +819,10 @@ impl DesktopSimSession {
         Ok(())
     }
 
+    /// Repeatedly steps `world` and pumps the Desktop UI until `pred` returns `true` or `timeout_ms`
+    /// of virtual time elapses.
     #[track_caller]
-    pub(crate) fn pump_until<F>(
+    pub(super) fn pump_until<F>(
         &mut self,
         world: &mut SimWorld,
         timeout_ms: u64,
@@ -829,7 +849,7 @@ impl DesktopSimSession {
         }
     }
 
-    pub(crate) fn sync_world_snapshot(&mut self, world: &SimWorld) -> Result<()> {
+    pub(super) fn sync_world_snapshot(&mut self, world: &SimWorld) -> Result<()> {
         let snap = world.client_merged_snapshot()?;
         let hosts = world.client_host_summaries();
         let now_ms = world.now_ms();
@@ -847,15 +867,15 @@ impl DesktopSimSession {
 type MobileAction = Box<dyn FnOnce(Ui, MobileState) + Send>;
 
 #[derive(Default)]
-pub(crate) struct MobileDriverState {
-    pub(crate) backend: Option<Arc<SimUiBackend>>,
+pub(super) struct MobileDriverState {
+    pub(super) backend: Option<Arc<SimUiBackend>>,
     next: Option<MobileAction>,
-    pub(crate) requests: VecDeque<RpcRequest>,
+    pub(super) requests: VecDeque<RpcRequest>,
     backend_rx: Option<mpsc::UnboundedReceiver<BackendEvent>>,
     world_now_ms: Arc<AtomicU64>,
 }
 
-pub(crate) type MobileDriver = SimPropHandle<MobileDriverState>;
+pub(super) type MobileDriver = SimPropHandle<MobileDriverState>;
 
 #[derive(Clone, PartialEq, Props)]
 struct MobileAppProps {
@@ -950,22 +970,27 @@ fn MobileSimApp(props: MobileAppProps) -> impl IntoElement {
         .child(mobile::screen(ui, state))
 }
 
-pub(crate) struct MobileSimSession {
+/// Mounted headless Native Mobile UI (`canban_ui::mobile::screen`) simulation session.
+///
+/// Mirrors [`DesktopSimSession`]'s isolation and deterministic clock/RPC pumping invariants
+/// at mobile viewport dimensions (`393x852`, `narrow = true`).
+pub(super) struct MobileSimSession {
     core: Core<ApproxTextEngine>,
-    pub(crate) mounted: MountedTree,
+    pub(super) mounted: MountedTree,
     clock: Clock,
     runtime: tokio::runtime::Runtime,
-    pub(crate) driver: MobileDriver,
-    pub(crate) in_flight: Vec<InFlightRpc>,
-    pub(crate) rpc_log: Vec<RecordedRpc>,
-    pub(crate) completed_rpcs: Vec<&'static str>,
-    pub(crate) chat_deltas_delivered: usize,
+    pub(super) driver: MobileDriver,
+    pub(super) in_flight: Vec<InFlightRpc>,
+    pub(super) rpc_log: Vec<RecordedRpc>,
+    pub(super) completed_rpcs: Vec<&'static str>,
+    pub(super) chat_deltas_delivered: usize,
     text_input_seq: u32,
-    pub(crate) stale_chat_list_override: Option<Value>,
+    pub(super) stale_chat_list_override: Option<Value>,
 }
 
 impl MobileSimSession {
-    pub(crate) fn new(world: &SimWorld, seed: u64) -> Result<Self> {
+    /// Mounts a fresh headless Mobile UI rooted at `world.client_merged_snapshot()` at `world.now_ms()`.
+    pub(super) fn new(world: &SimWorld, seed: u64) -> Result<Self> {
         let now_ms = world.now_ms();
         let initial = world.client_merged_snapshot()?;
         let runtime = tokio::runtime::Builder::new_current_thread().build()?;
@@ -1010,20 +1035,20 @@ impl MobileSimSession {
         })
     }
 
-    pub(crate) fn pump(&mut self) -> Result<()> {
+    pub(super) fn pump(&mut self) -> Result<()> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
         self.mounted.pump_settled(&mut self.core, &self.clock)
     }
 
-    pub(crate) fn pump_at_now(&mut self) -> Result<()> {
+    pub(super) fn pump_at_now(&mut self) -> Result<()> {
         let _time = self.clock.enter();
         let _rt = self.runtime.enter();
         self.mounted
             .pump_settled_at_now(&mut self.core, &self.clock)
     }
 
-    pub(crate) fn event(
+    pub(super) fn event(
         &mut self,
         node: NodeId,
         kind: EventKind,
@@ -1038,7 +1063,7 @@ impl MobileSimSession {
         self.mounted.pump_settled(&mut self.core, &self.clock)
     }
 
-    pub(crate) fn event_at_now(
+    pub(super) fn event_at_now(
         &mut self,
         node: NodeId,
         kind: EventKind,
@@ -1054,7 +1079,7 @@ impl MobileSimSession {
             .pump_settled_at_now(&mut self.core, &self.clock)
     }
 
-    pub(crate) fn press(&mut self, label: &str) -> Result<()> {
+    pub(super) fn press(&mut self, label: &str) -> Result<()> {
         let node = self
             .mounted
             .node(label)
@@ -1062,7 +1087,7 @@ impl MobileSimSession {
         self.event(node, EventKind::Press, &EventPayload::None)
     }
 
-    pub(crate) fn press_enabled_button(&mut self, label: &str) -> Result<()> {
+    pub(super) fn press_enabled_button(&mut self, label: &str) -> Result<()> {
         let node = self
             .mounted
             .find_button(label)
@@ -1074,7 +1099,7 @@ impl MobileSimSession {
         self.event(node, EventKind::Press, &EventPayload::None)
     }
 
-    pub(crate) fn type_composer(&mut self, text: &str) -> Result<()> {
+    pub(super) fn type_composer(&mut self, text: &str) -> Result<()> {
         let input = self
             .mounted
             .input_by_placeholder("Message, #Task, @agent, /command…")
@@ -1097,7 +1122,7 @@ impl MobileSimSession {
         )
     }
 
-    pub(crate) fn act(
+    pub(super) fn act(
         &mut self,
         action: impl FnOnce(Ui, MobileState) + Send + 'static,
     ) -> Result<()> {
@@ -1105,7 +1130,7 @@ impl MobileSimSession {
         self.press(ACT_CONTROL)
     }
 
-    pub(crate) fn act_at_now(
+    pub(super) fn act_at_now(
         &mut self,
         action: impl FnOnce(Ui, MobileState) + Send + 'static,
     ) -> Result<()> {
@@ -1117,7 +1142,7 @@ impl MobileSimSession {
         self.event_at_now(node, EventKind::Press, &EventPayload::None)
     }
 
-    pub(crate) fn read<T: Send + 'static>(
+    pub(super) fn read<T: Send + 'static>(
         &mut self,
         read: impl FnOnce(Ui, MobileState) -> T + Send + 'static,
     ) -> Result<T> {
@@ -1133,7 +1158,7 @@ impl MobileSimSession {
             .context("Mobile UI observation missing")
     }
 
-    pub(crate) fn read_at_now<T: Send + 'static>(
+    pub(super) fn read_at_now<T: Send + 'static>(
         &mut self,
         read: impl FnOnce(Ui, MobileState) -> T + Send + 'static,
     ) -> Result<T> {
@@ -1149,19 +1174,21 @@ impl MobileSimSession {
             .context("Mobile UI observation missing")
     }
 
-    pub(crate) fn clear_rpc_log(&mut self) {
+    pub(super) fn clear_rpc_log(&mut self) {
         self.rpc_log.clear();
     }
 
-    pub(crate) fn rpc_count(&self, method: &str) -> usize {
+    pub(super) fn rpc_count(&self, method: &str) -> usize {
         self.rpc_log.iter().filter(|r| r.method == method).count()
     }
 
-    pub(crate) fn completed_rpc_count(&self, method: &str) -> usize {
+    pub(super) fn completed_rpc_count(&self, method: &str) -> usize {
         self.completed_rpcs.iter().filter(|m| **m == method).count()
     }
 
-    pub(crate) fn flush_queued_rpcs_to_world(&mut self, world: &mut SimWorld) -> Result<usize> {
+    /// Drains UI-queued RPCs, applies `canban_ui::with_ui_projection`, and spawns them on `world`
+    /// (tracking each as in-flight unless satisfied by `stale_chat_list_override`).
+    pub(super) fn flush_queued_rpcs_to_world(&mut self, world: &mut SimWorld) -> Result<usize> {
         let queued: Vec<RpcRequest> = self.driver.lock().requests.drain(..).collect();
         let count = queued.len();
         let now_ms = world.now_ms();
@@ -1194,7 +1221,7 @@ impl MobileSimSession {
         Ok(count)
     }
 
-    pub(crate) fn drop_backend_events(&mut self) -> usize {
+    pub(super) fn drop_backend_events(&mut self) -> usize {
         let mut dropped = 0;
         let mut guard = self.driver.lock();
         if let Some(rx) = guard.backend_rx.as_mut() {
@@ -1205,7 +1232,9 @@ impl MobileSimSession {
         dropped
     }
 
-    pub(crate) fn drain_backend_events(&mut self, include_host_events: bool) -> Result<usize> {
+    /// Delivers queued `BackendEvent`s into `canban_ui::handle_backend_events`, deterministically
+    /// awaiting any triggered background refresh when `include_host_events` is true.
+    pub(super) fn drain_backend_events(&mut self, include_host_events: bool) -> Result<usize> {
         let mut drained = Vec::new();
         {
             let mut guard = self.driver.lock();
@@ -1252,7 +1281,7 @@ impl MobileSimSession {
         Ok(count)
     }
 
-    pub(crate) fn wait_refresh_settled(&mut self) -> Result<()> {
+    pub(super) fn wait_refresh_settled(&mut self) -> Result<()> {
         let backend = self
             .driver
             .lock()
@@ -1270,7 +1299,7 @@ impl MobileSimSession {
         bail!("Mobile UI refresh task did not settle deterministically within 5s")
     }
 
-    pub(crate) fn sync_clock_to(&self, target_ms: u64) {
+    pub(super) fn sync_clock_to(&self, target_ms: u64) {
         self.driver
             .lock()
             .world_now_ms
@@ -1282,7 +1311,9 @@ impl MobileSimSession {
         }
     }
 
-    pub(crate) fn step_world(
+    /// Advances one deterministic UI+network tick: flushes queued RPCs, steps `world`, syncs the
+    /// virtual clock, delivers completed RPC replies, pumps layout/effects, and drains backend events.
+    pub(super) fn step_world(
         &mut self,
         world: &mut SimWorld,
         include_host_events: bool,
@@ -1311,7 +1342,7 @@ impl MobileSimSession {
         Ok(())
     }
 
-    pub(crate) fn pump_until<F>(
+    pub(super) fn pump_until<F>(
         &mut self,
         world: &mut SimWorld,
         timeout_ms: u64,
@@ -1333,7 +1364,7 @@ impl MobileSimSession {
         }
     }
 
-    pub(crate) fn sync_world_snapshot(&mut self, world: &SimWorld) -> Result<()> {
+    pub(super) fn sync_world_snapshot(&mut self, world: &SimWorld) -> Result<()> {
         let snap = world.client_merged_snapshot()?;
         let hosts = world.client_host_summaries();
         let now_ms = world.now_ms();
@@ -1348,7 +1379,7 @@ impl MobileSimSession {
     }
 }
 
-pub(crate) fn msg_text(msg: &ChatMessage) -> String {
+pub(super) fn msg_text(msg: &ChatMessage) -> String {
     msg.parts
         .iter()
         .filter_map(|p| match p {
@@ -1359,7 +1390,7 @@ pub(crate) fn msg_text(msg: &ChatMessage) -> String {
         .join("")
 }
 
-pub(crate) fn wait_reconnect_recorded(
+pub(super) fn wait_reconnect_recorded(
     backend: &SimUiBackend,
     pump_and_toast: &mut impl FnMut() -> Result<String>,
 ) -> Result<Vec<Option<String>>> {
@@ -1376,15 +1407,16 @@ pub(crate) fn wait_reconnect_recorded(
     bail!("reconnect_host task did not settle deterministically within 5s (recorded={recorded:?})")
 }
 
-pub(crate) struct DevpcMountedUiHarness {
-    pub(crate) desktop: DesktopSimSession,
-    pub(crate) mobile: MobileSimSession,
-    pub(crate) devpc_proj: String,
+/// Pre-bootstrapped pair of mounted Desktop + Mobile sessions targeting a `devpc` remote project.
+pub(super) struct DevpcMountedUiHarness {
+    pub(super) desktop: DesktopSimSession,
+    pub(super) mobile: MobileSimSession,
+    pub(super) devpc_proj: String,
 }
 
 /// Minimal `SimWorld` + mounted Desktop/Mobile UI bootstrap for `devpc`-focused
 /// UI regression scenarios (`ui_stuck_writing_recovery`, `ui_wire_to_dom_parity`).
-pub(crate) fn bootstrap_devpc_mounted_ui(
+pub(super) fn bootstrap_devpc_mounted_ui(
     world: &mut SimWorld,
     seed: u64,
 ) -> Result<DevpcMountedUiHarness> {
@@ -1434,7 +1466,7 @@ pub(crate) fn bootstrap_devpc_mounted_ui(
 /// Assert rendered DOM transcript completeness, zero cancelled-tail leakage, zero duplicate
 /// transcript entries, and strict top-to-bottom causal order starting at `ordered_markers[0]`
 /// (the first user prompt of a fresh thread, which never appears in the thread-list preview).
-pub(crate) fn assert_rendered_dom_causal_order(
+pub(super) fn assert_rendered_dom_causal_order(
     dom: &[String],
     ordered_markers: &[(&str, &str)],
     forbidden_markers: &[&str],
@@ -1498,7 +1530,7 @@ pub(crate) fn assert_rendered_dom_causal_order(
 ///
 /// Called both from `multihost_ui_interaction` (Phase 12) and from `run_ui_wan_swarm_chaos_slice`
 /// (random `chaos` swarm seeds) with randomized sleep duration and intermediate message count.
-pub(crate) fn assert_desktop_sleep_resume_webui_sync(
+pub(super) fn assert_desktop_sleep_resume_webui_sync(
     world: &mut SimWorld,
     desk: &mut DesktopSimSession,
     server_key: &str,

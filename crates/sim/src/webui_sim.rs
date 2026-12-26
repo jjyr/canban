@@ -145,21 +145,24 @@ impl SimWebWsClient {
         let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<Result<()>>();
         let (outbound_tx, outbound_rx) = mpsc::unbounded_channel::<SimWebWsOutbound>();
 
-        world.web_client_spawn_local(move || async move {
-            let _ = run_rfc6455_events_client(
-                target_host,
-                SIM_WEB_PORT,
-                token,
-                clock_ms,
-                inbound_tx,
-                ready_tx,
-                outbound_rx,
+        let task = Rfc6455EventsTask {
+            target_host,
+            port: SIM_WEB_PORT,
+            token,
+            clock_ms,
+            inbound_tx,
+            ready_tx,
+            outbound_rx,
+            wire_audit: Rfc6455WireAudit {
                 session_wire_log,
                 world_wire_log,
                 wire_dedup,
-                ws_conn_id,
-            )
-            .await;
+                wire_conn_id: ws_conn_id,
+            },
+        };
+
+        world.web_client_spawn_local(move || async move {
+            let _ = task.run().await;
         })?;
 
         // Deterministically step `turmoil` until the real `events_ws_handler` 101 upgrade completes.
@@ -369,160 +372,186 @@ async fn read_rfc6455_frame<R: tokio::io::AsyncRead + Unpin>(
     Ok(Some((fin, opcode, payload)))
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_rfc6455_events_client(
+/// Wire-level telemetry logs and dedup audit handles attached to a simulated WebSocket stream.
+struct Rfc6455WireAudit {
+    session_wire_log: WebWireLog,
+    world_wire_log: WebWireLog,
+    wire_dedup: Arc<WireDedupAudit>,
+    wire_conn_id: String,
+}
+
+impl Rfc6455WireAudit {
+    fn record_ws_frame(&self, target_host: &str, ts_ms: u64, byte_len: usize, frame: &Value) {
+        self.session_wire_log
+            .record_ws_frame(target_host, ts_ms, byte_len, frame);
+        self.world_wire_log
+            .record_ws_frame(target_host, ts_ms, byte_len, frame);
+        record_ws_frame_to_dedup(&self.wire_dedup, &self.wire_conn_id, frame);
+    }
+}
+
+/// Stateful RFC 6455 `/api/events` WebSocket client task running on `turmoil::net`.
+struct Rfc6455EventsTask {
     target_host: String,
     port: u16,
     token: String,
     clock_ms: Arc<AtomicU64>,
     inbound_tx: mpsc::UnboundedSender<SimWsInbound>,
     ready_tx: mpsc::UnboundedSender<Result<()>>,
-    mut outbound_rx: mpsc::UnboundedReceiver<SimWebWsOutbound>,
-    session_wire_log: WebWireLog,
-    world_wire_log: WebWireLog,
-    wire_dedup: Arc<WireDedupAudit>,
-    wire_conn_id: String,
-) -> Result<()> {
-    let stream = match turmoil::net::TcpStream::connect((target_host.as_str(), port)).await {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = ready_tx.send(Err(anyhow!("connect {target_host}:{port} failed: {err}")));
-            return Ok(());
-        }
-    };
-    let (read_half, mut write_half) = tokio::io::split(stream);
-    let mut reader = BufReader::new(read_half);
+    outbound_rx: mpsc::UnboundedReceiver<SimWebWsOutbound>,
+    wire_audit: Rfc6455WireAudit,
+}
 
-    let authority = format!("{target_host}:{port}");
-    let req = format!(
-        "GET /api/events HTTP/1.1\r\n\
-         Host: {authority}\r\n\
-         Origin: http://{authority}\r\n\
-         Cookie: {SESSION_COOKIE_NAME}={token}\r\n\
-         Upgrade: websocket\r\n\
-         Connection: Upgrade\r\n\
-         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-         Sec-WebSocket-Version: 13\r\n\
-         \r\n"
-    );
-    if let Err(err) = write_half.write_all(req.as_bytes()).await {
-        let _ = ready_tx.send(Err(anyhow!("write WS upgrade request failed: {err}")));
-        return Ok(());
-    }
-    let _ = write_half.flush().await;
-
-    let mut status_line = String::new();
-    if let Err(err) = reader.read_line(&mut status_line).await {
-        let _ = ready_tx.send(Err(anyhow!("read WS upgrade status failed: {err}")));
-        return Ok(());
-    }
-    if !status_line.contains(" 101 ") {
-        let _ = ready_tx.send(Err(anyhow!(
-            "GET /api/events expected 101 Switching Protocols, got: {}",
-            status_line.trim()
-        )));
-        return Ok(());
-    }
-    // Drain response headers up to the blank CRLF line.
-    loop {
-        let mut line = String::new();
-        if let Err(err) = reader.read_line(&mut line).await {
-            let _ = ready_tx.send(Err(anyhow!("read WS upgrade header failed: {err}")));
-            return Ok(());
-        }
-        if line == "\r\n" || line == "\n" || line.is_empty() {
-            break;
-        }
-    }
-    let _ = ready_tx.send(Ok(()));
-
-    let sim_now_ms = || {
+impl Rfc6455EventsTask {
+    fn sim_now_ms(&self) -> u64 {
         let elapsed_ms = turmoil::sim_elapsed()
             .map(|d| d.as_millis() as u64)
-            .unwrap_or_else(|| clock_ms.load(Ordering::SeqCst));
+            .unwrap_or_else(|| self.clock_ms.load(Ordering::SeqCst));
         crate::clock::SIM_EPOCH_BASE_MS.saturating_add(elapsed_ms)
-    };
-    let mut frag_buf: Vec<u8> = Vec::new();
-    let mut in_text_frag = false;
-    loop {
-        tokio::select! {
-            biased;
-            out = outbound_rx.recv() => {
-                match out {
-                    Some(SimWebWsOutbound::Text(text)) => {
-                        let _ = write_masked_ws_frame(&mut write_half, 0x1, text.as_bytes()).await;
-                    }
-                    Some(SimWebWsOutbound::Close) | None => {
-                        let _ = write_masked_ws_frame(&mut write_half, 0x8, &1000u16.to_be_bytes()).await;
-                        break;
-                    }
+    }
+
+    fn dispatch_text_frame(&self, bytes: &[u8]) {
+        if let Ok(val) = serde_json::from_slice::<Value>(bytes) {
+            let ts = self.sim_now_ms();
+            self.wire_audit
+                .record_ws_frame(&self.target_host, ts, bytes.len(), &val);
+            let _ = self.inbound_tx.send(SimWsInbound::Frame {
+                received_at_ms: ts,
+                frame: val,
+            });
+        }
+    }
+
+    async fn run(mut self) -> Result<()> {
+        let stream =
+            match turmoil::net::TcpStream::connect((self.target_host.as_str(), self.port)).await {
+                Ok(s) => s,
+                Err(err) => {
+                    let _ = self.ready_tx.send(Err(anyhow!(
+                        "connect {}:{} failed: {err}",
+                        self.target_host,
+                        self.port
+                    )));
+                    return Ok(());
                 }
+            };
+        let (read_half, mut write_half) = tokio::io::split(stream);
+        let mut reader = BufReader::new(read_half);
+
+        let authority = format!("{}:{}", self.target_host, self.port);
+        let req = format!(
+            "GET /api/events HTTP/1.1\r\n\
+             Host: {authority}\r\n\
+             Origin: http://{authority}\r\n\
+             Cookie: {SESSION_COOKIE_NAME}={}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             \r\n",
+            self.token
+        );
+        if let Err(err) = write_half.write_all(req.as_bytes()).await {
+            let _ = self
+                .ready_tx
+                .send(Err(anyhow!("write WS upgrade request failed: {err}")));
+            return Ok(());
+        }
+        let _ = write_half.flush().await;
+
+        let mut status_line = String::new();
+        if let Err(err) = reader.read_line(&mut status_line).await {
+            let _ = self
+                .ready_tx
+                .send(Err(anyhow!("read WS upgrade status failed: {err}")));
+            return Ok(());
+        }
+        if !status_line.contains(" 101 ") {
+            let _ = self.ready_tx.send(Err(anyhow!(
+                "GET /api/events expected 101 Switching Protocols, got: {}",
+                status_line.trim()
+            )));
+            return Ok(());
+        }
+        // Drain response headers up to the blank CRLF line.
+        loop {
+            let mut line = String::new();
+            if let Err(err) = reader.read_line(&mut line).await {
+                let _ = self
+                    .ready_tx
+                    .send(Err(anyhow!("read WS upgrade header failed: {err}")));
+                return Ok(());
             }
-            frame_res = read_rfc6455_frame(&mut reader) => {
-                match frame_res {
-                    Ok(Some((fin, opcode, payload))) => match opcode {
-                        0x1 => {
-                            if fin {
-                                if let Ok(val) = serde_json::from_slice::<Value>(&payload) {
-                                    let ts = sim_now_ms();
-                                    session_wire_log.record_ws_frame(&target_host, ts, payload.len(), &val);
-                                    world_wire_log.record_ws_frame(&target_host, ts, payload.len(), &val);
-                                    record_ws_frame_to_dedup(&wire_dedup, &wire_conn_id, &val);
-                                    let _ = inbound_tx.send(SimWsInbound::Frame {
-                                        received_at_ms: ts,
-                                        frame: val,
-                                    });
-                                }
-                            } else {
-                                frag_buf.clear();
-                                frag_buf.extend_from_slice(&payload);
-                                in_text_frag = true;
-                            }
+            if line == "\r\n" || line == "\n" || line.is_empty() {
+                break;
+            }
+        }
+        let _ = self.ready_tx.send(Ok(()));
+
+        let mut frag_buf: Vec<u8> = Vec::new();
+        let mut in_text_frag = false;
+        loop {
+            tokio::select! {
+                biased;
+                out = self.outbound_rx.recv() => {
+                    match out {
+                        Some(SimWebWsOutbound::Text(text)) => {
+                            let _ = write_masked_ws_frame(&mut write_half, 0x1, text.as_bytes()).await;
                         }
-                        0x0 => {
-                            if in_text_frag {
-                                frag_buf.extend_from_slice(&payload);
-                                if fin {
-                                    in_text_frag = false;
-                                    if let Ok(val) = serde_json::from_slice::<Value>(&frag_buf) {
-                                        let ts = sim_now_ms();
-                                        session_wire_log.record_ws_frame(&target_host, ts, frag_buf.len(), &val);
-                                        world_wire_log.record_ws_frame(&target_host, ts, frag_buf.len(), &val);
-                                        record_ws_frame_to_dedup(&wire_dedup, &wire_conn_id, &val);
-                                        let _ = inbound_tx.send(SimWsInbound::Frame {
-                                            received_at_ms: ts,
-                                            frame: val,
-                                        });
-                                    }
-                                    frag_buf.clear();
-                                }
-                            }
-                        }
-                        0x9 => {
-                            // Keepalive Ping -> reply immediately with masked Pong.
-                            let _ = write_masked_ws_frame(&mut write_half, 0xA, &payload).await;
-                        }
-                        0xA => {}
-                        0x8 => {
-                            let code = if payload.len() >= 2 {
-                                Some(u16::from_be_bytes([payload[0], payload[1]]))
-                            } else {
-                                None
-                            };
-                            let _ = inbound_tx.send(SimWsInbound::Closed(code));
+                        Some(SimWebWsOutbound::Close) | None => {
+                            let _ = write_masked_ws_frame(&mut write_half, 0x8, &1000u16.to_be_bytes()).await;
                             break;
                         }
-                        _ => {}
-                    },
-                    Ok(None) | Err(_) => {
-                        let _ = inbound_tx.send(SimWsInbound::Closed(None));
-                        break;
+                    }
+                }
+                frame_res = read_rfc6455_frame(&mut reader) => {
+                    match frame_res {
+                        Ok(Some((fin, opcode, payload))) => match opcode {
+                            0x1 => {
+                                if fin {
+                                    self.dispatch_text_frame(&payload);
+                                } else {
+                                    frag_buf.clear();
+                                    frag_buf.extend_from_slice(&payload);
+                                    in_text_frag = true;
+                                }
+                            }
+                            0x0 => {
+                                if in_text_frag {
+                                    frag_buf.extend_from_slice(&payload);
+                                    if fin {
+                                        in_text_frag = false;
+                                        self.dispatch_text_frame(&frag_buf);
+                                        frag_buf.clear();
+                                    }
+                                }
+                            }
+                            0x9 => {
+                                // Keepalive Ping -> reply immediately with masked Pong.
+                                let _ = write_masked_ws_frame(&mut write_half, 0xA, &payload).await;
+                            }
+                            0xA => {}
+                            0x8 => {
+                                let code = if payload.len() >= 2 {
+                                    Some(u16::from_be_bytes([payload[0], payload[1]]))
+                                } else {
+                                    None
+                                };
+                                let _ = self.inbound_tx.send(SimWsInbound::Closed(code));
+                                break;
+                            }
+                            _ => {}
+                        },
+                        Ok(None) | Err(_) => {
+                            let _ = self.inbound_tx.send(SimWsInbound::Closed(None));
+                            break;
+                        }
                     }
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
 }
 
 const WEBUI_ACT_CONTROL: &str = "__webui_sim_control";
@@ -601,14 +630,12 @@ struct SimWebUiBackend {
 }
 
 impl SimWebUiBackend {
-    #[allow(clippy::too_many_arguments)]
     fn new(
         engine: Arc<Mutex<WebSyncEngine>>,
         initial_state_hash: Option<String>,
         refresh_requested: Arc<AtomicBool>,
         world_now_ms: Arc<AtomicU64>,
         offline: Arc<Mutex<bool>>,
-        host_id: String,
         host_name: String,
     ) -> Self {
         let (backend_tx, backend_rx) = mpsc::unbounded_channel();
@@ -620,7 +647,7 @@ impl SimWebUiBackend {
             backend_tx,
             backend_rx: Mutex::new(Some(backend_rx)),
             offline,
-            host_id,
+            host_id: "local".to_owned(),
             host_name,
             blocking_done: Arc::new((Mutex::new(0), Condvar::new())),
         }
@@ -1146,7 +1173,6 @@ impl WebUiSimSession {
             refresh_requested.clone(),
             world_now_ms.clone(),
             offline.clone(),
-            "local".to_owned(),
             target_host.clone(),
         ));
 

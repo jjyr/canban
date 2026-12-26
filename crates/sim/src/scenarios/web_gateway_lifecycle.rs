@@ -2340,16 +2340,26 @@ fn verify_web_cloudflare_tunnel_lifecycle(world: &mut crate::world::SimWorld) ->
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Source peer and HTTP Host/Origin framing for a simulated `/api/auth/pair` request.
+struct TurmoilPairTarget<'a> {
+    source_host: &'a str,
+    target_addr: &'a str,
+    origin: &'a str,
+    host: &'a str,
+}
+
+/// Optional reverse-proxy / Cloudflare forwarded headers attached to a `/api/auth/pair` probe.
+#[derive(Default)]
+struct ForwardedProxyHeaders<'a> {
+    cf_visitor: Option<&'a str>,
+    x_fwd_proto: Option<&'a str>,
+    cf_connecting_ip: Option<&'a str>,
+}
+
 fn send_turmoil_pair_request(
     world: &mut SimWorld,
-    source_host: &str,
-    target_addr: &str,
-    origin: &str,
-    host: &str,
-    cf_visitor: Option<&str>,
-    x_fwd_proto: Option<&str>,
-    cf_connecting_ip: Option<&str>,
+    target: TurmoilPairTarget<'_>,
+    proxy_headers: ForwardedProxyHeaders<'_>,
     code: &str,
     label: &str,
 ) -> Result<(u16, Option<String>, Value)> {
@@ -2360,18 +2370,18 @@ fn send_turmoil_pair_request(
             "device_label": label,
         }),
     )?
-    .with_header("Host", host)
-    .with_header("Origin", origin);
-    if let Some(v) = cf_visitor {
+    .with_header("Host", target.host)
+    .with_header("Origin", target.origin);
+    if let Some(v) = proxy_headers.cf_visitor {
         req = req.with_header("cf-visitor", v);
     }
-    if let Some(v) = x_fwd_proto {
+    if let Some(v) = proxy_headers.x_fwd_proto {
         req = req.with_header("x-forwarded-proto", v);
     }
-    if let Some(v) = cf_connecting_ip {
+    if let Some(v) = proxy_headers.cf_connecting_ip {
         req = req.with_header("cf-connecting-ip", v);
     }
-    let resp = world.web_http_request_from_host(source_host, target_addr, req)?;
+    let resp = world.web_http_request_from_host(target.source_host, target.target_addr, req)?;
     let set_cookie = resp.header("set-cookie").map(str::to_owned);
     let body: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
     Ok((resp.status, set_cookie, body))
@@ -2387,13 +2397,17 @@ fn verify_web_public_internet_security_hardening(world: &mut crate::world::SimWo
     for attempt in 1..=10u32 {
         let (status, _, _) = send_turmoil_pair_request(
             world,
-            HOST,
-            &loopback_target,
-            "https://canban.example.com",
-            "canban.example.com",
-            Some(r#"{"scheme":"https"}"#),
-            None,
-            Some("203.0.113.9"),
+            TurmoilPairTarget {
+                source_host: HOST,
+                target_addr: &loopback_target,
+                origin: "https://canban.example.com",
+                host: "canban.example.com",
+            },
+            ForwardedProxyHeaders {
+                cf_visitor: Some(r#"{"scheme":"https"}"#),
+                cf_connecting_ip: Some("203.0.113.9"),
+                ..Default::default()
+            },
             &format!("SCAN{attempt:04}"),
             "Internet Scanner",
         )?;
@@ -2412,13 +2426,17 @@ fn verify_web_public_internet_security_hardening(world: &mut crate::world::SimWo
         .to_owned();
     let (status, set_cookie, body) = send_turmoil_pair_request(
         world,
-        HOST,
-        &loopback_target,
-        "https://canban.example.com",
-        "canban.example.com",
-        Some(r#"{"scheme":"https"}"#),
-        None,
-        Some("203.0.113.9"),
+        TurmoilPairTarget {
+            source_host: HOST,
+            target_addr: &loopback_target,
+            origin: "https://canban.example.com",
+            host: "canban.example.com",
+        },
+        ForwardedProxyHeaders {
+            cf_visitor: Some(r#"{"scheme":"https"}"#),
+            cf_connecting_ip: Some("203.0.113.9"),
+            ..Default::default()
+        },
         &code_after_scan,
         "Cloudflare Loopback Phone",
     )?;
@@ -2473,13 +2491,17 @@ fn verify_web_public_internet_security_hardening(world: &mut crate::world::SimWo
     // Non-loopback peer A (`web-client`) forging CF-Visitor + X-Forwarded-Proto + CF-Connecting-IP -> 403 Forbidden.
     let (forged_status, _, _) = send_turmoil_pair_request(
         world,
-        WEB_CLIENT_HOST,
-        &cross_host_target,
-        "https://canban.example.com",
-        "canban.example.com",
-        Some(r#"{"scheme":"https"}"#),
-        Some("https"),
-        Some("198.51.100.99"),
+        TurmoilPairTarget {
+            source_host: WEB_CLIENT_HOST,
+            target_addr: &cross_host_target,
+            origin: "https://canban.example.com",
+            host: "canban.example.com",
+        },
+        ForwardedProxyHeaders {
+            cf_visitor: Some(r#"{"scheme":"https"}"#),
+            x_fwd_proto: Some("https"),
+            cf_connecting_ip: Some("198.51.100.99"),
+        },
         &active_code,
         "Spoofed Proxy Attacker",
     )?;
@@ -2493,13 +2515,16 @@ fn verify_web_public_internet_security_hardening(world: &mut crate::world::SimWo
         let spoofed_ip = format!("198.51.100.{}", 20 + attempt);
         let (status, _, _) = send_turmoil_pair_request(
             world,
-            PRIMARY_CLIENT,
-            &cross_host_target,
-            "http://canban.example.com",
-            "canban.example.com",
-            None,
-            None,
-            Some(&spoofed_ip),
+            TurmoilPairTarget {
+                source_host: PRIMARY_CLIENT,
+                target_addr: &cross_host_target,
+                origin: "http://canban.example.com",
+                host: "canban.example.com",
+            },
+            ForwardedProxyHeaders {
+                cf_connecting_ip: Some(&spoofed_ip),
+                ..Default::default()
+            },
             &format!("NONL{attempt:04}"),
             "Spoofed IP Attacker",
         )?;
@@ -2514,13 +2539,17 @@ fn verify_web_public_internet_security_hardening(world: &mut crate::world::SimWo
     for attempt in 1..=5u32 {
         let (status, _, _) = send_turmoil_pair_request(
             world,
-            HOST,
-            &loopback_target,
-            "https://canban.example.com",
-            "canban.example.com",
-            Some(r#"{"scheme":"https"}"#),
-            None,
-            Some("203.0.113.9"),
+            TurmoilPairTarget {
+                source_host: HOST,
+                target_addr: &loopback_target,
+                origin: "https://canban.example.com",
+                host: "canban.example.com",
+            },
+            ForwardedProxyHeaders {
+                cf_visitor: Some(r#"{"scheme":"https"}"#),
+                cf_connecting_ip: Some("203.0.113.9"),
+                ..Default::default()
+            },
             &format!("ATTK{attempt:04}"),
             "CF Attacker",
         )?;
@@ -2534,13 +2563,17 @@ fn verify_web_public_internet_security_hardening(world: &mut crate::world::SimWo
     // Locked-out attacker 203.0.113.9 is rejected with 429 even with the valid code.
     let (attacker_valid_status, _, _) = send_turmoil_pair_request(
         world,
-        HOST,
-        &loopback_target,
-        "https://canban.example.com",
-        "canban.example.com",
-        Some(r#"{"scheme":"https"}"#),
-        None,
-        Some("203.0.113.9"),
+        TurmoilPairTarget {
+            source_host: HOST,
+            target_addr: &loopback_target,
+            origin: "https://canban.example.com",
+            host: "canban.example.com",
+        },
+        ForwardedProxyHeaders {
+            cf_visitor: Some(r#"{"scheme":"https"}"#),
+            cf_connecting_ip: Some("203.0.113.9"),
+            ..Default::default()
+        },
         &active_code,
         "CF Attacker Locked",
     )?;
@@ -2552,13 +2585,17 @@ fn verify_web_public_internet_security_hardening(world: &mut crate::world::SimWo
     // Legitimate user 198.51.100.7 STILL pairs successfully with the valid code (200 OK + `; Secure`).
     let (legit_status, legit_cookie, legit_body) = send_turmoil_pair_request(
         world,
-        HOST,
-        &loopback_target,
-        "https://canban.example.com",
-        "canban.example.com",
-        Some(r#"{"scheme":"https"}"#),
-        None,
-        Some("198.51.100.7"),
+        TurmoilPairTarget {
+            source_host: HOST,
+            target_addr: &loopback_target,
+            origin: "https://canban.example.com",
+            host: "canban.example.com",
+        },
+        ForwardedProxyHeaders {
+            cf_visitor: Some(r#"{"scheme":"https"}"#),
+            cf_connecting_ip: Some("198.51.100.7"),
+            ..Default::default()
+        },
         &active_code,
         "Legitimate iPhone",
     )?;

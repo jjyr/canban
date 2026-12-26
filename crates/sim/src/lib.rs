@@ -263,7 +263,7 @@ mod tests {
             err.to_string().contains("SECURITY VIOLATION"),
             "unexpected error: {err:#}"
         );
-        assert!(oracle.outbox_files_scanned > 0);
+        assert!(oracle.outbox_files_scanned() > 0);
         assert!(
             world
                 .coverage_counts()
