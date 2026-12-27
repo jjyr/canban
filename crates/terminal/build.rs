@@ -207,26 +207,50 @@ fn main() {
         return;
     }
 
-    let status = Command::new(&zig)
-        .current_dir(&src)
-        // Only the static library is linked. Ghostty builds the xcframework whenever it finds
-        // xcodebuild, and with only the Command Line Tools /usr/bin/xcodebuild exists but fails.
-        .args([
-            "build",
-            "-Demit-lib-vt",
-            "-Demit-xcframework=false",
-            "-Doptimize=ReleaseFast",
-        ])
-        .arg(format!("-Dtarget={}", zig_target(&target)))
-        .arg("--prefix")
-        .arg(out.join("zig-out"))
-        // Share immutable dependency/compiler objects across worktrees and Cargo feature sets.
-        // Keep each invocation's local build cache and install prefix separate.
-        .env("ZIG_GLOBAL_CACHE_DIR", shared_cache.join("zig"))
-        .arg("--cache-dir")
-        .arg(out.join("zig-cache"))
-        .status()
-        .unwrap_or_else(|e| panic!("cannot run {zig:?} (Zig 0.17 required): {e}"));
+    let zig_ver_tag: String = String::from_utf8_lossy(&zig_version)
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let zig_global_cache = shared_cache.join(format!("zig-{zig_ver_tag}"));
+    let run_zig_build = |global_cache: &Path, local_cache: &Path| {
+        Command::new(&zig)
+            .current_dir(&src)
+            // Only the static library is linked. Ghostty builds the xcframework whenever it finds
+            // xcodebuild, and with only the Command Line Tools /usr/bin/xcodebuild exists but fails.
+            .args([
+                "build",
+                "-Demit-lib-vt",
+                "-Demit-xcframework=false",
+                "-Doptimize=ReleaseFast",
+            ])
+            .arg(format!("-Dtarget={}", zig_target(&target)))
+            .arg("--prefix")
+            .arg(out.join("zig-out"))
+            // Share immutable dependency/compiler objects per Zig version across worktrees.
+            // Keep each invocation's local build cache and install prefix separate.
+            .env("ZIG_GLOBAL_CACHE_DIR", global_cache)
+            .arg("--cache-dir")
+            .arg(local_cache)
+            .status()
+            .unwrap_or_else(|e| panic!("cannot run {zig:?} (Zig 0.17 required): {e}"))
+    };
+
+    let local_cache = out.join("zig-cache");
+    let mut status = run_zig_build(&zig_global_cache, &local_cache);
+    if !status.success() {
+        let fresh_global = out.join("zig-global-cache-retry");
+        let fresh_local = out.join("zig-cache-retry");
+        let _ = std::fs::remove_dir_all(&fresh_global);
+        let _ = std::fs::remove_dir_all(&fresh_local);
+        status = run_zig_build(&fresh_global, &fresh_local);
+    }
     assert!(
         status.success(),
         "zig build of libghostty-vt failed: {status}"
