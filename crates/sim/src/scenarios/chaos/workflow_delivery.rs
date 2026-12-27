@@ -7,7 +7,7 @@ use super::{
     is_offline_queued, lookup_card_rev, server_key, strip_host_id,
 };
 use crate::{
-    exec::{SimGitRepo, SimShellOutcome},
+    exec::{SimExec, SimGitRepo, SimShellOutcome},
     fault_scope::FaultScope,
     github::SimIssue,
     oracle::InvariantOracle,
@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::Result;
 use canban_types::{
-    FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE, FailpointAction, unqualified_entity_id,
+    FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE, FailpointAction, MergeBatch, unqualified_entity_id,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -160,6 +160,7 @@ pub(super) struct WorkflowDeliveryState {
     pub(super) tracked_wf_runs: Vec<(String, String, String)>,
     pub(super) seen_delivery_batches: BTreeSet<String>,
     pub(super) queued_shell_test_fails: usize,
+    pub(super) last_observed_shell_test_runs: usize,
     pub(super) published_pr_branches: BTreeSet<String>,
     pub(super) gh_host: String,
     pub(super) gh_pid: String,
@@ -297,11 +298,41 @@ impl WorkflowDeliveryState {
             tracked_wf_runs: Vec::new(),
             seen_delivery_batches: BTreeSet::new(),
             queued_shell_test_fails: 0,
+            last_observed_shell_test_runs: 0,
             published_pr_branches: BTreeSet::new(),
             gh_host,
             gh_pid,
             gh_clock_high_water_ms: 0,
         })
+    }
+
+    fn count_sim_chaos_test_runs(exec: &SimExec) -> usize {
+        exec.recorded_commands()
+            .iter()
+            .filter(|c| c.args.iter().any(|a| a.contains("sim-chaos-test")))
+            .count()
+    }
+
+    fn sync_shell_test_fails(&mut self, exec: &SimExec) {
+        let ran = Self::count_sim_chaos_test_runs(exec);
+        let drained = ran.saturating_sub(self.last_observed_shell_test_runs);
+        self.queued_shell_test_fails = self.queued_shell_test_fails.saturating_sub(drained);
+        self.last_observed_shell_test_runs = ran;
+    }
+
+    pub(super) fn note_enqueued_shell_test_fail(&mut self, exec: &SimExec) {
+        self.sync_shell_test_fails(exec);
+        self.queued_shell_test_fails += 1;
+    }
+
+    pub(super) fn can_arm_git_after_push_fp(&mut self, exec: &SimExec, batch: &MergeBatch) -> bool {
+        self.sync_shell_test_fails(exec);
+        let has_remaining_items = batch.items.iter().any(|item| !item.evicted);
+        let tests_will_pass = batch.test_command.is_none() || self.queued_shell_test_fails == 0;
+        batch.sync_upstream
+            && has_remaining_items
+            && tests_will_pass
+            && exec.head_sha(&self.wf_dir).as_deref() == Some(batch.target_head.as_str())
     }
 
     pub(super) fn setup_github(
@@ -794,7 +825,7 @@ impl ChaosRunner<'_> {
                                             "simulated chaos batch test failure\n",
                                         )],
                                     );
-                                    self.wf.queued_shell_test_fails += 1;
+                                    self.wf.note_enqueued_shell_test_fail(&exec);
                                 }
                                 world.hit("chaos.worktree_delivery_ops");
                             }
@@ -874,22 +905,10 @@ impl ChaosRunner<'_> {
                                                 "message": format!("chaos resolve batch {tag}"),
                                                 "request_key": rkey,
                                             });
-                                            let ran_test_cmds = exec
-                                                .recorded_commands()
-                                                .iter()
-                                                .filter(|c| {
-                                                    c.args
-                                                        .iter()
-                                                        .any(|a| a.contains("sim-chaos-test"))
-                                                })
-                                                .count();
                                             let can_fire_fp4 = self
                                                 .profile
                                                 .has_fault(ChaosFault::DualWriteFailpoints)
-                                                && batch.sync_upstream
-                                                && ran_test_cmds >= self.wf.queued_shell_test_fails
-                                                && exec.head_sha(&self.wf.wf_dir).as_deref()
-                                                    == Some(batch.target_head.as_str());
+                                                && self.wf.can_arm_git_after_push_fp(&exec, batch);
                                             if can_fire_fp4 {
                                                 let fp4 = FaultScope::arm(
                                                     world.failpoints(&self.wf.wf_host),

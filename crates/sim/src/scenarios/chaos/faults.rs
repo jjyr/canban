@@ -1974,15 +1974,8 @@ impl ChaosRunner<'_> {
                                         && b.sync_upstream
                                         && Path::new(&b.worktree).is_dir()
                                 });
-                                let ran_test_cmds = exec
-                                    .recorded_commands()
-                                    .iter()
-                                    .filter(|c| c.args.iter().any(|a| a.contains("sim-chaos-test")))
-                                    .count();
                                 if let Some(batch) = batch
-                                    && ran_test_cmds >= self.wf.queued_shell_test_fails
-                                    && exec.head_sha(&self.wf.wf_dir).as_deref()
-                                        == Some(batch.target_head.as_str())
+                                    && self.wf.can_arm_git_after_push_fp(&exec, &batch)
                                 {
                                     self.oracle.record_committed_merge_batch(
                                         &self.wf.wf_host,
