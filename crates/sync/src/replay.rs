@@ -93,6 +93,7 @@ fn with_full_card_view(kind: MutationKind, mut p: Value) -> Value {
 
 fn prepare_params(op: &Mutation, snapshot: &Snapshot) -> PrepareResult {
     if op.retry_same_params && !op.sent_params.is_null() {
+        canban_types::dst_mark!("outbox.idempotent_retry_reuses_key");
         return PrepareResult::Send(with_full_card_view(op.kind, op.sent_params.clone()));
     }
     let strip_host_and_force = |mut p: Value| {
@@ -623,6 +624,7 @@ pub fn prepare_next_step(
     while let Some(op) = outbox.ops.get(idx) {
         let block_key = op.block_key();
         if blocked.contains(&block_key) {
+            canban_types::dst_mark!("outbox.blocked_card_skipped_fifo");
             idx += 1;
             continue;
         }
@@ -642,6 +644,7 @@ pub fn prepare_next_step(
                 report.applied += 1;
             }
             PrepareResult::Conflict(fields) => {
+                canban_types::dst_mark!("outbox.conflict_blocks_card_fifo");
                 crate::outbox::set_state(&mut outbox.ops[idx], MutationState::Conflict { fields });
                 let _ = outbox.save();
                 blocked.insert(block_key);
@@ -760,6 +763,7 @@ pub fn finish_step(
             FinishOutcome::Continue
         }
         StepDelivery::ConnectionError(err) => {
+            canban_types::dst_mark!("outbox.retry_transient_connection_error");
             let msg = format!("{err:#}");
             crate::outbox::set_state(&mut outbox.ops[pos], MutationState::Queued);
             // A `revision_conflict` or `Drop target changed` proves the server rejected our
@@ -833,6 +837,7 @@ fn finish_rejected_step(
                     return FinishOutcome::Continue;
                 }
                 PrepareResult::Conflict(fields) => {
+                    canban_types::dst_mark!("outbox.conflict_blocks_card_fifo");
                     crate::outbox::set_state(
                         &mut outbox.ops[pos],
                         MutationState::Conflict { fields },

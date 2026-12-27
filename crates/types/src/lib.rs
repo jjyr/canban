@@ -1,6 +1,7 @@
 mod activity;
 mod board_filter;
 mod clock;
+pub mod dst_marks;
 mod env;
 mod error_text;
 mod failpoints;
@@ -11,6 +12,7 @@ pub use activity::*;
 pub use board_filter::BoardFilter;
 pub use canban_bots::*;
 pub use clock::*;
+pub use dst_marks::{DST_MARKS_ENABLED, MarkScope, check_mark};
 pub use env::*;
 pub use error_text::*;
 pub use failpoints::*;

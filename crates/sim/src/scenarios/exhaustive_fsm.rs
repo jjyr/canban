@@ -19,14 +19,14 @@ use crate::{
 use anyhow::{Result, anyhow, bail, ensure};
 use canban_storage::{Store, StoreOptions};
 use canban_sync::{
-    Mutation, MutationKind, MutationState, Outbox, UpdateBase,
+    MAX_OUTBOX_OPS, Mutation, MutationKind, MutationState, Outbox, UpdateBase,
     replay::{
         DrainReport, FinishOutcome, StepAction, StepDelivery, finish_step, prepare_next_step,
     },
 };
 use canban_types::{
     Card, ParallelBranch, ParallelFailurePolicy, ParallelMode, Snapshot, WorkflowDefinition,
-    WorkflowRun, WorkflowScope, WorkflowStep, WorkspaceSettings,
+    WorkflowRun, WorkflowScope, WorkflowStep, WorkspaceSettings, check_mark,
 };
 use canban_workflow_engine::runtime::{ParallelBarrierResult, ParallelBranchOutcome, WorkflowTx};
 use serde_json::{Value, json};
@@ -39,6 +39,10 @@ pub fn run(seed: u64) -> Result<u64> {
         canban_sync::DST_ASSERT,
         "exhaustive_fsm requires canban-sync `dst-assert` feature to be enabled"
     );
+    ensure!(
+        canban_types::DST_MARKS_ENABLED,
+        "exhaustive_fsm requires canban-types `dst-marks` feature to be enabled"
+    );
 
     let mut trace = EventTrace::new(seed, "exhaustive_fsm");
     trace.mix_u64(seed);
@@ -46,6 +50,7 @@ pub fn run(seed: u64) -> Result<u64> {
     let outbox_digest = verify_outbox_fsm_exhaustive(&mut trace)?;
     trace.mix_u64(outbox_digest);
     trace::record_coverage_hit("exhaustive.outbox_fsm_verified");
+    trace::record_coverage_hit("dst_marks.verified");
 
     let prng_digest = verify_prng_and_ratio(seed, &mut trace)?;
     trace.mix_u64(prng_digest);
@@ -230,6 +235,14 @@ fn check_outbox_invariants(
 /// over 2 cards (`c1`, `c2`), exercising enqueue, `prepare_next_step`, `finish_step`
 /// (ok / conflict / failed / connection_error), discard, and crash-recovery normalization.
 fn verify_outbox_fsm_exhaustive(trace: &mut EventTrace) -> Result<u64> {
+    let m_crash = check_mark("outbox.crash_recovery_requeues_inflight");
+    let m_conflict = check_mark("outbox.conflict_blocks_card_fifo");
+    let m_conn = check_mark("outbox.retry_transient_connection_error");
+    let m_idem = check_mark("outbox.idempotent_retry_reuses_key");
+    let m_discard = check_mark("outbox.discard_unblocks_card_fifo");
+    let m_skip = check_mark("outbox.blocked_card_skipped_fifo");
+    let m_cap_unused = check_mark("outbox.queue_cap_enforced");
+
     let mut g = Gen::new();
     let mut sequences: u64 = 0;
     let mut total_steps: u64 = 0;
@@ -550,6 +563,64 @@ fn verify_outbox_fsm_exhaustive(trace: &mut EventTrace) -> Result<u64> {
             && discards > 0,
         "exhaustive outbox exploration missed a transition class: sends={sends} applied={applied} conflicts={conflicts} failures={failures} conn_errors={conn_errors} recoveries={recoveries} discards={discards}"
     );
+
+    // Production-to-DST requirements traceability checks for every exercised outbox branch.
+    m_crash.expect_hit().map_err(anyhow::Error::msg)?;
+    m_conflict.expect_hit().map_err(anyhow::Error::msg)?;
+    m_conn.expect_hit().map_err(anyhow::Error::msg)?;
+    m_idem.expect_hit().map_err(anyhow::Error::msg)?;
+    m_discard.expect_hit().map_err(anyhow::Error::msg)?;
+    m_skip.expect_hit().map_err(anyhow::Error::msg)?;
+    m_cap_unused.expect_not_hit().map_err(anyhow::Error::msg)?;
+
+    // Targeted check for CreateCard + UpdateCard coalescing.
+    let m_coalesce = check_mark("outbox.coalesce_update_into_create");
+    let mut coalesce_outbox = Outbox::new_in_memory();
+    coalesce_outbox.enqueue(Mutation {
+        id: "m-coal-create".into(),
+        host_id: "remote-a".into(),
+        card_id: "c-coal".into(),
+        kind: MutationKind::CreateCard,
+        params: json!({
+            "id": "c-coal",
+            "project_id": "p1",
+            "title": "Init",
+            "body": "B0",
+            "request_key": "m-coal-create",
+        }),
+        base: UpdateBase::default(),
+        sent_params: Value::Null,
+        retry_same_params: false,
+        state: MutationState::Queued,
+        created_at: 1,
+        attempts: 0,
+    })?;
+    let (_, coalesced) = coalesce_outbox.enqueue(make_card_update_mutation(
+        "m-coal-upd",
+        "c-coal",
+        "Init",
+        "Updated",
+        2,
+    ))?;
+    ensure!(
+        coalesced && coalesce_outbox.len() == 1,
+        "expected UpdateCard to coalesce into queued CreateCard"
+    );
+    m_coalesce.expect_hit().map_err(anyhow::Error::msg)?;
+
+    // Targeted check for queue-cap enforcement (`MAX_OUTBOX_OPS`).
+    let m_cap = check_mark("outbox.queue_cap_enforced");
+    let mut cap_outbox = Outbox::new_in_memory();
+    for i in 0..MAX_OUTBOX_OPS {
+        let op = make_comment_mutation(&format!("cap-{i}"), &format!("card-{i}"), 10 + i as u64);
+        cap_outbox.enqueue(op)?;
+    }
+    let overflow = make_comment_mutation("cap-overflow", "card-overflow", 99_999);
+    ensure!(
+        cap_outbox.enqueue(overflow).is_err(),
+        "expected Outbox::enqueue to reject beyond MAX_OUTBOX_OPS"
+    );
+    m_cap.expect_hit().map_err(anyhow::Error::msg)?;
 
     trace.record_actor(
         0,

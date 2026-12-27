@@ -10,6 +10,11 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+# Enables TigerBeetle `marks.zig`-style production-to-DST traceability marks (zero-overhead no-op in prod).
+dst-marks = []
+
 [dependencies]
 canban-bots.workspace = true
 canban-chat.workspace = true
