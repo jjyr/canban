@@ -1515,6 +1515,9 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::WorkbenchAnnotations => {
             canban_sim::scenarios::workbench_annotations::WORKBENCH_ANNOTATIONS_REQUIRED_COVERAGE
         }
+        Scenario::UpgradeMigration => {
+            canban_sim::scenarios::upgrade_migration::UPGRADE_MIGRATION_REQUIRED_COVERAGE
+        }
         _ => &[],
     }
 }
