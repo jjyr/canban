@@ -858,13 +858,13 @@ impl<'a> ChaosRunner<'a> {
                         || (host != "local"
                             && (self.faults.partitioned_remotes.contains(host)
                                 || world.link_has_active_net_fault(cid, server_key(host))
-                                || self.profile.base_fail_rate > 0.0
+                                || self.profile.has_base_fail_rate()
                                 || stream_fault_on(host)))
                 }
                 (Some(cid), None) => {
                     world.client_named(cid).is_none()
                         || !self.faults.partitioned_remotes.is_empty()
-                        || self.profile.base_fail_rate > 0.0
+                        || self.profile.has_base_fail_rate()
                         || self.core.all_hosts.iter().any(|h| {
                             world.server(server_key(h)).is_none()
                                 || !host_is_connected(world, cid, h)
@@ -2597,6 +2597,35 @@ impl<'a> ChaosRunner<'a> {
             ChaosOp::BotChaos(bot_op) => {
                 crate::chaos_bots::execute_bot_chaos_op(world, &mut self.oracle, bot_op)?;
             }
+            ChaosOp::IdleStretch { duration_ms } => {
+                let mut before_calls = BTreeMap::new();
+                for (host_name, handle) in &world.servers {
+                    if let Some(srv) = handle.server() {
+                        before_calls.insert(host_name.clone(), srv.app_state_call_count());
+                    }
+                }
+                let mut remaining = *duration_ms;
+                while remaining > 0 {
+                    let step_ms = remaining.min(1_000);
+                    world.advance(Duration::from_millis(step_ms))?;
+                    remaining -= step_ms;
+                }
+                let idle_budget = (*duration_ms / 1_000)
+                    .max(1)
+                    .saturating_mul(4)
+                    .saturating_add(16);
+                for (host_name, before) in before_calls {
+                    if let Some(srv) = world.server(&host_name) {
+                        let after = srv.app_state_call_count();
+                        let delta = after.saturating_sub(before);
+                        ensure!(
+                            delta <= idle_budget,
+                            "[{host_name}] CHAOS IDLE POLLING STORM: app_state_call_count jumped by {delta} (budget {idle_budget}) during {duration_ms}ms idle stretch"
+                        );
+                    }
+                }
+                world.hit("chaos.burst_idle_phase");
+            }
 
             _ => unreachable!("non-core ChaosOp routed to exec_core_op"),
         }
@@ -2919,11 +2948,41 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
         };
         let mut web_client = ChaosWebClient::new(world, web_server_key, seed)?;
 
-        if profile.base_fail_rate > 0.0 {
+        if profile.has_base_fail_rate() {
+            let rate = profile.turmoil_base_fail_rate();
             for r in &runner.core.remotes {
-                world.set_link_fail_rate(PRIMARY_CLIENT, r, profile.base_fail_rate);
+                world.set_link_fail_rate(PRIMARY_CLIENT, r, rate);
                 if profile.has_feature(ChaosFeature::MultiClient) {
-                    world.set_link_fail_rate(SECONDARY_CLIENT, r, profile.base_fail_rate);
+                    world.set_link_fail_rate(SECONDARY_CLIENT, r, rate);
+                }
+            }
+        }
+        if profile.sub_profile == ChaosSubProfile::ContinuousSwarm && profile.wan_rtt_max_ms > 50 {
+            let one_way_min = (profile.wan_rtt_min_ms / 2).max(1);
+            let one_way_max = (profile.wan_rtt_max_ms / 2).max(one_way_min);
+            for r in &runner.core.remotes {
+                world.set_link_latency(PRIMARY_CLIENT, r, Duration::from_millis(one_way_min));
+                world.set_link_max_message_latency(
+                    PRIMARY_CLIENT,
+                    r,
+                    Duration::from_millis(one_way_max),
+                );
+                if profile.has_feature(ChaosFeature::MultiClient) {
+                    world.set_link_latency(SECONDARY_CLIENT, r, Duration::from_millis(one_way_min));
+                    world.set_link_max_message_latency(
+                        SECONDARY_CLIENT,
+                        r,
+                        Duration::from_millis(one_way_max),
+                    );
+                }
+                if profile.wan_asym_read_ms > 0 {
+                    world.stream_fault_policy().set_for_host(
+                        r.clone(),
+                        crate::net::StreamFaultConfig {
+                            extra_read_latency_ms: profile.wan_asym_read_ms,
+                            ..crate::net::StreamFaultConfig::default()
+                        },
+                    );
                 }
             }
         }
@@ -2974,6 +3033,23 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
 
             runner.dispatch_op(world, step_idx, op)?;
 
+            if profile.sub_profile == ChaosSubProfile::ContinuousSwarm
+                && profile.wan_asym_read_ms > 0
+            {
+                for r in &runner.core.remotes {
+                    let cur = world.stream_fault_policy().effective_config(Some(r));
+                    if cur == crate::net::StreamFaultConfig::default() {
+                        world.stream_fault_policy().set_for_host(
+                            r.clone(),
+                            crate::net::StreamFaultConfig {
+                                extra_read_latency_ms: profile.wan_asym_read_ms,
+                                ..crate::net::StreamFaultConfig::default()
+                            },
+                        );
+                    }
+                }
+            }
+
             if let Some(ref web_op) = step.web {
                 web_client.execute_op(world, web_op)?;
             }
@@ -3022,6 +3098,33 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
                 &typing,
             )?;
             world.hit("chaos.comment_draft_survives_sync");
+        }
+
+        if profile.sub_profile == ChaosSubProfile::ContinuousSwarm && profile.wan_rtt_max_ms > 50 {
+            for r in &runner.core.remotes {
+                world.set_link_latency(
+                    PRIMARY_CLIENT,
+                    r,
+                    Duration::from_millis(profile.min_latency_ms),
+                );
+                world.set_link_max_message_latency(
+                    PRIMARY_CLIENT,
+                    r,
+                    Duration::from_millis(profile.max_latency_ms),
+                );
+                if profile.has_feature(ChaosFeature::MultiClient) {
+                    world.set_link_latency(
+                        SECONDARY_CLIENT,
+                        r,
+                        Duration::from_millis(profile.min_latency_ms),
+                    );
+                    world.set_link_max_message_latency(
+                        SECONDARY_CLIENT,
+                        r,
+                        Duration::from_millis(profile.max_latency_ms),
+                    );
+                }
+            }
         }
 
         runner.run_partial_core_liveness(world, ops.len())?;

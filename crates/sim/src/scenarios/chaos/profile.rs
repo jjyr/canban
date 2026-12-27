@@ -2,6 +2,7 @@
 //! materialized [`ChaosStep`]/[`ChaosOp`] generator, and generic deterministic shrinker.
 
 use super::WEB_CHAOS_THEMES;
+use crate::prng::{Prng, Ratio};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::collections::BTreeMap;
 
@@ -19,16 +20,18 @@ pub enum ChaosSubProfile {
     SessionsMentionReclaimClock,
     BundleGitHubPartition,
     FullMix,
+    ContinuousSwarm,
 }
 
 impl ChaosSubProfile {
-    pub const ALL: [ChaosSubProfile; 6] = [
+    pub const ALL: [ChaosSubProfile; 7] = [
         Self::DeliveryAndStorage,
         Self::WorkflowAndSchedule,
         Self::AuthMultiClientBlackhole,
         Self::SessionsMentionReclaimClock,
         Self::BundleGitHubPartition,
         Self::FullMix,
+        Self::ContinuousSwarm,
     ];
 
     pub fn from_seed(seed: u64) -> Self {
@@ -38,7 +41,13 @@ impl ChaosSubProfile {
             2 => Self::AuthMultiClientBlackhole,
             3 => Self::SessionsMentionReclaimClock,
             4 => Self::BundleGitHubPartition,
-            _ => Self::FullMix,
+            _ => {
+                if (seed / 6) % 2 == 1 {
+                    Self::ContinuousSwarm
+                } else {
+                    Self::FullMix
+                }
+            }
         }
     }
 
@@ -50,6 +59,7 @@ impl ChaosSubProfile {
             Self::SessionsMentionReclaimClock => "sessions_mention_reclaim_clock",
             Self::BundleGitHubPartition => "bundle_github_partition",
             Self::FullMix => "full_mix",
+            Self::ContinuousSwarm => "continuous_swarm",
         }
     }
 }
@@ -167,7 +177,18 @@ pub struct ChaosProfile {
     pub host_clock_skew_ms: BTreeMap<String, i64>,
     pub min_latency_ms: u64,
     pub max_latency_ms: u64,
+    /// Sampled round-trip WAN latency envelope (ms) for remote links in `ContinuousSwarm`.
+    pub wan_rtt_min_ms: u64,
+    pub wan_rtt_max_ms: u64,
+    /// Asymmetric virtual read latency jitter (ms) applied on remote links under WAN envelopes.
+    pub wan_asym_read_ms: u64,
+    /// Exact rational link packet-loss probability (`ContinuousSwarm` zero-float source of truth).
+    pub base_fail_rate_ratio: Ratio,
+    /// Float mirror of `base_fail_rate_ratio` solely for `turmoil::set_link_fail_rate` boundary.
     pub base_fail_rate: f64,
+    /// Burst/idle cadence transition probabilities (`Prng::chance` with `Ratio`, zero floats).
+    pub idle_on_probability: Ratio,
+    pub idle_off_probability: Ratio,
     pub max_agents: usize,
     pub faults: FaultFlags,
     pub features: FeatureFlags,
@@ -194,11 +215,271 @@ impl ChaosProfile {
     pub fn has_feature(&self, feature: ChaosFeature) -> bool {
         self.features.contains(feature)
     }
+
+    pub fn has_base_fail_rate(&self) -> bool {
+        self.base_fail_rate_ratio.numerator > 0 || self.base_fail_rate > 0.0
+    }
+
+    /// Converts exact `Ratio` to `f64` strictly at the `turmoil::set_link_fail_rate` boundary.
+    pub fn turmoil_base_fail_rate(&self) -> f64 {
+        if self.base_fail_rate_ratio.numerator > 0 {
+            self.base_fail_rate_ratio.numerator as f64
+                / self.base_fail_rate_ratio.denominator as f64
+        } else {
+            self.base_fail_rate
+        }
+    }
 }
 
 impl ChaosProfile {
+    /// Zero-float `Prng` + `Ratio` Continuous Swarm profile inspired by TigerBeetle's
+    /// `options_swarm` + `request_idle_on/off_probability`.
+    fn from_seed_continuous_swarm(seed: u64) -> Self {
+        let mut prng = Prng::from_seed(seed ^ 0xC047_1400_5BA4_BEEF);
+
+        let desktop_local = prng.chance(Ratio::percent(65));
+        let remote_count = prng.range_inclusive(1, 3) as usize;
+        const ALL_REMOTES: [&str; 3] = ["remote-a", "remote-b", "remote-c"];
+        let remote_hosts: Vec<String> = ALL_REMOTES[..remote_count]
+            .iter()
+            .map(|&h| h.to_owned())
+            .collect();
+
+        let mut host_clock_skew_ms = BTreeMap::new();
+        for h in &remote_hosts {
+            let skew = prng.range_inclusive(0, 30_000) as i64 - 15_000;
+            host_clock_skew_ms.insert(h.clone(), skew);
+        }
+
+        // Piecewise WAN RTT envelope:
+        // - LAN:         1..=50ms RTT
+        // - WAN:        80..=2500ms RTT
+        // - Extreme WAN: 3000..=15000ms RTT
+        let (min_latency_ms, max_latency_ms, wan_rtt_min_ms, wan_rtt_max_ms, wan_asym_read_ms) =
+            match prng.weighted_index(&[50, 35, 15]) {
+                0 => {
+                    let rtt_min = prng.range_inclusive(1, 20);
+                    let rtt_max = prng.range_inclusive(rtt_min.max(4), 50);
+                    let one_way_min = (rtt_min / 2).max(1);
+                    let one_way_max = (rtt_max / 2).max(one_way_min);
+                    (one_way_min, one_way_max, rtt_min, rtt_max, 0)
+                }
+                1 => {
+                    let rtt_min = prng.range_inclusive(80, 600);
+                    let rtt_max = prng.range_inclusive(rtt_min + 40, 2_500);
+                    let asym_read = prng.range_inclusive(10, 45);
+                    (2, 20, rtt_min, rtt_max, asym_read)
+                }
+                _ => {
+                    let rtt_min = prng.range_inclusive(3_000, 6_000);
+                    let rtt_max = prng.range_inclusive(rtt_min + 500, 15_000);
+                    let asym_read = prng.range_inclusive(20, 80);
+                    (2, 20, rtt_min, rtt_max, asym_read)
+                }
+            };
+
+        let base_fail_rate_ratio = if prng.chance(Ratio::new(1, 3)) {
+            Ratio::permille(prng.range_inclusive(5, 40))
+        } else {
+            Ratio::zero()
+        };
+        let max_agents = prng.range_inclusive(1, 4) as usize;
+        let full_durability = prng.chance(Ratio::new(1, 8));
+        let framed_local_transport = desktop_local && prng.chance(Ratio::percent(50));
+
+        // Independent fault and feature activation via exact `Ratio` probabilities.
+        let enable_partitions = prng.chance(Ratio::percent(60));
+        let enable_crashes = prng.chance(Ratio::percent(70));
+        let enable_client_bounce = prng.chance(Ratio::percent(60));
+        let enable_herdr_faults = prng.chance(Ratio::percent(65));
+        let enable_github_faults = prng.chance(Ratio::percent(55));
+        let enable_clock_faults = prng.chance(Ratio::percent(55));
+        let enable_stream_faults = prng.chance(Ratio::percent(60));
+        let enable_half_open_blackhole = prng.chance(Ratio::percent(45));
+        let enable_auth_faults = prng.chance(Ratio::percent(45));
+        let enable_storage_faults = prng.chance(Ratio::percent(70));
+        let enable_dual_write_failpoints = prng.chance(Ratio::percent(65));
+
+        let enable_workflows = prng.chance(Ratio::percent(75));
+        let enable_reclaim_jumps = prng.chance(Ratio::percent(55));
+        let enable_env_sync = desktop_local && prng.chance(Ratio::percent(70));
+        let enable_multi_client = prng.chance(Ratio::percent(50));
+        let enable_schedules = prng.chance(Ratio::percent(45));
+        let enable_worktree_delivery = enable_workflows && prng.chance(Ratio::percent(45));
+        let enable_project_archive = prng.chance(Ratio::percent(50));
+        let enable_sessions = prng.chance(Ratio::percent(60));
+        let enable_workflow_hot_update = enable_workflows && prng.chance(Ratio::percent(50));
+        let enable_review_pr = !enable_worktree_delivery && prng.chance(Ratio::percent(55));
+        let colocate_workflow_and_github = enable_review_pr || prng.chance(Ratio::percent(50));
+        let enable_drafts = prng.chance(Ratio::percent(60));
+        let enable_subscriptions = prng.chance(Ratio::percent(55));
+        let enable_bundle_ops = prng.chance(Ratio::percent(45));
+
+        // Burst/idle virtual-time cadence probabilities (exact `Ratio`).
+        let idle_on_probability = Ratio::percent(prng.range_inclusive(8, 20));
+        let idle_off_probability = Ratio::percent(prng.range_inclusive(35, 65));
+
+        let mut weights = [0u32; NUM_CHAOS_OP_KINDS];
+        for w in &mut weights[..RANDOMIZED_OP_KINDS] {
+            *w = prng.range_inclusive(1, 8) as u32;
+        }
+        weights[44] = prng.range_inclusive(6, 14) as u32;
+        weights[RANDOMIZED_OP_KINDS] = if enable_partitions || enable_crashes {
+            prng.range_inclusive(1, 3) as u32
+        } else {
+            0
+        };
+
+        if !enable_env_sync {
+            weights[10] = 0;
+        }
+        if !enable_workflows {
+            weights[11] = 0;
+            weights[12] = 0;
+            weights[13] = 0;
+            weights[14] = 0;
+        }
+        if !enable_github_faults {
+            weights[17] = 0;
+            weights[43] = 0;
+        }
+        if !enable_herdr_faults {
+            weights[18] = 0;
+        }
+        if !enable_partitions {
+            weights[19] = 0;
+        }
+        if !enable_crashes {
+            weights[20] = 0;
+        }
+        if !enable_client_bounce {
+            weights[21] = 0;
+        }
+        if !enable_clock_faults {
+            weights[23] = 0;
+        }
+        if !enable_stream_faults {
+            weights[24] = 0;
+        }
+        if !enable_multi_client {
+            weights[25] = 0;
+        }
+        if !enable_schedules {
+            weights[26] = 0;
+        }
+        if !enable_worktree_delivery {
+            weights[27] = 0;
+        }
+        if !enable_auth_faults {
+            weights[28] = 0;
+        }
+        if !enable_project_archive {
+            weights[29] = 0;
+        }
+        if !enable_storage_faults {
+            weights[30] = 0;
+        }
+        if !enable_half_open_blackhole {
+            weights[31] = 0;
+        }
+        if !enable_sessions {
+            weights[32] = 0;
+        }
+        if !enable_workflow_hot_update {
+            weights[33] = 0;
+        }
+        if !enable_review_pr {
+            weights[34] = 0;
+        }
+        if !enable_drafts {
+            weights[35] = 0;
+        }
+        if !enable_subscriptions {
+            weights[36] = 0;
+        }
+        if !enable_bundle_ops {
+            weights[37] = 0;
+        }
+        if !enable_dual_write_failpoints {
+            weights[38] = 0;
+        }
+
+        let topology = if desktop_local {
+            TopologyMode::DesktopLocal {
+                framed_local_transport,
+            }
+        } else {
+            TopologyMode::MobileRemoteOnly
+        };
+        let durability = if full_durability {
+            DurabilityMode::Full
+        } else {
+            DurabilityMode::Standard
+        };
+        let mut faults = FaultFlags::EMPTY;
+        faults.set_if(ChaosFault::Partitions, enable_partitions);
+        faults.set_if(ChaosFault::Crashes, enable_crashes);
+        faults.set_if(ChaosFault::ClientBounce, enable_client_bounce);
+        faults.set_if(ChaosFault::Herdr, enable_herdr_faults);
+        faults.set_if(ChaosFault::GitHub, enable_github_faults);
+        faults.set_if(ChaosFault::Clock, enable_clock_faults);
+        faults.set_if(ChaosFault::Stream, enable_stream_faults);
+        faults.set_if(ChaosFault::HalfOpenBlackhole, enable_half_open_blackhole);
+        faults.set_if(ChaosFault::Auth, enable_auth_faults);
+        faults.set_if(ChaosFault::Storage, enable_storage_faults);
+        faults.set_if(
+            ChaosFault::DualWriteFailpoints,
+            enable_dual_write_failpoints,
+        );
+        let mut features = FeatureFlags::EMPTY;
+        features.set_if(ChaosFeature::Workflows, enable_workflows);
+        features.set_if(ChaosFeature::ReclaimJumps, enable_reclaim_jumps);
+        features.set_if(ChaosFeature::EnvSync, enable_env_sync);
+        features.set_if(
+            ChaosFeature::ColocateWorkflowAndGitHub,
+            colocate_workflow_and_github,
+        );
+        features.set_if(ChaosFeature::MultiClient, enable_multi_client);
+        features.set_if(ChaosFeature::Schedules, enable_schedules);
+        features.set_if(ChaosFeature::WorktreeDelivery, enable_worktree_delivery);
+        features.set_if(ChaosFeature::ProjectArchive, enable_project_archive);
+        features.set_if(ChaosFeature::Sessions, enable_sessions);
+        features.set_if(ChaosFeature::WorkflowHotUpdate, enable_workflow_hot_update);
+        features.set_if(ChaosFeature::ReviewPr, enable_review_pr);
+        features.set_if(ChaosFeature::Drafts, enable_drafts);
+        features.set_if(ChaosFeature::Subscriptions, enable_subscriptions);
+        features.set_if(ChaosFeature::BundleOps, enable_bundle_ops);
+
+        let base_fail_rate =
+            base_fail_rate_ratio.numerator as f64 / base_fail_rate_ratio.denominator as f64;
+
+        Self {
+            sub_profile: ChaosSubProfile::ContinuousSwarm,
+            topology,
+            durability,
+            remote_hosts,
+            host_clock_skew_ms,
+            min_latency_ms,
+            max_latency_ms,
+            wan_rtt_min_ms,
+            wan_rtt_max_ms,
+            wan_asym_read_ms,
+            base_fail_rate_ratio,
+            base_fail_rate,
+            idle_on_probability,
+            idle_off_probability,
+            max_agents,
+            faults,
+            features,
+            weights,
+        }
+    }
+
     pub fn from_seed(seed: u64) -> Self {
         let sub_profile = ChaosSubProfile::from_seed(seed);
+        if sub_profile == ChaosSubProfile::ContinuousSwarm {
+            return Self::from_seed_continuous_swarm(seed);
+        }
         let mut rng = StdRng::seed_from_u64(seed ^ 0xA5A5_5A5A_C0DE_CAFE);
 
         let desktop_local = match sub_profile {
@@ -416,7 +697,7 @@ impl ChaosProfile {
                 true,                  // subscription.* ON
                 true,                  // project.export / project.import ON
             ),
-            ChaosSubProfile::FullMix => {
+            ChaosSubProfile::FullMix | ChaosSubProfile::ContinuousSwarm => {
                 let wf = rng.random_bool(0.90);
                 let deliv = wf && rng.random_bool(0.60);
                 let rev_pr = !deliv && rng.random_bool(0.75);
@@ -547,7 +828,7 @@ impl ChaosProfile {
                 weights[42] += 6; // AppFocus
                 weights[43] += 12; // GitHubPollingOp (close unmerged PR / 403 / 429 / PR notif)
             }
-            ChaosSubProfile::FullMix => {
+            ChaosSubProfile::FullMix | ChaosSubProfile::ContinuousSwarm => {
                 weights[0] += 3; // CreateCard
                 weights[1] += 3; // UpdateCard
                 weights[2] += 3; // MoveCard (ranked + stage)
@@ -715,7 +996,13 @@ impl ChaosProfile {
             host_clock_skew_ms,
             min_latency_ms,
             max_latency_ms,
+            wan_rtt_min_ms: min_latency_ms.saturating_mul(2),
+            wan_rtt_max_ms: max_latency_ms.saturating_mul(2),
+            wan_asym_read_ms: 0,
+            base_fail_rate_ratio: Ratio::zero(),
             base_fail_rate,
+            idle_on_probability: Ratio::zero(),
+            idle_off_probability: Ratio::one(),
             max_agents,
             faults,
             features,
@@ -996,6 +1283,11 @@ pub enum ChaosOp {
         downtime_ms: u64,
         drop_acp_sessions: bool,
     },
+    /// Quiet virtual-time stretch during burst/idle cadence (zero client mutations while timers,
+    /// heartbeats, cron schedules, and background sync settle).
+    IdleStretch {
+        duration_ms: u64,
+    },
 }
 
 /// Deterministic materialized operation for the full-stack WebUI participant in Chaos DST.
@@ -1030,6 +1322,11 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
     // `HostFreeze` is injected through its own RNG stream (never the main op stream) so adding it
     // does not reshuffle the ops, parameters or coverage of every pre-existing seed.
     let mut freeze_rng = StdRng::seed_from_u64(seed ^ 0xF4EE_2E00_5105_70B1);
+    // Burst/idle cadence uses its own zero-float `Prng` stream and only activates when
+    // `idle_on_probability.numerator > 0` (`ContinuousSwarm`), so existing seeds never shift.
+    let mut idle_prng = Prng::from_seed(seed ^ 0x1D1E_B057_CA05_2026);
+    let mut in_idle_phase = false;
+    let mut emitted_idle_phase = false;
     let freeze_weight = profile.weights[RANDOMIZED_OP_KINDS];
     let total_weight: u32 = profile.weights[..RANDOMIZED_OP_KINDS]
         .iter()
@@ -1298,6 +1595,26 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
         } else {
             op
         };
+        let op = if profile.idle_on_probability.numerator > 0 {
+            if !in_idle_phase
+                && (idle_prng.chance(profile.idle_on_probability)
+                    || (!emitted_idle_phase && max_ops >= 8 && step == max_ops / 2))
+            {
+                in_idle_phase = true;
+            }
+            if in_idle_phase {
+                emitted_idle_phase = true;
+                let duration_ms = idle_prng.range_inclusive(5_000, 35_000);
+                if idle_prng.chance(profile.idle_off_probability) {
+                    in_idle_phase = false;
+                }
+                ChaosOp::IdleStretch { duration_ms }
+            } else {
+                op
+            }
+        } else {
+            op
+        };
         let editor = match ui_rng.random_range(0..12) {
             0 => Some(EditorInteraction::SwitchWithPendingRead),
             1..=4 => Some(EditorInteraction::EditAt(ui_rng.random_range(12..120))),
@@ -1488,16 +1805,17 @@ mod tests {
 
     #[test]
     fn sub_profiles_cycle_deterministically_and_preserve_shrink_profile() {
-        let seen: BTreeSet<&str> = (0..6u64)
+        let seen: BTreeSet<&str> = (0..12u64)
             .map(|s| ChaosProfile::from_seed(s).sub_profile.snake_name())
             .collect();
-        assert_eq!(seen.len(), 6);
-        for (idx, expected) in ChaosSubProfile::ALL.iter().enumerate() {
-            let (prof, ops) = generate_ops(idx as u64, 15);
+        assert_eq!(seen.len(), ChaosSubProfile::ALL.len());
+        let sample_seeds = [0u64, 1, 2, 3, 4, 5, 11];
+        for (seed, expected) in sample_seeds.into_iter().zip(ChaosSubProfile::ALL.iter()) {
+            let (prof, ops) = generate_ops(seed, 15);
             assert_eq!(prof.sub_profile, *expected);
             assert_eq!(ops.len(), 15);
             // Replay of `generate_ops` yields identical profile and ops.
-            let (prof2, ops2) = generate_ops(idx as u64, 15);
+            let (prof2, ops2) = generate_ops(seed, 15);
             assert_eq!(prof2.sub_profile, prof.sub_profile);
             assert_eq!(ops2, ops);
         }
