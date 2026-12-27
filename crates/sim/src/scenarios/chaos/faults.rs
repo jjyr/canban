@@ -14,7 +14,7 @@ use crate::{
     herdr::RunFault,
     net::StreamFaultConfig,
     oracle::InvariantOracle,
-    world::{PRIMARY_CLIENT, SIM_PORT, SimWorld, StorageFaultKind},
+    world::{PRIMARY_CLIENT, SIM_PORT, SimWorld, StorageFaultKind, WalTruncateMode},
 };
 use anyhow::{Context, Result, ensure};
 use canban_pty::PtyBackend as _;
@@ -622,7 +622,16 @@ impl ChaosRunner<'_> {
                 let target = &self.core.all_hosts[*host_idx % self.core.all_hosts.len()];
                 let srv_name = server_key(target);
                 if world.server(srv_name).is_some() {
-                    world.crash_server(srv_name)?;
+                    if *host_idx % 2 == 1 {
+                        let mode = match (*host_idx / 2) % 3 {
+                            0 => WalTruncateMode::AppendTornTail,
+                            1 => WalTruncateMode::TruncatePartialFrame,
+                            _ => WalTruncateMode::CorruptUncommittedFrame,
+                        };
+                        world.crash_server_with_wal_truncate(srv_name, mode)?;
+                    } else {
+                        world.crash_server(srv_name)?;
+                    }
                     world.advance(Duration::from_millis(120))?;
                     world.bounce_server(srv_name)?;
                     world.hit("chaos.server_crash_bounce");

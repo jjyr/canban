@@ -1706,6 +1706,16 @@ impl SyncDurabilityOracle {
             gh_rows == 0,
             "[{host_name}] SQLite table github_issues must remain empty, found {gh_rows} rows"
         );
+        // Compute the TigerBeetle `StorageChecker`-style canonical logical digest over core durable
+        // tables (`projects`, `cards`, `comments`, `notes`, `global_env`) to verify deterministic
+        // logical readability on every integrity pass.
+        let _ = storage_canonical_digest_conn(conn).with_context(|| {
+            format!(
+                "[{host_name}] failed to compute SQLite canonical logical digest on {}",
+                db_path.display()
+            )
+        })?;
+        world.hit("oracle.storage_canonical_digest_checked");
         world.hit("oracle.sqlite_integrity_checked");
         if world.config.fs_durability == crate::world::FsDurability::Full
             && !world.config.sqlite_synchronous_off
@@ -1713,6 +1723,46 @@ impl SyncDurabilityOracle {
             world.hit("oracle.full_durability_checked");
         }
         Ok(())
+    }
+
+    /// Computes the deterministic FNV-1a canonical logical digest over core durable rows
+    /// (`projects`, `cards`, `comments`, `notes`, `global_env`) in `db_path`.
+    pub fn storage_canonical_digest(db_path: &Path) -> Result<u64> {
+        storage_canonical_digest(db_path)
+    }
+
+    /// Verifies that `host_name`'s SQLite database preserves the exact `expected_digest`
+    /// across a crash/bounce with zero intervening writes (`StorageChecker`-style verification).
+    pub fn verify_storage_canonical_digest_preserved(
+        &self,
+        world: &SimWorld,
+        host_name: &str,
+        expected_digest: u64,
+        context: &str,
+    ) -> Result<u64> {
+        let resolved = world.resolve_server_host_name(host_name);
+        let handle = world
+            .servers
+            .get(resolved)
+            .with_context(|| format!("Unknown server host '{host_name}'"))?;
+        let db_path = handle.home.join("canban.sqlite");
+        let conn = Connection::open_with_flags(
+            &db_path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .with_context(|| format!("open {} read-only for canonical digest", db_path.display()))?;
+        let (actual, sections) = storage_canonical_digest_with_sections(&conn)?;
+        world.hit("oracle.storage_canonical_digest_checked");
+        ensure!(
+            actual == expected_digest,
+            "[{resolved}] STORAGE CANONICAL DIGEST MISMATCH ({context}): expected 0x{expected_digest:016x}, got 0x{actual:016x} (sections: projects=0x{:016x}, cards=0x{:016x}, comments=0x{:016x}, notes=0x{:016x}, global_env=0x{:016x})",
+            sections[0],
+            sections[1],
+            sections[2],
+            sections[3],
+            sections[4],
+        );
+        Ok(actual)
     }
 
     /// #2 (P0 #2): At quiescence, no outbox items remain `Queued`, `InFlight`, OR unexpected `Failed`
@@ -1894,6 +1944,162 @@ impl SyncDurabilityOracle {
         }
         Ok(())
     }
+}
+
+/// Computes a deterministic FNV-1a logical digest over ordered core durable SQLite rows
+/// (`projects`, `cards`, `comments`, `notes`, `global_env`) in `db_path`, inspired by
+/// TigerBeetle's `StorageChecker`.
+pub fn storage_canonical_digest(db_path: &Path) -> Result<u64> {
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("open {} read-only for canonical digest", db_path.display()))?;
+    storage_canonical_digest_conn(&conn)
+}
+
+fn fnv1a_mix_bytes(h: &mut u64, bytes: &[u8]) {
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    for &b in bytes {
+        *h ^= u64::from(b);
+        *h = h.wrapping_mul(FNV_PRIME);
+    }
+}
+
+fn fnv1a_mix_field(h: &mut u64, bytes: &[u8]) {
+    fnv1a_mix_bytes(h, &(bytes.len() as u64).to_le_bytes());
+    fnv1a_mix_bytes(h, bytes);
+}
+
+fn fnv1a_mix_i64(h: &mut u64, value: i64) {
+    fnv1a_mix_bytes(h, &value.to_le_bytes());
+}
+
+fn storage_canonical_digest_conn(conn: &Connection) -> Result<u64> {
+    Ok(storage_canonical_digest_with_sections(conn)?.0)
+}
+
+fn storage_canonical_digest_with_sections(conn: &Connection) -> Result<(u64, [u64; 5])> {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h: u64 = FNV_OFFSET_BASIS;
+    let mut sections = [FNV_OFFSET_BASIS; 5];
+
+    // 1. projects (normalize the 5 legacy workflow stage execution fields scrubbed by
+    //    `AppServer::open_with_env` on first boot so a zero-write bounce preserves exact digest)
+    fnv1a_mix_field(&mut h, b"section:projects");
+    {
+        let mut stmt =
+            conn.prepare_cached("SELECT id, state, number, data FROM projects ORDER BY id ASC")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let raw_data = row.get_ref(3)?.as_str()?;
+            let canonical_data = match serde_json::from_str::<canban_types::Project>(raw_data) {
+                Ok(mut proj) => {
+                    for stage in &mut proj.workflow.stages {
+                        stage.execute = false;
+                        stage.profile = None;
+                        stage.instruction.clear();
+                        stage.on_completed = None;
+                        stage.require_human_review = false;
+                    }
+                    serde_json::to_string(&proj)?
+                }
+                Err(_) => raw_data.to_owned(),
+            };
+            let s = &mut sections[0];
+            for target in [&mut h, s] {
+                fnv1a_mix_field(target, row.get_ref(0)?.as_str()?.as_bytes());
+                fnv1a_mix_field(target, row.get_ref(1)?.as_str()?.as_bytes());
+                fnv1a_mix_i64(target, row.get::<_, i64>(2)?);
+                fnv1a_mix_field(target, canonical_data.as_bytes());
+            }
+        }
+    }
+
+    // 2. cards
+    fnv1a_mix_field(&mut h, b"section:cards");
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, COALESCE(project_id, ''), state, number, data FROM cards ORDER BY id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let s = &mut sections[1];
+            for target in [&mut h, s] {
+                fnv1a_mix_field(target, row.get_ref(0)?.as_str()?.as_bytes());
+                fnv1a_mix_field(target, row.get_ref(1)?.as_str()?.as_bytes());
+                fnv1a_mix_field(target, row.get_ref(2)?.as_str()?.as_bytes());
+                fnv1a_mix_i64(target, row.get::<_, i64>(3)?);
+                fnv1a_mix_field(target, row.get_ref(4)?.as_str()?.as_bytes());
+            }
+        }
+    }
+
+    // 3. comments (stored as `comment.created` / `comment.replied` rows in `events`)
+    fnv1a_mix_field(&mut h, b"section:comments");
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, COALESCE(project_id, ''), COALESCE(card_id, ''), state, number, data \
+             FROM events \
+             WHERE json_extract(data, '$.kind') IN ('comment.created', 'comment.replied') \
+             ORDER BY id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let s = &mut sections[2];
+            for target in [&mut h, s] {
+                fnv1a_mix_field(target, row.get_ref(0)?.as_str()?.as_bytes());
+                fnv1a_mix_field(target, row.get_ref(1)?.as_str()?.as_bytes());
+                fnv1a_mix_field(target, row.get_ref(2)?.as_str()?.as_bytes());
+                fnv1a_mix_field(target, row.get_ref(3)?.as_str()?.as_bytes());
+                fnv1a_mix_i64(target, row.get::<_, i64>(4)?);
+                fnv1a_mix_field(target, row.get_ref(5)?.as_str()?.as_bytes());
+            }
+        }
+    }
+
+    // 4. notes
+    fnv1a_mix_field(&mut h, b"section:notes");
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, COALESCE(project_id, ''), state, number, data FROM notes ORDER BY id ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let s = &mut sections[3];
+            for target in [&mut h, s] {
+                fnv1a_mix_field(target, row.get_ref(0)?.as_str()?.as_bytes());
+                fnv1a_mix_field(target, row.get_ref(1)?.as_str()?.as_bytes());
+                fnv1a_mix_field(target, row.get_ref(2)?.as_str()?.as_bytes());
+                fnv1a_mix_i64(target, row.get::<_, i64>(3)?);
+                fnv1a_mix_field(target, row.get_ref(4)?.as_str()?.as_bytes());
+            }
+        }
+    }
+
+    // 5. global_env (global-scoped entries in `env_entries`)
+    fnv1a_mix_field(&mut h, b"section:global_env");
+    {
+        let mut stmt = conn.prepare_cached(
+            "SELECT key, kind, COALESCE(value, ''), updated_at, deleted \
+             FROM env_entries \
+             WHERE scope = 'global' AND target_id = '' \
+             ORDER BY key ASC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let s = &mut sections[4];
+            for target in [&mut h, s] {
+                fnv1a_mix_field(target, row.get_ref(0)?.as_str()?.as_bytes());
+                fnv1a_mix_field(target, row.get_ref(1)?.as_str()?.as_bytes());
+                fnv1a_mix_field(target, row.get_ref(2)?.as_str()?.as_bytes());
+                fnv1a_mix_i64(target, row.get::<_, i64>(3)?);
+                fnv1a_mix_i64(target, row.get::<_, i64>(4)?);
+            }
+        }
+    }
+
+    Ok((h, sections))
 }
 
 fn collect_files_recursive(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
