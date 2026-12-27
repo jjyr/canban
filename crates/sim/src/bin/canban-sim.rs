@@ -153,11 +153,33 @@ struct RandomArgs {
     report_json: Option<PathBuf>,
 }
 
+/// Configuration arguments for `canban-sim perf`.
+#[derive(clap::Args, Clone, Debug)]
+struct PerfArgs {
+    /// Deterministic seed (default: 2026).
+    #[arg(long, default_value_t = 2026)]
+    seed: u64,
+    /// Number of deterministic workload operations (default: 40).
+    #[arg(long, default_value_t = 40)]
+    ops: usize,
+    /// Fixed one-way link latency in milliseconds (default: 150).
+    #[arg(long, default_value_t = 150)]
+    rtt_ms: u64,
+    /// Enforce deterministic performance and message-amplification budgets (exit non-zero on violation).
+    #[arg(long)]
+    assert_budgets: bool,
+    /// Optional path to write a structured JSON performance report (written on both pass and fail).
+    #[arg(long)]
+    report_json: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run one complete deterministic simulation round (all 18 scripted scenarios + chaos),
     /// or replay a specific `--seed` / `--scenario` or `--replay-file`.
     Run(RunArgs),
+    /// Run a fixed deterministic multi-host performance & message-amplification benchmark.
+    Perf(PerfArgs),
     /// Shrink a failing `chaos` seed down to a minimal reproducing operation sequence.
     Shrink {
         /// Failing chaos seed to minimize.
@@ -3099,11 +3121,47 @@ fn run_random(args: RandomArgs) -> Result<()> {
     cov_res
 }
 
+fn run_perf_cmd(args: PerfArgs) -> Result<()> {
+    trace::reset_thread_coverage();
+    wire_telemetry::reset_thread_wire_telemetry();
+
+    let report = scenarios::perf_benchmark::run_perf(scenarios::perf_benchmark::PerfConfig {
+        seed: args.seed,
+        ops: args.ops,
+        rtt_ms: args.rtt_ms,
+    })?;
+
+    print!("{}", report.format_summary());
+
+    if let Some(path) = args.report_json.as_deref() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create perf report directory {}", parent.display()))?;
+        }
+        let payload = serde_json::to_string_pretty(&report.to_json())
+            .context("serialize perf JSON report")?;
+        std::fs::write(path, format!("{payload}\n"))
+            .with_context(|| format!("write perf JSON report {}", path.display()))?;
+    }
+
+    if args.assert_budgets && !report.budgets_passed {
+        bail!(
+            "Performance budget gate FAILED ({} violation(s)):\n  - {}",
+            report.budget_violations.len(),
+            report.budget_violations.join("\n  - ")
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         None => run_suite(RunArgs::default()),
         Some(Command::Run(args)) => run_suite(args),
+        Some(Command::Perf(args)) => run_perf_cmd(args),
         Some(Command::Shrink { seed, ops }) => run_shrink_cmd(seed, ops),
         Some(Command::Random(args)) => run_random(args),
         Some(Command::Corpus {

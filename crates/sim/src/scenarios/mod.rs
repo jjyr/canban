@@ -27,6 +27,7 @@ pub mod multihost_chat_fastpath;
 pub mod multihost_chief_aggregation;
 pub mod multihost_ui_interaction;
 pub mod notifications;
+pub mod perf_benchmark;
 pub mod project_import_export;
 pub mod reclaim;
 pub mod remote_faults;
