@@ -2454,6 +2454,12 @@ impl ChaosRunner<'_> {
                 .iter()
                 .all(|r| host_is_connected(w, PRIMARY_CLIENT, r)))
         })?;
+        // Settle harness-driven external actors (cardless scheduled runs that wait on simulated
+        // worker `execution.report` and open human permission prompts) before faulting `dead`,
+        // so they cannot hold `max_agents` slots indefinitely and starve healthy-core outbox
+        // drains (e.g. queued `chat.send` retrying on `Agent concurrency budget reached`).
+        self.cleanup_schedules_and_github_before_quiesce(world)?;
+        self.resolve_open_permissions_before_quiesce(world)?;
         let pid_of = |host: &str| -> String {
             self.core
                 .host_projects
