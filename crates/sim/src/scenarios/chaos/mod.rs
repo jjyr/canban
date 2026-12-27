@@ -401,6 +401,7 @@ fn matches_domain_err(domain: ChaosOpDomain, msg: &str) -> bool {
             &[
                 "unknown workflow",
                 "resolved cards do not",
+                "resolved tasks do not need a new review",
                 "unknown card",
                 "card not found",
                 "unknown terminal",
@@ -477,6 +478,7 @@ fn matches_domain_err(domain: ChaosOpDomain, msg: &str) -> bool {
                 "is archived",
                 "restore the card before",
                 "restore the task before",
+                "resolved tasks do not need a new review",
                 "revision",
                 "stale",
                 "conflict",
