@@ -394,6 +394,141 @@ class DstSoakIssueTests(unittest.TestCase):
         self.assertLess(len(guarded.encode("utf-8")), 60_000)
         self.assertEqual(guarded.count("```") % 2, 0, "truncated body must close open code fences")
 
+    def test_perf_report_summary_throughput_and_cold_top_10(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="dst-soak-perf-") as tmpdir:
+            tmp = pathlib.Path(tmpdir)
+            corpus_path = tmp / "corpus.json"
+            gate_a_path = tmp / "gate-a.json"
+            perf_path = tmp / "perf.json"
+            soak_path = tmp / "soak.json"
+            summary_path = tmp / "summary.md"
+            title_path = tmp / "title.txt"
+            body_path = tmp / "body.md"
+
+            corpus_path.write_text(json.dumps(_passing_report("corpus", "corpus", 35)), encoding="utf-8")
+            gate_a_path.write_text(json.dumps(_passing_report("run", "all", 50, 517)), encoding="utf-8")
+
+            soak = _passing_report("random", "chaos", 120, 131)
+            soak["elapsed_secs"] = 300.0
+            soak["coverage"]["cold_top_10"] = [
+                {"name": "chaos.host_freeze_unfreeze", "count": 1},
+                {"name": "chaos.auth_revoke_recover", "count": 2},
+            ]
+            soak_path.write_text(json.dumps(soak), encoding="utf-8")
+
+            perf_ok = {
+                "seed": 2026,
+                "ops": 40,
+                "rtt_ms": 150,
+                "digest": "0xdeadbeef01234567",
+                "virtual_elapsed_ms": 48200,
+                "app_state_calls_total": 18,
+                "wire_frames_total": 312,
+                "wire_bytes_total": 98304,
+                "dial_count_total": 3,
+                "max_snapshot_bytes": 65536,
+                "budgets_passed": True,
+                "budget_violations": [],
+            }
+            perf_path.write_text(json.dumps(perf_ok), encoding="utf-8")
+
+            rc = dst_soak_issue.main(
+                [
+                    "--corpus-report",
+                    str(corpus_path),
+                    "--gate-a-report",
+                    str(gate_a_path),
+                    "--perf-report",
+                    str(perf_path),
+                    "--soak-report",
+                    str(soak_path),
+                    "--corpus-rc",
+                    "0",
+                    "--gate-a-rc",
+                    "0",
+                    "--perf-rc",
+                    "0",
+                    "--soak-rc",
+                    "0",
+                    "--commit",
+                    "e9884d2f000000",
+                    "--ref",
+                    "main",
+                    "--out-summary",
+                    str(summary_path),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            summary = summary_path.read_text(encoding="utf-8")
+            self.assertIn("PASSED", summary)
+            self.assertIn("| Perf Mode |", summary)
+            self.assertIn("virtual_elapsed_ms=48200", summary)
+            self.assertIn("app_state_calls_total=18", summary)
+            self.assertIn("max_snapshot_bytes=65536", summary)
+            self.assertIn("budgets_passed=true", summary)
+            self.assertIn("24.0 seeds/min", summary)
+            self.assertIn("`chaos.host_freeze_unfreeze=1`", summary)
+            self.assertIn("`chaos.auth_revoke_recover=2`", summary)
+
+            # Now simulate a Perf Mode budget failure while all other phases pass.
+            perf_fail = dict(perf_ok)
+            perf_fail["app_state_calls_total"] = 99
+            perf_fail["budgets_passed"] = False
+            perf_fail["budget_violations"] = ["app_state_calls_total 99 exceeded budget 30"]
+            perf_path.write_text(json.dumps(perf_fail), encoding="utf-8")
+
+            rc_fail = dst_soak_issue.main(
+                [
+                    "--corpus-report",
+                    str(corpus_path),
+                    "--gate-a-report",
+                    str(gate_a_path),
+                    "--perf-report",
+                    str(perf_path),
+                    "--soak-report",
+                    str(soak_path),
+                    "--corpus-rc",
+                    "0",
+                    "--gate-a-rc",
+                    "0",
+                    "--perf-rc",
+                    "1",
+                    "--soak-rc",
+                    "0",
+                    "--run-url",
+                    "https://github.com/jjyr/canban/actions/runs/555",
+                    "--run-number",
+                    "555",
+                    "--commit",
+                    "e9884d2f000000",
+                    "--ref",
+                    "main",
+                    "--artifact-name",
+                    "dst-soak-logs-555-1",
+                    "--out-title",
+                    str(title_path),
+                    "--out-body",
+                    str(body_path),
+                    "--out-summary",
+                    str(summary_path),
+                ]
+            )
+            self.assertEqual(rc_fail, 0)
+            title = title_path.read_text(encoding="utf-8").strip()
+            body = body_path.read_text(encoding="utf-8")
+            summary_fail = summary_path.read_text(encoding="utf-8")
+
+            self.assertEqual(
+                title,
+                "[DST] Scheduled DST Perf Mode failed (app_state_calls_total 99 exceeded budget 30)",
+            )
+            self.assertIn("FAILED", summary_fail)
+            self.assertIn("budgets_passed=false", summary_fail)
+            self.assertIn("app_state_calls_total 99 exceeded budget 30", body)
+            self.assertIn("perf --seed 2026 --ops 40 --rtt-ms 150 --assert-budgets", body)
+            self.assertIn("24.0 seeds/min", body)
+            self.assertIn("`chaos.host_freeze_unfreeze=1`", body)
+
 
 if __name__ == "__main__":
     unittest.main()
