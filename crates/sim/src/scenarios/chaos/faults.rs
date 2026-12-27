@@ -2605,13 +2605,24 @@ impl ChaosRunner<'_> {
                         {
                             continue;
                         }
+                        // Mirror `SimWorld::all_clients_quiesced`: per-card FIFO outbox items
+                        // queued behind a `Conflict` or `Failed` head on the same `(host, card)`
+                        // cannot drain until end-of-chaos conflict resolution runs. Non-conflicted
+                        // `Queued` items and any `InFlight` item must still drain completely.
                         let queued = items.iter().any(|i| {
-                            i.host_id == *host
-                                && matches!(
-                                    i.state,
-                                    canban_types::SyncItemState::Queued
-                                        | canban_types::SyncItemState::InFlight
-                                )
+                            if i.host_id != *host {
+                                return false;
+                            }
+                            match i.state {
+                                canban_types::SyncItemState::InFlight => true,
+                                canban_types::SyncItemState::Queued => {
+                                    let raw_card =
+                                        canban_types::unqualified_entity_id(&i.card_id).to_owned();
+                                    !conflict_cards.contains(&(i.host_id.clone(), raw_card))
+                                }
+                                canban_types::SyncItemState::Conflict
+                                | canban_types::SyncItemState::Failed => false,
+                            }
                         });
                         ensure!(
                             !queued,

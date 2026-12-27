@@ -157,6 +157,12 @@ pub fn check_acp_payload_invariants(world: &SimWorld) -> Result<()> {
                     let is_workflow_rework_or_retry_prompt = user_text.starts_with("Card #")
                         && (user_text.contains("\n\nHuman rework feedback for this visit:")
                             || user_text.contains("\n\nEarlier workflow step outputs:")
+                            || (rec
+                                .client_request_key
+                                .as_deref()
+                                .is_some_and(|k| k.starts_with("wf:"))
+                                && rec.prompt_blocks.len() == 1
+                                && !user_text.contains("\nCard #"))
                             || (rec.thread_id.is_none()
                                 && rec.trigger_message_id.is_none()
                                 && rec.client_request_key.is_none()));

@@ -36,3 +36,5 @@ chaos 14322244997025178917 50 # Heal stale half-open remote stream before chaos 
 chaos 17441131338566973082 50 # Guard GitHub chaos fault arming against active net/stream faults and paused/archived projects (zero vacuous faults)
 chaos 3916877923910640221 50 # Guard offline AcpFaultChaos EOF arms, resolve open permission PendingActions pre-quiescence, and skip redundant app.state polls on deferred outbox retries
 chaos 7179105380568650329 50 # harness all_framed_local_caches_converged polled counted app.state (~786 calls) in quiesce; now uncounted revision probe
+chaos 1332175025761523336 60 # Partial-core liveness must allow per-card Queued outbox items blocked behind pre-existing Conflict/Failed head
+chaos 8865501286895678023 60 # ACP warm-turn prompt replay oracle must not false-positive on distinct wf: hot-updated card step prompts
