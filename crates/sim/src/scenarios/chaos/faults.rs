@@ -1781,22 +1781,34 @@ impl ChaosRunner<'_> {
                         }
                         2 => {
                             // FP #3: `FP_GITHUB_AFTER_PR_WRITE_BEFORE_DB`
+                            let wf_stream_cfg = world
+                                .stream_fault_policy()
+                                .effective_config(Some(&self.wf.wf_host));
                             let wf_reachable = world.client_named(PRIMARY_CLIENT).is_some()
                                 && (self.wf.wf_host == "local"
                                     || (!self
                                         .faults
                                         .partitioned_remotes
                                         .contains(&self.wf.wf_host)
+                                        && !world.link_has_active_net_fault(
+                                            PRIMARY_CLIENT,
+                                            &self.wf.wf_host,
+                                        )
+                                        && !wf_stream_cfg.is_half_open_blackhole()
                                         && !self.faults.auth.is_host_revoked(&self.wf.wf_host)
                                         && host_is_connected(
                                             world,
                                             PRIMARY_CLIENT,
                                             &self.wf.wf_host,
                                         )));
+                            let gh_not_rate_limited =
+                                world.server(&self.wf.wf_host).is_some_and(|s| {
+                                    s.github_rate_limit_blocked_until(s.now_ms()).is_none()
+                                });
                             if self.profile.has_feature(ChaosFeature::ReviewPr)
                                 && wf_reachable
                                 && self.wf.gh_host == self.wf.wf_host
-                                && world.server(&self.wf.wf_host).is_some()
+                                && gh_not_rate_limited
                             {
                                 let raw_wf_pid = strip_host_id(&self.wf.wf_pid);
                                 let candidate = world
@@ -1876,8 +1888,18 @@ impl ChaosRunner<'_> {
                                             ChaosActiveFaults::default(),
                                         )? && prev["merge_allowed"] == true
                                             && let Some(token) = prev["token"].as_str()
+                                            && (self.wf.wf_host == "local"
+                                                || host_is_connected(
+                                                    world,
+                                                    PRIMARY_CLIENT,
+                                                    &self.wf.wf_host,
+                                                ))
                                             && let Some(fresh_rev) = world
                                                 .server(&self.wf.wf_host)
+                                                .filter(|s| {
+                                                    s.github_rate_limit_blocked_until(s.now_ms())
+                                                        .is_none()
+                                                })
                                                 .and_then(|s| s.snapshot().ok())
                                                 .and_then(|snap| {
                                                     snap.cards
