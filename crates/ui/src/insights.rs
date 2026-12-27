@@ -1967,6 +1967,16 @@ fn render_proportional_bar(segments: &[(String, u64, AdaptiveColor)]) -> View {
         )
 }
 
+fn format_chart_peak_scale(ms: u64) -> String {
+    if ms >= 3_600_000 {
+        let hours = ms as f64 / 3_600_000.0;
+        let s = format!("{hours:.1}");
+        format!("{}h", s.trim_end_matches(".0"))
+    } else {
+        format_duration_compact(ms)
+    }
+}
+
 /// Full-width dual-color Time stacked bars (Agent + Me) with overlaid Tasks polyline + dots.
 fn render_combo_chart(points: &[ChartPoint]) -> View {
     if points.is_empty() {
@@ -2113,9 +2123,10 @@ fn render_combo_chart(points: &[ChartPoint]) -> View {
         })
         .collect();
 
-    view()
-        .w_full()
-        .h(px(CARD_CHART_H))
+    let plot = view()
+        .flex_1()
+        .min_w(px(0.))
+        .h_full()
         .relative()
         // Subtle top & baseline grid hairlines
         .child(
@@ -2159,7 +2170,35 @@ fn render_combo_chart(points: &[ChartPoint]) -> View {
                 .flex_row()
                 .items_stretch()
                 .children(hit_cols),
-        )
+        );
+
+    let mut row = view()
+        .w_full()
+        .h(px(CARD_CHART_H))
+        .flex_row()
+        .items_stretch()
+        .gap_1p5()
+        .child(plot);
+
+    if max_ms > 0 {
+        row = row.child(
+            view()
+                .flex_shrink_0()
+                .h_full()
+                .pt(px(2.))
+                .items_end()
+                .justify_start()
+                .child(
+                    text(format_chart_peak_scale(max_ms))
+                        .font_family(MONO_FONT)
+                        .tabular_nums()
+                        .text_size(px(10.))
+                        .text_color(MUTED),
+                ),
+        );
+    }
+
+    row
 }
 
 fn render_two_col_grid(narrow: bool, cards: Vec<AnyElement>) -> View {

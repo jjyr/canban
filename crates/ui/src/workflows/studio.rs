@@ -1123,7 +1123,7 @@ fn stage_canvas(ctx: Ctx) -> AnyElement {
 
     let lanes_row = view()
         .flex_row()
-        .items_stretch()
+        .items_start()
         .gap_2p5()
         .flex_1()
         .child(each(
@@ -1131,6 +1131,20 @@ fn stage_canvas(ctx: Ctx) -> AnyElement {
             |lane| lane.id.clone(),
             move |lane, _| stage_lane(ctx, lane),
         ));
+
+    let show_workflow_name = move || {
+        let selected = state.selected.get();
+        let stem = selected
+            .strip_suffix(".yaml")
+            .or_else(|| selected.strip_suffix(".yml"))
+            .unwrap_or(&selected);
+        graph.with(|g| {
+            let name = g.workflow_name.trim();
+            !name.is_empty()
+                && !name.eq_ignore_ascii_case(&selected)
+                && !name.eq_ignore_ascii_case(stem)
+        })
+    };
 
     view()
         .w_full()
@@ -1146,14 +1160,11 @@ fn stage_canvas(ctx: Ctx) -> AnyElement {
                 .padding_y(0.)
                 .left_gap(SPACE_SM)
                 .right_gap(SPACE_SM)
-                .left(icon_tinted(Icon::Trigger, ACCENT).w(px(15.)).h(px(15.)))
-                .left(label("Stages").font_weight(FontWeight::SEMIBOLD))
-                .left(muted("·"))
-                .left(
+                .left(when(show_workflow_name, move || {
                     label(move || graph.with(|g| g.workflow_name.clone()))
-                        .font_weight(FontWeight::MEDIUM)
-                        .truncate(),
-                )
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                }))
                 .left(when(
                     move || graph.with(|g| g.workflow_enabled),
                     move || status("Active", Tone::Success),
@@ -1188,9 +1199,9 @@ fn stage_canvas(ctx: Ctx) -> AnyElement {
                     move || {
                         ctx.graph.with(|g| {
                             if g.workflow_env.is_empty() {
-                                "Env…".to_owned()
+                                "Env".to_owned()
                             } else {
-                                format!("Env ({})…", g.workflow_env.len())
+                                format!("Env ({})", g.workflow_env.len())
                             }
                         })
                     },
@@ -1362,7 +1373,6 @@ fn stage_lane(ctx: Ctx, lane: ReadSignal<LaneModel>) -> impl IntoElement {
     let lane_for_end = lane_id.clone();
     let body = view()
         .gap_1p5()
-        .flex_1()
         .child(when(
             move || lane.with(|l| l.nodes.is_empty()),
             move || {
@@ -1455,7 +1465,7 @@ fn stage_lane(ctx: Ctx, lane: ReadSignal<LaneModel>) -> impl IntoElement {
 
     view()
         .flex_row()
-        .items_stretch()
+        .items_start()
         .gap_2p5()
         .flex_1()
         .min_w(px(268.))
@@ -1463,7 +1473,7 @@ fn stage_lane(ctx: Ctx, lane: ReadSignal<LaneModel>) -> impl IntoElement {
             move || lane.with(|l| l.index > 0),
             move || {
                 view()
-                    .justify_center()
+                    .pt(px(14.))
                     .items_center()
                     .child(icon(Icon::Forward).w(px(14.)).h(px(14.)).opacity(0.55))
             },

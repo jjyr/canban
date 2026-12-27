@@ -18,7 +18,7 @@ use crate::insights::model::{
 use crate::presenter::*;
 use canban_ui_kit::{tokens::*, *};
 use nsh_base::nav_page;
-use nsh_core::{Haptic, prelude::*};
+use nsh_core::{Haptic, element::header::HeaderItem, prelude::*};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum MobileInsightsTab {
@@ -28,6 +28,22 @@ enum MobileInsightsTab {
     Effort,
 }
 
+fn range_short_label(range: RangeWindow) -> &'static str {
+    match range {
+        RangeWindow::Days30 => "30D",
+        RangeWindow::Days90 => "90D",
+        _ => "14D",
+    }
+}
+
+fn next_range(range: RangeWindow) -> RangeWindow {
+    match range {
+        RangeWindow::Days14 => RangeWindow::Days30,
+        RangeWindow::Days30 => RangeWindow::Days90,
+        _ => RangeWindow::Days14,
+    }
+}
+
 fn seg_button(label_txt: &'static str, active: bool, on_click: impl Fn() + 'static) -> AnyElement {
     press_target()
         .flex_1()
@@ -35,7 +51,7 @@ fn seg_button(label_txt: &'static str, active: bool, on_click: impl Fn() + 'stat
         .px_2()
         .rounded(px(RADIUS_MD))
         .bg(if active {
-            SURFACE.resolve()
+            ELEVATED.resolve()
         } else {
             CLEAR.resolve()
         })
@@ -129,8 +145,140 @@ fn render_kpi_strip(dash: &Dashboard) -> View {
     kpi_grid_2x2([lev_item, fp_item, cache_item, ctx_item])
 }
 
+fn format_sparkline_peak(ms: u64) -> String {
+    if ms >= 3_600_000 {
+        let hours = ms as f64 / 3_600_000.0;
+        let s = format!("{hours:.1}");
+        format!("{}h", s.trim_end_matches(".0"))
+    } else {
+        format_duration_compact(ms)
+    }
+}
+
+fn render_activity_sparkline(dash: &Dashboard) -> Option<View> {
+    const BAR_SLOTS: usize = 14;
+    const CHART_H: f32 = 64.0;
+    const USABLE_H: f32 = 52.0;
+
+    if dash.day_rows.is_empty() {
+        return None;
+    }
+
+    let bars: Vec<u64> = if dash.day_rows.len() <= BAR_SLOTS {
+        dash.day_rows
+            .iter()
+            .map(|r| r.agent_ms.saturating_add(r.dwell_total_ms()))
+            .collect()
+    } else {
+        let n = dash.day_rows.len();
+        (0..BAR_SLOTS)
+            .map(|slot| {
+                let start = slot * n / BAR_SLOTS;
+                let end = ((slot + 1) * n / BAR_SLOTS).max(start + 1).min(n);
+                dash.day_rows[start..end].iter().fold(0u64, |acc, r| {
+                    acc.saturating_add(r.agent_ms)
+                        .saturating_add(r.dwell_total_ms())
+                })
+            })
+            .collect()
+    };
+
+    let max_ms = bars.iter().copied().max().unwrap_or(0);
+    let total_ms: u64 = bars.iter().copied().fold(0u64, u64::saturating_add);
+    let start_label = dash
+        .day_rows
+        .first()
+        .map(|r| r.short_label.clone())
+        .unwrap_or_default();
+    let end_label = dash
+        .day_rows
+        .last()
+        .map(|r| r.short_label.clone())
+        .unwrap_or_default();
+
+    let cols: Vec<AnyElement> = bars
+        .into_iter()
+        .map(|ms| {
+            let bar = if ms == 0 || max_ms == 0 {
+                view()
+                    .w_full()
+                    .h(px(2.))
+                    .rounded(px(RADIUS_SM))
+                    .bg(BORDER_SUBTLE)
+            } else {
+                let h = ((ms as f32 / max_ms as f32) * USABLE_H).clamp(4.0, USABLE_H);
+                view().w_full().h(px(h)).rounded(px(RADIUS_SM)).bg(ACCENT)
+            };
+            view()
+                .flex_1()
+                .min_w(px(0.))
+                .h_full()
+                .justify_end()
+                .child(bar)
+                .into_element()
+        })
+        .collect();
+
+    let peak_label = if max_ms > 0 {
+        format!("Peak {}", format_sparkline_peak(max_ms))
+    } else {
+        "0m".to_owned()
+    };
+
+    let mut section = view()
+        .w_full()
+        .gap_2()
+        .child(
+            view().px_4().child(section_header(
+                "ACTIVITY",
+                Some(
+                    mobile_footnote(peak_label)
+                        .tabular_nums()
+                        .flex_shrink_0()
+                        .into_element(),
+                ),
+            )),
+        )
+        .child(
+            view().px_4().child(
+                view()
+                    .w_full()
+                    .h(px(CHART_H))
+                    .pt(px(6.))
+                    .pb(px(4.))
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(BORDER_SUBTLE)
+                    .flex_row()
+                    .items_end()
+                    .gap_1()
+                    .children(cols),
+            ),
+        );
+
+    if !start_label.is_empty() || !end_label.is_empty() || total_ms > 0 {
+        section = section.child(
+            view()
+                .px_4()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(mobile_footnote(start_label).tabular_nums())
+                .child(mobile_footnote(format_duration_compact(total_ms)).tabular_nums())
+                .child(mobile_footnote(end_label).tabular_nums()),
+        );
+    }
+
+    Some(section)
+}
+
 fn render_overview_tab(dash: &Dashboard) -> View {
     let mut out = view().w_full().gap_4();
+
+    if let Some(sparkline) = render_activity_sparkline(dash) {
+        out = out.child(sparkline);
+    }
 
     // Projects leverage list
     let mut projects = dash.project_stats.clone();
@@ -285,15 +433,14 @@ fn render_tokens_tab(state: MobileState, dash: &Dashboard) -> View {
         let sub_pct = (sub_share * 100.0).round() as usize;
         out = out
             .child(
-                view()
-                    .px_4()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .child(section_header("MAIN / SUBAGENT", None))
-                    .child(mobile_footnote(format!(
-                        "Main {main_pct}% · Sub {sub_pct}%"
-                    ))),
+                view().px_4().child(section_header(
+                    "MAIN / SUBAGENT",
+                    Some(
+                        mobile_footnote(format!("Main {main_pct}% · Sub {sub_pct}%"))
+                            .flex_shrink_0()
+                            .into_element(),
+                    ),
+                )),
             )
             .child(
                 view().px_4().child(
@@ -614,92 +761,115 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
     let body = scroll()
         .flex_1()
         .min_h(px(0.))
-        .child(view().w_full().pb_8().gap_3().child(dynamic(move || {
-            let range = ui.insights.range.get();
-            let tab = active_tab.get();
-
-            let range_bar = view().px_4().pt_2().child(
-                view()
-                    .w_full()
-                    .p_0p5()
-                    .rounded(px(RADIUS))
-                    .bg(INSET)
-                    .flex_row()
-                    .gap_0p5()
-                    .child(seg_button("14D", range == RangeWindow::Days14, move || {
-                        ui.insights.range.set(RangeWindow::Days14);
-                    }))
-                    .child(seg_button("30D", range == RangeWindow::Days30, move || {
-                        ui.insights.range.set(RangeWindow::Days30);
-                    }))
-                    .child(seg_button("90D", range == RangeWindow::Days90, move || {
-                        ui.insights.range.set(RangeWindow::Days90);
-                    })),
-            );
-
-            let tab_bar = view().px_4().child(
-                view()
-                    .w_full()
-                    .p_0p5()
-                    .rounded(px(RADIUS))
-                    .bg(INSET)
-                    .flex_row()
-                    .gap_0p5()
-                    .child(seg_button(
-                        "Overview",
-                        tab == MobileInsightsTab::Overview,
-                        move || active_tab.set(MobileInsightsTab::Overview),
-                    ))
-                    .child(seg_button(
-                        "Tokens",
-                        tab == MobileInsightsTab::Tokens,
-                        move || active_tab.set(MobileInsightsTab::Tokens),
-                    ))
-                    .child(seg_button(
-                        "Effort",
-                        tab == MobileInsightsTab::Effort,
-                        move || active_tab.set(MobileInsightsTab::Effort),
-                    )),
-            );
-
-            let Some(dash) = crate::insights::compute_dashboard_for_ui(ui) else {
-                return view()
-                    .w_full()
-                    .gap_3()
-                    .child(range_bar)
-                    .child(empty_state(
-                        Icon::Insights,
-                        Tone::Neutral,
-                        "Loading insights",
-                        "",
-                        None,
-                    ))
-                    .into_element();
-            };
-
-            let tab_body = match tab {
-                MobileInsightsTab::Overview => render_overview_tab(&dash),
-                MobileInsightsTab::Tokens => render_tokens_tab(state, &dash),
-                MobileInsightsTab::Effort => render_effort_tab(ui, &dash),
-            };
-
+        .child(
             view()
                 .w_full()
+                .pt_2()
+                .pb_8()
                 .gap_3()
-                .child(range_bar)
-                .child(render_kpi_strip(&dash))
-                .child(tab_bar)
-                .child(tab_body)
-                .into_element()
-        })));
+                .child(dynamic(move || {
+                    let tab = active_tab.get();
+
+                    let tab_bar = view().px_4().child(
+                        view()
+                            .w_full()
+                            .p_0p5()
+                            .rounded(px(RADIUS))
+                            .bg(INSET)
+                            .flex_row()
+                            .gap_0p5()
+                            .child(seg_button(
+                                "Overview",
+                                tab == MobileInsightsTab::Overview,
+                                move || active_tab.set(MobileInsightsTab::Overview),
+                            ))
+                            .child(seg_button(
+                                "Tokens",
+                                tab == MobileInsightsTab::Tokens,
+                                move || active_tab.set(MobileInsightsTab::Tokens),
+                            ))
+                            .child(seg_button(
+                                "Effort",
+                                tab == MobileInsightsTab::Effort,
+                                move || active_tab.set(MobileInsightsTab::Effort),
+                            )),
+                    );
+
+                    let Some(dash) = crate::insights::compute_dashboard_for_ui(ui) else {
+                        return view()
+                            .w_full()
+                            .gap_3()
+                            .child(empty_state(
+                                Icon::Insights,
+                                Tone::Neutral,
+                                "Loading insights",
+                                "",
+                                None,
+                            ))
+                            .into_element();
+                    };
+
+                    let tab_body = match tab {
+                        MobileInsightsTab::Overview => render_overview_tab(&dash),
+                        MobileInsightsTab::Tokens => render_tokens_tab(state, &dash),
+                        MobileInsightsTab::Effort => render_effort_tab(ui, &dash),
+                    };
+
+                    view()
+                        .w_full()
+                        .gap_3()
+                        .child(render_kpi_strip(&dash))
+                        .child(tab_bar)
+                        .child(tab_body)
+                        .into_element()
+                })),
+        );
 
     let mut page = nav_page().title("Insights");
     if is_ios() {
-        let reconnect = ios_header_reconnect_item(ui, state, None);
-        if let Some(item) = reconnect {
-            page = page.header_right_items(vec![item]);
+        let mut items = Vec::new();
+        items.push(
+            HeaderItem::symbol("calendar")
+                .key("mobile-insights-range")
+                .label(range_short_label(ui.insights.range.get_untracked()))
+                .on_press(move || {
+                    trigger_haptic(Haptic::Selection);
+                    let cur = ui.insights.range.get_untracked();
+                    ui.insights.range.set(next_range(cur));
+                }),
+        );
+        if let Some(item) = ios_header_reconnect_item(ui, state, None) {
+            items.push(item);
         }
+        page = page.header_right_items(items);
     } else {
+        let range_trigger = press_target()
+            .min_h(px(44.))
+            .px_1()
+            .items_center()
+            .justify_center()
+            .active(|s| s.opacity(0.72))
+            .accessibility_label(Some(SharedString::from("Switch insights range")))
+            .on_press(move |_: &()| {
+                trigger_haptic(Haptic::Selection);
+                let cur = ui.insights.range.get_untracked();
+                ui.insights.range.set(next_range(cur));
+            })
+            .child(
+                view()
+                    .px_2p5()
+                    .py_1()
+                    .rounded(px(RADIUS_SM))
+                    .bg(INSET)
+                    .child(
+                        text(move || range_short_label(ui.insights.range.get()))
+                            .tabular_nums()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(TEXT),
+                    ),
+            )
+            .into_element();
         page = page.header(mobile_pushed_header(
             ui,
             state,
@@ -707,7 +877,7 @@ pub fn pushed_page(ui: Ui, state: MobileState) -> impl IntoElement {
             "Settings",
             move || state.pop(),
             mobile_title("Insights").truncate().min_w(px(0.)),
-            None,
+            Some(range_trigger),
         ));
     }
 
