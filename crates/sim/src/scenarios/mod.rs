@@ -15,6 +15,7 @@ pub mod chat_to_kanban_delivery;
 pub mod client_pages;
 pub mod codex_subagent;
 pub mod env_sync;
+pub mod exhaustive_fsm;
 mod file_editor_ui;
 pub mod github_sync;
 pub mod herdr_lifecycle;
@@ -122,6 +123,7 @@ pub enum Scenario {
     TokenUsage,
     WorkbenchAnnotations,
     WorkflowGuardrails,
+    ExhaustiveFsm,
     Chaos,
 }
 
@@ -174,6 +176,7 @@ impl Scenario {
         Scenario::TokenUsage,
         Scenario::WorkbenchAnnotations,
         Scenario::WorkflowGuardrails,
+        Scenario::ExhaustiveFsm,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -225,6 +228,7 @@ impl Scenario {
             Scenario::TokenUsage => "token_usage",
             Scenario::WorkbenchAnnotations => "workbench_annotations",
             Scenario::WorkflowGuardrails => "workflow_guardrails",
+            Scenario::ExhaustiveFsm => "exhaustive_fsm",
             Scenario::Chaos => "chaos",
         }
     }
@@ -310,6 +314,7 @@ impl Scenario {
             "token_usage" | "tokens" | "cache_usage" => Ok(Scenario::TokenUsage),
             "workbench_annotations" | "annotations" => Ok(Scenario::WorkbenchAnnotations),
             "workflow_guardrails" | "guardrails" => Ok(Scenario::WorkflowGuardrails),
+            "exhaustive_fsm" | "exhaustive" => Ok(Scenario::ExhaustiveFsm),
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => {
                 let mut expected: Vec<&str> = Self::ALL_NAMED.iter().map(Scenario::name).collect();
@@ -372,6 +377,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::TokenUsage => token_usage::run(seed),
         Scenario::WorkbenchAnnotations => workbench_annotations::run(seed),
         Scenario::WorkflowGuardrails => workflow_guardrails::run(seed),
+        Scenario::ExhaustiveFsm => exhaustive_fsm::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }
