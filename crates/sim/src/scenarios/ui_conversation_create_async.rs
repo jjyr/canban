@@ -109,6 +109,7 @@ pub(super) fn desktop_chat_cache_gap_and_reload_regressions(
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms,
         });
     }
@@ -140,6 +141,7 @@ pub(super) fn desktop_chat_cache_gap_and_reload_regressions(
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms,
         });
     }
@@ -529,6 +531,7 @@ pub(super) fn desktop_workbench_tasks_ux_regressions(
         active_orchestration: None,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     });
     let long_card: Card = serde_json::from_value(json!({
@@ -1046,6 +1049,7 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
         last_sequence: 0,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     };
 
@@ -1545,6 +1549,7 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
         active_orchestration: None,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     };
     // Seed an UNQUALIFIED remote General card thread (host attribution on card.id only -> tests card_host fallback)
@@ -1592,6 +1597,7 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
         active_orchestration: None,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms.saturating_sub(5_000),
     };
     let devpc_gen_batch_id = "batch-devpc-general-1".to_owned();
@@ -1648,6 +1654,7 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
         active_orchestration: None,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms.saturating_sub(10_000),
     };
     // Include a disabled remote host in `ui.hosts` (absent from `snap.client.host_summaries`) to prove
@@ -1823,6 +1830,7 @@ pub(super) fn conversation_create_multihost_feedback_and_concurrency(
             active_orchestration: None,
             archived: true,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms,
         };
         archive_snap.chat_threads.extend([
@@ -2411,6 +2419,7 @@ pub(super) fn mobile_conversation_create_feedback_and_concurrency(
         last_sequence: 0,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     };
 

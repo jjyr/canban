@@ -191,6 +191,7 @@ pub(crate) fn ensure_main_bot_in_tx(
             last_sequence: 0,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms,
         };
         db.save_chat_thread(&thread)?;
@@ -425,6 +426,7 @@ impl AppServer {
                 last_sequence: 0,
                 archived: false,
                 external_channel: None,
+                selected_worktree_path: None,
                 created_at: now_ms,
             };
             db.save_chat_thread(&thread)?;

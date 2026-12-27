@@ -2142,7 +2142,7 @@ fn SnapRoot() -> impl IntoElement {
                             show_gallery.set(false);
                             ui.close_split_pane();
                             canban_ui::files::sidebar::close(ui);
-                            ui.chats.selected_thread.set(THREAD_BOT_ID.to_owned());
+                            ui.chats.selected_thread.set(THREAD_CARD_ID.to_owned());
                             ui.navigate("chats");
                         }
                         "ui-kit-gallery" => {

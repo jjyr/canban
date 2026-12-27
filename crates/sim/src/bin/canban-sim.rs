@@ -1517,6 +1517,9 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::WorkbenchAnnotations => {
             canban_sim::scenarios::workbench_annotations::WORKBENCH_ANNOTATIONS_REQUIRED_COVERAGE
         }
+        Scenario::ChatWorktreeAttribution => {
+            canban_sim::scenarios::chat_worktree_attribution::CHAT_WORKTREE_ATTRIBUTION_REQUIRED_COVERAGE
+        }
         _ => &[],
     }
 }
@@ -1907,6 +1910,7 @@ fn scenario_cost_rank(sc: Scenario) -> u16 {
         Scenario::AcpLifecycleRecovery => 440,
         Scenario::MultihostChatFastpath => 400,
         Scenario::WorkbenchAnnotations => 390,
+        Scenario::ChatWorktreeAttribution => 395,
         Scenario::RemoteFaults => 380,
         Scenario::EnvSync => 360,
         Scenario::TransportAuth => 340,

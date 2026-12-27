@@ -469,6 +469,44 @@ fn card_has_workspace(card: &canban_types::Card) -> bool {
 }
 
 fn thread_diff_card_id(ui: Ui, m: &ChatThreadViewModel) -> Option<String> {
+    let selected_wt = ui.snapshot.with_untracked(|s| {
+        s.chat_threads
+            .iter()
+            .find(|t| t.id == m.thread_id)
+            .and_then(|t| t.selected_worktree_path.as_deref())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+    });
+    if let Some(ref wt_path) = selected_wt {
+        let norm_wt = if wt_path.len() > 1 {
+            wt_path.trim_end_matches('/')
+        } else {
+            wt_path.as_str()
+        };
+        if let Some(matched) = ui.snapshot.with_untracked(|s| {
+            s.cards
+                .iter()
+                .find(|c| {
+                    c.removed_at.is_none()
+                        && c.worktree
+                            .as_deref()
+                            .or_else(|| c.workspace.as_ref().map(|w| w.path.as_str()))
+                            .map(str::trim)
+                            .map(|p| {
+                                if p.len() > 1 {
+                                    p.trim_end_matches('/')
+                                } else {
+                                    p
+                                }
+                            })
+                            .is_some_and(|p| p == norm_wt)
+                })
+                .map(|c| c.id.clone())
+        }) {
+            return Some(matched);
+        }
+    }
     if let Some(cid) = m.card_id.as_deref() {
         return ui.snapshot.with_untracked(|s| {
             s.cards

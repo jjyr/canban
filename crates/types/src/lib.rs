@@ -632,6 +632,8 @@ pub struct ManagedWorktree {
     pub base_commit: Option<String>,
     pub path: String,
     pub directory: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_thread_id: Option<String>,
     pub created_at: u64,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

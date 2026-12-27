@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 38;
+pub const CURRENT: u32 = 39;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -163,6 +163,11 @@ const STEPS: &[Migration] = &[
         version: 38,
         up: insights_stage2_indexes_up,
         down: insights_stage2_indexes_down,
+    },
+    Migration {
+        version: 39,
+        up: chat_thread_selected_worktree_up,
+        down: chat_thread_selected_worktree_down,
     },
 ];
 
@@ -1544,6 +1549,26 @@ fn insights_stage2_indexes_down(tx: &Transaction<'_>) -> Result<()> {
          DROP INDEX IF EXISTS token_usage_card_time;\
          DROP INDEX IF EXISTS token_usage_project_time;",
     )?;
+    Ok(())
+}
+
+fn chat_thread_selected_worktree_up(tx: &Transaction<'_>) -> Result<()> {
+    if !has_column(tx, "chat_threads", "selected_worktree_path")? {
+        tx.execute(
+            "ALTER TABLE chat_threads ADD COLUMN selected_worktree_path TEXT",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn chat_thread_selected_worktree_down(tx: &Transaction<'_>) -> Result<()> {
+    if has_column(tx, "chat_threads", "selected_worktree_path")? {
+        tx.execute(
+            "ALTER TABLE chat_threads DROP COLUMN selected_worktree_path",
+            [],
+        )?;
+    }
     Ok(())
 }
 

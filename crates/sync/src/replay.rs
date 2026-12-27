@@ -405,6 +405,7 @@ fn apply_chat_reply_to_snapshot(snapshot: &mut Snapshot, op: &Mutation, reply: &
                     existing.acp_model = th.acp_model;
                     existing.reasoning_effort = th.reasoning_effort;
                     existing.orchestrator = th.orchestrator;
+                    existing.selected_worktree_path = th.selected_worktree_path;
                     existing.pinned = th.pinned;
                     existing.archived = th.archived;
                     existing.last_message_at = existing.last_message_at.max(th.last_message_at);
@@ -432,6 +433,7 @@ fn apply_chat_reply_to_snapshot(snapshot: &mut Snapshot, op: &Mutation, reply: &
                         active_orchestration: None,
                         archived: th.archived,
                         external_channel: th.external_channel,
+                        selected_worktree_path: th.selected_worktree_path,
                         created_at: th.created_at,
                     });
                 }

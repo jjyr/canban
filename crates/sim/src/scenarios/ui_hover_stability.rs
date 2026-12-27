@@ -597,6 +597,7 @@ pub(super) fn snapshot(now_ms: u64) -> Snapshot {
                 active_orchestration: None,
                 archived: false,
                 external_channel: None,
+                selected_worktree_path: None,
                 created_at: now_ms - 86_400_000,
             },
             ChatThreadSummary {
@@ -623,6 +624,7 @@ pub(super) fn snapshot(now_ms: u64) -> Snapshot {
                 active_orchestration: None,
                 archived: false,
                 external_channel: None,
+                selected_worktree_path: None,
                 created_at: now_ms - 86_400_000,
             },
         ],
@@ -880,6 +882,7 @@ fn TaskBriefOutcomeProbe(props: TaskBriefOutcomeProps) -> impl IntoElement {
         active_orchestration: None,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms - 30_000,
     });
     ui.snapshot.set(snap);
@@ -1352,6 +1355,7 @@ fn TaskAttentionIconProbe(props: TaskAttentionIconProps) -> impl IntoElement {
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms - 40_000,
         }],
         ..Snapshot::default()
@@ -2145,6 +2149,7 @@ fn MergeBatch202Probe(props: MergeBatch202ProbeProps) -> impl IntoElement {
         active_acp_state: Some(canban_types::AcpSessionState::Running),
         active_orchestration: None,
         external_channel: None,
+        selected_worktree_path: None,
     });
     snap.bots = snapshot(now_ms).bots;
     ui.snapshot.set(snap);

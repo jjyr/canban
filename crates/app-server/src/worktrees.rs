@@ -62,6 +62,12 @@ impl AppServer {
             )?
         };
         let path_str = path_buf.to_string_lossy().into_owned();
+        let created_by_thread_id = p
+            .get("created_by_thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| crate::bots::canonical_thread_id(s).to_owned());
         let wt = ManagedWorktree {
             id: format!("wt-{}", self.next_id()),
             project_id: project.id.clone(),
@@ -70,6 +76,7 @@ impl AppServer {
             base_commit: Some(base_commit),
             path: path_str.clone(),
             directory: project.directory.clone(),
+            created_by_thread_id,
             created_at: self.now_ms(),
         };
 
@@ -223,12 +230,17 @@ impl AppServer {
         }
         self.evict_live_sessions_under_dir(Path::new(&wt.path));
 
+        let mut cleared_threads = 0usize;
         let res = self.mutate("worktree.remove", &p, |db| {
             db.conn
                 .execute("DELETE FROM managed_worktrees WHERE id=?1", params![wt.id])?;
+            cleared_threads = db.clear_selected_worktree_path(&wt.path)?;
             Ok(json!({"removed": true, "worktree_id": wt.id}))
         })?;
         self.git_changed();
+        if cleared_threads > 0 {
+            self.emit("chat", None);
+        }
         Ok(res)
     }
 
@@ -508,14 +520,21 @@ impl AppServer {
         }
 
         if !dry_run && (!cleared_card_ids.is_empty() || !removed_wt_ids.is_empty()) {
+            let mut cleared_threads = 0usize;
             self.store.lock().unwrap().write(|db| {
                 for cid in &cleared_card_ids {
                     if let Ok(mut card) = db.get::<Card>(cid) {
+                        if let Some(ref wt_path) = card.worktree {
+                            cleared_threads += db.clear_selected_worktree_path(wt_path)?;
+                        }
                         card.worktree = None;
                         db.save(&card)?;
                     }
                 }
                 for wid in &removed_wt_ids {
+                    if let Ok(wt) = db.get::<ManagedWorktree>(wid) {
+                        cleared_threads += db.clear_selected_worktree_path(&wt.path)?;
+                    }
                     db.conn
                         .execute("DELETE FROM managed_worktrees WHERE id=?1", params![wid])?;
                 }
@@ -523,6 +542,9 @@ impl AppServer {
             })?;
             if changed {
                 self.git_changed();
+            }
+            if cleared_threads > 0 {
+                self.emit("chat", None);
             }
             self.emit("application", None);
         }

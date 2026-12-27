@@ -1146,6 +1146,7 @@ impl CommittedWrites {
                 existing.acp_model = thread.acp_model.clone();
                 existing.reasoning_effort = thread.reasoning_effort.clone();
                 existing.orchestrator = thread.orchestrator.clone();
+                existing.selected_worktree_path = thread.selected_worktree_path.clone();
                 existing.pinned = thread.pinned;
                 if thread.last_sequence > existing.last_sequence {
                     existing.last_sequence = thread.last_sequence;
@@ -1517,6 +1518,7 @@ impl CommittedWrites {
                         && t.acp_model == saved.acp_model
                         && t.reasoning_effort == saved.reasoning_effort
                         && t.orchestrator == saved.orchestrator
+                        && t.selected_worktree_path == saved.selected_worktree_path
                 })
         });
         self.deleted_chat_threads
@@ -1717,6 +1719,9 @@ pub enum InFlightMutationKind {
     ThreadEffort {
         reasoning_effort: Option<String>,
     },
+    ThreadWorktree {
+        selected_worktree_path: Option<String>,
+    },
     ThreadSettingsUpdate {
         title: Option<String>,
         acp_agent: Option<String>,
@@ -1853,6 +1858,7 @@ fn push_synthesized_thread_summary<'a>(
         active_acp_state: None,
         active_orchestration: None,
         external_channel: None,
+        selected_worktree_path: None,
         created_at,
     });
     snapshot
@@ -2115,6 +2121,13 @@ impl InFlightMutations {
                 InFlightMutationKind::ThreadEffort { reasoning_effort } => {
                     if let Some(thread) = ensure_thread_summary_mut(snapshot, &entry.entity_id) {
                         thread.reasoning_effort = reasoning_effort.clone();
+                    }
+                }
+                InFlightMutationKind::ThreadWorktree {
+                    selected_worktree_path,
+                } => {
+                    if let Some(thread) = ensure_thread_summary_mut(snapshot, &entry.entity_id) {
+                        thread.selected_worktree_path = selected_worktree_path.clone();
                     }
                 }
                 InFlightMutationKind::ThreadSettingsUpdate {

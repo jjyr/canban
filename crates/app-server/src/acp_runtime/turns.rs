@@ -252,6 +252,9 @@ struct ActiveTurnContext {
     assistant_msg_id: String,
     trigger_message_id: Option<String>,
     bot_id: Option<String>,
+    project_id: Option<String>,
+    saw_concurrent_project_turn: bool,
+    start_project_turn_epoch: u64,
     delegation_chain: Vec<String>,
     workflow_run_id: Option<String>,
     workflow_step_key: Option<String>,
@@ -263,6 +266,7 @@ struct ActiveTurnContext {
 /// and folded Agy swarm tool-call map owned by [`crate::acp_runtime::AcpRuntime`].
 pub(crate) struct AcpTurnRegistry {
     active_turns: Mutex<BTreeMap<String, ActiveTurnContext>>,
+    project_turn_epoch: Mutex<BTreeMap<String, u64>>,
     thread_locks: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
     delegation_writebacks: Mutex<BTreeMap<String, DelegationWriteback>>,
     workflow_hooks: Mutex<BTreeMap<String, WorkflowTurnHook>>,
@@ -280,6 +284,7 @@ impl AcpTurnRegistry {
     pub(crate) fn new() -> Self {
         Self {
             active_turns: Mutex::new(BTreeMap::new()),
+            project_turn_epoch: Mutex::new(BTreeMap::new()),
             thread_locks: Mutex::new(BTreeMap::new()),
             delegation_writebacks: Mutex::new(BTreeMap::new()),
             workflow_hooks: Mutex::new(BTreeMap::new()),
@@ -380,6 +385,9 @@ impl AcpTurnRegistry {
                 assistant_msg_id: String::new(),
                 trigger_message_id: None,
                 bot_id: scope.bot_id,
+                project_id: None,
+                saw_concurrent_project_turn: false,
+                start_project_turn_epoch: 0,
                 delegation_chain: scope.delegation_chain,
                 workflow_run_id: scope.workflow_run_id,
                 workflow_step_key: scope.workflow_step_key,
@@ -388,6 +396,67 @@ impl AcpTurnRegistry {
             },
         );
         Ok(cancel)
+    }
+
+    pub(super) fn bind_active_turn_project(&self, thread_id: &str, project_id: &str) {
+        let pid = project_id.trim();
+        if pid.is_empty() || is_global_project_id(pid) {
+            return;
+        }
+        let mut active = self.active_turns.lock().unwrap();
+        let epoch = {
+            let mut epochs = self.project_turn_epoch.lock().unwrap();
+            let entry = epochs.entry(pid.to_owned()).or_insert(0);
+            *entry = entry.wrapping_add(1);
+            *entry
+        };
+        let mut had_other = false;
+        for (other_tid, other_ctx) in active.iter_mut() {
+            if other_tid != thread_id && other_ctx.project_id.as_deref() == Some(pid) {
+                other_ctx.saw_concurrent_project_turn = true;
+                had_other = true;
+            }
+        }
+        if let Some(ctx) = active.get_mut(thread_id) {
+            ctx.project_id = Some(pid.to_owned());
+            ctx.start_project_turn_epoch = epoch;
+            if had_other {
+                ctx.saw_concurrent_project_turn = true;
+            }
+        }
+    }
+
+    pub(crate) fn snapshot_project_concurrency(&self, thread_id: &str) -> (bool, u64) {
+        let active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        active
+            .get(thread_id)
+            .map(|ctx| {
+                (
+                    ctx.saw_concurrent_project_turn,
+                    ctx.start_project_turn_epoch,
+                )
+            })
+            .unwrap_or((false, 0))
+    }
+
+    pub(crate) fn has_other_active_turn_for_project(
+        &self,
+        project_id: &str,
+        exclude_thread_id: &str,
+    ) -> bool {
+        let active = self.active_turns.lock().unwrap_or_else(|e| e.into_inner());
+        active.iter().any(|(tid, ctx)| {
+            tid != exclude_thread_id && ctx.project_id.as_deref() == Some(project_id)
+        })
+    }
+
+    pub(crate) fn project_turn_epoch(&self, project_id: &str) -> u64 {
+        self.project_turn_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(project_id)
+            .copied()
+            .unwrap_or(0)
     }
 
     pub(super) fn bind_active_turn_message(
@@ -1508,6 +1577,17 @@ impl AppServer {
             req.trigger_message_id.clone(),
             bot_opt.as_ref().map(|b| b.id.clone()),
         );
+        if let Some(pid) = thread
+            .scope_id
+            .as_deref()
+            .or_else(|| thread.owner.scope_id())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !is_global_project_id(s))
+        {
+            self.acp_runtime
+                .turns
+                .bind_active_turn_project(canonical_tid, pid);
+        }
         Ok(PreparedAcpTurn {
             assistant_msg: inserted,
             acp_session_id,
@@ -1728,6 +1808,11 @@ impl AppServer {
                 .ok()
                 .and_then(|r| r.token_usage(turn.backend_kind));
 
+            let (saw_concurrent_at_settle, start_project_turn_epoch) = self
+                .acp_runtime
+                .turns
+                .snapshot_project_concurrency(turn.thread_id());
+
             let current_msg_id = self.settle_turn_session_outcome(
                 &turn,
                 was_cancelled,
@@ -1744,6 +1829,7 @@ impl AppServer {
                 let tid = turn.thread_id().to_owned();
                 let mid = current_msg_id;
                 let sid = turn.acp_session_id.to_owned();
+                let turn_cwd = prepared.cwd.clone();
                 let cancel_git = cancel.clone();
                 tokio::spawn(async move {
                     if srv.sim.sim_abrupt_crash.load(Ordering::SeqCst)
@@ -1766,6 +1852,9 @@ impl AppServer {
                                 &tid,
                                 &mid,
                                 &sid,
+                                &turn_cwd,
+                                saw_concurrent_at_settle,
+                                start_project_turn_epoch,
                                 &cancel_git,
                                 &git_before,
                             );
@@ -1776,6 +1865,9 @@ impl AppServer {
                                     &tid,
                                     &mid,
                                     &sid,
+                                    &turn_cwd,
+                                    saw_concurrent_at_settle,
+                                    start_project_turn_epoch,
                                     &cancel_git,
                                     &git_before,
                                 );
@@ -2094,6 +2186,9 @@ impl AppServer {
                         assistant_msg_id: String::new(),
                         trigger_message_id: None,
                         bot_id,
+                        project_id: None,
+                        saw_concurrent_project_turn: false,
+                        start_project_turn_epoch: 0,
                         delegation_chain: prev
                             .as_ref()
                             .map(|c| c.delegation_chain.clone())

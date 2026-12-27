@@ -2222,6 +2222,7 @@ pub fn run(seed: u64) -> Result<u64> {
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: 0,
         };
         // Non-current model on Codex (`o3-mini`) uses its own `default_effort` ("low"), not

@@ -344,6 +344,7 @@ pub(super) fn verify(world: &mut SimWorld, fx: &DesktopFixtures) -> Result<()> {
             base_commit: None,
             path: "/shared/wt".into(),
             directory: "/shared/proj".into(),
+            created_by_thread_id: None,
             created_at: 1,
         });
         local_snap.terminals.push(serde_json::from_value(json!({
@@ -421,6 +422,7 @@ pub(super) fn verify(world: &mut SimWorld, fx: &DesktopFixtures) -> Result<()> {
                 active_acp_state: None,
                 active_orchestration: None,
                 external_channel: None,
+                selected_worktree_path: None,
             });
         let base_src = wf_snap
             .workflow_sources
@@ -565,6 +567,7 @@ pub(super) fn verify(world: &mut SimWorld, fx: &DesktopFixtures) -> Result<()> {
                 active_acp_state: Some(canban_types::AcpSessionState::Running),
                 active_orchestration: None,
                 external_channel: None,
+                selected_worktree_path: None,
             });
         remote_snap.terminals.push(serde_json::from_value(json!({
             "id": "merge-queue:p-shared:b1",

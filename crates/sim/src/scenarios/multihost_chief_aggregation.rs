@@ -284,6 +284,7 @@ fn make_sim_bot_thread(
         active_orchestration: None,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     }
 }
@@ -324,6 +325,7 @@ fn make_sim_external_thread(
             trigger_mode: "mention".to_owned(),
             bound_bot_id: bound_bot_id.to_owned(),
         }),
+        selected_worktree_path: None,
         created_at: now_ms,
     }
 }

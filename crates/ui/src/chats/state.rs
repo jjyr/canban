@@ -294,6 +294,7 @@ pub(crate) struct ChatPopoverState {
     pub(crate) needs_you_collapsed: Signal<bool>,
     pub(crate) acp_picker_open: Signal<bool>,
     pub(crate) conv_menu_open: Signal<bool>,
+    pub(crate) branch_picker_open: Signal<bool>,
     pub(crate) rename_conv_open: Signal<bool>,
     pub(crate) rename_conv_thread_id: Signal<String>,
     pub(crate) rename_conv_title: Signal<String>,
@@ -305,6 +306,7 @@ impl ChatPopoverState {
             needs_you_collapsed: signal(false),
             acp_picker_open: signal(false),
             conv_menu_open: signal(false),
+            branch_picker_open: signal(false),
             rename_conv_open: signal(false),
             rename_conv_thread_id: signal(String::new()),
             rename_conv_title: signal(String::new()),
@@ -646,6 +648,51 @@ pub fn update_conversation_effort(ui: Ui, thread_id: String, reasoning_effort: O
     );
 }
 
+pub fn update_thread_worktree(ui: Ui, thread_id: String, selected_worktree_path: Option<String>) {
+    if thread_id.is_empty() {
+        return;
+    }
+    let normalized = selected_worktree_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut params = json!({
+        "thread_id": thread_id,
+        "selected_worktree_path": match normalized.as_deref() {
+            Some(v) => json!(v),
+            None => Value::Null,
+        },
+    });
+    if let Some(host_id) = remote_host_for_thread(ui, &thread_id) {
+        params["host_id"] = json!(host_id);
+    }
+    if !ui.has_rpc_dispatcher() {
+        if let Some(mut snap) = ui.snapshot.try_get() {
+            if let Some(th) =
+                crate::presenter::submission::ensure_thread_summary_mut(&mut snap, &thread_id)
+            {
+                th.selected_worktree_path = normalized;
+            }
+            let _ = ui.snapshot.try_set(snap);
+        }
+        return;
+    }
+    dispatch_thread_config_update(
+        ui,
+        thread_id,
+        params,
+        InFlightMutationKind::ThreadWorktree {
+            selected_worktree_path: normalized,
+        },
+        move |res| {
+            if let Err(err) = res {
+                ui.notify_error(format!("Failed to switch branch: {err}"));
+            }
+        },
+    );
+}
+
 pub fn remote_host_for_thread(ui: Ui, thread_id: &str) -> Option<String> {
     if let Some((host, _)) = canban_types::split_qualified_host_id(thread_id)
         && !host.is_empty()
@@ -816,6 +863,7 @@ fn open_thread_inner(ui: Ui, thread_id: String, fetch_messages: bool) {
         let _ = ui.chats.selected_thread.try_set(selected);
         let _ = ui.chats.popovers.acp_picker_open.try_set(false);
         let _ = ui.chats.popovers.conv_menu_open.try_set(false);
+        let _ = ui.chats.popovers.branch_picker_open.try_set(false);
         let _ = ui.chats.popovers.rename_conv_open.try_set(false);
         let _ = ui.chats.drawer_open.try_set(false);
         if ui.page.try_get().as_deref() != Some("chats") {
@@ -1080,6 +1128,7 @@ pub fn create_conversation(ui: Ui, project_id: String) {
             orchestrator: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms,
         };
         if let Some(mut snap) = ui.snapshot.try_get() {
@@ -1155,6 +1204,7 @@ pub fn create_conversation(ui: Ui, project_id: String) {
                             orchestrator: th.orchestrator,
                             archived: th.archived,
                             external_channel: th.external_channel,
+                            selected_worktree_path: None,
                             created_at: th.created_at,
                         });
                     }

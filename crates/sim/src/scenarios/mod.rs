@@ -13,6 +13,7 @@ pub mod channel_telegram_lifecycle;
 pub mod chaos;
 pub mod chat_long_history;
 pub mod chat_to_kanban_delivery;
+pub mod chat_worktree_attribution;
 pub mod client_pages;
 pub mod codex_subagent;
 pub mod env_sync;
@@ -107,6 +108,7 @@ pub enum Scenario {
     BotRedesignLifecycle,
     ChatLongHistory,
     ChatToKanbanDelivery,
+    ChatWorktreeAttribution,
     MultihostChiefAggregation,
     MultihostChatFastpath,
     MultihostUiInteraction,
@@ -176,6 +178,7 @@ impl Scenario {
         Scenario::SubagentSwarmUi,
         Scenario::TokenUsage,
         Scenario::WorkbenchAnnotations,
+        Scenario::ChatWorktreeAttribution,
         Scenario::WorkflowGuardrails,
     ];
 
@@ -228,6 +231,7 @@ impl Scenario {
             Scenario::SubagentSwarmUi => "subagent_swarm_ui",
             Scenario::TokenUsage => "token_usage",
             Scenario::WorkbenchAnnotations => "workbench_annotations",
+            Scenario::ChatWorktreeAttribution => "chat_worktree_attribution",
             Scenario::WorkflowGuardrails => "workflow_guardrails",
             Scenario::Chaos => "chaos",
         }
@@ -314,6 +318,9 @@ impl Scenario {
             "subagent_swarm_ui" | "orchestration_ui" => Ok(Scenario::SubagentSwarmUi),
             "token_usage" | "tokens" | "cache_usage" => Ok(Scenario::TokenUsage),
             "workbench_annotations" | "annotations" => Ok(Scenario::WorkbenchAnnotations),
+            "chat_worktree_attribution" | "worktree_attribution" => {
+                Ok(Scenario::ChatWorktreeAttribution)
+            }
             "workflow_guardrails" | "guardrails" => Ok(Scenario::WorkflowGuardrails),
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => {
@@ -377,6 +384,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::SubagentSwarmUi => subagent_swarm_ui::run(seed),
         Scenario::TokenUsage => token_usage::run(seed),
         Scenario::WorkbenchAnnotations => workbench_annotations::run(seed),
+        Scenario::ChatWorktreeAttribution => chat_worktree_attribution::run(seed),
         Scenario::WorkflowGuardrails => workflow_guardrails::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }

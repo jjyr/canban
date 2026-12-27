@@ -833,6 +833,7 @@ pub(super) fn verify_mobile_web_layout_and_safe_areas(
         has_unread_error: false,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     });
     snap.client.entity_hosts.insert(chat_tid.clone(), host_id);

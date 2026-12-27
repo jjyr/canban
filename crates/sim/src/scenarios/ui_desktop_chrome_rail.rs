@@ -114,6 +114,7 @@ fn RailLongTitleProbe(props: RailLongTitleProps) -> impl IntoElement {
         active_orchestration: None,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms - 86_400_000,
     });
     snap.chat_threads.push(ChatThreadSummary {
@@ -138,6 +139,7 @@ fn RailLongTitleProbe(props: RailLongTitleProps) -> impl IntoElement {
         active_orchestration: None,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms - 86_400_000,
     });
     ui.snapshot.set(snap);
@@ -372,6 +374,7 @@ fn ChromeBarLongTitleProbe(props: ChromeBarLongTitleProps) -> impl IntoElement {
         active_orchestration: None,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms - 12_000,
     });
     ui.snapshot.set(snap);
@@ -644,6 +647,7 @@ fn ChromeBarGitSyncProbe(props: ChromeBarGitSyncProps) -> impl IntoElement {
         active_orchestration: None,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms - 10_000,
     });
     snap.chat_threads.push(ChatThreadSummary {
@@ -668,6 +672,7 @@ fn ChromeBarGitSyncProbe(props: ChromeBarGitSyncProps) -> impl IntoElement {
         active_orchestration: None,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms - 9_000,
     });
     ui.snapshot.set(snap);
@@ -1130,6 +1135,7 @@ fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms - 120_000,
         },
         ChatThreadSummary {
@@ -1154,6 +1160,7 @@ fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms - 60_000,
         },
         ChatThreadSummary {
@@ -1178,6 +1185,7 @@ fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms - 100_000,
         },
         ChatThreadSummary {
@@ -1206,6 +1214,7 @@ fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms - 80_000,
         },
         ChatThreadSummary {
@@ -1230,6 +1239,7 @@ fn RailOrderArchiveProbe(props: RailOrderArchiveProps) -> impl IntoElement {
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms - 40_000,
         },
     ]);
@@ -1627,6 +1637,7 @@ fn RemoteSidebarTaskPassiveReadProbe(props: RemoteSidebarTaskPassiveReadProps) -
         active_orchestration: None,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms - 50_000,
     });
     ui.snapshot.set(snap);
@@ -2884,6 +2895,7 @@ fn RailStatusIndicatorProbe(props: RailStatusProbeProps) -> impl IntoElement {
                 active_orchestration: None,
                 archived: false,
                 external_channel: None,
+                selected_worktree_path: None,
                 created_at: now_ms - 100_000,
             },
             // Custom Bot: Replied (unread_count=3) -> ONLY "New reply" dot (no "3").
@@ -2911,6 +2923,7 @@ fn RailStatusIndicatorProbe(props: RailStatusProbeProps) -> impl IntoElement {
                 active_orchestration: None,
                 archived: false,
                 external_channel: None,
+                selected_worktree_path: None,
                 created_at: now_ms - 95_000,
             },
             // Idle conversation (currently selected)
@@ -2936,6 +2949,7 @@ fn RailStatusIndicatorProbe(props: RailStatusProbeProps) -> impl IntoElement {
                 active_orchestration: None,
                 archived: false,
                 external_channel: None,
+                selected_worktree_path: None,
                 created_at: now_ms - 90_000,
             },
             // Thinking conversation (even with unread_count=1 -> ONLY Thinking, no "1")
@@ -2961,6 +2975,7 @@ fn RailStatusIndicatorProbe(props: RailStatusProbeProps) -> impl IntoElement {
                 active_orchestration: None,
                 archived: false,
                 external_channel: None,
+                selected_worktree_path: None,
                 created_at: now_ms - 85_000,
             },
             // Replied conversation (unread_count=2 -> ONLY "New reply" dot, no "2")
@@ -2986,6 +3001,7 @@ fn RailStatusIndicatorProbe(props: RailStatusProbeProps) -> impl IntoElement {
                 active_orchestration: None,
                 archived: false,
                 external_channel: None,
+                selected_worktree_path: None,
                 created_at: now_ms - 80_000,
             },
             // Permission conversation (WaitingPermission + open action + unread_count=2 -> ONLY Permission)
@@ -3011,6 +3027,7 @@ fn RailStatusIndicatorProbe(props: RailStatusProbeProps) -> impl IntoElement {
                 active_orchestration: None,
                 archived: false,
                 external_channel: None,
+                selected_worktree_path: None,
                 created_at: now_ms - 75_000,
             },
             // Failed conversation (has_unread_error=true + Running + unread_count=5 -> ONLY Failed)
@@ -3036,6 +3053,7 @@ fn RailStatusIndicatorProbe(props: RailStatusProbeProps) -> impl IntoElement {
                 active_orchestration: None,
                 archived: false,
                 external_channel: None,
+                selected_worktree_path: None,
                 created_at: now_ms - 70_000,
             },
         ],
@@ -3173,6 +3191,7 @@ pub(super) fn verify_rail_single_slot_status_indicators(
             last_sequence: 0,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms,
         };
         store.write_topic("chat", |db| {

@@ -184,6 +184,7 @@ fn build_thread(
         last_message_at: NOW_MS - 5_000,
         active_acp_state: None,
         active_orchestration: badge,
+        selected_worktree_path: None,
         created_at: NOW_MS - 60_000,
     }
 }
@@ -3085,6 +3086,7 @@ fn verify_session_scoped_workbench_and_codex_subagents(trace: &mut EventTrace) -
         last_message_at: NOW_MS - 5_000,
         active_acp_state: None,
         active_orchestration: None,
+        selected_worktree_path: None,
         created_at: NOW_MS - 30_000,
     });
     snap.chat_threads.push(ChatThreadSummary {
@@ -3113,6 +3115,7 @@ fn verify_session_scoped_workbench_and_codex_subagents(trace: &mut EventTrace) -
         last_message_at: NOW_MS - 4_000,
         active_acp_state: None,
         active_orchestration: None,
+        selected_worktree_path: None,
         created_at: NOW_MS - 30_000,
     });
 

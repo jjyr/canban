@@ -486,6 +486,7 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
         active_orchestration: None,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     };
     ui.snapshot.update(|s| {
@@ -555,6 +556,7 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
                         active_orchestration: None,
                         archived: th.archived,
                         external_channel: th.external_channel,
+                        selected_worktree_path: None,
                         created_at: th.created_at,
                     };
                     if let Some(existing) = snap

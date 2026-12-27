@@ -364,6 +364,7 @@ pub(super) fn committed_writes_and_settled_turns_reconcile_regressions(
         active_acp_state: None,
         active_orchestration: None,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     };
 

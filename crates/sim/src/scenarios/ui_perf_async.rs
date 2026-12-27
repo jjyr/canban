@@ -283,6 +283,7 @@ fn build_fixture_at(scale: usize, now_ms: u64, project_id: &str, root: &str) -> 
             base_commit: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
             path: format!("{root}/wt-a"),
             directory: root.into(),
+            created_by_thread_id: None,
             created_at: now_ms.saturating_sub(3_600_000),
         },
         ManagedWorktree {
@@ -293,6 +294,7 @@ fn build_fixture_at(scale: usize, now_ms: u64, project_id: &str, root: &str) -> 
             base_commit: Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into()),
             path: format!("{root}/wt-b"),
             directory: root.into(),
+            created_by_thread_id: None,
             created_at: now_ms.saturating_sub(3_500_000),
         },
     ];
@@ -976,6 +978,7 @@ fn build_optimistic_fixture(now_ms: u64) -> Snapshot {
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms,
         };
     snap.chat_threads = vec![
@@ -1255,6 +1258,15 @@ fn assert_in_flight_kind_projected(
                 .find(|t| t.id == entity_id)
                 .is_some_and(|t| t.reasoning_effort == *reasoning_effort),
             "[{phase}] chat.thread.update(effort) not optimistically projected"
+        ),
+        InFlightMutationKind::ThreadWorktree {
+            selected_worktree_path,
+        } => ensure!(
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == entity_id)
+                .is_some_and(|t| t.selected_worktree_path == *selected_worktree_path),
+            "[{phase}] chat.thread.update(selected_worktree_path) not optimistically projected"
         ),
         InFlightMutationKind::ThreadSettingsUpdate {
             title,

@@ -5,13 +5,11 @@
 //! message feed to `super::message_view` and the interactive composer + runtime/model pickers
 //! to `super::composer_view`. Internal helpers consumed by sibling modules (`bot_drawer`,
 //! `orchestration`) are re-exported with `pub(super)` visibility.
-use super::message_view::worktree_target_from_embed;
 use super::state::{self, DrawerTab, channel_platform_icon};
 use crate::files::sidebar::WorkbenchTab;
 use crate::presenter::Ui;
 use canban_types::{
-    ActionCardOption, ChannelPlatform, ChatContentPart, ExternalChannelMeta, PendingAction,
-    PendingActionStatus,
+    ActionCardOption, ChannelPlatform, ExternalChannelMeta, PendingAction, PendingActionStatus,
 };
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
@@ -227,6 +225,9 @@ fn conversation_menu_button(ui: Ui, thread_id: String, conv_title: String) -> im
         .popup_ending_class(motion::POPUP_ENDING_CLASS)
         .on_open_change(move |e: &nsh_base::PopoverEvent| {
             if let nsh_base::PopoverEvent::OpenChange(next, _) = e {
+                if *next {
+                    let _ = ui.chats.popovers.branch_picker_open.try_set(false);
+                }
                 open.set(*next);
             }
         })
@@ -398,6 +399,360 @@ fn chrome_host_badge(host_name: String, host_offline: bool) -> View {
         )
 }
 
+fn chrome_context_branch_pill(
+    ui: Ui,
+    checkout: Memo<Option<crate::files::sidebar::WorkbenchCheckoutTarget>>,
+    git_status: Signal<Option<(String, crate::files::sidebar::WorkbenchGitStatus)>>,
+) -> impl IntoElement {
+    let open = ui.chats.popovers.branch_picker_open;
+    let project_target_branch = computed(move || {
+        let target = checkout.get()?;
+        ui.snapshot.with(|s| {
+            s.projects
+                .iter()
+                .find(|p| p.id == target.project_id)
+                .and_then(|p| p.target_branch.clone())
+                .filter(|b| !b.trim().is_empty())
+        })
+    });
+    dynamic(move || {
+        let Some(target) = checkout.get() else {
+            return view().into_element();
+        };
+        let expected_key = target.checkout_key();
+        let current_git = git_status.with(|entry| {
+            entry
+                .as_ref()
+                .filter(|(k, st)| k == &expected_key && st.is_git)
+                .map(|(_, st)| st.clone())
+        });
+        let pill_label = if let Some(ref wt_lbl) = target.selected_worktree_label {
+            wt_lbl.clone()
+        } else if let Some(ref st) = current_git
+            && !st.branch.is_empty()
+        {
+            st.branch.clone()
+        } else {
+            project_target_branch
+                .get()
+                .unwrap_or_else(|| target.project_name.clone())
+        };
+        let is_wt = target.using_card_worktree;
+        let is_dirty = current_git.as_ref().is_some_and(|st| st.dirty);
+        let tip = format!("{pill_label} · {}", target.cwd);
+        let a11y_label = format!("Switch branch ({pill_label})");
+        let trigger = press_target()
+            .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+            .h(px(26.))
+            .px_2()
+            .rounded(px(RADIUS_SM))
+            .bg(INSET)
+            .hover(|s| s.bg(CARD_HOVER))
+            .focus(|s| s.bg(CARD_HOVER))
+            .flex_row()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .max_w(px(200.))
+            .overflow_hidden()
+            .accessibility_label(a11y_label)
+            .tooltip(hint_tooltip(tip).placement(Placement::Bottom))
+            .child(
+                icon_tinted(Icon::Branch, if is_wt { ACCENT } else { MUTED })
+                    .w(px(11.5))
+                    .h(px(11.5))
+                    .flex_shrink_0(),
+            )
+            .child(
+                text(pill_label)
+                    .font_family(MONO_FONT)
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(TEXT)
+                    .flex_shrink(1.0)
+                    .min_w(px(0.))
+                    .max_w(px(160.))
+                    .truncate(),
+            )
+            .child(when(move || is_dirty, move || status_dot(ATTENTION)))
+            .child(
+                icon_tinted(Icon::ChevronDown, MUTED)
+                    .w(px(10.))
+                    .h(px(10.))
+                    .flex_shrink_0(),
+            );
+
+        let target_pop = target.clone();
+        let current_git_pop = current_git.clone();
+        nsh_base::popover()
+            .open(move || Some(open.get()))
+            .placement(Placement::Bottom)
+            .align(Align::End)
+            .offset(px(6.))
+            .margin(px(8.))
+            .popup_class(motion::POPUP_CLASS)
+            .popup_starting_class(motion::POPUP_STARTING_CLASS)
+            .popup_ending_class(motion::POPUP_ENDING_CLASS)
+            .on_open_change(move |e: &nsh_base::PopoverEvent| {
+                if let nsh_base::PopoverEvent::OpenChange(next, _) = e {
+                    if *next {
+                        let _ = ui.chats.popovers.conv_menu_open.try_set(false);
+                    }
+                    open.set(*next);
+                }
+            })
+            .trigger(trigger)
+            .child(when(
+                move || open.get(),
+                move || {
+                    let thread_id = ui.chats.selected_thread.get_untracked();
+                    let cur_norm =
+                        crate::files::sidebar::normalize_dir_for_cmp(&target_pop.cwd).to_owned();
+                    let host_offline = target_pop.host_offline;
+                    let opts = ui.snapshot.with_untracked(|s| {
+                        crate::files::sidebar::collect_project_worktree_options(
+                            s,
+                            &target_pop.project_id,
+                        )
+                    });
+                    let main_git = if !target_pop.using_card_worktree {
+                        current_git_pop.clone()
+                    } else {
+                        ui.snapshot.with_untracked(|s| {
+                            crate::files::sidebar::seed_git_status_from_terminals(
+                                s,
+                                &target_pop.host_id,
+                                &opts.project_dir,
+                            )
+                        })
+                    };
+                    let main_branch = main_git
+                        .as_ref()
+                        .map(|g| g.branch.clone())
+                        .filter(|b| !b.is_empty())
+                        .or_else(|| opts.project_branch.clone().filter(|b| !b.trim().is_empty()))
+                        .unwrap_or_else(|| target_pop.project_name.clone());
+                    let is_main_active = !target_pop.using_card_worktree
+                        || crate::files::sidebar::normalize_dir_for_cmp(&opts.project_dir)
+                            == cur_norm;
+                    let main_next_path = target_pop
+                        .card_worktree
+                        .is_some()
+                        .then(|| opts.project_dir.clone())
+                        .filter(|p| !p.trim().is_empty());
+                    let main_counts = main_git.as_ref().and_then(|st| {
+                        let mut counts = String::new();
+                        if st.ahead > 0 {
+                            counts.push_str(&format!("↑{}", st.ahead));
+                        }
+                        if st.behind > 0 {
+                            if !counts.is_empty() {
+                                counts.push(' ');
+                            }
+                            counts.push_str(&format!("↓{}", st.behind));
+                        }
+                        (!counts.is_empty()).then_some(counts)
+                    });
+                    let main_dirty = main_git.as_ref().is_some_and(|st| st.dirty);
+
+                    let tid_main = thread_id.clone();
+                    let mut main_row = press_target()
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .rounded(px(RADIUS_SM))
+                        .hover(|s| s.bg(INSET))
+                        .disabled_style(|s| s.opacity(0.45))
+                        .disabled(move || host_offline)
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .overflow_hidden()
+                        .on_press(move |_: &()| {
+                            open.set(false);
+                            crate::files::sidebar::select_thread_checkout(
+                                ui,
+                                tid_main.clone(),
+                                host_offline,
+                                main_next_path.clone(),
+                            );
+                        })
+                        .child(
+                            icon_tinted(Icon::Folder, MUTED)
+                                .w(px(12.5))
+                                .h(px(12.5))
+                                .flex_shrink_0(),
+                        )
+                        .child(
+                            text(main_branch)
+                                .font_family(MONO_FONT)
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(TEXT)
+                                .flex_shrink(1.0)
+                                .min_w(px(0.))
+                                .truncate(),
+                        )
+                        .child(muted("Main").text_size(px(10.5)).flex_shrink_0());
+                    if let Some(counts) = main_counts {
+                        main_row = main_row.child(
+                            muted(counts)
+                                .font_family(MONO_FONT)
+                                .tabular_nums()
+                                .text_size(px(10.5))
+                                .flex_shrink_0(),
+                        );
+                    }
+                    if main_dirty {
+                        main_row = main_row.child(status_dot(ATTENTION));
+                    }
+                    main_row = main_row.child(view().flex_1().min_w(px(0.)));
+                    if is_main_active {
+                        main_row = main_row.child(
+                            icon_tinted(Icon::Check, ACCENT)
+                                .w(px(12.))
+                                .h(px(12.))
+                                .flex_shrink_0(),
+                        );
+                    }
+
+                    let mut list = panel()
+                        .w(px(260.))
+                        .p_1p5()
+                        .gap_0p5()
+                        .bg(ELEVATED)
+                        .shadow_lg()
+                        .child(main_row);
+
+                    let has_worktrees =
+                        !opts.card_worktrees.is_empty() || !opts.managed_worktrees.is_empty();
+                    if has_worktrees {
+                        list = list.child(view().my_0p5().border_t_1().border_color(BORDER));
+                    }
+
+                    for (num, path, branch) in opts.card_worktrees.into_iter().take(15) {
+                        let is_active =
+                            crate::files::sidebar::normalize_dir_for_cmp(&path) == cur_norm;
+                        let tid_row = thread_id.clone();
+                        let path_row = path.clone();
+                        let mut row = press_target()
+                            .w_full()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(RADIUS_SM))
+                            .hover(|s| s.bg(INSET))
+                            .disabled_style(|s| s.opacity(0.45))
+                            .disabled(move || host_offline)
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .on_press(move |_: &()| {
+                                open.set(false);
+                                crate::files::sidebar::select_thread_checkout(
+                                    ui,
+                                    tid_row.clone(),
+                                    host_offline,
+                                    Some(path_row.clone()),
+                                );
+                            })
+                            .child(
+                                text(format!("#{num}"))
+                                    .font_family(MONO_FONT)
+                                    .tabular_nums()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(ACCENT)
+                                    .flex_shrink_0(),
+                            );
+                        if !branch.is_empty() {
+                            row = row.child(
+                                text(branch)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(12.))
+                                    .text_color(TEXT)
+                                    .flex_shrink(1.0)
+                                    .min_w(px(0.))
+                                    .truncate(),
+                            );
+                        }
+                        row = row.child(view().flex_1().min_w(px(0.)));
+                        if is_active {
+                            row = row.child(
+                                icon_tinted(Icon::Check, ACCENT)
+                                    .w(px(12.))
+                                    .h(px(12.))
+                                    .flex_shrink_0(),
+                            );
+                        }
+                        list = list.child(row);
+                    }
+
+                    for (path, branch) in opts.managed_worktrees.into_iter().take(15) {
+                        let is_active =
+                            crate::files::sidebar::normalize_dir_for_cmp(&path) == cur_norm;
+                        let display_lbl = if branch.trim().is_empty() {
+                            path.rsplit('/').next().unwrap_or(&path).to_owned()
+                        } else {
+                            branch
+                        };
+                        let tid_row = thread_id.clone();
+                        let path_row = path.clone();
+                        let mut row = press_target()
+                            .w_full()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(RADIUS_SM))
+                            .hover(|s| s.bg(INSET))
+                            .disabled_style(|s| s.opacity(0.45))
+                            .disabled(move || host_offline)
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .overflow_hidden()
+                            .on_press(move |_: &()| {
+                                open.set(false);
+                                crate::files::sidebar::select_thread_checkout(
+                                    ui,
+                                    tid_row.clone(),
+                                    host_offline,
+                                    Some(path_row.clone()),
+                                );
+                            })
+                            .child(
+                                icon_tinted(Icon::Branch, MUTED)
+                                    .w(px(12.))
+                                    .h(px(12.))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                text(display_lbl)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(12.))
+                                    .text_color(TEXT)
+                                    .flex_shrink(1.0)
+                                    .min_w(px(0.))
+                                    .truncate(),
+                            )
+                            .child(view().flex_1().min_w(px(0.)));
+                        if is_active {
+                            row = row.child(
+                                icon_tinted(Icon::Check, ACCENT)
+                                    .w(px(12.))
+                                    .h(px(12.))
+                                    .flex_shrink_0(),
+                            );
+                        }
+                        list = list.child(row);
+                    }
+
+                    list
+                },
+            ))
+            .into_element()
+    })
+}
+
 fn chrome_quick_git_sync_button(
     ui: Ui,
     checkout: Memo<Option<crate::files::sidebar::WorkbenchCheckoutTarget>>,
@@ -544,24 +899,6 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
             ticket,
         );
     });
-    let latest_worktree = computed(move || {
-        let thread_id = ui.chats.selected_thread.get();
-        ui.chats.threads.with(|threads| {
-            threads.get(&thread_id).and_then(|st| {
-                st.messages.iter().rev().find_map(|msg| {
-                    msg.parts.iter().rev().find_map(|part| {
-                        let ChatContentPart::RichEmbed(embed) = part else {
-                            return None;
-                        };
-                        if embed.kind != "worktree" {
-                            return None;
-                        }
-                        worktree_target_from_embed(embed)
-                    })
-                })
-            })
-        })
-    });
     let thread_swarm_chip = computed(move || {
         if ui.files.sidebar_open.get() {
             return None;
@@ -693,21 +1030,6 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 })),
         )
         .child(view().flex_shrink_0().child(dynamic(move || {
-            let Some(wt) = latest_worktree.get() else {
-                return view().into_element();
-            };
-            let chip_label = format!("⎇ {}", wt.branch);
-            view()
-                .flex_row()
-                .items_center()
-                .flex_shrink_0()
-                .window_drag(false)
-                .child(compact_action(chip_label, Variant::Quiet, move |_| {
-                    crate::files::sidebar::open_worktree_tab(ui, wt.clone(), WorkbenchTab::Diff);
-                }))
-                .into_element()
-        })))
-        .child(view().flex_shrink_0().child(dynamic(move || {
             let Some((tid, title, swarm_id, working, total, subagents, wait_perm)) =
                 thread_swarm_chip.get()
             else {
@@ -780,6 +1102,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 .gap_1()
                 .flex_shrink_0()
                 .window_drag(false)
+                .child(chrome_context_branch_pill(ui, checkout, git_status))
                 .child(chrome_quick_git_sync_button(
                     ui,
                     checkout,

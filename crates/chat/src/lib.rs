@@ -322,6 +322,8 @@ pub struct ChatThread {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_channel: Option<ExternalChannelMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_worktree_path: Option<String>,
     pub created_at: u64,
 }
 
@@ -371,6 +373,8 @@ pub struct ChatThreadSummary {
     pub archived: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub external_channel: Option<ExternalChannelMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_worktree_path: Option<String>,
     pub created_at: u64,
 }
 

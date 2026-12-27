@@ -417,6 +417,7 @@ fn quick_open_indexes_standalone_managed_worktrees() {
         base_commit: None,
         path: "/example/p1-wt".into(),
         directory: "/example/p1-wt".into(),
+        created_by_thread_id: None,
         created_at: 2,
     });
     let rows = candidates(&s);

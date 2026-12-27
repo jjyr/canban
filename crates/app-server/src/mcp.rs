@@ -905,11 +905,15 @@ impl AppMcpExecutor<'_> {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
+        let creator_thread_id =
+            crate::bots::canonical_thread_id(&self.resolve_thread_for_claims(arguments, claims))
+                .to_owned();
         let mut create_params = json!({
             "project_id": project.id,
             "branch": branch,
             "sync_base": sync_base,
             "launch": "none",
+            "created_by_thread_id": creator_thread_id,
         });
         if let Some(base) = base_branch.as_deref() {
             create_params["base_branch"] = json!(base);
@@ -919,6 +923,30 @@ impl AppMcpExecutor<'_> {
             .worktree_call("worktree.create", create_params)?;
         let wt: ManagedWorktree = serde_json::from_value(created["worktree"].clone())
             .context("worktree.create response missing worktree")?;
+
+        // Automatically bind the creating non-Task thread's selected worktree so its Context
+        // Branch Pill and Right Workbench track the newly created worktree immediately.
+        if !creator_thread_id.starts_with("thread:card:") {
+            let updated_thread = self
+                .server
+                .store
+                .lock()
+                .unwrap()
+                .write_topic("chat", |db| {
+                    if let Some(mut th) = db.get_chat_thread(&creator_thread_id)?
+                        && !matches!(&th.owner, ThreadOwner::Resource(r) if r.kind == "card")
+                    {
+                        th.selected_worktree_path = Some(wt.path.clone());
+                        db.save_chat_thread(&th)?;
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })
+                .unwrap_or(false);
+            if updated_thread {
+                self.server.emit("chat", None);
+            }
+        }
 
         let wt_path = Path::new(&wt.path);
         let (state, dirty, live_branch) = ops
@@ -2170,6 +2198,7 @@ impl AppServer {
                             last_sequence: 0,
                             archived: false,
                             external_channel: None,
+                            selected_worktree_path: None,
                             created_at: now_ms,
                         };
                         db.save_chat_thread(&th)?;
@@ -2609,15 +2638,19 @@ impl AppServer {
         None
     }
 
-    /// Compares post-turn Git state against `before` for a Project Bot and attaches
-    /// `RichEmbed(kind: "worktree")` on `msg_id` for milestone changes (new worktree, branch switch,
-    /// new commit, or first observation of that worktree/branch in the thread). Iterative dirty-only
-    /// edits on the already-active worktree/branch skip duplicate cards and emit a workspace refresh.
+    /// Compares post-turn Git state against `before` for a scoped thread and attaches
+    /// `RichEmbed(kind: "worktree")` on `msg_id` strictly for worktrees owned or known by this
+    /// thread (never cross-attributing worktrees owned by other Cards or threads, and guarding
+    /// newly created unowned worktrees whenever concurrent competing turns ran on the project).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn attach_observed_git_changes_to_message(
         &self,
         thread_id: &str,
         msg_id: &str,
         acp_session_id: &str,
+        turn_cwd: &str,
+        saw_concurrent_at_settle: bool,
+        start_project_turn_epoch: u64,
         cancel: &crate::acp_runtime::TurnCancelToken,
         before: &[ProjectGitTurnSnapshot],
     ) {
@@ -2627,6 +2660,7 @@ impl AppServer {
         {
             return;
         }
+        let canonical_tid = crate::bots::canonical_thread_id(thread_id);
         let ops = self.ops();
         let latest_embed_key = self.latest_thread_worktree_embed_key(thread_id, msg_id);
         for snap in before {
@@ -2639,19 +2673,164 @@ impl AppServer {
             if after_wts.is_empty() {
                 continue;
             }
-            let managed: Vec<ManagedWorktree> = self
-                .store
-                .lock()
-                .unwrap()
-                .db()
-                .list::<ManagedWorktree>()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|w| w.project_id == project.id)
-                .collect();
+            let (current_thread, project_cards, managed, project_threads) = {
+                let store = self.store.lock().unwrap();
+                let db = store.db();
+                let current_thread = db.get_chat_thread(canonical_tid).ok().flatten();
+                let cards: Vec<Card> = db
+                    .list::<Card>()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|c| c.project_id == project.id && c.removed_at.is_none())
+                    .collect();
+                let managed: Vec<ManagedWorktree> = db
+                    .list::<ManagedWorktree>()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|w| w.project_id == project.id)
+                    .collect();
+                let threads: Vec<canban_bots::ChatThread> = db
+                    .list_chat_threads(false)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| {
+                        t.scope_id
+                            .as_deref()
+                            .or_else(|| t.owner.scope_id())
+                            .is_some_and(|pid| pid == project.id)
+                    })
+                    .collect();
+                (current_thread, cards, managed, threads)
+            };
+
+            let this_card_id: Option<String> = canonical_tid
+                .strip_prefix("thread:card:")
+                .map(str::to_owned)
+                .or_else(|| {
+                    current_thread.as_ref().and_then(|t| match &t.owner {
+                        ThreadOwner::Resource(r) if r.kind == "card" => Some(r.id.clone()),
+                        _ => None,
+                    })
+                });
+            let is_task_thread = this_card_id.is_some();
+
+            // Ownership exclusion set: worktrees owned by other Cards, created via MCP by other
+            // threads, or selected by other threads are NEVER attributed to this thread.
+            let mut excluded_paths: Vec<String> = Vec::new();
+            for card in &project_cards {
+                if this_card_id.as_deref() == Some(card.id.as_str()) {
+                    continue;
+                }
+                if let Some(p) = card
+                    .workspace
+                    .as_ref()
+                    .map(|w| w.path.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or(card.worktree.as_deref().filter(|s| !s.trim().is_empty()))
+                    && !ops.paths_match(p, dir)
+                {
+                    excluded_paths.push(p.to_owned());
+                }
+            }
+            for wt in &managed {
+                if let Some(owner_tid) = wt.created_by_thread_id.as_deref()
+                    && crate::bots::canonical_thread_id(owner_tid) != canonical_tid
+                    && !ops.paths_match(&wt.path, dir)
+                {
+                    excluded_paths.push(wt.path.clone());
+                }
+            }
+            for other in &project_threads {
+                if crate::bots::canonical_thread_id(&other.id) == canonical_tid {
+                    continue;
+                }
+                if let Some(sel) = other
+                    .selected_worktree_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !ops.paths_match(sel, dir)
+                {
+                    excluded_paths.push(sel.to_owned());
+                }
+            }
+            let is_excluded =
+                |path: &str| excluded_paths.iter().any(|ex| ops.paths_match(path, ex));
+
+            // Defensively validate `thread.selected_worktree_path`: if the directory no longer
+            // appears in `after_wts` (e.g. externally pruned), fall back cleanly to default.
+            let effective_selected_path: Option<String> = current_thread
+                .as_ref()
+                .and_then(|t| t.selected_worktree_path.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .filter(|sel| {
+                    after_wts.iter().any(|gw| ops.paths_match(&gw.path, sel)) && !is_excluded(sel)
+                })
+                .map(str::to_owned);
+
+            // Known checkouts owned/targeted by THIS thread.
+            let mut allowed_known_paths: Vec<String> = Vec::new();
+            if let Some(ref cid) = this_card_id {
+                let card_path = project_cards
+                    .iter()
+                    .find(|c| c.id == *cid)
+                    .and_then(|c| {
+                        c.workspace
+                            .as_ref()
+                            .map(|w| w.path.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .or(c.worktree.as_deref().filter(|s| !s.trim().is_empty()))
+                    })
+                    .unwrap_or(dir);
+                allowed_known_paths.push(card_path.to_owned());
+            } else {
+                if let Some(ref sel) = effective_selected_path {
+                    allowed_known_paths.push(sel.clone());
+                }
+                for wt in &managed {
+                    if wt
+                        .created_by_thread_id
+                        .as_deref()
+                        .is_some_and(|tid| crate::bots::canonical_thread_id(tid) == canonical_tid)
+                    {
+                        allowed_known_paths.push(wt.path.clone());
+                    }
+                }
+                let trimmed_cwd = turn_cwd.trim();
+                let explicit_non_main = effective_selected_path
+                    .as_deref()
+                    .is_some_and(|sel| !ops.paths_match(sel, dir));
+                if !trimmed_cwd.is_empty()
+                    && !is_excluded(trimmed_cwd)
+                    && (!explicit_non_main || !ops.paths_match(trimmed_cwd, dir))
+                    && after_wts
+                        .iter()
+                        .any(|gw| ops.paths_match(&gw.path, trimmed_cwd))
+                {
+                    allowed_known_paths.push(trimmed_cwd.to_owned());
+                }
+                if !explicit_non_main {
+                    allowed_known_paths.push(dir.to_owned());
+                }
+            }
+            let is_known_for_thread =
+                |path: &str| allowed_known_paths.iter().any(|p| ops.paths_match(path, p));
+
+            let had_concurrent_competing_turn = saw_concurrent_at_settle
+                || self
+                    .acp_runtime
+                    .turns
+                    .has_other_active_turn_for_project(&project.id, canonical_tid)
+                || (start_project_turn_epoch != 0
+                    && self.acp_runtime.turns.project_turn_epoch(&project.id)
+                        != start_project_turn_epoch);
 
             let mut refreshed_workspace = false;
             for gw in after_wts {
+                if is_excluded(&gw.path) {
+                    continue;
+                }
                 let wt_path = Path::new(&gw.path);
                 let head = gw.head.unwrap_or_default();
                 let dirty_fp = run_git_with_runner(self, wt_path, &["status", "--porcelain"])
@@ -2670,6 +2849,20 @@ impl AppServer {
                 };
                 if !is_milestone && !dirty_changed {
                     continue;
+                }
+
+                let known_target = is_known_for_thread(&gw.path);
+                if !known_target {
+                    if prev.is_none() && !is_task_thread {
+                        if had_concurrent_competing_turn {
+                            // Do NOT falsely attach an unowned newly created worktree when
+                            // concurrent turns ran on this project; refresh workspaces instead.
+                            refreshed_workspace = true;
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    }
                 }
 
                 let managed_rec = ops.find_matching_path(&gw.path, &managed, |m| &m.path);

@@ -162,6 +162,7 @@ pub fn open_diff_file(ui: Ui, path: String) {
 
 pub fn open_worktree_tab(ui: Ui, target: WorkbenchWorktreeTarget, tab: WorkbenchTab) {
     let target_project = target.project_id.clone();
+    let target_path = target.worktree_path.clone();
     let bind_wt = if target.worktree_path.trim().is_empty() {
         None
     } else {
@@ -176,6 +177,26 @@ pub fn open_worktree_tab(ui: Ui, target: WorkbenchWorktreeTarget, tab: Workbench
         });
         (!matches_root).then_some(target)
     };
+    let active_chat_thread = if ui.focused_pane().page.get_untracked() == "chats"
+        && ui.files.drilled_card.get_untracked().is_none()
+    {
+        let tid = ui.focused_pane().chats.selected_thread.get_untracked();
+        ui.snapshot.with_untracked(|s| {
+            let scoped = crate::chats::state::thread_scope_project_id(s, &tid);
+            if scoped.as_deref() == Some(target_project.as_str()) {
+                let offline = s.is_host_offline(s.project_host(&target_project));
+                Some((tid, offline))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    if let Some((tid, offline)) = active_chat_thread {
+        let next_path = (!target_path.trim().is_empty()).then_some(target_path);
+        select_thread_checkout(ui, tid, offline, next_path);
+    }
     batch(move || {
         ui.chats.drawer_open.set(false);
         ui.focused_pane().chats.drawer_open.set(false);
@@ -1445,7 +1466,7 @@ pub(super) fn compact_icon_button(
         )
 }
 
-pub(super) fn normalize_dir_for_cmp(path: &str) -> &str {
+pub(crate) fn normalize_dir_for_cmp(path: &str) -> &str {
     let trimmed = path.trim();
     if trimmed.len() > 1 {
         trimmed.trim_end_matches('/')
@@ -1609,16 +1630,16 @@ pub(super) fn active_worktree_for_project_untracked(
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WorkbenchCheckoutTarget {
-    pub(crate) host_id: String,
-    pub(crate) host_offline: bool,
-    pub(crate) project_id: String,
-    pub(crate) project_name: String,
-    pub(crate) is_override: bool,
-    pub(crate) cwd: String,
+pub struct WorkbenchCheckoutTarget {
+    pub host_id: String,
+    pub host_offline: bool,
+    pub project_id: String,
+    pub project_name: String,
+    pub is_override: bool,
+    pub cwd: String,
     pub(crate) card_worktree: Option<CardWorktreeOption>,
-    pub(crate) using_card_worktree: bool,
-    pub(crate) selected_worktree_label: Option<String>,
+    pub using_card_worktree: bool,
+    pub selected_worktree_label: Option<String>,
     pub(crate) worker_worktree: Option<WorkbenchWorkerWorktree>,
 }
 
@@ -1628,71 +1649,316 @@ impl WorkbenchCheckoutTarget {
     }
 }
 
-/// Resolve the git checkout target for the currently selected chat thread when it is a
-/// Task Conversation (`#N`) or a Project Conversation. Returns `None` for General
-/// conversations, Bot main chats, and External chats without an associated project/worktree.
-pub(crate) fn resolve_chat_checkout_target(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
-    let tid = ui.chats.selected_thread.get();
-    ui.snapshot.with(|s| {
-        if let Some(card) = crate::chats::state::card_for_thread(s, &tid) {
-            let project = s.projects.iter().find(|p| p.id == card.project_id)?;
-            let host_id = s.project_host(&project.id).to_owned();
-            let host_offline = s.is_host_offline(&host_id);
-            let card_worktree = card_worktree_option_in_snapshot(s, &project.id, &card.id);
-            let (cwd, using_card_worktree, selected_worktree_label) = match &card_worktree {
-                Some(opt) if !opt.worktree_path.trim().is_empty() => {
-                    let lbl = if opt.branch.is_empty() {
-                        format!("#{}", opt.card_number)
-                    } else {
-                        format!("#{} {}", opt.card_number, opt.branch)
-                    };
-                    (opt.worktree_path.clone(), true, Some(lbl))
-                }
-                _ => (project.directory.clone(), false, None),
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectWorktreeOptions {
+    pub(crate) project_dir: String,
+    pub(crate) project_branch: Option<String>,
+    pub(crate) card_worktrees: Vec<(u64, String, String)>,
+    pub(crate) managed_worktrees: Vec<(String, String)>,
+}
+
+pub(crate) fn collect_project_worktree_options(
+    s: &canban_types::Snapshot,
+    project_id: &str,
+) -> ProjectWorktreeOptions {
+    let (project_dir, project_branch) = s
+        .projects
+        .iter()
+        .find(|p| p.id == project_id)
+        .map(|p| (p.directory.clone(), p.target_branch.clone()))
+        .unwrap_or_default();
+    let mut seen = BTreeSet::new();
+    if !project_dir.trim().is_empty() {
+        seen.insert(normalize_dir_for_cmp(&project_dir).to_owned());
+    }
+
+    let mut cards_wt: Vec<(u64, String, String)> = Vec::new();
+    for c in &s.cards {
+        if c.project_id != project_id || c.removed_at.is_some() || c.archived_at.is_some() {
+            continue;
+        }
+        let Some(path) = c
+            .worktree
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .or_else(|| {
+                c.workspace
+                    .as_ref()
+                    .map(|w| w.path.trim())
+                    .filter(|p| !p.is_empty())
+            })
+        else {
+            continue;
+        };
+        let norm = normalize_dir_for_cmp(path).to_owned();
+        if seen.insert(norm) {
+            let branch = c
+                .branch
+                .as_deref()
+                .or_else(|| c.workspace.as_ref().and_then(|w| w.branch.as_deref()))
+                .unwrap_or("")
+                .trim()
+                .to_owned();
+            cards_wt.push((c.number, path.to_owned(), branch));
+        }
+    }
+    cards_wt.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut managed_wt: Vec<(String, String)> = Vec::new();
+    for w in &s.worktrees {
+        if w.project_id != project_id || w.path.trim().is_empty() {
+            continue;
+        }
+        let norm = normalize_dir_for_cmp(&w.path).to_owned();
+        if seen.insert(norm) {
+            managed_wt.push((w.path.clone(), w.branch.clone()));
+        }
+    }
+
+    ProjectWorktreeOptions {
+        project_dir,
+        project_branch,
+        card_worktrees: cards_wt,
+        managed_worktrees: managed_wt,
+    }
+}
+
+fn validate_project_worktree_path(
+    s: &canban_types::Snapshot,
+    project_id: &str,
+    selected_path: &str,
+) -> Option<(String, String, Option<CardWorktreeOption>)> {
+    let norm = normalize_dir_for_cmp(selected_path);
+    if norm.is_empty() {
+        return None;
+    }
+    for c in &s.cards {
+        if c.project_id != project_id || c.removed_at.is_some() {
+            continue;
+        }
+        let Some(p) = c
+            .worktree
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .or_else(|| {
+                c.workspace
+                    .as_ref()
+                    .map(|w| w.path.trim())
+                    .filter(|p| !p.is_empty())
+            })
+        else {
+            continue;
+        };
+        if normalize_dir_for_cmp(p) == norm {
+            let br = c
+                .branch
+                .as_deref()
+                .or_else(|| c.workspace.as_ref().and_then(|w| w.branch.as_deref()))
+                .unwrap_or("")
+                .trim();
+            let lbl = if br.is_empty() {
+                format!("#{}", c.number)
+            } else {
+                format!("#{} {br}", c.number)
             };
-            if cwd.trim().is_empty() {
-                return None;
-            }
-            return Some(WorkbenchCheckoutTarget {
-                host_id,
-                host_offline,
-                project_id: project.id.clone(),
-                project_name: s.project_display_name(&project.id),
-                is_override: false,
-                cwd,
-                card_worktree,
-                using_card_worktree,
-                selected_worktree_label,
-                worker_worktree: None,
-            });
+            let card_opt = CardWorktreeOption {
+                card_id: c.id.clone(),
+                card_number: c.number,
+                project_id: c.project_id.clone(),
+                worktree_path: p.to_owned(),
+                branch: br.to_owned(),
+            };
+            return Some((p.to_owned(), lbl, Some(card_opt)));
         }
-        let thread = s.chat_threads.iter().find(|t| t.id == tid)?;
-        if thread.external_channel.is_some() || !thread.owner.is_conversation() {
-            return None;
+    }
+    for w in &s.worktrees {
+        if w.project_id == project_id && normalize_dir_for_cmp(&w.path) == norm {
+            let lbl = if w.branch.trim().is_empty() {
+                filename(&w.path).to_owned()
+            } else {
+                w.branch.trim().to_owned()
+            };
+            return Some((w.path.clone(), lbl, None));
         }
-        let pid = crate::chats::state::conversation_project_id(thread)?;
-        if crate::chats::state::is_global_project(&pid) {
-            return None;
-        }
-        let project = s.projects.iter().find(|p| p.id == pid)?;
-        if project.directory.trim().is_empty() {
-            return None;
-        }
+    }
+    None
+}
+
+/// Pure single-source-of-truth checkout target resolution for any chat thread from `Snapshot`.
+pub(crate) fn resolve_thread_checkout_target_in_snapshot(
+    s: &canban_types::Snapshot,
+    tid: &str,
+) -> Option<WorkbenchCheckoutTarget> {
+    let thread = s.chat_threads.iter().find(|t| t.id == tid);
+    let selected_wt_path = thread
+        .and_then(|t| t.selected_worktree_path.as_deref())
+        .map(str::trim)
+        .filter(|p| !p.is_empty());
+
+    if let Some(card) = crate::chats::state::card_for_thread(s, tid) {
+        let project = s.projects.iter().find(|p| p.id == card.project_id)?;
         let host_id = s.project_host(&project.id).to_owned();
         let host_offline = s.is_host_offline(&host_id);
-        Some(WorkbenchCheckoutTarget {
+        let default_card_worktree = card_worktree_option_in_snapshot(s, &project.id, &card.id);
+        let (cwd, using_card_worktree, selected_worktree_label, resolved_card_worktree) =
+            match selected_wt_path {
+                Some(sel)
+                    if normalize_dir_for_cmp(sel) == normalize_dir_for_cmp(&project.directory) =>
+                {
+                    (
+                        project.directory.clone(),
+                        false,
+                        None,
+                        default_card_worktree,
+                    )
+                }
+                Some(sel) => match validate_project_worktree_path(s, &project.id, sel) {
+                    Some((valid_path, lbl, matched_card)) => (
+                        valid_path,
+                        true,
+                        Some(lbl),
+                        matched_card.or(default_card_worktree),
+                    ),
+                    None => match &default_card_worktree {
+                        Some(opt) if !opt.worktree_path.trim().is_empty() => {
+                            let lbl = if opt.branch.is_empty() {
+                                format!("#{}", opt.card_number)
+                            } else {
+                                format!("#{} {}", opt.card_number, opt.branch)
+                            };
+                            (
+                                opt.worktree_path.clone(),
+                                true,
+                                Some(lbl),
+                                default_card_worktree,
+                            )
+                        }
+                        _ => (
+                            project.directory.clone(),
+                            false,
+                            None,
+                            default_card_worktree,
+                        ),
+                    },
+                },
+                None => match &default_card_worktree {
+                    Some(opt) if !opt.worktree_path.trim().is_empty() => {
+                        let lbl = if opt.branch.is_empty() {
+                            format!("#{}", opt.card_number)
+                        } else {
+                            format!("#{} {}", opt.card_number, opt.branch)
+                        };
+                        (
+                            opt.worktree_path.clone(),
+                            true,
+                            Some(lbl),
+                            default_card_worktree,
+                        )
+                    }
+                    _ => (
+                        project.directory.clone(),
+                        false,
+                        None,
+                        default_card_worktree,
+                    ),
+                },
+            };
+        if cwd.trim().is_empty() {
+            return None;
+        }
+        return Some(WorkbenchCheckoutTarget {
             host_id,
             host_offline,
             project_id: project.id.clone(),
             project_name: s.project_display_name(&project.id),
             is_override: false,
-            cwd: project.directory.clone(),
-            card_worktree: None,
-            using_card_worktree: false,
-            selected_worktree_label: None,
+            cwd,
+            card_worktree: resolved_card_worktree,
+            using_card_worktree,
+            selected_worktree_label,
             worker_worktree: None,
-        })
+        });
+    }
+
+    let thread = thread?;
+    if thread.external_channel.is_some() || !thread.owner.is_conversation() {
+        return None;
+    }
+    let pid = crate::chats::state::conversation_project_id(thread)?;
+    if crate::chats::state::is_global_project(&pid) {
+        return None;
+    }
+    let project = s.projects.iter().find(|p| p.id == pid)?;
+    if project.directory.trim().is_empty() {
+        return None;
+    }
+    let host_id = s.project_host(&project.id).to_owned();
+    let host_offline = s.is_host_offline(&host_id);
+    let (cwd, using_card_worktree, selected_worktree_label, card_worktree) = match selected_wt_path
+    {
+        Some(sel) if normalize_dir_for_cmp(sel) != normalize_dir_for_cmp(&project.directory) => {
+            match validate_project_worktree_path(s, &project.id, sel) {
+                Some((valid_path, lbl, matched_card)) => {
+                    (valid_path, true, Some(lbl), matched_card)
+                }
+                None => (project.directory.clone(), false, None, None),
+            }
+        }
+        _ => (project.directory.clone(), false, None, None),
+    };
+    Some(WorkbenchCheckoutTarget {
+        host_id,
+        host_offline,
+        project_id: project.id.clone(),
+        project_name: s.project_display_name(&project.id),
+        is_override: false,
+        cwd,
+        card_worktree,
+        using_card_worktree,
+        selected_worktree_label,
+        worker_worktree: None,
     })
+}
+
+/// Resolve the git checkout target for a specific chat thread (`Task` or `Project Conversation`).
+pub fn resolve_thread_checkout_target(ui: Ui, thread_id: &str) -> Option<WorkbenchCheckoutTarget> {
+    ui.snapshot
+        .with(|s| resolve_thread_checkout_target_in_snapshot(s, thread_id))
+}
+
+/// Resolve the git checkout target for the currently selected chat thread when it is a
+/// Task Conversation (`#N`) or a Project Conversation. Returns `None` for General
+/// conversations, Bot main chats, and External chats without an associated project/worktree.
+pub(crate) fn resolve_chat_checkout_target(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
+    let tid = ui.chats.selected_thread.get();
+    resolve_thread_checkout_target(ui, &tid)
+}
+
+/// Persists a per-thread checkout switch via `chat.thread.update` (with optimistic `Snapshot`
+/// overlay) and refreshes the Right Workbench git state atomically.
+pub(crate) fn select_thread_checkout(
+    ui: Ui,
+    thread_id: String,
+    host_offline: bool,
+    next_path: Option<String>,
+) {
+    if thread_id.is_empty() {
+        return;
+    }
+    if host_offline {
+        ui.notify("Switch branch unavailable: host is offline");
+        return;
+    }
+    batch(move || {
+        let _ = ui.files.workbench_worker_worktree.try_set(None);
+        let _ = ui.files.workbench_worktree.try_set(None);
+        ui.files
+            .workbench_git_revision
+            .update(|n| *n = n.wrapping_add(1));
+    });
+    crate::chats::state::update_thread_worktree(ui, thread_id, next_path);
 }
 
 pub(crate) fn fetch_checkout_git_status(
@@ -1902,6 +2168,19 @@ fn resolve_workbench_checkout_inner(ui: Ui, track: SignalTrack) -> Option<Workbe
         }));
     }
 
+    // On the Chats page without a drilled card override, the active chat thread's checkout
+    // target (`resolve_thread_checkout_target_in_snapshot`) is the single source of truth for
+    // Top Chrome Context Branch Pill, Sync button, and Right Workbench (Diff / Files / Shell).
+    let pane = ui.focused_pane();
+    if track.get(pane.page) == "chats" && track.get(ui.files.drilled_card).is_none() {
+        let tid = track.get(pane.chats.selected_thread);
+        if let Some(chat_target) = track.with(ui.snapshot, |s| {
+            resolve_thread_checkout_target_in_snapshot(s, &tid)
+        }) {
+            return Some(chat_target);
+        }
+    }
+
     let (project_id, project_name, is_override) = match track {
         SignalTrack::Tracked => {
             let ctx = resolve_workbench_project(ui);
@@ -1938,7 +2217,7 @@ pub(super) fn resolve_workbench_checkout(ui: Ui) -> Option<WorkbenchCheckoutTarg
     resolve_workbench_checkout_inner(ui, SignalTrack::Tracked)
 }
 
-pub(crate) fn resolve_workbench_checkout_untracked(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
+pub fn resolve_workbench_checkout_untracked(ui: Ui) -> Option<WorkbenchCheckoutTarget> {
     resolve_workbench_checkout_inner(ui, SignalTrack::Untracked)
 }
 
@@ -2175,76 +2454,46 @@ fn build_checkout_menu_items(ui: Ui, target: &WorkbenchCheckoutTarget) -> Vec<Me
     let mut items = Vec::new();
     let cur_norm = normalize_dir_for_cmp(&target.cwd).to_owned();
     let project_id = target.project_id.clone();
+    let host_offline = target.host_offline;
+    let chat_thread_id = if ui.focused_pane().page.get_untracked() == "chats"
+        && ui.files.drilled_card.get_untracked().is_none()
+    {
+        let tid = ui.focused_pane().chats.selected_thread.get_untracked();
+        ui.snapshot
+            .with_untracked(|s| resolve_thread_checkout_target_in_snapshot(s, &tid))
+            .filter(|ct| ct.project_id == project_id)
+            .map(|_| tid)
+    } else {
+        None
+    };
 
-    let (project_dir, mut seen_paths, card_worktrees, managed_worktrees) =
-        ui.snapshot.with_untracked(|s| {
-            let project_dir = s
-                .projects
-                .iter()
-                .find(|p| p.id == project_id)
-                .map(|p| p.directory.clone())
-                .unwrap_or_default();
-            let mut seen = BTreeSet::new();
-            if !project_dir.trim().is_empty() {
-                seen.insert(normalize_dir_for_cmp(&project_dir).to_owned());
-            }
-
-            let mut cards_wt: Vec<(u64, String, String)> = Vec::new();
-            for c in &s.cards {
-                if c.project_id != project_id || c.removed_at.is_some() || c.archived_at.is_some() {
-                    continue;
-                }
-                let Some(path) = c
-                    .worktree
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .or_else(|| {
-                        c.workspace
-                            .as_ref()
-                            .map(|w| w.path.trim())
-                            .filter(|p| !p.is_empty())
-                    })
-                else {
-                    continue;
-                };
-                let norm = normalize_dir_for_cmp(path).to_owned();
-                if seen.insert(norm) {
-                    let branch = c
-                        .branch
-                        .as_deref()
-                        .or_else(|| c.workspace.as_ref().and_then(|w| w.branch.as_deref()))
-                        .unwrap_or("")
-                        .trim()
-                        .to_owned();
-                    cards_wt.push((c.number, path.to_owned(), branch));
-                }
-            }
-            cards_wt.sort_by_key(|a| std::cmp::Reverse(a.0));
-
-            let mut managed_wt: Vec<(String, String)> = Vec::new();
-            for w in &s.worktrees {
-                if w.project_id != project_id || w.path.trim().is_empty() {
-                    continue;
-                }
-                let norm = normalize_dir_for_cmp(&w.path).to_owned();
-                if seen.insert(norm) {
-                    managed_wt.push((w.path.clone(), w.branch.clone()));
-                }
-            }
-            (project_dir, seen, cards_wt, managed_wt)
-        });
-    let _ = &mut seen_paths;
+    let opts = ui
+        .snapshot
+        .with_untracked(|s| collect_project_worktree_options(s, &project_id));
+    let project_dir = opts.project_dir;
+    let card_worktrees = opts.card_worktrees;
+    let managed_worktrees = opts.managed_worktrees;
 
     let is_root = !target.using_card_worktree || normalize_dir_for_cmp(&project_dir) == cur_norm;
+    let chat_tid_root = chat_thread_id.clone();
+    let main_path_for_task = target
+        .card_worktree
+        .is_some()
+        .then(|| project_dir.clone())
+        .filter(|p| !p.trim().is_empty());
     items.push(
         MenuItem::new(format!("{} (Project)", target.project_name))
             .checked(is_root)
+            .disabled(chat_thread_id.is_some() && host_offline)
             .on_select(move || {
-                batch(move || {
-                    let _ = ui.files.workbench_worker_worktree.try_set(None);
-                    let _ = ui.files.workbench_worktree.try_set(None);
-                });
+                if let Some(tid) = chat_tid_root.clone() {
+                    select_thread_checkout(ui, tid, host_offline, main_path_for_task.clone());
+                } else {
+                    batch(move || {
+                        let _ = ui.files.workbench_worker_worktree.try_set(None);
+                        let _ = ui.files.workbench_worktree.try_set(None);
+                    });
+                }
             }),
     );
 
@@ -2263,15 +2512,26 @@ fn build_checkout_menu_items(ui: Ui, target: &WorkbenchCheckoutTarget) -> Vec<Me
             worktree_path: active_card.worktree_path.clone(),
             branch: active_card.branch.clone(),
         };
+        let chat_tid_card = chat_thread_id.clone();
         items.push(
             MenuItem::new(lbl)
                 .checked(norm == cur_norm)
+                .disabled(chat_thread_id.is_some() && host_offline)
                 .on_select(move || {
-                    let wt = wt_target.clone();
-                    batch(move || {
-                        let _ = ui.files.workbench_worker_worktree.try_set(None);
-                        let _ = ui.files.workbench_worktree.try_set(Some(wt));
-                    });
+                    if let Some(tid) = chat_tid_card.clone() {
+                        select_thread_checkout(
+                            ui,
+                            tid,
+                            host_offline,
+                            Some(wt_target.worktree_path.clone()),
+                        );
+                    } else {
+                        let wt = wt_target.clone();
+                        batch(move || {
+                            let _ = ui.files.workbench_worker_worktree.try_set(None);
+                            let _ = ui.files.workbench_worktree.try_set(Some(wt));
+                        });
+                    }
                 }),
         );
     }
@@ -2301,15 +2561,26 @@ fn build_checkout_menu_items(ui: Ui, target: &WorkbenchCheckoutTarget) -> Vec<Me
             worktree_path: path,
             branch,
         };
+        let chat_tid_extra = chat_thread_id.clone();
         items.push(
             MenuItem::new(lbl)
                 .checked(norm == cur_norm)
+                .disabled(chat_thread_id.is_some() && host_offline)
                 .on_select(move || {
-                    let wt = wt_target.clone();
-                    batch(move || {
-                        let _ = ui.files.workbench_worker_worktree.try_set(None);
-                        let _ = ui.files.workbench_worktree.try_set(Some(wt));
-                    });
+                    if let Some(tid) = chat_tid_extra.clone() {
+                        select_thread_checkout(
+                            ui,
+                            tid,
+                            host_offline,
+                            Some(wt_target.worktree_path.clone()),
+                        );
+                    } else {
+                        let wt = wt_target.clone();
+                        batch(move || {
+                            let _ = ui.files.workbench_worker_worktree.try_set(None);
+                            let _ = ui.files.workbench_worktree.try_set(Some(wt));
+                        });
+                    }
                 }),
         );
     }
@@ -2325,15 +2596,26 @@ fn build_checkout_menu_items(ui: Ui, target: &WorkbenchCheckoutTarget) -> Vec<Me
             worktree_path: path,
             branch,
         };
+        let chat_tid_wt = chat_thread_id.clone();
         items.push(
             MenuItem::new(lbl)
                 .checked(norm == cur_norm)
+                .disabled(chat_thread_id.is_some() && host_offline)
                 .on_select(move || {
-                    let wt = wt_target.clone();
-                    batch(move || {
-                        let _ = ui.files.workbench_worker_worktree.try_set(None);
-                        let _ = ui.files.workbench_worktree.try_set(Some(wt));
-                    });
+                    if let Some(tid) = chat_tid_wt.clone() {
+                        select_thread_checkout(
+                            ui,
+                            tid,
+                            host_offline,
+                            Some(wt_target.worktree_path.clone()),
+                        );
+                    } else {
+                        let wt = wt_target.clone();
+                        batch(move || {
+                            let _ = ui.files.workbench_worker_worktree.try_set(None);
+                            let _ = ui.files.workbench_worktree.try_set(Some(wt));
+                        });
+                    }
                 }),
         );
     }

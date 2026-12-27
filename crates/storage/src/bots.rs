@@ -120,6 +120,7 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ChatThread> {
     let archived_i: i64 = row.get(13)?;
     let external_channel_raw: Option<String> = row.get(14)?;
     let created_at: i64 = row.get(15)?;
+    let selected_worktree_path: Option<String> = row.get(16)?;
     let orchestrator: Option<OrchestratorConfig> = orchestrator_raw
         .as_deref()
         .and_then(|s| serde_json::from_str::<OrchestratorConfig>(s).ok())
@@ -142,6 +143,9 @@ fn thread_from_row(row: &Row<'_>) -> rusqlite::Result<ChatThread> {
         last_sequence: last_sequence.max(0) as u64,
         archived: archived_i != 0,
         external_channel,
+        selected_worktree_path: selected_worktree_path
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()),
         created_at: created_at.max(0) as u64,
     })
 }
@@ -279,7 +283,7 @@ const BOT_SCHEDULE_COLS: &str = "id, bot_id, scope_id, name, cron, timezone, pro
     next_run_at, last_run_at, last_status, created_at, updated_at";
 
 const THREAD_COLS: &str = "id, owner_kind, owner_id, scope_id, bot_id, title, acp_agent, acp_model, \
-    reasoning_effort, orchestrator_json, pinned, last_message_at, last_sequence, archived, external_channel_json, created_at";
+    reasoning_effort, orchestrator_json, pinned, last_message_at, last_sequence, archived, external_channel_json, created_at, selected_worktree_path";
 
 const MESSAGE_COLS: &str = "id, thread_id, sequence, client_request_key, sender_kind, \
     sender_id, profile_id, parts_json, status, external_sender_json, created_at, updated_at";
@@ -652,7 +656,7 @@ impl Db<'_> {
         let sql = if archived {
             "SELECT t.id, t.owner_kind, t.owner_id, t.scope_id, t.bot_id, t.title, \
                     t.acp_agent, t.acp_model, t.reasoning_effort, t.orchestrator_json, t.pinned, \
-                    t.last_message_at, t.last_sequence, t.archived, t.external_channel_json, t.created_at, \
+                    t.last_message_at, t.last_sequence, t.archived, t.external_channel_json, t.created_at, t.selected_worktree_path, \
                     COALESCE(r.last_read_sequence, 0) AS last_read_sequence, \
                     (SELECT m.parts_json FROM chat_messages m \
                      WHERE m.thread_id = t.id ORDER BY m.sequence DESC LIMIT 1) AS last_parts, \
@@ -684,7 +688,7 @@ impl Db<'_> {
         } else {
             "SELECT t.id, t.owner_kind, t.owner_id, t.scope_id, t.bot_id, t.title, \
                     t.acp_agent, t.acp_model, t.reasoning_effort, t.orchestrator_json, t.pinned, \
-                    t.last_message_at, t.last_sequence, t.archived, t.external_channel_json, t.created_at, \
+                    t.last_message_at, t.last_sequence, t.archived, t.external_channel_json, t.created_at, t.selected_worktree_path, \
                     COALESCE(r.last_read_sequence, 0) AS last_read_sequence, \
                     (SELECT m.parts_json FROM chat_messages m \
                      WHERE m.thread_id = t.id ORDER BY m.sequence DESC LIMIT 1) AS last_parts, \
@@ -717,13 +721,13 @@ impl Db<'_> {
         let mut q = self.conn.prepare(sql)?;
         let rows = q.query_map([capped], |row| {
             let thread = thread_from_row(row)?;
-            let last_read_seq: i64 = row.get(16)?;
+            let last_read_seq: i64 = row.get(17)?;
             let last_read_sequence = last_read_seq.max(0) as u64;
-            let last_parts_raw: Option<String> = row.get(17)?;
-            let active_state_raw: Option<String> = row.get(18)?;
-            let unread_reply_count_raw: i64 = row.get(19)?;
-            let unread_error_parts_raw: Option<String> = row.get(20)?;
-            let failed_session_error_raw: Option<String> = row.get(21)?;
+            let last_parts_raw: Option<String> = row.get(18)?;
+            let active_state_raw: Option<String> = row.get(19)?;
+            let unread_reply_count_raw: i64 = row.get(20)?;
+            let unread_error_parts_raw: Option<String> = row.get(21)?;
+            let failed_session_error_raw: Option<String> = row.get(22)?;
 
             let parse_preview = |raw: String| -> Option<String> {
                 let parts: Vec<ChatContentPart> = serde_json::from_str(&raw).ok()?;
@@ -768,6 +772,7 @@ impl Db<'_> {
                 acp_model: thread.acp_model,
                 reasoning_effort: thread.reasoning_effort,
                 orchestrator: thread.orchestrator,
+                selected_worktree_path: thread.selected_worktree_path,
                 pinned: thread.pinned,
                 last_message_at: thread.last_message_at,
                 last_sequence: thread.last_sequence,
@@ -827,11 +832,16 @@ impl Db<'_> {
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let selected_worktree_path = thread
+            .selected_worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         self.conn.execute(
             "INSERT INTO chat_threads(\
                 id, owner_kind, owner_id, scope_id, bot_id, title, acp_agent, acp_model, reasoning_effort, orchestrator_json, pinned,\
-                last_message_at, last_sequence, archived, external_channel_json, created_at\
-             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16) \
+                last_message_at, last_sequence, archived, external_channel_json, created_at, selected_worktree_path\
+             ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17) \
              ON CONFLICT(id) DO UPDATE SET \
                 owner_kind=excluded.owner_kind,\
                 owner_id=excluded.owner_id,\
@@ -846,7 +856,8 @@ impl Db<'_> {
                 last_message_at=MAX(chat_threads.last_message_at, excluded.last_message_at),\
                 last_sequence=MAX(chat_threads.last_sequence, excluded.last_sequence),\
                 archived=excluded.archived,\
-                external_channel_json=COALESCE(excluded.external_channel_json, chat_threads.external_channel_json)",
+                external_channel_json=COALESCE(excluded.external_channel_json, chat_threads.external_channel_json),\
+                selected_worktree_path=excluded.selected_worktree_path",
             params![
                 thread.id,
                 thread.owner.owner_kind(),
@@ -867,9 +878,29 @@ impl Db<'_> {
                 i64::from(thread.archived),
                 external_channel_json,
                 thread.created_at as i64,
+                selected_worktree_path,
             ],
         )?;
         Ok(())
+    }
+
+    pub fn clear_selected_worktree_path(&self, removed_path: &str) -> Result<usize> {
+        let trimmed = removed_path.trim();
+        if trimmed.is_empty() {
+            return Ok(0);
+        }
+        let norm = if trimmed.len() > 1 {
+            trimmed.trim_end_matches('/')
+        } else {
+            trimmed
+        };
+        let with_slash = format!("{norm}/");
+        let changed = self.conn.execute(
+            "UPDATE chat_threads SET selected_worktree_path = NULL \
+             WHERE selected_worktree_path = ?1 OR selected_worktree_path = ?2",
+            params![norm, with_slash],
+        )?;
+        Ok(changed)
     }
 
     pub fn delete_chat_thread(&self, id: &str) -> Result<bool> {

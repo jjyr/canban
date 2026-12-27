@@ -41,6 +41,7 @@ pub(crate) fn build_default_bot_thread(
         last_sequence: 0,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     }
 }
@@ -69,6 +70,7 @@ pub(crate) fn build_default_card_thread(
         last_sequence: 0,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     }
 }
@@ -321,6 +323,7 @@ impl AppServer {
                 last_sequence: 0,
                 archived: false,
                 external_channel: None,
+                selected_worktree_path: None,
                 created_at: now_ms,
             };
             db.save_chat_thread(&thread)?;
@@ -350,6 +353,139 @@ impl AppServer {
         let default_acp_agent = self.default_acp_agent();
         let now_ms = self.now_ms();
         let archived_requested = p.get("archived").and_then(Value::as_bool);
+        let requested_worktree: Option<Option<String>> =
+            if let Some(wt_val) = p.get("selected_worktree_path") {
+                if wt_val.is_null() {
+                    Some(None)
+                } else if let Some(raw) = wt_val.as_str() {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        Some(None)
+                    } else {
+                        ensure!(
+                            !std::path::Path::new(trimmed)
+                                .components()
+                                .any(|comp| matches!(comp, std::path::Component::ParentDir)),
+                            "Worktree path cannot contain '..'"
+                        );
+                        Some(Some(trimmed.to_owned()))
+                    }
+                } else {
+                    bail!("selected_worktree_path must be a string or null");
+                }
+            } else {
+                None
+            };
+
+        // Validate and normalize `selected_worktree_path` OUTSIDE `store.lock()` when a live
+        // `git worktree list` fallback is needed, keeping DB lock hold time minimal.
+        let validated_worktree: Option<Option<String>> = match requested_worktree {
+            None => None,
+            Some(None) => Some(None),
+            Some(Some(req_path)) => {
+                let ops = self.ops();
+                let pre = {
+                    let store = self.store.lock().unwrap();
+                    let db = store.db();
+                    let existing_thread = db.get_chat_thread(&thread_id)?;
+                    let card_id = thread_id
+                        .strip_prefix("thread:card:")
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            existing_thread.as_ref().and_then(|t| match &t.owner {
+                                ThreadOwner::Resource(r) if r.kind == "card" => Some(r.id.clone()),
+                                _ => None,
+                            })
+                        });
+                    let card_opt = card_id.as_deref().and_then(|cid| db.get::<Card>(cid).ok());
+                    let project_id = card_opt
+                        .as_ref()
+                        .map(|c| c.project_id.clone())
+                        .or_else(|| {
+                            existing_thread.as_ref().and_then(|t| {
+                                t.scope_id
+                                    .clone()
+                                    .or_else(|| t.owner.scope_id().map(str::to_owned))
+                            })
+                        })
+                        .filter(|pid| {
+                            !pid.trim().is_empty() && !canban_types::is_global_project_id(pid)
+                        });
+                    let project = project_id
+                        .as_deref()
+                        .and_then(|pid| db.get::<Project>(pid).ok());
+                    let Some(project) = project else {
+                        bail!("Thread '{thread_id}' is not scoped to a Project");
+                    };
+                    let default_path = card_opt
+                        .as_ref()
+                        .and_then(|c| {
+                            c.workspace
+                                .as_ref()
+                                .map(|w| w.path.trim())
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    c.worktree
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                })
+                        })
+                        .unwrap_or(project.directory.as_str())
+                        .to_owned();
+                    let known_match = if ops.paths_match(&req_path, &project.directory) {
+                        Some(project.directory.clone())
+                    } else {
+                        let managed: Vec<ManagedWorktree> = db
+                            .list::<ManagedWorktree>()?
+                            .into_iter()
+                            .filter(|w| w.project_id == project.id)
+                            .collect();
+                        if let Some(m) = ops.find_matching_path(&req_path, &managed, |w| &w.path) {
+                            Some(m.path.clone())
+                        } else {
+                            let cards: Vec<Card> = db
+                                .list::<Card>()?
+                                .into_iter()
+                                .filter(|c| c.project_id == project.id && c.removed_at.is_none())
+                                .collect();
+                            cards.iter().find_map(|c| {
+                                let p = c
+                                    .workspace
+                                    .as_ref()
+                                    .map(|w| w.path.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                    .or(c.worktree.as_deref())?;
+                                ops.paths_match(&req_path, p).then(|| p.to_owned())
+                            })
+                        }
+                    };
+                    (project, default_path, known_match)
+                };
+                let (project, default_path, known_match) = pre;
+                let canonical_path = if let Some(matched) = known_match {
+                    matched
+                } else {
+                    let _permit = self.check();
+                    let git_wts = ops.list_git_worktrees(Path::new(&project.directory));
+                    ops.find_matching_path(&req_path, &git_wts, |w| &w.path)
+                        .map(|gw| gw.path.clone())
+                        .with_context(|| {
+                            format!(
+                                "Path '{req_path}' does not belong to any Git worktree of Project '{}'",
+                                project.name
+                            )
+                        })?
+                };
+                // Normalize to `None` only when matching this thread's default checkout
+                // (`card.worktree` for Task threads, `project.directory` for Project Conversations).
+                if ops.paths_match(&canonical_path, &default_path) {
+                    Some(None)
+                } else {
+                    Some(Some(canonical_path))
+                }
+            }
+        };
         let thread = self.store.lock().unwrap().write_topic("chat", |db| {
             let mut thread = match db.get_chat_thread(&thread_id)? {
                 Some(th) => th,
@@ -457,6 +593,9 @@ impl AppServer {
                     .is_some_and(canban_bots::is_orchestrator_model_id)
             {
                 thread.orchestrator = None;
+            }
+            if let Some(next_wt) = validated_worktree {
+                thread.selected_worktree_path = next_wt;
             }
             db.save_chat_thread(&thread)?;
             if archived_requested == Some(true) {

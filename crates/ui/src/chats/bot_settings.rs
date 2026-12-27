@@ -991,6 +991,7 @@ fn hydrate_qualified_bot_response(
                     orchestrator: th.orchestrator,
                     archived: th.archived,
                     external_channel: th.external_channel,
+                    selected_worktree_path: None,
                     created_at: th.created_at,
                 });
             }

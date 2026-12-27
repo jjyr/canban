@@ -212,6 +212,7 @@ impl AppServer {
                         last_sequence: 0,
                         archived: false,
                         external_channel: None,
+                        selected_worktree_path: None,
                         created_at: now_ms,
                     };
                     db.save_chat_thread(&created)?;

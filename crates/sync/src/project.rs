@@ -246,6 +246,7 @@ fn build_synthetic_chat_thread(op: &Mutation) -> ChatThread {
         last_sequence: 0,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: op.created_at,
     }
 }
@@ -273,6 +274,7 @@ fn summary_from_thread(th: &ChatThread) -> ChatThreadSummary {
         active_orchestration: None,
         archived: th.archived,
         external_channel: th.external_channel.clone(),
+        selected_worktree_path: th.selected_worktree_path.clone(),
         created_at: th.created_at,
     }
 }
@@ -293,6 +295,7 @@ fn thread_from_summary(s: &ChatThreadSummary) -> ChatThread {
         last_sequence: s.last_sequence,
         archived: s.archived,
         external_channel: s.external_channel.clone(),
+        selected_worktree_path: s.selected_worktree_path.clone(),
         created_at: s.created_at,
     }
 }
@@ -470,6 +473,15 @@ fn apply_one(snapshot: &mut Snapshot, host_id: &str, op: &Mutation) {
                         serde_json::from_value::<OrchestratorConfig>(orch_val.clone())
                     {
                         thread.orchestrator = cfg.into_non_empty();
+                    }
+                }
+                if let Some(wt_val) = op.params.get("selected_worktree_path") {
+                    if wt_val.is_null() {
+                        thread.selected_worktree_path = None;
+                    } else if let Some(s) = wt_val.as_str() {
+                        let trimmed = s.trim();
+                        thread.selected_worktree_path =
+                            (!trimmed.is_empty()).then(|| trimmed.to_owned());
                     }
                 }
             }

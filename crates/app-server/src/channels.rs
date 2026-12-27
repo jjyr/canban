@@ -1527,6 +1527,7 @@ impl AppServer {
                                 last_sequence: 0,
                                 archived: false,
                                 external_channel: None,
+                                selected_worktree_path: None,
                                 created_at: now_ms,
                             }
                         } else {
@@ -1558,6 +1559,7 @@ impl AppServer {
                                     trigger_mode: policy.group_trigger.as_str().to_owned(),
                                     bound_bot_id: bot_id.clone(),
                                 }),
+                                selected_worktree_path: None,
                                 created_at: now_ms,
                             }
                         };

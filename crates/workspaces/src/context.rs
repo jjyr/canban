@@ -872,6 +872,7 @@ mod cache_tests {
                 base_commit: None,
                 path: wt_path.to_str().unwrap().into(),
                 directory: wt_path.to_str().unwrap().into(),
+                created_by_thread_id: None,
                 created_at: 0,
             }],
             ..Default::default()

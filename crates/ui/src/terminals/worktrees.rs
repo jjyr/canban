@@ -932,6 +932,7 @@ fn create_modal(ui: Ui) -> impl IntoElement {
                         base_commit: Some("0123456789abcdef".into()),
                         path: format!("/preview/worktrees/{br}"),
                         directory: "/preview/source".into(),
+                        created_by_thread_id: None,
                         created_at: canban_types::now(),
                     };
                     let wt_open = wt.clone();

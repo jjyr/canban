@@ -2713,6 +2713,7 @@ fn verify_chat_links(now: u64, seed: u64) -> Result<()> {
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now,
         };
     snap.chat_threads.push(make_thread(

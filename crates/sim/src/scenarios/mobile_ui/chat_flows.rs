@@ -418,6 +418,7 @@ pub(super) fn verify_mobile_composer_queue_bar(
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms,
         });
     }
@@ -836,6 +837,7 @@ pub(super) fn verify_mobile_offline_empty_acp_runtimes_composer(
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms,
         });
     }

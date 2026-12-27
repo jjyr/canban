@@ -826,6 +826,7 @@ impl<'a> ThreadFixture<'a> {
                     trigger_mode: "mention".into(),
                     bound_bot_id: MAIN_BOT_ID.into(),
                 }),
+            selected_worktree_path: None,
             created_at: self.last_message_at.saturating_sub(5_000),
         }
     }
@@ -2588,6 +2589,8 @@ pub fn run(seed: u64) -> Result<u64> {
         let card_wt_id = draft_card_id.clone();
         let card_wt_path = wt_path.clone();
         let pid_a_card_wt = pid_a.clone();
+        let card_wt_id_after = draft_card_id.clone();
+        let card_wt_path_after = wt_path.clone();
         files_only_ui.act(move |u| {
             u.snapshot.update(|s| {
                 if let Some(c) = s.cards.iter_mut().find(|c| c.id == card_wt_id) {
@@ -2616,6 +2619,14 @@ pub fn run(seed: u64) -> Result<u64> {
             );
         })?;
         files_only_ui.drain_rpcs(world)?;
+        files_only_ui.act(move |u| {
+            u.snapshot.update(|s| {
+                if let Some(c) = s.cards.iter_mut().find(|c| c.id == card_wt_id_after) {
+                    c.worktree = Some(card_wt_path_after.clone());
+                    c.branch = Some("feat/notes-wt".into());
+                }
+            });
+        })?;
 
         let dispatch_note_body = format!("Files-only worktree dispatch note ({tag_num})");
         files_only_ui.press_label("Add Comment")?;
@@ -3018,6 +3029,18 @@ pub fn run(seed: u64) -> Result<u64> {
             }
         })?;
         let _ = card_wb_ui.drain_rpcs(world)?;
+        card_wb_ui.act({
+            let wt_dir = wt_path.clone();
+            let cid_card = draft_card_id.clone();
+            move |u| {
+                u.snapshot.update(|s| {
+                    if let Some(c) = s.cards.iter_mut().find(|c| c.id == cid_card) {
+                        c.worktree = Some(wt_dir.clone());
+                        c.branch = Some("feat/notes-wt".into());
+                    }
+                });
+            }
+        })?;
         card_wb_ui.act(move |u| {
             let st = files::workbench_review_state(u);
             st.pending_comments.set(vec![
@@ -3060,6 +3083,18 @@ pub fn run(seed: u64) -> Result<u64> {
             ]);
         })?;
         let _ = card_wb_ui.drain_rpcs(world)?;
+        card_wb_ui.act({
+            let wt_dir = wt_path.clone();
+            let cid_card = draft_card_id.clone();
+            move |u| {
+                u.snapshot.update(|s| {
+                    if let Some(c) = s.cards.iter_mut().find(|c| c.id == cid_card) {
+                        c.worktree = Some(wt_dir.clone());
+                        c.branch = Some("feat/notes-wt".into());
+                    }
+                });
+            }
+        })?;
 
         let active_scope_now = card_wb_ui.read(|u| {
             files::workbench_review_state(u)

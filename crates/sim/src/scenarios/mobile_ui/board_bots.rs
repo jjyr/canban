@@ -58,6 +58,7 @@ pub(super) fn verify_chats_badge_and_machine_hierarchy(
         active_orchestration: None,
         archived,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     };
 
@@ -535,6 +536,7 @@ pub(super) fn verify_mobile_multihost_bots_parity(now_ms: u64) -> Result<()> {
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms,
         };
 
@@ -1082,6 +1084,7 @@ pub(super) fn verify_mobile_chats_hierarchy_layout(
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: ts,
         }
     };
@@ -1680,6 +1683,7 @@ pub(super) fn verify_mobile_new_conversation_flow(
         last_sequence: 0,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     };
     let _ = call_unqual
@@ -1759,6 +1763,7 @@ pub(super) fn verify_mobile_new_conversation_flow(
         last_sequence: 0,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     };
     let _ = call.response.send(Ok(json!({ "thread": created_thread })));
@@ -1830,6 +1835,7 @@ pub(super) fn verify_mobile_new_conversation_flow(
         last_sequence: 0,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     };
     let _ = call_remote
@@ -1886,6 +1892,7 @@ pub(super) fn verify_mobile_new_conversation_flow(
         last_sequence: 0,
         archived: false,
         external_channel: None,
+        selected_worktree_path: None,
         created_at: now_ms,
     };
     let _ = call_offline_remote.response.send(Ok(json!({

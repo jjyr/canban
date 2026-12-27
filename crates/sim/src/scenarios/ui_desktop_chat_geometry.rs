@@ -1735,6 +1735,7 @@ fn ComposerQueueProbe(props: ComposerQueueProbeProps) -> impl IntoElement {
             active_orchestration: None,
             archived: false,
             external_channel: None,
+            selected_worktree_path: None,
             created_at: now_ms - 60_000,
         });
         tid
