@@ -219,37 +219,49 @@ fn main() {
         })
         .collect();
     let zig_global_cache = shared_cache.join(format!("zig-{zig_ver_tag}"));
-    let run_zig_build = |global_cache: &Path, local_cache: &Path| {
-        Command::new(&zig)
-            .current_dir(&src)
-            // Only the static library is linked. Ghostty builds the xcframework whenever it finds
-            // xcodebuild, and with only the Command Line Tools /usr/bin/xcodebuild exists but fails.
-            .args([
-                "build",
-                "-Demit-lib-vt",
-                "-Demit-xcframework=false",
-                "-Doptimize=ReleaseFast",
-            ])
-            .arg(format!("-Dtarget={}", zig_target(&target)))
-            .arg("--prefix")
-            .arg(out.join("zig-out"))
-            // Share immutable dependency/compiler objects per Zig version across worktrees.
-            // Keep each invocation's local build cache and install prefix separate.
-            .env("ZIG_GLOBAL_CACHE_DIR", global_cache)
-            .arg("--cache-dir")
-            .arg(local_cache)
-            .status()
-            .unwrap_or_else(|e| panic!("cannot run {zig:?} (Zig 0.17 required): {e}"))
-    };
+    let in_ci = std::env::var_os("CI").is_some();
+    let run_zig_build =
+        |global_cache: &Path, local_cache: &Path, single_job: bool, optimize: &str| {
+            let mut cmd = Command::new(&zig);
+            cmd.current_dir(&src)
+                // Only the static library is linked. Ghostty builds the xcframework whenever it finds
+                // xcodebuild, and with only the Command Line Tools /usr/bin/xcodebuild exists but fails.
+                .args([
+                    "build",
+                    "-Demit-lib-vt",
+                    "-Demit-xcframework=false",
+                    &format!("-Doptimize={optimize}"),
+                ]);
+            if single_job {
+                cmd.arg("-j1");
+            }
+            cmd.arg(format!("-Dtarget={}", zig_target(&target)))
+                .arg("--prefix")
+                .arg(out.join("zig-out"))
+                // Share immutable dependency/compiler objects per Zig version across worktrees.
+                // Keep each invocation's local build cache and install prefix separate.
+                .env("ZIG_GLOBAL_CACHE_DIR", global_cache)
+                .arg("--cache-dir")
+                .arg(local_cache)
+                .status()
+                .unwrap_or_else(|e| panic!("cannot run {zig:?} (Zig 0.17 required): {e}"))
+        };
 
     let local_cache = out.join("zig-cache");
-    let mut status = run_zig_build(&zig_global_cache, &local_cache);
+    let mut status = run_zig_build(&zig_global_cache, &local_cache, in_ci, "ReleaseFast");
     if !status.success() {
         let fresh_global = out.join("zig-global-cache-retry");
         let fresh_local = out.join("zig-cache-retry");
         let _ = std::fs::remove_dir_all(&fresh_global);
         let _ = std::fs::remove_dir_all(&fresh_local);
-        status = run_zig_build(&fresh_global, &fresh_local);
+        status = run_zig_build(&fresh_global, &fresh_local, true, "ReleaseFast");
+    }
+    if !status.success() {
+        let safe_global = out.join("zig-global-cache-safe");
+        let safe_local = out.join("zig-cache-safe");
+        let _ = std::fs::remove_dir_all(&safe_global);
+        let _ = std::fs::remove_dir_all(&safe_local);
+        status = run_zig_build(&safe_global, &safe_local, true, "ReleaseSafe");
     }
     assert!(
         status.success(),
