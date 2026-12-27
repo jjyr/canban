@@ -1520,6 +1520,8 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
 }
 
 const CHAOS_RANDOM_REQUIRED_COVERAGE: &[&str] = &[
+    "liveness.partial_core_converged",
+    "chaos.host_freeze_delayed_rpc",
     "chaos.editor_snapshot_stable",
     "chaos.editor_draft_selection",
     "chaos.editor_late_read",
