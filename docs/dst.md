@@ -57,3 +57,15 @@ mise run sim -- --seed 42 --scenario chaos --ops 40
 cargo run --release --locked -p canban-sim --bin canban-sim -- shrink --seed 42 --ops 40
 mise run random-sim
 ```
+
+## Real-Process Fault Calibration (`vortex-lite`)
+
+To calibrate in-process DST against real OS process, socket, and SQLite WAL behavior (inspired by TigerBeetle's `vortex.zig`), [`scripts/vortex-lite.py`](../scripts/vortex-lite.py) drives a real compiled `canban` AppServer binary in a completely isolated temporary home through a local TCP fault-injecting proxy (latency + pre-forward and mid-response TCP resets), OS process freeze/thaw (`SIGSTOP` / `SIGCONT`), and abrupt crash/restart (`SIGKILL`). After recovery, it verifies every acknowledged project, card, edit, note, and comment via live read RPCs and runs `PRAGMA quick_check` and `PRAGMA foreign_key_check` on the on-disk `canban.sqlite`.
+
+```sh
+# Build/discover `canban` and run real-process black-box fault calibration
+mise run vortex-lite
+
+# Or invoke directly with explicit binary, seed, op count, and JSON report
+python3 scripts/vortex-lite.py --bin target/debug/canban --seed 2026 --ops 12 --report-json /tmp/vortex-report.json
+```
