@@ -951,6 +951,7 @@ impl<'a> ChaosRunner<'a> {
                 | ChaosOp::BounceClient { .. }
                 | ChaosOp::StreamFault { .. }
                 | ChaosOp::HalfOpenBlackhole { .. }
+                | ChaosOp::HostFreeze { .. }
                 | ChaosOp::AuthRevokeRecover { .. }
                 | ChaosOp::DualWriteFailpoint { .. }
         );
@@ -983,6 +984,7 @@ impl<'a> ChaosRunner<'a> {
             | ChaosOp::ProjectArchiveRestore { .. }
             | ChaosOp::StorageFault { .. }
             | ChaosOp::HalfOpenBlackhole { .. }
+            | ChaosOp::HostFreeze { .. }
             | ChaosOp::ProjectBundleOp { .. }
             | ChaosOp::DualWriteFailpoint { .. } => self.exec_fault_op(world, op),
 
@@ -3022,6 +3024,7 @@ pub fn run_ops(seed: u64, profile: &ChaosProfile, ops: &[ChaosStep]) -> Result<u
             world.hit("chaos.comment_draft_survives_sync");
         }
 
+        runner.run_partial_core_liveness(world, ops.len())?;
         runner.repair_all_and_recover_auth(world)?;
         runner.cleanup_schedules_and_github_before_quiesce(world)?;
         runner.restore_archived_project_before_quiesce(world)?;

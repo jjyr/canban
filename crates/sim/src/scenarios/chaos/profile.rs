@@ -5,7 +5,10 @@ use super::WEB_CHAOS_THEMES;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::collections::BTreeMap;
 
-const NUM_CHAOS_OP_KINDS: usize = 46;
+const NUM_CHAOS_OP_KINDS: usize = 47;
+/// Op kinds whose base weight is seed-randomized; later kinds are weighted deterministically so
+/// adding a kind never shifts the profile RNG stream.
+const RANDOMIZED_OP_KINDS: usize = 46;
 
 /// exact determinism for `(seed, ops)` replay and `chaos::shrink`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -447,7 +450,7 @@ impl ChaosProfile {
         };
 
         let mut weights = [0u32; NUM_CHAOS_OP_KINDS];
-        for w in &mut weights {
+        for w in &mut weights[..RANDOMIZED_OP_KINDS] {
             *w = rng.random_range(1..=3);
         }
 
@@ -501,6 +504,7 @@ impl ChaosProfile {
                 weights[25] += 10; // MultiClientRace
                 weights[28] += 10; // AuthRevokeRecover (invite/pair/revoke/re-pair)
                 weights[31] += 8; // HalfOpenBlackhole (>keepalive)
+                weights[46] += 6; // HostFreeze (SIGSTOP/SIGCONT)
                 weights[38] += 4; // DualWriteFailpoint (FP#1/FP#5)
                 weights[39] += 4; // ResolveReopenCard
             }
@@ -535,6 +539,7 @@ impl ChaosProfile {
                 weights[35] += 8; // DraftOp (draft.*)
                 weights[36] += 8; // SubscriptionOp (subscription.* + event.list)
                 weights[37] += 8; // ProjectBundleOp (project.export / project.import)
+                weights[46] += 6; // HostFreeze (SIGSTOP/SIGCONT)
                 weights[38] += 4; // DualWriteFailpoint (FP#3/FP#5)
                 weights[39] += 3; // ResolveReopenCard
                 weights[44] += 2; // BotChaos
@@ -561,6 +566,7 @@ impl ChaosProfile {
                 weights[29] += 3; // ProjectArchiveRestore
                 weights[30] += 3; // StorageFault
                 weights[31] += 3; // HalfOpenBlackhole
+                weights[46] += 3; // HostFreeze (SIGSTOP/SIGCONT)
                 weights[32] += 3; // AgentSessionOp
                 weights[33] += 2; // WorkflowHotUpdate
                 weights[34] += 3; // ReviewAndPrOp
@@ -598,6 +604,7 @@ impl ChaosProfile {
         }
         if !enable_partitions {
             weights[19] = 0;
+            weights[46] = 0;
         }
         if !enable_crashes {
             weights[20] = 0;
@@ -976,6 +983,13 @@ pub enum ChaosOp {
     },
     /// Option C Bot/Chat/ACP/MCP/PendingAction randomized chaos operation.
     BotChaos(crate::chaos_bots::BotChaosOp),
+    /// Process-level freeze (`SIGSTOP`/`SIGCONT`) of one remote server host while a read RPC is in
+    /// flight toward it; the RPC must stay pending for the whole freeze and complete after resume.
+    HostFreeze {
+        remote_idx: usize,
+        duration_ms: u64,
+        tag: u32,
+    },
     /// Full remote-host OS reboot (abrupt SIGKILL + TCP/WS drop + Herdr core_id reset + ACP/swarm kill).
     RemoteHostReboot {
         host_idx: usize,
@@ -1013,14 +1027,21 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
     let mut rng = StdRng::seed_from_u64(seed ^ 0x517C_C1B7_2722_0A95);
     let mut ui_rng = StdRng::seed_from_u64(seed ^ 0xED17_0A12);
     let mut web_rng = StdRng::seed_from_u64(seed ^ 0x7EB0_C11E_CAFE_1234);
-    let total_weight: u32 = profile.weights.iter().sum::<u32>().max(1);
+    // `HostFreeze` is injected through its own RNG stream (never the main op stream) so adding it
+    // does not reshuffle the ops, parameters or coverage of every pre-existing seed.
+    let mut freeze_rng = StdRng::seed_from_u64(seed ^ 0xF4EE_2E00_5105_70B1);
+    let freeze_weight = profile.weights[RANDOMIZED_OP_KINDS];
+    let total_weight: u32 = profile.weights[..RANDOMIZED_OP_KINDS]
+        .iter()
+        .sum::<u32>()
+        .max(1);
     let mut ops = Vec::with_capacity(max_ops);
 
     for step in 0..max_ops {
         let tag = step as u32 + 1;
         let mut roll = rng.random_range(0..total_weight);
         let mut kind = 0usize;
-        for (idx, &w) in profile.weights.iter().enumerate() {
+        for (idx, &w) in profile.weights[..RANDOMIZED_OP_KINDS].iter().enumerate() {
             if roll < w {
                 kind = idx;
                 break;
@@ -1264,6 +1285,18 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
                 downtime_ms: rng.random_range(500..=15_000),
                 drop_acp_sessions: rng.random_bool(0.45),
             },
+        };
+        let op = if freeze_weight > 0
+            && freeze_rng.random_range(0..total_weight.saturating_add(freeze_weight))
+                < freeze_weight
+        {
+            ChaosOp::HostFreeze {
+                remote_idx: freeze_rng.random_range(0..16),
+                duration_ms: freeze_rng.random_range(1_500..=9_000),
+                tag,
+            }
+        } else {
+            op
         };
         let editor = match ui_rng.random_range(0..12) {
             0 => Some(EditorInteraction::SwitchWithPendingRead),

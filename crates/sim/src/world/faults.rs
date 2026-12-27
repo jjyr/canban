@@ -28,6 +28,8 @@ pub(super) struct SimFaultState {
     held_pairs: BTreeSet<HostPair>,
     link_fail_pairs: BTreeSet<HostPair>,
     faulted_hosts: BTreeSet<String>,
+    /// Hosts under a process-level freeze, with the exact link holds created for each.
+    frozen_hosts: BTreeMap<String, Vec<HostPair>>,
     global_net_faulted: bool,
     fault_count: u64,
 }
@@ -40,6 +42,7 @@ impl SimFaultState {
             held_pairs: BTreeSet::new(),
             link_fail_pairs: BTreeSet::new(),
             faulted_hosts: BTreeSet::new(),
+            frozen_hosts: BTreeMap::new(),
             global_net_faulted: false,
             fault_count: 0,
         }
@@ -148,6 +151,10 @@ impl SimFaultState {
             self.partitioned_pairs.iter().cloned().collect(),
             self.held_pairs.iter().cloned().collect(),
         )
+    }
+
+    fn clear_frozen_hosts(&mut self) {
+        self.frozen_hosts.clear();
     }
 
     fn clear_stream_faults(&self) {
@@ -343,6 +350,71 @@ impl SimWorld {
             self.release(&a, &b);
         }
         self.faults.clear_stream_faults();
+        self.faults.clear_frozen_hosts();
+    }
+
+    /// Returns `true` while `name` is under a process-level freeze.
+    pub fn is_host_frozen(&self, name: &str) -> bool {
+        self.faults
+            .frozen_hosts
+            .contains_key(self.resolve_server_name(name))
+    }
+
+    /// Process-level freeze of a server host (`SIGSTOP` semantics): every link between the host and
+    /// every other simulated host (servers and clients) is held, so packets queue in flight with
+    /// no EOF/RST and no drops, the host emits no heartbeats or replies, and virtual time keeps
+    /// advancing. Unlike `crash_server` the server, its SQLite state and its sockets survive, and
+    /// unlike `partition` peers never observe a connection error while frozen.
+    pub fn freeze_host(&mut self, name: &str) -> Result<()> {
+        let name = self.resolve_server_name(name).to_owned();
+        if !self.servers.contains_key(&name) {
+            bail!("Unknown server host '{name}'");
+        }
+        if self.faults.frozen_hosts.contains_key(&name) {
+            return Ok(());
+        }
+        let peers: Vec<String> = self
+            .servers
+            .keys()
+            .chain(self.clients.keys())
+            .filter(|peer| **peer != name)
+            .cloned()
+            .collect();
+        let mut pairs = Vec::with_capacity(peers.len());
+        for peer in peers {
+            self.sim.hold(name.as_str(), peer.as_str());
+            self.faults.record_hold(&name, &peer);
+            pairs.push((name.clone(), peer));
+        }
+        self.faults.frozen_hosts.insert(name.clone(), pairs);
+        self.hit("fault.host_freeze_applied");
+        self.trace.record_actor(
+            self.step_count(),
+            self.elapsed_ms(),
+            &name,
+            "fault.freeze",
+            "SIGSTOP",
+        );
+        Ok(())
+    }
+
+    /// Resumes a frozen host (`SIGCONT`): releases exactly the link holds created by
+    /// [`SimWorld::freeze_host`], delivering all queued packets in order with no state loss.
+    pub fn unfreeze_host(&mut self, name: &str) {
+        let name = self.resolve_server_name(name).to_owned();
+        let Some(pairs) = self.faults.frozen_hosts.remove(&name) else {
+            return;
+        };
+        for (a, b) in pairs {
+            self.release(&a, &b);
+        }
+        self.trace.record_actor(
+            self.step_count(),
+            self.elapsed_ms(),
+            &name,
+            "fault.unfreeze",
+            "SIGCONT",
+        );
     }
 
     /// Abruptly crashes an `AppServer` host (`SIGKILL` semantics: sets `SimRunning::set_abrupt_crash(true)`
