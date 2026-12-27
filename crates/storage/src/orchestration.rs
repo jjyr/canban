@@ -1236,10 +1236,20 @@ impl Db<'_> {
         let has_other_active_session = if let Some(sid) = acp_session_id {
             self.conn.query_row(
                 "SELECT EXISTS(
-                    SELECT 1 FROM acp_sessions
-                    WHERE thread_id = ?1
-                      AND id != ?2
-                      AND state IN ('starting', 'running', 'waiting_permission')
+                    SELECT 1 FROM acp_sessions s
+                    WHERE s.thread_id = ?1
+                      AND s.id != ?2
+                      AND (
+                          s.state IN ('starting', 'running', 'waiting_permission')
+                          OR (
+                              s.state = 'idle'
+                              AND EXISTS(
+                                  SELECT 1 FROM agent_runs r
+                                  WHERE r.acp_session_id = s.id
+                                    AND r.status IN ('pending_init', 'running', 'waiting', 'waiting_permission', 'delegated')
+                              )
+                          )
+                      )
                 )",
                 params![thread_id, sid],
                 |r| r.get::<_, bool>(0),
