@@ -1233,33 +1233,54 @@ impl Db<'_> {
             (sw, cr)
         };
 
-        let reconciled_swarms = self.conn.execute(
-            "UPDATE swarm_groups
-             SET status = 'cancelled',
-                 finished_at = COALESCE(finished_at, MAX(started_at, ?1)),
-                 updated_at = ?1
-             WHERE thread_id = ?2
-               AND status IN ('active', 'waiting')",
-            params![now_i64, thread_id],
-        )?;
+        let has_other_active_session = if let Some(sid) = acp_session_id {
+            self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM acp_sessions
+                    WHERE thread_id = ?1
+                      AND id != ?2
+                      AND state IN ('starting', 'running', 'waiting_permission')
+                )",
+                params![thread_id, sid],
+                |r| r.get::<_, bool>(0),
+            )?
+        } else {
+            false
+        };
 
-        let mut msg_ids_stmt = self.conn.prepare(
-            "SELECT id FROM chat_messages
-             WHERE thread_id = ?1
-               AND (parts_json LIKE '%\"subagent\"%' OR parts_json LIKE '%\"swarm_anchor\"%')",
-        )?;
-        let msg_ids: Vec<String> = msg_ids_stmt
-            .query_map([thread_id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let reconciled_swarms = if has_other_active_session {
+            0
+        } else {
+            self.conn.execute(
+                "UPDATE swarm_groups
+                 SET status = 'cancelled',
+                     finished_at = COALESCE(finished_at, MAX(started_at, ?1)),
+                     updated_at = ?1
+                 WHERE thread_id = ?2
+                   AND status IN ('active', 'waiting')",
+                params![now_i64, thread_id],
+            )?
+        };
+
         let mut updated_msgs = Vec::new();
-        for msg_id in msg_ids {
-            let Some(mut msg) = self.get_chat_message(&msg_id)? else {
-                continue;
-            };
-            if Self::reconcile_message_inline_orchestration(&mut msg, now_ms, reason, true) {
-                msg.updated_at = now_ms;
-                self.update_chat_message(&msg)?;
-                updated_msgs.push(msg);
+        if !has_other_active_session {
+            let mut msg_ids_stmt = self.conn.prepare(
+                "SELECT id FROM chat_messages
+                 WHERE thread_id = ?1
+                   AND (parts_json LIKE '%\"subagent\"%' OR parts_json LIKE '%\"swarm_anchor\"%')",
+            )?;
+            let msg_ids: Vec<String> = msg_ids_stmt
+                .query_map([thread_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for msg_id in msg_ids {
+                let Some(mut msg) = self.get_chat_message(&msg_id)? else {
+                    continue;
+                };
+                if Self::reconcile_message_inline_orchestration(&mut msg, now_ms, reason, true) {
+                    msg.updated_at = now_ms;
+                    self.update_chat_message(&msg)?;
+                    updated_msgs.push(msg);
+                }
             }
         }
 

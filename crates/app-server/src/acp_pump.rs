@@ -2264,6 +2264,7 @@ impl AppServer {
                         db.update_chat_message(&msg)?;
                         finalized = Some(msg);
                     }
+                    let mut session_became_dead = false;
                     if let Some(new_state) = target_sess_state
                         && let Some(mut sess) = db.get_acp_session(acp_session_id)?
                     {
@@ -2293,27 +2294,35 @@ impl AppServer {
                             sess.updated_at = now_ms;
                             db.save_acp_session(&sess)?;
                         }
+                        session_became_dead = matches!(
+                            sess.state,
+                            AcpSessionState::Closed
+                                | AcpSessionState::Failed
+                                | AcpSessionState::Interrupted
+                        );
                     }
-                    let (orch_count, orch_msgs) = if finalized.is_some() {
-                        if msg_status == ChatMessageStatus::Completed {
-                            db.settle_completed_turn_orchestration(
-                                thread_id,
-                                msg_id,
-                                acp_session_id,
-                                now_ms,
-                            )?
-                        } else if target_sess_state.is_some() {
-                            let reason =
-                                error.as_deref().unwrap_or("Async agent wakeup interrupted");
-                            db.reconcile_orchestration_for_thread(
-                                thread_id,
-                                Some(acp_session_id),
-                                now_ms,
-                                reason,
-                            )?
-                        } else {
-                            (0, Vec::new())
-                        }
+                    let (orch_count, orch_msgs) = if finalized.is_some()
+                        && msg_status == ChatMessageStatus::Completed
+                        && !session_became_dead
+                    {
+                        db.settle_completed_turn_orchestration(
+                            thread_id,
+                            msg_id,
+                            acp_session_id,
+                            now_ms,
+                        )?
+                    } else if session_became_dead
+                        || (finalized.is_some()
+                            && msg_status != ChatMessageStatus::Completed
+                            && target_sess_state.is_some())
+                    {
+                        let reason = error.as_deref().unwrap_or("Async agent wakeup interrupted");
+                        db.reconcile_orchestration_for_thread(
+                            thread_id,
+                            Some(acp_session_id),
+                            now_ms,
+                            reason,
+                        )?
                     } else {
                         (0, Vec::new())
                     };
@@ -2353,6 +2362,11 @@ impl AppServer {
             } else {
                 self.clear_pending_channel_reply_target(&msg.id);
             }
+        } else if orch_reconciled > 0 || !orch_updated_msgs.is_empty() {
+            for extra in &orch_updated_msgs {
+                self.emit_chat_delta(thread_id, extra);
+            }
+            self.emit_orchestration_delta(thread_id, None, None, None);
         }
         self.wake_runtime();
     }

@@ -877,28 +877,51 @@ impl AppServer {
             self.cleanup_evicted_live_session(old, true);
         }
         let now_ms = self.now_ms();
-        let _ = self.store.lock().unwrap().write_topic("chat", |db| {
-            if let Ok(all_threads) = db.list_chat_threads(true) {
-                for th in all_threads {
-                    if th.bot_id.as_deref() == Some(canonical) {
-                        invalidated_threads.insert(th.id);
+        let orch_updates: Vec<(String, usize, Vec<canban_types::ChatMessage>)> = self
+            .store
+            .lock()
+            .unwrap()
+            .write_topic("chat", |db| {
+                if let Ok(all_threads) = db.list_chat_threads(true) {
+                    for th in all_threads {
+                        if th.bot_id.as_deref() == Some(canonical) {
+                            invalidated_threads.insert(th.id);
+                        }
                     }
                 }
-            }
-            for tid in &invalidated_threads {
-                if let Some(mut sess) = db.latest_acp_session_for_thread(tid)?
-                    && !sess.state.is_active()
-                    && sess.provider_session_id.is_some()
-                {
-                    sess.provider_session_id = None;
-                    sess.state = AcpSessionState::Closed;
-                    sess.generation = sess.generation.saturating_add(1);
-                    sess.updated_at = now_ms;
-                    db.save_acp_session(&sess)?;
+                let mut updates = Vec::new();
+                for tid in &invalidated_threads {
+                    if let Some(mut sess) = db.latest_acp_session_for_thread(tid)?
+                        && !sess.state.is_active()
+                        && sess.provider_session_id.is_some()
+                    {
+                        sess.provider_session_id = None;
+                        sess.state = AcpSessionState::Closed;
+                        sess.generation = sess.generation.saturating_add(1);
+                        sess.updated_at = now_ms;
+                        db.save_acp_session(&sess)?;
+                        let (orch_count, orch_msgs) = db.reconcile_orchestration_for_thread(
+                            tid,
+                            Some(&sess.id),
+                            now_ms,
+                            "Bot configuration updated",
+                        )?;
+                        if orch_count > 0 || !orch_msgs.is_empty() {
+                            updates.push((tid.clone(), orch_count, orch_msgs));
+                        }
+                    }
                 }
+                Ok(updates)
+            })
+            .unwrap_or_default();
+        for (tid, orch_count, orch_msgs) in orch_updates {
+            for msg in &orch_msgs {
+                self.emit_chat_delta(&tid, msg);
             }
-            Ok(())
-        });
+            if orch_count > 0 || !orch_msgs.is_empty() {
+                self.emit_orchestration_delta(&tid, None, None, None);
+            }
+        }
     }
 
     /// Attempts to claim a live `RunningPrompt` (or pipelined `SteeringNative`) session for native
@@ -2463,44 +2486,77 @@ impl AppServer {
                     clear_provider_session_id,
                 } => {
                     let now_ms = self.now_ms();
-                    let _ = self.store.lock().unwrap().write_topic("chat", |db| {
-                        if let Some(mut sess) = db.get_acp_session(&acp_session_id)? {
-                            let should_update = match state {
-                                AcpSessionState::Closed => {
-                                    sess.state != AcpSessionState::Starting
-                                        && (clear_provider_session_id
-                                            || sess.state != AcpSessionState::Closed)
+                    let (orch_reconciled, orch_updated_msgs) = self
+                        .store
+                        .lock()
+                        .unwrap()
+                        .write_topic("chat", |db| {
+                            let mut session_dead = false;
+                            if let Some(mut sess) = db.get_acp_session(&acp_session_id)? {
+                                let should_update = match state {
+                                    AcpSessionState::Closed => {
+                                        sess.state != AcpSessionState::Starting
+                                            && (clear_provider_session_id
+                                                || sess.state != AcpSessionState::Closed)
+                                    }
+                                    AcpSessionState::Interrupted => {
+                                        sess.state != AcpSessionState::Starting
+                                            && sess.state.is_active()
+                                    }
+                                    AcpSessionState::Failed => {
+                                        sess.state != AcpSessionState::Starting
+                                            && sess.state != AcpSessionState::Closed
+                                    }
+                                    AcpSessionState::Idle => {
+                                        sess.state != AcpSessionState::Starting
+                                            && sess.state != AcpSessionState::Closed
+                                    }
+                                    _ => false,
+                                };
+                                if should_update {
+                                    sess.state = state;
+                                    if let Some(ref err) = error {
+                                        sess.last_error = Some(err.clone());
+                                    }
+                                    if clear_provider_session_id {
+                                        sess.provider_session_id = None;
+                                        sess.generation = sess.generation.saturating_add(1);
+                                    }
+                                    sess.updated_at = now_ms;
+                                    db.save_acp_session(&sess)?;
                                 }
-                                AcpSessionState::Interrupted => {
-                                    sess.state != AcpSessionState::Starting
-                                        && sess.state.is_active()
-                                }
-                                AcpSessionState::Failed => {
-                                    sess.state != AcpSessionState::Starting
-                                        && sess.state != AcpSessionState::Closed
-                                }
-                                AcpSessionState::Idle => {
-                                    sess.state != AcpSessionState::Starting
-                                        && sess.state != AcpSessionState::Closed
-                                }
-                                _ => false,
-                            };
-                            if should_update {
-                                sess.state = state;
-                                if let Some(ref err) = error {
-                                    sess.last_error = Some(err.clone());
-                                }
-                                if clear_provider_session_id {
-                                    sess.provider_session_id = None;
-                                    sess.generation = sess.generation.saturating_add(1);
-                                }
-                                sess.updated_at = now_ms;
-                                db.save_acp_session(&sess)?;
+                                session_dead = matches!(
+                                    sess.state,
+                                    AcpSessionState::Closed
+                                        | AcpSessionState::Failed
+                                        | AcpSessionState::Interrupted
+                                );
                             }
-                        }
-                        let _ = db.supersede_orphaned_permission_actions(now_ms)?;
-                        Ok(())
-                    });
+                            let (orch_count, orch_msgs) = if session_dead {
+                                let reason = error.as_deref().unwrap_or(match state {
+                                    AcpSessionState::Failed => "Agent session failed",
+                                    AcpSessionState::Interrupted => "Agent session interrupted",
+                                    _ => "Agent session closed",
+                                });
+                                db.reconcile_orchestration_for_thread(
+                                    thread_id,
+                                    Some(&acp_session_id),
+                                    now_ms,
+                                    reason,
+                                )?
+                            } else {
+                                (0, Vec::new())
+                            };
+                            let _ = db.supersede_orphaned_permission_actions(now_ms)?;
+                            Ok((orch_count, orch_msgs))
+                        })
+                        .unwrap_or((0, Vec::new()));
+                    for msg in &orch_updated_msgs {
+                        self.emit_chat_delta(thread_id, msg);
+                    }
+                    if orch_reconciled > 0 || !orch_updated_msgs.is_empty() {
+                        self.emit_orchestration_delta(thread_id, None, None, None);
+                    }
                     self.wake_runtime();
                 }
             }
@@ -2798,9 +2854,21 @@ impl AppServer {
                 };
                 db.save_acp_session(&sentinel)?;
             }
-            Ok((next_generation, prev_id_to_clear))
+            let (orch_count, orch_msgs) = db.reconcile_orchestration_for_thread(
+                &thread.id,
+                prev_id_to_clear.as_deref(),
+                now_ms,
+                "Thread context reset",
+            )?;
+            Ok((next_generation, prev_id_to_clear, orch_count, orch_msgs))
         })?;
-        let (next_gen, prev_id_to_clear) = next_gen;
+        let (next_gen, prev_id_to_clear, orch_count, orch_msgs) = next_gen;
+        for msg in &orch_msgs {
+            self.emit_chat_delta(thread_id, msg);
+        }
+        if orch_count > 0 || !orch_msgs.is_empty() {
+            self.emit_orchestration_delta(thread_id, None, None, None);
+        }
         if let Some(prev_sid) = prev_id_to_clear {
             self.acp_runtime
                 .sessions
