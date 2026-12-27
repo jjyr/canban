@@ -709,10 +709,9 @@ impl SimWorld {
         let Some(local_srv) = self.server("local-server") else {
             return false;
         };
-        let Ok(state) = local_srv.call("app.state", json!({})) else {
-            return false;
-        };
-        let Some(expected_key) = revision_state_key(&state["revision"]) else {
+        // Uncounted probe: harness observation must not consume the `app.state` poll budget.
+        let revision = local_srv.state_revision_for_sim();
+        let Some(expected_key) = revision_state_key(&revision) else {
             return false;
         };
         for handle in self.clients.values() {
