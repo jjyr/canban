@@ -19,7 +19,7 @@ pub enum McpActorKind {
     System,
 }
 
-/// Scoped authorization claims bound to a short-lived MCP session token.
+/// Scoped authorization claims bound to a process-scoped MCP session token.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpTokenClaims {
     pub actor_kind: McpActorKind,
@@ -34,13 +34,18 @@ pub struct McpTokenClaims {
     #[serde(default)]
     pub enabled_toolsets: Vec<String>,
     pub issued_at: i64,
-    pub expires_at: i64,
+    /// Optional hard expiration timestamp (ms since epoch). `None` means the token is bound
+    /// strictly to its owning process/session lifecycle and revoked explicitly on exit/eviction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 impl McpTokenClaims {
-    /// Returns `true` when the token is expired at `now_ms`.
+    /// Returns `true` when the token carries an explicit expiration timestamp that has passed at
+    /// `now_ms`. Tokens with `expires_at: None` never expire by wall/sim clock and are revoked
+    /// explicitly when their owning session terminates.
     pub fn is_expired(&self, now_ms: i64) -> bool {
-        now_ms >= self.expires_at
+        self.expires_at.is_some_and(|exp| now_ms >= exp)
     }
 
     /// Returns `true` if `toolset` is explicitly allowed by these claims.

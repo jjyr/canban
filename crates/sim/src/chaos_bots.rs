@@ -1102,7 +1102,7 @@ pub fn execute_bot_chaos_op(
                     source_trust: McpSourceTrust::TrustedOwner,
                     enabled_toolsets: vec!["core".into(), "kanban".into()],
                     issued_at: now_ms,
-                    expires_at: now_ms + 60_000,
+                    expires_at: None,
                 },
             ) else {
                 return Ok(());
@@ -1180,7 +1180,7 @@ pub fn execute_bot_chaos_op(
                     source_trust: trust,
                     enabled_toolsets: vec!["core".into(), "kanban".into(), "schedule".into()],
                     issued_at: now_ms,
-                    expires_at: now_ms + 60_000,
+                    expires_at: None,
                 },
             ) else {
                 return Ok(());
@@ -1567,7 +1567,7 @@ pub fn execute_bot_chaos_op(
                         source_trust: McpSourceTrust::TrustedOwner,
                         enabled_toolsets: vec!["core".into(), "git".into()],
                         issued_at: now_ms,
-                        expires_at: now_ms + 60_000,
+                        expires_at: None,
                     },
                 ) {
                     let list_req = JsonRpcRequest {

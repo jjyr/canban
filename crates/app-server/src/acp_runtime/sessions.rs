@@ -22,6 +22,7 @@
 //!   `token_usage_state`). Never acquire `store` or `active_turns` while holding `live_sessions`
 //!   or `pending_permissions`.
 
+use super::SessionTurnRequest;
 use super::prompt::{
     build_agy_orchestrator_pre_args, clamp_desired_effort, resolve_effective_mode,
     resolve_effective_wire_model_id,
@@ -29,7 +30,6 @@ use super::prompt::{
 use super::turns::{
     LiveTurnHandle, PreparedAcpTurn, TurnCancelToken, TurnFinalOutcome, TurnIdentity,
 };
-use super::{DEFAULT_MCP_TOKEN_TTL_MS, SessionTurnRequest};
 use crate::acp_pump::{
     AcpSessionPump, AsyncMessageFinalize, AttachTurnOutcome, FlushAndParkOutcome, IdleResumeMode,
     ParkedTurnLease, PumpSessionContext, SessionPumpHandle, TurnAttachSpec,
@@ -1538,7 +1538,7 @@ impl AppServer {
             source_trust: req.source_trust,
             enabled_toolsets,
             issued_at: now_ms as i64,
-            expires_at: (now_ms as i64).saturating_add(DEFAULT_MCP_TOKEN_TTL_MS),
+            expires_at: None,
         };
         if cancel.is_cancelled() {
             self.handle_prepare_turn_cancel(turn, assistant_msg_id, None);

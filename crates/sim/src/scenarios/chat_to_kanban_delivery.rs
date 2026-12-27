@@ -677,7 +677,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 source_trust: McpSourceTrust::TrustedOwner,
                 enabled_toolsets: vec!["core".into(), "kanban".into(), "workflow".into()],
                 issued_at: now_ms,
-                expires_at: now_ms + 600_000,
+                expires_at: None,
             },
         )?;
         let global_token = srv.mcp_registry().issue_token(
@@ -694,7 +694,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 source_trust: McpSourceTrust::TrustedOwner,
                 enabled_toolsets: vec!["core".into(), "kanban".into()],
                 issued_at: now_ms,
-                expires_at: now_ms + 600_000,
+                expires_at: None,
             },
         )?;
 
@@ -830,7 +830,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 source_trust: McpSourceTrust::TrustedOwner,
                 enabled_toolsets: vec!["core".into(), "kanban".into()],
                 issued_at: now_ms,
-                expires_at: now_ms + 600_000,
+                expires_at: None,
             },
         )?;
         let disp_default_global_resp = srv

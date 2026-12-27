@@ -1395,7 +1395,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     source_trust: McpSourceTrust::TrustedOwner,
                     enabled_toolsets: vec!["core".into(), "kanban".into()],
                     issued_at: now_ms,
-                    expires_at: now_ms + 60_000,
+                    expires_at: None,
                 },
             )?;
 

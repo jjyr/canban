@@ -2156,7 +2156,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 source_trust: McpSourceTrust::TrustedOwner,
                 enabled_toolsets: vec!["core".into(), "kanban".into()],
                 issued_at: srv_a.now_ms() as i64,
-                expires_at: srv_a.now_ms() as i64 + 600_000,
+                expires_at: None,
             },
         )?;
         // [B-INTERNAL] Server-internal MCP tool invocation for `canban_create_task`.
@@ -2325,7 +2325,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     source_trust: McpSourceTrust::TrustedOwner,
                     enabled_toolsets: vec!["core".into(), "cross_host".into()],
                     issued_at: local_srv.now_ms() as i64,
-                    expires_at: local_srv.now_ms() as i64 + 600_000,
+                    expires_at: None,
                 },
             )?;
             // [B-INTERNAL] Server-internal MCP tool invocation for `canban_list_hosts`.
@@ -2448,7 +2448,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 source_trust: McpSourceTrust::TrustedOwner,
                 enabled_toolsets: vec!["core".into()],
                 issued_at: srv_b.now_ms() as i64,
-                expires_at: srv_b.now_ms() as i64 + 600_000,
+                expires_at: None,
             },
         )?;
         // [B-INTERNAL] Server-internal MCP tool invocation for `canban_ask_user`.

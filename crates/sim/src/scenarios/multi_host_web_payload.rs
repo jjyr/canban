@@ -358,7 +358,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 source_trust: McpSourceTrust::TrustedOwner,
                 enabled_toolsets: vec!["core".into()],
                 issued_at: srv_local.now_ms() as i64,
-                expires_at: srv_local.now_ms() as i64 + 600_000,
+                expires_at: None,
             },
         )?;
         let ask_resp = srv_local

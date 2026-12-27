@@ -2718,6 +2718,22 @@ pub fn run(seed: u64) -> Result<u64> {
                     "respawned ACP session MCP token MUST be valid, got: {new_resp:?}"
                 );
 
+                // Warm ACP session MCP tokens are strictly process-bound (no wall-clock TTL):
+                // advancing well past the former 2h TTL must NOT expire an active warm token.
+                world.advance(Duration::from_secs(3 * 60 * 60))?;
+                let long_lived_resp = world
+                    .server(REMOTE_HOST)
+                    .unwrap()
+                    .mcp_call_in_process(
+                        &respawned_mcp_token,
+                        mcp_tool_call(7041, "canban_list_needs_you", json!({})),
+                    )
+                    .context("long-lived warm MCP call returned None")?;
+                ensure!(
+                    long_lived_resp.error.is_none(),
+                    "process-bound warm ACP session MCP token MUST NOT expire after 3h, got: {long_lived_resp:?}"
+                );
+
                 // (10d) `chat.new_context` STILL evicts warm session and revokes MCP token.
                 let conns_before_nc = acp.state().lock().unwrap().connections;
                 let _ = remote_call(world, "chat.new_context", json!({ "thread_id": warm_tid }))?;

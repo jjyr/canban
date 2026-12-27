@@ -1055,7 +1055,7 @@ impl AppServer {
             source_trust: SourceTrust::TrustedOwner,
             enabled_toolsets: vec!["review_readonly".to_owned()],
             issued_at: now_ms as i64,
-            expires_at: (deadline_ms as i64).saturating_add(30_000),
+            expires_at: None,
         };
         let raw_token = self.mcp_registry.issue_token(&proc_token_id, claims)?;
         let mcp_bridge = McpBridgeConfig::new(

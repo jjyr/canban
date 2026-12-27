@@ -173,7 +173,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     "cross_host".into(),
                 ],
                 issued_at: now_ms,
-                expires_at: now_ms + 60_000,
+                expires_at: None,
             },
         )?;
 
@@ -316,7 +316,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 source_trust: McpSourceTrust::TrustedOwner,
                 enabled_toolsets: vec!["core".into()],
                 issued_at: now_ms,
-                expires_at: now_ms + 500,
+                expires_at: Some(now_ms + 500),
             },
         )?;
         world.advance(Duration::from_millis(800))?;
@@ -344,7 +344,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 source_trust: McpSourceTrust::TrustedOwner,
                 enabled_toolsets: vec!["core".into()],
                 issued_at: srv.now_ms() as i64,
-                expires_at: srv.now_ms() as i64 + 60_000,
+                expires_at: None,
             },
         )?;
         ensure!(srv.mcp_registry().revoke_session("sess-revoke-me") == 1);
@@ -484,7 +484,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     "kanban".into(),
                 ],
                 issued_at: srv.now_ms() as i64,
-                expires_at: srv.now_ms() as i64 + 60_000,
+                expires_at: None,
             },
         )?;
         let create_task_resp = srv
@@ -608,7 +608,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     "kanban".into(),
                 ],
                 issued_at: srv.now_ms() as i64,
-                expires_at: srv.now_ms() as i64 + 60_000,
+                expires_at: None,
             },
         )?;
         let untrusted_create_task_resp = srv
@@ -702,7 +702,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     "kanban".into(),
                 ],
                 issued_at: srv.now_ms() as i64,
-                expires_at: srv.now_ms() as i64 + 60_000,
+                expires_at: None,
             },
         )?;
         let mut untrusted_sched_action_id = None;

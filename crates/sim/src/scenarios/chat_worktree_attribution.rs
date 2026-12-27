@@ -307,7 +307,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     source_trust: McpSourceTrust::TrustedOwner,
                     enabled_toolsets: vec!["core".into(), "git".into()],
                     issued_at: srv.now_ms() as i64,
-                    expires_at: srv.now_ms() as i64 + 600_000,
+                    expires_at: None,
                 },
             )
         };

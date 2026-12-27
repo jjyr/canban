@@ -201,7 +201,7 @@ fn issue_bot_tok(world: &SimWorld, bot_id: &str, sess: &str) -> Result<String> {
             source_trust: McpSourceTrust::TrustedOwner,
             enabled_toolsets: vec!["core".into(), "bot_routing".into(), "schedule".into()],
             issued_at: t,
-            expires_at: t + 600_000,
+            expires_at: None,
         },
     )
 }
@@ -878,7 +878,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 source_trust: McpSourceTrust::TrustedOwner,
                 enabled_toolsets: vec!["core".into(), "schedule".into(), "workflow".into()],
                 issued_at: now_ms,
-                expires_at: now_ms + 600_000,
+                expires_at: None,
             },
         )?;
         let strict_post = parse_mcp_json(
@@ -918,7 +918,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 source_trust: McpSourceTrust::TrustedOwner,
                 enabled_toolsets: vec!["core".into(), "schedule".into(), "workflow".into()],
                 issued_at: srv.now_ms() as i64,
-                expires_at: srv.now_ms() as i64 + 600_000,
+                expires_at: None,
             },
         )?;
         let expected_auto_post = format!("Auto preset trusted post seed={seed}");
@@ -948,7 +948,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 source_trust: McpSourceTrust::UntrustedExternal,
                 enabled_toolsets: vec!["core".into(), "schedule".into(), "workflow".into()],
                 issued_at: srv.now_ms() as i64,
-                expires_at: srv.now_ms() as i64 + 600_000,
+                expires_at: None,
             },
         )?;
         let untrusted_sched = parse_mcp_json(
@@ -1337,7 +1337,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     source_trust: McpSourceTrust::TrustedOwner,
                     enabled_toolsets: vec!["core".into(), "git".into()],
                     issued_at: t,
-                    expires_at: t + 600_000,
+                    expires_at: None,
                 },
             )?
         };
@@ -1526,7 +1526,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     source_trust: McpSourceTrust::TrustedOwner,
                     enabled_toolsets: vec!["core".into(), "git".into()],
                     issued_at: t,
-                    expires_at: t + 600_000,
+                    expires_at: None,
                 },
             )?;
             let inferred_report = parse_mcp_json(
@@ -1559,7 +1559,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     source_trust: McpSourceTrust::UntrustedExternal,
                     enabled_toolsets: vec!["core".into(), "git".into()],
                     issued_at: t,
-                    expires_at: t + 600_000,
+                    expires_at: None,
                 },
             )?
         };

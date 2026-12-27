@@ -47,9 +47,6 @@ pub(crate) use turns::{
     TurnSlotScope, WorkflowTurnHook,
 };
 
-/// Default TTL (2 hours) for short-lived per-session MCP bearer tokens.
-const DEFAULT_MCP_TOKEN_TTL_MS: i64 = 2 * 60 * 60 * 1000;
-
 /// Maximum nested cross-bot delegation depth allowed before rejecting potential loops.
 pub(crate) const MAX_DELEGATION_DEPTH: usize = 4;
 

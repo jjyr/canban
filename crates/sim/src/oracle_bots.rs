@@ -1966,7 +1966,7 @@ fn check_untrusted_hard_wall_policy() -> Result<()> {
         source_trust: McpSourceTrust::UntrustedExternal,
         enabled_toolsets: vec!["core".into(), "workflow".into()],
         issued_at: 0,
-        expires_at: 10_000,
+        expires_at: None,
     };
     for domain in [
         McpCapabilityDomain::Memory,
