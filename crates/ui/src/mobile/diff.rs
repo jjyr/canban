@@ -136,7 +136,14 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
     let loading = signal(false);
     let error = signal(String::new());
     let selected_file = signal(String::new());
-    let wrap_lines = signal(false);
+    let wrap_lines = signal(ui.window_size.get_untracked().0 < 430.0);
+    let wrap_user_override = stored(false);
+    effect(move || {
+        let w = ui.window_size.get().0;
+        if w > 0.0 && !wrap_user_override.get() {
+            wrap_lines.set(w < 430.0);
+        }
+    });
     let font_step = signal(1_usize);
     let picker_open = signal(false);
     let picker_query = signal(String::new());
@@ -414,6 +421,7 @@ pub(crate) fn segment_view(ui: Ui, state: MobileState, card_id: String) -> impl 
                                 )
                                 .on_press(move |_: &()| {
                                     trigger_haptic(Haptic::Selection);
+                                    wrap_user_override.replace(true);
                                     wrap_lines.update(|w| *w = !*w);
                                 });
 

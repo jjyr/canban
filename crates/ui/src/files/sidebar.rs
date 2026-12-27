@@ -2490,7 +2490,7 @@ fn workbench_context_and_git_ribbon(
             .flex_row()
             .items_center()
             .gap_1()
-            .flex_shrink_0()
+            .flex_shrink(1.0)
             .min_w(px(0.));
 
         if cur_tab == WorkbenchTab::Board {
@@ -2540,6 +2540,8 @@ fn workbench_context_and_git_ribbon(
                         .flex_row()
                         .items_center()
                         .gap_1()
+                        .min_w(px(0.))
+                        .flex_shrink(1.0)
                         .max_w(px(110.))
                         .overflow_hidden()
                         .tooltip(hint_tooltip(format!("{} · {}", st.branch, target.cwd)))
@@ -2553,8 +2555,9 @@ fn workbench_context_and_git_ribbon(
                             muted(st.branch.clone())
                                 .font_family(MONO_FONT)
                                 .text_size(px(11.))
-                                .truncate()
-                                .min_w(px(0.)),
+                                .min_w(px(0.))
+                                .flex_shrink(1.0)
+                                .truncate(),
                         ),
                 );
 

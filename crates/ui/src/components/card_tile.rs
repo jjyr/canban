@@ -277,13 +277,21 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
         .min_w(px(0.))
         .gap_1p5()
         .border_1()
-        .border_color(BORDER)
+        .border_color(move || {
+            if is_selected.get() {
+                ACCENT.resolve()
+            } else {
+                BORDER.resolve()
+            }
+        })
+        .style_when(
+            move || is_selected.get(),
+            |s| s.ring(px(1.)).ring_color(ACCENT),
+        )
         .on_mouse_enter(move |_: &MouseEvent| hovered.set(true))
         .on_mouse_leave(move |_: &MouseEvent| hovered.set(false))
         .bg(move || {
-            if is_selected.get() {
-                SELECTED.resolve()
-            } else if resolved {
+            if resolved {
                 INSET.resolve()
             } else {
                 SURFACE.resolve()

@@ -281,7 +281,7 @@ fn render_full_bottom_bar(ui: Ui) -> impl IntoElement {
                                 } else if n > 0 {
                                     format!("Finish Review ({n}) ▴")
                                 } else {
-                                    "Review & Send to @Agent…".into()
+                                    "Send Review".into()
                                 }
                             },
                             Variant::Primary,

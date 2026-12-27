@@ -1598,10 +1598,16 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                                                     .w(px(15.))
                                                     .h(px(15.))
                                                     .rounded(px(RADIUS_SM))
+                                                    .ring(px(1.))
+                                                    .ring_color(if is_included {
+                                                        bar_color
+                                                    } else {
+                                                        MUTED
+                                                    })
                                                     .bg(if is_included {
                                                         SELECTED
                                                     } else {
-                                                        INSET
+                                                        SURFACE
                                                     })
                                                     .hover(|s| s.bg(CARD_HOVER))
                                                     .flex_row()
