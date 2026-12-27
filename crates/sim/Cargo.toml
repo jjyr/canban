@@ -23,7 +23,7 @@ canban-notifications.workspace = true
 canban-runtimes.workspace = true
 canban-scheduler.workspace = true
 canban-storage.workspace = true
-canban-sync.workspace = true
+canban-sync = { workspace = true, features = ["dst-assert"] }
 canban-terminal = { workspace = true, default-features = false }
 canban-themes.workspace = true
 canban-transport.workspace = true

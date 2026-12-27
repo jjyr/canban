@@ -642,14 +642,14 @@ pub fn prepare_next_step(
                 report.applied += 1;
             }
             PrepareResult::Conflict(fields) => {
-                outbox.ops[idx].state = MutationState::Conflict { fields };
+                crate::outbox::set_state(&mut outbox.ops[idx], MutationState::Conflict { fields });
                 let _ = outbox.save();
                 blocked.insert(block_key);
                 report.conflicts += 1;
                 idx += 1;
             }
             PrepareResult::Failed(message) => {
-                outbox.ops[idx].state = MutationState::Failed { message };
+                crate::outbox::set_state(&mut outbox.ops[idx], MutationState::Failed { message });
                 let _ = outbox.save();
                 blocked.insert(block_key);
                 report.failed += 1;
@@ -662,7 +662,15 @@ pub fn prepare_next_step(
                 let was_retry_same_params = prev.retry_same_params;
                 outbox.ops[idx].sent_params = sent_params.clone();
                 outbox.ops[idx].retry_same_params = false;
-                outbox.ops[idx].state = MutationState::InFlight;
+                crate::dst_assert!(
+                    !outbox.ops.iter().enumerate().any(|(i, o)| {
+                        i != idx
+                            && matches!(o.state, MutationState::InFlight)
+                            && o.block_key() == block_key
+                    }),
+                    "outbox FIFO violated: mutation {mutation_id} sent while a sibling on block_key {block_key} is InFlight"
+                );
+                crate::outbox::set_state(&mut outbox.ops[idx], MutationState::InFlight);
                 outbox.ops[idx].attempts = outbox.ops[idx].attempts.saturating_add(1);
                 if outbox.save().is_err() {
                     outbox.ops[idx] = prev;
@@ -692,6 +700,7 @@ pub fn finish_step(
     let Some(pos) = outbox.ops.iter().position(|m| m.id == mutation_id) else {
         return FinishOutcome::Continue;
     };
+    crate::outbox::assert_in_flight_at_finish(&outbox.ops[pos]);
     match delivery {
         StepDelivery::Reply(reply) => {
             if outbox.ops[pos].kind == MutationKind::ActionResolve {
@@ -752,7 +761,7 @@ pub fn finish_step(
         }
         StepDelivery::ConnectionError(err) => {
             let msg = format!("{err:#}");
-            outbox.ops[pos].state = MutationState::Queued;
+            crate::outbox::set_state(&mut outbox.ops[pos], MutationState::Queued);
             // A `revision_conflict` or `Drop target changed` proves the server rejected our
             // stale request without committing `request_key`, so when the follow-up `app.state`
             // refresh fails with a transport error we must NOT preserve the stale `sent_params`
@@ -793,6 +802,7 @@ fn finish_rejected_step(
     blocked: &mut BTreeSet<String>,
     report: &mut DrainReport,
 ) -> FinishOutcome {
+    crate::outbox::assert_in_flight_at_finish(&outbox.ops[pos]);
     let block_key = outbox.ops[pos].block_key();
     let msg = format!("{err:#}");
     if let Some((fresh, allow_revision_rebuild)) = refreshed {
@@ -807,7 +817,7 @@ fn finish_rejected_step(
                 obj.remove("before_card_id");
             }
             if allow_revision_rebuild {
-                outbox.ops[pos].state = MutationState::Queued;
+                crate::outbox::set_state(&mut outbox.ops[pos], MutationState::Queued);
                 let _ = outbox.save();
                 return FinishOutcome::RetryImmediate;
             }
@@ -823,21 +833,27 @@ fn finish_rejected_step(
                     return FinishOutcome::Continue;
                 }
                 PrepareResult::Conflict(fields) => {
-                    outbox.ops[pos].state = MutationState::Conflict { fields };
+                    crate::outbox::set_state(
+                        &mut outbox.ops[pos],
+                        MutationState::Conflict { fields },
+                    );
                     let _ = outbox.save();
                     blocked.insert(block_key);
                     report.conflicts += 1;
                     return FinishOutcome::Continue;
                 }
                 PrepareResult::Failed(message) => {
-                    outbox.ops[pos].state = MutationState::Failed { message };
+                    crate::outbox::set_state(
+                        &mut outbox.ops[pos],
+                        MutationState::Failed { message },
+                    );
                     let _ = outbox.save();
                     blocked.insert(block_key);
                     report.failed += 1;
                     return FinishOutcome::Continue;
                 }
                 PrepareResult::Send(_) => {
-                    outbox.ops[pos].state = MutationState::Queued;
+                    crate::outbox::set_state(&mut outbox.ops[pos], MutationState::Queued);
                     let _ = outbox.save();
                     blocked.insert(block_key);
                     report.deferred += 1;
@@ -873,23 +889,26 @@ fn finish_rejected_step(
         return FinishOutcome::Continue;
     }
     if outbox.ops[pos].kind == MutationKind::ActionResolve && is_action_conflict_error(&msg) {
-        outbox.ops[pos].state = MutationState::Conflict {
-            fields: vec!["status".into()],
-        };
+        crate::outbox::set_state(
+            &mut outbox.ops[pos],
+            MutationState::Conflict {
+                fields: vec!["status".into()],
+            },
+        );
         let _ = outbox.save();
         blocked.insert(block_key);
         report.conflicts += 1;
         return FinishOutcome::Continue;
     }
     if is_transient_busy_error(&msg) {
-        outbox.ops[pos].state = MutationState::Queued;
+        crate::outbox::set_state(&mut outbox.ops[pos], MutationState::Queued);
         outbox.ops[pos].retry_same_params = true;
         let _ = outbox.save();
         blocked.insert(block_key);
         report.deferred += 1;
         return FinishOutcome::Deferred;
     }
-    outbox.ops[pos].state = MutationState::Failed { message: msg };
+    crate::outbox::set_state(&mut outbox.ops[pos], MutationState::Failed { message: msg });
     let _ = outbox.save();
     blocked.insert(block_key);
     report.failed += 1;

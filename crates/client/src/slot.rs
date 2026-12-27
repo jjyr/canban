@@ -25,7 +25,7 @@ use crate::{
 use canban_context::FsDurability;
 use canban_sync::{
     Outbox, ReadCache,
-    outbox::{Mutation, MutationKind},
+    outbox::{Mutation, MutationKind, MutationState},
 };
 use canban_terminal::{RemotePtyTransport, session::PtyTransport};
 use canban_transport::{ClientTransport, pubkey_b64_fingerprint};
@@ -998,6 +998,10 @@ impl HostConnection {
         self.push_stream_active
     }
 
+    pub(crate) fn has_transport(&self) -> bool {
+        self.client.is_some()
+    }
+
     pub(crate) fn terminal_transport(&self) -> Option<Arc<dyn PtyTransport>> {
         self.terminal
             .as_ref()
@@ -1036,6 +1040,11 @@ impl HostConnection {
         lease: ConnectionLease,
         runtime_handle: tokio::runtime::Handle,
     ) {
+        canban_sync::dst_assert!(
+            self.client.is_none() && self.terminal.is_none(),
+            "installed a new transport over a live one (previous connection leaked, conn_gen={})",
+            self.conn_gen
+        );
         self.terminal = Some(Arc::new(RemotePtyTransport::new(
             Arc::clone(&transport),
             runtime_handle,
@@ -1092,6 +1101,14 @@ impl HostConnection {
         self.consecutive_rpc_timeouts.store(0, Ordering::SeqCst);
         self.state = next_state;
         self.conn_gen = self.conn_gen.wrapping_add(1);
+        canban_sync::dst_assert!(
+            self.client.is_none()
+                && self.terminal.is_none()
+                && !self.push_stream_active
+                && !self.is_live_push_session(self.conn_gen),
+            "connection drop left live transport/terminal/push session behind (conn_gen={})",
+            self.conn_gen
+        );
         was_connected
     }
 
@@ -1260,6 +1277,32 @@ impl HostOutboxCoordinator {
     pub(crate) fn counts(&self) -> (usize, usize) {
         let outbox = self.outbox.lock().unwrap();
         (outbox.pending_count(), outbox.conflict_count())
+    }
+
+    /// Read-only leak probe over the outbox, read cache, and drain flag.
+    pub(crate) fn leak_probe(&self, host_id: &str) -> crate::multi_host::HostLeakProbe {
+        let outbox = self.outbox.lock().unwrap();
+        let mut p = crate::multi_host::HostLeakProbe {
+            host_id: host_id.to_owned(),
+            outbox_len: outbox.ops.len(),
+            draining: self.is_draining(),
+            ..Default::default()
+        };
+        for op in &outbox.ops {
+            match op.state {
+                MutationState::Queued => p.outbox_queued += 1,
+                MutationState::InFlight => p.outbox_in_flight += 1,
+                MutationState::Conflict { .. } => p.outbox_conflict += 1,
+                MutationState::Failed { .. } => p.outbox_failed += 1,
+            }
+        }
+        drop(outbox);
+        let (entries, resident, bytes, budget) = self.reads.lock().unwrap().leak_probe();
+        p.read_cache_entries = entries;
+        p.read_cache_resident = resident;
+        p.read_cache_bytes = bytes;
+        p.read_cache_budget = budget;
+        p
     }
 
     pub(crate) fn clone_ops(&self) -> Vec<Mutation> {

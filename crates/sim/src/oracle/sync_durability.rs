@@ -1748,6 +1748,52 @@ impl SyncDurabilityOracle {
         Ok(())
     }
 
+    /// Quiescence resource-leak gate (TigerBeetle `detectLeaks` analogue): after heal + drain no
+    /// client may retain in-flight/queued outbox entries (including internal env-sync pointers
+    /// hidden from `sync_items`), a live drain, unexpected dead entries, unbounded read caches, or
+    /// parked stream wakers.
+    pub(super) fn check_resource_leak_gate(&self, world: &SimWorld) -> Result<()> {
+        const MAX_RESIDENT_READ_PAYLOADS: usize = 64;
+        let mut failed_total = 0usize;
+        for client_name in world.client_names() {
+            for p in world.client_leak_probe_on(&client_name) {
+                if p.outbox_in_flight != 0 || p.outbox_queued != 0 || p.draining {
+                    bail!(
+                        "[{client_name}] resource leak at quiescence on host {}: {p:?}",
+                        p.host_id
+                    );
+                }
+                if p.outbox_len != p.outbox_conflict + p.outbox_failed {
+                    bail!(
+                        "[{client_name}] outbox accounting mismatch on host {}: {p:?}",
+                        p.host_id
+                    );
+                }
+                if p.read_cache_bytes > p.read_cache_budget
+                    || p.read_cache_resident > MAX_RESIDENT_READ_PAYLOADS.max(p.read_cache_entries)
+                {
+                    bail!(
+                        "[{client_name}] read cache unbounded on host {}: {p:?}",
+                        p.host_id
+                    );
+                }
+                failed_total += p.outbox_failed;
+            }
+        }
+        if failed_total > self.allow_failed_ids.len() {
+            bail!(
+                "outbox dead entries ({failed_total}) exceed expected Failed-with-notice allowances ({})",
+                self.allow_failed_ids.len()
+            );
+        }
+        let parked = world.stream_fault_policy().parked_waker_count();
+        if parked != 0 {
+            bail!("{parked} stream waker(s) still parked at quiescence (baseline 0)");
+        }
+        world.hit("oracle.resource_leak_gate_checked");
+        Ok(())
+    }
+
     /// Verifies per-column `Card::board_cmp` strict total ordering, unresolved-before-resolved
     /// partitioning, resolved descending timestamps, and non-overflowing `board_order` ranks
     /// across every live server and every live client `merged_snapshot`.

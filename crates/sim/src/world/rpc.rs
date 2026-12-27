@@ -954,6 +954,15 @@ impl SimWorld {
             .unwrap_or_default()
     }
 
+    /// Read-only per-host resource snapshot (outbox states, read cache, drain flag) for the
+    /// quiescence leak gate; empty when the client is crashed.
+    pub fn client_leak_probe_on(&self, client_id: &str) -> Vec<canban_client::HostLeakProbe> {
+        self.clients
+            .get(client_id)
+            .and_then(|h| h.with_runtime(MultiHostClient::leak_probe).ok())
+            .unwrap_or_default()
+    }
+
     /// Executes `MultiHostClient::sync_action` inside `"ui-client"`'s Turmoil runtime.
     pub fn client_sync_action(
         &mut self,

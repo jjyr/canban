@@ -136,6 +136,23 @@ pub enum ClientEvent {
 /// Shared multi-host Canban client managing pluggable transport connections, optional built-in
 /// `"local"` primary host, Tokio push streams, offline read cache, and FIFO mutation replay across
 /// saved hosts.
+/// Read-only per-host resource snapshot for quiescence leak checks.
+#[derive(Clone, Debug, Default)]
+pub struct HostLeakProbe {
+    pub host_id: String,
+    pub outbox_len: usize,
+    pub outbox_queued: usize,
+    pub outbox_in_flight: usize,
+    pub outbox_conflict: usize,
+    pub outbox_failed: usize,
+    pub draining: bool,
+    pub has_transport: bool,
+    pub read_cache_entries: usize,
+    pub read_cache_resident: usize,
+    pub read_cache_bytes: u64,
+    pub read_cache_budget: u64,
+}
+
 pub struct MultiHostClient {
     config: RemoteClientConfig,
     host_store: Arc<dyn HostStore>,
@@ -3351,6 +3368,20 @@ impl MultiHostClient {
         remote_out.sort_by(|a, b| a.0.cmp(&b.0));
         out.extend(remote_out);
         out
+    }
+
+    /// Read-only resource-leak probe per remote host (outbox states, read-cache size, drain flag,
+    /// live transport). Used by the DST quiescence leak gate.
+    pub fn leak_probe(&self) -> Vec<HostLeakProbe> {
+        let guard = self.hosts.read().unwrap();
+        guard
+            .iter()
+            .map(|(id, slot)| {
+                let mut p = slot.sync.leak_probe(id);
+                p.has_transport = slot.conn.has_transport();
+                p
+            })
+            .collect()
     }
 
     /// Returns queued, in-flight, conflicted, and failed outbox items across all hosts

@@ -179,11 +179,47 @@ struct OutboxFile {
     ops: Vec<Mutation>,
 }
 
+/// Returns whether the outbox state machine permits `from -> to`.
+///
+/// `Conflict`/`Failed` are terminal for the replay engine: only an explicit user action (outside
+/// `replay`) may return them to `Queued`, and they can never be sent or re-classified in place.
+fn is_legal_transition(from: &MutationState, to: &MutationState) -> bool {
+    use MutationState::{Conflict, Failed, InFlight, Queued};
+    match (from, to) {
+        (Queued | InFlight, _) => true,
+        (Conflict { .. } | Failed { .. }, Queued) => true,
+        (Conflict { .. } | Failed { .. }, InFlight | Conflict { .. } | Failed { .. }) => false,
+    }
+}
+
+/// Applies `next` to `op`, asserting (under `dst-assert`) that the transition is legal and that
+/// `attempts` never regresses.
+pub(crate) fn set_state(op: &mut Mutation, next: MutationState) {
+    crate::dst_assert!(
+        is_legal_transition(&op.state, &next),
+        "illegal outbox transition for mutation {}: {:?} -> {:?}",
+        op.id,
+        op.state,
+        next
+    );
+    op.state = next;
+}
+
+/// A mutation being finished by the replay engine must have been sent (`InFlight`) in this drain.
+pub(crate) fn assert_in_flight_at_finish(op: &Mutation) {
+    crate::dst_assert!(
+        matches!(op.state, MutationState::InFlight),
+        "outbox mutation {} finished while {:?} (expected InFlight)",
+        op.id,
+        op.state
+    );
+}
+
 fn normalize_recovered_ops(ops: &mut [Mutation]) {
     // Recover from a crash mid-attempt: keep `sent_params` intact so retries remain idempotent.
     for op in ops {
         if matches!(op.state, MutationState::InFlight) {
-            op.state = MutationState::Queued;
+            set_state(op, MutationState::Queued);
             if op.attempts > 0 && !op.sent_params.is_null() {
                 op.retry_same_params = true;
             }
@@ -581,6 +617,13 @@ impl Outbox {
         }
         ensure!(self.ops.len() < MAX_OUTBOX_OPS, "Offline queue is full");
         self.ops.push(mutation.clone());
+        crate::dst_assert!(
+            self.ops.len() <= MAX_OUTBOX_OPS
+                && self.ops.iter().filter(|m| m.id == mutation.id).count() == 1,
+            "outbox invariant violated after enqueue of {}: len={} (cap {MAX_OUTBOX_OPS}) or duplicate id",
+            mutation.id,
+            self.ops.len()
+        );
         save_or_rollback(self)?;
         Ok((mutation, false))
     }

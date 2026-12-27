@@ -923,6 +923,7 @@ const BASE_REQUIRED_COVERAGE: &[&str] = &[
     "sim.scenario.passed",
     "sim.canonical_digest_mixed",
     "oracle.quiescent_invariants_checked",
+    "oracle.resource_leak_gate_checked",
     "oracle.sqlite_integrity_checked",
 ];
 

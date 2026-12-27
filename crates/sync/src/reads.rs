@@ -142,6 +142,11 @@ fn cap_chat_messages(messages: &mut Vec<ChatMessage>) {
         let drop_n = messages.len() - MAX_CACHED_CHAT_MESSAGES_PER_THREAD;
         messages.drain(0..drop_n);
     }
+    crate::dst_assert!(
+        messages.len() <= MAX_CACHED_CHAT_MESSAGES_PER_THREAD,
+        "chat read-cache cap exceeded: {} > {MAX_CACHED_CHAT_MESSAGES_PER_THREAD}",
+        messages.len()
+    );
 }
 
 fn is_optimistic_message(msg: &ChatMessage) -> bool {
@@ -602,6 +607,17 @@ impl ReadCache {
 
     pub fn is_empty(&self) -> bool {
         self.index.entries.is_empty()
+    }
+
+    /// Read-only leak probe: `(index_entries, resident_payloads, indexed_bytes, budget_bytes)`.
+    pub fn leak_probe(&self) -> (usize, usize, u64, u64) {
+        let bytes = self.index.entries.values().map(|e| e.bytes).sum();
+        (
+            self.index.entries.len(),
+            self.mem.len(),
+            bytes,
+            self.budget_bytes,
+        )
     }
 
     fn insert_mem(&mut self, key: String, val: Value) {
