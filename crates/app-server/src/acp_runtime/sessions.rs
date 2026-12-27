@@ -237,6 +237,11 @@ pub(crate) struct AcpSessionPool {
     live_sessions: Mutex<BTreeMap<String, LiveAcpSession>>,
     pending_permissions: Mutex<BTreeMap<String, Arc<PendingPermissionEntry>>>,
     token_usage_state: Mutex<BTreeMap<String, LiveTokenUsageState>>,
+    /// Completion barriers for background `StructuredSession::kill()` calls spawned when an
+    /// evicted live session is torn down (`SignalProcessEvicted`), keyed by canonical `thread_id`.
+    /// Awaited by `acquire_turn_session` before spawning a replacement child process so an evicted
+    /// or cancel-timed-out process can never overlap with a new turn's `session/prompt`.
+    pending_eviction_kills: Mutex<BTreeMap<String, Vec<tokio::sync::watch::Receiver<bool>>>>,
 }
 
 impl Default for AcpSessionPool {
@@ -251,7 +256,27 @@ impl AcpSessionPool {
             live_sessions: Mutex::new(BTreeMap::new()),
             pending_permissions: Mutex::new(BTreeMap::new()),
             token_usage_state: Mutex::new(BTreeMap::new()),
+            pending_eviction_kills: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    fn register_pending_eviction_kill(
+        &self,
+        thread_id: &str,
+        rx: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let mut map = self.pending_eviction_kills.lock().unwrap();
+        let entries = map.entry(thread_id.to_owned()).or_default();
+        entries.retain(|existing| !*existing.borrow());
+        entries.push(rx);
+    }
+
+    fn take_pending_eviction_kills(
+        &self,
+        thread_id: &str,
+    ) -> Vec<tokio::sync::watch::Receiver<bool>> {
+        let mut map = self.pending_eviction_kills.lock().unwrap();
+        map.remove(thread_id).unwrap_or_default()
     }
 
     pub(crate) fn has_live_session(&self, thread_id: &str) -> bool {
@@ -389,6 +414,7 @@ impl AcpSessionPool {
         }
         self.pending_permissions.lock().unwrap().clear();
         self.token_usage_state.lock().unwrap().clear();
+        self.pending_eviction_kills.lock().unwrap().clear();
     }
 
     /// Rotates active session message ID and rebinds open pending permissions under the caller's
@@ -1475,6 +1501,14 @@ impl AppServer {
             }
         }
 
+        // Ensure any evicted or cancel-timed-out child process for this thread has been killed
+        // and reaped before launching a replacement process, preventing overlapping concurrent
+        // `session/prompt` execution on the same thread.
+        if !self.await_pending_eviction_kills(&thread.id, cancel).await {
+            self.handle_prepare_turn_cancel(turn, assistant_msg_id, None);
+            return Ok(None);
+        }
+
         // Cold spawn path: issue process-scoped MCP token, connect transport, handshake
         // `session/load` or `session/new`, reconcile initial model/mode/effort, insert into
         // `live_sessions`, and start the persistent `AcpSessionPump`.
@@ -2415,6 +2449,7 @@ impl AppServer {
                                 "__idle_session__:{}",
                                 live.acp_session_id
                             ));
+                        self.schedule_evicted_session_kill(thread_id, Arc::clone(&live.session));
                     }
                 }
                 AgentEffect::RevokeSessionAuth { live_process_id } => {
@@ -2561,6 +2596,64 @@ impl AppServer {
                 }
             }
         }
+    }
+
+    fn schedule_evicted_session_kill(&self, thread_id: &str, session: Arc<dyn StructuredSession>) {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let session_bg = Arc::clone(&session);
+        let tx_bg = tx.clone();
+        let spawned = self.spawn_bg(async move {
+            let _ = session_bg.kill().await;
+            let _ = tx_bg.send(true);
+        });
+        if spawned {
+            self.acp_runtime
+                .sessions
+                .register_pending_eviction_kill(thread_id, rx);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = session.kill().await;
+                let _ = tx.send(true);
+            });
+            self.acp_runtime
+                .sessions
+                .register_pending_eviction_kill(thread_id, rx);
+        }
+    }
+
+    async fn await_pending_eviction_kills(
+        &self,
+        thread_id: &str,
+        cancel: &TurnCancelToken,
+    ) -> bool {
+        let mut pending = self
+            .acp_runtime
+            .sessions
+            .take_pending_eviction_kills(thread_id);
+        while let Some(mut rx) = pending.pop() {
+            if *rx.borrow() {
+                continue;
+            }
+            let wait_ok = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => false,
+                _ = rx.wait_for(|&done| done) => true,
+            };
+            if !wait_ok {
+                if !*rx.borrow() {
+                    pending.push(rx);
+                }
+                for rem in pending {
+                    if !*rem.borrow() {
+                        self.acp_runtime
+                            .sessions
+                            .register_pending_eviction_kill(thread_id, rem);
+                    }
+                }
+                return false;
+            }
+        }
+        true
     }
 
     fn cleanup_evicted_live_session(&self, mut old: LiveAcpSession, mark_session_closed: bool) {

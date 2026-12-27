@@ -2,12 +2,12 @@
 //! and Codex notification, prompt-block, MCP server, and approval response helpers.
 
 use super::{
-    ActiveProcessGuard, ActivePromptGuard, FP_ACP_CANCEL_RACE, FP_ACP_EOF_ON_INITIALIZE,
-    FP_ACP_INTERLEAVE_PERMISSION, FP_ACP_LOAD_UNSUPPORTED, FP_ACP_MALFORMED_JSON,
-    FP_ACP_MID_STREAM_EOF, FP_ACP_NATIVE_STEER_REJECT, FP_ACP_SUBAGENT_TRANSCRIPT_FETCH_FAULT,
-    SimAcpEmittedPartKind, SimAcpEmittedReply, SimAcpPermissionSpec, SimAcpPromptTelemetry,
-    SimAcpScriptedTurn, SimAcpSessionRecord, SimAcpState, SimAcpSteerTelemetry, SimAcpTransport,
-    SimCodexChildTurn,
+    AbortTaskGuard, ActiveProcessGuard, ActivePromptGuard, FP_ACP_CANCEL_RACE,
+    FP_ACP_EOF_ON_INITIALIZE, FP_ACP_INTERLEAVE_PERMISSION, FP_ACP_LOAD_UNSUPPORTED,
+    FP_ACP_MALFORMED_JSON, FP_ACP_MID_STREAM_EOF, FP_ACP_NATIVE_STEER_REJECT,
+    FP_ACP_SUBAGENT_TRANSCRIPT_FETCH_FAULT, SimAcpEmittedPartKind, SimAcpEmittedReply,
+    SimAcpPermissionSpec, SimAcpPromptTelemetry, SimAcpScriptedTurn, SimAcpSessionRecord,
+    SimAcpState, SimAcpSteerTelemetry, SimAcpTransport, SimCodexChildTurn,
     acp_v1::{
         extract_parent_emitted_part, extract_system_prompt_text, extract_tool_output_markers,
         extract_tool_status, push_unique_marker, record_cancel, take_inflight_pre_steer_text,
@@ -34,7 +34,7 @@ impl SimAcpTransport {
         let proc_guard = ActiveProcessGuard::enter(Arc::clone(&self.state));
         let connection_id = proc_guard.connection_id;
         let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<Value>();
-        let reader_task = tokio::spawn(async move {
+        let reader_task = AbortTaskGuard(tokio::spawn(async move {
             let mut reader = BufReader::new(agent_rx);
             let mut line = String::new();
             loop {
@@ -54,7 +54,7 @@ impl SimAcpTransport {
                     }
                 }
             }
-        });
+        }));
 
         while let Some(msg) = inbound_rx.recv().await {
             let Some(method) = msg.get("method").and_then(Value::as_str) else {

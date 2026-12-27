@@ -2,17 +2,18 @@
 //! synthesis, tool-call extraction, and subagent correlation helpers.
 
 use super::{
-    ActiveProcessGuard, ActivePromptGuard, FP_ACP_CANCEL_RACE, FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR,
-    FP_ACP_EOF_ON_INITIALIZE, FP_ACP_EOF_ON_SESSION_LOAD, FP_ACP_EOF_ON_SET_MODEL,
-    FP_ACP_EOF_WAITING_PERMISSION, FP_ACP_INFLIGHT_PRE_STEER_CHUNK, FP_ACP_INTERLEAVE_PERMISSION,
-    FP_ACP_LOAD_UNSUPPORTED, FP_ACP_MALFORMED_JSON, FP_ACP_MID_STREAM_EOF,
-    FP_ACP_NATIVE_STEER_REJECT, FP_ACP_POST_CANCEL_TRAILING_UPDATE, FP_ACP_SET_MODE_UNSUPPORTED,
-    FP_ACP_SET_MODEL_UNSUPPORTED, FP_ACP_SUBAGENT_DUPLICATE_AND_OUT_OF_ORDER,
-    FP_ACP_SUBAGENT_ORPHAN_CHILD_FIRST, FP_ACP_SUBAGENT_PERMISSION_MID_CHILD,
-    SimAcpEmittedPartKind, SimAcpEmittedReply, SimAcpPermissionSpec, SimAcpPostCancelTrailing,
-    SimAcpPromptTelemetry, SimAcpScriptedTurn, SimAcpSessionRecord, SimAcpState,
-    SimAcpSteerTelemetry, SimAcpTransport, SimAcpUnsolicitedAction, active_chunk_bytes,
-    claude_mid_child_permission_spec, extract_canban_meta, write_json_line, write_wire_bytes,
+    AbortTaskGuard, ActiveProcessGuard, ActivePromptGuard, FP_ACP_CANCEL_RACE,
+    FP_ACP_CANCEL_RETURNS_JSONRPC_ERROR, FP_ACP_EOF_ON_INITIALIZE, FP_ACP_EOF_ON_SESSION_LOAD,
+    FP_ACP_EOF_ON_SET_MODEL, FP_ACP_EOF_WAITING_PERMISSION, FP_ACP_INFLIGHT_PRE_STEER_CHUNK,
+    FP_ACP_INTERLEAVE_PERMISSION, FP_ACP_LOAD_UNSUPPORTED, FP_ACP_MALFORMED_JSON,
+    FP_ACP_MID_STREAM_EOF, FP_ACP_NATIVE_STEER_REJECT, FP_ACP_POST_CANCEL_TRAILING_UPDATE,
+    FP_ACP_SET_MODE_UNSUPPORTED, FP_ACP_SET_MODEL_UNSUPPORTED,
+    FP_ACP_SUBAGENT_DUPLICATE_AND_OUT_OF_ORDER, FP_ACP_SUBAGENT_ORPHAN_CHILD_FIRST,
+    FP_ACP_SUBAGENT_PERMISSION_MID_CHILD, SimAcpEmittedPartKind, SimAcpEmittedReply,
+    SimAcpPermissionSpec, SimAcpPostCancelTrailing, SimAcpPromptTelemetry, SimAcpScriptedTurn,
+    SimAcpSessionRecord, SimAcpState, SimAcpSteerTelemetry, SimAcpTransport,
+    SimAcpUnsolicitedAction, active_chunk_bytes, claude_mid_child_permission_spec,
+    extract_canban_meta, write_json_line, write_wire_bytes,
 };
 use canban_acp::{
     ACP_PROTOCOL_VERSION, AcpBackendKind, AcpJsonRpcId, AcpMcpServerConfig, AcpPermissionOutcome,
@@ -39,7 +40,7 @@ impl SimAcpTransport {
         let proc_guard = ActiveProcessGuard::enter(Arc::clone(&self.state));
         let connection_id = proc_guard.connection_id;
         let (inbound_tx, mut inbound_rx) = mpsc::unbounded_channel::<Value>();
-        let reader_task = tokio::spawn(async move {
+        let reader_task = AbortTaskGuard(tokio::spawn(async move {
             let mut reader = BufReader::new(agent_rx);
             let mut line = String::new();
             loop {
@@ -59,7 +60,7 @@ impl SimAcpTransport {
                     }
                 }
             }
-        });
+        }));
 
         let (unsolicited_tx, mut unsolicited_rx) =
             mpsc::unbounded_channel::<SimAcpUnsolicitedAction>();

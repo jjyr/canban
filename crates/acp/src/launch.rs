@@ -519,6 +519,10 @@ impl StructuredSession for SpawnedAcpSession {
             }
         })
     }
+
+    fn kill(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move { SpawnedAcpSession::kill(self).await })
+    }
 }
 
 /// Process-based [`AgentTransport`] that resolves and launches ACP backends strictly via

@@ -119,6 +119,13 @@ pub trait StructuredSession: Send + Sync {
     ) -> BoxFuture<'_, Result<Value>> {
         self.control_child(child_session_id, action)
     }
+
+    /// Terminates the underlying agent child process (if any) and waits for it to exit so an
+    /// evicted or cancel-timed-out session can never overlap with a replacement session on the
+    /// same thread. Backends without an owned child process default to a no-op.
+    fn kill(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Factory transport that connects to or spawns a [`StructuredSession`].

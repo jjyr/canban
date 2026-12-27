@@ -775,10 +775,7 @@ impl SimAcpTransport {
     }
 
     /// Connects a fresh [`AcpStdioClient<DuplexStream, DuplexStream>`] directly (concrete type).
-    pub fn connect_duplex(
-        &self,
-        config: &AcpLaunchConfig,
-    ) -> Arc<AcpStdioClient<DuplexStream, DuplexStream>> {
+    pub fn connect_duplex(&self, config: &AcpLaunchConfig) -> Arc<dyn StructuredSession> {
         {
             let mut st = self.state.lock().unwrap();
             st.connections += 1;
@@ -787,24 +784,21 @@ impl SimAcpTransport {
         let (client_rx, agent_tx) = tokio::io::duplex(self.duplex_capacity);
         let (agent_rx, client_tx) = tokio::io::duplex(self.duplex_capacity);
 
-        tokio::spawn(
-            self.clone()
-                .run_acp_agent(agent_rx, agent_tx, config.backend),
-        );
-
-        Arc::new(AcpStdioClient::new_for_backend(
-            client_rx,
-            client_tx,
+        let agent_task = tokio::spawn(self.clone().run_acp_agent(
+            agent_rx,
+            agent_tx,
             config.backend,
+        ));
+
+        Arc::new(SimSpawnedSession::new(
+            AcpStdioClient::new_for_backend(client_rx, client_tx, config.backend),
+            agent_task,
         ))
     }
 
     /// Connects a fresh [`CodexAppServerSession<DuplexStream, DuplexStream>`] speaking native
     /// `codex app-server` JSON-RPC 2.0 over `tokio::io::duplex`.
-    pub fn connect_codex_duplex(
-        &self,
-        config: &AcpLaunchConfig,
-    ) -> Arc<CodexAppServerSession<DuplexStream, DuplexStream>> {
+    pub fn connect_codex_duplex(&self, config: &AcpLaunchConfig) -> Arc<dyn StructuredSession> {
         {
             let mut st = self.state.lock().unwrap();
             st.connections += 1;
@@ -813,9 +807,173 @@ impl SimAcpTransport {
         let (client_rx, agent_tx) = tokio::io::duplex(self.duplex_capacity);
         let (agent_rx, client_tx) = tokio::io::duplex(self.duplex_capacity);
 
-        tokio::spawn(self.clone().run_codex_app_server_agent(agent_rx, agent_tx));
+        let agent_task = tokio::spawn(self.clone().run_codex_app_server_agent(agent_rx, agent_tx));
 
-        Arc::new(CodexAppServerSession::new(client_rx, client_tx))
+        Arc::new(SimSpawnedSession::new(
+            CodexAppServerSession::new(client_rx, client_tx),
+            agent_task,
+        ))
+    }
+}
+
+/// Simulated spawned child process wrapper around a wire-level [`StructuredSession`] client.
+/// Mirrors `SpawnedAcpSession` (`kill_on_drop(true)` + async `kill()`) by aborting and awaiting
+/// the simulated agent task so evicted/timed-out processes immediately drop their
+/// [`ActivePromptGuard`] and [`ActiveProcessGuard`].
+struct SimSpawnedSession<S> {
+    inner: S,
+    agent_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl<S> SimSpawnedSession<S> {
+    fn new(inner: S, agent_task: tokio::task::JoinHandle<()>) -> Self {
+        Self {
+            inner,
+            agent_task: tokio::sync::Mutex::new(Some(agent_task)),
+        }
+    }
+}
+
+impl<S> Drop for SimSpawnedSession<S> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.agent_task.get_mut().take() {
+            handle.abort();
+        }
+    }
+}
+
+impl<S: StructuredSession + 'static> StructuredSession for SimSpawnedSession<S> {
+    fn initialize(
+        &self,
+        params: canban_acp::AcpInitializeParams,
+    ) -> BoxFuture<'_, Result<canban_acp::AcpInitializeResult>> {
+        self.inner.initialize(params)
+    }
+
+    fn session_new(
+        &self,
+        params: canban_acp::AcpSessionNewParams,
+    ) -> BoxFuture<'_, Result<canban_acp::AcpSessionNewResult>> {
+        self.inner.session_new(params)
+    }
+
+    fn session_load(
+        &self,
+        params: canban_acp::AcpSessionLoadParams,
+    ) -> BoxFuture<'_, Result<canban_acp::AcpSessionLoadResult>> {
+        self.inner.session_load(params)
+    }
+
+    fn session_prompt(
+        &self,
+        params: canban_acp::AcpSessionPromptParams,
+    ) -> BoxFuture<'_, Result<canban_acp::AcpSessionPromptResult>> {
+        self.inner.session_prompt(params)
+    }
+
+    fn session_cancel(
+        &self,
+        params: canban_acp::AcpSessionCancelParams,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.inner.session_cancel(params)
+    }
+
+    fn supports_native_steer(&self) -> bool {
+        self.inner.supports_native_steer()
+    }
+
+    fn session_steer(
+        &self,
+        params: canban_acp::AcpSessionSteerParams,
+    ) -> BoxFuture<'_, Result<canban_acp::AcpSessionSteerResult>> {
+        self.inner.session_steer(params)
+    }
+
+    fn session_set_model(
+        &self,
+        params: canban_acp::AcpSessionSetModelParams,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.inner.session_set_model(params)
+    }
+
+    fn session_set_mode(
+        &self,
+        params: canban_acp::AcpSessionSetModeParams,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.inner.session_set_mode(params)
+    }
+
+    fn set_reasoning_effort(&self, effort: Option<String>) -> BoxFuture<'_, Result<()>> {
+        self.inner.set_reasoning_effort(effort)
+    }
+
+    fn respond_permission(
+        &self,
+        request_id: AcpJsonRpcId,
+        response: AcpPermissionResponse,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.inner.respond_permission(request_id, response)
+    }
+
+    fn next_event(&self) -> BoxFuture<'_, Option<canban_acp::AcpEvent>> {
+        self.inner.next_event()
+    }
+
+    fn try_next_event(&self) -> Option<canban_acp::AcpEvent> {
+        self.inner.try_next_event()
+    }
+
+    fn fetch_child_transcript(
+        &self,
+        child_session_id: &str,
+        cursor: Option<&str>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<canban_acp::ChildTranscriptPage>> {
+        self.inner
+            .fetch_child_transcript(child_session_id, cursor, limit)
+    }
+
+    fn control_child(
+        &self,
+        child_session_id: &str,
+        action: canban_acp::AgentRunControlAction,
+    ) -> BoxFuture<'_, Result<Value>> {
+        self.inner.control_child(child_session_id, action)
+    }
+
+    fn control_child_with_meta(
+        &self,
+        child_session_id: &str,
+        action: canban_acp::AgentRunControlAction,
+        meta: Option<Value>,
+    ) -> BoxFuture<'_, Result<Value>> {
+        self.inner
+            .control_child_with_meta(child_session_id, action, meta)
+    }
+
+    fn kill(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            let handle = self.agent_task.lock().await.take();
+            if let Some(handle) = handle {
+                handle.abort();
+                let _ = handle.await;
+            }
+            Ok(())
+        })
+    }
+}
+
+pub(super) struct AbortTaskGuard(pub(super) tokio::task::JoinHandle<()>);
+
+impl AbortTaskGuard {
+    pub(super) fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+impl Drop for AbortTaskGuard {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -836,10 +994,10 @@ impl AgentTransport for SimAcpTransport {
         }
         if config.uses_codex_app_server() {
             let session = self.connect_codex_duplex(config);
-            Box::pin(async move { Ok(session as Arc<dyn StructuredSession>) })
+            Box::pin(async move { Ok(session) })
         } else {
             let client = self.connect_duplex(config);
-            Box::pin(async move { Ok(client as Arc<dyn StructuredSession>) })
+            Box::pin(async move { Ok(client) })
         }
     }
 }
