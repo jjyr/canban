@@ -140,6 +140,86 @@ def report_has_failure(report: Optional[dict[str, Any]], rc: Optional[int] = Non
     return False
 
 
+def perf_report_has_failure(report: Optional[dict[str, Any]], rc: Optional[int] = None) -> bool:
+    if rc is not None and rc != 0:
+        return True
+    if not report:
+        return False
+    if report.get("budgets_passed") is False:
+        return True
+    if report.get("budget_violations"):
+        return True
+    return False
+
+
+def _perf_phase_requested(
+    perf_report: Optional[dict[str, Any]],
+    perf_err: Optional[str],
+    perf_rc: Optional[int],
+) -> bool:
+    return perf_report is not None or perf_rc is not None or bool(perf_err and perf_err != "not provided")
+
+
+def _format_perf_result_line(
+    report: Optional[dict[str, Any]],
+    load_err: Optional[str],
+    rc: Optional[int],
+) -> str:
+    if report is None:
+        if rc is not None and rc != 0:
+            return f"FAIL (exit {rc}; report {load_err})"
+        if load_err and load_err != "not provided":
+            return f"MISSING ({load_err})"
+        return "NOT RUN"
+    status = "FAIL" if perf_report_has_failure(report, rc) else "PASS"
+    virtual_ms = report.get("virtual_elapsed_ms", "n/a")
+    app_state_calls = report.get("app_state_calls_total", "n/a")
+    max_snap = report.get("max_snapshot_bytes", "n/a")
+    budgets_passed = report.get("budgets_passed")
+    budgets_str = "true" if budgets_passed is True else ("false" if budgets_passed is False else "n/a")
+    violations = report.get("budget_violations") or []
+    detail = (
+        f"virtual_elapsed_ms={virtual_ms}, "
+        f"app_state_calls_total={app_state_calls}, "
+        f"max_snapshot_bytes={max_snap}, "
+        f"budgets_passed={budgets_str}"
+    )
+    if violations:
+        detail += f", {len(violations)} violation(s)"
+    return f"{status} ({detail})"
+
+
+def _format_soak_throughput(soak_report: Optional[dict[str, Any]]) -> Optional[str]:
+    if not soak_report:
+        return None
+    passed = int(soak_report.get("passed") or 0)
+    failed = int(soak_report.get("failed") or 0)
+    timed_out = int(soak_report.get("timed_out") or 0)
+    total = int(soak_report.get("total") or (passed + failed + timed_out))
+    elapsed = float(soak_report.get("elapsed_secs") or 0.0)
+    if elapsed <= 0.0 or total <= 0:
+        return None
+    seeds_per_min = (total / elapsed) * 60.0
+    return f"{seeds_per_min:.1f} seeds/min ({total} seeds in {elapsed:.1f}s)"
+
+
+def _format_cold_top_10(cov: Optional[dict[str, Any]]) -> Optional[str]:
+    if not isinstance(cov, dict):
+        return None
+    cold = cov.get("cold_top_10") or []
+    if not cold:
+        return None
+    items: list[str] = []
+    for entry in cold[:10]:
+        if isinstance(entry, dict):
+            name = entry.get("name", "?")
+            count = entry.get("count", 0)
+            items.append(f"`{name}={count}`")
+        else:
+            items.append(f"`{entry}`")
+    return ", ".join(items) if items else None
+
+
 def coverage_failure_summary(report: dict[str, Any]) -> str:
     cov = report.get("coverage") or {}
     reasons: list[str] = []
@@ -218,6 +298,17 @@ def _format_repro_commands(
         cmds.append(f"{base} corpus --jobs 4 --seed-timeout 60")
     elif primary_phase == "Gate A":
         cmds.append(f"{base} run --seeds 1 --assert-coverage --seed-timeout 60")
+    elif primary_phase == "Perf Mode":
+        parts = [f"{base} perf"]
+        if primary_report is not None:
+            if primary_report.get("seed") is not None:
+                parts.append(f"--seed {primary_report['seed']}")
+            if primary_report.get("ops") is not None:
+                parts.append(f"--ops {primary_report['ops']}")
+            if primary_report.get("rtt_ms") is not None:
+                parts.append(f"--rtt-ms {primary_report['rtt_ms']}")
+        parts.append("--assert-budgets")
+        cmds.append(" ".join(parts))
     else:
         cmds.append(f"{base} corpus --jobs 4 --seed-timeout 60")
         cmds.append(f"{base} run --seeds 1 --assert-coverage --seed-timeout 60")
@@ -269,11 +360,15 @@ def format_issue(
     corpus_rc: Optional[int] = None,
     gate_a_rc: Optional[int] = None,
     soak_rc: Optional[int] = None,
+    perf_report: Optional[dict[str, Any]] = None,
+    perf_err: Optional[str] = None,
+    perf_rc: Optional[int] = None,
 ) -> tuple[str, str]:
     """Render `(title, body)` for a failed DST soak workflow run."""
     soak_failed = report_has_failure(soak_report, soak_rc)
     corpus_failed = report_has_failure(corpus_report, corpus_rc)
     gate_a_failed = report_has_failure(gate_a_report, gate_a_rc)
+    perf_failed = perf_report_has_failure(perf_report, perf_rc)
 
     primary_phase = "fallback"
     primary_report: Optional[dict[str, Any]] = None
@@ -297,6 +392,9 @@ def format_issue(
         failures = gate_a_report.get("failures") or []
         if failures:
             primary_failure = failures[0]
+    elif perf_failed and perf_report is not None:
+        primary_phase = "Perf Mode"
+        primary_report = perf_report
 
     # 1. Title
     if primary_phase == "soak" and primary_report is not None:
@@ -319,6 +417,10 @@ def format_issue(
         else:
             detail = coverage_failure_summary(primary_report)
         title = _truncate_title(f"[DST] Scheduled DST {primary_phase} failed (", detail, ")")
+    elif primary_phase == "Perf Mode" and primary_report is not None:
+        violations = primary_report.get("budget_violations") or []
+        detail = _clean_single_line(str(violations[0])) if violations else "budget exceeded"
+        title = _truncate_title("[DST] Scheduled DST Perf Mode failed (", detail, ")")
     else:
         ref_label = ref.strip() or "unknown"
         run_label = f"run #{run_number}" if run_number else "run #unknown"
@@ -410,6 +512,13 @@ def format_issue(
             "\n... [error message truncated; see full log in workflow artifact]",
         )
         sections.append(f"## Failure Message\n\n{_fence_block(capped_err, 'text')}")
+    elif primary_phase == "Perf Mode" and primary_report is not None:
+        violations = primary_report.get("budget_violations") or []
+        if violations:
+            perf_msg = "\n".join(f"- {v}" for v in violations)
+        else:
+            perf_msg = f"Perf Mode budget check failed ({_format_perf_result_line(primary_report, perf_err, perf_rc)})"
+        sections.append(f"## Failure Message\n\n{_fence_block(perf_msg, 'text')}")
     elif primary_report is not None:
         cov_msg = coverage_failure_summary(primary_report)
         sections.append(f"## Failure Message\n\n{_fence_block(cov_msg, 'text')}")
@@ -417,7 +526,7 @@ def format_issue(
         notes: list[str] = [
             "No structured failure JSON report was produced (build failure, runner crash, or corrupt report)."
         ]
-        for label, err_txt in (("corpus", corpus_err), ("Gate A", gate_a_err), ("soak", soak_err)):
+        for label, err_txt in (("corpus", corpus_err), ("Gate A", gate_a_err), ("Perf Mode", perf_err), ("soak", soak_err)):
             if err_txt and err_txt != "not provided":
                 notes.append(f"- {label} report: {err_txt}")
         if log_tail:
@@ -498,8 +607,13 @@ def format_issue(
         "",
         f"- **Corpus**: {_format_phase_result_line(corpus_report, corpus_err, corpus_rc)}",
         f"- **Gate A**: {_format_phase_result_line(gate_a_report, gate_a_err, gate_a_rc)}",
-        f"- **Chaos Soak**: {_format_phase_result_line(soak_report, soak_err, soak_rc)}",
     ]
+    if _perf_phase_requested(perf_report, perf_err, perf_rc):
+        cov_lines.append(f"- **Perf Mode**: {_format_perf_result_line(perf_report, perf_err, perf_rc)}")
+    cov_lines.append(f"- **Chaos Soak**: {_format_phase_result_line(soak_report, soak_err, soak_rc)}")
+    soak_throughput = _format_soak_throughput(soak_report)
+    if soak_throughput:
+        cov_lines.append(f"- **Soak Throughput**: `{soak_throughput}`")
     cov_source_name = ""
     cov_source: Optional[dict[str, Any]] = None
     for name, rep in (("Chaos Soak", soak_report), ("Gate A", gate_a_report), ("Corpus", corpus_report)):
@@ -545,6 +659,9 @@ def format_issue(
                 f"`natural_quiesce_recovered={int(hl.get('natural_quiesce_recovered') or 0)}`",
             ]
         )
+        cold_str = _format_cold_top_10(cov_source)
+        if cold_str:
+            cov_lines.append(f"- **Coldest Properties (`cold_top_10`)**: {cold_str}")
     sections.append("\n".join(cov_lines))
 
     # 9. Checklist
@@ -587,13 +704,17 @@ def format_step_summary(
     corpus_rc: Optional[int] = None,
     gate_a_rc: Optional[int] = None,
     soak_rc: Optional[int] = None,
+    perf_report: Optional[dict[str, Any]] = None,
+    perf_err: Optional[str] = None,
+    perf_rc: Optional[int] = None,
 ) -> str:
     """Render a concise Markdown summary for `$GITHUB_STEP_SUMMARY` (both pass and fail)."""
     any_failed = (
         report_has_failure(corpus_report, corpus_rc)
         or report_has_failure(gate_a_report, gate_a_rc)
+        or perf_report_has_failure(perf_report, perf_rc)
         or report_has_failure(soak_report, soak_rc)
-        or (soak_report is None and gate_a_report is None and corpus_report is None)
+        or (soak_report is None and gate_a_report is None and corpus_report is None and perf_report is None)
     )
     badge = "FAILED" if any_failed else "PASSED"
     short_sha = commit[:7] if commit else "n/a"
@@ -606,18 +727,38 @@ def format_step_summary(
         "| --- | --- |",
         f"| Corpus | {_escape_table_cell(_format_phase_result_line(corpus_report, corpus_err, corpus_rc))} |",
         f"| Gate A | {_escape_table_cell(_format_phase_result_line(gate_a_report, gate_a_err, gate_a_rc))} |",
-        f"| Chaos Soak | {_escape_table_cell(_format_phase_result_line(soak_report, soak_err, soak_rc))} |",
     ]
+    if _perf_phase_requested(perf_report, perf_err, perf_rc):
+        lines.append(f"| Perf Mode | {_escape_table_cell(_format_perf_result_line(perf_report, perf_err, perf_rc))} |")
+    lines.append(f"| Chaos Soak | {_escape_table_cell(_format_phase_result_line(soak_report, soak_err, soak_rc))} |")
+
+    if perf_report is not None:
+        violations = perf_report.get("budget_violations") or []
+        perf_bullets = [
+            "",
+            "- **Perf Metrics**: "
+            f"`virtual_elapsed_ms={perf_report.get('virtual_elapsed_ms', 'n/a')}`, "
+            f"`app_state_calls_total={perf_report.get('app_state_calls_total', 'n/a')}`, "
+            f"`max_snapshot_bytes={perf_report.get('max_snapshot_bytes', 'n/a')}`, "
+            f"`budgets_passed={str(perf_report.get('budgets_passed')).lower() if perf_report.get('budgets_passed') is not None else 'n/a'}`",
+        ]
+        if violations:
+            perf_bullets.append(f"- **Perf Budget Violations**: {'; '.join(str(v) for v in violations)}")
+        lines.extend(perf_bullets)
+
     if soak_report is not None:
         cov = soak_report.get("coverage") or {}
         armed_rows = cov.get("armed_vs_fired") or []
         fired_faults = sum(1 for r in armed_rows if int(r.get("fired") or 0) > 0)
         vacuous = cov.get("vacuous_faults") or []
         hl = cov.get("highlights") or {}
+        soak_throughput = _format_soak_throughput(soak_report)
+        lines.append("")
+        lines.append(f"- **Master Seed**: `{soak_report.get('master_seed')}`")
+        if soak_throughput:
+            lines.append(f"- **Soak Throughput**: `{soak_throughput}`")
         lines.extend(
             [
-                "",
-                f"- **Master Seed**: `{soak_report.get('master_seed')}`",
                 f"- **Distinct Properties**: `{int(cov.get('distinct_properties') or 0)}` "
                 f"(`{int(cov.get('required_passed') or 0)}/{int(cov.get('required_total') or 0)}` required)",
                 f"- **Armed vs Fired**: `{fired_faults}/{len(armed_rows)}` fired, `{len(vacuous)}` vacuous",
@@ -630,6 +771,9 @@ def format_step_summary(
                 f"`natural_quiesce_recovered={int(hl.get('natural_quiesce_recovered') or 0)}`",
             ]
         )
+        cold_str = _format_cold_top_10(cov)
+        if cold_str:
+            lines.append(f"- **Coldest Properties (`cold_top_10`)**: {cold_str}")
     return "\n".join(lines) + "\n"
 
 
@@ -644,6 +788,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Format GitHub Issues and step summaries for Canban DST soak runs")
     parser.add_argument("--corpus-report", default=None)
     parser.add_argument("--gate-a-report", default=None)
+    parser.add_argument("--perf-report", default=None)
     parser.add_argument("--soak-report", default=None)
     parser.add_argument("--log-file", default=None)
     parser.add_argument("--run-url", default="")
@@ -657,11 +802,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--out-summary", default=None)
     parser.add_argument("--corpus-rc", type=int, default=None)
     parser.add_argument("--gate-a-rc", type=int, default=None)
+    parser.add_argument("--perf-rc", type=int, default=None)
     parser.add_argument("--soak-rc", type=int, default=None)
 
     args = parser.parse_args(argv)
     corpus_report, corpus_err = load_report(args.corpus_report)
     gate_a_report, gate_a_err = load_report(args.gate_a_report)
+    perf_report, perf_err = load_report(args.perf_report)
     soak_report, soak_err = load_report(args.soak_report)
     log_tail = read_log_tail(args.log_file, MAX_LOG_TAIL_LINES)
 
@@ -679,6 +826,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             corpus_rc=args.corpus_rc,
             gate_a_rc=args.gate_a_rc,
             soak_rc=args.soak_rc,
+            perf_report=perf_report,
+            perf_err=perf_err,
+            perf_rc=args.perf_rc,
         )
         _write_text(args.out_summary, summary)
 
@@ -700,6 +850,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             corpus_rc=args.corpus_rc,
             gate_a_rc=args.gate_a_rc,
             soak_rc=args.soak_rc,
+            perf_report=perf_report,
+            perf_err=perf_err,
+            perf_rc=args.perf_rc,
         )
         if args.out_title:
             _write_text(args.out_title, title + "\n")

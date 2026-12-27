@@ -2,12 +2,12 @@
 //! and interactive agent sessions for Chaos DST.
 
 use super::{
-    ChaosFault, ChaosFeature, ChaosOp, ChaosProfile, ChaosRunner, ChaosSubProfile, GH_REPO,
-    RPC_READ_TIMEOUT_MS, TrackedCard, check_expected_chaos_err, host_is_connected,
+    ChaosActiveFaults, ChaosFault, ChaosFeature, ChaosOp, ChaosOpDomain, ChaosProfile, ChaosRunner,
+    ChaosSubProfile, GH_REPO, RPC_READ_TIMEOUT_MS, TrackedCard, host_is_connected,
     is_offline_queued, lookup_card_rev, server_key, strip_host_id,
 };
 use crate::{
-    exec::{SimGitRepo, SimShellOutcome},
+    exec::{SimExec, SimGitRepo, SimShellOutcome},
     fault_scope::FaultScope,
     github::SimIssue,
     oracle::InvariantOracle,
@@ -15,7 +15,7 @@ use crate::{
 };
 use anyhow::Result;
 use canban_types::{
-    FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE, FailpointAction, unqualified_entity_id,
+    FP_GIT_AFTER_PUSH_BEFORE_BATCH_FINALIZE, FailpointAction, MergeBatch, unqualified_entity_id,
 };
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -160,6 +160,7 @@ pub(super) struct WorkflowDeliveryState {
     pub(super) tracked_wf_runs: Vec<(String, String, String)>,
     pub(super) seen_delivery_batches: BTreeSet<String>,
     pub(super) queued_shell_test_fails: usize,
+    pub(super) last_observed_shell_test_runs: usize,
     pub(super) published_pr_branches: BTreeSet<String>,
     pub(super) gh_host: String,
     pub(super) gh_pid: String,
@@ -297,11 +298,41 @@ impl WorkflowDeliveryState {
             tracked_wf_runs: Vec::new(),
             seen_delivery_batches: BTreeSet::new(),
             queued_shell_test_fails: 0,
+            last_observed_shell_test_runs: 0,
             published_pr_branches: BTreeSet::new(),
             gh_host,
             gh_pid,
             gh_clock_high_water_ms: 0,
         })
+    }
+
+    fn count_sim_chaos_test_runs(exec: &SimExec) -> usize {
+        exec.recorded_commands()
+            .iter()
+            .filter(|c| c.args.iter().any(|a| a.contains("sim-chaos-test")))
+            .count()
+    }
+
+    fn sync_shell_test_fails(&mut self, exec: &SimExec) {
+        let ran = Self::count_sim_chaos_test_runs(exec);
+        let drained = ran.saturating_sub(self.last_observed_shell_test_runs);
+        self.queued_shell_test_fails = self.queued_shell_test_fails.saturating_sub(drained);
+        self.last_observed_shell_test_runs = ran;
+    }
+
+    pub(super) fn note_enqueued_shell_test_fail(&mut self, exec: &SimExec) {
+        self.sync_shell_test_fails(exec);
+        self.queued_shell_test_fails += 1;
+    }
+
+    pub(super) fn can_arm_git_after_push_fp(&mut self, exec: &SimExec, batch: &MergeBatch) -> bool {
+        self.sync_shell_test_fails(exec);
+        let has_remaining_items = batch.items.iter().any(|item| !item.evicted);
+        let tests_will_pass = batch.test_command.is_none() || self.queued_shell_test_fails == 0;
+        batch.sync_upstream
+            && has_remaining_items
+            && tests_will_pass
+            && exec.head_sha(&self.wf_dir).as_deref() == Some(batch.target_head.as_str())
     }
 
     pub(super) fn setup_github(
@@ -362,20 +393,7 @@ impl ChaosRunner<'_> {
         match op {
             ChaosOp::StartWorkflow { card_pick, tag } => {
                 if self.profile.has_feature(ChaosFeature::Workflows) {
-                    let pool = ChaosWorkflowPool {
-                        wf_host: &self.wf.wf_host,
-                        cards: &self.core.cards,
-                        archived_cards: &self.core.archived_cards,
-                    };
-                    start_workflow_on_wf_host(
-                        world,
-                        &mut self.oracle,
-                        &pool,
-                        &mut self.wf.tracked_wf_runs,
-                        *card_pick,
-                        seed,
-                        *tag,
-                    )?;
+                    self.start_workflow_on_wf_host(world, *card_pick, *tag)?;
                 }
             }
             ChaosOp::DecideWorkflow {
@@ -383,23 +401,20 @@ impl ChaosRunner<'_> {
                 approve,
                 tag,
             } => {
-                let _ = decide_waiting_workflow(
-                    world,
-                    &self.wf.wf_host,
-                    &self.wf.wf_pid,
-                    *run_pick,
-                    *approve,
-                    seed,
-                    *tag,
-                )?;
+                let _ = self.decide_waiting_workflow(world, *run_pick, *approve, *tag)?;
             }
             ChaosOp::StopWorkflow { run_pick } => {
                 if !self.wf.tracked_wf_runs.is_empty() {
-                    let (_, pid, q_rid) =
-                        &self.wf.tracked_wf_runs[*run_pick % self.wf.tracked_wf_runs.len()];
-                    let _ = check_expected_chaos_err(
+                    let (host, pid, q_rid) =
+                        self.wf.tracked_wf_runs[*run_pick % self.wf.tracked_wf_runs.len()].clone();
+                    let _ = self.check_chaos_err(
+                        world.client_call("workflow.stop", json!({ "run_id": q_rid }), Some(&pid)),
+                        world,
                         "workflow.stop",
-                        world.client_call("workflow.stop", json!({ "run_id": q_rid }), Some(pid)),
+                        ChaosOpDomain::Workflow,
+                        Some(PRIMARY_CLIENT),
+                        Some(&host),
+                        ChaosActiveFaults::default(),
                     )?;
                 }
             }
@@ -410,13 +425,11 @@ impl ChaosRunner<'_> {
             } => {
                 let states = ["working", "completed", "blocked"];
                 let state = states[*state_idx % states.len()];
-                let _ = report_running_execution(
+                let _ = self.report_running_execution(
                     world,
-                    &self.wf.wf_host,
                     self.profile.has_feature(ChaosFeature::WorktreeDelivery),
                     *term_pick,
                     state,
-                    seed,
                     *tag,
                 )?;
             }
@@ -561,13 +574,23 @@ impl ChaosRunner<'_> {
                     } else {
                         "github.sync.request"
                     };
-                    let _sync_res = check_expected_chaos_err(
-                        sync_method,
+                    let sync_extra = if armed_fault.is_some() {
+                        ChaosActiveFaults::github()
+                    } else {
+                        ChaosActiveFaults::default()
+                    };
+                    let _sync_res = self.check_chaos_err(
                         world.client_call(
                             sync_method,
                             json!({ "project_id": self.wf.gh_pid }),
                             Some(&self.wf.gh_pid),
                         ),
+                        world,
+                        sync_method,
+                        ChaosOpDomain::GitHubSync,
+                        Some(PRIMARY_CLIENT),
+                        Some(&self.wf.gh_host),
+                        sync_extra,
                     )?;
                     let mut stats_after = world.github.stats();
                     // If a transient drop or async `github.sync.request` prevented the armed
@@ -580,8 +603,7 @@ impl ChaosRunner<'_> {
                             stats_after.total_requests > stats_before.total_requests
                         };
                         if !hit_already && world.client_named(PRIMARY_CLIENT).is_some() {
-                            let _ = check_expected_chaos_err(
-                                "github.sync(client_retry)",
+                            let _ = self.check_chaos_err(
                                 world.client_call(
                                     "github.sync",
                                     json!({
@@ -590,6 +612,12 @@ impl ChaosRunner<'_> {
                                     }),
                                     Some(&self.wf.gh_pid),
                                 ),
+                                world,
+                                "github.sync(client_retry)",
+                                ChaosOpDomain::GitHubSync,
+                                Some(PRIMARY_CLIENT),
+                                Some(&self.wf.gh_host),
+                                ChaosActiveFaults::github(),
                             )?;
                             stats_after = world.github.stats();
                         }
@@ -641,8 +669,7 @@ impl ChaosRunner<'_> {
                                 .and_then(|s| s.snapshot().ok())
                                 .map(|snap| snap.scheduled_runs.into_iter().map(|r| r.id).collect())
                                 .unwrap_or_default();
-                            let _ = check_expected_chaos_err(
-                                "schedule.trigger",
+                            let _ = self.check_chaos_err(
                                 world.client_call(
                                     "schedule.trigger",
                                     json!({
@@ -652,6 +679,12 @@ impl ChaosRunner<'_> {
                                     }),
                                     Some(&self.wf.wf_pid),
                                 ),
+                                world,
+                                "schedule.trigger",
+                                ChaosOpDomain::Schedule,
+                                Some(PRIMARY_CLIENT),
+                                Some(&self.wf.wf_host),
+                                ChaosActiveFaults::default(),
                             )?;
                             if let Some(snap) = world
                                 .server(&self.wf.wf_host)
@@ -671,13 +704,18 @@ impl ChaosRunner<'_> {
                             world.hit("chaos.schedule_ops");
                         }
                         1 => {
-                            if let Some(res) = check_expected_chaos_err(
-                                "schedule.toggle",
+                            if let Some(res) = self.check_chaos_err(
                                 world.client_call(
                                     "schedule.toggle",
                                     json!({ "schedule_id": sid, "enabled": *enable }),
                                     Some(&self.wf.wf_pid),
                                 ),
+                                world,
+                                "schedule.toggle",
+                                ChaosOpDomain::Schedule,
+                                Some(PRIMARY_CLIENT),
+                                Some(&self.wf.wf_host),
+                                ChaosActiveFaults::default(),
                             )? && !is_offline_queued(&res)
                             {
                                 self.oracle.record_ui_write_receipt(
@@ -690,13 +728,18 @@ impl ChaosRunner<'_> {
                             world.hit("chaos.schedule_ops");
                         }
                         2 => {
-                            let _ = check_expected_chaos_err(
-                                "schedule.list",
+                            let _ = self.check_chaos_err(
                                 world.client_call(
                                     "schedule.list",
                                     json!({ "project_id": self.wf.wf_pid }),
                                     Some(&self.wf.wf_pid),
                                 ),
+                                world,
+                                "schedule.list",
+                                ChaosOpDomain::Schedule,
+                                Some(PRIMARY_CLIENT),
+                                Some(&self.wf.wf_host),
+                                ChaosActiveFaults::default(),
                             )?;
                             world.hit("chaos.schedule_ops");
                         }
@@ -727,8 +770,7 @@ impl ChaosRunner<'_> {
                                         &sr.rule_id,
                                     );
                                     // [B-WORKER] Local agent worker reports scheduled execution completion to its host AppServer.
-                                    let _ = check_expected_chaos_err(
-                                        "execution.report(schedule)",
+                                    let _ = self.check_chaos_err(
                                         world.server_call(
                                             &self.wf.wf_host,
                                             "execution.report",
@@ -739,6 +781,12 @@ impl ChaosRunner<'_> {
                                                 "request_key": format!("chaos-srep-{seed}-{tag}"),
                                             }),
                                         ),
+                                        world,
+                                        "execution.report(schedule)",
+                                        ChaosOpDomain::Workflow,
+                                        None,
+                                        Some(&self.wf.wf_host),
+                                        ChaosActiveFaults::default(),
                                     )?;
                                     world.hit("chaos.schedule_ops");
                                 }
@@ -777,7 +825,7 @@ impl ChaosRunner<'_> {
                                             "simulated chaos batch test failure\n",
                                         )],
                                     );
-                                    self.wf.queued_shell_test_fails += 1;
+                                    self.wf.note_enqueued_shell_test_fail(&exec);
                                 }
                                 world.hit("chaos.worktree_delivery_ops");
                             }
@@ -829,13 +877,18 @@ impl ChaosRunner<'_> {
                                                 "request_key": rkey,
                                             });
                                             // [B-WORKER] Local @merger worker reports merge batch eviction to its host AppServer.
-                                            let res = check_expected_chaos_err(
-                                                "batch.report",
+                                            let res = self.check_chaos_err(
                                                 world.server_call(
                                                     &self.wf.wf_host,
                                                     "batch.report",
                                                     params,
                                                 ),
+                                                world,
+                                                "batch.report",
+                                                ChaosOpDomain::DeliveryWorktree,
+                                                None,
+                                                Some(&self.wf.wf_host),
+                                                ChaosActiveFaults::default(),
                                             )?;
                                             self.oracle.record_request_key_attempt(
                                                 &self.wf.wf_host,
@@ -852,22 +905,10 @@ impl ChaosRunner<'_> {
                                                 "message": format!("chaos resolve batch {tag}"),
                                                 "request_key": rkey,
                                             });
-                                            let ran_test_cmds = exec
-                                                .recorded_commands()
-                                                .iter()
-                                                .filter(|c| {
-                                                    c.args
-                                                        .iter()
-                                                        .any(|a| a.contains("sim-chaos-test"))
-                                                })
-                                                .count();
                                             let can_fire_fp4 = self
                                                 .profile
                                                 .has_fault(ChaosFault::DualWriteFailpoints)
-                                                && batch.sync_upstream
-                                                && ran_test_cmds >= self.wf.queued_shell_test_fails
-                                                && exec.head_sha(&self.wf.wf_dir).as_deref()
-                                                    == Some(batch.target_head.as_str());
+                                                && self.wf.can_arm_git_after_push_fp(&exec, batch);
                                             if can_fire_fp4 {
                                                 let fp4 = FaultScope::arm(
                                                     world.failpoints(&self.wf.wf_host),
@@ -877,13 +918,18 @@ impl ChaosRunner<'_> {
                                                     )),
                                                 );
                                                 // [B-WORKER] Local @merger worker reports merge batch completion to its host AppServer.
-                                                let first = check_expected_chaos_err(
-                                                    "batch.report(fp4)",
+                                                let first = self.check_chaos_err(
                                                     world.server_call(
                                                         &self.wf.wf_host,
                                                         "batch.report",
                                                         params.clone(),
                                                     ),
+                                                    world,
+                                                    "batch.report(fp4)",
+                                                    ChaosOpDomain::DeliveryWorktree,
+                                                    None,
+                                                    Some(&self.wf.wf_host),
+                                                    ChaosActiveFaults::failpoint(),
                                                 )?;
                                                 let fp4_fired = fp4.finish();
                                                 self.oracle.record_request_key_attempt(
@@ -894,13 +940,18 @@ impl ChaosRunner<'_> {
                                                 );
                                                 if first.is_none() {
                                                     // [B-WORKER] Local @merger worker idempotent retry of batch.report.
-                                                    let retry = check_expected_chaos_err(
-                                                        "batch.report(fp4_retry)",
+                                                    let retry = self.check_chaos_err(
                                                         world.server_call(
                                                             &self.wf.wf_host,
                                                             "batch.report",
                                                             params,
                                                         ),
+                                                        world,
+                                                        "batch.report(fp4_retry)",
+                                                        ChaosOpDomain::DeliveryWorktree,
+                                                        None,
+                                                        Some(&self.wf.wf_host),
+                                                        ChaosActiveFaults::default(),
                                                     )?;
                                                     self.oracle.record_request_key_attempt(
                                                         &self.wf.wf_host,
@@ -914,13 +965,18 @@ impl ChaosRunner<'_> {
                                                 }
                                             } else {
                                                 // [B-WORKER] Local @merger worker reports merge batch completion to its host AppServer.
-                                                let res = check_expected_chaos_err(
-                                                    "batch.report",
+                                                let res = self.check_chaos_err(
                                                     world.server_call(
                                                         &self.wf.wf_host,
                                                         "batch.report",
                                                         params,
                                                     ),
+                                                    world,
+                                                    "batch.report",
+                                                    ChaosOpDomain::DeliveryWorktree,
+                                                    None,
+                                                    Some(&self.wf.wf_host),
+                                                    ChaosActiveFaults::default(),
                                                 )?;
                                                 self.oracle.record_request_key_attempt(
                                                     &self.wf.wf_host,
@@ -932,8 +988,7 @@ impl ChaosRunner<'_> {
                                         };
                                     }
                                     world.hit("chaos.worktree_delivery_ops");
-                                } else if let Some(wt_res) = check_expected_chaos_err(
-                                    "worktree.create",
+                                } else if let Some(wt_res) = self.check_chaos_err(
                                     world.client_call(
                                         "worktree.create",
                                         json!({
@@ -943,23 +998,39 @@ impl ChaosRunner<'_> {
                                         }),
                                         Some(&self.wf.wf_pid),
                                     ),
+                                    world,
+                                    "worktree.create",
+                                    ChaosOpDomain::DeliveryWorktree,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&self.wf.wf_host),
+                                    ChaosActiveFaults::default(),
                                 )? && let Some(wt_id) = wt_res["worktree"]["id"].as_str()
                                 {
-                                    let _ = check_expected_chaos_err(
-                                        "worktree.status",
+                                    let _ = self.check_chaos_err(
                                         world.client_call(
                                             "worktree.status",
                                             json!({ "worktree_id": wt_id }),
                                             Some(&self.wf.wf_pid),
                                         ),
+                                        world,
+                                        "worktree.status",
+                                        ChaosOpDomain::DeliveryWorktree,
+                                        Some(PRIMARY_CLIENT),
+                                        Some(&self.wf.wf_host),
+                                        ChaosActiveFaults::default(),
                                     )?;
-                                    let _ = check_expected_chaos_err(
-                                        "worktree.remove",
+                                    let _ = self.check_chaos_err(
                                         world.client_call(
                                             "worktree.remove",
                                             json!({ "worktree_id": wt_id, "force": true }),
                                             Some(&self.wf.wf_pid),
                                         ),
+                                        world,
+                                        "worktree.remove",
+                                        ChaosOpDomain::DeliveryWorktree,
+                                        Some(PRIMARY_CLIENT),
+                                        Some(&self.wf.wf_host),
+                                        ChaosActiveFaults::default(),
                                     )?;
                                     // Standalone worktree ops count ONLY as `worktree_delivery_ops`,
                                     // NEVER as `chaos.delivery_batch_entered`!
@@ -1024,8 +1095,7 @@ impl ChaosRunner<'_> {
                                     tag.is_multiple_of(3)
                                 };
                                 let rev = lookup_card_rev(world, cid);
-                                if let Some(res) = check_expected_chaos_err(
-                                    "card.hold_auto_merge",
+                                if let Some(res) = self.check_chaos_err(
                                     world.client_call(
                                         "card.hold_auto_merge",
                                         canban_ui::with_ui_projection(
@@ -1038,6 +1108,12 @@ impl ChaosRunner<'_> {
                                         ),
                                         Some(pid),
                                     ),
+                                    world,
+                                    "card.hold_auto_merge",
+                                    ChaosOpDomain::Card,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&self.wf.wf_host),
+                                    ChaosActiveFaults::default(),
                                 )? && !is_offline_queued(&res)
                                 {
                                     self.oracle.observe_write_receipt(
@@ -1058,38 +1134,17 @@ impl ChaosRunner<'_> {
                         _ => {
                             // Advance the delivery pipeline naturally: approve waiting gates,
                             // complete running worktree agents, or start a fresh delivery run!
-                            let advanced = decide_waiting_workflow(
-                                world,
-                                &self.wf.wf_host,
-                                &self.wf.wf_pid,
-                                *card_pick,
-                                true,
-                                seed,
-                                *tag,
-                            )? || report_running_execution(
-                                world,
-                                &self.wf.wf_host,
-                                true,
-                                *card_pick,
-                                "completed",
-                                seed,
-                                *tag,
-                            )?;
-                            if !advanced {
-                                let pool = ChaosWorkflowPool {
-                                    wf_host: &self.wf.wf_host,
-                                    cards: &self.core.cards,
-                                    archived_cards: &self.core.archived_cards,
-                                };
-                                start_workflow_on_wf_host(
+                            let advanced = self
+                                .decide_waiting_workflow(world, *card_pick, true, *tag)?
+                                || self.report_running_execution(
                                     world,
-                                    &mut self.oracle,
-                                    &pool,
-                                    &mut self.wf.tracked_wf_runs,
+                                    true,
                                     *card_pick,
-                                    seed,
+                                    "completed",
                                     *tag,
                                 )?;
+                            if !advanced {
+                                self.start_workflow_on_wf_host(world, *card_pick, *tag)?;
                             }
                             world.hit("chaos.worktree_delivery_ops");
                         }
@@ -1121,19 +1176,25 @@ impl ChaosRunner<'_> {
                         match kind % 3 {
                             0 => {
                                 // `agent.open` routed cleanly to ACP Bot session.
-                                if check_expected_chaos_err(
-                                    "agent.open",
-                                    world.client_call(
+                                if self
+                                    .check_chaos_err(
+                                        world.client_call(
+                                            "agent.open",
+                                            json!({
+                                                "card_id": cid,
+                                                "profile_id": "codex",
+                                                "request_key": format!("chaos-open-{seed}-{tag}"),
+                                            }),
+                                            Some(&pid),
+                                        ),
+                                        world,
                                         "agent.open",
-                                        json!({
-                                            "card_id": cid,
-                                            "profile_id": "codex",
-                                            "request_key": format!("chaos-open-{seed}-{tag}"),
-                                        }),
-                                        Some(&pid),
-                                    ),
-                                )?
-                                .is_some()
+                                        ChaosOpDomain::AgentSession,
+                                        Some(PRIMARY_CLIENT),
+                                        Some(&self.wf.wf_host),
+                                        ChaosActiveFaults::default(),
+                                    )?
+                                    .is_some()
                                 {
                                     world.hit("chaos.agent_open");
                                     world.hit("chaos.agent_session_ops");
@@ -1142,20 +1203,26 @@ impl ChaosRunner<'_> {
                             1 => {
                                 // `@mention` comment triggering `Question` creation.
                                 let body = format!("@codex chaos mention #{tag}");
-                                if check_expected_chaos_err(
-                                    "comment.add(@mention)",
-                                    world.client_call(
-                                        "comment.add",
-                                        json!({
-                                            "card_id": cid,
-                                            "body": body,
-                                            "mentions": ["codex"],
-                                            "request_key": format!("chaos-mention-{seed}-{tag}"),
-                                        }),
-                                        Some(&pid),
-                                    ),
-                                )?
-                                .is_some()
+                                if self
+                                    .check_chaos_err(
+                                        world.client_call(
+                                            "comment.add",
+                                            json!({
+                                                "card_id": cid,
+                                                "body": body,
+                                                "mentions": ["codex"],
+                                                "request_key": format!("chaos-mention-{seed}-{tag}"),
+                                            }),
+                                            Some(&pid),
+                                        ),
+                                        world,
+                                        "comment.add(@mention)",
+                                        ChaosOpDomain::Comment,
+                                        Some(PRIMARY_CLIENT),
+                                        Some(&self.wf.wf_host),
+                                        ChaosActiveFaults::default(),
+                                    )?
+                                    .is_some()
                                 {
                                     if world
                                         .server(&self.wf.wf_host)
@@ -1182,19 +1249,25 @@ impl ChaosRunner<'_> {
                             }
                             _ => {
                                 let body = format!("@codex chaos follow-up #{tag}");
-                                if check_expected_chaos_err(
-                                    "comment.add(@mention_fallback)",
-                                    world.client_call(
-                                        "comment.add",
-                                        json!({
-                                            "card_id": cid,
-                                            "body": body,
-                                            "mentions": ["codex"],
-                                        }),
-                                        Some(&pid),
-                                    ),
-                                )?
-                                .is_some()
+                                if self
+                                    .check_chaos_err(
+                                        world.client_call(
+                                            "comment.add",
+                                            json!({
+                                                "card_id": cid,
+                                                "body": body,
+                                                "mentions": ["codex"],
+                                            }),
+                                            Some(&pid),
+                                        ),
+                                        world,
+                                        "comment.add(@mention_fallback)",
+                                        ChaosOpDomain::Comment,
+                                        Some(PRIMARY_CLIENT),
+                                        Some(&self.wf.wf_host),
+                                        ChaosActiveFaults::default(),
+                                    )?
+                                    .is_some()
                                 {
                                     world.hit("chaos.mention_comment");
                                     world.hit("chaos.agent_session_ops");
@@ -1206,13 +1279,18 @@ impl ChaosRunner<'_> {
             }
             ChaosOp::WorkflowHotUpdate { tag } => {
                 if self.profile.has_feature(ChaosFeature::WorkflowHotUpdate)
-                    && let Some(sources) = check_expected_chaos_err(
-                        "workflow.sources",
+                    && let Some(sources) = self.check_chaos_err(
                         world.client_call(
                             "workflow.sources",
                             json!({ "project_id": self.wf.wf_pid }),
                             Some(&self.wf.wf_pid),
                         ),
+                        world,
+                        "workflow.sources",
+                        ChaosOpDomain::Workflow,
+                        Some(PRIMARY_CLIENT),
+                        Some(&self.wf.wf_host),
+                        ChaosActiveFaults::default(),
                     )?
                 {
                     let mut yaml_sources = Vec::new();
@@ -1242,19 +1320,25 @@ impl ChaosRunner<'_> {
                         }));
                     }
                     if !yaml_sources.is_empty()
-                        && check_expected_chaos_err(
-                            "workflow.apply",
-                            world.client_call(
+                        && self
+                            .check_chaos_err(
+                                world.client_call(
+                                    "workflow.apply",
+                                    json!({
+                                        "project_id": self.wf.wf_pid,
+                                        "revision": sources["revision"],
+                                        "sources": yaml_sources,
+                                    }),
+                                    Some(&self.wf.wf_pid),
+                                ),
+                                world,
                                 "workflow.apply",
-                                json!({
-                                    "project_id": self.wf.wf_pid,
-                                    "revision": sources["revision"],
-                                    "sources": yaml_sources,
-                                }),
-                                Some(&self.wf.wf_pid),
-                            ),
-                        )?
-                        .is_some()
+                                ChaosOpDomain::Workflow,
+                                Some(PRIMARY_CLIENT),
+                                Some(&self.wf.wf_host),
+                                ChaosActiveFaults::default(),
+                            )?
+                            .is_some()
                     {
                         world.hit("chaos.workflow_hot_update");
                     }
@@ -1285,19 +1369,25 @@ impl ChaosRunner<'_> {
                         match kind % 6 {
                             0 => {
                                 // `review.ask` -> prepares card worktree & launches isolated read-only review!
-                                if check_expected_chaos_err(
-                                    "review.ask",
-                                    world.client_call(
+                                if self
+                                    .check_chaos_err(
+                                        world.client_call(
+                                            "review.ask",
+                                            json!({
+                                                "card_id": cid,
+                                                "target": { "kind": "runtime", "runtime_id": "codex" },
+                                                "focus": format!("chaos review focus #{tag}"),
+                                            }),
+                                            Some(&pid),
+                                        ),
+                                        world,
                                         "review.ask",
-                                        json!({
-                                            "card_id": cid,
-                                            "target": { "kind": "runtime", "runtime_id": "codex" },
-                                            "focus": format!("chaos review focus #{tag}"),
-                                        }),
-                                        Some(&pid),
-                                    ),
-                                )?
-                                .is_some()
+                                        ChaosOpDomain::ReviewPr,
+                                        Some(PRIMARY_CLIENT),
+                                        Some(&self.wf.wf_host),
+                                        ChaosActiveFaults::default(),
+                                    )?
+                                    .is_some()
                                 {
                                     world.advance(Duration::from_millis(160))?;
                                     let _ = world.client_call(
@@ -1364,15 +1454,21 @@ impl ChaosRunner<'_> {
                                             &format!("feat(preview): chaos {tag}"),
                                         );
                                     }
-                                    if check_expected_chaos_err(
-                                        "review.preview",
-                                        world.client_call(
+                                    if self
+                                        .check_chaos_err(
+                                            world.client_call(
+                                                "review.preview",
+                                                json!({ "card_id": w_cid }),
+                                                Some(&w_pid),
+                                            ),
+                                            world,
                                             "review.preview",
-                                            json!({ "card_id": w_cid }),
-                                            Some(&w_pid),
-                                        ),
-                                    )?
-                                    .is_some()
+                                            ChaosOpDomain::ReviewPr,
+                                            Some(PRIMARY_CLIENT),
+                                            Some(&self.wf.wf_host),
+                                            ChaosActiveFaults::default(),
+                                        )?
+                                        .is_some()
                                     {
                                         world.hit("chaos.review_ops");
                                     }
@@ -1414,15 +1510,21 @@ impl ChaosRunner<'_> {
                                             "request_key": format!("chaos-rsend-{seed}-{tag}"),
                                         })
                                     };
-                                    if check_expected_chaos_err(
-                                        "review.send_agent",
-                                        world.client_call(
+                                    if self
+                                        .check_chaos_err(
+                                            world.client_call(
+                                                "review.send_agent",
+                                                payload,
+                                                Some(&w_pid),
+                                            ),
+                                            world,
                                             "review.send_agent",
-                                            payload,
-                                            Some(&w_pid),
-                                        ),
-                                    )?
-                                    .is_some()
+                                            ChaosOpDomain::ReviewPr,
+                                            Some(PRIMARY_CLIENT),
+                                            Some(&self.wf.wf_host),
+                                            ChaosActiveFaults::default(),
+                                        )?
+                                        .is_some()
                                     {
                                         world.hit("chaos.review_ops");
                                     }
@@ -1446,19 +1548,24 @@ impl ChaosRunner<'_> {
                                             &format!("feat(merge): chaos {tag}"),
                                         );
                                     }
-                                    if let Some(prev) = check_expected_chaos_err(
-                                        "review.preview(for_merge)",
+                                    if let Some(prev) = self.check_chaos_err(
                                         world.client_call(
                                             "review.preview",
                                             json!({ "card_id": w_cid }),
                                             Some(&w_pid),
                                         ),
+                                        world,
+                                        "review.preview(for_merge)",
+                                        ChaosOpDomain::ReviewPr,
+                                        Some(PRIMARY_CLIENT),
+                                        Some(&self.wf.wf_host),
+                                        ChaosActiveFaults::default(),
                                     )? && prev["merge_allowed"] == true
                                         && let Some(token) = prev["token"].as_str()
                                     {
                                         let rev = lookup_card_rev(world, &w_cid);
-                                        if check_expected_chaos_err(
-                                                "review.merge",
+                                        if self
+                                            .check_chaos_err(
                                                 world.client_call(
                                                     "review.merge",
                                                     json!({
@@ -1469,6 +1576,12 @@ impl ChaosRunner<'_> {
                                                     }),
                                                     Some(&w_pid),
                                                 ),
+                                                world,
+                                                "review.merge",
+                                                ChaosOpDomain::ReviewPr,
+                                                Some(PRIMARY_CLIENT),
+                                                Some(&self.wf.wf_host),
+                                                ChaosActiveFaults::default(),
                                             )?
                                             .is_some()
                                             {
@@ -1519,19 +1632,24 @@ impl ChaosRunner<'_> {
                                     {
                                         world.github.set_branch_head(gh_repo, &branch, &head);
                                     }
-                                    if let Some(prev) = check_expected_chaos_err(
-                                        "review.preview(for_pr)",
+                                    if let Some(prev) = self.check_chaos_err(
                                         world.client_call(
                                             "review.preview",
                                             json!({ "card_id": w_cid }),
                                             Some(&w_pid),
                                         ),
+                                        world,
+                                        "review.preview(for_pr)",
+                                        ChaosOpDomain::ReviewPr,
+                                        Some(PRIMARY_CLIENT),
+                                        Some(&self.wf.wf_host),
+                                        ChaosActiveFaults::default(),
                                     )? && prev["merge_allowed"] == true
                                         && let Some(token) = prev["token"].as_str()
                                     {
                                         let rev = lookup_card_rev(world, &w_cid);
-                                        if check_expected_chaos_err(
-                                                "github.pr.publish",
+                                        if self
+                                            .check_chaos_err(
                                                 world.client_call(
                                                     "github.pr.publish",
                                                     json!({
@@ -1542,6 +1660,12 @@ impl ChaosRunner<'_> {
                                                     }),
                                                     Some(&w_pid),
                                                 ),
+                                                world,
+                                                "github.pr.publish",
+                                                ChaosOpDomain::ReviewPr,
+                                                Some(PRIMARY_CLIENT),
+                                                Some(&self.wf.wf_host),
+                                                ChaosActiveFaults::default(),
                                             )?
                                             .is_some()
                                             {
@@ -1578,15 +1702,21 @@ impl ChaosRunner<'_> {
                                             &self.wf.wf_host,
                                             &card.id,
                                         );
-                                        if check_expected_chaos_err(
-                                            "github.pr.refresh",
-                                            world.client_call(
+                                        if self
+                                            .check_chaos_err(
+                                                world.client_call(
+                                                    "github.pr.refresh",
+                                                    json!({ "card_id": q_cid }),
+                                                    Some(&self.wf.wf_pid),
+                                                ),
+                                                world,
                                                 "github.pr.refresh",
-                                                json!({ "card_id": q_cid }),
-                                                Some(&self.wf.wf_pid),
-                                            ),
-                                        )?
-                                        .is_some()
+                                                ChaosOpDomain::ReviewPr,
+                                                Some(PRIMARY_CLIENT),
+                                                Some(&self.wf.wf_host),
+                                                ChaosActiveFaults::default(),
+                                            )?
+                                            .is_some()
                                         {
                                             world.hit("chaos.github_pr_ops");
                                         }
@@ -1599,8 +1729,8 @@ impl ChaosRunner<'_> {
                                                 .filter(|s| !s.is_empty())
                                         {
                                             let rev = lookup_card_rev(world, &q_cid);
-                                            if check_expected_chaos_err(
-                                                    "github.pr.merge",
+                                            if self
+                                                .check_chaos_err(
                                                     world.client_call(
                                                         "github.pr.merge",
                                                         json!({
@@ -1611,6 +1741,12 @@ impl ChaosRunner<'_> {
                                                         }),
                                                         Some(&self.wf.wf_pid),
                                                     ),
+                                                    world,
+                                                    "github.pr.merge",
+                                                    ChaosOpDomain::ReviewPr,
+                                                    Some(PRIMARY_CLIENT),
+                                                    Some(&self.wf.wf_host),
+                                                    ChaosActiveFaults::default(),
                                                 )?
                                                 .is_some()
                                                 {
@@ -1649,13 +1785,18 @@ impl ChaosRunner<'_> {
                         0 => {
                             if world.github.close_pr_unmerged(gh_repo, *pr_num) {
                                 let synced = if can_drive && !srv_blocked {
-                                    check_expected_chaos_err(
-                                        "github.sync",
+                                    self.check_chaos_err(
                                         world.client_call(
                                             "github.sync",
                                             json!({ "project_id": self.wf.gh_pid }),
                                             Some(&self.wf.gh_pid),
                                         ),
+                                        world,
+                                        "github.sync",
+                                        ChaosOpDomain::GitHubSync,
+                                        Some(PRIMARY_CLIENT),
+                                        Some(&self.wf.gh_host),
+                                        ChaosActiveFaults::default(),
                                     )?
                                     .is_some()
                                 } else {
@@ -1687,13 +1828,18 @@ impl ChaosRunner<'_> {
                                     .unwrap_or_else(|| world.now_ms() / 1000)
                                     .saturating_add(60);
                                 world.github.inject_primary_rate_limit(reset_secs);
-                                let _ = check_expected_chaos_err(
-                                    "github.sync",
+                                let _ = self.check_chaos_err(
                                     world.client_call(
                                         "github.sync",
                                         json!({ "project_id": self.wf.gh_pid }),
                                         Some(&self.wf.gh_pid),
                                     ),
+                                    world,
+                                    "github.sync",
+                                    ChaosOpDomain::GitHubSync,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&self.wf.gh_host),
+                                    ChaosActiveFaults::github(),
                                 )?;
                                 world.hit("chaos.github_primary_rate_limit");
                             }
@@ -1701,13 +1847,18 @@ impl ChaosRunner<'_> {
                         1 | 2 => {
                             if can_drive && !srv_blocked {
                                 world.github.inject_secondary_rate_limit(429, 30);
-                                let _ = check_expected_chaos_err(
-                                    "github.sync",
+                                let _ = self.check_chaos_err(
                                     world.client_call(
                                         "github.sync",
                                         json!({ "project_id": self.wf.gh_pid }),
                                         Some(&self.wf.gh_pid),
                                     ),
+                                    world,
+                                    "github.sync",
+                                    ChaosOpDomain::GitHubSync,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&self.wf.gh_host),
+                                    ChaosActiveFaults::github(),
                                 )?;
                                 world.hit("chaos.github_secondary_rate_limit");
                             }
@@ -1826,194 +1977,195 @@ impl ChaosRunner<'_> {
         }
         Ok(())
     }
-}
-
-pub(super) struct ChaosWorkflowPool<'a> {
-    wf_host: &'a str,
-    cards: &'a [TrackedCard],
-    archived_cards: &'a BTreeSet<String>,
-}
-
-impl<'a> ChaosWorkflowPool<'a> {
-    fn pick_eligible_card(&self, card_pick: usize) -> Option<&'a TrackedCard> {
-        let wf_cards: Vec<&TrackedCard> = self
+    fn start_workflow_on_wf_host(
+        &mut self,
+        world: &mut SimWorld,
+        card_pick: usize,
+        tag: u32,
+    ) -> Result<bool> {
+        let wf_cards: Vec<(String, String)> = self
+            .core
             .cards
             .iter()
-            .filter(|c| c.shared && c.host == self.wf_host && !self.archived_cards.contains(&c.cid))
+            .filter(|c| {
+                c.shared && c.host == self.wf.wf_host && !self.core.archived_cards.contains(&c.cid)
+            })
+            .map(|c| (c.pid.clone(), c.cid.clone()))
             .collect();
         if wf_cards.is_empty() {
-            None
-        } else {
-            Some(wf_cards[card_pick % wf_cards.len()])
+            return Ok(false);
         }
-    }
-}
-
-pub(super) fn start_workflow_on_wf_host(
-    world: &mut SimWorld,
-    oracle: &mut InvariantOracle,
-    pool: &ChaosWorkflowPool<'_>,
-    tracked_wf_runs: &mut Vec<(String, String, String)>,
-    card_pick: usize,
-    seed: u64,
-    tag: u32,
-) -> Result<bool> {
-    let Some(tc) = pool.pick_eligible_card(card_pick) else {
-        return Ok(false);
-    };
-    let wf_host = pool.wf_host;
-    let (pid, cid) = (&tc.pid, &tc.cid);
-    if let Some(res) = check_expected_chaos_err(
-        "workflow.start",
-        world.client_call(
+        let (pid, cid) = &wf_cards[card_pick % wf_cards.len()];
+        let seed = self.seed;
+        if let Some(res) = self.check_chaos_err(
+            world.client_call(
+                "workflow.start",
+                json!({
+                    "workflow_id": "chaos-flow",
+                    "card_id": cid,
+                    "entry": "start",
+                    "request_key": format!("chaos-wf-{seed}-{tag}"),
+                }),
+                Some(pid),
+            ),
+            world,
             "workflow.start",
-            json!({
-                "workflow_id": "chaos-flow",
-                "card_id": cid,
-                "entry": "start",
-                "request_key": format!("chaos-wf-{seed}-{tag}"),
-            }),
-            Some(pid),
-        ),
-    )? && let Some(rid) = res["id"].as_str()
-    {
-        let q_rid = if rid.contains("::") {
-            rid.to_owned()
-        } else {
-            canban_types::qualify_host_id(wf_host, rid)
-        };
-        let raw_rid = strip_host_id(&q_rid);
-        if let Some(srv_run) = world
-            .server(wf_host)
-            .and_then(|s| s.snapshot().ok())
-            .and_then(|snap| snap.workflow_runs.into_iter().find(|r| r.id == raw_rid))
+            ChaosOpDomain::Workflow,
+            Some(PRIMARY_CLIENT),
+            Some(&self.wf.wf_host),
+            ChaosActiveFaults::default(),
+        )? && let Some(rid) = res["id"].as_str()
         {
-            oracle.record_committed_workflow_run(
-                wf_host,
-                &srv_run.id,
-                &srv_run.project_id,
-                &srv_run.workflow_id,
-                srv_run.visit,
-            );
-        }
-        tracked_wf_runs.push((wf_host.to_owned(), pid.clone(), q_rid));
-        world.hit("chaos.workflow_start");
-        return Ok(true);
-    }
-    Ok(false)
-}
-
-pub(super) fn decide_waiting_workflow(
-    world: &mut SimWorld,
-    wf_host: &str,
-    wf_pid: &str,
-    run_pick: usize,
-    approve: bool,
-    seed: u64,
-    tag: u32,
-) -> Result<bool> {
-    if let Some(srv) = world.server(wf_host) {
-        let snap = srv.snapshot()?;
-        let mut waiting: Vec<_> = snap
-            .workflow_runs
-            .iter()
-            .filter(|r| r.state == "waiting_approval")
-            .collect();
-        waiting.sort_by_key(|r| (r.visit, r.definition_revision));
-        if !waiting.is_empty() {
-            let wf = waiting[run_pick % waiting.len()];
-            if let Some(raw_cid) = wf.card_id.as_deref()
-                && let Some(card) = snap.cards.iter().find(|c| c.id == raw_cid)
+            let q_rid = if rid.contains("::") {
+                rid.to_owned()
+            } else {
+                canban_types::qualify_host_id(&self.wf.wf_host, rid)
+            };
+            let raw_rid = strip_host_id(&q_rid);
+            if let Some(srv_run) = world
+                .server(&self.wf.wf_host)
+                .and_then(|s| s.snapshot().ok())
+                .and_then(|snap| snap.workflow_runs.into_iter().find(|r| r.id == raw_rid))
             {
-                let q_rid = canban_types::qualify_host_id(wf_host, &wf.id);
-                let decision = if approve { "approve" } else { "rework" };
-                let _ = check_expected_chaos_err(
-                    "workflow.decide",
-                    world.client_call(
+                self.oracle.record_committed_workflow_run(
+                    &self.wf.wf_host,
+                    &srv_run.id,
+                    &srv_run.project_id,
+                    &srv_run.workflow_id,
+                    srv_run.visit,
+                );
+            }
+            self.wf
+                .tracked_wf_runs
+                .push((self.wf.wf_host.clone(), pid.clone(), q_rid));
+            world.hit("chaos.workflow_start");
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn decide_waiting_workflow(
+        &self,
+        world: &mut SimWorld,
+        run_pick: usize,
+        approve: bool,
+        tag: u32,
+    ) -> Result<bool> {
+        let seed = self.seed;
+        if let Some(srv) = world.server(&self.wf.wf_host) {
+            let snap = srv.snapshot()?;
+            let mut waiting: Vec<_> = snap
+                .workflow_runs
+                .iter()
+                .filter(|r| r.state == "waiting_approval")
+                .collect();
+            waiting.sort_by_key(|r| (r.visit, r.definition_revision));
+            if !waiting.is_empty() {
+                let wf = waiting[run_pick % waiting.len()];
+                if let Some(raw_cid) = wf.card_id.as_deref()
+                    && let Some(card) = snap.cards.iter().find(|c| c.id == raw_cid)
+                {
+                    let q_rid = canban_types::qualify_host_id(&self.wf.wf_host, &wf.id);
+                    let decision = if approve { "approve" } else { "rework" };
+                    let _ = self.check_chaos_err(
+                        world.client_call(
+                            "workflow.decide",
+                            json!({
+                                "run_id": q_rid,
+                                "visit": wf.visit,
+                                "revision": card.revision,
+                                "decision": decision,
+                                "feedback": "chaos decision",
+                                "request_key": format!("chaos-dec-{seed}-{tag}"),
+                            }),
+                            Some(&self.wf.wf_pid),
+                        ),
+                        world,
                         "workflow.decide",
+                        ChaosOpDomain::Workflow,
+                        Some(PRIMARY_CLIENT),
+                        Some(&self.wf.wf_host),
+                        ChaosActiveFaults::default(),
+                    )?;
+                    world.hit("chaos.workflow_decide");
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn report_running_execution(
+        &self,
+        world: &mut SimWorld,
+        enable_worktree_delivery: bool,
+        term_pick: usize,
+        state: &str,
+        tag: u32,
+    ) -> Result<bool> {
+        let seed = self.seed;
+        if let Some(srv) = world.server(&self.wf.wf_host) {
+            let snap = srv.snapshot()?;
+            let mut running: Vec<_> = snap
+                .terminals
+                .iter()
+                .filter(|t| {
+                    t.agent
+                        .as_ref()
+                        .is_some_and(|a| a.state == "running" && a.terminal.is_some())
+                })
+                .collect();
+            running.sort_by_key(|t| t.created_at);
+            if !running.is_empty() {
+                let t = running[term_pick % running.len()];
+                let mut finished_addr: Option<String> = None;
+                if state == "completed"
+                    && enable_worktree_delivery
+                    && let Some(agent) = t.agent.as_ref()
+                {
+                    if let Some(wt_path) = snap
+                        .cards
+                        .iter()
+                        .find(|c| c.id == agent.card_id)
+                        .and_then(|c| c.worktree.as_deref())
+                        && Path::new(wt_path).is_dir()
+                        && let Some(exec) = world.exec_runner(&self.wf.wf_host)
+                    {
+                        let _ =
+                            exec.commit_in_worktree(wt_path, &format!("feat: chaos commit {tag}"));
+                    }
+                    finished_addr = agent.terminal.clone();
+                }
+                // [B-WORKER] Local agent worker reports terminal execution state to its host AppServer.
+                let _ = self.check_chaos_err(
+                    world.server_call(
+                        &self.wf.wf_host,
+                        "execution.report",
                         json!({
-                            "run_id": q_rid,
-                            "visit": wf.visit,
-                            "revision": card.revision,
-                            "decision": decision,
-                            "feedback": "chaos decision",
-                            "request_key": format!("chaos-dec-{seed}-{tag}"),
+                            "terminal_id": t.id,
+                            "state": state,
+                            "message": format!("chaos report {tag}"),
+                            "request_key": format!("chaos-rep-{seed}-{tag}"),
                         }),
-                        Some(wf_pid),
                     ),
+                    world,
+                    "execution.report",
+                    ChaosOpDomain::Workflow,
+                    None,
+                    Some(&self.wf.wf_host),
+                    ChaosActiveFaults::default(),
                 )?;
-                world.hit("chaos.workflow_decide");
+                if let Some(addr) = finished_addr
+                    && let Some(herdr) = world.herdr(&self.wf.wf_host)
+                {
+                    herdr.finish_terminal(&addr, 0, "exited");
+                }
+                world.hit("chaos.execution_report");
                 return Ok(true);
             }
         }
+        Ok(false)
     }
-    Ok(false)
-}
-
-pub(super) fn report_running_execution(
-    world: &mut SimWorld,
-    wf_host: &str,
-    enable_worktree_delivery: bool,
-    term_pick: usize,
-    state: &str,
-    seed: u64,
-    tag: u32,
-) -> Result<bool> {
-    if let Some(srv) = world.server(wf_host) {
-        let snap = srv.snapshot()?;
-        let mut running: Vec<_> = snap
-            .terminals
-            .iter()
-            .filter(|t| {
-                t.agent
-                    .as_ref()
-                    .is_some_and(|a| a.state == "running" && a.terminal.is_some())
-            })
-            .collect();
-        running.sort_by_key(|t| t.created_at);
-        if !running.is_empty() {
-            let t = running[term_pick % running.len()];
-            let mut finished_addr: Option<String> = None;
-            if state == "completed"
-                && enable_worktree_delivery
-                && let Some(agent) = t.agent.as_ref()
-            {
-                if let Some(wt_path) = snap
-                    .cards
-                    .iter()
-                    .find(|c| c.id == agent.card_id)
-                    .and_then(|c| c.worktree.as_deref())
-                    && Path::new(wt_path).is_dir()
-                    && let Some(exec) = world.exec_runner(wf_host)
-                {
-                    let _ = exec.commit_in_worktree(wt_path, &format!("feat: chaos commit {tag}"));
-                }
-                finished_addr = agent.terminal.clone();
-            }
-            // [B-WORKER] Local agent worker reports terminal execution state to its host AppServer.
-            let _ = check_expected_chaos_err(
-                "execution.report",
-                world.server_call(
-                    wf_host,
-                    "execution.report",
-                    json!({
-                        "terminal_id": t.id,
-                        "state": state,
-                        "message": format!("chaos report {tag}"),
-                        "request_key": format!("chaos-rep-{seed}-{tag}"),
-                    }),
-                ),
-            )?;
-            if let Some(addr) = finished_addr
-                && let Some(herdr) = world.herdr(wf_host)
-            {
-                herdr.finish_terminal(&addr, 0, "exited");
-            }
-            world.hit("chaos.execution_report");
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Observes real merge batch entries (`uses: deliver` -> `merge_batch` integration) on `wf_host`,

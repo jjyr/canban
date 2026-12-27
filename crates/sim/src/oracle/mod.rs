@@ -480,6 +480,7 @@ impl InvariantOracle {
         Self::check_wire_dedup_invariants(world)?;
         SyncDurabilityOracle::check_sqlite_integrity_cached(world, &cache)?;
         RuntimeWorkflowOracle::check_post_bounce_recovery_all(world, &cache)?;
+        self.sync.check_resource_leak_gate(world)?;
         world.hit("oracle.quiescent_invariants_checked");
         Ok(())
     }

@@ -81,6 +81,11 @@ description = "Continuously run random-seed DST until Ctrl-C, printing failing s
 env = { CANBAN_UPDATES_DISABLED = "1", CANBAN_GH_BIN = "/usr/bin/false" }
 run = "cargo run --release --locked -p canban-sim --bin canban-sim -- random"
 
+[tasks.vortex-lite]
+description = "Run real-process black-box fault-injection calibration (TCP proxy faults + SIGSTOP/SIGCONT + SIGKILL/restart + SQLite PRAGMA checks)"
+env = { CANBAN_UPDATES_DISABLED = "1", CANBAN_GH_BIN = "/usr/bin/false" }
+run = "python3 scripts/vortex-lite.py"
+
 [tasks.run]
 depends = ["build-binaries"]
 run = "python3 scripts/dev.py start"

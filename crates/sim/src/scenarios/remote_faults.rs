@@ -8,7 +8,7 @@ use crate::{
     world::{SimWorldConfig, run_with_world},
 };
 use anyhow::{Result, ensure};
-use canban_types::{SyncAction, SyncItemState};
+use canban_types::{SyncAction, SyncItemState, check_mark};
 use rand::Rng;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -41,6 +41,8 @@ pub fn run(seed: u64) -> Result<u64> {
         world.advance(Duration::from_millis(150))?;
 
         // 1. Offline FIFO ordering + zero duplicate cards across bidirectional partition.
+        let m_idem_retry = check_mark("outbox.idempotent_retry_reuses_key");
+        let m_clean_no_conflict = check_mark("outbox.conflict_blocks_card_fifo");
         world.partition("ui-client", "remote-a");
         world.advance(Duration::from_millis(100))?;
 
@@ -87,6 +89,10 @@ pub fn run(seed: u64) -> Result<u64> {
         oracle.check_step_invariants(world)?;
         world.heal_and_quiesce(20_000)?;
         oracle.check_quiescent_invariants(world)?;
+        m_idem_retry.expect_hit().map_err(anyhow::Error::msg)?;
+        m_clean_no_conflict
+            .expect_not_hit()
+            .map_err(anyhow::Error::msg)?;
 
         let srv_snap = world.server("remote-a").unwrap().snapshot()?;
         ensure!(srv_snap.cards.len() == 1);
@@ -185,6 +191,7 @@ pub fn run(seed: u64) -> Result<u64> {
         // 3. 3-way disjoint-field auto-merge:
         //    Partition client; client edits ONLY `body` while server edits ONLY `title` ->
         //    heal & quiesce -> ZERO conflicts and BOTH edits preserved!
+        let m_disjoint_no_conflict = check_mark("outbox.conflict_blocks_card_fifo");
         let srv_card_id = srv_snap.cards[0].id.clone();
         world.partition("ui-client", "remote-a");
         world.advance(Duration::from_millis(100))?;
@@ -218,6 +225,9 @@ pub fn run(seed: u64) -> Result<u64> {
 
         world.heal_and_quiesce(20_000)?;
         oracle.check_quiescent_invariants(world)?;
+        m_disjoint_no_conflict
+            .expect_not_hit()
+            .map_err(anyhow::Error::msg)?;
         let merged_card = world
             .server("remote-a")
             .unwrap()
@@ -236,6 +246,7 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("remote_faults.three_way_auto_merge");
 
         // 4. Same-field conflict resolution: exercise `UseMine`, `Retry`, and `UseEdited`!
+        let m_conflict_blocks = check_mark("outbox.conflict_blocks_card_fifo");
         world.partition("ui-client", "remote-a");
         world.advance(Duration::from_millis(100))?;
 
@@ -269,6 +280,8 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
 
         world.heal_and_quiesce(20_000)?;
+        m_conflict_blocks.expect_hit().map_err(anyhow::Error::msg)?;
+        world.hit("dst_marks.verified");
         let conflicts: Vec<_> = world
             .client_sync_items()
             .into_iter()

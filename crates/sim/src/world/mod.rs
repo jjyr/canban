@@ -270,6 +270,20 @@ impl TailscalePeerVerifier for SimTailscaleVerifier {
     }
 }
 
+/// Crash-consistency fault mode for [`SimWorld::crash_server_with_wal_truncate`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalTruncateMode {
+    /// Appends a torn partial WAL frame tail to `canban.sqlite-wal` after abrupt crash,
+    /// testing SQLite WAL recovery against mid-write power loss without corrupting committed frames.
+    AppendTornTail,
+    /// Writes a torn partial WAL header/frame boundary (truncated mid-write after any committed
+    /// WAL bytes) to simulate abrupt power loss during WAL header/frame flush.
+    TruncatePartialFrame,
+    /// Appends a full 4120-byte WAL frame with corrupted checksum bytes to `canban.sqlite-wal`,
+    /// simulating a misdirected/corrupted uncommitted WAL write.
+    CorruptUncommittedFrame,
+}
+
 /// Derives a deterministic, platform-independent 64-bit seed for a simulated host and boot
 /// generation (FNV-1a + SplitMix64 mixing; no randomized hasher).
 ///
@@ -548,6 +562,12 @@ impl SimWorld {
             let host_github = github.for_host(host_name.clone());
             let exec = SimExec::new(host_name.clone());
             let storage_faults = Arc::new(StorageFaultInjector::new());
+            let slow_io_clock = Arc::clone(&clock);
+            storage_faults.set_slow_io_observer(Some(Arc::new(move |delay_ms| {
+                slow_io_clock.jump_ms(i64::try_from(delay_ms).unwrap_or(i64::MAX));
+                crate::trace::record_fault_fired("fault.storage_slow_io");
+                crate::trace::record_coverage_hit("fault.storage_slow_io");
+            })));
             let failpoints = make_observed_failpoints();
             let tailscale_verifier_slot: Arc<Mutex<Option<SimTailscaleVerifier>>> = Arc::new(
                 Mutex::new(config.tailscale_verifiers.get(host_name).cloned()),
@@ -873,6 +893,7 @@ impl SimWorld {
         }
 
         world.advance(Duration::from_millis(200))?;
+        world.record_state_row("boot");
         Ok(world)
     }
 
@@ -1336,6 +1357,9 @@ impl SimWorld {
     }
 
     pub fn step_once(&mut self) -> Result<()> {
+        if let Some(tag) = self.trace.take_pending_state_row_tag() {
+            self.record_state_row(tag);
+        }
         self.sim
             .step()
             .map_err(|e| anyhow!("turmoil step error: {e}"))?;
@@ -1372,6 +1396,7 @@ impl SimWorld {
                 return Ok(());
             }
             if self.sim.elapsed() >= deadline {
+                self.record_state_row("timeout");
                 bail!(
                     "{}",
                     self.trace.format_failure_with_state(
@@ -1384,6 +1409,130 @@ impl SimWorld {
             }
             self.step_once()?;
         }
+    }
+
+    /// Arms a deterministic slow-disk I/O fault (`StorageFaultKind::SlowIo`) on `host` and
+    /// records `fault.storage_slow_io` as armed. When the next SQLite write executes on `host`,
+    /// the host's virtual [`TurmoilClock`] advances by `delay_ms` (zero wall-clock sleep) and
+    /// `fault.storage_slow_io` is recorded as fired.
+    pub fn inject_storage_slow_io(&mut self, host: &str, delay_ms: u64) -> Result<()> {
+        let resolved = self.resolve_server_name(host).to_owned();
+        let handle = self
+            .servers
+            .get(&resolved)
+            .with_context(|| format!("Unknown server host '{host}'"))?;
+        crate::trace::record_fault_armed("fault.storage_slow_io");
+        handle
+            .storage_faults
+            .inject_next(StorageFaultKind::SlowIo { delay_ms });
+        self.trace.record_actor(
+            self.step_count(),
+            self.elapsed_ms(),
+            &resolved,
+            "fault.slow_io",
+            format!("delay_ms={delay_ms}"),
+        );
+        Ok(())
+    }
+
+    /// Abruptly crashes `host` (`SIGKILL`) and deterministically injects a trailing uncommitted
+    /// SQLite WAL truncation/corruption fault into `canban.sqlite-wal` before reboot, recording
+    /// `fault.storage_crash_truncate` armed-vs-fired telemetry.
+    pub fn crash_server_with_wal_truncate(
+        &mut self,
+        host: &str,
+        mode: WalTruncateMode,
+    ) -> Result<()> {
+        use std::io::Write as _;
+
+        let resolved = self.resolve_server_name(host).to_owned();
+        let wal_path = self
+            .servers
+            .get(&resolved)
+            .with_context(|| format!("Unknown server host '{host}'"))?
+            .home
+            .join("canban.sqlite-wal");
+
+        crate::trace::record_fault_armed("fault.storage_crash_truncate");
+        self.crash_server(&resolved)?;
+
+        let orig_len = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+        match mode {
+            WalTruncateMode::AppendTornTail => {
+                // Append a 137-byte torn uncommitted tail after any committed WAL frames.
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&wal_path)
+                    .with_context(|| format!("open {} for torn WAL tail", wal_path.display()))?;
+                let torn: [u8; 137] = std::array::from_fn(|i| (i as u8).wrapping_mul(37) ^ 0xA5);
+                f.write_all(&torn)?;
+                f.flush()?;
+            }
+            WalTruncateMode::TruncatePartialFrame => {
+                if orig_len == 0 {
+                    // SQLite already checkpointed and unlinked the WAL on drop; write a torn
+                    // 17-byte partial WAL header (< 32-byte header size) to test reopen recovery.
+                    let partial_hdr: [u8; 17] = [
+                        0x37, 0x7f, 0x06, 0x82, 0x00, 0x2d, 0xe2, 0x18, 0x00, 0x00, 0x10, 0x00,
+                        0x00, 0x00, 0x00, 0x01, 0xde,
+                    ];
+                    std::fs::write(&wal_path, partial_hdr)?;
+                } else {
+                    // Append an uncommitted 512-byte partial frame and truncate it mid-write to
+                    // 137 bytes beyond the committed WAL end so committed frames stay intact.
+                    let mut f = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&wal_path)
+                        .with_context(|| format!("open {} for WAL truncate", wal_path.display()))?;
+                    use std::io::Seek as _;
+                    f.seek(std::io::SeekFrom::End(0))?;
+                    f.write_all(&[0x5Au8; 512])?;
+                    f.flush()?;
+                    f.set_len(orig_len + 137)?;
+                }
+            }
+            WalTruncateMode::CorruptUncommittedFrame => {
+                let mut f = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&wal_path)
+                    .with_context(|| {
+                        format!("open {} for corrupt WAL frame", wal_path.display())
+                    })?;
+                if orig_len == 0 {
+                    // Write a 32-byte WAL header (valid magic + 4096 page size, mismatched checksum)
+                    // followed by a 4120-byte corrupted uncommitted frame.
+                    let mut hdr = [0u8; 32];
+                    hdr[0..4].copy_from_slice(&0x377f_0682u32.to_be_bytes());
+                    hdr[4..8].copy_from_slice(&3_007_000u32.to_be_bytes());
+                    hdr[8..12].copy_from_slice(&4096u32.to_be_bytes());
+                    hdr[24..32].copy_from_slice(&[0xBA, 0xAD, 0xF0, 0x0D, 0xCA, 0xFE, 0xBE, 0xEF]);
+                    f.write_all(&hdr)?;
+                }
+                let corrupt_frame = vec![0xAAu8; 24 + 4096];
+                f.write_all(&corrupt_frame)?;
+                f.flush()?;
+            }
+        }
+        let final_len = std::fs::metadata(&wal_path)
+            .with_context(|| format!("stat {} after WAL fault", wal_path.display()))?
+            .len();
+        anyhow::ensure!(
+            final_len > orig_len,
+            "WAL crash-truncate fault on '{resolved}' was vacuous (orig_len={orig_len}, final_len={final_len})"
+        );
+        crate::trace::record_fault_fired("fault.storage_crash_truncate");
+        self.hit("fault.storage_crash_truncate");
+        self.trace.record_actor(
+            self.step_count(),
+            self.elapsed_ms(),
+            &resolved,
+            "fault.wal_truncate",
+            format!("{mode:?} orig={orig_len} final={final_len}"),
+        );
+        Ok(())
     }
 
     pub fn resolve_server_host_name<'a>(&'a self, name: &'a str) -> &'a str {
@@ -1431,7 +1580,10 @@ where
     world.flush_wire_telemetry();
     match res {
         Ok(v) => Ok(v),
-        Err(err) => Err(world.annotate_err(err)),
+        Err(err) => {
+            world.record_state_row("failure");
+            Err(world.annotate_err(err))
+        }
     }
 }
 

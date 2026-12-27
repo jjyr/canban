@@ -15,15 +15,15 @@
 //!   graceful recovery and full convergence without panic or stuck state
 //!   (`storage.corrupt_outbox_recovery`).
 use crate::{
-    oracle::InvariantOracle,
+    oracle::{InvariantOracle, SyncDurabilityOracle},
     scenarios::finalize_digest,
-    world::{FsDurability, SimWorldConfig, StorageFaultKind, run_with_world},
+    world::{FsDurability, SimWorldConfig, StorageFaultKind, WalTruncateMode, run_with_world},
 };
 use anyhow::{Context, Result, ensure};
 use canban_types::unqualified_entity_id;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::json;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 fn count_operation_rows(db_path: &std::path::Path, request_key: &str) -> Result<i64> {
     let conn = Connection::open_with_flags(
@@ -223,6 +223,89 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         oracle.record_committed_comment("remote-a", &raw_cid_d, io_body);
         world.hit("storage.fault_ioerror_rollback");
+        oracle.check_step_invariants(world)?;
+
+        // D2b: Inject `StorageFaultKind::SlowIo` before a live `note.save` RPC ->
+        //      verifies deterministic virtual-clock delay observer fires (zero wall-clock sleep)
+        //      and populates `notes` + `global_env` for canonical digest verification.
+        let slow_delay_ms = 350;
+        let triggers_before_slow = faults.triggered_count();
+        let slow_ms_before = faults.total_slow_io_delay_ms();
+        let skew_before = world.servers["remote-a"].clock.effective_skew_ms();
+        world.inject_storage_slow_io("remote-a", slow_delay_ms)?;
+        let saved_note = world.client_call(
+            "note.save",
+            json!({
+                "project_id": pid,
+                "title": format!("SlowIo Durable Note {seed}"),
+                "body": format!("Persisted under deterministic SlowIo seed={seed}"),
+            }),
+            Some(&pid),
+        )?;
+        let raw_note_id =
+            unqualified_entity_id(saved_note["id"].as_str().context("saved note id missing")?)
+                .to_owned();
+        oracle.record_committed_note(
+            "remote-a",
+            &raw_note_id,
+            &raw_pid,
+            saved_note["revision"].as_u64().unwrap_or(1),
+        );
+        ensure!(
+            faults.triggered_count() == triggers_before_slow + 1
+                && faults.total_slow_io_delay_ms() == slow_ms_before + slow_delay_ms
+                && world.servers["remote-a"].clock.effective_skew_ms()
+                    >= skew_before + i64::try_from(slow_delay_ms).unwrap_or(i64::MAX),
+            "Expected SlowIo fault to fire deterministically via virtual clock observer"
+        );
+        let env_key = format!("CANBAN_STORAGE_CHECK_{seed}");
+        let _ = world.server_call(
+            "local-server",
+            "env.save",
+            json!({
+                "scope": "global",
+                "target_id": "",
+                "entries": {
+                    env_key: {
+                        "kind": "plain",
+                        "value": format!("durable-val-{seed}"),
+                    }
+                },
+            }),
+        )?;
+        world.client_sync_global_env_now()?;
+        world.hit("storage.fault_slow_io_verified");
+
+        // D2c: Crash-consistency WAL truncation/corruption + `StorageChecker` canonical digest
+        //      preservation across bounce with zero intervening writes.
+        world.heal_and_quiesce(15_000)?;
+        let pre_bounce_digest = SyncDurabilityOracle::storage_canonical_digest(&remote_a_db)?;
+
+        world.crash_server_with_wal_truncate("remote-a", WalTruncateMode::AppendTornTail)?;
+        world.advance(Duration::from_millis(120))?;
+        world.bounce_server("remote-a")?;
+        world.heal_and_quiesce(15_000)?;
+        InvariantOracle::check_sqlite_integrity(world)?;
+        oracle.sync.verify_storage_canonical_digest_preserved(
+            world,
+            "remote-a",
+            pre_bounce_digest,
+            "post-wal-append-torn-tail-bounce",
+        )?;
+
+        world
+            .crash_server_with_wal_truncate("remote-a", WalTruncateMode::CorruptUncommittedFrame)?;
+        world.advance(Duration::from_millis(120))?;
+        world.bounce_server("remote-a")?;
+        world.heal_and_quiesce(15_000)?;
+        InvariantOracle::check_sqlite_integrity(world)?;
+        oracle.sync.verify_storage_canonical_digest_preserved(
+            world,
+            "remote-a",
+            pre_bounce_digest,
+            "post-wal-corrupt-uncommitted-frame-bounce",
+        )?;
+        world.hit("storage.wal_truncate_recovery");
         oracle.check_step_invariants(world)?;
 
         // D3: Corrupt `.outbox.json`, snapshot cache, and `hosts.json` crash reload on

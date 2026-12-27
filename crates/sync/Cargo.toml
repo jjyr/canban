@@ -10,6 +10,11 @@ repository.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+default = []
+# Enables always-on `dst_assert!` invariant panics (deterministic simulation only).
+dst-assert = []
+
 [dependencies]
 anyhow.workspace = true
 canban-types.workspace = true

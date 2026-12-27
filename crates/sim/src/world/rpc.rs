@@ -29,7 +29,8 @@ use canban_transport::{
     TransportWireStats,
 };
 use canban_types::{
-    Failpoints, GlobalEnvSyncStatus, HostSummary, RuntimeState, Snapshot, SyncAction, SyncItemView,
+    Failpoints, GlobalEnvSyncStatus, HostConnectionState, HostSummary, RuntimeState, Snapshot,
+    SyncAction, SyncItemView,
 };
 use serde_json::{Value, json};
 use std::{
@@ -530,6 +531,7 @@ impl SimWorld {
                 return res;
             }
             if self.sim.elapsed() >= deadline {
+                self.record_state_row("timeout");
                 bail!(
                     "{}",
                     self.trace.format_failure_with_state(
@@ -746,6 +748,7 @@ impl SimWorld {
                 return res;
             }
             if self.sim.elapsed() >= deadline {
+                self.record_state_row("timeout");
                 bail!(
                     "{}",
                     self.trace.format_failure_with_state(
@@ -951,6 +954,15 @@ impl SimWorld {
             .unwrap_or_default()
     }
 
+    /// Read-only per-host resource snapshot (outbox states, read cache, drain flag) for the
+    /// quiescence leak gate; empty when the client is crashed.
+    pub fn client_leak_probe_on(&self, client_id: &str) -> Vec<canban_client::HostLeakProbe> {
+        self.clients
+            .get(client_id)
+            .and_then(|h| h.with_runtime(MultiHostClient::leak_probe).ok())
+            .unwrap_or_default()
+    }
+
     /// Executes `MultiHostClient::sync_action` inside `"ui-client"`'s Turmoil runtime.
     pub fn client_sync_action(
         &mut self,
@@ -1051,5 +1063,99 @@ impl SimWorld {
             .get(client_id)
             .and_then(|h| h.with_runtime(MultiHostClient::global_env_sync_status).ok())
             .unwrap_or_default()
+    }
+
+    /// Formats a dense single-line VOPR-style cluster state matrix capturing every server host's
+    /// availability/partition state, card count, and cumulative card revision alongside each
+    /// client's connection status and outbox depth.
+    pub fn compact_state_row(&self) -> String {
+        let mut cols = Vec::with_capacity(1 + self.servers.len() + self.clients.len());
+        cols.push(format!("[t={:07}ms]", self.elapsed_ms()));
+
+        for (name, h) in &self.servers {
+            let alias = if name == "local-server" {
+                "local".to_owned()
+            } else if let Some(suffix) = name.strip_prefix("remote-") {
+                format!("rem-{suffix}")
+            } else {
+                name.clone()
+            };
+            let crashed = h.crashed.load(Ordering::SeqCst);
+            let Some(srv) = h.server().filter(|_| !crashed) else {
+                let boot_gen = h.boot_generation.load(Ordering::SeqCst);
+                cols.push(format!("{alias}:DOWN(g={boot_gen})"));
+                continue;
+            };
+            let status = if self
+                .clients
+                .keys()
+                .any(|cname| self.is_partitioned(cname, name))
+            {
+                "PART"
+            } else if self
+                .clients
+                .keys()
+                .any(|cname| self.link_has_active_net_fault(cname, name))
+            {
+                "FLT"
+            } else {
+                "UP"
+            };
+            match srv.snapshot() {
+                Ok(snap) => {
+                    let rev_sum: u64 = snap.cards.iter().map(|c| c.revision).sum();
+                    cols.push(format!(
+                        "{alias}:{status}(c={},r={rev_sum})",
+                        snap.cards.len()
+                    ));
+                }
+                Err(_) => {
+                    cols.push(format!("{alias}:{status}(err)"));
+                }
+            }
+        }
+
+        for (cname, h) in &self.clients {
+            let alias = if cname == PRIMARY_CLIENT {
+                "ui".to_owned()
+            } else if let Some(suffix) = cname.strip_prefix("ui-client-") {
+                format!("ui-{suffix}")
+            } else {
+                cname.clone()
+            };
+            let crashed = h.crashed.load(Ordering::SeqCst);
+            if crashed || h.client().is_none() {
+                cols.push(format!("{alias}:DOWN"));
+                continue;
+            }
+            let summaries = self.client_host_summaries_on(cname);
+            let items = self.client_sync_items_on(cname);
+            let connected = summaries
+                .iter()
+                .filter(|s| matches!(s.connection, HostConnectionState::Connected { .. }))
+                .count();
+            let total = summaries.len();
+            if total == 0 {
+                cols.push(format!("{alias}:IDLE(ob={})", items.len()));
+            } else if connected == total {
+                cols.push(format!("{alias}:CONN(ob={})", items.len()));
+            } else if connected == 0 {
+                cols.push(format!("{alias}:DISC(0/{total},ob={})", items.len()));
+            } else {
+                cols.push(format!(
+                    "{alias}:DEG({connected}/{total},ob={})",
+                    items.len()
+                ));
+            }
+        }
+
+        cols.join(" ")
+    }
+
+    /// Captures and appends the current compact VOPR-style cluster state matrix row to `self.trace`.
+    pub fn record_state_row(&mut self, tag: &str) {
+        let row = self.compact_state_row();
+        self.trace
+            .record_state_row(self.step_count(), self.elapsed_ms(), tag, row);
     }
 }

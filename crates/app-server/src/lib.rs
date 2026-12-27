@@ -1384,6 +1384,11 @@ impl AppServer {
         self.revisions
             .send_push(|seq| state::PushEvent::UsageChanged { seq, state });
     }
+    /// Revision cursor probe for the sim harness; unlike `app.state` it is not counted in
+    /// `app_state_call_count`, so observers cannot consume the production poll budget.
+    pub fn state_revision_for_sim(&self) -> Value {
+        self.state_cursor()
+    }
     pub fn emit_state_push_for_sim(&self, topic: &'static str, bump_revision: bool) {
         if bump_revision {
             self.revisions.bump_state_revision();

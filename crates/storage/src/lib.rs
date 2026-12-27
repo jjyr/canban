@@ -253,6 +253,8 @@ type CommitHook = std::sync::Arc<dyn Fn(u64, &'static str) + Send + Sync>;
 
 mod wal_fault;
 
+type SlowIoObserver = std::sync::Arc<dyn Fn(u64) + Send + Sync>;
+
 /// Storage fault class that [`StorageFaultInjector`] can deterministically inject
 /// into [`Store::write_topic`] / [`Store::write`] transactions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,6 +263,9 @@ pub enum StorageFaultKind {
     Busy,
     /// Fails the SQLite WAL write during transaction commit.
     IoError,
+    /// Simulates a slow disk write by invoking the configured deterministic virtual-clock
+    /// observer with `delay_ms` (never wall-clock sleeping) before committing.
+    SlowIo { delay_ms: u64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,15 +278,45 @@ struct ScheduledStorageFault {
 ///
 /// Uses zero process-global state so concurrent multi-worker DST runs (`--jobs N`) remain
 /// completely isolated. Production builds leave [`StoreOptions::fault_injector`] as `None`.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct StorageFaultInjector {
     queue: std::sync::Mutex<std::collections::VecDeque<ScheduledStorageFault>>,
     triggered: std::sync::atomic::AtomicU64,
+    total_slow_io_ms: std::sync::atomic::AtomicU64,
+    slow_io_observer: std::sync::Mutex<Option<SlowIoObserver>>,
+}
+
+impl std::fmt::Debug for StorageFaultInjector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StorageFaultInjector")
+            .field("pending", &self.queue.lock().unwrap().len())
+            .field(
+                "triggered",
+                &self.triggered.load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .field(
+                "total_slow_io_ms",
+                &self
+                    .total_slow_io_ms
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .field(
+                "has_slow_io_observer",
+                &self.slow_io_observer.lock().unwrap().is_some(),
+            )
+            .finish()
+    }
 }
 
 impl StorageFaultInjector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures a deterministic virtual-clock observer invoked when [`StorageFaultKind::SlowIo`]
+    /// fires. Never performs wall-clock sleeping.
+    pub fn set_slow_io_observer(&self, observer: Option<SlowIoObserver>) {
+        *self.slow_io_observer.lock().unwrap() = observer;
     }
 
     /// Schedule `kind` to trigger on the very next write transaction.
@@ -308,6 +343,12 @@ impl StorageFaultInjector {
         self.triggered.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Cumulative virtual slow-I/O delay (in milliseconds) observed by this injector instance.
+    pub fn total_slow_io_delay_ms(&self) -> u64 {
+        self.total_slow_io_ms
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn take_next_fault(&self) -> Option<StorageFaultKind> {
         let mut guard = self.queue.lock().unwrap();
         let front = guard.front_mut()?;
@@ -321,6 +362,16 @@ impl StorageFaultInjector {
     fn fired(&self) {
         self.triggered
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn observe_slow_io(&self, delay_ms: u64) {
+        self.total_slow_io_ms
+            .fetch_add(delay_ms, std::sync::atomic::Ordering::SeqCst);
+        self.fired();
+        let observer = self.slow_io_observer.lock().unwrap().clone();
+        if let Some(cb) = observer {
+            cb(delay_ms);
+        }
     }
 
     fn retry_on_next_write(&self, kind: StorageFaultKind) {
@@ -570,6 +621,9 @@ impl Store {
             return Err(
                 anyhow::Error::new(err).context("SQLITE_BUSY from competing write transaction")
             );
+        }
+        if let Some((injector, StorageFaultKind::SlowIo { delay_ms })) = injected_fault {
+            injector.observe_slow_io(delay_ms);
         }
         let before = self.conn.total_changes();
         let tx = self

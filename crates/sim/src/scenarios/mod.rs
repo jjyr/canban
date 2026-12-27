@@ -17,6 +17,7 @@ pub mod chat_worktree_attribution;
 pub mod client_pages;
 pub mod codex_subagent;
 pub mod env_sync;
+pub mod exhaustive_fsm;
 mod file_editor_ui;
 pub mod github_sync;
 pub mod herdr_lifecycle;
@@ -28,6 +29,7 @@ pub mod multihost_chat_fastpath;
 pub mod multihost_chief_aggregation;
 pub mod multihost_ui_interaction;
 pub mod notifications;
+pub mod perf_benchmark;
 pub mod project_import_export;
 pub mod reclaim;
 pub mod remote_faults;
@@ -51,6 +53,7 @@ mod ui_reconcile_outbox_async;
 pub mod ui_stuck_writing_recovery;
 mod ui_wan_swarm_chaos;
 pub mod ui_wire_to_dom_parity;
+pub mod upgrade_migration;
 pub mod web_flaky_reconnect_and_stream;
 pub mod web_gateway_lifecycle;
 pub mod workbench_annotations;
@@ -126,6 +129,8 @@ pub enum Scenario {
     TokenUsage,
     WorkbenchAnnotations,
     WorkflowGuardrails,
+    ExhaustiveFsm,
+    UpgradeMigration,
     Chaos,
 }
 
@@ -180,6 +185,8 @@ impl Scenario {
         Scenario::WorkbenchAnnotations,
         Scenario::ChatWorktreeAttribution,
         Scenario::WorkflowGuardrails,
+        Scenario::ExhaustiveFsm,
+        Scenario::UpgradeMigration,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -233,6 +240,8 @@ impl Scenario {
             Scenario::WorkbenchAnnotations => "workbench_annotations",
             Scenario::ChatWorktreeAttribution => "chat_worktree_attribution",
             Scenario::WorkflowGuardrails => "workflow_guardrails",
+            Scenario::ExhaustiveFsm => "exhaustive_fsm",
+            Scenario::UpgradeMigration => "upgrade_migration",
             Scenario::Chaos => "chaos",
         }
     }
@@ -322,6 +331,8 @@ impl Scenario {
                 Ok(Scenario::ChatWorktreeAttribution)
             }
             "workflow_guardrails" | "guardrails" => Ok(Scenario::WorkflowGuardrails),
+            "exhaustive_fsm" | "exhaustive" => Ok(Scenario::ExhaustiveFsm),
+            "upgrade_migration" | "upgrade" | "migration" => Ok(Scenario::UpgradeMigration),
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => {
                 let mut expected: Vec<&str> = Self::ALL_NAMED.iter().map(Scenario::name).collect();
@@ -386,6 +397,8 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::WorkbenchAnnotations => workbench_annotations::run(seed),
         Scenario::ChatWorktreeAttribution => chat_worktree_attribution::run(seed),
         Scenario::WorkflowGuardrails => workflow_guardrails::run(seed),
+        Scenario::ExhaustiveFsm => exhaustive_fsm::run(seed),
+        Scenario::UpgradeMigration => upgrade_migration::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }
