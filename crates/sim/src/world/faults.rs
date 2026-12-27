@@ -987,13 +987,14 @@ impl SimWorld {
 
         // A supervisor parked on a half-open Turmoil stream may wait up to one heartbeat interval
         // (~30s virtual time) before observing teardown and redialing; similarly a Herdr observer
-        // waking from reconnect backoff may need up to ~30s virtual time. Ensure sufficient
-        // virtual budget while still failing loudly if convergence stalls.
+        // waking from reconnect backoff or a 45s silent-core heartbeat timeout may need up to
+        // ~60s virtual time. Ensure sufficient virtual budget while still failing loudly if
+        // convergence stalls.
         let needs_herdr_reconnect = !self.all_servers_herdr_observed();
         let budget_ms = if had_reconnect {
             max_virtual_ms.max(120_000)
         } else if needs_herdr_reconnect {
-            max_virtual_ms.max(35_000)
+            max_virtual_ms.max(60_000)
         } else {
             max_virtual_ms.max(1)
         };

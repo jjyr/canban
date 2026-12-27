@@ -38,3 +38,4 @@ chaos 3916877923910640221 50 # Guard offline AcpFaultChaos EOF arms, resolve ope
 chaos 7179105380568650329 50 # harness all_framed_local_caches_converged polled counted app.state (~786 calls) in quiesce; now uncounted revision probe
 chaos 1332175025761523336 60 # Partial-core liveness must allow per-card Queued outbox items blocked behind pre-existing Conflict/Failed head
 chaos 8865501286895678023 60 # ACP warm-turn prompt replay oracle must not false-positive on distinct wf: hot-updated card step prompts
+chaos 1263700291387454193 80 # SimHerdr::restart_core_silent kept pumping heartbeats to stale old-core subscribers, defeating 45s heartbeat timeout

@@ -52,6 +52,10 @@ struct State {
     buffers: BTreeMap<String, TerminalBuffer>,
     activities: BTreeMap<(String, String), Activity>,
     subscribers: Vec<SubEntry>,
+    /// Half-open subscribers from a previous core replaced via `restart_core_silent`.
+    /// Kept alive (no immediate EOF) but excluded from new-core events and heartbeats
+    /// so `AppServer`'s 45s heartbeat timeout naturally detects the silent replacement.
+    stale_subscribers: Vec<SubEntry>,
     sent_inputs: Vec<RecordedSend>,
     killed_terminals: Vec<String>,
     interrupted_terminals: Vec<String>,
@@ -113,6 +117,7 @@ impl SimHerdr {
                 buffers: BTreeMap::new(),
                 activities: BTreeMap::new(),
                 subscribers: Vec::new(),
+                stale_subscribers: Vec::new(),
                 sent_inputs: Vec::new(),
                 killed_terminals: Vec::new(),
                 interrupted_terminals: Vec::new(),
@@ -170,7 +175,8 @@ impl SimHerdr {
         st.offline = offline;
         if offline {
             let subs = std::mem::take(&mut st.subscribers);
-            for sub in subs {
+            let stale = std::mem::take(&mut st.stale_subscribers);
+            for sub in subs.into_iter().chain(stale) {
                 let _ = sub
                     .tx
                     .try_send(Err(anyhow::anyhow!("Herdr Core went offline")));
@@ -196,7 +202,8 @@ impl SimHerdr {
         st.reorder_buffer.clear();
         st.reorder_remaining = 0;
         let subs = std::mem::take(&mut st.subscribers);
-        for sub in subs {
+        let stale = std::mem::take(&mut st.stale_subscribers);
+        for sub in subs.into_iter().chain(stale) {
             let _ = sub.tx.try_send(Err(anyhow::anyhow!(
                 "Herdr Core restarted with new identity"
             )));
@@ -216,6 +223,8 @@ impl SimHerdr {
     pub fn restart_core_silent(&self, new_core_id: impl Into<String>) {
         crate::trace::record_coverage_hit("herdr.restart_core_silent");
         let mut st = self.state.lock().unwrap();
+        let old_subs = std::mem::take(&mut st.subscribers);
+        st.stale_subscribers.extend(old_subs);
         st.core_id = new_core_id.into();
         st.seq = 1;
         st.terminals.clear();
@@ -658,7 +667,8 @@ impl SimHerdr {
     pub fn drop_subscribers(&self) {
         let mut st = self.state.lock().unwrap();
         let subs = std::mem::take(&mut st.subscribers);
-        for sub in subs {
+        let stale = std::mem::take(&mut st.stale_subscribers);
+        for sub in subs.into_iter().chain(stale) {
             let wake = sub.wake;
             drop(sub.tx);
             wake();
