@@ -2058,8 +2058,10 @@ pub fn run(seed: u64) -> Result<u64> {
                 let completed_bot_replies = msgs
                     .iter()
                     .filter(|m| {
-                        m.sender_kind == canban_bots::ChatSenderKind::Bot
-                            && m.status == ChatMessageStatus::Completed
+                        matches!(
+                            m.sender_kind,
+                            canban_bots::ChatSenderKind::Bot | canban_bots::ChatSenderKind::Agent
+                        ) && m.status == ChatMessageStatus::Completed
                     })
                     .count();
                 let any_streaming = msgs

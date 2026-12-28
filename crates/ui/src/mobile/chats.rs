@@ -1570,7 +1570,7 @@ fn thread_view_inner(
                     saved_pending_send_key,
                     now_ms,
                     restore_queue,
-                    assistant_placeholder_sender_id: None,
+                    assistant_placeholder_sender: None,
                     local_messages: Some(messages),
                     on_optimistic_armed: clear_composer.then(|| {
                         Box::new(move || {

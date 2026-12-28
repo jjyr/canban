@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use canban_types::{
     Card, CardContent, CardRead, CardResolution, ChatContentPart, ChatMessage, ChatMessageStatus,
     ChatReadCursor, ChatSenderKind, ChatThread, ChatThreadSummary, Event, GLOBAL_PROJECT_ID,
-    MAIN_BOT_ID, OrchestratorConfig, Snapshot, SyncMark, ThreadOwner, agent_activity_warning,
+    OrchestratorConfig, Snapshot, SyncMark, ThreadOwner, agent_activity_warning,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -235,7 +235,7 @@ fn build_synthetic_chat_thread(op: &Mutation) -> ChatThread {
         id: thread_id,
         owner: ThreadOwner::conversation(conv_id, project_id.clone()),
         scope_id: Some(project_id),
-        bot_id: Some(MAIN_BOT_ID.to_owned()),
+        bot_id: None,
         title,
         acp_agent,
         acp_model,

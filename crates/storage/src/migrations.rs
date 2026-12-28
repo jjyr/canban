@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 39;
+pub const CURRENT: u32 = 40;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -168,6 +168,11 @@ const STEPS: &[Migration] = &[
         version: 39,
         up: chat_thread_selected_worktree_up,
         down: chat_thread_selected_worktree_down,
+    },
+    Migration {
+        version: 40,
+        up: decouple_conversation_main_bot_up,
+        down: decouple_conversation_main_bot_down,
     },
 ];
 
@@ -1569,6 +1574,28 @@ fn chat_thread_selected_worktree_down(tx: &Transaction<'_>) -> Result<()> {
             [],
         )?;
     }
+    Ok(())
+}
+
+fn decouple_conversation_main_bot_up(tx: &Transaction<'_>) -> Result<()> {
+    if table_exists(tx, "chat_threads")? {
+        tx.execute(
+            "UPDATE chat_threads SET bot_id = NULL WHERE owner_kind = 'conversation' AND bot_id = 'main'",
+            [],
+        )?;
+    }
+    if table_exists(tx, "bots")? {
+        tx.execute(
+            "UPDATE bots SET role_instruction = ?1 WHERE id = 'main' AND role_instruction LIKE 'You are Mentat,%'",
+            params![canban_bots::DEFAULT_MAIN_ROLE_INSTRUCTION],
+        )?;
+    }
+    Ok(())
+}
+
+fn decouple_conversation_main_bot_down(_tx: &Transaction<'_>) -> Result<()> {
+    // Non-structural data cleanup (detaching legacy default `main` bot from conversations and
+    // normalizing legacy `"You are Mentat,..."` instruction); safe no-op on downgrade.
     Ok(())
 }
 

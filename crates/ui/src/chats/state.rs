@@ -16,7 +16,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
     AcpSessionState, AppEvent, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
     ChatSenderKind, ChatThread, ChatThreadSummary, GLOBAL_PROJECT_ID, HostConnectionState,
-    MAIN_BOT_ID, MAIN_THREAD_ID, OrchestratorConfig, PendingActionStatus, ResourceRef, Snapshot,
+    MAIN_THREAD_ID, OrchestratorConfig, PendingActionStatus, ResourceRef, Snapshot,
     ThreadOwner,
 };
 use nsh_core::prelude::*;
@@ -1110,7 +1110,7 @@ pub fn create_conversation(ui: Ui, project_id: String) {
             id: thread_id.clone(),
             owner: ThreadOwner::conversation(conv_id, rpc_project_id.clone()),
             scope_id: Some(rpc_project_id),
-            bot_id: Some(MAIN_BOT_ID.to_owned()),
+            bot_id: None,
             title: "New conversation".to_owned(),
             pinned: false,
             last_message_at: now_ms,
@@ -3638,10 +3638,20 @@ fn send_payload_with_recovery(
         None
     };
     let host_id = remote_host_for_thread(ui, &thread_id);
-    let bot_sender_id = ui
-        .snapshot
-        .with_untracked(|s| bot_for_thread(s, &thread_id).map(|b| b.id))
-        .unwrap_or_else(|| MAIN_BOT_ID.to_owned());
+    let assistant_placeholder_sender = ui.snapshot.with_untracked(|s| {
+        if let Some(bot) = bot_for_thread(s, &thread_id) {
+            (ChatSenderKind::Bot, bot.id)
+        } else if s
+            .chat_threads
+            .iter()
+            .find(|t| t.id == thread_id)
+            .is_some_and(|t| t.owner.is_conversation())
+        {
+            (ChatSenderKind::Agent, "agent".to_owned())
+        } else {
+            (ChatSenderKind::Agent, "task_agent".to_owned())
+        }
+    });
     let tid_clear = thread_id.clone();
     let tid_err = thread_id.clone();
     turn_engine::dispatch_turn_rpc(
@@ -3656,7 +3666,7 @@ fn send_payload_with_recovery(
             saved_pending_send_key,
             now_ms,
             restore_queue,
-            assistant_placeholder_sender_id: Some(bot_sender_id),
+            assistant_placeholder_sender: Some(assistant_placeholder_sender),
             local_messages: None,
             on_optimistic_armed: clear_composer.then(|| {
                 Box::new(move || clear_thread_composer(ui, &tid_clear)) as Box<dyn FnOnce()>

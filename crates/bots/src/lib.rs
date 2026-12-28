@@ -43,6 +43,21 @@ pub const DEFAULT_PROJECT_TOOLSETS: &[&str] = &[
     "permission",
 ];
 
+/// Default toolsets enabled for bot-less project and general conversations.
+/// Omits `"schedule"` (bot-owned schedules require a Bot actor) while retaining `"cross_host"`
+/// so conversations can query and coordinate across paired hosts.
+pub const DEFAULT_CONVERSATION_TOOLSETS: &[&str] = &[
+    "core",
+    "workflow",
+    "kanban",
+    "git",
+    "cross_host",
+    "permission",
+];
+
+/// Canonical default system instruction for the built-in global Main bot.
+pub const DEFAULT_MAIN_ROLE_INSTRUCTION: &str = "You are Bot, the user's global engineering assistant across all Canban projects and connected hosts. Synthesize status, manage work across projects, surface decisions cleanly, and respect approval gates. Refer to tracked work items as tasks when communicating with the user.";
+
 fn default_true() -> bool {
     true
 }
@@ -457,8 +472,11 @@ impl Bot {
             mode: None,
             reasoning_effort: None,
             orchestrator: None,
-            role_instruction: "You are Bot, the user's global engineering assistant across all Canban projects and connected hosts. Synthesize status, manage work across projects, surface decisions cleanly, and respect approval gates. Refer to tracked work items as tasks when communicating with the user.".to_owned(),
-            enabled_toolsets: DEFAULT_MAIN_TOOLSETS.iter().map(|s| (*s).to_owned()).collect(),
+            role_instruction: DEFAULT_MAIN_ROLE_INSTRUCTION.to_owned(),
+            enabled_toolsets: DEFAULT_MAIN_TOOLSETS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
             permission_policy: PermissionPolicy::auto(),
             external_bindings: BTreeMap::new(),
             enabled: true,

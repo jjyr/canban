@@ -1188,21 +1188,22 @@ pub fn run(seed: u64) -> Result<u64> {
                 .any(|m| m.id == raw_card_aid && m.status == ChatMessageStatus::Completed))
         })?;
 
-        // Verify (a): Project Bot's ACP agent (`agy`) and `BotMemory` were picked up
-        // on the Card sub-conversation even though `bot_id` was omitted in `chat.send`.
+        // Verify (a): Card sub-conversation launches on the `agy` runtime in its isolated worktree
+        // without leaking `MAIN_BOT_ID`'s global `BotMemory` onto bot-less conversations or cards.
         {
             // [B-ORACLE] inspect ACP fake launch config on remote-a
             let acp_state = acp.state().lock().unwrap();
             let matched_launch = acp_state.launched_configs.iter().any(|cfg| {
                 cfg.backend == canban_acp::AcpBackendKind::Agy
-                    && cfg
+                    && cfg.cwd.to_string_lossy().contains("/worktrees/")
+                    && !cfg
                         .system_prompt_append
                         .as_deref()
                         .is_some_and(|s| s.contains(&mem_note))
             });
             ensure!(
                 matched_launch,
-                "expected Card sub-conversation to inherit Project Bot engine `agy` and BotMemory `{mem_note}`, launched: {:?}",
+                "expected Card sub-conversation to launch on `agy` in its worktree without leaking MAIN_BOT_ID BotMemory `{mem_note}`, launched: {:?}",
                 acp_state.launched_configs
             );
         }

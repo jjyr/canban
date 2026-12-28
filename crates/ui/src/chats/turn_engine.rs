@@ -50,7 +50,7 @@ use canban_types::{
     AcpSessionState, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
     ChatSenderKind, SessionTokenUsage, Snapshot,
 };
-use nsh_core::prelude::Signal;
+use nsh_core::prelude::{Signal, effect};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -1608,8 +1608,8 @@ pub(crate) struct TurnDispatchRequest {
     pub saved_pending_send_key: Option<(String, String)>,
     pub now_ms: u64,
     pub restore_queue: Vec<QueuedChatMessage>,
-    /// When `Some(bot_sender_id)`, pushes an optimistic streaming assistant placeholder on ACK.
-    pub assistant_placeholder_sender_id: Option<String>,
+    /// When `Some((sender_kind, sender_id))`, pushes an optimistic streaming assistant placeholder on ACK.
+    pub assistant_placeholder_sender: Option<(ChatSenderKind, String)>,
     /// Optional view-local message mirror kept in lockstep alongside `ui.chats.threads[tid]`.
     /// When `None`, broadcasts `thread_messages_sync` and updates the thread cache LRU.
     pub local_messages: Option<Signal<Vec<ChatMessage>>>,
@@ -1622,7 +1622,7 @@ struct TurnSettlementContext {
     thread_id: String,
     opt_id: String,
     request_key: String,
-    assistant_placeholder_sender_id: Option<String>,
+    assistant_placeholder_sender: Option<(ChatSenderKind, String)>,
     local_messages: Option<Signal<Vec<ChatMessage>>>,
 }
 
@@ -1647,7 +1647,7 @@ pub(crate) fn dispatch_turn_rpc(ui: Ui, req: TurnDispatchRequest) {
         saved_pending_send_key,
         now_ms,
         restore_queue,
-        assistant_placeholder_sender_id,
+        assistant_placeholder_sender,
         local_messages,
         on_optimistic_armed,
         on_needs_fallback_reload,
@@ -1770,7 +1770,7 @@ pub(crate) fn dispatch_turn_rpc(ui: Ui, req: TurnDispatchRequest) {
         thread_id,
         opt_id,
         request_key,
-        assistant_placeholder_sender_id,
+        assistant_placeholder_sender,
         local_messages,
     };
     dispatch_complete_concurrent(ui, mode.rpc_method(), params, move |res| match res {
@@ -1880,7 +1880,7 @@ fn settle_send_rpc_ok(ui: Ui, ctx: &TurnSettlementContext, val: &Value) -> bool 
     }
 
     if ui.chats.epoch.try_get().is_some() {
-        let should_push_assistant_placeholder = ctx.assistant_placeholder_sender_id.is_some()
+        let should_push_assistant_placeholder = ctx.assistant_placeholder_sender.is_some()
             && assistant_message_id.is_some()
             && ui
                 .chats
@@ -1916,7 +1916,8 @@ fn settle_send_rpc_ok(ui: Ui, ctx: &TurnSettlementContext, val: &Value) -> bool 
             }
             if should_push_assistant_placeholder
                 && let Some(ref aid) = assistant_message_id
-                && let Some(bot_sender_id) = ctx.assistant_placeholder_sender_id.as_deref()
+                && let Some((placeholder_kind, placeholder_sender_id)) =
+                    ctx.assistant_placeholder_sender.as_ref()
                 && !entry.messages.iter().any(|m| m.id == *aid)
             {
                 let now_reply = ui.now_ms();
@@ -1925,8 +1926,8 @@ fn settle_send_rpc_ok(ui: Ui, ctx: &TurnSettlementContext, val: &Value) -> bool 
                     thread_id: tid.to_owned(),
                     sequence: u64::MAX,
                     client_request_key: None,
-                    sender_kind: ChatSenderKind::Bot,
-                    sender_id: bot_sender_id.to_owned(),
+                    sender_kind: *placeholder_kind,
+                    sender_id: placeholder_sender_id.clone(),
                     profile_id: None,
                     external_sender: None,
                     parts: Vec::new(),

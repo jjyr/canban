@@ -330,7 +330,13 @@ pub(crate) fn resolve_message_sender_label(
                 "Bot".to_owned()
             }
         }
-        ChatSenderKind::Agent => "Task Agent".to_owned(),
+        ChatSenderKind::Agent => {
+            if msg.sender_id == "agent" {
+                "Agent".to_owned()
+            } else {
+                "Task Agent".to_owned()
+            }
+        }
         ChatSenderKind::System => "System".to_owned(),
         ChatSenderKind::External => msg
             .external_sender

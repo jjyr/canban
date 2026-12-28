@@ -1785,46 +1785,14 @@ pub fn execute_bot_chaos_op(
                     world.hit("chaos.bots.git_observe_dedup");
                 }
                 _ => {
-                    // Global Bot (Mentat / main) must skip automatic pre/post-turn Git observation.
+                    // Global Bot (main) must skip automatic pre/post-turn Git observation.
                     let main_busy = tsnap.pending_actions.iter().any(|a| {
                         a.thread_id == MAIN_THREAD_ID && a.status == PendingActionStatus::Open
                     });
-                    let global_thread_id = if !main_busy {
-                        MAIN_THREAD_ID.to_owned()
-                    } else if let Some(conv) = tsnap.chat_threads.iter().find(|t| {
-                        t.owner.is_conversation()
-                            && !t.archived
-                            && t.id != MAIN_THREAD_ID
-                            && (t.scope_id.is_none()
-                                || t.scope_id.as_deref() == Some(GLOBAL_PROJECT_ID))
-                            && !tsnap.pending_actions.iter().any(|a| {
-                                a.thread_id == t.id && a.status == PendingActionStatus::Open
-                            })
-                    }) {
-                        conv.id.clone()
-                    } else {
-                        let Ok(created) = client_rpc_for_host(
-                            world,
-                            &target_host,
-                            "chat.thread.create",
-                            json!({
-                                "scope_id": GLOBAL_PROJECT_ID,
-                                "title": format!("Chaos Global Git Skip Conv {tag}"),
-                            }),
-                        ) else {
-                            return Ok(());
-                        };
-                        if created["offline_queued"] == true {
-                            return Ok(());
-                        }
-                        let Some(tid) = created["thread"]["id"]
-                            .as_str()
-                            .map(|s| canban_types::unqualified_entity_id(s).to_owned())
-                        else {
-                            return Ok(());
-                        };
-                        tid
-                    };
+                    if main_busy {
+                        return Ok(());
+                    }
+                    let global_thread_id = MAIN_THREAD_ID.to_owned();
                     if client_rpc_for_host(
                         world,
                         &target_host,

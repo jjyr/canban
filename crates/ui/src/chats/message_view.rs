@@ -1368,7 +1368,11 @@ fn render_message(
                         None
                     }
                 }
-                ChatSenderKind::Agent if thread_bot_id.is_none() && !grouped => Some(sender_label),
+                ChatSenderKind::Agent
+                    if thread_bot_id.is_none() && !grouped && msg.sender_id != "agent" =>
+                {
+                    Some(sender_label)
+                }
                 _ => None,
             }
         };

@@ -312,7 +312,7 @@ impl AppServer {
                 id: thread_id,
                 owner: ThreadOwner::conversation(conv_id, project_id.clone()),
                 scope_id: Some(project_id),
-                bot_id: Some(canban_bots::MAIN_BOT_ID.to_owned()),
+                bot_id: None,
                 title,
                 acp_agent,
                 acp_model,

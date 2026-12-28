@@ -18,7 +18,7 @@ use crate::chats::{
 };
 use crate::presenter::*;
 use canban_types::{
-    AcpSessionState, ChatThread, ChatThreadSummary, GLOBAL_PROJECT_ID, MAIN_BOT_ID, ThreadOwner,
+    AcpSessionState, ChatThread, ChatThreadSummary, GLOBAL_PROJECT_ID, ThreadOwner,
 };
 use canban_ui_kit::{pull_refresh_scroll, tokens::*, *};
 use nsh_core::{Haptic, prelude::*};
@@ -468,7 +468,7 @@ fn create_and_open_conversation(ui: Ui, state: MobileState, project_id: String) 
         id: thread_id.clone(),
         owner: ThreadOwner::conversation(conv_id, rpc_project_id.clone()),
         scope_id: Some(rpc_project_id.clone()),
-        bot_id: Some(MAIN_BOT_ID.to_owned()),
+        bot_id: None,
         title: "New conversation".to_owned(),
         acp_agent: None,
         acp_model: None,

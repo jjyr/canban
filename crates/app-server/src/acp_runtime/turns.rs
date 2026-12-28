@@ -1549,7 +1549,11 @@ impl AppServer {
             Some(bot) => (ChatSenderKind::Bot, bot.id.clone(), None),
             None => (
                 ChatSenderKind::Agent,
-                "task_agent".to_owned(),
+                if thread.owner.is_conversation() {
+                    "agent".to_owned()
+                } else {
+                    "task_agent".to_owned()
+                },
                 Some(profile.id.clone()),
             ),
         };

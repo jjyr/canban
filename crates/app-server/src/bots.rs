@@ -144,6 +144,10 @@ pub(crate) fn ensure_main_bot_in_tx(
                 existing.name = "Bot".to_owned();
                 changed = true;
             }
+            if existing.role_instruction.starts_with("You are Mentat,") {
+                existing.role_instruction = canban_bots::DEFAULT_MAIN_ROLE_INSTRUCTION.to_owned();
+                changed = true;
+            }
             if changed {
                 existing.updated_at = now_ms;
                 db.save_bot(&existing)?;

@@ -549,7 +549,14 @@ pub(super) fn render_mobile_message(
                 ("Bot".to_owned(), TEXT)
             }
         }
-        ChatSenderKind::Agent => ("Task Agent".to_owned(), TEXT),
+        ChatSenderKind::Agent => {
+            let label = if msg.sender_id == "agent" {
+                "Agent".to_owned()
+            } else {
+                "Task Agent".to_owned()
+            };
+            (label, TEXT)
+        }
         ChatSenderKind::System => ("System".to_owned(), MUTED),
         ChatSenderKind::External => {
             let label = msg
@@ -711,7 +718,9 @@ pub(super) fn render_mobile_message(
                     None
                 }
             }
-            ChatSenderKind::Agent if env.bot_id.is_none() => Some(sender_name),
+            ChatSenderKind::Agent if env.bot_id.is_none() && msg.sender_id != "agent" => {
+                Some(sender_name)
+            }
             _ => None,
         };
         if source_tag.is_some() || status_pill_opt.is_some() {

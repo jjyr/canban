@@ -184,6 +184,26 @@ pub fn run(seed: u64) -> Result<u64> {
         .expect_err("disabling built-in main must be rejected");
         remote_call(world, "bot.delete", json!({ "bot_id": custom_bot_id }))?;
 
+        // Configure MAIN_BOT_ID with sentinel instruction/memory and `strict` policy to prove
+        // bot-less conversations do NOT inherit MAIN_BOT_ID's identity, memory, or strict policy.
+        remote_call(
+            world,
+            "bot.update",
+            json!({
+                "bot_id": MAIN_BOT_ID,
+                "role_instruction": "SENTINEL_MAIN_BOT_ROLE_DO_NOT_LEAK",
+                "permission_mode": "strict",
+            }),
+        )?;
+        remote_call(
+            world,
+            "bot.memory.update",
+            json!({
+                "bot_id": MAIN_BOT_ID,
+                "content": "SENTINEL_MAIN_BOT_MEMORY_DO_NOT_LEAK",
+            }),
+        )?;
+
         let conv = remote_call(
             world,
             "chat.thread.create",
@@ -198,9 +218,9 @@ pub fn run(seed: u64) -> Result<u64> {
             .to_owned();
         let raw_conv_thread = unqualified_entity_id(&conv_thread).to_owned();
         ensure!(
-            conv["thread"]["bot_id"].as_str().map(unqualified_entity_id) == Some(MAIN_BOT_ID)
+            conv["thread"]["bot_id"].is_null()
                 && conv["thread"]["scope_id"].as_str() == Some(GLOBAL_PROJECT_ID),
-            "General conversation must bind to MAIN_BOT_ID and __global__, got: {conv}"
+            "General conversation must NOT bind to MAIN_BOT_ID (bot_id=null) and must keep scope __global__, got: {conv}"
         );
 
         // 2. Direct ACP chat turn on the cardless General Conversation.
@@ -248,10 +268,192 @@ pub fn run(seed: u64) -> Result<u64> {
         let net_msgs: Vec<ChatMessage> = serde_json::from_value(net_list["messages"].clone())?;
         ensure!(
             net_msgs.iter().any(|m| {
-                unqualified_entity_id(&m.id) == raw_aid && m.status == ChatMessageStatus::Completed
+                unqualified_entity_id(&m.id) == raw_aid
+                    && m.status == ChatMessageStatus::Completed
+                    && m.sender_id == "agent"
             }),
-            "client must observe completed cardless assistant message over network"
+            "client must observe completed cardless assistant message with sender_id='agent' over network"
         );
+
+        // Verify conversation ACP session did NOT leak MAIN_BOT_ID identity/memory,
+        // exposes `cross_host` without `schedule`, and evaluates Dispatch under `Balanced`
+        // (not MAIN_BOT_ID's `Strict` policy).
+        let (conv_prompt_blob, conv_mcp_token) = {
+            let state = acp.state().lock().unwrap();
+            let sess = state
+                .sessions
+                .values()
+                .find(|s| {
+                    s.prompt_history
+                        .iter()
+                        .any(|p| p.contains("Check system status without any board"))
+                })
+                .context("conversation ACP session not found")?;
+            let blob = format!(
+                "{}\n{}",
+                serde_json::to_string(&sess.meta).unwrap_or_default(),
+                sess.prompt_history.join("\n")
+            );
+            let token = sess
+                .mcp_servers
+                .iter()
+                .flat_map(|srv| srv.env.iter())
+                .find(|env| env.name == "CANBAN_MCP_TOKEN")
+                .map(|env| env.value.clone())
+                .context("CANBAN_MCP_TOKEN missing in conversation ACP session")?;
+            (blob, token)
+        };
+        ensure!(
+            !conv_prompt_blob.contains("SENTINEL_MAIN_BOT_ROLE_DO_NOT_LEAK")
+                && !conv_prompt_blob.contains("SENTINEL_MAIN_BOT_MEMORY_DO_NOT_LEAK"),
+            "bot-less conversation must NOT inject MAIN_BOT_ID role_instruction or memory, got:\n{conv_prompt_blob}"
+        );
+        {
+            let srv = world.server(REMOTE_HOST).unwrap();
+            let claims = srv
+                .mcp_registry()
+                .verify(&conv_mcp_token)
+                .map_err(|e| anyhow::anyhow!("conv MCP token verification failed: {e:?}"))?;
+            ensure!(
+                claims.bot_id.is_none(),
+                "bot-less conversation MCP token must have bot_id=None, got: {:?}",
+                claims.bot_id
+            );
+            let list_resp = srv
+                .mcp_call_in_process(
+                    &conv_mcp_token,
+                    canban_mcp::JsonRpcRequest {
+                        jsonrpc: "2.0".to_owned(),
+                        id: Some(canban_mcp::JsonRpcId::Number(901)),
+                        method: "tools/list".to_owned(),
+                        params: json!({}),
+                    },
+                )
+                .context("tools/list response missing")?;
+            let tool_names: Vec<&str> = list_resp
+                .result
+                .as_ref()
+                .and_then(|r| r.get("tools"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| t.get("name").and_then(Value::as_str))
+                        .collect()
+                })
+                .unwrap_or_default();
+            ensure!(
+                tool_names.contains(&"canban_list_hosts")
+                    && tool_names.contains(&"canban_create_task")
+                    && !tool_names.contains(&"canban_bot_schedule_create"),
+                "conversation MCP tools/list must include cross_host+kanban and exclude bot schedule tools, got: {tool_names:?}"
+            );
+            // Dispatch tool (`canban_post_message`) must auto-approve under TrustedOwner Balanced
+            // fallback even though MAIN_BOT_ID is configured as Strict.
+            let post_resp = srv
+                .mcp_call_in_process(
+                    &conv_mcp_token,
+                    canban_mcp::JsonRpcRequest {
+                        jsonrpc: "2.0".to_owned(),
+                        id: Some(canban_mcp::JsonRpcId::Number(902)),
+                        method: "tools/call".to_owned(),
+                        params: json!({
+                            "name": "canban_post_message",
+                            "arguments": {
+                                "thread_id": raw_conv_thread,
+                                "text": "Balanced dispatch check from bot-less conversation",
+                            },
+                        }),
+                    },
+                )
+                .context("canban_post_message response missing")?;
+            let post_text = post_resp
+                .result
+                .as_ref()
+                .and_then(|r| r.get("content"))
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let post_val: Value =
+                serde_json::from_str(post_text).unwrap_or_else(|_| json!({ "raw": post_text }));
+            ensure!(
+                post_val.get("status").and_then(Value::as_str) != Some("pending_approval")
+                    && post_resp.error.is_none(),
+                "bot-less TrustedOwner conversation must auto-approve Dispatch under Balanced even when MAIN_BOT_ID is Strict, got: {post_resp:?}"
+            );
+        }
+        // Restore MAIN_BOT_ID to Auto for subsequent cardless workflow steps.
+        remote_call(
+            world,
+            "bot.update",
+            json!({
+                "bot_id": MAIN_BOT_ID,
+                "permission_mode": "auto",
+            }),
+        )?;
+
+        // Verify SQLite v39 -> v40 migration detaches `bot_id='main'` from legacy conversations
+        // and migrates legacy `"You are Mentat,..."` instruction without clobbering custom ones.
+        {
+            let mig_dir = tempfile::tempdir()?;
+            drop(canban_storage::Store::open(mig_dir.path())?);
+            canban_storage::migrations::migrate(mig_dir.path(), 39)?;
+            let conn = rusqlite::Connection::open(mig_dir.path().join("canban.sqlite"))?;
+            conn.execute(
+                "INSERT OR REPLACE INTO bots (id, slug, name, scope, scope_id, profile_id, acp_agent, model, mode, role_instruction, enabled_toolsets_json, permission_policy_json, briefing_schedule_json, external_bindings_json, enabled, builtin, created_at, updated_at)
+                 VALUES ('main', 'main', 'Bot', 'global', NULL, 'agy', 'agy', NULL, NULL, 'You are Mentat, the user''s global engineering assistant.', '[]', '{}', NULL, '{}', 1, 1, 1, 1)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO bots (id, slug, name, scope, scope_id, profile_id, acp_agent, model, mode, role_instruction, enabled_toolsets_json, permission_policy_json, briefing_schedule_json, external_bindings_json, enabled, builtin, created_at, updated_at)
+                 VALUES ('custom-1', 'custom-1', 'Custom', 'global', NULL, 'agy', 'agy', NULL, NULL, 'Custom instruction stays', '[]', '{}', NULL, '{}', 1, 0, 1, 1)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO chat_threads (id, owner_kind, owner_id, scope_id, bot_id, title, pinned, last_message_at, last_sequence, archived, created_at)
+                 VALUES ('thread:conv-legacy', 'conversation', 'conv-legacy', '__global__', 'main', 'Legacy Conv', 0, 1, 0, 0, 1)",
+                [],
+            )?;
+            conn.execute(
+                "INSERT OR REPLACE INTO chat_threads (id, owner_kind, owner_id, scope_id, bot_id, title, pinned, last_message_at, last_sequence, archived, created_at)
+                 VALUES ('thread:bot:main', 'bot', 'main', NULL, 'main', 'Bot', 1, 1, 0, 0, 1)",
+                [],
+            )?;
+            drop(conn);
+            canban_storage::migrations::migrate(
+                mig_dir.path(),
+                canban_storage::migrations::CURRENT,
+            )?;
+            let conn = rusqlite::Connection::open(mig_dir.path().join("canban.sqlite"))?;
+            let conv_bot: Option<String> = conn.query_row(
+                "SELECT bot_id FROM chat_threads WHERE id = 'thread:conv-legacy'",
+                [],
+                |r| r.get(0),
+            )?;
+            let main_thread_bot: Option<String> = conn.query_row(
+                "SELECT bot_id FROM chat_threads WHERE id = 'thread:bot:main'",
+                [],
+                |r| r.get(0),
+            )?;
+            let main_role: String = conn.query_row(
+                "SELECT role_instruction FROM bots WHERE id = 'main'",
+                [],
+                |r| r.get(0),
+            )?;
+            let custom_role: String = conn.query_row(
+                "SELECT role_instruction FROM bots WHERE id = 'custom-1'",
+                [],
+                |r| r.get(0),
+            )?;
+            ensure!(
+                conv_bot.is_none()
+                    && main_thread_bot.as_deref() == Some("main")
+                    && main_role == canban_bots::DEFAULT_MAIN_ROLE_INSTRUCTION
+                    && custom_role == "Custom instruction stays",
+                "v40 migration mismatch: conv_bot={conv_bot:?} main_thread_bot={main_thread_bot:?} main_role={main_role:?} custom_role={custom_role:?}"
+            );
+        }
         world.hit("bot_decoupling.cardless_chat_and_memory");
 
         // 3. Apply the cardless global workflow (`__global`) with `bot.post` + `bot.ask`

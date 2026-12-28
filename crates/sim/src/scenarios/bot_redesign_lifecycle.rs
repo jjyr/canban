@@ -552,6 +552,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
+                "bot_id": model_bot_id,
                 "client_request_key": format!("ms-t1-{seed}"),
                 "text": "Turn 1 establish warm session",
             }),
@@ -580,6 +581,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
+                "bot_id": model_bot_id,
                 "client_request_key": format!("ms-t2-{seed}"),
                 "text": "Turn 2 live model+mode switch",
             }),
@@ -624,6 +626,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
+                "bot_id": model_bot_id,
                 "client_request_key": format!("ms-t3-{seed}"),
                 "text": "Turn 3 cleared model forces rotation",
             }),
@@ -658,6 +661,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
+                "bot_id": model_bot_id,
                 "client_request_key": format!("ms-t4-{seed}"),
                 "text": "Turn 4 set_model -32601 fallback",
             }),
@@ -691,6 +695,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
+                "bot_id": model_bot_id,
                 "client_request_key": format!("ms-t5-{seed}"),
                 "text": "Turn 5 set_mode -32601 fallback",
             }),
@@ -761,6 +766,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
+                "bot_id": model_bot_id,
                 "client_request_key": format!("ms-t6-deferred-{seed}"),
                 "text": "Turn 6 active turn during config edit",
             }),
@@ -810,6 +816,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.send",
             json!({
                 "thread_id": model_thread_id,
+                "bot_id": model_bot_id,
                 "client_request_key": format!("ms-t7-post-deferred-{seed}"),
                 "text": "Turn 7 post-deferred rotation",
             }),
@@ -1312,6 +1319,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.send",
             json!({
                 "thread_id": proj_thread_id,
+                "bot_id": proj_bot_id,
                 "client_request_key": "wt-mcp-turn-1",
                 "text": "Create a worktree and report status",
             }),
@@ -1879,6 +1887,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.send",
             json!({
                 "thread_id": cmd_bot_a_thread,
+                "bot_id": cmd_bot_a_id,
                 "client_request_key": format!("cmd-bot-a-t1-{seed}"),
                 "text": "Discover ACP commands",
                 "trigger_turn": true,
@@ -1969,6 +1978,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.send",
             json!({
                 "thread_id": cmd_bot_a_thread,
+                "bot_id": cmd_bot_a_id,
                 "client_request_key": format!("cmd-bot-a-pi-{seed}"),
                 "text": "Run on pi runtime",
                 "trigger_turn": true,
@@ -2033,6 +2043,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "chat.send",
             json!({
                 "thread_id": codex_thread_id,
+                "bot_id": MAIN_BOT_ID,
                 "client_request_key": format!("codex-compact-{seed}"),
                 "text": "/compact",
                 "trigger_turn": true,

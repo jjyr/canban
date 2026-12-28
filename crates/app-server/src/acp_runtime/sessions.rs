@@ -1515,10 +1515,12 @@ impl AppServer {
         let enabled_toolsets = bot_opt
             .map(|b| b.enabled_toolsets.clone())
             .unwrap_or_else(|| {
-                canban_bots::DEFAULT_PROJECT_TOOLSETS
-                    .iter()
-                    .map(|s| (*s).to_owned())
-                    .collect()
+                let defaults = if thread.owner.is_conversation() {
+                    canban_bots::DEFAULT_CONVERSATION_TOOLSETS
+                } else {
+                    canban_bots::DEFAULT_PROJECT_TOOLSETS
+                };
+                defaults.iter().map(|s| (*s).to_owned()).collect()
             });
         let actor_kind = match &thread.owner {
             canban_bots::ThreadOwner::Bot { .. } => McpActorKind::Bot,
