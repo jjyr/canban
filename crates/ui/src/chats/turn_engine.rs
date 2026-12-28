@@ -896,6 +896,137 @@ pub(crate) struct ThreadFetchSkipInput<'a> {
     pub must_reload: bool,
 }
 
+/// Shared pending-turn fetch-skip invariant used by both Mobile [`evaluate_thread_fetch_skip`]
+/// and Desktop [`compute_snapshot_catchup_seq`].
+///
+/// Only allows skipping a snapshot-driven fetch while `pending` is armed when:
+/// - `local_highwater <= pending.baseline_sequence && acp_active` allows at most
+///   `baseline_sequence + 1` (the single expected in-flight user message echo); once
+///   `local_highwater > baseline_sequence` (user message confirmed) or `!acp_active`, any
+///   `summary_last_sequence > local_highwater` is a missed reply/update and must NOT be skipped.
+/// - For confirmed native steers, never skip once ACP is no longer active.
+pub(crate) fn pending_turn_skips_fetch_for_seq(
+    pending: &PendingTurnState,
+    local_highwater: u64,
+    summary_last_sequence: u64,
+    acp_active: bool,
+) -> bool {
+    let allowed_seq = if local_highwater <= pending.baseline_sequence && acp_active {
+        pending.baseline_sequence.saturating_add(1)
+    } else {
+        local_highwater
+    };
+    (!pending.is_native_steer || acp_active) && summary_last_sequence <= allowed_seq
+}
+
+/// Computes whether a snapshot update requires an incremental `chat.messages.list` catchup
+/// for Desktop main and split-pane views, sharing [`pending_turn_skips_fetch_for_seq`] with
+/// Mobile's [`evaluate_thread_fetch_skip`].
+pub(crate) fn compute_snapshot_catchup_seq(
+    snapshot: &Snapshot,
+    thread_id: &str,
+    host: &str,
+    pending: Option<&PendingTurnState>,
+    local_initialized: bool,
+    local_highwater: u64,
+) -> Option<u64> {
+    if !local_initialized || snapshot.is_host_offline(host) {
+        return None;
+    }
+    let summary_last_sequence = snapshot
+        .chat_threads
+        .iter()
+        .find(|t| t.id == thread_id)
+        .map(|t| t.last_sequence)?;
+    if summary_last_sequence <= local_highwater {
+        return None;
+    }
+    if let Some(pending) = pending {
+        let acp_active = thread_active_acp_state(snapshot, thread_id).is_some();
+        if pending_turn_skips_fetch_for_seq(
+            pending,
+            local_highwater,
+            summary_last_sequence,
+            acp_active,
+        ) {
+            return None;
+        }
+    }
+    Some(summary_last_sequence)
+}
+
+/// Mounts the cross-platform reactive effect that reconciles confirmed native-steer
+/// `pending_turns` (`is_native_steer && assistant_message_id.is_none()`) once `snapshot`
+/// reports the thread's ACP session settled non-active (`Idle` / `Failed` / `Closed`) and
+/// no `Streaming` message remains. Prevents a zero-output native steer on an active or
+/// background thread from stranding a stuck spinner or blocking FIFO queue auto-drain,
+/// while never pruning an in-flight RPC (`is_native_steer == false`) or a mid-fallback
+/// `Interrupted` gap (unless explicitly cancelled).
+///
+/// Mount once at the top-level shell lifecycle (Desktop `chats::init` and Mobile `mobile::screen`).
+pub(crate) fn mount_native_steer_reconcile_effect(ui: Ui) {
+    effect(move || {
+        let has_native_steer_pending = ui.chats.pending_turns.with(|m| {
+            m.values()
+                .any(|p| p.is_native_steer && p.assistant_message_id.is_none())
+        });
+        if !has_native_steer_pending {
+            return;
+        }
+        let to_clear: Vec<String> = ui.chats.pending_turns.with_untracked(|pending_map| {
+            ui.snapshot.with(|snap| {
+                ui.chats.threads.with(|threads| {
+                    pending_map
+                        .iter()
+                        .filter_map(|(tid, pending)| {
+                            if !pending.is_native_steer || pending.assistant_message_id.is_some() {
+                                return None;
+                            }
+                            if thread_active_acp_state(snap, tid).is_some() {
+                                return None;
+                            }
+                            let summary_state = snap
+                                .chat_threads
+                                .iter()
+                                .find(|t| t.id == *tid)
+                                .and_then(|t| t.active_acp_state);
+                            // Keep armed across the brief `Interrupted` window during native-steer
+                            // rejection fallback (`cancel_acp_turn_and_reserve_steer -> prepare_acp_turn`)
+                            // unless the user explicitly cancelled this thread.
+                            if summary_state == Some(AcpSessionState::Interrupted)
+                                && !ui.chats.cancelled_threads.with(|s| s.contains(tid))
+                            {
+                                return None;
+                            }
+                            let entry = threads.get(tid)?;
+                            let has_streaming = entry
+                                .messages
+                                .iter()
+                                .any(|m| m.status == ChatMessageStatus::Streaming);
+                            if has_streaming {
+                                return None;
+                            }
+                            let confirmed_user_msg = entry.messages.iter().any(|m| {
+                                !is_placeholder_message(m)
+                                    && m.client_request_key.as_deref()
+                                        == Some(pending.request_key.as_str())
+                            });
+                            confirmed_user_msg.then(|| tid.clone())
+                        })
+                        .collect()
+                })
+            })
+        });
+        if !to_clear.is_empty() {
+            ui.chats.pending_turns.update(|m| {
+                for tid in &to_clear {
+                    m.remove(tid);
+                }
+            });
+        }
+    });
+}
+
 pub(crate) fn evaluate_thread_fetch_skip(
     ui: Ui,
     input: ThreadFetchSkipInput<'_>,
@@ -910,12 +1041,12 @@ pub(crate) fn evaluate_thread_fetch_skip(
         && input.hydrated
         && ui.chats.pending_turns.with_untracked(|map| {
             map.get(input.thread_id).is_some_and(|pending| {
-                (!pending.is_native_steer || acp_active)
-                    && input
-                        .local_highwater
-                        .max(pending.baseline_sequence)
-                        .saturating_add(1)
-                        >= input.summary_last_sequence
+                pending_turn_skips_fetch_for_seq(
+                    pending,
+                    input.local_highwater,
+                    input.summary_last_sequence,
+                    acp_active,
+                )
             })
         });
     if caught_up_during_turn {
@@ -1081,9 +1212,24 @@ pub(crate) fn reconcile_fetched_messages(
         .chats
         .pending_turns
         .with_untracked(|m| m.get(&tid).cloned());
-    let acp_active = ui
-        .snapshot
-        .with_untracked(|snap| thread_active_acp_state(snap, &tid).is_some());
+    let (acp_active, summary_state) = ui.snapshot.with_untracked(|snap| {
+        (
+            thread_active_acp_state(snap, &tid).is_some(),
+            snap.chat_threads
+                .iter()
+                .find(|t| t.id == tid)
+                .and_then(|t| t.active_acp_state),
+        )
+    });
+    let native_steer_interrupted_fallback = pending_turn.as_ref().is_some_and(|p| {
+        p.is_native_steer
+            && p.assistant_message_id.is_none()
+            && summary_state == Some(AcpSessionState::Interrupted)
+            && !ui
+                .chats
+                .cancelled_threads
+                .with_untracked(|s| s.contains(&tid))
+    });
 
     if let Some(usage_opt) = input.session_usage {
         ui.chats.turn_sync.session_usage.update(|map| {
@@ -1259,6 +1405,7 @@ pub(crate) fn reconcile_fetched_messages(
                 .iter()
                 .any(|msg| msg.client_request_key.as_deref() == Some(pending.request_key.as_str()));
             let idle_after_turn_start = !acp_active
+                && !native_steer_interrupted_fallback
                 && !has_streaming_after
                 && (pending.assistant_message_id.is_some() || saw_turn_user_msg);
             if saw_matching_or_newer || idle_after_turn_start {
@@ -2027,6 +2174,171 @@ fn rollback_send_rpc_err(
         restored.append(entry);
         *entry = restored;
         let _ = ui.chats.queued_messages.try_set(q);
+    }
+}
+
+/// Synchronizes `pending_turns` metadata when a WebUI `optimistic_online` / outbox
+/// `chat.send` or `chat.steer` mutation finishes replaying on the server.
+///
+/// Matches strictly on `pending.request_key == request_key` so a late replay receipt
+/// never clobbers a newer turn on the same thread, and reconciles cleanly if the
+/// assistant message is already present or settled in `ui.chats.threads[tid]`.
+pub(crate) fn apply_chat_outbox_applied(
+    ui: Ui,
+    host_id: &str,
+    thread_id: &str,
+    request_key: &str,
+    assistant_message_id: Option<String>,
+    native_steer: bool,
+    user_message_sequence: Option<u64>,
+) {
+    let req_key = request_key.trim();
+    if req_key.is_empty() || ui.chats.epoch.try_get().is_none() {
+        return;
+    }
+    let qualified_tid = super::state::resolve_event_thread_key(ui, host_id, thread_id);
+    if qualified_tid.is_empty() {
+        return;
+    }
+
+    let current_pending = ui
+        .chats
+        .pending_turns
+        .with_untracked(|m| m.get(&qualified_tid).cloned());
+    let Some(pending) = current_pending.filter(|p| p.request_key == req_key) else {
+        return;
+    };
+
+    let effective_baseline = user_message_sequence.map_or(pending.baseline_sequence, |seq| {
+        pending.baseline_sequence.max(seq)
+    });
+
+    if let Some(aid) = assistant_message_id
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let assistant_already_in_cache = ui.chats.threads.with_untracked(|map| {
+            map.get(&qualified_tid).is_some_and(|entry| {
+                entry
+                    .messages
+                    .iter()
+                    .any(|m| !is_placeholder_message(m) && m.id == aid)
+            })
+        });
+        ui.chats.pending_turns.update(|m| {
+            if let Some(slot) = m.get_mut(&qualified_tid)
+                && slot.request_key == req_key
+            {
+                if assistant_already_in_cache {
+                    m.remove(&qualified_tid);
+                } else {
+                    slot.assistant_message_id = Some(aid);
+                }
+            }
+        });
+    } else if native_steer {
+        let already_has_post_steer_assistant = ui.chats.threads.with_untracked(|map| {
+            map.get(&qualified_tid).is_some_and(|entry| {
+                entry.messages.iter().any(|m| {
+                    m.sender_kind != ChatSenderKind::User
+                        && !is_placeholder_message(m)
+                        && m.sequence > effective_baseline
+                })
+            })
+        });
+        ui.chats.pending_turns.update(|m| {
+            if let Some(slot) = m.get_mut(&qualified_tid)
+                && slot.request_key == req_key
+            {
+                if already_has_post_steer_assistant {
+                    m.remove(&qualified_tid);
+                } else {
+                    slot.baseline_sequence = effective_baseline;
+                    slot.assistant_message_id = None;
+                    slot.is_native_steer = true;
+                }
+            }
+        });
+    } else {
+        ui.chats.pending_turns.update(|m| {
+            if m.get(&qualified_tid)
+                .is_some_and(|p| p.request_key == req_key)
+            {
+                m.remove(&qualified_tid);
+            }
+        });
+    }
+}
+
+/// Rolls back optimistic chat state when a WebUI `optimistic_online` / outbox
+/// `chat.send` or `chat.steer` mutation fails permanently on the server
+/// (`PermanentFailed` or `Conflict`).
+///
+/// Clears `pending_turns[tid]` ONLY when `pending.request_key == request_key`, removes
+/// the matching `optimistic:<key>` / `client_request_key` placeholder from
+/// `ui.chats.threads[tid]`, and surfaces the error via `ui.notify_error(...)`.
+pub(crate) fn apply_chat_outbox_failed(
+    ui: Ui,
+    host_id: &str,
+    thread_id: &str,
+    request_key: &str,
+    error: &str,
+) {
+    let req_key = request_key.trim();
+    if req_key.is_empty() || ui.chats.epoch.try_get().is_none() {
+        return;
+    }
+    let qualified_tid = super::state::resolve_event_thread_key(ui, host_id, thread_id);
+    if qualified_tid.is_empty() {
+        return;
+    }
+
+    let opt_id = format!("optimistic:{req_key}");
+    let mut removed_pending = false;
+    ui.chats.pending_turns.update(|m| {
+        if m.get(&qualified_tid)
+            .is_some_and(|p| p.request_key == req_key)
+        {
+            m.remove(&qualified_tid);
+            removed_pending = true;
+        }
+    });
+
+    let mut removed_placeholder = false;
+    ui.chats.threads.update(|map| {
+        if let Some(entry) = map.get_mut(&qualified_tid) {
+            let before = entry.messages.len();
+            entry.messages.retain(|m| {
+                !(m.id == opt_id
+                    || (is_placeholder_message(m)
+                        && m.client_request_key.as_deref() == Some(req_key)))
+            });
+            removed_placeholder = entry.messages.len() != before;
+        }
+    });
+
+    ui.chats.offline_queued_messages.update(|m| {
+        if let Some(set) = m.get_mut(&qualified_tid) {
+            set.remove(&opt_id);
+            set.remove(req_key);
+            if set.is_empty() {
+                m.remove(&qualified_tid);
+            }
+        }
+    });
+
+    clear_pending_send_key_if_matches(ui, &qualified_tid, req_key);
+
+    if removed_pending {
+        ui.chats.mark_suppress_next_drain(&qualified_tid);
+    }
+    if removed_placeholder || removed_pending {
+        notify_thread_messages_synced(ui, &qualified_tid);
+    }
+
+    let trimmed_err = error.trim();
+    if !trimmed_err.is_empty() {
+        ui.notify_error(format!("Failed to send message: {trimmed_err}"));
     }
 }
 

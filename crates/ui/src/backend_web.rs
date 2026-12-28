@@ -21,8 +21,8 @@ use crate::{
     },
     web_sync::{
         DEGRADED_IN_FLIGHT_MS, MAX_CONCURRENT_OUTBOX_IN_FLIGHT, PendingReplay, QuotaEvictionStep,
-        ReplayOutcome, WEB_ACP_RUNTIMES_STORAGE_KEY, WEB_DRAFTS_STORAGE_KEY,
-        WEB_SNAPSHOT_STORAGE_KEY, WebSyncEngine, WsReconnectPlan,
+        WEB_ACP_RUNTIMES_STORAGE_KEY, WEB_DRAFTS_STORAGE_KEY, WEB_SNAPSHOT_STORAGE_KEY,
+        WebSyncEngine, WsReconnectPlan, build_outbox_replay_events,
     },
 };
 use anyhow::{Context, Result, anyhow};
@@ -3147,31 +3147,19 @@ pub fn flush_outbox() {
                         kick_storage_persist();
                     }
                     any_changed = true;
-                    if let ReplayOutcome::Applied {
-                        method,
-                        emitted_chat_delta,
-                    } = outcome
-                    {
-                        if emitted_chat_delta
-                            && let Some(msg_val) = reply.get("message")
-                            && let Some(tid) = msg_val
-                                .get("thread_id")
-                                .and_then(Value::as_str)
-                                .or_else(|| step.params.get("thread_id").and_then(Value::as_str))
-                        {
-                            broadcast_event(BackendEvent::ChatDelta {
-                                host_id,
-                                thread_id: tid.to_owned(),
-                                patch: None,
-                                message: Some(msg_val.clone()),
-                            });
-                        }
-                        if method.starts_with("chat.") {
-                            broadcast_event(BackendEvent::local(AppEvent::Changed {
-                                topic: "chat",
-                                card_id: None,
-                            }));
-                        }
+                    let replay_host = if !step.host_id.is_empty() {
+                        step.host_id.as_str()
+                    } else {
+                        host_id.as_str()
+                    };
+                    for ev in build_outbox_replay_events(
+                        &outcome,
+                        step.method,
+                        &step.params,
+                        Ok(&reply),
+                        replay_host,
+                    ) {
+                        broadcast_event(ev);
                     }
                     broadcast_event(BackendEvent::HostStatusChanged);
                 }
@@ -3180,25 +3168,40 @@ pub fn flush_outbox() {
                 }
                 Err(RpcCallError::Transport(err_msg)) => {
                     let now = now_ms();
-                    let (still_current, needs_persist) = STATE.with(|s| {
+                    let recorded = STATE.with(|s| {
                         let mut st = s.borrow_mut();
                         if st.session_gen != captured_session_gen
                             || st.flush_gen != captured_flush_gen
                             || !engine().is_authenticated()
                         {
-                            return (false, false);
+                            return None;
                         }
-                        let _ = st
-                            .sync
-                            .record_replay_err(&step.mutation_id, &err_msg, true, now);
+                        let outcome =
+                            st.sync
+                                .record_replay_err(&step.mutation_id, &err_msg, true, now);
                         st.projection_dirty = true;
-                        (true, st.mark_slot_persist_dirty(SyncSlot::Outbox))
+                        let dirty = st.mark_slot_persist_dirty(SyncSlot::Outbox);
+                        Some((outcome, st.sync.host_id.clone(), dirty))
                     });
-                    if needs_persist {
-                        kick_storage_persist();
-                    }
-                    if still_current {
+                    if let Some((outcome, host_id, needs_persist)) = recorded {
+                        if needs_persist {
+                            kick_storage_persist();
+                        }
                         any_changed = true;
+                        let replay_host = if !step.host_id.is_empty() {
+                            step.host_id.as_str()
+                        } else {
+                            host_id.as_str()
+                        };
+                        for ev in build_outbox_replay_events(
+                            &outcome,
+                            step.method,
+                            &step.params,
+                            Err(&err_msg),
+                            replay_host,
+                        ) {
+                            broadcast_event(ev);
+                        }
                         broadcast_event(BackendEvent::HostStatusChanged);
                     }
                 }
@@ -3261,9 +3264,9 @@ pub fn flush_outbox() {
                             st.sync.health.record_snapshot_synced(now);
                             dirty |= st.mark_slot_persist_dirty(SyncSlot::Snapshot);
                         }
-                        Some((outcome, dirty))
+                        Some((outcome, st.sync.host_id.clone(), dirty))
                     });
-                    let Some((_outcome, needs_persist)) = recorded else {
+                    let Some((outcome, host_id, needs_persist)) = recorded else {
                         auth_revoked = true;
                         continue;
                     };
@@ -3271,6 +3274,20 @@ pub fn flush_outbox() {
                         kick_storage_persist();
                     }
                     any_changed = true;
+                    let replay_host = if !step.host_id.is_empty() {
+                        step.host_id.as_str()
+                    } else {
+                        host_id.as_str()
+                    };
+                    for ev in build_outbox_replay_events(
+                        &outcome,
+                        step.method,
+                        &step.params,
+                        Err(&err_msg),
+                        replay_host,
+                    ) {
+                        broadcast_event(ev);
+                    }
                     broadcast_event(BackendEvent::HostStatusChanged);
                 }
             }

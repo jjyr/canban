@@ -1402,3 +1402,366 @@ pub(super) fn verify_usage_lifecycle_ui(
     mounted.pump(&mut core, &clock);
     Ok(())
 }
+
+/// Regression: Desktop `snapshot_catchup_seq` (unified with Mobile's `pending_turn_skips_fetch_for_seq`)
+/// must skip the single expected `+1` user-message echo while `local_highwater <= baseline_sequence`
+/// and ACP is active, yet MUST trigger incremental `chat.messages.list` catchup when WS drops the
+/// assistant reply `ChatDelta` and `app.state` advances to `last_sequence = N+2` with
+/// `active_acp_state = None` while `pending_turns` is still armed.
+pub(super) fn verify_desktop_missed_delta_catchup_during_pending_turn(
+    world: &mut crate::world::SimWorld,
+) -> Result<()> {
+    use crate::ui_probe::{SimMountedTree, SimPropHandle, new_headless_core, sim_host_summary};
+    use canban_types::{
+        AcpSessionState, Bot, ChatContentPart, ChatMessage, ChatMessageStatus, ChatSenderKind,
+        ChatThreadSummary, MAIN_BOT_ID, MAIN_THREAD_ID,
+    };
+    use nsh_core::{ApproxTextEngine, Core, element::Root, prelude::*};
+    use std::{
+        collections::VecDeque,
+        sync::{Arc, Mutex},
+    };
+    use tokio::sync::oneshot;
+
+    type DeskReq = (&'static str, Value, oneshot::Sender<Result<Value>>);
+    type DeskAct = Box<dyn FnOnce(canban_ui::presenter::Ui) + Send>;
+
+    #[derive(Default)]
+    struct DeskCatchupDriverState {
+        next: Option<DeskAct>,
+        requests: VecDeque<DeskReq>,
+        sent_log: Vec<(&'static str, Value)>,
+    }
+    type DeskCatchupDriver = SimPropHandle<DeskCatchupDriverState>;
+
+    #[derive(Clone, PartialEq, Props)]
+    struct DeskCatchupProbeProps {
+        #[prop(default)]
+        snapshot: Prop<Value>,
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        seed: Prop<u64>,
+        #[prop(default)]
+        driver: Prop<DeskCatchupDriver>,
+    }
+
+    #[component]
+    fn DeskCatchupProbe(props: DeskCatchupProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let ui = canban_ui::presenter::Ui::with_clock(move || now_ms);
+        let req_driver = driver.clone();
+        ui.set_rpc_dispatcher(
+            canban_types::deterministic_id_gen(props.seed.get_untracked()),
+            move |method, params, _project| {
+                let (tx, rx) = oneshot::channel();
+                {
+                    let mut guard = req_driver.lock();
+                    guard.sent_log.push((method, params.clone()));
+                    guard.requests.push_back((method, params, tx));
+                }
+                async move { rx.await? }
+            },
+        );
+        let snapshot: Snapshot =
+            serde_json::from_value(props.snapshot.get_untracked()).expect("desktop catchup snap");
+        let mut runtimes = canban_ui::chats::state::AcpRuntimesState::fallback_preview();
+        runtimes.loaded = true;
+        batch(move || {
+            ui.onboarded.set(true);
+            ui.page.set("chats".into());
+            ui.chats.selected_thread.set(MAIN_THREAD_ID.to_owned());
+            ui.chats.acp_runtimes.set(runtimes);
+            ui.snapshot.set(snapshot);
+            ui.snapshot_ready.set(true);
+        });
+        canban_ui::chats::init(ui);
+        view()
+            .size_full()
+            .relative()
+            .child(canban_ui::chats::screen(ui))
+            .child(
+                view()
+                    .absolute()
+                    .label("__desk_catchup_act")
+                    .on_press(move |_: &()| {
+                        let action = driver
+                            .lock()
+                            .next
+                            .take()
+                            .expect("queued desktop catchup action");
+                        action(ui);
+                    }),
+            )
+    }
+
+    let now_ms = world.now_ms();
+    let thread_id = MAIN_THREAD_ID.to_owned();
+    let main_bot: Bot = serde_json::from_value(json!({
+        "id": MAIN_BOT_ID,
+        "slug": "bot",
+        "name": "Bot",
+        "scope": "global",
+        "acp_agent": "codex",
+        "role_instruction": "Chief assistant",
+        "enabled": true,
+        "created_at": now_ms,
+        "updated_at": now_ms,
+    }))?;
+    let main_thread: ChatThreadSummary = serde_json::from_value(json!({
+        "id": thread_id,
+        "owner": { "type": "bot", "bot_id": MAIN_BOT_ID },
+        "bot_id": MAIN_BOT_ID,
+        "acp_agent": "codex",
+        "title": "Bot",
+        "last_message_at": now_ms,
+        "last_sequence": 10,
+        "last_read_sequence": 10,
+        "created_at": now_ms,
+    }))?;
+    let mut snap = Snapshot {
+        bots: vec![main_bot],
+        chat_threads: vec![main_thread],
+        default_acp_agent: Some("codex".into()),
+        ..Default::default()
+    };
+    snap.client.host_summaries.insert(
+        "local".into(),
+        sim_host_summary(
+            "local",
+            "Local",
+            true,
+            HostConnectionState::Connected {
+                rtt_ms: 10,
+                api_version: 1,
+                version: "0.1.0".into(),
+                platform: "linux".into(),
+            },
+            now_ms,
+        ),
+    );
+
+    let make_msg = |seq: u64,
+                    sender: &str,
+                    sender_kind: ChatSenderKind,
+                    text: &str,
+                    req_key: Option<&str>|
+     -> ChatMessage {
+        ChatMessage {
+            id: format!("desk-catchup-msg-{seq}"),
+            thread_id: thread_id.clone(),
+            sequence: seq,
+            client_request_key: req_key.map(str::to_owned),
+            sender_kind,
+            sender_id: sender.to_owned(),
+            profile_id: None,
+            external_sender: None,
+            parts: vec![ChatContentPart::Text {
+                text: text.to_owned(),
+            }],
+            status: ChatMessageStatus::Completed,
+            created_at: now_ms.saturating_sub((30 - seq) * 1_000),
+            updated_at: now_ms.saturating_sub((30 - seq) * 1_000),
+        }
+    };
+
+    let server_msgs: Arc<Mutex<Vec<ChatMessage>>> = Arc::new(Mutex::new(vec![make_msg(
+        10,
+        MAIN_BOT_ID,
+        ChatSenderKind::Bot,
+        "Desktop previous reply seq 10",
+        None,
+    )]));
+
+    let (mut core, clock) = new_headless_core(1280.0, 800.0, now_ms);
+    let driver = DeskCatchupDriver::new(DeskCatchupDriverState::default());
+    let snap_val = serde_json::to_value(&snap)?;
+    let cap = driver.clone();
+    core.mount_root(&Root::new::<DeskCatchupProbe>(move || {
+        DeskCatchupProbeProps {
+            snapshot: snap_val.clone().into(),
+            now_ms: now_ms.into(),
+            seed: 2026_0202_u64.into(),
+            driver: cap.clone().into(),
+        }
+    }));
+    let mut mounted = SimMountedTree::default();
+    mounted.pump(&mut core, &clock);
+
+    let drain_rpcs = |driver: &DeskCatchupDriver, msgs_ref: &Arc<Mutex<Vec<ChatMessage>>>| {
+        while let Some((method, params, tx)) = {
+            let mut guard = driver.lock();
+            guard.requests.pop_front()
+        } {
+            let resp = match method {
+                "chat.messages.list" => {
+                    let after = params
+                        .get("after_sequence")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let list: Vec<ChatMessage> = msgs_ref
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|m| m.sequence > after)
+                        .cloned()
+                        .collect();
+                    json!({ "messages": list, "has_more_before": false })
+                }
+                "acp.runtimes.list" => json!({
+                    "default_acp_agent": "codex",
+                    "runtimes": [{
+                        "id": "codex",
+                        "name": "Codex",
+                        "installed": true,
+                        "capabilities": {
+                            "models": [{"id": "gpt-5", "name": "GPT-5"}]
+                        }
+                    }]
+                }),
+                _ => json!({ "ok": true }),
+            };
+            let _ = tx.send(Ok(resp));
+        }
+    };
+    let act = |core: &mut Core<ApproxTextEngine>,
+               mounted: &mut SimMountedTree,
+               f: DeskAct|
+     -> Result<()> {
+        driver.lock().next.replace(f);
+        mounted.press(core, &clock, "__desk_catchup_act")
+    };
+
+    drain_rpcs(&driver, &server_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        mounted.contains_text("Desktop previous reply seq 10"),
+        "Desktop chat must render initial seq 10 message before pending turn"
+    );
+
+    // 1. Arm pending_turns at baseline_sequence=10 while local_highwater=10 and ACP is active.
+    //    Advancing snapshot to last_sequence=11 (expected +1 user echo) must NOT trigger a
+    //    redundant chat.messages.list fetch.
+    driver.lock().sent_log.clear();
+    let tid_skip = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui| {
+            ui.chats.pending_turns.update(|m| {
+                m.insert(
+                    tid_skip.clone(),
+                    canban_ui::chats::state::PendingTurnState {
+                        started_at_ms: now_ms,
+                        request_key: "desk-sync-req-11".to_owned(),
+                        assistant_message_id: None,
+                        baseline_sequence: 10,
+                        is_native_steer: false,
+                    },
+                );
+            });
+            ui.snapshot.update(|s| {
+                let t = s
+                    .chat_threads
+                    .iter_mut()
+                    .find(|t| t.id == tid_skip)
+                    .expect("main thread in desktop snapshot");
+                t.last_sequence = 11;
+                t.active_acp_state = Some(AcpSessionState::Running);
+            });
+        }),
+    )?;
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        !driver
+            .lock()
+            .sent_log
+            .iter()
+            .any(|(m, _)| *m == "chat.messages.list"),
+        "Desktop snapshot_catchup_seq must skip redundant fetch for expected baseline+1 user echo while ACP is active"
+    );
+
+    // 2. Local user msg (seq=11) lands locally (local_highwater=11) while pending_turns stays
+    //    armed at baseline=10. Server completes assistant reply at seq=12, WS drops the ChatDelta,
+    //    and app.state advances to last_sequence=12 with active_acp_state=None.
+    let user_msg_11 = make_msg(
+        11,
+        "user",
+        ChatSenderKind::User,
+        "Desktop sent message seq 11",
+        Some("desk-sync-req-11"),
+    );
+    let reply_msg_12 = make_msg(
+        12,
+        MAIN_BOT_ID,
+        ChatSenderKind::Bot,
+        "Desktop completed reply seq 12 after missed delta",
+        None,
+    );
+    {
+        let mut msgs = server_msgs.lock().unwrap();
+        msgs.push(user_msg_11.clone());
+        msgs.push(reply_msg_12);
+    }
+    driver.lock().sent_log.clear();
+    let tid_catchup = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui| {
+            ui.chats.threads.update(|map| {
+                let entry = map
+                    .get_mut(&tid_catchup)
+                    .expect("initialized thread cache entry");
+                entry.messages.push(user_msg_11);
+                entry.highwater_sequence = 11;
+            });
+            ui.snapshot.update(|s| {
+                let t = s
+                    .chat_threads
+                    .iter_mut()
+                    .find(|t| t.id == tid_catchup)
+                    .expect("main thread in desktop snapshot");
+                t.last_sequence = 12;
+                t.active_acp_state = None;
+            });
+        }),
+    )?;
+    drain_rpcs(&driver, &server_msgs);
+    mounted.pump(&mut core, &clock);
+
+    ensure!(
+        driver
+            .lock()
+            .sent_log
+            .iter()
+            .any(|(m, _)| *m == "chat.messages.list"),
+        "Desktop must fetch chat.messages.list when summary_last_sequence=12 exceeds local_highwater=11 during pending_turns"
+    );
+    ensure!(
+        mounted.contains_text("Desktop sent message seq 11")
+            && mounted.contains_text("Desktop completed reply seq 12 after missed delta"),
+        "Desktop must render both seq 11 user message and seq 12 assistant reply after missed-delta catchup"
+    );
+    let pending_remaining = Arc::new(Mutex::new(true));
+    let pending_remaining_cb = Arc::clone(&pending_remaining);
+    let tid_check = thread_id;
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui| {
+            *pending_remaining_cb.lock().unwrap() = ui
+                .chats
+                .pending_turns
+                .with_untracked(|m| m.contains_key(&tid_check));
+        }),
+    )?;
+    ensure!(
+        !*pending_remaining.lock().unwrap(),
+        "Desktop must clear pending_turns once missed-delta catchup reconciles seq 12 assistant reply"
+    );
+
+    Ok(())
+}

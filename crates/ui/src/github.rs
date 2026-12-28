@@ -264,6 +264,82 @@ pub fn settings(ui: Ui) -> impl IntoElement {
     })
 }
 #[cfg(not(target_arch = "wasm32"))]
+fn submit_new_card(
+    ui: Ui,
+    submit_key: String,
+    target: Signal<String>,
+    kind: Signal<String>,
+    draft: Signal<Draft>,
+    can_create: Memo<bool>,
+) {
+    if !can_create.get_untracked() {
+        return;
+    }
+    let d = draft.get_untracked();
+    let is_github = kind.get_untracked() != "local";
+    let submit_project = target.get_untracked();
+    let mut params = if is_github {
+        json!({"project_id":submit_project,"number":d.selected_issue.as_ref().map(|r|&r["issue"]["number"]),"source_generation":d.selected_issue.as_ref().map(|r|&r["source_generation"]),"instructions":d.instructions,"kind":kind.get_untracked()})
+    } else {
+        json!({"project_id":submit_project,"title":d.title,"body":d.body})
+    };
+    params["request_key"] = json!(format!(
+        "{}:{}",
+        submit_key,
+        canban_context::digest(&serde_json::to_vec(&params).expect("JSON value"))
+    ));
+    let key = submit_key;
+    dispatch_complete(
+        ui,
+        if is_github {
+            "github.issue.add"
+        } else {
+            "card.create"
+        },
+        params,
+        move |result| match result {
+            Ok(_) => {
+                // Preserve anything entered after the submitted snapshot.
+                let mut latest = draft.try_get().unwrap_or_else(|| {
+                    ui.drafts
+                        .with(|m| m.get(&key).cloned().unwrap_or(d.clone()))
+                });
+                if is_github {
+                    if latest.instructions == d.instructions {
+                        latest.instructions.clear();
+                    }
+                    if latest.selected_issue == d.selected_issue {
+                        latest.selected_issue = None;
+                    }
+                } else {
+                    if latest.title == d.title {
+                        latest.title.clear();
+                    }
+                    if latest.body == d.body {
+                        latest.body.clear();
+                    }
+                }
+                // The presenter opens the acknowledged Card. Retain
+                // post-submit input in Drafts for explicit restoration.
+                if latest.has_content(&key) {
+                    drafts::put(ui, key, latest);
+                } else {
+                    drafts::remove(ui, &key);
+                }
+            }
+            Err(error) => {
+                let mut latest = draft
+                    .try_get()
+                    .unwrap_or_else(|| ui.drafts.with(|m| m.get(&key).cloned().unwrap_or(d)));
+                latest.error = error;
+                drafts::put(ui, key, latest.clone());
+                draft.try_set(latest);
+            }
+        },
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub fn new_card(ui: Ui) -> impl IntoElement {
     let target = ui.draft_submit.card_target;
     let key = ui.draft_submit.new_draft.get_untracked();
@@ -373,6 +449,7 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
     let can_create = computed(move || {
         !ui.is_method_pending("card.create")
             && !ui.is_method_pending("github.item.add")
+            && !ui.is_method_pending("github.issue.add")
             && !target.get().is_empty()
             && if kind.get() != "local" {
                 draft.get().selected_issue.is_some()
@@ -380,82 +457,21 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
                 !draft.get().title.trim().is_empty()
             }
     });
-    // Button, command help and keyboard all dispatch the same scoped form intent.
+    // Global shortcuts and command palette dispatch through the scoped form intent.
     let seen_submit = stored(ui.draft_submit.card_submit.get_untracked());
-    effect(move || {
-        let ticket = ui.draft_submit.card_submit.get();
-        if seen_submit.replace(ticket) == ticket
-            || ui.page.get_untracked() != "new-card"
-            || !ui.utility_bar.popup.get_untracked().is_empty()
-            || ui.overlays.quick_open.get_untracked()
-            || !can_create.get_untracked()
-        {
-            return;
+    effect({
+        let submit_key = submit_key.clone();
+        move || {
+            let ticket = ui.draft_submit.card_submit.get();
+            if seen_submit.replace(ticket) == ticket
+                || ui.page.get_untracked() != "new-card"
+                || !ui.utility_bar.popup.get_untracked().is_empty()
+                || ui.overlays.quick_open.get_untracked()
+            {
+                return;
+            }
+            submit_new_card(ui, submit_key.clone(), target, kind, draft, can_create);
         }
-        let d = draft.get_untracked();
-        let is_github = kind.get_untracked() != "local";
-        let submit_project = target.get_untracked();
-        let mut params = if is_github {
-            json!({"project_id":submit_project,"number":d.selected_issue.as_ref().map(|r|&r["issue"]["number"]),"source_generation":d.selected_issue.as_ref().map(|r|&r["source_generation"]),"instructions":d.instructions,"kind":kind.get_untracked()})
-        } else {
-            json!({"project_id":submit_project,"title":d.title,"body":d.body})
-        };
-        params["request_key"] = json!(format!(
-            "{}:{}",
-            submit_key,
-            canban_context::digest(&serde_json::to_vec(&params).expect("JSON value"))
-        ));
-        let key = submit_key.clone();
-        dispatch_complete(
-            ui,
-            if is_github {
-                "github.issue.add"
-            } else {
-                "card.create"
-            },
-            params,
-            move |result| {
-                match result {
-                    Ok(_) => {
-                        // Preserve anything entered after the submitted snapshot.
-                        let mut latest = draft.try_get().unwrap_or_else(|| {
-                            ui.drafts
-                                .with(|m| m.get(&key).cloned().unwrap_or(d.clone()))
-                        });
-                        if is_github {
-                            if latest.instructions == d.instructions {
-                                latest.instructions.clear();
-                            }
-                            if latest.selected_issue == d.selected_issue {
-                                latest.selected_issue = None;
-                            }
-                        } else {
-                            if latest.title == d.title {
-                                latest.title.clear();
-                            }
-                            if latest.body == d.body {
-                                latest.body.clear();
-                            }
-                        }
-                        // The presenter opens the acknowledged Card. Retain
-                        // post-submit input in Drafts for explicit restoration.
-                        if latest.has_content(&key) {
-                            drafts::put(ui, key, latest);
-                        } else {
-                            drafts::remove(ui, &key);
-                        }
-                    }
-                    Err(error) => {
-                        let mut latest = draft.try_get().unwrap_or_else(|| {
-                            ui.drafts.with(|m| m.get(&key).cloned().unwrap_or(d))
-                        });
-                        latest.error = error;
-                        drafts::put(ui, key, latest.clone());
-                        draft.try_set(latest);
-                    }
-                }
-            },
-        );
     });
     let local_title = crate::card::title_proxy(draft);
     let local = crate::card::proxy(draft, false);
@@ -481,7 +497,10 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         computed(move || active.get() && kind.get() == "local"),
         true,
         || false,
-        move || ui.draft_submit.card_submit.update(|n| *n += 1),
+        {
+            let submit_key = submit_key.clone();
+            move || submit_new_card(ui, submit_key.clone(), target, kind, draft, can_create)
+        },
     );
     let (local_editor, local_view) = crate::editor::body(
         ui,
@@ -490,7 +509,10 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         computed(move || active.get() && kind.get() == "local"),
         height,
         false,
-        move || ui.draft_submit.card_submit.update(|n| *n += 1),
+        {
+            let submit_key = submit_key.clone();
+            move || submit_new_card(ui, submit_key.clone(), target, kind, draft, can_create)
+        },
     );
     let (instructions_editor, instructions_view) = crate::editor::body(
         ui,
@@ -499,7 +521,10 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
         computed(move || active.get() && kind.get() != "local"),
         height,
         false,
-        move || ui.draft_submit.card_submit.update(|n| *n += 1),
+        {
+            let submit_key = submit_key.clone();
+            move || submit_new_card(ui, submit_key.clone(), target, kind, draft, can_create)
+        },
     );
     effect(move || {
         if !active.get() {
@@ -732,8 +757,18 @@ pub fn new_card(ui: Ui) -> impl IntoElement {
                     ui.navigate("board");
                 }))
                 .child(
-                    compact_action("Create", Variant::Primary, move |_| {
-                        ui.draft_submit.card_submit.update(|n| *n += 1);
+                    compact_action("Create", Variant::Primary, {
+                        let submit_key = submit_key.clone();
+                        move |_| {
+                            submit_new_card(
+                                ui,
+                                submit_key.clone(),
+                                target,
+                                kind,
+                                draft,
+                                can_create,
+                            );
+                        }
                     })
                     .disabled(move || !can_create.get()),
                 ),

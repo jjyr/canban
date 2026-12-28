@@ -194,6 +194,26 @@ pub enum BackendEvent {
         patch: Option<Value>,
         message: Option<Value>,
     },
+    /// WebUI outbox replay succeeded for `chat.send` / `chat.steer`, delivering
+    /// server turn metadata (`assistant_message_id`, `native_steer`, `user_message_sequence`)
+    /// so `pending_turns` stays synchronized with the server turn.
+    ChatOutboxApplied {
+        host_id: String,
+        thread_id: String,
+        request_key: String,
+        assistant_message_id: Option<String>,
+        native_steer: bool,
+        user_message_sequence: Option<u64>,
+    },
+    /// WebUI outbox replay hit a terminal server failure (`PermanentFailed` or `Conflict`)
+    /// for `chat.send` / `chat.steer`, so the UI can roll back `pending_turns`, remove the
+    /// orphaned `optimistic:<key>` placeholder, and surface the error.
+    ChatOutboxFailed {
+        host_id: String,
+        thread_id: String,
+        request_key: String,
+        error: String,
+    },
     OrchestrationDelta {
         host_id: String,
         seq: u64,
@@ -276,6 +296,8 @@ impl BackendEvent {
             | Self::UsageChanged { host_id, .. }
             | Self::HerdrInstall { host_id, .. }
             | Self::ChatDelta { host_id, .. }
+            | Self::ChatOutboxApplied { host_id, .. }
+            | Self::ChatOutboxFailed { host_id, .. }
             | Self::OrchestrationDelta { host_id, .. } => host_id,
             Self::HostStatusChanged => "local",
         }

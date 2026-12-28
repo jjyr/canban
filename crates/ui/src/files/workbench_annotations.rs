@@ -1856,6 +1856,7 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                                                 })
                                                 .on_focus(move |_: &()| {
                                                     let _ = edit_focused.try_set(true);
+                                                    let _ = ui.files.sidebar_focused.try_set(true);
                                                 })
                                                 .on_blur(move |_: &()| {
                                                     let _ = edit_focused.try_set(false);
@@ -1974,6 +1975,7 @@ fn render_notes_drawer(ui: Ui) -> impl IntoElement {
                         })
                         .on_focus(move |_: &()| {
                             let _ = summary_focused.try_set(true);
+                            let _ = ui.files.sidebar_focused.try_set(true);
                         })
                         .on_blur(move |_: &()| {
                             let _ = summary_focused.try_set(false);

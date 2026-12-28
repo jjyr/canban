@@ -1,6 +1,11 @@
 use super::*;
 
-pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElement {
+pub fn render(
+    ui: Ui,
+    draft: Signal<Draft>,
+    reading: Reading,
+    is_embedded: bool,
+) -> impl IntoElement {
     let body = proxy(draft, false);
     let editing = computed(move || draft.with(|d| d.editing));
     let github = ui
@@ -9,14 +14,19 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
     let id = untracked(|| ui.card_id());
     let seen = stored(ui.draft_submit.task_submit.get_untracked());
     let task_surface_active = computed(move || {
-        let page = ui.page.get();
-        let in_card_or_review = matches!(page.as_str(), "card" | "review")
-            && ui.card_id() == ui.card.get()
-            && !ui.files.sidebar_focused.get();
-        let in_workbench = ui.files.sidebar_open.get()
-            && ui.files.workbench_tab.get() == crate::files::sidebar::WorkbenchTab::Board
-            && ui.files.sidebar_focused.get();
-        in_card_or_review || in_workbench
+        if is_embedded {
+            let sidebar_board_open = ui.files.sidebar_open.get()
+                && ui.files.workbench_tab.get() == crate::files::sidebar::WorkbenchTab::Board;
+            if !sidebar_board_open {
+                return false;
+            }
+            let main_on_card = matches!(ui.page.get().as_str(), "card" | "review");
+            ui.files.sidebar_focused.get() || !main_on_card
+        } else {
+            matches!(ui.page.get().as_str(), "card" | "review")
+                && ui.card_id() == ui.card.get()
+                && !ui.files.sidebar_focused.get()
+        }
     });
     let already_on_conversation = computed(move || {
         let pane = ui.focused_pane();
@@ -117,6 +127,9 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                         if github { "Edit local context" } else { "Edit" },
                         Variant::Quiet,
                         move |_| {
+                            if is_embedded {
+                                ui.files.sidebar_focused.set(true);
+                            }
                             draft.update(|d| d.editing = true);
                             reading.top();
                         },
@@ -138,7 +151,10 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                     current,
                     false,
                     move || github,
-                    move || ui.draft_submit.task_submit.update(|n| *n += 1),
+                    {
+                        let id = id.clone();
+                        move || save_card(ui, id.clone(), draft)
+                    },
                 );
                 let (editor, body_view) = crate::editor::body(
                     ui,
@@ -147,7 +163,10 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                     current,
                     height,
                     true,
-                    move || ui.draft_submit.task_submit.update(|n| *n += 1),
+                    {
+                        let id = id.clone();
+                        move || save_card(ui, id.clone(), draft)
+                    },
                 );
                 editor.on_paste_files({
                     let card = id.clone();
@@ -180,8 +199,9 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                             .flex_wrap()
                             .gap_2()
                             .child(
-                                compact_action("Save", Variant::Primary, move |_| {
-                                    ui.draft_submit.task_submit.update(|n| *n += 1)
+                                compact_action("Save", Variant::Primary, {
+                                    let id = id.clone();
+                                    move |_| save_card(ui, id.clone(), draft)
                                 })
                                 .disabled(move || {
                                     card_syncing.get()
@@ -251,6 +271,9 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                             .gap_2()
                             .child(muted("—"))
                             .child(compact_action("+ Add", Variant::Quiet, move |_| {
+                                if is_embedded {
+                                    ui.files.sidebar_focused.set(true);
+                                }
                                 draft.update(|d| d.editing = true);
                                 reading.top();
                             }))

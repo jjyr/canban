@@ -443,7 +443,7 @@ fn screen_inner(ui: Ui, embedded: Option<EmbeddedHeader>) -> impl IntoElement {
                                         }
                                     })
                                     .child(proof_strip::render(ui, disclosure))
-                                    .child(task::render(ui, draft, reading))
+                                    .child(task::render(ui, draft, reading, is_embedded))
                                     .child(details::render(ui, draft))
                                     .child(when(
                                         move || draft.with(|d| d.workspace_details),

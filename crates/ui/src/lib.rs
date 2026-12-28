@@ -297,6 +297,24 @@ pub struct ChatDeltaPush {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatOutboxAppliedPush {
+    pub host_id: String,
+    pub thread_id: String,
+    pub request_key: String,
+    pub assistant_message_id: Option<String>,
+    pub native_steer: bool,
+    pub user_message_sequence: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChatOutboxFailedPush {
+    pub host_id: String,
+    pub thread_id: String,
+    pub request_key: String,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OrchestrationDeltaPush {
     pub host_id: String,
     pub seq: u64,
@@ -312,6 +330,8 @@ pub struct BackendEventPlan {
     pub local_utility_pushes: Vec<serde_json::Value>,
     pub usage_pushes: Vec<(String, serde_json::Value)>,
     pub chat_deltas: Vec<ChatDeltaPush>,
+    pub chat_outbox_applied: Vec<ChatOutboxAppliedPush>,
+    pub chat_outbox_failed: Vec<ChatOutboxFailedPush>,
     pub orchestration_deltas: Vec<OrchestrationDeltaPush>,
     pub host_events: Vec<backend::BackendEvent>,
     pub refresh_hosts: bool,
@@ -378,6 +398,36 @@ pub fn plan_backend_events(
                     thread_id,
                     patch,
                     message,
+                });
+            }
+            backend::BackendEvent::ChatOutboxApplied {
+                host_id,
+                thread_id,
+                request_key,
+                assistant_message_id,
+                native_steer,
+                user_message_sequence,
+            } => {
+                plan.chat_outbox_applied.push(ChatOutboxAppliedPush {
+                    host_id,
+                    thread_id,
+                    request_key,
+                    assistant_message_id,
+                    native_steer,
+                    user_message_sequence,
+                });
+            }
+            backend::BackendEvent::ChatOutboxFailed {
+                host_id,
+                thread_id,
+                request_key,
+                error,
+            } => {
+                plan.chat_outbox_failed.push(ChatOutboxFailedPush {
+                    host_id,
+                    thread_id,
+                    request_key,
+                    error,
                 });
             }
             backend::BackendEvent::OrchestrationDelta {
@@ -543,6 +593,26 @@ pub fn handle_backend_events(ui: Ui, events: Vec<backend::BackendEvent>) {
             &delta.thread_id,
             delta.patch,
             delta.message,
+        );
+    }
+    for applied in plan.chat_outbox_applied {
+        chats::turn_engine::apply_chat_outbox_applied(
+            ui,
+            &applied.host_id,
+            &applied.thread_id,
+            &applied.request_key,
+            applied.assistant_message_id,
+            applied.native_steer,
+            applied.user_message_sequence,
+        );
+    }
+    for failed in plan.chat_outbox_failed {
+        chats::turn_engine::apply_chat_outbox_failed(
+            ui,
+            &failed.host_id,
+            &failed.thread_id,
+            &failed.request_key,
+            &failed.error,
         );
     }
     for delta in plan.orchestration_deltas {

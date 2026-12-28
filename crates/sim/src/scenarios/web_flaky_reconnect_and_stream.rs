@@ -52,7 +52,7 @@ use canban_ui::{
         DEGRADED_EWMA_RTT_MS, DEGRADED_IN_FLIGHT_MS, MAX_ADAPTIVE_PING_TIMEOUT_MS,
         MAX_CONCURRENT_OUTBOX_IN_FLIGHT, MIN_ADAPTIVE_PING_TIMEOUT_MS, QuotaEvictionStep,
         ReplayOutcome, WEB_ACP_RUNTIMES_STORAGE_KEY, WEB_DRAFTS_STORAGE_KEY,
-        WEB_SNAPSHOT_STORAGE_KEY, WS_SILENCE_PROBE_MS, WebSyncEngine,
+        WEB_SNAPSHOT_STORAGE_KEY, WS_SILENCE_PROBE_MS, WebSyncEngine, build_outbox_replay_events,
     },
 };
 use serde_json::{Value, json};
@@ -4414,6 +4414,173 @@ fn verify_full_stack_web_engine_resilience(
             "idempotent read app.state must auto-retry 2 transient failures and succeed: {auto_retried:?}"
         );
         hits.push("web_flaky.outbox_long_offline_and_502_transient_verified");
+
+        // Verify `build_outbox_replay_events` multi-host host_id routing, transport/503 retry
+        // isolation, permanent server-error rollback event, and replay-success metadata events.
+        {
+            let mut ev_sync = WebSyncEngine::new();
+            ev_sync.host_id = "local".to_owned();
+            let mut ts = 9_000_000_u64;
+
+            // 1. Multi-host `chat.send` -> transport / 503 retries emit zero rollback events;
+            //    `PermanentFailed` emits `ChatOutboxFailed` with `host_id = "remote-gpu"`.
+            let send_params = json!({
+                "thread_id": MAIN_THREAD_ID,
+                "host_id": "remote-gpu",
+                "text": "multi-host outbox fail check",
+                "client_request_key": format!("mh-fail-{seed}"),
+            });
+            let _ = ev_sync
+                .try_enqueue_offline("chat.send", &send_params, ts)
+                .context("enqueue multi-host chat.send")??;
+            let step = ev_sync
+                .next_ready_replays(ts, 4)
+                .into_iter()
+                .next()
+                .context("next_ready_replays for multi-host fail")?;
+            let out_tr = ev_sync.record_replay_err(&step.mutation_id, "network down", true, ts + 10);
+            ensure!(
+                build_outbox_replay_events(
+                    &out_tr,
+                    step.method,
+                    &step.params,
+                    Err("network down"),
+                    &step.host_id,
+                )
+                .is_empty(),
+                "StoppedConnection must emit zero replay events"
+            );
+            ts += 5_000;
+            let step = ev_sync
+                .next_ready_replays(ts, 4)
+                .into_iter()
+                .next()
+                .context("next_ready_replays for 503")?;
+            let out_503 = ev_sync.record_replay_err_with_snapshot(
+                &step.mutation_id,
+                "503 Service Unavailable",
+                false,
+                None,
+                ts,
+            );
+            ensure!(
+                matches!(out_503, ReplayOutcome::RetryBackoff { .. })
+                    && build_outbox_replay_events(
+                        &out_503,
+                        step.method,
+                        &step.params,
+                        Err("503 Service Unavailable"),
+                        &step.host_id,
+                    )
+                    .is_empty(),
+                "503 RetryBackoff must emit zero replay events"
+            );
+            ts += 10_000;
+            let step = ev_sync
+                .next_ready_replays(ts, 4)
+                .into_iter()
+                .next()
+                .context("next_ready_replays for PermanentFailed")?;
+            let out_perm = ev_sync.record_replay_err_with_snapshot(
+                &step.mutation_id,
+                "409 Conflict: thread archived",
+                false,
+                None,
+                ts,
+            );
+            let fail_evs = build_outbox_replay_events(
+                &out_perm,
+                step.method,
+                &step.params,
+                Err("409 Conflict: thread archived"),
+                &step.host_id,
+            );
+            ensure!(
+                fail_evs.iter().any(|ev| matches!(
+                    ev,
+                    BackendEvent::ChatOutboxFailed {
+                        host_id,
+                        thread_id,
+                        request_key,
+                        error,
+                    } if host_id == "remote-gpu"
+                        && thread_id == MAIN_THREAD_ID
+                        && request_key == &format!("mh-fail-{seed}")
+                        && error.contains("archived")
+                )),
+                "PermanentFailed must emit ChatOutboxFailed with remote host_id, got {fail_evs:?}"
+            );
+            // Clear the permanently failed outbox item before testing subsequent chat.steer on the same thread.
+            ev_sync.sync_action(&step.mutation_id, SyncAction::Discard, ts)?;
+
+            // 2. Multi-host `chat.steer` (`native_steer: true`) -> emits `ChatDelta` +
+            //    `ChatOutboxApplied { native_steer: true }` with `host_id = "remote-gpu"`.
+            let steer_key = format!("mh-steer-{seed}");
+            let steer_params = json!({
+                "thread_id": MAIN_THREAD_ID,
+                "host_id": "remote-gpu",
+                "text": "multi-host native steer",
+                "client_request_key": steer_key,
+            });
+            let _ = ev_sync
+                .try_enqueue_offline("chat.steer", &steer_params, ts + 100)
+                .context("enqueue multi-host chat.steer")??;
+            let step = ev_sync
+                .next_ready_replays(ts + 100, 4)
+                .into_iter()
+                .find(|s| s.method == "chat.steer")
+                .context("next_ready_replays for multi-host chat.steer")?;
+            let steer_reply = json!({
+                "message": ChatMessage {
+                    id: format!("msg-mh-steer-{seed}"),
+                    thread_id: MAIN_THREAD_ID.to_owned(),
+                    sequence: 77,
+                    client_request_key: Some(steer_key.clone()),
+                    sender_kind: ChatSenderKind::User,
+                    sender_id: "user".to_owned(),
+                    profile_id: None,
+                    external_sender: None,
+                    parts: vec![ChatContentPart::Text {
+                        text: "multi-host native steer".to_owned(),
+                    }],
+                    status: ChatMessageStatus::Completed,
+                    created_at: ts + 100,
+                    updated_at: ts + 100,
+                },
+                "created": true,
+                "steered": true,
+                "native_steer": true,
+                "assistant_message_id": Value::Null,
+            });
+            let out_steer = ev_sync.record_replay_ok(&step.mutation_id, &steer_reply, ts + 200);
+            let steer_evs = build_outbox_replay_events(
+                &out_steer,
+                step.method,
+                &step.params,
+                Ok(&steer_reply),
+                &step.host_id,
+            );
+            ensure!(
+                steer_evs.iter().any(|ev| matches!(
+                    ev,
+                    BackendEvent::ChatDelta { host_id, thread_id, .. }
+                        if host_id == "remote-gpu" && thread_id == MAIN_THREAD_ID
+                )) && steer_evs.iter().any(|ev| matches!(
+                    ev,
+                    BackendEvent::ChatOutboxApplied {
+                        host_id,
+                        thread_id,
+                        request_key,
+                        assistant_message_id: None,
+                        native_steer: true,
+                        user_message_sequence: Some(77),
+                    } if host_id == "remote-gpu"
+                        && thread_id == MAIN_THREAD_ID
+                        && request_key == &steer_key
+                )),
+                "chat.steer replay must emit ChatDelta + ChatOutboxApplied with remote host_id, got {steer_evs:?}"
+            );
+        }
 
         Ok::<Vec<&'static str>, anyhow::Error>(hits)
     })?;

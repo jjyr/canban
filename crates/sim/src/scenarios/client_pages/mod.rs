@@ -579,6 +579,7 @@ pub fn run(seed: u64) -> Result<u64> {
         insights_and_activity::verify(world, &fx, standalone_shells)?;
         multihost_and_preferences::verify(world, &fx)?;
         ui_probes::verify_ui_task_agent_mentions_and_mobile_mine(world)?;
+        ui_probes::verify_desktop_missed_delta_catchup_during_pending_turn(world)?;
 
         world.heal_and_quiesce(20_000)?;
         oracle.check_quiescent_invariants(world)?;

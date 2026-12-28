@@ -1948,6 +1948,7 @@ fn retained_web_tab_layer(ui: Ui, state: MobileState, tab: MobileTab) -> View {
 /// Reusable production mobile shell rendered by [`CanbanMobile`] and Gallery phone scenes.
 pub fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
     ui.set_mobile_shell(true);
+    crate::chats::turn_engine::mount_native_steer_reconcile_effect(ui);
     crate::links::set_mobile_card_opener(ui, move |cid| {
         state.push_card(cid, CardSegment::Conversation);
     });

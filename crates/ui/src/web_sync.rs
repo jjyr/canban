@@ -316,6 +316,7 @@ impl WebNetworkHealth {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingReplay {
     pub mutation_id: String,
+    pub host_id: String,
     pub kind: MutationKind,
     pub method: &'static str,
     pub params: Value,
@@ -341,6 +342,162 @@ pub enum ReplayOutcome {
     },
     StoppedConnection,
     NotFound,
+}
+
+/// Builds the ordered [`BackendEvent`]s to broadcast after an outbox replay step finishes
+/// (`record_replay_ok` or `record_replay_err_with_snapshot`).
+///
+/// Shared between browser WASM (`backend_web::flush_outbox`) and native DST (`crates/sim`)
+/// so `optimistic_online` replay-success metadata sync (`ChatOutboxApplied`) and terminal
+/// server-error rollback (`ChatOutboxFailed`) run through the exact same production mapping.
+pub fn build_outbox_replay_events(
+    outcome: &ReplayOutcome,
+    method: &str,
+    step_params: &Value,
+    reply_or_err: std::result::Result<&Value, &str>,
+    default_host_id: &str,
+) -> Vec<BackendEvent> {
+    let resolved_host_id = step_params
+        .get("host_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .unwrap_or(default_host_id)
+        .to_owned();
+
+    let extract_thread_id = |reply: Option<&Value>| -> Option<String> {
+        reply
+            .and_then(|r| r.get("message"))
+            .and_then(|m| m.get("thread_id"))
+            .and_then(Value::as_str)
+            .or_else(|| step_params.get("thread_id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+
+    let extract_request_key = |reply: Option<&Value>| -> Option<String> {
+        reply
+            .and_then(|r| r.get("message"))
+            .and_then(|m| m.get("client_request_key"))
+            .and_then(Value::as_str)
+            .or_else(|| {
+                step_params
+                    .get("client_request_key")
+                    .or_else(|| step_params.get("request_key"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+
+    let mut events = Vec::new();
+    match outcome {
+        ReplayOutcome::Applied {
+            method: applied_method,
+            emitted_chat_delta,
+        } => {
+            if let Ok(reply) = reply_or_err {
+                if *emitted_chat_delta
+                    && let Some(msg_val) = reply.get("message")
+                    && let Some(tid) = extract_thread_id(Some(reply))
+                {
+                    events.push(BackendEvent::ChatDelta {
+                        host_id: resolved_host_id.clone(),
+                        thread_id: tid,
+                        patch: None,
+                        message: Some(msg_val.clone()),
+                    });
+                }
+                if matches!(*applied_method, "chat.send" | "chat.steer")
+                    && let Some(tid) = extract_thread_id(Some(reply))
+                    && let Some(request_key) = extract_request_key(Some(reply))
+                {
+                    let assistant_message_id = reply
+                        .get("assistant_message_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let native_steer =
+                        reply.get("native_steer").and_then(Value::as_bool) == Some(true);
+                    let user_message_sequence = reply
+                        .get("message")
+                        .and_then(|m| m.get("sequence"))
+                        .and_then(Value::as_u64)
+                        .filter(|&seq| seq != u64::MAX);
+                    events.push(BackendEvent::ChatOutboxApplied {
+                        host_id: resolved_host_id,
+                        thread_id: tid,
+                        request_key,
+                        assistant_message_id,
+                        native_steer,
+                        user_message_sequence,
+                    });
+                }
+            }
+            if applied_method.starts_with("chat.") {
+                events.push(BackendEvent::local(AppEvent::Changed {
+                    topic: "chat",
+                    card_id: None,
+                }));
+            }
+        }
+        ReplayOutcome::PermanentFailed { message } => {
+            if matches!(method, "chat.send" | "chat.steer")
+                && let Some(tid) = extract_thread_id(None)
+                && let Some(request_key) = extract_request_key(None)
+            {
+                let err_text = if !message.trim().is_empty() {
+                    message.trim().to_owned()
+                } else {
+                    reply_or_err
+                        .err()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Failed to send message")
+                        .to_owned()
+                };
+                events.push(BackendEvent::ChatOutboxFailed {
+                    host_id: resolved_host_id,
+                    thread_id: tid,
+                    request_key,
+                    error: err_text,
+                });
+            }
+        }
+        ReplayOutcome::Conflict { fields } => {
+            if matches!(method, "chat.send" | "chat.steer")
+                && let Some(tid) = extract_thread_id(None)
+                && let Some(request_key) = extract_request_key(None)
+            {
+                let err_text = reply_or_err
+                    .err()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        if fields.is_empty() {
+                            "Sync conflict".to_owned()
+                        } else {
+                            format!("Sync conflict ({})", fields.join(", "))
+                        }
+                    });
+                events.push(BackendEvent::ChatOutboxFailed {
+                    host_id: resolved_host_id,
+                    thread_id: tid,
+                    request_key,
+                    error: err_text,
+                });
+            }
+        }
+        ReplayOutcome::RetryImmediate
+        | ReplayOutcome::RetryBackoff { .. }
+        | ReplayOutcome::StoppedConnection
+        | ReplayOutcome::NotFound => {}
+    }
+    events
 }
 
 /// Planned resync action returned by [`WebSyncEngine::on_ws_open_plan`].
@@ -901,9 +1058,16 @@ impl WebSyncEngine {
         } else {
             UpdateBase::default()
         };
+        let op_host_id = wire_params
+            .get("host_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .unwrap_or(&self.host_id)
+            .to_owned();
         let mutation = Mutation {
             id: mutation_id,
-            host_id: self.host_id.clone(),
+            host_id: op_host_id,
             card_id,
             kind,
             params: wire_params.clone(),
@@ -995,13 +1159,26 @@ impl WebSyncEngine {
                     sent_params,
                     was_retry_same_params,
                 } => {
-                    let (kind, block_key) = self
+                    let (kind, block_key, host_id) = self
                         .outbox
                         .ops
                         .iter()
                         .find(|m| m.id == mutation_id)
-                        .map(|m| (m.kind, Some(m.block_key())))
-                        .unwrap_or((MutationKind::CreateCard, None));
+                        .map(|m| {
+                            let hid = m
+                                .params
+                                .get("host_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|h| !h.is_empty())
+                                .or_else(|| {
+                                    (!m.host_id.trim().is_empty()).then_some(m.host_id.as_str())
+                                })
+                                .unwrap_or(&self.host_id)
+                                .to_owned();
+                            (m.kind, Some(m.block_key()), hid)
+                        })
+                        .unwrap_or_else(|| (MutationKind::CreateCard, None, self.host_id.clone()));
                     if let Some(key) = block_key {
                         blocked.insert(key);
                     }
@@ -1009,6 +1186,7 @@ impl WebSyncEngine {
                         .insert(mutation_id.clone(), (kind, was_retry_same_params));
                     ready.push(PendingReplay {
                         mutation_id,
+                        host_id,
                         kind,
                         method,
                         params: sent_params,

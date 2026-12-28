@@ -7,6 +7,10 @@ use crate::presenter::*;
 use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
+pub fn is_open(ui: Ui) -> bool {
+    !ui.utility_bar.popup.get_untracked().is_empty()
+}
+
 pub fn close(ui: Ui) {
     ui.utility_bar.popup.set(String::new());
     ui.terminals.focus.update(|n| *n += 1);

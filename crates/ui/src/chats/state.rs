@@ -14,10 +14,9 @@ use crate::InFlightMutationKind;
 use crate::presenter::{Ui, dispatch_complete_concurrent};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use canban_types::{
-    AcpSessionState, AppEvent, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus,
-    ChatSenderKind, ChatThread, ChatThreadSummary, GLOBAL_PROJECT_ID, HostConnectionState,
-    MAIN_THREAD_ID, OrchestratorConfig, PendingActionStatus, ResourceRef, Snapshot,
-    ThreadOwner,
+    AppEvent, ChatContentPart, ChatDeltaPatch, ChatMessage, ChatMessageStatus, ChatSenderKind,
+    ChatThread, ChatThreadSummary, GLOBAL_PROJECT_ID, HostConnectionState, MAIN_THREAD_ID,
+    OrchestratorConfig, PendingActionStatus, ResourceRef, Snapshot, ThreadOwner,
 };
 use nsh_core::prelude::*;
 use serde_json::{Value, json};
@@ -1702,74 +1701,7 @@ pub fn init(ui: Ui) {
         }
     });
 
-    // Reconcile confirmed native-steer `pending_turns` (`is_native_steer && assistant_message_id.is_none()`)
-    // once the snapshot reports the thread's ACP session settled non-active (`Idle` / `Failed` / `Closed`)
-    // and no `Streaming` message remains. Prevents a zero-output native steer on an active or background
-    // thread from stranding a stuck spinner or blocking FIFO queue auto-drain, while never pruning
-    // an in-flight RPC (`is_native_steer == false`) or a mid-fallback `Interrupted` gap.
-    effect(move || {
-        let has_native_steer_pending = ui.chats.pending_turns.with(|m| {
-            m.values()
-                .any(|p| p.is_native_steer && p.assistant_message_id.is_none())
-        });
-        if !has_native_steer_pending {
-            return;
-        }
-        let to_clear: Vec<String> = ui.chats.pending_turns.with_untracked(|pending_map| {
-            ui.snapshot.with(|snap| {
-                ui.chats.threads.with(|threads| {
-                    pending_map
-                        .iter()
-                        .filter_map(|(tid, pending)| {
-                            if !pending.is_native_steer || pending.assistant_message_id.is_some() {
-                                return None;
-                            }
-                            if thread_active_acp_state(snap, tid).is_some() {
-                                return None;
-                            }
-                            let summary_state = snap
-                                .chat_threads
-                                .iter()
-                                .find(|t| t.id == *tid)
-                                .and_then(|t| t.active_acp_state);
-                            // Keep armed across the brief `Interrupted` window during native-steer
-                            // rejection fallback (`cancel_acp_turn_and_reserve_steer -> prepare_acp_turn`)
-                            // unless the user explicitly cancelled this thread.
-                            if summary_state == Some(AcpSessionState::Interrupted)
-                                && !ui
-                                    .chats
-                                    .cancelled_threads
-                                    .with_untracked(|s| s.contains(tid))
-                            {
-                                return None;
-                            }
-                            let entry = threads.get(tid)?;
-                            let has_streaming = entry
-                                .messages
-                                .iter()
-                                .any(|m| m.status == ChatMessageStatus::Streaming);
-                            if has_streaming {
-                                return None;
-                            }
-                            let confirmed_user_msg = entry.messages.iter().any(|m| {
-                                !is_placeholder_message(m)
-                                    && m.client_request_key.as_deref()
-                                        == Some(pending.request_key.as_str())
-                            });
-                            confirmed_user_msg.then(|| tid.clone())
-                        })
-                        .collect()
-                })
-            })
-        });
-        if !to_clear.is_empty() {
-            ui.chats.pending_turns.update(|m| {
-                for tid in &to_clear {
-                    m.remove(tid);
-                }
-            });
-        }
-    });
+    turn_engine::mount_native_steer_reconcile_effect(ui);
 
     // Auto-drain FIFO queue across ALL threads with queued messages when a streaming turn finishes naturally.
     let was_streaming: Stored<BTreeMap<String, bool>> = stored(BTreeMap::new());
@@ -1866,11 +1798,12 @@ pub fn init(ui: Ui) {
     });
 
     let selected = computed(move || {
-        let on_chats = ui.page.get() == "chats";
+        let on_chats = !ui.narrow.get() && ui.page.get() == "chats";
         let tid = ui.chats.selected_thread.get();
         let epoch = ui.chats.epoch.get();
         let ready = ui.snapshot_ready.get();
         let (snapshot_catchup_seq, tid_host) = if on_chats && ready && !tid.is_empty() {
+            let pending_turn = ui.chats.pending_turns.with(|m| m.get(&tid).cloned());
             ui.snapshot.with(|s| {
                 let host = s.host_of(&tid);
                 let host = if host.is_empty() {
@@ -1878,24 +1811,18 @@ pub fn init(ui: Ui) {
                 } else {
                     host.to_owned()
                 };
-                let pending_local = ui
-                    .chats
-                    .pending_turns
-                    .with_untracked(|m| m.contains_key(&tid));
-                let catchup_seq = if pending_local || s.is_host_offline(&host) {
-                    None
-                } else {
-                    s.chat_threads
-                        .iter()
-                        .find(|t| t.id == tid)
-                        .map(|t| t.last_sequence)
-                        .filter(|&seq| {
-                            ui.chats.threads.with_untracked(|m| {
-                                m.get(&tid)
-                                    .is_some_and(|st| st.initialized && seq > st.highwater_sequence)
-                            })
-                        })
-                };
+                let (local_initialized, local_highwater) = ui.chats.threads.with_untracked(|m| {
+                    m.get(&tid)
+                        .map_or((false, 0), |st| (st.initialized, st.highwater_sequence))
+                });
+                let catchup_seq = turn_engine::compute_snapshot_catchup_seq(
+                    s,
+                    &tid,
+                    &host,
+                    pending_turn.as_ref(),
+                    local_initialized,
+                    local_highwater,
+                );
                 (catchup_seq, host)
             })
         } else {
@@ -1923,9 +1850,15 @@ pub fn init(ui: Ui) {
     let last_actions_by_thread: Stored<BTreeMap<String, Vec<(String, PendingActionStatus)>>> =
         stored(BTreeMap::new());
     let last_selected_tid = stored(String::new());
+    let last_selected_trigger = stored((false, String::new(), 0u64, 0u64, false));
     effect(move || {
-        let (on_chats, tid, _epoch, _resync_epoch, ready, _snapshot_last_seq) = selected.get();
+        let (on_chats, tid, epoch, resync_epoch, ready, snapshot_last_seq) = selected.get();
+        let trigger = (on_chats, tid.clone(), epoch, resync_epoch, ready);
+        let base_changed = last_selected_trigger.replace(trigger.clone()) != trigger;
         if !on_chats || !ready {
+            return;
+        }
+        if !base_changed && snapshot_last_seq.is_none() {
             return;
         }
         let thread_valid = !tid.is_empty()
@@ -2008,6 +1941,7 @@ pub fn init(ui: Ui) {
                 .as_deref()
                 .filter(|_| ready)
                 .map(|tid| {
+                    let pending_turn = ui.chats.pending_turns.with(|m| m.get(tid).cloned());
                     ui.snapshot.with(|s| {
                         let host = s.host_of(tid);
                         let host = if host.is_empty() {
@@ -2015,25 +1949,20 @@ pub fn init(ui: Ui) {
                         } else {
                             host.to_owned()
                         };
-                        let pending_local = ui
-                            .chats
-                            .pending_turns
-                            .with_untracked(|m| m.contains_key(tid));
-                        let catchup_seq = if pending_local || s.is_host_offline(&host) {
-                            None
-                        } else {
-                            s.chat_threads
-                                .iter()
-                                .find(|t| t.id == tid)
-                                .map(|t| t.last_sequence)
-                                .filter(|&seq| {
-                                    ui.chats.threads.with_untracked(|m| {
-                                        m.get(tid).is_some_and(|st| {
-                                            st.initialized && seq > st.highwater_sequence
-                                        })
-                                    })
+                        let (local_initialized, local_highwater) =
+                            ui.chats.threads.with_untracked(|m| {
+                                m.get(tid).map_or((false, 0), |st| {
+                                    (st.initialized, st.highwater_sequence)
                                 })
-                        };
+                            });
+                        let catchup_seq = turn_engine::compute_snapshot_catchup_seq(
+                            s,
+                            tid,
+                            &host,
+                            pending_turn.as_ref(),
+                            local_initialized,
+                            local_highwater,
+                        );
                         (catchup_seq, host)
                     })
                 })
@@ -2050,13 +1979,18 @@ pub fn init(ui: Ui) {
             };
             (ready, epoch, resync_epoch, other, snapshot_catchup_seq)
         });
+        let last_right_trigger = stored((false, 0u64, 0u64, None::<String>));
         effect(move || {
-            let (ready, _epoch, _resync_epoch, Some(other_tid), _snapshot_last_seq) =
-                right_selected.get()
-            else {
+            let (ready, epoch, resync_epoch, other, snapshot_last_seq) = right_selected.get();
+            let trigger = (ready, epoch, resync_epoch, other.clone());
+            let base_changed = last_right_trigger.replace(trigger.clone()) != trigger;
+            let Some(other_tid) = other else {
                 return;
             };
             if !ready {
+                return;
+            }
+            if !base_changed && snapshot_last_seq.is_none() {
                 return;
             }
             if ui.page.get_untracked() == "chats"
@@ -2320,16 +2254,10 @@ fn record_chat_delta_for_observers(ui: Ui, thread_id: &str, patch: ChatDeltaPatc
     let _ = ui.chats.sync_cursors.delta_seq.try_set(next);
 }
 
-pub fn apply_chat_delta_event(
-    ui: Ui,
-    host_id: &str,
-    thread_id: &str,
-    patch: Option<Value>,
-    message: Option<Value>,
-) {
+pub(crate) fn resolve_event_thread_key(ui: Ui, host_id: &str, thread_id: &str) -> String {
     let tid = thread_id.trim();
     if tid.is_empty() {
-        return;
+        return String::new();
     }
     let selected_tid = ui.chats.selected_thread.try_get().unwrap_or_default();
     let other_pane = other_pane_selected_thread(ui);
@@ -2337,7 +2265,7 @@ pub fn apply_chat_delta_event(
         .as_ref()
         .map(|(tid, _)| tid.as_str())
         .unwrap_or("");
-    let qualified_tid = ui.snapshot.with_untracked(|snap| {
+    ui.snapshot.with_untracked(|snap| {
         ui.chats.threads.with_untracked(|cached| {
             let primary = resolve_chat_delta_thread_key(snap, cached, &selected_tid, host_id, tid);
             if primary != selected_tid
@@ -2352,7 +2280,26 @@ pub fn apply_chat_delta_event(
             }
             primary
         })
-    });
+    })
+}
+
+pub fn apply_chat_delta_event(
+    ui: Ui,
+    host_id: &str,
+    thread_id: &str,
+    patch: Option<Value>,
+    message: Option<Value>,
+) {
+    let qualified_tid = resolve_event_thread_key(ui, host_id, thread_id);
+    if qualified_tid.is_empty() {
+        return;
+    }
+    let selected_tid = ui.chats.selected_thread.try_get().unwrap_or_default();
+    let other_pane = other_pane_selected_thread(ui);
+    let other_selected_tid = other_pane
+        .as_ref()
+        .map(|(tid, _)| tid.as_str())
+        .unwrap_or("");
 
     let left_selected = selected_tid == qualified_tid;
     let right_selected = !other_selected_tid.is_empty() && other_selected_tid == qualified_tid;
@@ -2669,7 +2616,7 @@ pub fn apply_chat_delta_event(
     if let Some(seq) = mark_read_seq {
         mark_thread_read(ui, qualified_tid.clone(), seq);
     }
-    if needs_fallback && is_selected {
+    if needs_fallback && is_selected && !ui.narrow.get_untracked() {
         load_thread_messages_inner(ui, qualified_tid, true, true);
     }
 }

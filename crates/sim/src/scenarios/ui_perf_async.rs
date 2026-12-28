@@ -2742,6 +2742,9 @@ fn wan_card_edit_optimistic_and_unblocked(
     );
 
     // 4. Repeat with `Err` at t=15,000ms: rollback + preserve draft + re-open edit mode + failure toast!
+    //    Also clear `sidebar_focused` right before clicking Save (simulating editor blur /
+    //    `workbench_ref.on_focus_out`) to prove clicking Save in the Right Workbench Task panel
+    //    always dispatches `card.update` regardless of sidebar focus state.
     s.press("Edit")?;
     s.act(|ui| {
         let key = "card:card-wan-a".to_owned();
@@ -2750,6 +2753,7 @@ fn wan_card_edit_optimistic_and_unblocked(
             d.body = "WAN Failed Edit Body".into();
             canban_ui::drafts::put(ui, key, d);
         }
+        canban_ui::files::sidebar::set_focused(ui, false);
     })?;
     s.press("Save")?;
 
@@ -2991,6 +2995,376 @@ fn mutation_policy_exhaustiveness_gate(world: &mut SimWorld) -> Result<()> {
     Ok(())
 }
 
+/// Regression coverage for:
+/// (a) New-card modal explicit `Create` direct submit vs global `card_submit` popup gating,
+/// (b) Right-sidebar focus robustness across non-code inputs/buttons, inline editor unmount,
+///     sidebar keyboard shortcuts (`alt+2`), `main_ref` focus handoff, and sidebar close.
+fn new_card_submit_and_sidebar_focus_regressions(
+    world: &mut SimWorld,
+    now_ms: u64,
+    seed: u64,
+) -> Result<()> {
+    let snap = build_fixture_at(1, now_ms, "p1", "/tmp/sim-direct-submit");
+    let first_card_id = snap
+        .cards
+        .first()
+        .map(|c| c.id.clone())
+        .context("expected at least one card in fixture")?;
+
+    let mut s = PerfSession::new_with_size(
+        now_ms,
+        seed + 53,
+        snap.clone(),
+        "board",
+        true,
+        (1440.0, 900.0),
+    )?;
+    for req in s.requests() {
+        s.respond(req, Ok(json!({ "ok": true })))?;
+    }
+
+    // --- (a) New-card modal direct submit vs global shortcut gate ---
+    let init_snap = snap.clone();
+    s.act(move |ui| {
+        ui.accept_snapshot(init_snap);
+        ui.new_card();
+    })?;
+    let draft_key = s.read(|ui| {
+        ensure_eq_or_none(ui.page.get_untracked() == "new-card").and_then(|_| {
+            ui.drafts
+                .with(|all| all.keys().find(|k| k.starts_with("new-card:")).cloned())
+        })
+    })?;
+    let draft_key = draft_key.context("expected new-card draft key after ui.new_card()")?;
+
+    let draft_key_fill = draft_key.clone();
+    s.act(move |ui| {
+        let mut d = ui
+            .drafts
+            .with(|all| all.get(&draft_key_fill).cloned())
+            .unwrap_or_default();
+        d.project_id = "p1".into();
+        d.title = "Direct Submit Task".into();
+        d.body = "Created with popup open".into();
+        canban_ui::drafts::put(ui, draft_key_fill, d);
+        canban_ui::utilities::open(ui, "card-project");
+        files_sidebar::set_focused(ui, false);
+    })?;
+
+    let (popup_open, sidebar_focused_before) = s.read(|ui| {
+        (
+            canban_ui::utilities::is_open(ui),
+            files_sidebar::is_focused(ui),
+        )
+    })?;
+    ensure!(
+        popup_open && !sidebar_focused_before,
+        "expected utility_bar.popup non-empty and sidebar unfocused before submit checks"
+    );
+
+    // Global keyboard shortcut (`SUBMIT_KEY`) MUST remain gated by `utility_bar.popup`.
+    let submit_stroke =
+        nsh_core::keymap::Keystroke::parse_with(canban_ui::commands::shortcuts::SUBMIT_KEY, true)
+            .context("invalid SUBMIT_KEY keystroke")?;
+    if let nsh_core::keymap::KeyMatch::Fire(cmd_id) =
+        s.mounted.keymap.find(submit_stroke, true, false)
+    {
+        s.event(
+            nsh_core::ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(nsh_core::PayloadValue::Number(cmd_id as f64)),
+        )?;
+    }
+    let gated_rpcs: Vec<_> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "card.create")
+        .collect();
+    ensure!(
+        gated_rpcs.is_empty(),
+        "global card_submit shortcut must remain gated while utility_bar.popup is open"
+    );
+
+    // Explicit `Create` button MUST dispatch `card.create` directly even while
+    // `utility_bar.popup` is non-empty and the sidebar is unfocused.
+    s.press("Create")?;
+    let mut create_req = None;
+    for req in s.requests() {
+        if req.method == "card.create" {
+            create_req = Some(req);
+        } else {
+            s.respond(req, Ok(json!({ "ok": true })))?;
+        }
+    }
+    let create_req = create_req.context("pressing Create did not dispatch card.create")?;
+    ensure!(
+        create_req.params["title"] == "Direct Submit Task"
+            && create_req.params["body"] == "Created with popup open"
+            && create_req.params["project_id"] == "p1",
+        "unexpected card.create params: {:?}",
+        create_req.params
+    );
+
+    // Double-submit protection while `card.create` is still pending:
+    // `is_method_pending("card.create")` is true, so `Create` is mounted and disabled,
+    // and a second press cannot dispatch a duplicate RPC.
+    ensure!(
+        s.read(|ui| ui.is_method_pending("card.create"))?,
+        "expected card.create to be tracked as pending while in flight"
+    );
+    let create_label = s
+        .mounted
+        .order
+        .iter()
+        .copied()
+        .find(|&id| {
+            s.mounted.visible(id) && s.mounted.text_of(id).is_some_and(|t| t.trim() == "Create")
+        })
+        .context("expected mounted Create button while card.create is in flight")?;
+    ensure!(
+        s.mounted.is_disabled(create_label),
+        "Create button must be disabled while card.create is in flight"
+    );
+    if let Some(create_btn) = s.action_node("Create") {
+        let _ = s.event(create_btn, EventKind::Press, &EventPayload::None);
+    }
+    let duplicate_creates: Vec<_> = s
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "card.create")
+        .collect();
+    ensure!(
+        duplicate_creates.is_empty(),
+        "Create button must not double-submit while card.create is pending"
+    );
+
+    // Complete `card.create` and verify draft cleanup.
+    let mut created_card = snap.cards[0].clone();
+    created_card.id = "card-created-direct".into();
+    created_card.title = "Direct Submit Task".into();
+    created_card.body = "Created with popup open".into();
+    s.respond(create_req, Ok(json!(created_card)))?;
+    let draft_key_check = draft_key.clone();
+    let draft_still_present =
+        s.read(move |ui| ui.drafts.with(|all| all.contains_key(&draft_key_check)))?;
+    ensure!(
+        !draft_still_present,
+        "expected new-card draft to be cleared after successful card.create"
+    );
+    world.hit("ui_perf_async.new_card_direct_submit_with_popup_open");
+
+    // --- (b) Right-sidebar focus robustness ---
+    let card_to_open = first_card_id.clone();
+    s.act(move |ui| {
+        canban_ui::utilities::close(ui);
+        ui.navigate("board");
+        ui.open_card(card_to_open);
+        files_sidebar::open_tab(ui, WorkbenchTab::Board);
+    })?;
+    for req in s.requests() {
+        let reply = match req.method {
+            "card.timeline" => json!({ "events": [] }),
+            _ => json!({ "ok": true }),
+        };
+        s.respond(req, Ok(reply))?;
+    }
+
+    let (open_now, focused_now, tab_now) = s.read(|ui| {
+        (
+            files_sidebar::is_open(ui),
+            files_sidebar::is_focused(ui),
+            files_sidebar::active_tab(ui),
+        )
+    })?;
+    ensure!(
+        open_now && focused_now && tab_now == WorkbenchTab::Board,
+        "expected sidebar open+focused on Board tab, got ({open_now}, {focused_now}, {tab_now:?})"
+    );
+
+    // Enter inline Task edit mode (`MarkdownInput`) inside the Right Workbench, focus an
+    // input inside the workbench, then click `Close` to unmount the inline editor (which
+    // fires `workbench_ref.on_focus_out`). `sidebar_focused` must stay true!
+    s.press("Edit")?;
+    let editor_node = s
+        .mounted
+        .order
+        .iter()
+        .copied()
+        .find(|&id| {
+            s.mounted.visible(id)
+                && s.mounted
+                    .abs_rect(id)
+                    .is_some_and(|(x, _, w, h)| x >= 800.0 && w > 0.0 && h > 0.0)
+                && s.mounted
+                    .nodes
+                    .get(&id)
+                    .is_some_and(|n| matches!(n.kind, Some(nsh_core::ViewKind::Input)))
+        })
+        .context("expected visible editor Input inside Right Workbench Task editor")?;
+    s.core
+        .set_states(editor_node, nsh_core::tailwind::state::FOCUSED);
+    s.event(editor_node, EventKind::Focus, &EventPayload::None)?;
+    // Click the Task editor's `Close` button (inside Right Workbench) to unmount the editor.
+    let close_btn = s
+        .mounted
+        .order
+        .iter()
+        .copied()
+        .rev()
+        .find_map(|id| {
+            if s.mounted.visible(id)
+                && s.mounted
+                    .abs_rect(id)
+                    .is_some_and(|(x, _, w, _)| x >= 800.0 && w > 0.0)
+                && s.mounted.text_of(id).is_some_and(|t| t.trim() == "Close")
+            {
+                s.mounted
+                    .ancestors(id)
+                    .find(|anc| s.core.listens(*anc, EventKind::Press))
+            } else {
+                None
+            }
+        })
+        .context("expected pressable Close button inside Right Workbench Task editor")?;
+    s.event(close_btn, EventKind::Press, &EventPayload::None)?;
+    // Advance frames so `workbench_ref.on_focus_out`'s `next_frame().await` task runs.
+    s.tick_clock(32)?;
+    s.pump()?;
+
+    ensure!(
+        !s.mounted.nodes.contains_key(&editor_node),
+        "expected inline Task editor Input to unmount after pressing Close"
+    );
+
+    let focused_after_unmount = s.read(files_sidebar::is_focused)?;
+    ensure!(
+        focused_after_unmount,
+        "unmounting inline Task editor / clicking Close inside Right Workbench must preserve sidebar_focused"
+    );
+
+    // Sidebar keyboard shortcut `alt+2` must remain active and switch Board -> Diff.
+    let alt2 = nsh_core::keymap::Keystroke::parse_with("alt+2", true)
+        .context("invalid keystroke alt+2")?;
+    let nsh_core::keymap::KeyMatch::Fire(alt2_id) = s.mounted.keymap.find(alt2, true, false) else {
+        return Err(anyhow!(
+            "expected alt+2 sidebar shortcut to remain active while sidebar_focused=true"
+        ));
+    };
+    s.event(
+        nsh_core::ROOT_ID,
+        EventKind::KeyCommand,
+        &EventPayload::Value(nsh_core::PayloadValue::Number(alt2_id as f64)),
+    )?;
+    for req in s.requests() {
+        s.respond(req, Ok(json!({ "ok": true })))?;
+    }
+    let tab_after_alt2 = s.read(files_sidebar::active_tab)?;
+    ensure!(
+        tab_after_alt2 == WorkbenchTab::Diff,
+        "expected alt+2 to switch Right Workbench to Diff, got {tab_after_alt2:?}"
+    );
+
+    // Pressing inside `main_ref` (left pane, x < 600) MUST clear `sidebar_focused`.
+    let main_press_node = s
+        .mounted
+        .order
+        .iter()
+        .copied()
+        .find_map(|id| {
+            if s.mounted.visible(id)
+                && s.mounted
+                    .abs_rect(id)
+                    .is_some_and(|(x, y, w, h)| x < 600.0 && y > 60.0 && w > 40.0 && h > 20.0)
+            {
+                s.mounted
+                    .ancestors(id)
+                    .find(|anc| s.core.listens(*anc, EventKind::PressDown))
+            } else {
+                None
+            }
+        })
+        .context("expected main_ref PressDown target in left pane")?;
+    s.event(main_press_node, EventKind::PressDown, &EventPayload::None)?;
+    s.tick_clock(32)?;
+    s.pump()?;
+
+    let focused_after_main = s.read(files_sidebar::is_focused)?;
+    ensure!(
+        !focused_after_main,
+        "pressing main_ref must clear sidebar_focused"
+    );
+
+    // Sidebar `alt+3` shortcut must no longer switch tabs when `sidebar_focused == false`.
+    let alt3 = nsh_core::keymap::Keystroke::parse_with("alt+3", true)
+        .context("invalid keystroke alt+3")?;
+    if let nsh_core::keymap::KeyMatch::Fire(alt3_id) = s.mounted.keymap.find(alt3, true, false) {
+        s.event(
+            nsh_core::ROOT_ID,
+            EventKind::KeyCommand,
+            &EventPayload::Value(nsh_core::PayloadValue::Number(alt3_id as f64)),
+        )?;
+    }
+    let tab_after_main_alt3 = s.read(files_sidebar::active_tab)?;
+    ensure!(
+        tab_after_main_alt3 == WorkbenchTab::Diff,
+        "alt+3 must not switch sidebar tab after main_ref cleared sidebar_focused, got {tab_after_main_alt3:?}"
+    );
+
+    // Focusing a focusable element inside `main_ref` via keyboard focus (`on_focus_in`) also clears `sidebar_focused`.
+    s.act(|ui| {
+        files_sidebar::open_tab(ui, WorkbenchTab::Board);
+    })?;
+    ensure!(
+        s.read(files_sidebar::is_focused)?,
+        "re-opening sidebar tab must set sidebar_focused=true"
+    );
+    let main_focus_node = s
+        .mounted
+        .order
+        .iter()
+        .copied()
+        .find(|&id| {
+            s.mounted.visible(id)
+                && s.mounted
+                    .abs_rect(id)
+                    .is_some_and(|(x, _, w, h)| x < 600.0 && w > 0.0 && h > 0.0)
+                && s.core.listens(id, EventKind::Focus)
+        })
+        .context("expected focusable node inside main_ref")?;
+    s.core
+        .set_states(main_focus_node, nsh_core::tailwind::state::FOCUSED);
+    s.event(main_focus_node, EventKind::Focus, &EventPayload::None)?;
+    s.tick_clock(32)?;
+    s.pump()?;
+    ensure!(
+        !s.read(files_sidebar::is_focused)?,
+        "focusing main_ref via on_focus_in must clear sidebar_focused"
+    );
+
+    // Closing the sidebar also clears `sidebar_focused`.
+    s.act(|ui| {
+        files_sidebar::open_tab(ui, WorkbenchTab::Board);
+    })?;
+    ensure!(
+        s.read(files_sidebar::is_focused)?,
+        "re-opening sidebar tab must set sidebar_focused=true"
+    );
+    s.act(files_sidebar::close)?;
+    let (open_closed, focused_closed) =
+        s.read(|ui| (files_sidebar::is_open(ui), files_sidebar::is_focused(ui)))?;
+    ensure!(
+        !open_closed && !focused_closed,
+        "closing sidebar must clear both sidebar_open and sidebar_focused"
+    );
+
+    world.hit("ui_perf_async.right_sidebar_focus_robustness");
+    Ok(())
+}
+
+fn ensure_eq_or_none(cond: bool) -> Option<()> {
+    cond.then_some(())
+}
+
 pub fn run(seed: u64) -> Result<u64> {
     let config = SimWorldConfig::desktop_default(seed, "ui_perf_async");
     run_with_world(config, |world| {
@@ -3007,6 +3381,7 @@ pub fn run(seed: u64) -> Result<u64> {
         surface_switch_retention(world, now_ms, seed)?;
         optimistic_ux_and_desktop_invariants(world, now_ms, seed)?;
         wan_card_edit_optimistic_and_unblocked(world, now_ms, seed)?;
+        new_card_submit_and_sidebar_focus_regressions(world, now_ms, seed)?;
         mutation_policy_exhaustiveness_gate(world)?;
         super::ui_conversation_create_async::desktop_chat_cache_gap_and_reload_regressions(
             world, now_ms, seed,

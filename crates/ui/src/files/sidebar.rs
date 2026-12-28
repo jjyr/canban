@@ -47,6 +47,14 @@ pub fn is_open(ui: Ui) -> bool {
     ui.files.sidebar_open.get_untracked()
 }
 
+pub fn is_focused(ui: Ui) -> bool {
+    ui.files.sidebar_focused.get_untracked()
+}
+
+pub fn set_focused(ui: Ui, focused: bool) {
+    ui.files.sidebar_focused.set(focused);
+}
+
 pub fn active_tab(ui: Ui) -> WorkbenchTab {
     ui.files.workbench_tab.get_untracked()
 }
@@ -421,6 +429,7 @@ pub fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
     let focus_gen = stored(0u64);
 
     main_ref.on_focus_in(move || {
+        focus_gen.with(|g| *g = g.wrapping_add(1));
         ui.files.sidebar_focused.set(false);
     });
     workbench_ref.on_focus_in(move || {
@@ -431,22 +440,31 @@ pub fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
         let epoch = focus_gen.with(|g| *g);
         ui.spawn(async move {
             next_frame().await;
-            // Preserve focus if focus moved into a child editor or hosted shell terminal.
+            // Preserve focus if another focus/press event superseded this focus_out.
             if focus_gen.with(|g| *g) != epoch {
+                return;
+            }
+            if !ui.files.sidebar_open.get_untracked() {
+                ui.files.sidebar_focused.set(false);
                 return;
             }
             if has_any_focused_editor_untracked(ui) {
                 return;
             }
-            if ui.files.workbench_tab.get_untracked() == WorkbenchTab::Shell
-                && ui.files.sidebar_open.get_untracked()
-                && ui.files.sidebar_focused.get_untracked()
-            {
-                // Hosted native PTY canvas can trigger DOM focus_out while holding native focus;
-                // clicking or focusing main_ref clears sidebar_focused explicitly.
-                return;
+            // Clear sidebar focus only when focus genuinely moved out to an overlay/modal
+            // outside the workspace. Clicking non-focusable sidebar buttons, unmounting inline
+            // Task/comment/annotation editors, or focusing hosted native views (like the Shell
+            // PTY) can drop DOM focus-within to `None` while the user is still in the workbench;
+            // clicking or focusing `main_ref` or closing the sidebar clears `sidebar_focused`
+            // explicitly.
+            let pane = ui.focused_pane();
+            let overlay_active = pane.page.get_untracked() == "new-card"
+                || pane.has_blocking_overlay()
+                || !ui.utility_bar.popup.get_untracked().is_empty()
+                || ui.files.has_modal_open_untracked();
+            if overlay_active {
+                ui.files.sidebar_focused.set(false);
             }
-            ui.files.sidebar_focused.set(false);
         });
     });
 
@@ -492,7 +510,10 @@ pub fn workspace(ui: Ui, main: impl IntoElement) -> impl IntoElement {
                                 .min_w(px(0.))
                                 .min_h(px(0.))
                                 .overflow_hidden()
-                                .on_press_down(move || ui.files.sidebar_focused.set(false))
+                                .on_press_down(move || {
+                                    focus_gen.with(|g| *g = g.wrapping_add(1));
+                                    ui.files.sidebar_focused.set(false);
+                                })
                                 .child(main),
                         ),
                 )
@@ -2988,6 +3009,8 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
         ..ui
     };
     crate::review::init_compact(diff_ui);
+    let last_diff_cwd = stored(diff_ui.review_state.checkout_cwd.get_untracked());
+    let last_git_rev = stored(ui.files.workbench_git_revision.get_untracked());
 
     effect(move || {
         let checkout = active_checkout.get();
@@ -3024,10 +3047,11 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
                 .repository
                 .with_untracked(Option::is_some);
         let repo_changed = diff_ui.review_state.repository.get_untracked() != next_repo;
-        let cwd_changed = diff_ui.review_state.checkout_cwd.get_untracked() != next_cwd;
+        let cwd_changed = last_diff_cwd.with(|prev| *prev != next_cwd);
         let proj_changed =
             diff_project.get_untracked() != next_pid || diff_card.get_untracked() != next_card;
         if proj_changed || cwd_changed || repo_changed {
+            last_diff_cwd.replace(next_cwd.clone());
             let has_next_checkout = !next_pid.is_empty() || next_repo.is_some();
             crate::review::bind_repository(diff_ui, next_repo.clone());
             batch(move || {
@@ -3051,6 +3075,7 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
             });
             super::workbench_annotations::sync_workbench_draft_scope(ui, checkout.as_ref());
             if had_checkout && has_next_checkout && diff_ui.has_rpc_dispatcher() {
+                last_git_rev.replace(ui.files.workbench_git_revision.get_untracked());
                 crate::review::invalidate_reads(diff_ui);
                 crate::review::load_refs_and_compare(diff_ui, true);
                 if diff_ui.review_state.compact_commits_open.get_untracked() {
@@ -3064,7 +3089,6 @@ fn workbench_diff(ui: Ui) -> impl IntoElement {
         }
     });
 
-    let last_git_rev = stored(ui.files.workbench_git_revision.get_untracked());
     effect(move || {
         if let Some(path) = ui.files.workbench_diff_file.get() {
             let _ = ui.files.workbench_diff_file.try_set(None);

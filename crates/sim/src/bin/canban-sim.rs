@@ -1122,6 +1122,8 @@ const UI_PERF_ASYNC_REQUIRED_COVERAGE: &[&str] = &[
     "ui_perf_async.optimistic_rollback_and_failure_notice",
     "ui_perf_async.desktop_ux_invariants",
     "ui_perf_async.wan_card_edit_optimistic_and_unblocked",
+    "ui_perf_async.new_card_direct_submit_with_popup_open",
+    "ui_perf_async.right_sidebar_focus_robustness",
     "ui_perf_async.mutation_policy_exhaustive",
     "desktop_ui.chat_cache_lru_bounded",
     "desktop_ui.chat_delta_gap_recovered",

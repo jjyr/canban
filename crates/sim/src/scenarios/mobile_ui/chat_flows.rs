@@ -1660,6 +1660,1096 @@ pub(super) fn verify_mobile_chat_ux_regressions(
         "Mobile Task Card on CardSegment::Diff must NOT render 'Switch Engine or Model' ACP switcher"
     );
 
+    // Regression: Mobile WebUI optimistic `chat.send` (`pending_turns` armed at baseline=10)
+    // where user msg (seq=11) landed locally and WS missed the completed assistant reply (seq=12).
+    // When snapshot refreshes with `last_sequence = 12` and `active_acp_state = None`, Mobile
+    // must NOT skip `chat.messages.list` (`SkipCaughtUpDuringPendingTurn`) and must render both
+    // the sent message and the completed reply, while keeping `ui.chats.selected_thread` synced.
+    *current_msgs.lock().unwrap() = vec![
+        make_msg(
+            10,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Previous reply seq 10".to_owned(),
+            }],
+            None,
+        ),
+        make_msg(
+            11,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Mobile sent message seq 11".to_owned(),
+            }],
+            Some("mob-sync-req-11"),
+        ),
+    ];
+    reopen_chat(&mut core, &mut mounted, true)?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+
+    let tid_sync = thread_id.clone();
+    let sel_cell = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let sel_cell_cb = std::sync::Arc::clone(&sel_cell);
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            *sel_cell_cb.lock().unwrap() = ui.chats.selected_thread.get_untracked();
+            ui.chats.pending_turns.update(|m| {
+                m.insert(
+                    tid_sync.clone(),
+                    canban_ui::chats::state::PendingTurnState {
+                        started_at_ms: now_ms,
+                        request_key: "mob-sync-req-11".to_owned(),
+                        assistant_message_id: None,
+                        baseline_sequence: 10,
+                        is_native_steer: false,
+                    },
+                );
+            });
+        }),
+    )?;
+    let selected_after_open = sel_cell.lock().unwrap().clone();
+    ensure!(
+        selected_after_open == thread_id,
+        "Mobile thread view must track ui.chats.selected_thread (expected {thread_id}, got {selected_after_open})"
+    );
+
+    // Server now has the completed assistant reply at seq=12, while WS missed the delta.
+    current_msgs.lock().unwrap().push(make_msg(
+        12,
+        MAIN_BOT_ID,
+        ChatSenderKind::Bot,
+        ChatMessageStatus::Completed,
+        vec![ChatContentPart::Text {
+            text: "Completed reply seq 12 after missed delta".to_owned(),
+        }],
+        None,
+    ));
+    driver.lock().sent_log.clear();
+    let tid_snap = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.snapshot.update(|s| {
+                if let Some(t) = s.chat_threads.iter_mut().find(|t| t.id == tid_snap) {
+                    t.last_sequence = 12;
+                    t.active_acp_state = None;
+                }
+            });
+        }),
+    )?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    ensure!(
+        driver
+            .lock()
+            .sent_log
+            .iter()
+            .any(|(m, _)| *m == "chat.messages.list"),
+        "Mobile chat must fetch chat.messages.list when summary_last_sequence=12 exceeds local_highwater=11 during pending turn"
+    );
+    ensure!(
+        mounted.contains_text("Mobile sent message seq 11")
+            && mounted.contains_text("Completed reply seq 12 after missed delta"),
+        "Mobile chat must display both the sent message (seq 11) and completed reply (seq 12) after snapshot refresh"
+    );
+
+    // Regression: Mobile zero-output native-steer cleanup & FIFO queue auto-drain.
+    // Arm a confirmed native-steer (`is_native_steer: true, assistant_message_id: None`,
+    // confirmed user message present in thread cache, no streaming message) with a queued
+    // follow-up message -> verify it stays armed during `Interrupted` fallback -> transition
+    // ACP session to `Idle` -> assert Mobile automatically clears `pending_turns` AND drains/
+    // dispatches the queued follow-up message. Also verify background mobile thread cleanup.
+    current_msgs.lock().unwrap().push(make_msg(
+        13,
+        "user",
+        ChatSenderKind::User,
+        ChatMessageStatus::Completed,
+        vec![ChatContentPart::Text {
+            text: "Mobile native steer seq 13".to_owned(),
+        }],
+        Some("mob-native-steer-13"),
+    ));
+    let tid_ns = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            let mut next = ui.snapshot.get_untracked();
+            let t = next
+                .chat_threads
+                .iter_mut()
+                .find(|t| t.id == tid_ns)
+                .expect("mobile thread in snapshot");
+            t.last_sequence = 13;
+            t.active_acp_state = Some(AcpSessionState::Running);
+            ui.accept_snapshot(next);
+        }),
+    )?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    // Drain any follow-up `chat.mark_read` spawned after seq 13 reconciliation.
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+
+    // Arm confirmed native-steer pending turn + enqueue a follow-up message in Mobile's FIFO queue.
+    let tid_arm = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            ui.chats.cancelled_threads.update(|s| {
+                s.remove(&tid_arm);
+            });
+            ui.chats.pending_turns.update(|m| {
+                m.insert(
+                    tid_arm.clone(),
+                    canban_ui::chats::state::PendingTurnState {
+                        started_at_ms: now_ms,
+                        request_key: "mob-native-steer-13".to_owned(),
+                        assistant_message_id: None,
+                        baseline_sequence: 13,
+                        is_native_steer: true,
+                    },
+                );
+            });
+            ui.chats.queued_messages.update(|q| {
+                q.insert(
+                    tid_arm.clone(),
+                    vec![canban_ui::chats::state::QueuedChatMessage {
+                        id: "mob-queued-after-steer".to_owned(),
+                        text: "Follow-up after zero-output native steer".to_owned(),
+                        images: Vec::new(),
+                    }],
+                );
+            });
+        }),
+    )?;
+    mounted.pump(&mut core, &clock);
+
+    // Step 1: Transition to `Interrupted` (without cancel) -> must stay armed & NOT drain queue.
+    let armed_check = Arc::new(Mutex::new((false, None::<AcpSessionState>)));
+    let armed_check_cb = Arc::clone(&armed_check);
+    let tid_arm_chk = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            let is_armed = ui
+                .chats
+                .pending_turns
+                .with_untracked(|m| m.contains_key(&tid_arm_chk));
+            let acp = ui.snapshot.with_untracked(|s| {
+                s.chat_threads
+                    .iter()
+                    .find(|t| t.id == tid_arm_chk)
+                    .and_then(|t| t.active_acp_state)
+            });
+            *armed_check_cb.lock().unwrap() = (is_armed, acp);
+        }),
+    )?;
+    ensure!(
+        armed_check.lock().unwrap().0,
+        "Mobile native-steer pending_turns must be armed while Running (state={:?})",
+        *armed_check.lock().unwrap()
+    );
+    driver.lock().sent_log.clear();
+    let tid_int = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            let mut next = ui.snapshot.get_untracked();
+            let t = next
+                .chat_threads
+                .iter_mut()
+                .find(|t| t.id == tid_int)
+                .expect("mobile thread in snapshot");
+            t.active_acp_state = Some(AcpSessionState::Interrupted);
+            ui.accept_snapshot(next);
+        }),
+    )?;
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    let intr_state = Arc::new(Mutex::new((false, 0usize, None::<AcpSessionState>, false)));
+    let intr_state_cb = Arc::clone(&intr_state);
+    let tid_int_chk = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            let still_pending = ui
+                .chats
+                .pending_turns
+                .with_untracked(|m| m.contains_key(&tid_int_chk));
+            let queued_len = ui
+                .chats
+                .queued_messages
+                .with_untracked(|q| q.get(&tid_int_chk).map_or(0, Vec::len));
+            let acp = ui.snapshot.with_untracked(|s| {
+                s.chat_threads
+                    .iter()
+                    .find(|t| t.id == tid_int_chk)
+                    .and_then(|t| t.active_acp_state)
+            });
+            let cancelled = ui
+                .chats
+                .cancelled_threads
+                .with_untracked(|s| s.contains(&tid_int_chk));
+            *intr_state_cb.lock().unwrap() = (still_pending, queued_len, acp, cancelled);
+        }),
+    )?;
+    let (still_pending_on_interrupted, queued_len_on_interrupted, intr_acp, intr_cancelled) =
+        *intr_state.lock().unwrap();
+    ensure!(
+        still_pending_on_interrupted && queued_len_on_interrupted == 1,
+        "Mobile native-steer pending_turns must stay armed and keep queued message during Interrupted fallback (pending={still_pending_on_interrupted}, queued={queued_len_on_interrupted}, acp={intr_acp:?}, cancelled={intr_cancelled})"
+    );
+    ensure!(
+        !driver
+            .lock()
+            .sent_log
+            .iter()
+            .any(|(m, _)| *m == "chat.send"),
+        "Mobile must NOT drain queued follow-up during Interrupted fallback"
+    );
+
+    // Step 2: Transition ACP session to `Idle` -> must clear native-steer pending_turns AND
+    // auto-drain/dispatch the queued follow-up via `chat.send`.
+    driver.lock().sent_log.clear();
+    let tid_idle = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            let mut next = ui.snapshot.get_untracked();
+            let t = next
+                .chat_threads
+                .iter_mut()
+                .find(|t| t.id == tid_idle)
+                .expect("mobile thread in snapshot");
+            t.active_acp_state = Some(AcpSessionState::Idle);
+            ui.accept_snapshot(next);
+        }),
+    )?;
+    mounted.pump(&mut core, &clock);
+    let dispatched_follow_up = driver.lock().sent_log.iter().any(|(m, p)| {
+        *m == "chat.send"
+            && p.get("text").and_then(Value::as_str)
+                == Some("Follow-up after zero-output native steer")
+    });
+    ensure!(
+        dispatched_follow_up,
+        "Mobile must automatically clear zero-output native-steer pending_turns on Idle and dispatch queued follow-up via chat.send (sent_log={:?})",
+        driver.lock().sent_log
+    );
+    drain_rpcs(&driver, &current_msgs);
+    mounted.pump(&mut core, &clock);
+    let queue_after_drain = Arc::new(Mutex::new(usize::MAX));
+    let queue_after_drain_cb = Arc::clone(&queue_after_drain);
+    let tid_q_chk = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            *queue_after_drain_cb.lock().unwrap() = ui
+                .chats
+                .queued_messages
+                .with_untracked(|q| q.get(&tid_q_chk).map_or(0, Vec::len));
+        }),
+    )?;
+    ensure!(
+        *queue_after_drain.lock().unwrap() == 0,
+        "Mobile FIFO queue must be empty after auto-draining follow-up on native-steer Idle settle"
+    );
+
+    // Step 3: Background mobile thread cleanup (pop back to Chats root so thread_screen is
+    // unmounted, arm confirmed native-steer while Running, transition to Idle -> pending_turns
+    // must still clear via the top-level mobile::screen reconciliation effect).
+    let tid_bg = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, st| {
+            st.pop();
+            let mut next = ui.snapshot.get_untracked();
+            let t = next
+                .chat_threads
+                .iter_mut()
+                .find(|t| t.id == tid_bg)
+                .expect("mobile thread in snapshot");
+            t.active_acp_state = Some(AcpSessionState::Running);
+            ui.accept_snapshot(next);
+            ui.chats.pending_turns.update(|m| {
+                m.insert(
+                    tid_bg.clone(),
+                    canban_ui::chats::state::PendingTurnState {
+                        started_at_ms: now_ms,
+                        request_key: "mob-native-steer-13".to_owned(),
+                        assistant_message_id: None,
+                        baseline_sequence: 13,
+                        is_native_steer: true,
+                    },
+                );
+            });
+        }),
+    )?;
+    mounted.pump(&mut core, &clock);
+    let tid_bg_idle = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            let mut next = ui.snapshot.get_untracked();
+            let t = next
+                .chat_threads
+                .iter_mut()
+                .find(|t| t.id == tid_bg_idle)
+                .expect("mobile thread in snapshot");
+            t.active_acp_state = Some(AcpSessionState::Idle);
+            ui.accept_snapshot(next);
+        }),
+    )?;
+    mounted.pump(&mut core, &clock);
+    let bg_pending = Arc::new(Mutex::new(true));
+    let bg_pending_cb = Arc::clone(&bg_pending);
+    let tid_bg_chk = thread_id.clone();
+    act(
+        &mut core,
+        &mut mounted,
+        Box::new(move |ui, _| {
+            *bg_pending_cb.lock().unwrap() = ui
+                .chats
+                .pending_turns
+                .with_untracked(|m| m.contains_key(&tid_bg_chk));
+        }),
+    )?;
+    ensure!(
+        !*bg_pending.lock().unwrap(),
+        "Mobile top-level native-steer reconciliation effect must clear pending_turns on background threads too"
+    );
+
+    // -----------------------------------------------------------------------
+    // Regression (Batch 3): WebUI `optimistic_online` + `flush_outbox` full closure:
+    // (a) ServerError rollback (`PermanentFailed`) vs Transport/503 retry isolation +
+    //     stale `request_key` mismatch protection;
+    // (b) Replay-success metadata sync (`ChatOutboxApplied` for `chat.send` with
+    //     `assistant_message_id` and `chat.steer` with `native_steer: true`) + missed
+    //     assistant reply `ChatDelta` convergence.
+    // -----------------------------------------------------------------------
+    {
+        use canban_ui::{
+            backend::BackendEvent,
+            web_sync::{ReplayOutcome, WebSyncEngine, build_outbox_replay_events},
+        };
+
+        let mut web_sync = WebSyncEngine::new();
+        web_sync.host_id = host_id.clone();
+        let mut t_sim = now_ms + 50_000;
+
+        // Reopen thread cleanly with idle state at seq=20.
+        *current_msgs.lock().unwrap() = vec![make_msg(
+            20,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Baseline seq 20 for optimistic_online".to_owned(),
+            }],
+            None,
+        )];
+        let tid_reset = thread_id.clone();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |ui, _| {
+                ui.chats.pending_turns.update(|m| {
+                    m.remove(&tid_reset);
+                });
+                ui.chats.queued_messages.update(|q| {
+                    q.remove(&tid_reset);
+                });
+                ui.clear_operation_error();
+                ui.snapshot.update(|s| {
+                    if let Some(t) = s.chat_threads.iter_mut().find(|t| t.id == tid_reset) {
+                        t.last_sequence = 20;
+                        t.active_acp_state = None;
+                    }
+                });
+            }),
+        )?;
+        reopen_chat(&mut core, &mut mounted, true)?;
+        drain_rpcs(&driver, &current_msgs);
+        mounted.pump(&mut core, &clock);
+
+        // Helper: type text into the mounted Mobile composer, press Send, and intercept the
+        // dispatched `chat.send` RPC by enqueuing into `WebSyncEngine` and returning an
+        // `optimistic_online: true` receipt (exact mirror of `backend_web::call_routed`).
+        let submit_optimistic_online_send = |core: &mut Core<ApproxTextEngine>,
+                                             mounted: &mut Mounted,
+                                             web_sync: &mut WebSyncEngine,
+                                             text: &str,
+                                             at_ms: u64,
+                                             seq_count: u32|
+         -> Result<String> {
+            let comp = mounted
+                .input_configs()
+                .find_map(|(id, cfg)| {
+                    (cfg.placeholder == "Message, #Task, @agent, /command…"
+                        || cfg.placeholder == "Queue follow-up…"
+                        || cfg.placeholder == "Message (queues offline)…")
+                        .then_some(id)
+                })
+                .context("missing Mobile composer for optimistic_online send")?;
+            mounted.set_input_value(comp, text.to_owned());
+            ensure!(
+                core.component_event(
+                    comp,
+                    EventKind::ChangeText,
+                    &EventPayload::Text {
+                        text: text.to_owned(),
+                        count: seq_count,
+                    },
+                ),
+                "Mobile composer rejected ChangeText for optimistic_online send"
+            );
+            mounted.pump(core, &clock);
+            driver.lock().requests.clear();
+            mounted.press(core, &clock, "Send")?;
+            let (method, params, tx) = driver
+                .lock()
+                .requests
+                .pop_front()
+                .context("pressing Send must dispatch chat.send RPC")?;
+            ensure!(
+                method == "chat.send",
+                "expected chat.send RPC, got {method}"
+            );
+            let req_key = params["client_request_key"]
+                .as_str()
+                .context("chat.send params missing client_request_key")?
+                .to_owned();
+            let mut receipt = web_sync
+                .try_enqueue_offline(method, &params, at_ms)
+                .context("WebSyncEngine::try_enqueue_offline must accept chat.send")?
+                .context("WebSyncEngine::try_enqueue_offline returned Err")?;
+            receipt
+                .as_object_mut()
+                .context("outbox receipt must be JSON object")?
+                .insert("optimistic_online".into(), json!(true));
+            let _ = tx.send(Ok(receipt));
+            mounted.pump(core, &clock);
+            Ok(req_key)
+        };
+
+        let inspect_thread = |core: &mut Core<ApproxTextEngine>,
+                              mounted: &mut Mounted|
+         -> Result<(
+            Option<canban_ui::chats::state::PendingTurnState>,
+            Vec<ChatMessage>,
+            String,
+        )> {
+            let cell = Arc::new(Mutex::new((None, Vec::new(), String::new())));
+            let cell_cb = Arc::clone(&cell);
+            let tid_q = thread_id.clone();
+            act(
+                core,
+                mounted,
+                Box::new(move |ui, _| {
+                    let p = ui
+                        .chats
+                        .pending_turns
+                        .with_untracked(|m| m.get(&tid_q).cloned());
+                    let msgs = ui.chats.threads.with_untracked(|m| {
+                        m.get(&tid_q)
+                            .map(|st| st.messages.clone())
+                            .unwrap_or_default()
+                    });
+                    let err = ui.operation_error.get_untracked();
+                    *cell_cb.lock().unwrap() = (p, msgs, err);
+                }),
+            )?;
+            let out = cell.lock().unwrap().clone();
+            Ok(out)
+        };
+
+        // --- (a) ServerError rollback vs Transport/503 retry isolation ---
+        let req_key_fail = submit_optimistic_online_send(
+            &mut core,
+            &mut mounted,
+            &mut web_sync,
+            "Optimistic online send that will fail on server",
+            t_sim,
+            10,
+        )?;
+        let (p0, msgs0, err0) = inspect_thread(&mut core, &mut mounted)?;
+        ensure!(
+            p0.as_ref().map(|p| p.request_key.as_str()) == Some(req_key_fail.as_str())
+                && p0
+                    .as_ref()
+                    .and_then(|p| p.assistant_message_id.as_ref())
+                    .is_none(),
+            "optimistic_online chat.send must arm pending_turns with request_key={req_key_fail}, got {p0:?}"
+        );
+        ensure!(
+            msgs0
+                .iter()
+                .any(|m| m.id == format!("optimistic:{req_key_fail}")),
+            "optimistic_online chat.send must insert optimistic:<key> placeholder"
+        );
+        ensure!(
+            err0.is_empty(),
+            "unexpected initial operation_error before replay failure: {err0:?}"
+        );
+
+        // Step (a.1): Transport error (`StoppedConnection`) -> MUST NOT roll back.
+        let step_t = web_sync
+            .next_ready_replays(t_sim, 4)
+            .into_iter()
+            .next()
+            .context("expected queued chat.send replay step for transport error")?;
+        t_sim += 100;
+        let out_transport =
+            web_sync.record_replay_err(&step_t.mutation_id, "connection reset", true, t_sim);
+        ensure!(
+            out_transport == ReplayOutcome::StoppedConnection,
+            "transport error must yield StoppedConnection, got {out_transport:?}"
+        );
+        let evs_transport = build_outbox_replay_events(
+            &out_transport,
+            step_t.method,
+            &step_t.params,
+            Err("connection reset"),
+            &host_id,
+        );
+        ensure!(
+            evs_transport.is_empty(),
+            "StoppedConnection must emit zero rollback events, got {evs_transport:?}"
+        );
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |ui, _| {
+                canban_ui::handle_backend_events(ui, evs_transport);
+            }),
+        )?;
+        let (p_tr, msgs_tr, err_tr) = inspect_thread(&mut core, &mut mounted)?;
+        ensure!(
+            p_tr.as_ref().map(|p| p.request_key.as_str()) == Some(req_key_fail.as_str())
+                && msgs_tr
+                    .iter()
+                    .any(|m| m.id == format!("optimistic:{req_key_fail}"))
+                && err_tr.is_empty(),
+            "transport error must preserve pending_turns and optimistic placeholder: p={p_tr:?} err={err_tr:?}"
+        );
+
+        // Step (a.2): Retryable 503 (`RetryBackoff`) -> MUST NOT roll back.
+        t_sim += 5_000;
+        let step_503 = web_sync
+            .next_ready_replays(t_sim, 4)
+            .into_iter()
+            .next()
+            .context("expected queued chat.send replay step for 503 retry")?;
+        let out_503 = web_sync.record_replay_err_with_snapshot(
+            &step_503.mutation_id,
+            "503 Service Unavailable",
+            false,
+            None,
+            t_sim,
+        );
+        ensure!(
+            matches!(out_503, ReplayOutcome::RetryBackoff { .. }),
+            "503 error must yield RetryBackoff, got {out_503:?}"
+        );
+        let evs_503 = build_outbox_replay_events(
+            &out_503,
+            step_503.method,
+            &step_503.params,
+            Err("503 Service Unavailable"),
+            &host_id,
+        );
+        ensure!(
+            evs_503.is_empty(),
+            "RetryBackoff must emit zero rollback events, got {evs_503:?}"
+        );
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |ui, _| {
+                canban_ui::handle_backend_events(ui, evs_503);
+            }),
+        )?;
+        let (p_503, msgs_503, err_503) = inspect_thread(&mut core, &mut mounted)?;
+        ensure!(
+            p_503.as_ref().map(|p| p.request_key.as_str()) == Some(req_key_fail.as_str())
+                && msgs_503
+                    .iter()
+                    .any(|m| m.id == format!("optimistic:{req_key_fail}"))
+                && err_503.is_empty(),
+            "503 RetryBackoff must preserve pending_turns and optimistic placeholder: p={p_503:?} err={err_503:?}"
+        );
+
+        // Step (a.3): Terminal `RpcCallError::Server` -> `PermanentFailed` -> MUST roll back
+        // `pending_turns`, remove `optimistic:<key>`, and surface the error.
+        t_sim += 10_000;
+        let step_perm = web_sync
+            .next_ready_replays(t_sim, 4)
+            .into_iter()
+            .next()
+            .context("expected queued chat.send replay step for PermanentFailed")?;
+        let perm_err = "409 Conflict: Chat thread is archived";
+        let out_perm = web_sync.record_replay_err_with_snapshot(
+            &step_perm.mutation_id,
+            perm_err,
+            false,
+            None,
+            t_sim,
+        );
+        ensure!(
+            matches!(out_perm, ReplayOutcome::PermanentFailed { .. }),
+            "archived thread server error must yield PermanentFailed, got {out_perm:?}"
+        );
+        let evs_perm = build_outbox_replay_events(
+            &out_perm,
+            step_perm.method,
+            &step_perm.params,
+            Err(perm_err),
+            &host_id,
+        );
+        ensure!(
+            evs_perm.iter().any(|ev| matches!(
+                ev,
+                BackendEvent::ChatOutboxFailed { request_key, error, .. }
+                    if request_key == &req_key_fail && error.contains("archived")
+            )),
+            "PermanentFailed must emit BackendEvent::ChatOutboxFailed for {req_key_fail}, got {evs_perm:?}"
+        );
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |ui, _| {
+                canban_ui::handle_backend_events(ui, evs_perm);
+            }),
+        )?;
+        mounted.pump(&mut core, &clock);
+        let (p_perm, msgs_perm, err_perm) = inspect_thread(&mut core, &mut mounted)?;
+        ensure!(
+            p_perm.is_none(),
+            "PermanentFailed must clear pending_turns[tid], got {p_perm:?}"
+        );
+        ensure!(
+            !msgs_perm.iter().any(|m| {
+                m.id == format!("optimistic:{req_key_fail}")
+                    || m.client_request_key.as_deref() == Some(req_key_fail.as_str())
+            }),
+            "PermanentFailed must remove orphaned optimistic:<key> placeholder from ui.chats.threads[tid]"
+        );
+        ensure!(
+            err_perm.contains("Failed to send message:") && err_perm.contains("archived"),
+            "PermanentFailed must surface error to user via operation_error, got {err_perm:?}"
+        );
+        // Discard the permanently failed outbox item so subsequent sends on the same thread replay.
+        web_sync.sync_action(
+            &step_perm.mutation_id,
+            canban_types::SyncAction::Discard,
+            t_sim,
+        )?;
+
+        // Step (a.4): Stale `request_key` mismatch protection + (b.1) `chat.send` replay success
+        // metadata sync (`assistant_message_id`) + missed assistant reply `ChatDelta` convergence.
+        t_sim += 1_000;
+        let req_key_ok = submit_optimistic_online_send(
+            &mut core,
+            &mut mounted,
+            &mut web_sync,
+            "Optimistic online send that succeeds on replay",
+            t_sim,
+            11,
+        )?;
+        ensure!(
+            req_key_ok != req_key_fail,
+            "new chat.send must mint a distinct request_key"
+        );
+        // Inject a stale `ChatOutboxFailed` for the OLD `req_key_fail` -> MUST NOT clobber `req_key_ok`!
+        let stale_fail_ev = BackendEvent::ChatOutboxFailed {
+            host_id: host_id.clone(),
+            thread_id: thread_id.clone(),
+            request_key: req_key_fail.clone(),
+            error: "stale failure from older turn".to_owned(),
+        };
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |ui, _| {
+                canban_ui::handle_backend_events(ui, vec![stale_fail_ev]);
+            }),
+        )?;
+        let (p_stale, msgs_stale, _) = inspect_thread(&mut core, &mut mounted)?;
+        ensure!(
+            p_stale.as_ref().map(|p| p.request_key.as_str()) == Some(req_key_ok.as_str())
+                && msgs_stale
+                    .iter()
+                    .any(|m| m.id == format!("optimistic:{req_key_ok}")),
+            "stale ChatOutboxFailed for older request_key must NOT clobber newer pending_turns/placeholder: p={p_stale:?}"
+        );
+
+        // Now replay `req_key_ok` with server `Ok(reply)` containing `assistant_message_id`.
+        let step_ok = web_sync
+            .next_ready_replays(t_sim, 4)
+            .into_iter()
+            .find(|s| s.params["client_request_key"].as_str() == Some(req_key_ok.as_str()))
+            .context("expected queued chat.send replay step for req_key_ok")?;
+        let confirmed_user_21 = make_msg(
+            21,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Optimistic online send that succeeds on replay".to_owned(),
+            }],
+            Some(&req_key_ok),
+        );
+        let reply_ok = json!({
+            "message": confirmed_user_21,
+            "created": true,
+            "idempotent": false,
+            "assistant_message_id": "mob-ux-msg-22",
+        });
+        let out_ok = web_sync.record_replay_ok(&step_ok.mutation_id, &reply_ok, t_sim + 50);
+        ensure!(
+            out_ok
+                == ReplayOutcome::Applied {
+                    method: "chat.send",
+                    emitted_chat_delta: true,
+                },
+            "record_replay_ok must return Applied with emitted_chat_delta=true, got {out_ok:?}"
+        );
+        let evs_ok = build_outbox_replay_events(
+            &out_ok,
+            step_ok.method,
+            &step_ok.params,
+            Ok(&reply_ok),
+            &host_id,
+        );
+        ensure!(
+            evs_ok.iter().any(|ev| matches!(
+                ev,
+                BackendEvent::ChatDelta { host_id: h, .. } if h == &host_id
+            )) && evs_ok.iter().any(|ev| matches!(
+                ev,
+                BackendEvent::ChatOutboxApplied {
+                    request_key,
+                    assistant_message_id: Some(aid),
+                    native_steer: false,
+                    user_message_sequence: Some(21),
+                    ..
+                } if request_key == &req_key_ok && aid == "mob-ux-msg-22"
+            )),
+            "replay success must emit ChatDelta + ChatOutboxApplied with assistant_message_id, got {evs_ok:?}"
+        );
+        // Feed only the non-Host events (`ChatDelta` + `ChatOutboxApplied`) first to verify direct
+        // metadata synchronization without needing an `app.state` refresh.
+        let direct_evs_ok: Vec<BackendEvent> = evs_ok
+            .into_iter()
+            .filter(|ev| !matches!(ev, BackendEvent::Host { .. }))
+            .collect();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |ui, _| {
+                canban_ui::handle_backend_events(ui, direct_evs_ok);
+            }),
+        )?;
+        mounted.pump(&mut core, &clock);
+        let (p_applied, msgs_applied, _) = inspect_thread(&mut core, &mut mounted)?;
+        ensure!(
+            p_applied.as_ref().map(|p| p.request_key.as_str()) == Some(req_key_ok.as_str())
+                && p_applied
+                    .as_ref()
+                    .and_then(|p| p.assistant_message_id.as_deref())
+                    == Some("mob-ux-msg-22")
+                && p_applied
+                    .as_ref()
+                    .is_some_and(|p| !p.is_native_steer && p.baseline_sequence == 20),
+            "ChatOutboxApplied must sync assistant_message_id onto pending_turns[tid] while keeping pre-turn baseline_sequence=20, got {p_applied:?}"
+        );
+        ensure!(
+            msgs_applied
+                .iter()
+                .any(|m| m.id == "mob-ux-msg-21" && m.sequence == 21)
+                && !msgs_applied
+                    .iter()
+                    .any(|m| m.id == format!("optimistic:{req_key_ok}")),
+            "ChatDelta from replay must replace optimistic:<key> with confirmed user message seq=21"
+        );
+
+        // Drop the assistant reply `ChatDelta`, advance snapshot `last_sequence = 22` with
+        // `active_acp_state = None`, and assert Mobile fetches `chat.messages.list`, renders the
+        // reply, and clears `pending_turns`.
+        current_msgs.lock().unwrap().push(confirmed_user_21);
+        current_msgs.lock().unwrap().push(make_msg(
+            22,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Assistant reply seq 22 after optimistic_online replay".to_owned(),
+            }],
+            None,
+        ));
+        driver.lock().sent_log.clear();
+        let tid_conv = thread_id.clone();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |ui, _| {
+                ui.snapshot.update(|s| {
+                    if let Some(t) = s.chat_threads.iter_mut().find(|t| t.id == tid_conv) {
+                        t.last_sequence = 22;
+                        t.active_acp_state = None;
+                    }
+                });
+            }),
+        )?;
+        drain_rpcs(&driver, &current_msgs);
+        mounted.pump(&mut core, &clock);
+        ensure!(
+            driver
+                .lock()
+                .sent_log
+                .iter()
+                .any(|(m, _)| *m == "chat.messages.list"),
+            "Mobile must fetch chat.messages.list when assistant ChatDelta is dropped after optimistic_online replay"
+        );
+        ensure!(
+            mounted.contains_text("Assistant reply seq 22 after optimistic_online replay"),
+            "Mobile must render the fetched assistant reply seq 22"
+        );
+        let (p_settled, _, _) = inspect_thread(&mut core, &mut mounted)?;
+        ensure!(
+            p_settled.is_none(),
+            "pending_turns must clear once assistant reply seq 22 is fetched, got {p_settled:?}"
+        );
+
+        // --- (b.2) `chat.steer` with `native_steer: true` (`optimistic_online: true`) ---
+        // Advance `last_sequence` past the settled turn (seq 22 -> 23) when a new active turn
+        // starts so `settled_turns` clears naturally and the composer enters "Queue follow-up…".
+        t_sim += 1_000;
+        let tid_run = thread_id.clone();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |ui, _| {
+                let mut next = ui.snapshot.get_untracked();
+                if let Some(t) = next.chat_threads.iter_mut().find(|t| t.id == tid_run) {
+                    t.last_sequence = 23;
+                    t.active_acp_state = Some(AcpSessionState::Running);
+                }
+                for sess in next
+                    .acp_sessions
+                    .iter_mut()
+                    .filter(|sess| sess.thread_id == tid_run)
+                {
+                    sess.state = AcpSessionState::Running;
+                }
+                ui.accept_snapshot(next);
+            }),
+        )?;
+        mounted.pump(&mut core, &clock);
+        let comp_steer = mounted
+            .input_configs()
+            .find_map(|(id, cfg)| (cfg.placeholder == "Queue follow-up…").then_some(id))
+            .context("missing Mobile composer in Running state for native_steer test")?;
+        mounted.set_input_value(comp_steer, "Steer via optimistic_online");
+        ensure!(
+            core.component_event(
+                comp_steer,
+                EventKind::ChangeText,
+                &EventPayload::Text {
+                    text: "Steer via optimistic_online".to_owned(),
+                    count: 12,
+                },
+            ),
+            "Mobile composer rejected ChangeText for steer"
+        );
+        mounted.pump(&mut core, &clock);
+        // Queue the message first, then press "Steer now" to dispatch `chat.steer`.
+        mounted.press(&mut core, &clock, "Queue")?;
+        mounted.pump(&mut core, &clock);
+        driver.lock().requests.clear();
+        mounted.press(&mut core, &clock, "Steer now")?;
+        let (steer_method, steer_params, steer_tx) = driver
+            .lock()
+            .requests
+            .pop_front()
+            .context("pressing 'Steer now' must dispatch chat.steer RPC")?;
+        ensure!(
+            steer_method == "chat.steer",
+            "expected chat.steer RPC, got {steer_method}"
+        );
+        let req_key_steer = steer_params["client_request_key"]
+            .as_str()
+            .context("chat.steer params missing client_request_key")?
+            .to_owned();
+        let mut steer_receipt = web_sync
+            .try_enqueue_offline(steer_method, &steer_params, t_sim)
+            .context("WebSyncEngine::try_enqueue_offline must accept chat.steer")?
+            .context("WebSyncEngine::try_enqueue_offline returned Err for chat.steer")?;
+        steer_receipt
+            .as_object_mut()
+            .context("steer outbox receipt must be JSON object")?
+            .insert("optimistic_online".into(), json!(true));
+        let _ = steer_tx.send(Ok(steer_receipt));
+        mounted.pump(&mut core, &clock);
+        let (p_before_steer_ev, _, _) = inspect_thread(&mut core, &mut mounted)?;
+        ensure!(
+            p_before_steer_ev.as_ref().map(|p| p.request_key.as_str())
+                == Some(req_key_steer.as_str()),
+            "pending_turns must be armed for req_key_steer={req_key_steer} before ChatOutboxApplied, got {p_before_steer_ev:?}"
+        );
+
+        let step_steer = web_sync
+            .next_ready_replays(t_sim, 4)
+            .into_iter()
+            .find(|s| s.params["client_request_key"].as_str() == Some(req_key_steer.as_str()))
+            .context("expected queued chat.steer replay step")?;
+        let confirmed_steer_24 = make_msg(
+            24,
+            "user",
+            ChatSenderKind::User,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Steer via optimistic_online".to_owned(),
+            }],
+            Some(&req_key_steer),
+        );
+        let reply_steer = json!({
+            "message": confirmed_steer_24,
+            "created": true,
+            "idempotent": false,
+            "steered": true,
+            "native_steer": true,
+            "cancelled_previous": false,
+            "assistant_message_id": Value::Null,
+        });
+        let out_steer =
+            web_sync.record_replay_ok(&step_steer.mutation_id, &reply_steer, t_sim + 50);
+        ensure!(
+            out_steer
+                == ReplayOutcome::Applied {
+                    method: "chat.steer",
+                    emitted_chat_delta: true,
+                },
+            "chat.steer replay must return Applied, got {out_steer:?}"
+        );
+        let evs_steer = build_outbox_replay_events(
+            &out_steer,
+            step_steer.method,
+            &step_steer.params,
+            Ok(&reply_steer),
+            &host_id,
+        );
+        ensure!(
+            evs_steer.iter().any(|ev| matches!(
+                ev,
+                BackendEvent::ChatOutboxApplied {
+                    request_key,
+                    assistant_message_id: None,
+                    native_steer: true,
+                    user_message_sequence: Some(24),
+                    ..
+                } if request_key == &req_key_steer
+            )),
+            "native_steer replay must emit ChatOutboxApplied with native_steer=true, got {evs_steer:?}"
+        );
+        let direct_evs_steer: Vec<BackendEvent> = evs_steer
+            .into_iter()
+            .filter(|ev| !matches!(ev, BackendEvent::Host { .. }))
+            .collect();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |ui, _| {
+                canban_ui::handle_backend_events(ui, direct_evs_steer);
+            }),
+        )?;
+        mounted.pump(&mut core, &clock);
+        let (p_steer, _, _) = inspect_thread(&mut core, &mut mounted)?;
+        ensure!(
+            p_steer.as_ref().map(|p| p.request_key.as_str()) == Some(req_key_steer.as_str())
+                && p_steer.as_ref().is_some_and(|p| {
+                    p.is_native_steer
+                        && p.assistant_message_id.is_none()
+                        && p.baseline_sequence >= 24
+                }),
+            "ChatOutboxApplied(native_steer=true) must arm pending_turns.is_native_steer and baseline_sequence>=24, got {p_steer:?}"
+        );
+
+        // Drop the post-steer assistant reply `ChatDelta`, advance snapshot to seq=25 / None,
+        // and verify Mobile fetches `chat.messages.list`, renders the reply, and clears `pending_turns`.
+        current_msgs.lock().unwrap().push(confirmed_steer_24);
+        current_msgs.lock().unwrap().push(make_msg(
+            25,
+            MAIN_BOT_ID,
+            ChatSenderKind::Bot,
+            ChatMessageStatus::Completed,
+            vec![ChatContentPart::Text {
+                text: "Post-steer assistant reply seq 25".to_owned(),
+            }],
+            None,
+        ));
+        driver.lock().sent_log.clear();
+        let tid_steer_conv = thread_id.clone();
+        act(
+            &mut core,
+            &mut mounted,
+            Box::new(move |ui, _| {
+                let mut next = ui.snapshot.get_untracked();
+                if let Some(t) = next
+                    .chat_threads
+                    .iter_mut()
+                    .find(|t| t.id == tid_steer_conv)
+                {
+                    t.last_sequence = 25;
+                    t.active_acp_state = None;
+                }
+                for sess in next
+                    .acp_sessions
+                    .iter_mut()
+                    .filter(|sess| sess.thread_id == tid_steer_conv)
+                {
+                    sess.state = AcpSessionState::Idle;
+                }
+                ui.accept_snapshot(next);
+            }),
+        )?;
+        drain_rpcs(&driver, &current_msgs);
+        mounted.pump(&mut core, &clock);
+        ensure!(
+            driver
+                .lock()
+                .sent_log
+                .iter()
+                .any(|(m, _)| *m == "chat.messages.list"),
+            "Mobile must fetch chat.messages.list after dropped post-steer assistant ChatDelta"
+        );
+        ensure!(
+            mounted.contains_text("Post-steer assistant reply seq 25"),
+            "Mobile must render post-steer assistant reply seq 25"
+        );
+        let (p_steer_done, _, _) = inspect_thread(&mut core, &mut mounted)?;
+        ensure!(
+            p_steer_done.is_none(),
+            "pending_turns must clear after post-steer reply seq 25 lands, got {p_steer_done:?}"
+        );
+    }
+
     Ok(())
 }
 

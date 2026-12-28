@@ -676,6 +676,21 @@ fn thread_view_inner(
     quick_model_picker_open: Signal<bool>,
     top_slot: Option<AnyElement>,
 ) -> View {
+    // Keep `ui.chats.selected_thread` aligned with the active mobile thread so
+    // `apply_chat_delta_event` (gap recovery / cold-thread hydration) and LRU eviction
+    // treat this open thread as actively viewed rather than dropping tail deltas.
+    {
+        let prev_selected = ui.chats.selected_thread.try_get();
+        let active_tid = thread_id.clone();
+        let _ = ui.chats.selected_thread.try_set(active_tid.clone());
+        cleanup(move || {
+            if ui.chats.selected_thread.try_get().as_deref() == Some(active_tid.as_str())
+                && let Some(prev) = prev_selected
+            {
+                let _ = ui.chats.selected_thread.try_set(prev);
+            }
+        });
+    }
     // Retry loading ACP runtimes whenever the active thread's host changes or reconnects.
     let runtime_host_state = computed(move || model.with(|m| (m.host_id.clone(), m.host_offline)));
     effect(move || {
@@ -1582,7 +1597,11 @@ fn thread_view_inner(
                             turn_engine::clear_pending_send_key(ui, &tid_clear);
                         }) as Box<dyn FnOnce()>
                     }),
-                    on_needs_fallback_reload: None,
+                    on_needs_fallback_reload: Some(Box::new(move |_| {
+                        if let Some(cur) = force_reload_tick.try_get() {
+                            let _ = force_reload_tick.try_set(cur.wrapping_add(1));
+                        }
+                    })),
                     on_error_rollback: clear_composer.then(|| {
                         Box::new(move |_err, saved_key| {
                             let mut restored_draft = false;
