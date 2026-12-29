@@ -2,9 +2,9 @@
 //! and interactive agent sessions for Chaos DST.
 
 use super::{
-    ChaosActiveFaults, ChaosFault, ChaosFeature, ChaosOp, ChaosOpDomain, ChaosProfile, ChaosRunner,
-    ChaosSubProfile, GH_REPO, RPC_READ_TIMEOUT_MS, TrackedCard, host_is_connected,
-    is_offline_queued, lookup_card_rev, server_key, strip_host_id,
+    ChaosActiveFaults, ChaosErrCheck, ChaosFault, ChaosFeature, ChaosOp, ChaosOpDomain,
+    ChaosProfile, ChaosRunner, ChaosSubProfile, GH_REPO, RPC_READ_TIMEOUT_MS, TrackedCard,
+    host_is_connected, is_offline_queued, lookup_card_rev, server_key, strip_host_id,
 };
 use crate::{
     exec::{SimExec, SimGitRepo, SimShellOutcome},
@@ -410,11 +410,13 @@ impl ChaosRunner<'_> {
                     let _ = self.check_chaos_err(
                         world.client_call("workflow.stop", json!({ "run_id": q_rid }), Some(&pid)),
                         world,
-                        "workflow.stop",
-                        ChaosOpDomain::Workflow,
-                        Some(PRIMARY_CLIENT),
-                        Some(&host),
-                        ChaosActiveFaults::default(),
+                        ChaosErrCheck {
+                            op: "workflow.stop",
+                            domain: ChaosOpDomain::Workflow,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&host),
+                            extra: ChaosActiveFaults::default(),
+                        },
                     )?;
                 }
             }
@@ -586,11 +588,13 @@ impl ChaosRunner<'_> {
                             Some(&self.wf.gh_pid),
                         ),
                         world,
-                        sync_method,
-                        ChaosOpDomain::GitHubSync,
-                        Some(PRIMARY_CLIENT),
-                        Some(&self.wf.gh_host),
-                        sync_extra,
+                        ChaosErrCheck {
+                            op: sync_method,
+                            domain: ChaosOpDomain::GitHubSync,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&self.wf.gh_host),
+                            extra: sync_extra,
+                        },
                     )?;
                     let mut stats_after = world.github.stats();
                     // If a transient drop or async `github.sync.request` prevented the armed
@@ -613,11 +617,13 @@ impl ChaosRunner<'_> {
                                     Some(&self.wf.gh_pid),
                                 ),
                                 world,
-                                "github.sync(client_retry)",
-                                ChaosOpDomain::GitHubSync,
-                                Some(PRIMARY_CLIENT),
-                                Some(&self.wf.gh_host),
-                                ChaosActiveFaults::github(),
+                                ChaosErrCheck {
+                                    op: "github.sync(client_retry)",
+                                    domain: ChaosOpDomain::GitHubSync,
+                                    client_id: Some(PRIMARY_CLIENT),
+                                    target_host: Some(&self.wf.gh_host),
+                                    extra: ChaosActiveFaults::github(),
+                                },
                             )?;
                             stats_after = world.github.stats();
                         }
@@ -680,11 +686,13 @@ impl ChaosRunner<'_> {
                                     Some(&self.wf.wf_pid),
                                 ),
                                 world,
-                                "schedule.trigger",
-                                ChaosOpDomain::Schedule,
-                                Some(PRIMARY_CLIENT),
-                                Some(&self.wf.wf_host),
-                                ChaosActiveFaults::default(),
+                                ChaosErrCheck {
+                                    op: "schedule.trigger",
+                                    domain: ChaosOpDomain::Schedule,
+                                    client_id: Some(PRIMARY_CLIENT),
+                                    target_host: Some(&self.wf.wf_host),
+                                    extra: ChaosActiveFaults::default(),
+                                },
                             )?;
                             if let Some(snap) = world
                                 .server(&self.wf.wf_host)
@@ -711,11 +719,13 @@ impl ChaosRunner<'_> {
                                     Some(&self.wf.wf_pid),
                                 ),
                                 world,
-                                "schedule.toggle",
-                                ChaosOpDomain::Schedule,
-                                Some(PRIMARY_CLIENT),
-                                Some(&self.wf.wf_host),
-                                ChaosActiveFaults::default(),
+                                ChaosErrCheck {
+                                    op: "schedule.toggle",
+                                    domain: ChaosOpDomain::Schedule,
+                                    client_id: Some(PRIMARY_CLIENT),
+                                    target_host: Some(&self.wf.wf_host),
+                                    extra: ChaosActiveFaults::default(),
+                                },
                             )? && !is_offline_queued(&res)
                             {
                                 self.oracle.record_ui_write_receipt(
@@ -735,11 +745,13 @@ impl ChaosRunner<'_> {
                                     Some(&self.wf.wf_pid),
                                 ),
                                 world,
-                                "schedule.list",
-                                ChaosOpDomain::Schedule,
-                                Some(PRIMARY_CLIENT),
-                                Some(&self.wf.wf_host),
-                                ChaosActiveFaults::default(),
+                                ChaosErrCheck {
+                                    op: "schedule.list",
+                                    domain: ChaosOpDomain::Schedule,
+                                    client_id: Some(PRIMARY_CLIENT),
+                                    target_host: Some(&self.wf.wf_host),
+                                    extra: ChaosActiveFaults::default(),
+                                },
                             )?;
                             world.hit("chaos.schedule_ops");
                         }
@@ -782,11 +794,13 @@ impl ChaosRunner<'_> {
                                             }),
                                         ),
                                         world,
-                                        "execution.report(schedule)",
-                                        ChaosOpDomain::Workflow,
-                                        None,
-                                        Some(&self.wf.wf_host),
-                                        ChaosActiveFaults::default(),
+                                        ChaosErrCheck {
+                                            op: "execution.report(schedule)",
+                                            domain: ChaosOpDomain::Workflow,
+                                            client_id: None,
+                                            target_host: Some(&self.wf.wf_host),
+                                            extra: ChaosActiveFaults::default(),
+                                        },
                                     )?;
                                     world.hit("chaos.schedule_ops");
                                 }
@@ -884,11 +898,13 @@ impl ChaosRunner<'_> {
                                                     params,
                                                 ),
                                                 world,
-                                                "batch.report",
-                                                ChaosOpDomain::DeliveryWorktree,
-                                                None,
-                                                Some(&self.wf.wf_host),
-                                                ChaosActiveFaults::default(),
+                                                ChaosErrCheck {
+                                                    op: "batch.report",
+                                                    domain: ChaosOpDomain::DeliveryWorktree,
+                                                    client_id: None,
+                                                    target_host: Some(&self.wf.wf_host),
+                                                    extra: ChaosActiveFaults::default(),
+                                                },
                                             )?;
                                             self.oracle.record_request_key_attempt(
                                                 &self.wf.wf_host,
@@ -925,11 +941,13 @@ impl ChaosRunner<'_> {
                                                         params.clone(),
                                                     ),
                                                     world,
-                                                    "batch.report(fp4)",
-                                                    ChaosOpDomain::DeliveryWorktree,
-                                                    None,
-                                                    Some(&self.wf.wf_host),
-                                                    ChaosActiveFaults::failpoint(),
+                                                    ChaosErrCheck {
+                                                        op: "batch.report(fp4)",
+                                                        domain: ChaosOpDomain::DeliveryWorktree,
+                                                        client_id: None,
+                                                        target_host: Some(&self.wf.wf_host),
+                                                        extra: ChaosActiveFaults::failpoint(),
+                                                    },
                                                 )?;
                                                 let fp4_fired = fp4.finish();
                                                 self.oracle.record_request_key_attempt(
@@ -947,11 +965,13 @@ impl ChaosRunner<'_> {
                                                             params,
                                                         ),
                                                         world,
-                                                        "batch.report(fp4_retry)",
-                                                        ChaosOpDomain::DeliveryWorktree,
-                                                        None,
-                                                        Some(&self.wf.wf_host),
-                                                        ChaosActiveFaults::default(),
+                                                        ChaosErrCheck {
+                                                            op: "batch.report(fp4_retry)",
+                                                            domain: ChaosOpDomain::DeliveryWorktree,
+                                                            client_id: None,
+                                                            target_host: Some(&self.wf.wf_host),
+                                                            extra: ChaosActiveFaults::default(),
+                                                        },
                                                     )?;
                                                     self.oracle.record_request_key_attempt(
                                                         &self.wf.wf_host,
@@ -972,11 +992,13 @@ impl ChaosRunner<'_> {
                                                         params,
                                                     ),
                                                     world,
-                                                    "batch.report",
-                                                    ChaosOpDomain::DeliveryWorktree,
-                                                    None,
-                                                    Some(&self.wf.wf_host),
-                                                    ChaosActiveFaults::default(),
+                                                    ChaosErrCheck {
+                                                        op: "batch.report",
+                                                        domain: ChaosOpDomain::DeliveryWorktree,
+                                                        client_id: None,
+                                                        target_host: Some(&self.wf.wf_host),
+                                                        extra: ChaosActiveFaults::default(),
+                                                    },
                                                 )?;
                                                 self.oracle.record_request_key_attempt(
                                                     &self.wf.wf_host,
@@ -999,11 +1021,13 @@ impl ChaosRunner<'_> {
                                         Some(&self.wf.wf_pid),
                                     ),
                                     world,
-                                    "worktree.create",
-                                    ChaosOpDomain::DeliveryWorktree,
-                                    Some(PRIMARY_CLIENT),
-                                    Some(&self.wf.wf_host),
-                                    ChaosActiveFaults::default(),
+                                    ChaosErrCheck {
+                                        op: "worktree.create",
+                                        domain: ChaosOpDomain::DeliveryWorktree,
+                                        client_id: Some(PRIMARY_CLIENT),
+                                        target_host: Some(&self.wf.wf_host),
+                                        extra: ChaosActiveFaults::default(),
+                                    },
                                 )? && let Some(wt_id) = wt_res["worktree"]["id"].as_str()
                                 {
                                     let _ = self.check_chaos_err(
@@ -1013,11 +1037,13 @@ impl ChaosRunner<'_> {
                                             Some(&self.wf.wf_pid),
                                         ),
                                         world,
-                                        "worktree.status",
-                                        ChaosOpDomain::DeliveryWorktree,
-                                        Some(PRIMARY_CLIENT),
-                                        Some(&self.wf.wf_host),
-                                        ChaosActiveFaults::default(),
+                                        ChaosErrCheck {
+                                            op: "worktree.status",
+                                            domain: ChaosOpDomain::DeliveryWorktree,
+                                            client_id: Some(PRIMARY_CLIENT),
+                                            target_host: Some(&self.wf.wf_host),
+                                            extra: ChaosActiveFaults::default(),
+                                        },
                                     )?;
                                     let _ = self.check_chaos_err(
                                         world.client_call(
@@ -1026,11 +1052,13 @@ impl ChaosRunner<'_> {
                                             Some(&self.wf.wf_pid),
                                         ),
                                         world,
-                                        "worktree.remove",
-                                        ChaosOpDomain::DeliveryWorktree,
-                                        Some(PRIMARY_CLIENT),
-                                        Some(&self.wf.wf_host),
-                                        ChaosActiveFaults::default(),
+                                        ChaosErrCheck {
+                                            op: "worktree.remove",
+                                            domain: ChaosOpDomain::DeliveryWorktree,
+                                            client_id: Some(PRIMARY_CLIENT),
+                                            target_host: Some(&self.wf.wf_host),
+                                            extra: ChaosActiveFaults::default(),
+                                        },
                                     )?;
                                     // Standalone worktree ops count ONLY as `worktree_delivery_ops`,
                                     // NEVER as `chaos.delivery_batch_entered`!
@@ -1109,11 +1137,13 @@ impl ChaosRunner<'_> {
                                         Some(pid),
                                     ),
                                     world,
-                                    "card.hold_auto_merge",
-                                    ChaosOpDomain::Card,
-                                    Some(PRIMARY_CLIENT),
-                                    Some(&self.wf.wf_host),
-                                    ChaosActiveFaults::default(),
+                                    ChaosErrCheck {
+                                        op: "card.hold_auto_merge",
+                                        domain: ChaosOpDomain::Card,
+                                        client_id: Some(PRIMARY_CLIENT),
+                                        target_host: Some(&self.wf.wf_host),
+                                        extra: ChaosActiveFaults::default(),
+                                    },
                                 )? && !is_offline_queued(&res)
                                 {
                                     self.oracle.observe_write_receipt(
@@ -1188,11 +1218,13 @@ impl ChaosRunner<'_> {
                                             Some(&pid),
                                         ),
                                         world,
-                                        "agent.open",
-                                        ChaosOpDomain::AgentSession,
-                                        Some(PRIMARY_CLIENT),
-                                        Some(&self.wf.wf_host),
-                                        ChaosActiveFaults::default(),
+                                        ChaosErrCheck {
+                                            op: "agent.open",
+                                            domain: ChaosOpDomain::AgentSession,
+                                            client_id: Some(PRIMARY_CLIENT),
+                                            target_host: Some(&self.wf.wf_host),
+                                            extra: ChaosActiveFaults::default(),
+                                        },
                                     )?
                                     .is_some()
                                 {
@@ -1205,7 +1237,7 @@ impl ChaosRunner<'_> {
                                 let body = format!("@codex chaos mention #{tag}");
                                 if self
                                     .check_chaos_err(
-                                        world.client_call(
+    world.client_call(
                                             "comment.add",
                                             json!({
                                                 "card_id": cid,
@@ -1215,13 +1247,15 @@ impl ChaosRunner<'_> {
                                             }),
                                             Some(&pid),
                                         ),
-                                        world,
-                                        "comment.add(@mention)",
-                                        ChaosOpDomain::Comment,
-                                        Some(PRIMARY_CLIENT),
-                                        Some(&self.wf.wf_host),
-                                        ChaosActiveFaults::default(),
-                                    )?
+    world,
+    ChaosErrCheck {
+        op: "comment.add(@mention)",
+        domain: ChaosOpDomain::Comment,
+        client_id: Some(PRIMARY_CLIENT),
+        target_host: Some(&self.wf.wf_host),
+        extra: ChaosActiveFaults::default(),
+    },
+)?
                                     .is_some()
                                 {
                                     if world
@@ -1261,11 +1295,13 @@ impl ChaosRunner<'_> {
                                             Some(&pid),
                                         ),
                                         world,
-                                        "comment.add(@mention_fallback)",
-                                        ChaosOpDomain::Comment,
-                                        Some(PRIMARY_CLIENT),
-                                        Some(&self.wf.wf_host),
-                                        ChaosActiveFaults::default(),
+                                        ChaosErrCheck {
+                                            op: "comment.add(@mention_fallback)",
+                                            domain: ChaosOpDomain::Comment,
+                                            client_id: Some(PRIMARY_CLIENT),
+                                            target_host: Some(&self.wf.wf_host),
+                                            extra: ChaosActiveFaults::default(),
+                                        },
                                     )?
                                     .is_some()
                                 {
@@ -1286,11 +1322,13 @@ impl ChaosRunner<'_> {
                             Some(&self.wf.wf_pid),
                         ),
                         world,
-                        "workflow.sources",
-                        ChaosOpDomain::Workflow,
-                        Some(PRIMARY_CLIENT),
-                        Some(&self.wf.wf_host),
-                        ChaosActiveFaults::default(),
+                        ChaosErrCheck {
+                            op: "workflow.sources",
+                            domain: ChaosOpDomain::Workflow,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&self.wf.wf_host),
+                            extra: ChaosActiveFaults::default(),
+                        },
                     )?
                 {
                     let mut yaml_sources = Vec::new();
@@ -1332,11 +1370,13 @@ impl ChaosRunner<'_> {
                                     Some(&self.wf.wf_pid),
                                 ),
                                 world,
-                                "workflow.apply",
-                                ChaosOpDomain::Workflow,
-                                Some(PRIMARY_CLIENT),
-                                Some(&self.wf.wf_host),
-                                ChaosActiveFaults::default(),
+                                ChaosErrCheck {
+                                    op: "workflow.apply",
+                                    domain: ChaosOpDomain::Workflow,
+                                    client_id: Some(PRIMARY_CLIENT),
+                                    target_host: Some(&self.wf.wf_host),
+                                    extra: ChaosActiveFaults::default(),
+                                },
                             )?
                             .is_some()
                     {
@@ -1371,7 +1411,7 @@ impl ChaosRunner<'_> {
                                 // `review.ask` -> prepares card worktree & launches isolated read-only review!
                                 if self
                                     .check_chaos_err(
-                                        world.client_call(
+    world.client_call(
                                             "review.ask",
                                             json!({
                                                 "card_id": cid,
@@ -1380,13 +1420,15 @@ impl ChaosRunner<'_> {
                                             }),
                                             Some(&pid),
                                         ),
-                                        world,
-                                        "review.ask",
-                                        ChaosOpDomain::ReviewPr,
-                                        Some(PRIMARY_CLIENT),
-                                        Some(&self.wf.wf_host),
-                                        ChaosActiveFaults::default(),
-                                    )?
+    world,
+    ChaosErrCheck {
+        op: "review.ask",
+        domain: ChaosOpDomain::ReviewPr,
+        client_id: Some(PRIMARY_CLIENT),
+        target_host: Some(&self.wf.wf_host),
+        extra: ChaosActiveFaults::default(),
+    },
+)?
                                     .is_some()
                                 {
                                     world.advance(Duration::from_millis(160))?;
@@ -1462,11 +1504,13 @@ impl ChaosRunner<'_> {
                                                 Some(&w_pid),
                                             ),
                                             world,
-                                            "review.preview",
-                                            ChaosOpDomain::ReviewPr,
-                                            Some(PRIMARY_CLIENT),
-                                            Some(&self.wf.wf_host),
-                                            ChaosActiveFaults::default(),
+                                            ChaosErrCheck {
+                                                op: "review.preview",
+                                                domain: ChaosOpDomain::ReviewPr,
+                                                client_id: Some(PRIMARY_CLIENT),
+                                                target_host: Some(&self.wf.wf_host),
+                                                extra: ChaosActiveFaults::default(),
+                                            },
                                         )?
                                         .is_some()
                                     {
@@ -1518,11 +1562,13 @@ impl ChaosRunner<'_> {
                                                 Some(&w_pid),
                                             ),
                                             world,
-                                            "review.send_agent",
-                                            ChaosOpDomain::ReviewPr,
-                                            Some(PRIMARY_CLIENT),
-                                            Some(&self.wf.wf_host),
-                                            ChaosActiveFaults::default(),
+                                            ChaosErrCheck {
+                                                op: "review.send_agent",
+                                                domain: ChaosOpDomain::ReviewPr,
+                                                client_id: Some(PRIMARY_CLIENT),
+                                                target_host: Some(&self.wf.wf_host),
+                                                extra: ChaosActiveFaults::default(),
+                                            },
                                         )?
                                         .is_some()
                                     {
@@ -1555,18 +1601,20 @@ impl ChaosRunner<'_> {
                                             Some(&w_pid),
                                         ),
                                         world,
-                                        "review.preview(for_merge)",
-                                        ChaosOpDomain::ReviewPr,
-                                        Some(PRIMARY_CLIENT),
-                                        Some(&self.wf.wf_host),
-                                        ChaosActiveFaults::default(),
+                                        ChaosErrCheck {
+                                            op: "review.preview(for_merge)",
+                                            domain: ChaosOpDomain::ReviewPr,
+                                            client_id: Some(PRIMARY_CLIENT),
+                                            target_host: Some(&self.wf.wf_host),
+                                            extra: ChaosActiveFaults::default(),
+                                        },
                                     )? && prev["merge_allowed"] == true
                                         && let Some(token) = prev["token"].as_str()
                                     {
                                         let rev = lookup_card_rev(world, &w_cid);
                                         if self
                                             .check_chaos_err(
-                                                world.client_call(
+    world.client_call(
                                                     "review.merge",
                                                     json!({
                                                         "card_id": w_cid,
@@ -1576,13 +1624,15 @@ impl ChaosRunner<'_> {
                                                     }),
                                                     Some(&w_pid),
                                                 ),
-                                                world,
-                                                "review.merge",
-                                                ChaosOpDomain::ReviewPr,
-                                                Some(PRIMARY_CLIENT),
-                                                Some(&self.wf.wf_host),
-                                                ChaosActiveFaults::default(),
-                                            )?
+    world,
+    ChaosErrCheck {
+        op: "review.merge",
+        domain: ChaosOpDomain::ReviewPr,
+        client_id: Some(PRIMARY_CLIENT),
+        target_host: Some(&self.wf.wf_host),
+        extra: ChaosActiveFaults::default(),
+    },
+)?
                                             .is_some()
                                             {
                                                 let w_raw = strip_host_id(&w_cid);
@@ -1639,18 +1689,20 @@ impl ChaosRunner<'_> {
                                             Some(&w_pid),
                                         ),
                                         world,
-                                        "review.preview(for_pr)",
-                                        ChaosOpDomain::ReviewPr,
-                                        Some(PRIMARY_CLIENT),
-                                        Some(&self.wf.wf_host),
-                                        ChaosActiveFaults::default(),
+                                        ChaosErrCheck {
+                                            op: "review.preview(for_pr)",
+                                            domain: ChaosOpDomain::ReviewPr,
+                                            client_id: Some(PRIMARY_CLIENT),
+                                            target_host: Some(&self.wf.wf_host),
+                                            extra: ChaosActiveFaults::default(),
+                                        },
                                     )? && prev["merge_allowed"] == true
                                         && let Some(token) = prev["token"].as_str()
                                     {
                                         let rev = lookup_card_rev(world, &w_cid);
                                         if self
                                             .check_chaos_err(
-                                                world.client_call(
+    world.client_call(
                                                     "github.pr.publish",
                                                     json!({
                                                         "card_id": w_cid,
@@ -1660,13 +1712,15 @@ impl ChaosRunner<'_> {
                                                     }),
                                                     Some(&w_pid),
                                                 ),
-                                                world,
-                                                "github.pr.publish",
-                                                ChaosOpDomain::ReviewPr,
-                                                Some(PRIMARY_CLIENT),
-                                                Some(&self.wf.wf_host),
-                                                ChaosActiveFaults::default(),
-                                            )?
+    world,
+    ChaosErrCheck {
+        op: "github.pr.publish",
+        domain: ChaosOpDomain::ReviewPr,
+        client_id: Some(PRIMARY_CLIENT),
+        target_host: Some(&self.wf.wf_host),
+        extra: ChaosActiveFaults::default(),
+    },
+)?
                                             .is_some()
                                             {
                                                 if let Some(br) = world
@@ -1710,11 +1764,13 @@ impl ChaosRunner<'_> {
                                                     Some(&self.wf.wf_pid),
                                                 ),
                                                 world,
-                                                "github.pr.refresh",
-                                                ChaosOpDomain::ReviewPr,
-                                                Some(PRIMARY_CLIENT),
-                                                Some(&self.wf.wf_host),
-                                                ChaosActiveFaults::default(),
+                                                ChaosErrCheck {
+                                                    op: "github.pr.refresh",
+                                                    domain: ChaosOpDomain::ReviewPr,
+                                                    client_id: Some(PRIMARY_CLIENT),
+                                                    target_host: Some(&self.wf.wf_host),
+                                                    extra: ChaosActiveFaults::default(),
+                                                },
                                             )?
                                             .is_some()
                                         {
@@ -1731,7 +1787,7 @@ impl ChaosRunner<'_> {
                                             let rev = lookup_card_rev(world, &q_cid);
                                             if self
                                                 .check_chaos_err(
-                                                    world.client_call(
+    world.client_call(
                                                         "github.pr.merge",
                                                         json!({
                                                             "card_id": q_cid,
@@ -1741,13 +1797,15 @@ impl ChaosRunner<'_> {
                                                         }),
                                                         Some(&self.wf.wf_pid),
                                                     ),
-                                                    world,
-                                                    "github.pr.merge",
-                                                    ChaosOpDomain::ReviewPr,
-                                                    Some(PRIMARY_CLIENT),
-                                                    Some(&self.wf.wf_host),
-                                                    ChaosActiveFaults::default(),
-                                                )?
+    world,
+    ChaosErrCheck {
+        op: "github.pr.merge",
+        domain: ChaosOpDomain::ReviewPr,
+        client_id: Some(PRIMARY_CLIENT),
+        target_host: Some(&self.wf.wf_host),
+        extra: ChaosActiveFaults::default(),
+    },
+)?
                                                 .is_some()
                                                 {
                                                     if world
@@ -1792,11 +1850,13 @@ impl ChaosRunner<'_> {
                                             Some(&self.wf.gh_pid),
                                         ),
                                         world,
-                                        "github.sync",
-                                        ChaosOpDomain::GitHubSync,
-                                        Some(PRIMARY_CLIENT),
-                                        Some(&self.wf.gh_host),
-                                        ChaosActiveFaults::default(),
+                                        ChaosErrCheck {
+                                            op: "github.sync",
+                                            domain: ChaosOpDomain::GitHubSync,
+                                            client_id: Some(PRIMARY_CLIENT),
+                                            target_host: Some(&self.wf.gh_host),
+                                            extra: ChaosActiveFaults::default(),
+                                        },
                                     )?
                                     .is_some()
                                 } else {
@@ -1835,11 +1895,13 @@ impl ChaosRunner<'_> {
                                         Some(&self.wf.gh_pid),
                                     ),
                                     world,
-                                    "github.sync",
-                                    ChaosOpDomain::GitHubSync,
-                                    Some(PRIMARY_CLIENT),
-                                    Some(&self.wf.gh_host),
-                                    ChaosActiveFaults::github(),
+                                    ChaosErrCheck {
+                                        op: "github.sync",
+                                        domain: ChaosOpDomain::GitHubSync,
+                                        client_id: Some(PRIMARY_CLIENT),
+                                        target_host: Some(&self.wf.gh_host),
+                                        extra: ChaosActiveFaults::github(),
+                                    },
                                 )?;
                                 world.hit("chaos.github_primary_rate_limit");
                             }
@@ -1854,11 +1916,13 @@ impl ChaosRunner<'_> {
                                         Some(&self.wf.gh_pid),
                                     ),
                                     world,
-                                    "github.sync",
-                                    ChaosOpDomain::GitHubSync,
-                                    Some(PRIMARY_CLIENT),
-                                    Some(&self.wf.gh_host),
-                                    ChaosActiveFaults::github(),
+                                    ChaosErrCheck {
+                                        op: "github.sync",
+                                        domain: ChaosOpDomain::GitHubSync,
+                                        client_id: Some(PRIMARY_CLIENT),
+                                        target_host: Some(&self.wf.gh_host),
+                                        extra: ChaosActiveFaults::github(),
+                                    },
                                 )?;
                                 world.hit("chaos.github_secondary_rate_limit");
                             }
@@ -2028,11 +2092,13 @@ impl ChaosRunner<'_> {
                 Some(pid),
             ),
             world,
-            "workflow.start",
-            ChaosOpDomain::Workflow,
-            Some(PRIMARY_CLIENT),
-            Some(&self.wf.wf_host),
-            ChaosActiveFaults::default(),
+            ChaosErrCheck {
+                op: "workflow.start",
+                domain: ChaosOpDomain::Workflow,
+                client_id: Some(PRIMARY_CLIENT),
+                target_host: Some(&self.wf.wf_host),
+                extra: ChaosActiveFaults::default(),
+            },
         )? && let Some(rid) = res["id"].as_str()
         {
             let q_rid = if rid.contains("::") {
@@ -2100,11 +2166,13 @@ impl ChaosRunner<'_> {
                             Some(&self.wf.wf_pid),
                         ),
                         world,
-                        "workflow.decide",
-                        ChaosOpDomain::Workflow,
-                        Some(PRIMARY_CLIENT),
-                        Some(&self.wf.wf_host),
-                        ChaosActiveFaults::default(),
+                        ChaosErrCheck {
+                            op: "workflow.decide",
+                            domain: ChaosOpDomain::Workflow,
+                            client_id: Some(PRIMARY_CLIENT),
+                            target_host: Some(&self.wf.wf_host),
+                            extra: ChaosActiveFaults::default(),
+                        },
                     )?;
                     world.hit("chaos.workflow_decide");
                     return Ok(true);
@@ -2168,11 +2236,13 @@ impl ChaosRunner<'_> {
                         }),
                     ),
                     world,
-                    "execution.report",
-                    ChaosOpDomain::Workflow,
-                    None,
-                    Some(&self.wf.wf_host),
-                    ChaosActiveFaults::default(),
+                    ChaosErrCheck {
+                        op: "execution.report",
+                        domain: ChaosOpDomain::Workflow,
+                        client_id: None,
+                        target_host: Some(&self.wf.wf_host),
+                        extra: ChaosActiveFaults::default(),
+                    },
                 )?;
                 if let Some(addr) = finished_addr
                     && let Some(herdr) = world.herdr(&self.wf.wf_host)

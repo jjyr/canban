@@ -1631,13 +1631,15 @@ fn snippets_section(ui: Ui) -> impl IntoElement {
             let rev = editing_rev.get_untracked();
             crate::snippets::update_snippet(
                 ui,
-                id,
-                scope,
-                project_opt,
-                title,
-                body,
-                pinned,
-                rev,
+                crate::snippets::SnippetUpdateRequest {
+                    id,
+                    scope,
+                    project_id: project_opt,
+                    title,
+                    body,
+                    pinned,
+                    expected_revision: rev,
+                },
                 move |res| {
                     let _ = saving.try_set(false);
                     match res {

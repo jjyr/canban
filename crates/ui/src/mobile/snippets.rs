@@ -105,13 +105,15 @@ pub(super) fn snippets_sheet_body(
             let rev = editing_rev.get_untracked();
             crate::snippets::update_snippet(
                 ui,
-                id,
-                scope,
-                pid,
-                title,
-                body,
-                pinned,
-                rev,
+                crate::snippets::SnippetUpdateRequest {
+                    id,
+                    scope,
+                    project_id: pid,
+                    title,
+                    body,
+                    pinned,
+                    expected_revision: rev,
+                },
                 move |res| {
                     let _ = saving.try_set(false);
                     match res {

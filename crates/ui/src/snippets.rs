@@ -198,19 +198,33 @@ pub fn toggle_pin_snippet(ui: Ui, snippet: &PromptSnippet) {
     });
 }
 
+/// Fields for updating an existing prompt snippet via `snippet.update`.
+#[derive(Clone, Debug)]
+pub struct SnippetUpdateRequest {
+    pub id: String,
+    pub scope: PromptSnippetScope,
+    pub project_id: Option<String>,
+    pub title: String,
+    pub body: String,
+    pub pinned: bool,
+    pub expected_revision: u64,
+}
+
 /// Optimistically updates a snippet's fields via `snippet.update`.
-#[allow(clippy::too_many_arguments)]
 pub fn update_snippet(
     ui: Ui,
-    id: String,
-    scope: PromptSnippetScope,
-    project_id: Option<String>,
-    title: String,
-    body: String,
-    pinned: bool,
-    expected_revision: u64,
+    req: SnippetUpdateRequest,
     on_done: impl FnOnce(Result<PromptSnippet, String>) + 'static,
 ) {
+    let SnippetUpdateRequest {
+        id,
+        scope,
+        project_id,
+        title,
+        body,
+        pinned,
+        expected_revision,
+    } = req;
     let trimmed_title = title.trim().to_owned();
     let trimmed_body = body.trim().to_owned();
     if trimmed_title.is_empty() {

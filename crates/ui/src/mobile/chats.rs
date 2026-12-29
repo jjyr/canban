@@ -66,8 +66,8 @@ pub use super::bots::{
     BotChannelBadge, BotListRow, MobileBotsList, NestedExternalThreadRow, build_bots_list,
 };
 
+use super::chat_composer::MobileComposerDock;
 pub use super::chat_composer::MobileImageAttachment;
-use super::chat_composer::{MobileComposerDock, from_chat_images};
 pub use super::chat_list::screen;
 use super::chat_list::thread_conversation_project_id;
 
@@ -1580,17 +1580,8 @@ fn thread_view_inner(
                 return;
             }
 
-            let chat_images: Vec<chat_state::ChatImageAttachment> = images
-                .iter()
-                .map(|img| chat_state::ChatImageAttachment {
-                    id: String::new(),
-                    name: img.name.clone(),
-                    mime_type: img.mime_type.clone(),
-                    data_base64: img.data_base64.clone(),
-                })
-                .collect();
             let saved_text = text_val.clone();
-            let saved_images = images;
+            let saved_images = images.clone();
             let saved_pending_send_key =
                 if clear_composer && matches!(method, "chat.send" | "chat.steer") {
                     Some((client_request_key.clone(), payload_fp))
@@ -1607,7 +1598,7 @@ fn thread_view_inner(
                     host_id,
                     mode,
                     text: text_val,
-                    images: chat_images,
+                    images,
                     request_key: client_request_key,
                     saved_pending_send_key,
                     now_ms,
@@ -1681,8 +1672,7 @@ fn thread_view_inner(
                 && let Some(item) = turn_engine::try_auto_drain_next_queued(ui, &tid_drain)
             {
                 let restore = vec![item.clone()];
-                let imgs = from_chat_images(item.images);
-                dispatch_drain("chat.send", item.text, imgs, false, restore);
+                dispatch_drain("chat.send", item.text, item.images, false, restore);
             }
         });
     }

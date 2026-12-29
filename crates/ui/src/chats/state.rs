@@ -3740,78 +3740,7 @@ pub fn attach_pasted_and_paths(ui: Ui, files: Vec<nsh_core::PastedFile>, paths: 
     }
     let tid_async = tid;
     ui.spawn(async move {
-        let loaded = tokio::task::spawn_blocking(
-            move || -> Vec<Result<(String, String, String), String>> {
-                let mut out = Vec::new();
-                for path in paths {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "image.png".to_owned());
-                    let meta = match std::fs::metadata(&path) {
-                        Ok(m) => m,
-                        Err(err) => {
-                            out.push(Err(format!("Failed to read {name}: {err}")));
-                            continue;
-                        }
-                    };
-                    if meta.len() as usize > MAX_IMAGE_BYTES {
-                        out.push(Err(format!("{name} exceeds 8 MiB image limit")));
-                        continue;
-                    }
-                    let data = match std::fs::read(&path) {
-                        Ok(d) => d,
-                        Err(err) => {
-                            out.push(Err(format!("Failed to read {name}: {err}")));
-                            continue;
-                        }
-                    };
-                    let mime = nsh_core::platform::clipboard::Image::sniff(&data)
-                        .map(|img| img.mime.to_owned())
-                        .or_else(|| {
-                            let ext = path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .map(str::to_ascii_lowercase)?;
-                            match ext.as_str() {
-                                "png" => Some("image/png".to_owned()),
-                                "jpg" | "jpeg" => Some("image/jpeg".to_owned()),
-                                "gif" => Some("image/gif".to_owned()),
-                                "webp" => Some("image/webp".to_owned()),
-                                "bmp" => Some("image/bmp".to_owned()),
-                                _ => None,
-                            }
-                        });
-                    let Some(mime) = mime else {
-                        out.push(Err(format!("{name} is not a supported image")));
-                        continue;
-                    };
-                    out.push(Ok((name, mime, STANDARD.encode(&data))));
-                }
-                out
-            },
-        )
-        .await;
-
-        let Ok(results) = loaded else {
-            return;
-        };
-        let mut ready = Vec::new();
-        for res in results {
-            match res {
-                Ok((name, mime_type, data_base64)) => {
-                    ready.push(ChatImageAttachment {
-                        id: ui.chats.next_request_key("img", ui.now_ms()),
-                        name,
-                        mime_type,
-                        data_base64,
-                    });
-                }
-                Err(err) => {
-                    let _ = ui.operation_error.try_set(err);
-                }
-            }
-        }
+        let ready = load_image_attachments_from_paths(ui, paths, "img").await;
         if !ready.is_empty()
             && let Some(mut map) = ui.chats.composer.images_by_thread.try_get()
         {
@@ -3819,6 +3748,79 @@ pub fn attach_pasted_and_paths(ui: Ui, files: Vec<nsh_core::PastedFile>, paths: 
             let _ = ui.chats.composer.images_by_thread.try_set(map);
         }
     });
+}
+
+/// Reads, validates (<= 8 MiB, sniffed or known image MIME), and base64-encodes local image
+/// files on a blocking worker, surfacing per-file errors on `ui.operation_error`.
+pub(crate) async fn load_image_attachments_from_paths(
+    ui: Ui,
+    paths: Vec<PathBuf>,
+    id_prefix: &'static str,
+) -> Vec<ChatImageAttachment> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let loaded = tokio::task::spawn_blocking(move || {
+        paths
+            .into_iter()
+            .map(|path| read_encoded_image_file(&path))
+            .collect::<Vec<_>>()
+    })
+    .await;
+
+    let Ok(results) = loaded else {
+        return Vec::new();
+    };
+    let mut ready = Vec::new();
+    for res in results {
+        match res {
+            Ok((name, mime_type, data_base64)) => {
+                ready.push(ChatImageAttachment {
+                    id: ui.chats.next_request_key(id_prefix, ui.now_ms()),
+                    name,
+                    mime_type,
+                    data_base64,
+                });
+            }
+            Err(err) => {
+                let _ = ui.operation_error.try_set(err);
+            }
+        }
+    }
+    ready
+}
+
+fn read_encoded_image_file(path: &std::path::Path) -> Result<(String, String, String), String> {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image.png".to_owned());
+    let meta = std::fs::metadata(path).map_err(|err| format!("Failed to read {name}: {err}"))?;
+    if meta.len() as usize > MAX_IMAGE_BYTES {
+        return Err(format!("{name} exceeds 8 MiB image limit"));
+    }
+    let data = std::fs::read(path).map_err(|err| format!("Failed to read {name}: {err}"))?;
+    if data.len() > MAX_IMAGE_BYTES {
+        return Err(format!("{name} exceeds 8 MiB image limit"));
+    }
+    let mime = nsh_core::platform::clipboard::Image::sniff(&data)
+        .map(|img| img.mime.to_owned())
+        .or_else(|| {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(str::to_ascii_lowercase)?;
+            match ext.as_str() {
+                "png" => Some("image/png".to_owned()),
+                "jpg" | "jpeg" => Some("image/jpeg".to_owned()),
+                "gif" => Some("image/gif".to_owned()),
+                "webp" => Some("image/webp".to_owned()),
+                "bmp" => Some("image/bmp".to_owned()),
+                _ => None,
+            }
+        })
+        .ok_or_else(|| format!("{name} is not a supported image"))?;
+    Ok((name, mime, STANDARD.encode(&data)))
 }
 
 pub fn remove_image_attachment(ui: Ui, thread_id: String, attachment_id: String) {

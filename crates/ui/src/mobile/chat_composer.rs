@@ -23,17 +23,10 @@ use std::rc::Rc;
 
 const MAX_MOBILE_ATTACHED_IMAGES: usize = 8;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MobileImageAttachment {
-    pub name: String,
-    pub mime_type: String,
-    pub data_base64: String,
-}
+pub type MobileImageAttachment = chat_state::ChatImageAttachment;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn pick_mobile_images(ui: Ui, attached_images: Signal<Vec<MobileImageAttachment>>) {
-    use base64::{Engine as _, engine::general_purpose::STANDARD};
-    const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
     ui.spawn(async move {
         let result = file_dialog()
             .title("Attach images")
@@ -42,45 +35,8 @@ pub(super) fn pick_mobile_images(ui: Ui, attached_images: Signal<Vec<MobileImage
             .await;
         match result {
             Ok(paths) if !paths.is_empty() => {
-                let mut added = Vec::new();
-                for path in paths {
-                    let name = path
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "image.png".to_owned());
-                    let Ok(data) = std::fs::read(&path) else {
-                        continue;
-                    };
-                    if data.len() > MAX_IMAGE_BYTES {
-                        let _ = ui
-                            .operation_error
-                            .try_set(format!("{name} exceeds 8 MiB image limit"));
-                        continue;
-                    }
-                    let mime = nsh_core::platform::clipboard::Image::sniff(&data)
-                        .map(|img| img.mime.to_owned())
-                        .or_else(|| {
-                            let ext = path
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .map(str::to_ascii_lowercase)?;
-                            match ext.as_str() {
-                                "png" => Some("image/png".to_owned()),
-                                "jpg" | "jpeg" => Some("image/jpeg".to_owned()),
-                                "gif" => Some("image/gif".to_owned()),
-                                "webp" => Some("image/webp".to_owned()),
-                                _ => None,
-                            }
-                        });
-                    let Some(mime_type) = mime else {
-                        continue;
-                    };
-                    added.push(MobileImageAttachment {
-                        name,
-                        mime_type,
-                        data_base64: STANDARD.encode(&data),
-                    });
-                }
+                let added =
+                    chat_state::load_image_attachments_from_paths(ui, paths, "mob-img").await;
                 if !added.is_empty()
                     && let Some(mut list) = attached_images.try_get()
                 {
@@ -107,10 +63,12 @@ pub(super) fn pick_mobile_images(ui: Ui, attached_images: Signal<Vec<MobileImage
         if picked.is_empty() {
             return;
         }
+        let now_ms = ui.now_ms();
         let added: Vec<MobileImageAttachment> = picked
             .into_iter()
             .filter(|img| !img.data_base64.trim().is_empty())
             .map(|img| MobileImageAttachment {
+                id: ui.chats.next_request_key("mob-img", now_ms),
                 name: if img.name.trim().is_empty() {
                     "image.png".to_owned()
                 } else {
@@ -135,33 +93,6 @@ pub(super) fn pick_mobile_images(ui: Ui, attached_images: Signal<Vec<MobileImage
             let _ = attached_images.try_set(list);
         }
     });
-}
-
-fn to_chat_images(
-    ui: Ui,
-    imgs: Vec<MobileImageAttachment>,
-) -> Vec<chat_state::ChatImageAttachment> {
-    let now_ms = ui.now_ms();
-    imgs.into_iter()
-        .map(|img| chat_state::ChatImageAttachment {
-            id: ui.chats.next_request_key("mob-img", now_ms),
-            name: img.name,
-            mime_type: img.mime_type,
-            data_base64: img.data_base64,
-        })
-        .collect()
-}
-
-pub(super) fn from_chat_images(
-    imgs: Vec<chat_state::ChatImageAttachment>,
-) -> Vec<MobileImageAttachment> {
-    imgs.into_iter()
-        .map(|img| MobileImageAttachment {
-            name: img.name,
-            mime_type: img.mime_type,
-            data_base64: img.data_base64,
-        })
-        .collect()
 }
 
 /// Dispatcher callback invoked by [`MobileComposerDock`] to submit or steer a chat turn.
@@ -246,14 +177,7 @@ impl MobileComposerDock {
             }
             if is_streaming.get_untracked() {
                 trigger_haptic(Haptic::Selection);
-                let chat_imgs = to_chat_images(ui, imgs);
-                turn_engine::enqueue_queued_message(
-                    ui,
-                    &tid_queue,
-                    text_val,
-                    chat_imgs,
-                    ui.now_ms(),
-                );
+                turn_engine::enqueue_queued_message(ui, &tid_queue, text_val, imgs, ui.now_ms());
                 draft.set(String::new());
                 attached_images.set(Vec::new());
                 ui.chats.composer.drafts_by_thread.update(|m| {
@@ -279,12 +203,11 @@ impl MobileComposerDock {
                 dispatch_steer("chat.steer", text_val, imgs, true, Vec::new());
                 return;
             }
-            let Some((combined_text, combined_chat_images, restore_items)) =
+            let Some((combined_text, combined_images, restore_items)) =
                 turn_engine::take_all_queued_for_steer(ui, &tid_steer)
             else {
                 return;
             };
-            let combined_images = from_chat_images(combined_chat_images);
             dispatch_steer(
                 "chat.steer",
                 combined_text,
@@ -546,10 +469,8 @@ impl MobileComposerDock {
                                                         },
                                                     );
                                                     if !item.images.is_empty() {
-                                                        let restored =
-                                                            from_chat_images(item.images);
                                                         attached_images.update(|imgs| {
-                                                            imgs.extend(restored);
+                                                            imgs.extend(item.images);
                                                         });
                                                     }
                                                     composer_input_ref.focus();
