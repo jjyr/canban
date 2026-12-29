@@ -1799,6 +1799,7 @@ mod channels;
 mod chat;
 mod client;
 mod commands;
+mod delivery_coordinator;
 mod delivery_gates;
 mod diagnostics;
 mod drafts;

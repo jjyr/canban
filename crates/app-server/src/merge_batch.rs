@@ -1,10 +1,11 @@
 //! Batch merge-queue integration, merge-agent session dispatch, and `batch.report` handling.
 
 use super::*;
-use canban_types::{
-    Delivery, DeliveryMode, MergeBatch, MergeBatchItem, MergeStrategy, TerminalRuntime,
-    WorkflowStep,
+use crate::delivery_coordinator::{
+    CardDeliverySpec, CheckoutAcquireOutcome, DeliverConfig, DeliveryScope, PushOutcome,
+    card_agent_busy_or_settling, finalize_card_delivery_in_tx, trimmed_opt,
 };
+use canban_types::{MergeBatch, MergeBatchItem, TerminalRuntime};
 use canban_workspaces::{batch::BatchIntegrationOutcome, review::DeliveryError};
 
 pub(super) enum BatchSelection {
@@ -12,24 +13,6 @@ pub(super) enum BatchSelection {
     HoldQueue,
     Single(String),
     Batch { run_ids: Vec<String> },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct DeliverConfig {
-    target_branch: Option<String>,
-    strategy: MergeStrategy,
-    sync_upstream: bool,
-    batch_size: u32,
-    test_command: Option<String>,
-    conflict_bot: Option<String>,
-    conflict_runtime: Option<String>,
-    max_conflict_attempts: u32,
-}
-
-fn trimmed_opt(s: Option<&str>) -> Option<String> {
-    s.map(str::trim)
-        .filter(|v| !v.is_empty())
-        .map(str::to_owned)
 }
 
 fn merge_actor_display(db: Db<'_>, target: &str) -> String {
@@ -40,103 +23,6 @@ fn merge_actor_display(db: Db<'_>, target: &str) -> String {
         return bot.name;
     }
     "Merge Agent".to_owned()
-}
-
-fn deliver_config(run: &WorkflowRun) -> DeliverConfig {
-    let step = run
-        .step
-        .as_ref()
-        .and_then(|k| run.definition.steps.get(k))
-        .cloned();
-    if let Some(WorkflowStep::Deliver {
-        bot,
-        runtime,
-        target_branch,
-        strategy,
-        sync_upstream,
-        batch_size,
-        test_command,
-        max_conflict_attempts,
-        ..
-    }) = step
-    {
-        let conflict_bot = trimmed_opt(bot.as_deref());
-        let conflict_runtime = if conflict_bot.is_some() {
-            None
-        } else {
-            trimmed_opt(runtime.as_deref()).filter(|r| !canban_types::is_legacy_role_id(r))
-        };
-        return DeliverConfig {
-            target_branch: trimmed_opt(target_branch.as_deref()),
-            strategy,
-            sync_upstream,
-            batch_size: batch_size.clamp(1, 50),
-            test_command: trimmed_opt(test_command.as_deref()),
-            conflict_bot,
-            conflict_runtime,
-            max_conflict_attempts,
-        };
-    }
-
-    let strategy = run.inputs["strategy"]
-        .as_str()
-        .and_then(|s| serde_json::from_value::<MergeStrategy>(json!(s)).ok())
-        .unwrap_or_default();
-    DeliverConfig {
-        target_branch: trimmed_opt(run.inputs["target_branch"].as_str()),
-        strategy,
-        sync_upstream: run.inputs["sync_upstream"].as_bool().unwrap_or(true),
-        batch_size: (run.inputs["batch_size"]
-            .as_u64()
-            .unwrap_or(canban_types::DEFAULT_MERGE_BATCH_SIZE as u64) as u32)
-            .clamp(1, 50),
-        test_command: trimmed_opt(run.inputs["test_command"].as_str()),
-        conflict_bot: None,
-        conflict_runtime: None,
-        max_conflict_attempts: canban_types::DEFAULT_MAX_CONFLICT_ATTEMPTS,
-    }
-}
-
-fn card_agent_busy_or_settling(
-    terminals: &[TerminalEntry],
-    card_id: &str,
-    run_updated_at: u64,
-    now_ms: u64,
-) -> (bool, bool) {
-    let has_pending_attempts = terminals.iter().filter_map(|t| t.agent.as_ref()).any(|a| {
-        a.card_id == card_id
-            && (a.pending.is_some()
-                || matches!(
-                    a.state.as_str(),
-                    "queued" | "starting" | "running" | "working" | "unknown"
-                ))
-    });
-    let settling_agent = terminals.iter().any(|t| {
-        let Some(a) = &t.agent else {
-            return false;
-        };
-        if a.card_id != card_id || a.terminal.is_none() || a.agent_stopped() {
-            return false;
-        }
-        if a.connection_state != "connected" {
-            return false;
-        }
-        let anchor = a
-            .completed_at
-            .max(Some(run_updated_at))
-            .unwrap_or(t.created_at);
-        now_ms.saturating_sub(anchor) < AppServer::DELIVERY_AGENT_SETTLE_MS
-    });
-    (has_pending_attempts, settling_agent)
-}
-
-fn same_batch_config(a: &DeliverConfig, b: &DeliverConfig) -> bool {
-    a.target_branch == b.target_branch
-        && a.strategy == b.strategy
-        && a.sync_upstream == b.sync_upstream
-        && a.test_command == b.test_command
-        && a.conflict_bot == b.conflict_bot
-        && a.conflict_runtime == b.conflict_runtime
 }
 
 fn delete_batch_row(db: Db<'_>, batch_id: &str) -> Result<()> {
@@ -318,15 +204,14 @@ impl AppServer {
         else {
             return Ok(BatchSelection::Single(head.id.clone()));
         };
-        let (head_pending, head_settling) =
+        let head_busy =
             card_agent_busy_or_settling(&terminals, &head_card.id, head.updated_at, now_ms);
         let ops = self.ops();
-        let head_cfg = deliver_config(head);
+        let head_cfg = DeliverConfig::from_run(head);
         if !head_card.active()
             || head_card.hold_auto_merge
             || head_card.worktree.is_none()
-            || head_pending
-            || head_settling
+            || head_busy
             || !ops.card_worktree_ready_for_batch(&project, head_card)
             || (head_cfg.batch_size == 1 && head_cfg.test_command.is_none())
         {
@@ -355,12 +240,10 @@ impl AppServer {
             {
                 break;
             }
-            let (pending, settling) =
-                card_agent_busy_or_settling(&terminals, &card.id, run.updated_at, now_ms);
-            if pending || settling {
+            if card_agent_busy_or_settling(&terminals, &card.id, run.updated_at, now_ms) {
                 break;
             }
-            if !same_batch_config(&head_cfg, &deliver_config(run)) {
+            if !head_cfg.compatible_for_batch(&DeliverConfig::from_run(run)) {
                 break;
             }
             selected.push(run.id.clone());
@@ -410,9 +293,10 @@ impl AppServer {
         if candidates.is_empty() {
             return Ok((true, false));
         }
+        let coordinator = self.delivery_coordinator();
         let card_ids: Vec<String> = candidates.iter().map(|(c, _)| c.id.clone()).collect();
         let _merging = self.track_merging_many(&card_ids);
-        let cfg = deliver_config(&candidates[0].1);
+        let cfg = DeliverConfig::from_run(&candidates[0].1);
         let head_card_id = candidates[0].0.id.clone();
         let head_run_id = candidates[0].1.id.clone();
         let ops = self.ops();
@@ -435,66 +319,27 @@ impl AppServer {
         }
 
         let (resolved_branch, target_head) = {
-            let sync_holder = self.checkout_holder_label(
-                "Batch code delivery sync",
+            let _checkout_gate = match coordinator.acquire_checkout_and_sync(
                 &project,
-                cfg.target_branch.as_deref(),
-            );
-            let _checkout_gate = match self.try_lock_checkout(&project, sync_holder) {
-                Ok(guard) => guard,
-                Err(reason) => {
-                    let changed = self.set_queue_pause_reason(
-                        &head_card_id,
-                        &head_run_id,
-                        Some(&format!("Merge queue waiting: {reason}")),
-                    )?;
-                    return Ok((false, changed));
-                }
+                &head_card_id,
+                &head_run_id,
+                &cfg,
+                "Batch code delivery sync",
+            )? {
+                CheckoutAcquireOutcome::Acquired(guard) => guard,
+                CheckoutAcquireOutcome::ShortCircuit {
+                    advance_queue,
+                    mutated,
+                } => return Ok((advance_queue, mutated)),
             };
-            if cfg.sync_upstream
-                && ops.has_push_remote(&project)
-                && let Err(e) = ops.sync_target(&project, cfg.target_branch.as_deref())
-            {
-                drop(_checkout_gate);
-                if let Some(DeliveryError::MainCheckoutBusy { reason }) =
-                    e.downcast_ref::<DeliveryError>()
-                {
-                    let changed = self.set_queue_pause_reason(
-                        &head_card_id,
-                        &head_run_id,
-                        Some(&format!("Merge queue waiting: {reason}")),
-                    )?;
-                    return Ok((false, changed));
-                }
-                let reason = format!("Auto-merge paused (upstream sync): {e:#}");
-                let mutated = self.store.lock().unwrap().write(|db| {
-                    let mut current_card: Card = db.get(&head_card_id)?;
-                    let mut current_run: WorkflowRun = db.get(&head_run_id)?;
-                    if current_run.state == "waiting_delivery" {
-                        canban_workflow_engine::runtime::WorkflowTx::at(db, self.now_ms())
-                            .hold_delivery(&mut current_card, &mut current_run, &reason)?;
-                        return Ok(true);
-                    }
-                    Ok(false)
-                })?;
-                if mutated {
-                    self.emit("review", Some(head_card_id));
-                }
-                return Ok((true, mutated));
-            }
 
             match ops.check_main_checkout_ready(&project, cfg.target_branch.as_deref()) {
                 Ok(v) => v,
                 Err(e) => {
                     drop(_checkout_gate);
-                    if let Some(DeliveryError::MainCheckoutBusy { reason }) =
-                        e.downcast_ref::<DeliveryError>()
+                    if let Some(changed) =
+                        coordinator.pause_if_checkout_busy(&e, &head_card_id, &head_run_id)?
                     {
-                        let changed = self.set_queue_pause_reason(
-                            &head_card_id,
-                            &head_run_id,
-                            Some(&format!("Merge queue waiting: {reason}")),
-                        )?;
                         return Ok((false, changed));
                     }
                     return Err(e);
@@ -502,7 +347,7 @@ impl AppServer {
             }
         };
         for (card, run) in &candidates {
-            self.set_queue_pause_reason(&card.id, &run.id, None)?;
+            coordinator.clear_queue_pause(&card.id, &run.id)?;
         }
 
         let short_id = self.next_id();
@@ -661,10 +506,10 @@ impl AppServer {
                                     return Ok((true, true));
                                 }
                                 Some(DeliveryError::MainCheckoutBusy { reason }) => {
-                                    let changed = self.set_queue_pause_reason(
+                                    let changed = coordinator.pause_queue_waiting(
                                         &head_card_id,
                                         &head_run_id,
-                                        Some(&format!("Merge queue waiting: {reason}")),
+                                        reason,
                                     )?;
                                     self.emit("review", None);
                                     return Ok((false, changed));
@@ -971,18 +816,8 @@ impl AppServer {
             batch.items.iter().filter(|i| !i.evicted).cloned().collect();
         let batch_size = active_items.len();
 
-        let (push_ok, remote_name, push_err_msg) = match push_result {
-            Some(Ok(Some(remote))) => (true, Some(remote), None),
-            Some(Ok(None)) => (true, None, Some("no_remote".to_owned())),
-            Some(Err(err)) => (
-                false,
-                None,
-                Some(format!(
-                    "Merged locally into {target_branch}, but syncing upstream failed: {err:#}"
-                )),
-            ),
-            None => (true, None, None),
-        };
+        let push_outcome = PushOutcome::from_result(&target_branch, push_result);
+        let terminal_id = (!delete_transient_row).then_some(batch_id.as_str());
 
         let mut merged_cards = Vec::new();
         self.store.lock().unwrap().write(|db| {
@@ -1000,7 +835,6 @@ impl AppServer {
                 if !matches!(run.state.as_str(), "waiting_delivery" | "waiting_batch") {
                     continue;
                 }
-                let resolved_at = now_ms;
                 // Clean `AutoMerged` batches have a contiguous, unmodified per-card commit chain
                 // (`pre_commit -> integrated_commit`). After AI conflict/test resolution (`Resolved`),
                 // pre-agent per-card SHAs may be rewritten or orphaned, so stamp the ancestor-verified
@@ -1015,55 +849,28 @@ impl AppServer {
                 } else {
                     (Some(batch_target_head.clone()), head_sha.to_owned())
                 };
-                card.delivery_mode = Some(DeliveryMode::Local);
-                card.delivery = Some(Delivery {
-                    target_branch: target_branch.clone(),
-                    commit: item_commit.clone(),
-                    base_commit: item_base_commit.clone(),
-                    strategy: Some(batch_strategy),
-                    batch_id: Some(batch_id.clone()),
-                    request_key: format!("batch:{short_id}:{}", card.number),
-                    merged_at: resolved_at,
-                });
-                card.resolution = Some(CardResolution {
-                    resolved_at,
-                    kind: "merged".into(),
-                    reason: None,
-                    actor: actor.into(),
-                });
-                card.attention = None;
-                card.human_gate = None;
-                card.revision += 1;
                 clear_batch_inputs(&mut run);
-                if !push_ok {
-                    let reason = push_err_msg.clone().unwrap_or_default();
-                    db.save(&card)?;
-                    log(db, &card, crate::CardEvent { kind: "review.upstream_sync_failed", actor, message: &reason, terminal_id: if delete_transient_row { None } else { Some(batch_id.as_str()) }, data: json!({"commit":item_commit,"base_commit":item_base_commit,"strategy":batch_strategy,"target_branch":target_branch,"batch_id":batch_id,"workflow_run_id":run.id}) }, resolved_at)?;
-                    canban_workflow_engine::runtime::WorkflowTx::at(db, resolved_at)
-                        .hold_delivery(&mut card, &mut run, &reason)?;
-                } else {
-                    let synced = remote_name.is_some();
-                    let msg = match (&remote_name, push_err_msg.as_deref()) {
-                        (Some(r), _) => format!(
-                            "{verb} batch ({batch_size} card(s)) into {target_branch} and synced to {r}/{target_branch}"
-                        ),
-                        (None, Some("no_remote")) => {
-                            format!("{verb} batch ({batch_size} card(s)) into {target_branch}")
-                        }
-                        _ => format!(
-                            "{verb} batch ({batch_size} card(s)) into {target_branch} (local only, upstream sync disabled)"
-                        ),
-                    };
-                    let queued_at = run.inputs["queued_at"].as_u64();
-                    let mut merged_data = json!({"commit":item_commit,"base_commit":item_base_commit,"strategy":batch_strategy,"target_branch":target_branch,"synced_upstream":synced,"batch_id":batch_id,"batch_size":batch_size,"workflow_run_id":run.id});
-                    let mut delivery_out = json!({"state":"merged","commit":item_commit,"base_commit":item_base_commit,"strategy":batch_strategy,"target_branch":target_branch,"synced_upstream":synced,"batch_id":batch_id,"batch_size":batch_size});
-                    if let Some(q) = queued_at {
-                        merged_data["queued_at"] = json!(q);
-                        delivery_out["queued_at"] = json!(q);
-                    }
-                    log(db, &card, crate::CardEvent { kind: "review.merged", actor, message: &msg, terminal_id: if delete_transient_row { None } else { Some(batch_id.as_str()) }, data: merged_data }, resolved_at)?;
-                    canban_workflow_engine::runtime::WorkflowTx::at(db, resolved_at)
-                        .complete_delivery(&mut card, &mut run, delivery_out)?;
+                if finalize_card_delivery_in_tx(
+                    db,
+                    &mut card,
+                    &mut run,
+                    &CardDeliverySpec {
+                        target_branch: &target_branch,
+                        commit: &item_commit,
+                        base_commit: item_base_commit.as_deref(),
+                        strategy: batch_strategy,
+                        actor,
+                        scope: DeliveryScope::Batch {
+                            batch_id: &batch_id,
+                            short_id: &short_id,
+                            batch_size,
+                            verb,
+                            terminal_id,
+                        },
+                    },
+                    &push_outcome,
+                    now_ms,
+                )? {
                     merged_cards.push(card.id.clone());
                 }
             }
