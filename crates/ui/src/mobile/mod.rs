@@ -197,6 +197,7 @@ pub enum MobileSheet {
         project_id: String,
         is_conversation: bool,
     },
+    Autopilot(String),
 }
 
 impl MobileSheet {
@@ -207,6 +208,7 @@ impl MobileSheet {
                 | Self::MoveCard(_)
                 | Self::NetworkSync
                 | Self::WorkflowTrigger { .. }
+                | Self::Autopilot(_)
         )
     }
 }
@@ -1525,6 +1527,22 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
         MobileSheet::ProjectPicker => (
             "Switch Project".into(),
             board::project_picker_sheet_body(ui, state).into_element(),
+        ),
+        MobileSheet::Autopilot(pid) => (
+            "Autopilot".into(),
+            view()
+                .p_4()
+                .child(crate::autopilot::autopilot_control_body(
+                    ui,
+                    pid,
+                    true,
+                    move || state.sheet.set(None),
+                    move |tid| {
+                        state.sheet.set(None);
+                        state.push_chat(tid);
+                    },
+                ))
+                .into_element(),
         ),
         MobileSheet::Rework(cid) => (
             "Return for Rework".into(),

@@ -44,6 +44,7 @@ pub(crate) struct CardTileModel {
     pub review_running: bool,
     pub pr_view: Option<crate::components::pr_status::CardPrView>,
     pub sync_mark: Option<canban_types::SyncMark>,
+    pub active_workflow_step: Option<(String, Tone)>,
 }
 
 impl CardTileModel {
@@ -176,6 +177,8 @@ impl CardTileModel {
             let review_draft = idx.review_draft(&card.id).cloned();
             let review_running = crate::review::active_review_run(snapshot, &card.id).is_some();
             let pr_view = crate::components::pr_status::from_card(snapshot, &idx, &card);
+            let active_workflow_step =
+                crate::autopilot::active_card_execution_step(snapshot, &card.id);
             Self {
                 card,
                 has_terminal,
@@ -192,6 +195,7 @@ impl CardTileModel {
                 review_running,
                 pr_view,
                 sync_mark,
+                active_workflow_step,
             }
         };
         if tracked {
@@ -255,6 +259,7 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
         review_running,
         pr_view,
         sync_mark,
+        active_workflow_step,
     } = model;
     let _ = sync_mark;
     let reminder_id = card.id.clone();
@@ -276,6 +281,8 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
         .py_2p5()
         .min_w(px(0.))
         .gap_1p5()
+        .overflow_hidden()
+        .relative()
         .border_1()
         .border_color(move || {
             if is_selected.get() {
@@ -421,6 +428,35 @@ pub(crate) fn card_tile_from_model(ui: Ui, model: CardTileModel) -> View {
             .w_full()
             .min_w(px(0.)),
     );
+    if let Some((ref step_label, rail_tone)) = active_workflow_step {
+        let fg = crate::autopilot::autopilot_fg(rail_tone);
+        tile = tile.child(
+            view()
+                .key("exec-rail")
+                .absolute()
+                .left(px(0.))
+                .top(px(0.))
+                .bottom(px(0.))
+                .w(px(2.))
+                .bg(fg),
+        );
+        tile = tile.child(
+            view()
+                .key("exec-step")
+                .flex_row()
+                .items_center()
+                .gap_1()
+                .min_w(px(0.))
+                .child(canban_ui_kit::status_dot(fg))
+                .child(
+                    text(step_label.clone())
+                        .font_family(MONO_FONT)
+                        .text_size(px(CAPTION_SIZE))
+                        .text_color(fg)
+                        .truncate(),
+                ),
+        );
+    }
     if let Some(source) = card.github_issue() {
         let mut meta = view()
             .key("github-meta")

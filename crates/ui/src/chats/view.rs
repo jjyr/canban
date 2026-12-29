@@ -43,6 +43,7 @@ struct HeaderModel {
     conv_title: String,
     has_bot: bool,
     is_conversation: bool,
+    autopilot_project_id: Option<String>,
     task_context: Option<TaskHeaderContext>,
     external_channel: Option<ExternalChannelMeta>,
     bound_bot_label: Option<String>,
@@ -83,17 +84,35 @@ fn build_header_model(ui: Ui) -> HeaderModel {
                 attention_tooltip: crate::components::activity::task_needs_attention(snap, card),
             }
         });
+        let is_autopilot_thread =
+            crate::autopilot::is_autopilot_thread(&thread_id, thread.map(|t| &t.owner));
+        let autopilot_project_id = is_autopilot_thread
+            .then(|| {
+                thread.and_then(|t| t.scope_id.clone()).or_else(|| {
+                    crate::autopilot::autopilot_project_id_for_thread(
+                        &thread_id,
+                        thread.map(|t| &t.owner),
+                    )
+                    .map(str::to_owned)
+                })
+            })
+            .flatten();
         let is_conversation = !is_task_thread
+            && !is_autopilot_thread
             && (thread.is_some_and(|t| t.owner.is_conversation())
                 || state::strip_host_prefix(&thread_id).starts_with("thread:conv-"));
         let external_channel = thread.and_then(|t| t.external_channel.clone());
         let bot = state::bot_for_thread(snap, &thread_id);
         let is_main = !is_conversation
             && !is_task_thread
+            && !is_autopilot_thread
             && external_channel.is_none()
             && (state::is_main_thread_id(&thread_id)
                 || bot.as_ref().is_some_and(state::is_main_bot));
-        let has_bot = !is_conversation && !is_task_thread && (is_main || bot.is_some());
+        let has_bot = !is_conversation
+            && !is_task_thread
+            && !is_autopilot_thread
+            && (is_main || bot.is_some());
         let is_multi_host = state::is_multi_host_workspace(snap, &hosts);
         let host_offline = state::is_host_offline(snap, &hosts, &host_id);
         let show_host_badge = host_offline
@@ -120,7 +139,10 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             }
         });
 
-        let (title, conv_title) = if let Some(card) = task_card {
+        let (title, conv_title) = if let Some(ref ap_pid) = autopilot_project_id {
+            let proj_name = snap.project_display_name(ap_pid);
+            (format!("{proj_name} / Autopilot"), "Autopilot".to_owned())
+        } else if let Some(card) = task_card {
             let task_title = if !card.title.trim().is_empty() {
                 card.title.clone()
             } else if let Some(t) = thread.filter(|t| !t.title.trim().is_empty()) {
@@ -190,6 +212,7 @@ fn build_header_model(ui: Ui) -> HeaderModel {
             conv_title,
             has_bot,
             is_conversation,
+            autopilot_project_id,
             task_context,
             external_channel,
             bound_bot_label,
@@ -1030,6 +1053,74 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 })),
         )
         .child(view().flex_shrink_0().child(dynamic(move || {
+            let Some(pid) = header.with(|h| h.autopilot_project_id.clone()) else {
+                return view().into_element();
+            };
+            let snap = ui.snapshot.get();
+            let Some(ap) = crate::autopilot::autopilot_for_project(&snap, &pid) else {
+                return view().into_element();
+            };
+            let tone = crate::autopilot::autopilot_tone(ap.status, ap.pause_reason);
+            let fg = crate::autopilot::autopilot_fg(tone);
+            let pill_text =
+                crate::autopilot::autopilot_compact_pill_label(ap, &snap, ui.narrow.get());
+            let pid_board = pid.clone();
+            let pid_ctrl = pid.clone();
+            let rev = Some(ap.revision);
+            let mut row = view()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .flex_shrink_0()
+                .window_drag(false)
+                .child(
+                    view()
+                        .h(px(24.))
+                        .px_2()
+                        .rounded(px(RADIUS_SM))
+                        .bg(INSET)
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(canban_ui_kit::status_dot(fg))
+                        .child(
+                            text(pill_text)
+                                .font_family(MONO_FONT)
+                                .text_size(px(CAPTION_SIZE))
+                                .text_color(TEXT)
+                                .tabular_nums(),
+                        ),
+                );
+            match ap.status {
+                canban_types::AutopilotStatus::Running => {
+                    row = row.child(compact_action("Pause", Variant::Secondary, move |_| {
+                        crate::autopilot::dispatch_autopilot_action(
+                            ui,
+                            "autopilot.pause",
+                            pid_ctrl.clone(),
+                            rev,
+                        );
+                    }));
+                }
+                canban_types::AutopilotStatus::Paused => {
+                    row = row.child(compact_action("Resume", Variant::Primary, move |_| {
+                        crate::autopilot::dispatch_autopilot_action(
+                            ui,
+                            "autopilot.resume",
+                            pid_ctrl.clone(),
+                            rev,
+                        );
+                    }));
+                }
+                _ => {}
+            }
+            row = row.child(compact_action("Board ↗", Variant::Quiet, move |_| {
+                ui.project.set(pid_board.clone());
+                ui.open_board();
+            }));
+            row.into_element()
+        })))
+        .child(view().flex_shrink_0().child(dynamic(move || {
             let Some((tid, title, swarm_id, working, total, subagents, wait_perm)) =
                 thread_swarm_chip.get()
             else {
@@ -1204,17 +1295,17 @@ fn needs_you_strip(ui: Ui) -> impl IntoElement {
         let _ = ui.chats.epoch.get();
         let thread_id = ui.chats.selected_thread.get();
         ui.snapshot.with(|snap| {
-            let is_conversation = snap
-                .chat_threads
-                .iter()
-                .find(|t| t.id == thread_id)
-                .is_some_and(|t| t.owner.is_conversation());
+            let thread_summary = snap.chat_threads.iter().find(|t| t.id == thread_id);
+            let is_conversation = thread_summary.is_some_and(|t| t.owner.is_conversation());
+            let is_autopilot =
+                crate::autopilot::is_autopilot_thread(&thread_id, thread_summary.map(|t| &t.owner));
             let bot = state::bot_for_thread(snap, &thread_id);
             let thread_host = bot
                 .as_ref()
                 .map(|b| snap.host_of(&b.id))
                 .unwrap_or_else(|| snap.host_of(&thread_id));
             let is_main = !is_conversation
+                && !is_autopilot
                 && (state::is_main_thread_id(&thread_id)
                     || bot.as_ref().is_some_and(state::is_main_bot));
             let mut open_actions = Vec::new();

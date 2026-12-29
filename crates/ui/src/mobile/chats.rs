@@ -295,15 +295,18 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
                     None
                 }
             });
+        let is_autopilot =
+            crate::autopilot::is_autopilot_thread(thread_id, thread.map(|t| &t.owner));
         let is_main = !is_conversation
             && !is_task_thread
+            && !is_autopilot
             && (is_main_thread_id(thread_id) || bot.is_some_and(is_main_bot));
         let scope_id = thread
             .and_then(|t| thread_conversation_project_id(t).map(str::to_owned))
             .or_else(|| thread.and_then(|t| t.scope_id.clone()))
             .or_else(|| chat_state::card_for_thread(s, thread_id).map(|c| c.project_id.clone()))
             .or_else(|| bot.and_then(|b| b.scope_id.clone()));
-        let subtitle = if is_conversation {
+        let subtitle = if is_conversation || is_autopilot {
             let label = match scope_id.as_deref() {
                 None => chat_state::general_display_name(s, &thread_host),
                 Some(pid) if is_global_project(pid) => {
@@ -324,7 +327,9 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
         } else {
             None
         };
-        let title = if let Some(card) = chat_state::card_for_thread(s, thread_id) {
+        let title = if is_autopilot {
+            "Autopilot".to_owned()
+        } else if let Some(card) = chat_state::card_for_thread(s, thread_id) {
             if !card.title.trim().is_empty() {
                 card.title.clone()
             } else {

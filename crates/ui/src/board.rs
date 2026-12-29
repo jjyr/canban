@@ -121,6 +121,118 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                 ))
                 .child(when(
                     move || project.get().is_some(),
+                    move || {
+                        let disclosure = canban_ui_kit::DisclosureState::<u8>::new();
+                        let key = 1u8;
+                        let trigger_model = computed(move || {
+                            let pid = ui.project.get();
+                            if pid.is_empty() {
+                                return None;
+                            }
+                            let narrow = ui.narrow.get();
+                            ui.snapshot.with(|snap| {
+                                let ap = crate::autopilot::autopilot_for_project(snap, &pid);
+                                let status =
+                                    ap.map_or(canban_types::AutopilotStatus::Off, |a| a.status);
+                                let reason = ap.and_then(|a| a.pause_reason);
+                                let rev = ap.map(|a| a.revision);
+                                let pill_str = ap
+                                    .map(|a| {
+                                        crate::autopilot::autopilot_compact_pill_label(
+                                            a, snap, narrow,
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                Some((pid, status, reason, rev, pill_str))
+                            })
+                        });
+                        nsh_base::popover()
+                            .open(move || Some(disclosure.is_open(&key)))
+                            .placement(Placement::Bottom)
+                            .align(Align::End)
+                            .offset(px(6.))
+                            .margin(px(8.))
+                            .popup_class(motion::POPUP_CLASS)
+                            .popup_starting_class(motion::POPUP_STARTING_CLASS)
+                            .popup_ending_class(motion::POPUP_ENDING_CLASS)
+                            .on_open_change(move |e: &nsh_base::PopoverEvent| {
+                                if let nsh_base::PopoverEvent::OpenChange(false, _) = e {
+                                    disclosure.close();
+                                }
+                            })
+                            .trigger(view().child(dynamic(move || {
+                                let Some((pid, status, reason, rev, pill_str)) =
+                                    trigger_model.get()
+                                else {
+                                    return view().into_element();
+                                };
+                                if status == canban_types::AutopilotStatus::Off {
+                                    let pid_start = pid.clone();
+                                    canban_ui_kit::split_action_button(
+                                        "Autopilot",
+                                        Variant::Secondary,
+                                        move |_| {
+                                            crate::autopilot::dispatch_autopilot_start(
+                                                ui,
+                                                pid_start.clone(),
+                                                None,
+                                                None,
+                                                None,
+                                                rev,
+                                            );
+                                        },
+                                    )
+                                    .compact()
+                                    .icon(Icon::Agent)
+                                    .menu("Configure Autopilot", move |_| {
+                                        disclosure.toggle(key);
+                                    })
+                                    .menu_expanded(move || Some(disclosure.is_open(&key)))
+                                    .chevron_icon()
+                                    .into_element()
+                                } else {
+                                    let tone = crate::autopilot::autopilot_tone(status, reason);
+                                    let fg = crate::autopilot::autopilot_fg(tone);
+                                    press_target()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .h(px(28.))
+                                        .px_2p5()
+                                        .rounded(px(canban_ui_kit::tokens::RADIUS))
+                                        .bg(canban_ui_kit::tokens::SURFACE)
+                                        .hover(|s| s.bg(canban_ui_kit::tokens::CARD_HOVER))
+                                        .on_press(move |_: &()| disclosure.toggle(key))
+                                        .child(canban_ui_kit::status_dot(fg))
+                                        .child(
+                                            text(pill_str)
+                                                .font_family(canban_ui_kit::tokens::MONO_FONT)
+                                                .text_size(px(canban_ui_kit::tokens::CAPTION_SIZE))
+                                                .text_color(canban_ui_kit::tokens::TEXT)
+                                                .tabular_nums(),
+                                        )
+                                        .into_element()
+                                }
+                            })))
+                            .child(when(
+                                move || disclosure.is_open(&key),
+                                move || {
+                                    let pid = ui.project.get_untracked();
+                                    panel().bg(canban_ui_kit::tokens::ELEVATED).p_3().child(
+                                        crate::autopilot::autopilot_control_body(
+                                            ui,
+                                            pid,
+                                            false,
+                                            move || disclosure.close(),
+                                            move |tid| crate::chats::state::open_thread(ui, tid),
+                                        ),
+                                    )
+                                },
+                            ))
+                    },
+                ))
+                .child(when(
+                    move || project.get().is_some(),
                     move || compact_action("+ Add Card", Variant::Primary, move |_| ui.new_card()),
                 ))
                 .child(when(
@@ -202,6 +314,80 @@ pub fn screen(ui: Ui) -> impl IntoElement {
         .p_4()
         .gap_3()
         .child(crate::github::filters::toolbar(ui))
+        .child({
+            let paused_banner = computed(move || {
+                let (project_id, _) = project.get()?;
+                ui.snapshot.with(|snap| {
+                    let ap = crate::autopilot::autopilot_for_project(snap, &project_id)?;
+                    if ap.status != canban_types::AutopilotStatus::Paused || ap.pause_acknowledged {
+                        return None;
+                    }
+                    let tone = crate::autopilot::autopilot_tone(ap.status, ap.pause_reason);
+                    let reason_label = ap.pause_reason.map(|r| r.label()).unwrap_or("Paused");
+                    let banner_text = match ap.pause_summary.as_deref() {
+                        Some(sum) if !sum.is_empty() => format!("Autopilot paused · {sum}"),
+                        _ => format!("Autopilot paused · {reason_label}"),
+                    };
+                    Some((
+                        ap.project_id.clone(),
+                        ap.thread_id.clone(),
+                        ap.revision,
+                        tone,
+                        banner_text,
+                    ))
+                })
+            });
+            dynamic(move || {
+                let Some((pid, tid_inspect, rev, tone, banner_text)) = paused_banner.get() else {
+                    return view().into_element();
+                };
+                let fg = crate::autopilot::autopilot_fg(tone);
+                let pid_resume = pid.clone();
+                let pid_dismiss = pid;
+                canban_ui_kit::accent_rail_row(tone)
+                    .tinted()
+                    .padding(10., 6.)
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .min_w(px(0.))
+                            .child(canban_ui_kit::status_dot(fg))
+                            .child(
+                                canban_ui_kit::label(banner_text)
+                                    .text_size(px(canban_ui_kit::tokens::CAPTION_SIZE))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate(),
+                            ),
+                    )
+                    .trailing(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(compact_action("Inspect ↗", Variant::Quiet, move |_| {
+                                crate::chats::state::open_thread(ui, tid_inspect.clone());
+                            }))
+                            .child(compact_action("Resume", Variant::Primary, move |_| {
+                                crate::autopilot::dispatch_autopilot_action(
+                                    ui,
+                                    "autopilot.resume",
+                                    pid_resume.clone(),
+                                    Some(rev),
+                                );
+                            }))
+                            .child(chrome_button(Icon::Close, "Dismiss", move |_| {
+                                crate::autopilot::dispatch_autopilot_acknowledge_pause(
+                                    ui,
+                                    pid_dismiss.clone(),
+                                    rev,
+                                );
+                            })),
+                    )
+                    .into_element()
+            })
+        })
         .child(dynamic(move || {
             let Some((project_id, stages)) = project.get() else {
                 if !ui.snapshot_ready.get() {

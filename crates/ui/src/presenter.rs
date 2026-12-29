@@ -819,6 +819,7 @@ pub(crate) struct HostSchedulerPrefs {
     pub(crate) default_agent: Signal<String>,
     pub(crate) max_agents: Signal<usize>,
     pub(crate) idle_minutes: Signal<u64>,
+    pub(crate) autopilot_card_cap: Signal<u32>,
     pub(crate) terminal_env_mode: Signal<HostTerminalEnvMode>,
 }
 
@@ -828,6 +829,7 @@ impl HostSchedulerPrefs {
             default_agent: signal(cfg.default_agent.clone()),
             max_agents: signal(cfg.scheduler.max_agents),
             idle_minutes: signal(cfg.scheduler.idle_minutes),
+            autopilot_card_cap: signal(cfg.scheduler.autopilot_card_cap),
             terminal_env_mode: signal(cfg.terminal_env_mode),
         }
     }
@@ -838,6 +840,7 @@ impl HostSchedulerPrefs {
             default_agent: signal(self.default_agent.get_untracked()),
             max_agents: signal(self.max_agents.get_untracked()),
             idle_minutes: signal(self.idle_minutes.get_untracked()),
+            autopilot_card_cap: signal(self.autopilot_card_cap.get_untracked()),
             terminal_env_mode: signal(self.terminal_env_mode.get_untracked()),
         }
     }
@@ -1264,6 +1267,8 @@ impl Ui {
             && self.all_runtimes.with_untracked(|v| v == &cfg.runtimes)
             && self.scheduler_prefs.max_agents.get_untracked() == cfg.scheduler.max_agents
             && self.scheduler_prefs.idle_minutes.get_untracked() == cfg.scheduler.idle_minutes
+            && self.scheduler_prefs.autopilot_card_cap.get_untracked()
+                == cfg.scheduler.autopilot_card_cap
             && self.scheduler_prefs.terminal_env_mode.get_untracked() == cfg.terminal_env_mode;
         if unchanged {
             return;
@@ -1282,6 +1287,9 @@ impl Ui {
             self.scheduler_prefs
                 .idle_minutes
                 .set(cfg.scheduler.idle_minutes);
+            self.scheduler_prefs
+                .autopilot_card_cap
+                .set(cfg.scheduler.autopilot_card_cap);
             self.scheduler_prefs
                 .terminal_env_mode
                 .set(cfg.terminal_env_mode);
@@ -3718,6 +3726,9 @@ fn dispatch_complete_inner(
                                 {
                                     ui.scheduler_prefs.max_agents.set(settings.max_agents);
                                     ui.scheduler_prefs.idle_minutes.set(settings.idle_minutes);
+                                    ui.scheduler_prefs
+                                        .autopilot_card_cap
+                                        .set(settings.autopilot_card_cap);
                                 }
                             }
                             "utilities.configure" | "utilities.awake" => {

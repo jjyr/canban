@@ -221,11 +221,21 @@ fn build_chats_list_model(
         let mut archived_conversations: Vec<ConversationRow> = Vec::new();
 
         for thread in s.chat_threads.iter() {
-            if !thread.owner.is_conversation() {
+            let is_ap = crate::autopilot::is_autopilot_thread(&thread.id, Some(&thread.owner));
+            if !thread.owner.is_conversation() && !is_ap {
                 continue;
             }
             let thread_host = s.host_of(&thread.id);
-            let raw_pid = thread_conversation_project_id(thread);
+            let raw_pid = if is_ap {
+                thread.scope_id.as_deref().or_else(|| {
+                    crate::autopilot::autopilot_project_id_for_thread(
+                        &thread.id,
+                        Some(&thread.owner),
+                    )
+                })
+            } else {
+                thread_conversation_project_id(thread)
+            };
             let matched_project = raw_pid
                 .filter(|pid| !is_global_project(pid))
                 .and_then(|pid| {
@@ -243,7 +253,11 @@ fn build_chats_list_model(
                 }
             });
             let title = if thread.title.trim().is_empty() {
-                "New conversation".to_owned()
+                if is_ap {
+                    "Autopilot".to_owned()
+                } else {
+                    "New conversation".to_owned()
+                }
             } else {
                 thread.title.clone()
             };
@@ -307,8 +321,10 @@ fn build_chats_list_model(
 
         let sort_convs = |list: &mut Vec<ConversationRow>| {
             list.sort_by(|a, b| {
-                b.last_message_at
-                    .cmp(&a.last_message_at)
+                let a_ap = crate::autopilot::is_autopilot_thread(&a.thread_id, None);
+                let b_ap = crate::autopilot::is_autopilot_thread(&b.thread_id, None);
+                b_ap.cmp(&a_ap)
+                    .then_with(|| b.last_message_at.cmp(&a.last_message_at))
                     .then_with(|| b.created_at.cmp(&a.created_at))
                     .then_with(|| a.thread_id.cmp(&b.thread_id))
             });

@@ -4,6 +4,7 @@ use anyhow::Result;
 pub mod activity;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod archive;
+pub mod autopilot;
 pub mod backend;
 #[cfg(target_arch = "wasm32")]
 pub mod backend_web;

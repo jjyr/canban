@@ -222,6 +222,7 @@ fn mobile_card_row(
         review_running,
         pr_view,
         sync_mark: _,
+        active_workflow_step: _,
     } = model;
 
     let card_id = card.id.clone();
@@ -949,9 +950,14 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             )),
                     ),
             )
-            .child(when(
-                move || !archived_cards_for_project.with(Vec::is_empty),
-                move || {
+            .child(dynamic(move || {
+                let has_archived = !archived_cards_for_project.with(Vec::is_empty);
+                let pid = ui.project.get();
+                let ap_off = ui.snapshot.with(|s| {
+                    crate::autopilot::autopilot_for_project(s, &pid)
+                        .is_none_or(|a| a.status == canban_types::AutopilotStatus::Off)
+                });
+                if has_archived {
                     view()
                         .flex_shrink_0()
                         .pr_2()
@@ -977,8 +983,41 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                     archive_open.set(true);
                                 }),
                         )
-                },
-            ))
+                        .into_element()
+                } else if !pid.is_empty() && ap_off {
+                    let pid_open = pid.clone();
+                    view()
+                        .flex_shrink_0()
+                        .pr_2()
+                        .pl_1()
+                        .border_l_1()
+                        .border_color(BORDER)
+                        .child(
+                            press_target()
+                                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                                .w(px(44.))
+                                .h(px(44.))
+                                .min_w(px(44.))
+                                .min_h(px(44.))
+                                .rounded(px(RADIUS))
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .active(|s| s.opacity(0.65).scale(0.94))
+                                .accessibility_label(Some(SharedString::from("Autopilot")))
+                                .child(icon_tinted(Icon::Agent, ACCENT).w(px(16.)).h(px(16.)))
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    state
+                                        .sheet
+                                        .set(Some(MobileSheet::Autopilot(pid_open.clone())));
+                                }),
+                        )
+                        .into_element()
+                } else {
+                    view().into_element()
+                }
+            }))
     });
 
     let pager = view()
@@ -1356,6 +1395,101 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .min_h(px(0.))
         .bg(BACKGROUND)
         .child(stage_strip)
+        .child(dynamic(move || {
+            let pid = ui.project.get();
+            if pid.is_empty() {
+                return view().into_element();
+            }
+            let snap = ui.snapshot.get();
+            let Some(ap) = crate::autopilot::autopilot_for_project(&snap, &pid) else {
+                return view().into_element();
+            };
+            if ap.status == canban_types::AutopilotStatus::Off {
+                return view().into_element();
+            }
+            let tone = crate::autopilot::autopilot_tone(ap.status, ap.pause_reason);
+            let fg = crate::autopilot::autopilot_fg(tone);
+            let pill_text = crate::autopilot::autopilot_compact_pill_label(ap, &snap, true);
+            let pid_sheet = pid.clone();
+            let pid_act = pid.clone();
+            let rev = Some(ap.revision);
+            let right_btn: AnyElement = match ap.status {
+                canban_types::AutopilotStatus::Running => press_target()
+                    .min_w(px(44.))
+                    .min_h(px(44.))
+                    .px_3()
+                    .items_center()
+                    .justify_center()
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        crate::autopilot::dispatch_autopilot_action(
+                            ui,
+                            "autopilot.pause",
+                            pid_act.clone(),
+                            rev,
+                        );
+                    })
+                    .child(
+                        text("Pause")
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(TEXT),
+                    )
+                    .into_element(),
+                canban_types::AutopilotStatus::Paused => press_target()
+                    .min_w(px(44.))
+                    .min_h(px(44.))
+                    .px_3()
+                    .items_center()
+                    .justify_center()
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        crate::autopilot::dispatch_autopilot_action(
+                            ui,
+                            "autopilot.resume",
+                            pid_act.clone(),
+                            rev,
+                        );
+                    })
+                    .child(
+                        text("Resume")
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(ACCENT),
+                    )
+                    .into_element(),
+                _ => view().into_element(),
+            };
+            canban_ui_kit::accent_rail_row(tone)
+                .tinted()
+                .padding(8., 0.)
+                .child(
+                    press_target()
+                        .flex_1()
+                        .min_h(px(44.))
+                        .min_w(px(0.))
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .on_press(move |_: &()| {
+                            trigger_haptic(Haptic::Selection);
+                            state
+                                .sheet
+                                .set(Some(MobileSheet::Autopilot(pid_sheet.clone())));
+                        })
+                        .child(canban_ui_kit::status_dot(fg))
+                        .child(
+                            text(pill_text)
+                                .font_family(MONO_FONT)
+                                .text_size(px(CAPTION_SIZE))
+                                .text_color(TEXT)
+                                .tabular_nums()
+                                .truncate(),
+                        ),
+                )
+                .trailing(right_btn)
+                .into_element()
+        }))
         .child(filter_strip)
         .child(pager)
         .child(when(
@@ -2077,63 +2211,112 @@ pub(crate) fn project_picker_sheet_body(ui: Ui, state: MobileState) -> impl Into
                     .map(|(project, card_count)| {
                         let is_sel = project.id == active_pid;
                         let pid = project.id.clone();
+                        let pid_ap = project.id.clone();
+                        let is_global = is_global_project(&project.id);
+                        let ap_tint = ui.snapshot.with_untracked(|s| {
+                            crate::autopilot::autopilot_for_project(s, &pid_ap)
+                                .filter(|a| a.status != canban_types::AutopilotStatus::Off)
+                                .map(|a| {
+                                    crate::autopilot::autopilot_fg(
+                                        crate::autopilot::autopilot_tone(a.status, a.pause_reason),
+                                    )
+                                })
+                                .unwrap_or(MUTED)
+                        });
                         let proj_label = display_project_name(&project);
-                        let proj_dir = if is_global_project(&project.id) {
+                        let proj_dir = if is_global {
                             String::new()
                         } else {
                             project.directory
                         };
-                        press_target()
+                        view()
                             .w_full()
                             .min_h(px(56.))
-                            .px_4()
-                            .py_2p5()
+                            .pl_4()
+                            .pr_2()
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .gap_3()
-                            .cursor_pointer()
-                            .active(|s| s.opacity(0.75))
+                            .gap_2()
                             .child(
-                                view()
+                                press_target()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .overflow_hidden()
-                                    .gap_0p5()
-                                    .child(
-                                        text(proj_label)
-                                            .text_size(px(16.))
-                                            .font_weight(if is_sel {
-                                                FontWeight::SEMIBOLD
-                                            } else {
-                                                FontWeight::MEDIUM
-                                            })
-                                            .text_color(if is_sel { ACCENT } else { TEXT })
-                                            .truncate()
-                                            .min_w(px(0.)),
-                                    )
-                                    .children((!proj_dir.is_empty()).then(|| {
-                                        mobile_footnote(proj_dir)
-                                            .font_family(MONO_FONT)
-                                            .truncate()
-                                            .min_w(px(0.))
-                                    })),
-                            )
-                            .child(
-                                view()
+                                    .min_h(px(56.))
+                                    .py_2p5()
                                     .flex_row()
                                     .items_center()
-                                    .gap_2()
-                                    .flex_shrink_0()
-                                    .child(mobile_footnote(format!("{card_count}")).tabular_nums())
-                                    .children(is_sel.then(|| {
-                                        icon_tinted(Icon::Check, ACCENT).w(px(18.)).h(px(18.))
-                                    })),
+                                    .justify_between()
+                                    .gap_3()
+                                    .cursor_pointer()
+                                    .active(|s| s.opacity(0.75))
+                                    .child(
+                                        view()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .overflow_hidden()
+                                            .gap_0p5()
+                                            .child(
+                                                text(proj_label)
+                                                    .text_size(px(16.))
+                                                    .font_weight(if is_sel {
+                                                        FontWeight::SEMIBOLD
+                                                    } else {
+                                                        FontWeight::MEDIUM
+                                                    })
+                                                    .text_color(if is_sel { ACCENT } else { TEXT })
+                                                    .truncate()
+                                                    .min_w(px(0.)),
+                                            )
+                                            .children((!proj_dir.is_empty()).then(|| {
+                                                mobile_footnote(proj_dir)
+                                                    .font_family(MONO_FONT)
+                                                    .truncate()
+                                                    .min_w(px(0.))
+                                            })),
+                                    )
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .flex_shrink_0()
+                                            .child(
+                                                mobile_footnote(format!("{card_count}"))
+                                                    .tabular_nums(),
+                                            )
+                                            .children(is_sel.then(|| {
+                                                icon_tinted(Icon::Check, ACCENT)
+                                                    .w(px(18.))
+                                                    .h(px(18.))
+                                            })),
+                                    )
+                                    .on_press(move |_: &()| {
+                                        super::switch_project(ui, state, pid.clone());
+                                        state.close_sheet();
+                                    }),
                             )
-                            .on_press(move |_: &()| {
-                                super::switch_project(ui, state, pid.clone());
-                                state.close_sheet();
-                            })
+                            .children((!is_global).then(|| {
+                                press_target()
+                                    .w(px(44.))
+                                    .h(px(44.))
+                                    .min_w(px(44.))
+                                    .min_h(px(44.))
+                                    .rounded(px(RADIUS))
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .active(|s| s.opacity(0.65).scale(0.94))
+                                    .accessibility_label(Some(SharedString::from("Autopilot")))
+                                    .child(icon_tinted(Icon::Agent, ap_tint).w(px(18.)).h(px(18.)))
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        super::switch_project(ui, state, pid_ap.clone());
+                                        state
+                                            .sheet
+                                            .set(Some(MobileSheet::Autopilot(pid_ap.clone())));
+                                    })
+                            }))
                             .into_element()
                     })
                     .collect();

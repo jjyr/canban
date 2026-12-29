@@ -105,6 +105,12 @@ pub fn immediate(method: &str) -> bool {
             | "snippet.create"
             | "snippet.update"
             | "snippet.delete"
+            | "autopilot.start"
+            | "autopilot.pause"
+            | "autopilot.drain"
+            | "autopilot.resume"
+            | "autopilot.stop"
+            | "autopilot.update"
             | "host.set_primary"
     )
 }
@@ -148,6 +154,7 @@ pub struct CommittedWrites {
     comments: BTreeMap<String, Event>,
     deleted_comments: BTreeSet<String>,
     card_reads: BTreeMap<String, CardRead>,
+    project_autopilots: BTreeMap<String, (canban_types::ProjectAutopilot, String)>,
     schedule_states: BTreeMap<String, ScheduleState>,
     deleted_schedules: BTreeSet<(String, String, String)>,
     terminals: BTreeMap<String, (TerminalEntry, String)>,
@@ -905,6 +912,15 @@ impl CommittedWrites {
                     self.cancelled_queued_workflows.insert(tid.to_owned());
                 }
             }
+            "autopilot.start" | "autopilot.pause" | "autopilot.drain" | "autopilot.resume"
+            | "autopilot.stop" | "autopilot.update" => {
+                if let Ok(ap) = serde_json::from_value::<canban_types::ProjectAutopilot>(
+                    reply["autopilot"].clone(),
+                ) {
+                    self.project_autopilots
+                        .insert(ap.project_id.clone(), (ap, host.to_owned()));
+                }
+            }
             "acp.runtimes.set_default" => {
                 if let Some(agent) = reply["default_acp_agent"]
                     .as_str()
@@ -1186,6 +1202,24 @@ impl CommittedWrites {
         for (project, _) in self.projects.values() {
             if let Some(existing) = snapshot.projects.iter_mut().find(|p| p.id == project.id) {
                 *existing = project.clone();
+            }
+        }
+        for (ap, host) in self.project_autopilots.values() {
+            if let Some(existing) = snapshot
+                .project_autopilots
+                .iter_mut()
+                .find(|a| a.project_id == ap.project_id)
+            {
+                if existing.revision <= ap.revision {
+                    *existing = ap.clone();
+                }
+            } else {
+                snapshot.project_autopilots.push(ap.clone());
+            }
+            if !host.is_empty() {
+                snapshot
+                    .client
+                    .record_entity_host(ap.thread_id.clone(), host.clone());
             }
         }
         if !self.deleted_schedules.is_empty() {
@@ -1728,6 +1762,12 @@ impl CommittedWrites {
         });
         self.workflow_runs
             .retain(|id, _| !snapshot.workflow_runs.iter().any(|r| &r.id == id));
+        self.project_autopilots.retain(|pid, (saved, _)| {
+            !snapshot
+                .project_autopilots
+                .iter()
+                .any(|a| &a.project_id == pid && a.revision >= saved.revision)
+        });
         self.pending_actions.retain(|id, _| {
             snapshot
                 .pending_actions
@@ -2829,6 +2869,43 @@ pub const MUTATION_POLICIES: &[(&str, MutationPolicy)] = &[
         "workflow.trigger",
         MutationPolicy::ExplicitAsync {
             reason: "Server atomically checks active turn, promotes Conversation->Card if needed, and starts or queues workflow",
+        },
+    ),
+    // Bot Autopilot control mutations
+    (
+        "autopilot.start",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server validates bot, computes effective cap, creates autopilot thread, and arms event cursor",
+        },
+    ),
+    (
+        "autopilot.pause",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server validates revision CAS and transitions autopilot to paused",
+        },
+    ),
+    (
+        "autopilot.drain",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server validates revision CAS and checks live active cards before settling",
+        },
+    ),
+    (
+        "autopilot.resume",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server validates bot availability, revision CAS, and arms wakeup cursor",
+        },
+    ),
+    (
+        "autopilot.stop",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server validates revision CAS and resets autopilot to off",
+        },
+    ),
+    (
+        "autopilot.update",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server validates revision CAS, bounds, and effective cap",
         },
     ),
     // Channel & pairing mutations

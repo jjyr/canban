@@ -1201,6 +1201,24 @@ pub(super) fn render_mobile_message(
                         );
                     }
                     row = row.child(block);
+                } else if embed.kind == "autopilot"
+                    || embed
+                        .resource_ref
+                        .as_ref()
+                        .is_some_and(|r| r.kind == "autopilot")
+                {
+                    row = row.child(crate::autopilot::render_autopilot_embed(
+                        ui,
+                        embed,
+                        crate::chats::parts::ChatDensity::Mobile,
+                        move |tid| state.push_chat(tid),
+                        move |pid| {
+                            if !pid.is_empty() {
+                                ui.project.set(pid);
+                                state.tab.set(MobileTab::Board);
+                            }
+                        },
+                    ));
                 } else {
                     let mut block =
                         view()

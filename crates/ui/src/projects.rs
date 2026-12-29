@@ -282,64 +282,135 @@ pub fn directory_picker_for_host(
 pub fn project_location(ui: Ui) -> impl IntoElement {
     let p = ui.current_project();
     let initial = p.as_ref().map(|p| p.directory.clone()).unwrap_or_default();
+    let initial_cap = p.as_ref().and_then(|p| p.autopilot_card_cap);
+    let global_cap = ui.scheduler_prefs.autopilot_card_cap.get_untracked();
     let host_id = signal(ui.active_project_host());
     let directory = signal(initial.clone());
+    let cap_draft = signal(initial_cap.map(|n| n.to_string()).unwrap_or_default());
     let expected = initial;
     let id = p.as_ref().map(|p| p.id.clone()).unwrap_or_default();
+    let cap_placeholder = if global_cap == 0 {
+        "Global (Unlimited)".to_owned()
+    } else {
+        format!("Global ({global_cap})")
+    };
 
     view().flex_1().min_h(px(0.)).p_5().gap_4().child(
         scroll().flex_1().min_h(px(0.)).child(
-            view().gap_5().max_w(px(760.)).child(
-                settings_section("Work location", "")
-                    .trailing(badge(move || crate::hosts::host_name(ui, &host_id.get())))
-                    .child(settings_field(
-                        "Directory",
+            view()
+                .gap_5()
+                .max_w(px(760.))
+                .child(
+                    settings_section("Work location", "")
+                        .trailing(badge(move || crate::hosts::host_name(ui, &host_id.get())))
+                        .child(settings_field(
+                            "Directory",
+                            "",
+                            directory_picker_for_host(ui, host_id, directory),
+                        )),
+                )
+                .child(
+                    settings_section("Autopilot", "").child(settings_field(
+                        "Autopilot card cap",
                         "",
-                        directory_picker_for_host(ui, host_id, directory),
-                    ))
-                    .child(
                         view()
                             .flex_row()
-                            .justify_end()
+                            .items_center()
                             .gap_2()
-                            .child(action("Cancel", Variant::Quiet, move |_| {
-                                ui.navigate("board")
-                            }))
-                            .child({
-                                let expected_for_disabled = expected.clone();
-                                action("Save changes", Variant::Primary, move |_| {
-                                    let id = id.clone();
-                                    let dir = directory.get_untracked().trim().to_owned();
-                                    if dir == expected {
-                                        ui.navigate("board");
+                            .child(
+                                view().w(px(160.)).rounded(px(RADIUS_SM)).bg(SURFACE).child(
+                                    cell_field(
+                                        move || cap_draft.get(),
+                                        move |v| cap_draft.set(v.to_owned()),
+                                        &cap_placeholder,
+                                    )
+                                    .font_family(MONO_FONT)
+                                    .label("Autopilot card cap"),
+                                ),
+                            )
+                            .child(
+                                muted(move || {
+                                    let raw = cap_draft.get();
+                                    let t = raw.trim();
+                                    if t.is_empty() {
+                                        "global"
+                                    } else if t == "0" {
+                                        "unlimited"
+                                    } else {
+                                        "cards"
+                                    }
+                                })
+                                .text_size(px(CAPTION_SIZE)),
+                            ),
+                    )),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .justify_end()
+                        .gap_2()
+                        .child(action("Cancel", Variant::Quiet, move |_| {
+                            ui.navigate("board")
+                        }))
+                        .child({
+                            let expected_for_disabled = expected.clone();
+                            action("Save changes", Variant::Primary, move |_| {
+                                let id = id.clone();
+                                let dir = directory.get_untracked().trim().to_owned();
+                                let next_cap = match crate::autopilot::parse_project_cap_override(
+                                    &cap_draft.get_untracked(),
+                                ) {
+                                    Ok(v) => v,
+                                    Err(_) => {
+                                        ui.notify_error(
+                                            "Autopilot card cap must be a nonnegative number",
+                                        );
                                         return;
                                     }
-                                    let payload = json!({
-                                        "project_id": id,
-                                        "expected_directory": expected,
-                                        "directory": dir,
-                                    });
-                                    let inv_id = id.clone();
-                                    dispatch_then(ui, "project.update", payload, move |_| {
+                                };
+                                let dir_changed = dir != expected;
+                                let cap_changed = next_cap != initial_cap;
+                                if !dir_changed && !cap_changed {
+                                    ui.navigate("board");
+                                    return;
+                                }
+                                let mut payload = json!({ "project_id": id });
+                                if let Some(obj) = payload.as_object_mut() {
+                                    if dir_changed {
+                                        obj.insert("expected_directory".into(), json!(expected));
+                                        obj.insert("directory".into(), json!(dir));
+                                    }
+                                    if cap_changed {
+                                        obj.insert("autopilot_card_cap".into(), json!(next_cap));
+                                    }
+                                }
+                                let inv_id = id.clone();
+                                dispatch_then(ui, "project.update", payload, move |_| {
+                                    if dir_changed {
                                         let host = ui
                                             .snapshot
                                             .with_untracked(|s| s.project_host(&inv_id).to_owned());
                                         ui.review_state.read_cache.with(|c| {
                                             c.invalidate_method(&host, &inv_id, "git.refs")
                                         });
-                                        ui.navigate("board");
-                                    });
-                                })
-                                .disabled(move || {
-                                    let cur = directory.get();
-                                    let trimmed = cur.trim();
-                                    ui.is_method_pending("project.update")
-                                        || trimmed.is_empty()
-                                        || trimmed == expected_for_disabled
-                                })
-                            }),
-                    ),
-            ),
+                                    }
+                                    ui.navigate("board");
+                                });
+                            })
+                            .disabled(move || {
+                                let cur = directory.get();
+                                let trimmed = cur.trim();
+                                let cap_res =
+                                    crate::autopilot::parse_project_cap_override(&cap_draft.get());
+                                let dir_changed = trimmed != expected_for_disabled;
+                                let cap_changed = cap_res.as_ref().is_ok_and(|v| *v != initial_cap);
+                                ui.is_method_pending("project.update")
+                                    || (dir_changed && trimmed.is_empty())
+                                    || cap_res.is_err()
+                                    || (!dir_changed && !cap_changed)
+                            })
+                        }),
+                ),
         ),
     )
 }

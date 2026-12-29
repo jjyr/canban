@@ -368,6 +368,7 @@ struct ProjectRow {
     repo_backed: bool,
     pending_review_count: usize,
     creating: bool,
+    autopilot: Option<(String, Tone, String)>,
     conversations: Vec<ConversationRow>,
 }
 
@@ -901,12 +902,25 @@ fn build_workspace_sidebar_model(ui: Ui) -> WorkspaceSidebarModel {
                 } else {
                     0
                 };
+                let autopilot = crate::autopilot::autopilot_for_project(snap, &project.id)
+                    .filter(|ap| {
+                        ap.status != canban_types::AutopilotStatus::Off
+                            || snap.chat_threads.iter().any(|t| t.id == ap.thread_id)
+                    })
+                    .map(|ap| {
+                        (
+                            ap.thread_id.clone(),
+                            crate::autopilot::autopilot_tone(ap.status, ap.pause_reason),
+                            crate::autopilot::autopilot_sidebar_badge(ap),
+                        )
+                    });
                 Some(ProjectRow {
                     project_id: project.id.clone(),
                     name: project.name.clone(),
                     repo_backed,
                     pending_review_count,
                     creating: creating_scopes.contains(&project.id),
+                    autopilot,
                     conversations: convs,
                 })
             },
@@ -1203,6 +1217,7 @@ fn sidebar_body(ui: Ui, presence: canban_ui_kit::motion::Presence) -> impl IntoE
                         general_creating,
                         actions,
                         None,
+                        None,
                     ));
 
                     if general.creating {
@@ -1281,13 +1296,78 @@ fn sidebar_body(ui: Ui, presence: canban_ui_kit::motion::Presence) -> impl IntoE
                     let pinned_badge = (project.repo_backed && pending > 0)
                         .then(|| reminder_count(move || pending, || true).into_element());
 
+                    let ap_dot_tone = project
+                        .autopilot
+                        .as_ref()
+                        .filter(|(_, _, b)| !b.is_empty())
+                        .map(|(_, tone, _)| *tone);
                     col = col.child(project_heading_row(
                         project.name,
                         proj_board_active || proj_diff_active,
                         pin_actions,
                         actions,
                         pinned_badge,
+                        ap_dot_tone,
                     ));
+
+                    if let Some((ap_tid, ap_tone, ap_badge)) = project.autopilot {
+                        let selected = on_chats && m.selected_thread == ap_tid;
+                        let tid_open = ap_tid.clone();
+                        let fg = crate::autopilot::autopilot_fg(ap_tone);
+                        col = col.child(
+                            view()
+                                .w_full()
+                                .min_w(px(0.))
+                                .overflow_hidden()
+                                .pl_3()
+                                .child(
+                                    press_target()
+                                        .w_full()
+                                        .h(px(28.))
+                                        .px_2()
+                                        .rounded(px(RADIUS_SM))
+                                        .flex_row()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1p5()
+                                        .style_when(selected, |s| s.bg(SELECTED))
+                                        .hover(|s| s.bg(CARD_HOVER))
+                                        .on_press(move |_: &()| {
+                                            state::open_thread(ui.focused_pane(), tid_open.clone());
+                                        })
+                                        .child(
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap_1p5()
+                                                .min_w(px(0.))
+                                                .child(canban_ui_kit::status_dot(fg))
+                                                .child(
+                                                    label("Autopilot")
+                                                        .text_size(px(12.5))
+                                                        .font_weight(if selected {
+                                                            FontWeight::SEMIBOLD
+                                                        } else {
+                                                            FontWeight::MEDIUM
+                                                        })
+                                                        .text_color(if selected {
+                                                            TEXT
+                                                        } else {
+                                                            MUTED
+                                                        })
+                                                        .truncate(),
+                                                ),
+                                        )
+                                        .children((!ap_badge.is_empty()).then(|| {
+                                            text(ap_badge)
+                                                .font_family(MONO_FONT)
+                                                .text_size(px(CAPTION_SIZE))
+                                                .text_color(fg)
+                                                .flex_shrink_0()
+                                        })),
+                                ),
+                        );
+                    }
 
                     if project.creating {
                         col = col.child(
@@ -1707,6 +1787,7 @@ fn project_heading_row(
     pin_actions: bool,
     actions: impl IntoElement,
     pinned_badge: Option<AnyElement>,
+    autopilot_dot: Option<Tone>,
 ) -> impl IntoElement {
     let hovered = signal(false);
     view()
@@ -1731,7 +1812,12 @@ fn project_heading_row(
                 .overflow_hidden()
                 .flex_row()
                 .items_center()
+                .gap_1p5()
                 .tooltip(hint_tooltip(title.clone()).placement(Placement::Right))
+                .children(
+                    autopilot_dot
+                        .map(|t| canban_ui_kit::status_dot(crate::autopilot::autopilot_fg(t))),
+                )
                 .child(
                     label(title)
                         .text_size(px(12.))

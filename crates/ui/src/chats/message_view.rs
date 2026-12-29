@@ -2618,6 +2618,25 @@ fn render_rich_embed(ui: Ui, embed: &RichEmbed) -> impl IntoElement {
     if embed.kind == "pr" {
         return render_pr_embed(ui, embed);
     }
+    if embed.kind == "autopilot"
+        || embed
+            .resource_ref
+            .as_ref()
+            .is_some_and(|r| r.kind == "autopilot")
+    {
+        return crate::autopilot::render_autopilot_embed(
+            ui,
+            embed,
+            crate::chats::parts::ChatDensity::Desktop,
+            move |tid| super::state::open_thread(ui, tid),
+            move |pid| {
+                if !pid.is_empty() {
+                    ui.project.set(pid);
+                    ui.open_board();
+                }
+            },
+        );
+    }
     let mut header = view()
         .flex_row()
         .items_center()
