@@ -815,7 +815,7 @@ code, pre {
   color: var(--fg-sec);
 }
 
-/* 3x2 Capabilities Grid — flat 1px hairline dividers, no nested bordered boxes */
+/* 3x3 Capabilities Grid — flat 1px hairline dividers, no nested bordered boxes */
 .cap-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1090,6 +1090,10 @@ code, pre {
   .cap-item:nth-child(2n) {
     border-right: 0;
     padding-left: 24px;
+    padding-right: 0;
+  }
+  .cap-item:last-child:nth-child(odd) {
+    border-right: 0;
     padding-right: 0;
   }
   .arch-grid {

@@ -56,6 +56,10 @@
         "Canban supports agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode, and custom coding agent runtimes — with independent model, reasoning effort, and execution mode settings."
       ],
       [
+        "How does Bot Autopilot stay safe without runaway loops?",
+        "Each project runs at most one isolated Autopilot thread driven by deterministic event-debounced wakeups, guarded by 5 kernel circuit breakers (Goal/Queue Complete, Card Cap, Max Wakeups, Consecutive Failures, and Idle/Blocked Guard) plus a two-tier numeric card cap (Global default and Project/run overrides) enforced independently of LLM output."
+      ],
+      [
         "Which operating systems and mobile platforms are supported?",
         "Canban runs natively on macOS 13.0+ (Apple Silicon) and Linux (x86_64 and arm64), plus headless Linux servers. On mobile, Canban serves a self-hosted Mobile Web App (PWA) on port 7421 for both iOS Safari and Android Chrome."
       ],
@@ -163,6 +167,10 @@
       [
         "支持哪些 Agent？",
         "Canban 支持 agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode 以及自定义编程 Agent 运行时，并支持独立配置模型、推理强度与执行模式。"
+      ],
+      [
+        "Bot Autopilot 如何确保安全可控、不会失控死循环？",
+        "每个项目最多拥有一条隔离的 Autopilot 线程，由确定性事件防抖驱动唤醒，并由 5 道独立于 LLM 输出的内核熔断器（队列/目标完成、卡片上限、最大唤醒次数、连续失败、空闲/阻塞守卫）以及全局与项目两级自由数字卡片上限共同保护。"
       ],
       [
         "支持哪些操作系统与移动平台？",

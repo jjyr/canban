@@ -56,13 +56,13 @@
       },
       "description": "Chat with bots, turn work into Kanban tasks, and ship code from isolated worktrees across your machines. Canban is a fast, local-first desktop and mobile web workspace for AI coding agents — built in Rust with zero Electron, zero cloud accounts, and direct end-to-end encryption.",
       "featureList": [
-        "Chat with bots across all your machines and projects from one sidebar, or message them from Telegram, Discord, Slack, and Feishu without exposing public webhooks",
-        "Organize Backlog, Develop, and Review Kanban tasks with isolated per-task Git worktrees, structured Outcome Reports, and GitHub Issue/PR sync",
-        "Unified Right Workbench with built-in Git diff review, file editor, and native terminal right beside your conversation",
-        "Run agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode, and custom engines with local YAML workflows, cron schedules, and an automated merge queue",
-        "Local-first with zero telemetry, locally encrypted secrets and channel tokens, direct end-to-end encrypted remote Linux hosts, and a self-hosted Mobile Web App (PWA)"
+        "Bot Autopilot per project in one isolated thread with deterministic event-debounced wakeups, 5 kernel circuit breakers, two-tier numeric card caps, and live 2px Board execution rails",
+        "Chat with bots across all your machines and projects from one sidebar, use Global and Project Prompt Snippets with pinned quick chips, or message bots from Telegram, Discord, Slack, and Feishu without exposing public webhooks",
+        "Organize Backlog, Develop, and Review Kanban tasks with 1-click Conversation-to-Card workflow promotion, isolated per-task Git worktrees, pure-Rust native Mermaid SVG diagrams, and structured Outcome Reports",
+        "Run agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode, and custom engines with queueable manual workflows, local YAML pipelines, cron schedules, and an automated merge queue with exact per-card commit range provenance",
+        "Unified Right Workbench with built-in Git diff review, file editor, and native terminal — local-first with zero telemetry, direct end-to-end encrypted remote Linux hosts, and a self-hosted Mobile Web App (PWA)"
       ],
-      "keywords": "Canban, Kanban, canban.dev, AI coding bots, AI coding agents, agy, codex, pi, Claude Code, Telegram bot, Discord bot, Slack bot, Feishu bot, Git worktree, Right Workbench, Mobile Web App PWA, end-to-end encryption, Tailscale, SSH, macOS Rust app, Linux GTK4 Rust app"
+      "keywords": "Canban, Kanban, canban.dev, AI coding bots, AI coding agents, agy, codex, pi, Claude Code, Telegram bot, Discord bot, Slack bot, Feishu bot, Git worktree, Right Workbench, Mobile Web App PWA, end-to-end encryption, Tailscale, SSH, macOS Rust app, Linux GTK4 Rust app, Bot Autopilot, Prompt Snippets, Mermaid SVG, queueable workflows, merge queue provenance"
     }
   ],
   "localized": {
@@ -72,13 +72,13 @@
       "application_sub_category": "Local-First Bot Workbench, Kanban & AI Coding Agent App",
       "software_requirements": "git, GTK4 runtime on Linux desktop, and any supported AI coding agent (agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode, or custom engines)",
       "feature_list": [
-        "Chat with bots across all your machines and projects from one sidebar, or message them from Telegram, Discord, Slack, and Feishu without exposing public webhooks",
-        "Organize Backlog, Develop, and Review Kanban tasks with isolated per-task Git worktrees, structured Outcome Reports, and GitHub Issue/PR sync",
-        "Unified Right Workbench with built-in Git diff review, file editor, and native terminal right beside your conversation",
-        "Run agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode, and custom engines with local YAML workflows, cron schedules, and an automated merge queue",
-        "Local-first with zero telemetry, locally encrypted secrets and channel tokens, direct end-to-end encrypted remote Linux hosts, and a self-hosted Mobile Web App (PWA)"
+        "Bot Autopilot per project in one isolated thread with deterministic event-debounced wakeups, 5 kernel circuit breakers, two-tier numeric card caps, and live 2px Board execution rails",
+        "Chat with bots across all your machines and projects from one sidebar, use Global and Project Prompt Snippets with pinned quick chips, or message bots from Telegram, Discord, Slack, and Feishu without exposing public webhooks",
+        "Organize Backlog, Develop, and Review Kanban tasks with 1-click Conversation-to-Card workflow promotion, isolated per-task Git worktrees, pure-Rust native Mermaid SVG diagrams, and structured Outcome Reports",
+        "Run agy, codex, pi, Claude Code, Cursor Agent, Gemini CLI, OpenCode, and custom engines with queueable manual workflows, local YAML pipelines, cron schedules, and an automated merge queue with exact per-card commit range provenance",
+        "Unified Right Workbench with built-in Git diff review, file editor, and native terminal — local-first with zero telemetry, direct end-to-end encrypted remote Linux hosts, and a self-hosted Mobile Web App (PWA)"
       ],
-      "keywords": "Canban, Kanban, canban.dev, AI coding bots, AI coding agents, agy, codex, pi, Claude Code, Telegram bot, Discord bot, Slack bot, Feishu bot, Git worktree, Right Workbench, Mobile Web App PWA, end-to-end encryption, Tailscale, SSH, macOS Rust app, Linux GTK4 Rust app"
+      "keywords": "Canban, Kanban, canban.dev, AI coding bots, AI coding agents, agy, codex, pi, Claude Code, Telegram bot, Discord bot, Slack bot, Feishu bot, Git worktree, Right Workbench, Mobile Web App PWA, end-to-end encryption, Tailscale, SSH, macOS Rust app, Linux GTK4 Rust app, Bot Autopilot, Prompt Snippets, Mermaid SVG, queueable workflows, merge queue provenance"
     },
     "zh": {
       "website_desc": "Canban（canban.dev）官方网站 — 与机器人对话，将工作转化为看板任务，在多台机器的隔离 Worktree 中高效交付代码。",
@@ -86,13 +86,13 @@
       "application_sub_category": "本地优先机器人工作台、看板与 AI 编程 Agent 应用",
       "software_requirements": "git、Linux 桌面需 GTK4 运行库，以及任意支持的 AI 编程 Agent（agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode 等）",
       "feature_list": [
-        "在统一侧边栏跨机器与项目和机器人对话，或直接通过 Telegram、Discord、Slack 与飞书发消息，无需暴露公网 Webhook",
-        "在 Backlog、Develop、Review 看板中管理任务，配备按任务隔离的 Git Worktree、结构化结果报告与 GitHub Issue/PR 同步",
-        "统一右侧工作台：在对话旁集成 Git Diff 审查、文件编辑与内置原生终端",
-        "支持 agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode 与自定义引擎，搭配本地 YAML 工作流、定时任务与自动合并队列",
-        "本地优先且零遥测、本地加密存储密钥与频道令牌、远程 Linux 主机端到端直连加密与自托管移动端 Web App（PWA）"
+        "项目级 Bot Autopilot 自治交付：单项目独立隔离线程、确定性事件防抖唤醒、5 道内核熔断器、全局与项目两级卡片上限与 2px 看板实时执行轨道",
+        "在统一侧边栏跨机器与项目和机器人对话，使用全局与项目 Prompt Snippets 置顶快捷芯片，或通过 Telegram、Discord、Slack 与飞书发消息且无需公网 Webhook",
+        "支持一键对话升卡触发工作流、按任务隔离的 Git Worktree、纯 Rust 原生 Mermaid SVG 图表渲染、结构化结果报告与 GitHub Issue/PR 同步",
+        "支持 agy、codex、pi、Claude Code、Cursor Agent、Gemini CLI、OpenCode 与自定义引擎，搭配可排队手动工作流、本地 YAML 流水线、定时任务与带精确单卡提交范围溯源的自动合并队列",
+        "统一右侧工作台集成 Git Diff 审查、文件编辑与内置原生终端；本地优先零遥测、远程 Linux 主机端到端直连加密与自托管移动端 Web App（PWA）"
       ],
-      "keywords": "Canban, Kanban, 看板, AI 编程机器人, AI 编程 Agent, agy, codex, pi, Claude Code, Telegram 机器人, Discord 机器人, Slack 机器人, 飞书机器人, Git worktree, 右侧工作台, 移动端 Web App PWA, 端到端加密, Tailscale, SSH, Rust 桌面应用"
+      "keywords": "Canban, Kanban, 看板, AI 编程机器人, AI 编程 Agent, agy, codex, pi, Claude Code, Telegram 机器人, Discord 机器人, Slack 机器人, 飞书机器人, Git worktree, 右侧工作台, 移动端 Web App PWA, 端到端加密, Tailscale, SSH, Rust 桌面应用, Bot Autopilot, Prompt Snippets, Mermaid SVG, 可排队工作流, 合并溯源"
     },
     "zh-tw": {
       "website_desc": "Canban（canban.dev）官方網站 — 與機器人對話，將工作轉化為看板任務，在多台機器的隔離 Worktree 中高效交付程式碼。",
