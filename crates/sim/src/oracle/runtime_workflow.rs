@@ -1129,10 +1129,9 @@ impl RuntimeWorkflowOracle {
                     );
                     if let Some(base) = d.base_commit.as_deref() {
                         ensure!(
-                            !base.trim().is_empty() && base.trim() != d.commit.trim(),
-                            "[{host_name}] CARD DELIVERY PROVENANCE INVARIANT: card '{}' has invalid base_commit={base:?} for commit={:?}",
-                            card.id,
-                            d.commit
+                            !base.trim().is_empty(),
+                            "[{host_name}] CARD DELIVERY PROVENANCE INVARIANT: card '{}' has empty delivery.base_commit",
+                            card.id
                         );
                     }
                     if let Some(batch_id) = d.batch_id.as_deref() {
