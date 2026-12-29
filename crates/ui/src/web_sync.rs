@@ -1368,8 +1368,9 @@ impl WebSyncEngine {
                 self.retry_after_ms.remove(op_id);
                 ReplayOutcome::RetryImmediate
             }
-            FinishOutcome::Deferred => {
-                let retry_at_ms = now_ms.saturating_add(100);
+            FinishOutcome::Deferred | FinishOutcome::StopDeferred => {
+                let delay_ms = report.deferred_retry_ms.unwrap_or(100);
+                let retry_at_ms = now_ms.saturating_add(delay_ms);
                 self.retry_after_ms.insert(op_id.to_owned(), retry_at_ms);
                 ReplayOutcome::RetryBackoff { retry_at_ms }
             }

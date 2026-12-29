@@ -28,8 +28,7 @@ use canban_sync::{
     outbox::{Mutation, MutationKind, MutationState, UpdateBase},
     replay::{
         DrainReport, FinishOutcome, MAX_REVISION_REBUILDS_PER_DRAIN, StepAction, StepDelivery,
-        finish_step, is_drop_target_changed_error, needs_snapshot_refresh_on_error,
-        prepare_next_step,
+        finish_step, needs_snapshot_refresh_on_error, prepare_next_step,
     },
 };
 use canban_terminal::session::PtyTransport;
@@ -313,15 +312,7 @@ pub(crate) fn is_auth_error(err: &anyhow::Error) -> bool {
 /// Identifies transient server-side SQLite lock contention or I/O faults that should
 /// defer and retry queued outbox mutations rather than permanently failing the FIFO queue.
 pub(crate) fn is_transient_storage_error(err: &anyhow::Error) -> bool {
-    let lower = format!("{err:#}").to_ascii_lowercase();
-    lower.contains("sqlite_busy")
-        || lower.contains("sqlite_locked")
-        || lower.contains("database is locked")
-        || lower.contains("database file is locked")
-        || lower.contains("database table is locked")
-        || lower.contains("database schema is locked")
-        || lower.contains("sqlite_ioerr")
-        || lower.contains("disk i/o error")
+    canban_sync::replay::is_transient_storage_error(&format!("{err:#}"))
 }
 
 /// Identifies transient server-side per-thread turn overlap or host agent concurrency budget
@@ -329,13 +320,6 @@ pub(crate) fn is_transient_storage_error(err: &anyhow::Error) -> bool {
 /// momentarily has an active turn settling or running.
 fn is_transient_busy_error(err: &anyhow::Error) -> bool {
     canban_sync::replay::is_transient_busy_error(&format!("{err:#}"))
-}
-
-/// Pure bounded exponential backoff (100ms..=2000ms) for deferred outbox retries after
-/// transient server storage errors.
-fn transient_storage_retry_delay_ms(attempts: u32) -> u64 {
-    let shift = attempts.saturating_sub(1).min(5);
-    100u64.saturating_mul(1u64 << shift).min(2_000)
 }
 
 fn auth_failed_error(host_name: &str, error: &str) -> anyhow::Error {
@@ -4295,7 +4279,6 @@ impl MultiHostClient {
         let mut report = DrainReport::default();
         let mut blocked = BTreeSet::new();
         let mut rebuild_counts: BTreeMap<String, u32> = BTreeMap::new();
-        let mut deferred_retry_ms: Option<u64> = None;
         let mut active_client: Option<Arc<ClientTransport>> = None;
 
         loop {
@@ -4363,8 +4346,8 @@ impl MultiHostClient {
                     self.fs_durability,
                 );
             }
-            let (is_conn_err, is_transient_storage, is_transient_busy, refreshed) = match &result {
-                Ok(_) => (false, false, false, None),
+            let (is_conn_err, is_transient_storage, refreshed) = match &result {
+                Ok(_) => (false, false, None),
                 Err(err) => {
                     let mut conn = is_connection_error(err);
                     let mut transient_storage = !conn && is_transient_storage_error(err);
@@ -4430,69 +4413,46 @@ impl MultiHostClient {
                     } else {
                         None
                     };
-                    (conn, transient_storage, transient_busy, snap)
+                    (conn, transient_storage, snap)
                 }
             };
-
-            enum DrainStepOutcome {
-                Finish(FinishOutcome),
-                DeferredTransient { delay_ms: u64, stop_pass: bool },
-            }
 
             let outcome = {
                 let mut guard = self.hosts.write().unwrap();
                 let Some(slot) = guard.get_mut(host_id) else {
                     break;
                 };
-                if (is_transient_storage || is_transient_busy) && !is_conn_err {
+                let had_refreshed = refreshed.is_some();
+                let (mut snap, mut error_refresh_plan) =
+                    slot.prepare_outbox_error_refresh(refreshed);
+                let delivery = match result {
+                    Ok(reply) => StepDelivery::Reply(reply),
+                    Err(err) if is_conn_err => StepDelivery::ConnectionError(err),
+                    Err(err) if is_transient_storage => StepDelivery::TransientStorageError(err),
+                    Err(err) => StepDelivery::rejected(
+                        err,
+                        error_refresh_plan.refreshed_snapshot.take(),
+                        allow_rebuild,
+                    ),
+                };
+                let outcome = {
                     let mut outbox = slot.sync.lock_outbox();
-                    let err_msg = result
-                        .as_ref()
-                        .err()
-                        .map(|e| format!("{e:#}"))
-                        .unwrap_or_default();
-                    if let Some(pos) = outbox.ops.iter().position(|m| m.id == mutation_id) {
-                        let block_key = outbox.ops[pos].block_key();
-                        outbox.ops[pos].state = MutationState::Queued;
-                        outbox.ops[pos].retry_same_params = !err_msg.contains("revision_conflict")
-                            && !(outbox.ops[pos].kind == MutationKind::MoveCard
-                                && is_drop_target_changed_error(&err_msg));
-                        let attempts = outbox.ops[pos].attempts;
-                        let _ = outbox.save();
-                        blocked.insert(block_key);
-                        report.deferred += 1;
-                        DrainStepOutcome::DeferredTransient {
-                            delay_ms: transient_storage_retry_delay_ms(attempts),
-                            stop_pass: is_transient_storage,
-                        }
-                    } else {
-                        DrainStepOutcome::Finish(FinishOutcome::Continue)
-                    }
-                } else {
-                    let (mut snap, mut error_refresh_plan) =
-                        slot.prepare_outbox_error_refresh(refreshed);
-                    let delivery = match result {
-                        Ok(reply) => StepDelivery::Reply(reply),
-                        Err(err) if is_conn_err => StepDelivery::ConnectionError(err),
-                        Err(err) => StepDelivery::rejected(
-                            err,
-                            error_refresh_plan.refreshed_snapshot.take(),
-                            allow_rebuild,
-                        ),
-                    };
-                    let outcome = {
-                        let mut outbox = slot.sync.lock_outbox();
-                        let outcome = finish_step(
-                            &mut outbox,
-                            &mut snap,
-                            &mutation_id,
-                            delivery,
-                            &mut blocked,
-                            &mut report,
-                        );
-                        let _ = outbox.save();
-                        outcome
-                    };
+                    let outcome = finish_step(
+                        &mut outbox,
+                        &mut snap,
+                        &mutation_id,
+                        delivery,
+                        &mut blocked,
+                        &mut report,
+                    );
+                    let _ = outbox.save();
+                    outcome
+                };
+                if !matches!(
+                    outcome,
+                    FinishOutcome::Deferred | FinishOutcome::StopDeferred
+                ) || had_refreshed
+                {
                     slot.cache.commit_outbox_step(
                         host_id,
                         snap,
@@ -4506,8 +4466,8 @@ impl MultiHostClient {
                                 .then(|| sync_fingerprint.clone()),
                         },
                     );
-                    DrainStepOutcome::Finish(outcome)
                 }
+                outcome
             };
             if is_global_env_sync {
                 self.emit_host(
@@ -4520,24 +4480,12 @@ impl MultiHostClient {
             }
 
             match outcome {
-                DrainStepOutcome::Finish(FinishOutcome::Continue) => {}
-                DrainStepOutcome::Finish(FinishOutcome::RetryImmediate) => {
+                FinishOutcome::Continue | FinishOutcome::Deferred => {}
+                FinishOutcome::RetryImmediate => {
                     *rebuild_counts.entry(mutation_id).or_insert(0) += 1;
                 }
-                DrainStepOutcome::Finish(FinishOutcome::Deferred) => {
-                    deferred_retry_ms = Some(deferred_retry_ms.map_or(100, |prev| prev.max(100)));
-                }
-                DrainStepOutcome::DeferredTransient {
-                    delay_ms,
-                    stop_pass,
-                } => {
-                    deferred_retry_ms =
-                        Some(deferred_retry_ms.map_or(delay_ms, |prev| prev.max(delay_ms)));
-                    if stop_pass {
-                        break;
-                    }
-                }
-                DrainStepOutcome::Finish(FinishOutcome::StopConnection) => {
+                FinishOutcome::StopDeferred => break,
+                FinishOutcome::StopConnection => {
                     self.mark_slot_disconnected(
                         host_id,
                         Some(client_gen),
@@ -4570,7 +4518,7 @@ impl MultiHostClient {
                 );
             }
         }
-        if let Some(delay_ms) = deferred_retry_ms
+        if let Some(delay_ms) = report.deferred_retry_ms
             && !report.aborted_by_connection
             && let Some(this) = self.upgrade_self()
         {
@@ -4686,13 +4634,16 @@ mod tests {
             );
         }
 
-        assert_eq!(transient_storage_retry_delay_ms(0), 100);
-        assert_eq!(transient_storage_retry_delay_ms(1), 100);
-        assert_eq!(transient_storage_retry_delay_ms(2), 200);
-        assert_eq!(transient_storage_retry_delay_ms(3), 400);
-        assert_eq!(transient_storage_retry_delay_ms(4), 800);
-        assert_eq!(transient_storage_retry_delay_ms(5), 1_600);
-        assert_eq!(transient_storage_retry_delay_ms(6), 2_000);
-        assert_eq!(transient_storage_retry_delay_ms(u32::MAX), 2_000);
+        assert_eq!(canban_sync::replay::transient_retry_delay_ms(0), 100);
+        assert_eq!(canban_sync::replay::transient_retry_delay_ms(1), 100);
+        assert_eq!(canban_sync::replay::transient_retry_delay_ms(2), 200);
+        assert_eq!(canban_sync::replay::transient_retry_delay_ms(3), 400);
+        assert_eq!(canban_sync::replay::transient_retry_delay_ms(4), 800);
+        assert_eq!(canban_sync::replay::transient_retry_delay_ms(5), 1_600);
+        assert_eq!(canban_sync::replay::transient_retry_delay_ms(6), 2_000);
+        assert_eq!(
+            canban_sync::replay::transient_retry_delay_ms(u32::MAX),
+            2_000
+        );
     }
 }

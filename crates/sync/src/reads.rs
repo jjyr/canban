@@ -406,6 +406,89 @@ fn sync_thread_metadata_from_messages(page: &mut Value, messages: &[ChatMessage]
     }
 }
 
+struct ChatDeltaApplyOutcome {
+    applied: bool,
+    flush_now: bool,
+}
+
+fn apply_chat_delta_to_page(
+    page: &mut Value,
+    patch: Option<&Value>,
+    message: Option<&Value>,
+) -> Result<ChatDeltaApplyOutcome> {
+    let mut messages: Vec<ChatMessage> = page
+        .get("messages")
+        .and_then(|v| serde_json::from_value::<Vec<ChatMessage>>(v.clone()).ok())
+        .unwrap_or_default();
+
+    let mut applied = false;
+    let mut flush_now = false;
+
+    if let Some(patch_val) = patch
+        && let Ok(delta_patch) = serde_json::from_value::<ChatDeltaPatch>(patch_val.clone())
+    {
+        match delta_patch {
+            ChatDeltaPatch::FullMessage { message: full_msg } => {
+                if !chat_message_creates_sequence_gap(&messages, &full_msg) {
+                    flush_now = true;
+                    merge_chat_message(&mut messages, full_msg);
+                    applied = true;
+                }
+            }
+            ChatDeltaPatch::SessionTokenUsage { session_usage } => {
+                page["session_usage"] = match session_usage {
+                    Some(su) => serde_json::to_value(su)?,
+                    None => serde_json::Value::Null,
+                };
+                applied = true;
+            }
+            other => {
+                let target_is_terminal = messages
+                    .iter()
+                    .find(|m| m.id == other.message_id())
+                    .is_some_and(|m| is_terminal_chat_status(m.status));
+                if !target_is_terminal {
+                    let is_upsert = matches!(other, ChatDeltaPatch::UpsertPart { .. });
+                    if other.apply_to(&mut messages) {
+                        applied = true;
+                        if is_upsert {
+                            flush_now = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !applied
+        && let Some(msg_val) = message
+        && let Ok(full_msg) = serde_json::from_value::<ChatMessage>(msg_val.clone())
+        && !chat_message_creates_sequence_gap(&messages, &full_msg)
+    {
+        flush_now = full_msg.status != ChatMessageStatus::Streaming;
+        merge_chat_message(&mut messages, full_msg);
+        applied = true;
+    }
+
+    if !applied {
+        return Ok(ChatDeltaApplyOutcome {
+            applied: false,
+            flush_now: false,
+        });
+    }
+
+    if cap_chat_messages(&mut messages) {
+        page["has_more_before"] = json!(true);
+    }
+    page["messages"] = serde_json::to_value(&messages)?;
+    sync_thread_metadata_from_messages(page, &messages);
+
+    Ok(ChatDeltaApplyOutcome {
+        applied: true,
+        flush_now,
+    })
+}
+
 #[derive(Default)]
 struct PersistMeta<'a> {
     card_id: Option<&'a str>,
@@ -972,6 +1055,17 @@ impl ReadCache {
         Ok(true)
     }
 
+    fn mark_dirty_in_memory(&mut self, key: String, page: Value, now_ms: u64) {
+        self.index.next_seq = self.index.next_seq.saturating_add(1);
+        let seq = self.index.next_seq;
+        if let Some(entry) = self.index.entries.get_mut(&key) {
+            entry.last_accessed_ms = now_ms;
+            entry.seq = seq;
+        }
+        self.dirty_keys.insert(key.clone());
+        self.insert_mem(key, page);
+    }
+
     /// Applies an incoming `PushFrame::ChatDelta` patch/message to the cached `chat.messages.list`
     /// entry for `thread_id` when present. Updates in-memory state immediately and persists to
     /// disk on full/final/structural updates or when the streaming flush interval elapses.
@@ -989,74 +1083,15 @@ impl ReadCache {
         let Some(mut page) = self.load_entry_value(&key) else {
             return Ok(false);
         };
-        let mut messages: Vec<ChatMessage> = page
-            .get("messages")
-            .and_then(|v| serde_json::from_value::<Vec<ChatMessage>>(v.clone()).ok())
-            .unwrap_or_default();
-
-        let mut applied = false;
-        let mut flush_now = false;
-
-        if let Some(patch_val) = patch
-            && let Ok(delta_patch) = serde_json::from_value::<ChatDeltaPatch>(patch_val.clone())
-        {
-            match delta_patch {
-                ChatDeltaPatch::FullMessage { message: full_msg } => {
-                    if !chat_message_creates_sequence_gap(&messages, &full_msg) {
-                        flush_now = true;
-                        merge_chat_message(&mut messages, full_msg);
-                        applied = true;
-                    }
-                }
-                ChatDeltaPatch::SessionTokenUsage { session_usage } => {
-                    page["session_usage"] = match session_usage {
-                        Some(su) => serde_json::to_value(su)?,
-                        None => serde_json::Value::Null,
-                    };
-                    applied = true;
-                }
-                other => {
-                    let target_is_terminal = messages
-                        .iter()
-                        .find(|m| m.id == other.message_id())
-                        .is_some_and(|m| is_terminal_chat_status(m.status));
-                    if !target_is_terminal {
-                        let is_upsert = matches!(other, ChatDeltaPatch::UpsertPart { .. });
-                        if other.apply_to(&mut messages) {
-                            applied = true;
-                            if is_upsert {
-                                flush_now = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !applied
-            && let Some(msg_val) = message
-            && let Ok(full_msg) = serde_json::from_value::<ChatMessage>(msg_val.clone())
-            && !chat_message_creates_sequence_gap(&messages, &full_msg)
-        {
-            flush_now = full_msg.status != ChatMessageStatus::Streaming;
-            merge_chat_message(&mut messages, full_msg);
-            applied = true;
-        }
-
-        if !applied {
+        let outcome = apply_chat_delta_to_page(&mut page, patch, message)?;
+        if !outcome.applied {
             return Ok(false);
         }
-
-        if cap_chat_messages(&mut messages) {
-            page["has_more_before"] = json!(true);
-        }
-        page["messages"] = serde_json::to_value(&messages)?;
-        sync_thread_metadata_from_messages(&mut page, &messages);
 
         let last_flush = self.last_disk_flush_ms.get(&key).copied().unwrap_or(0);
         let interval_elapsed =
             now_ms.saturating_sub(last_flush) >= STREAMING_DELTA_FLUSH_INTERVAL_MS;
-        if flush_now || interval_elapsed {
+        if outcome.flush_now || interval_elapsed {
             self.persist_entry(
                 key,
                 "chat.messages.list",
@@ -1068,14 +1103,7 @@ impl ReadCache {
                 now_ms,
             )?;
         } else {
-            self.index.next_seq = self.index.next_seq.saturating_add(1);
-            let seq = self.index.next_seq;
-            if let Some(entry) = self.index.entries.get_mut(&key) {
-                entry.last_accessed_ms = now_ms;
-                entry.seq = seq;
-            }
-            self.dirty_keys.insert(key.clone());
-            self.insert_mem(key, page);
+            self.mark_dirty_in_memory(key, page, now_ms);
         }
         Ok(true)
     }
@@ -1094,82 +1122,19 @@ impl ReadCache {
         let Some(mut page) = self.mem.get(&key).cloned() else {
             return Ok((false, false));
         };
-        let mut messages: Vec<ChatMessage> = page
-            .get("messages")
-            .and_then(|v| serde_json::from_value::<Vec<ChatMessage>>(v.clone()).ok())
-            .unwrap_or_default();
-
-        let mut applied = false;
-        let mut flush_now = false;
-
-        if let Some(patch_val) = patch
-            && let Ok(delta_patch) = serde_json::from_value::<ChatDeltaPatch>(patch_val.clone())
-        {
-            match delta_patch {
-                ChatDeltaPatch::FullMessage { message: full_msg } => {
-                    if !chat_message_creates_sequence_gap(&messages, &full_msg) {
-                        flush_now = true;
-                        merge_chat_message(&mut messages, full_msg);
-                        applied = true;
-                    }
-                }
-                ChatDeltaPatch::SessionTokenUsage { session_usage } => {
-                    page["session_usage"] = match session_usage {
-                        Some(su) => serde_json::to_value(su)?,
-                        None => serde_json::Value::Null,
-                    };
-                    applied = true;
-                }
-                other => {
-                    let target_is_terminal = messages
-                        .iter()
-                        .find(|m| m.id == other.message_id())
-                        .is_some_and(|m| is_terminal_chat_status(m.status));
-                    if !target_is_terminal {
-                        let is_upsert = matches!(other, ChatDeltaPatch::UpsertPart { .. });
-                        if other.apply_to(&mut messages) {
-                            applied = true;
-                            if is_upsert {
-                                flush_now = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if !applied
-            && let Some(msg_val) = message
-            && let Ok(full_msg) = serde_json::from_value::<ChatMessage>(msg_val.clone())
-            && !chat_message_creates_sequence_gap(&messages, &full_msg)
-        {
-            flush_now = full_msg.status != ChatMessageStatus::Streaming;
-            merge_chat_message(&mut messages, full_msg);
-            applied = true;
-        }
-
-        if !applied {
+        let outcome = apply_chat_delta_to_page(&mut page, patch, message)?;
+        if !outcome.applied {
             return Ok((false, false));
         }
-
-        if cap_chat_messages(&mut messages) {
-            page["has_more_before"] = json!(true);
-        }
-        page["messages"] = serde_json::to_value(&messages)?;
-        sync_thread_metadata_from_messages(&mut page, &messages);
 
         let last_flush = self.last_disk_flush_ms.get(&key).copied().unwrap_or(0);
         let interval_elapsed =
             now_ms.saturating_sub(last_flush) >= STREAMING_DELTA_FLUSH_INTERVAL_MS;
-        self.index.next_seq = self.index.next_seq.saturating_add(1);
-        let seq = self.index.next_seq;
-        if let Some(entry) = self.index.entries.get_mut(&key) {
-            entry.last_accessed_ms = now_ms;
-            entry.seq = seq;
-        }
-        self.dirty_keys.insert(key.clone());
-        self.insert_mem(key, page);
-        Ok((true, !self.in_memory && (flush_now || interval_elapsed)))
+        self.mark_dirty_in_memory(key, page, now_ms);
+        Ok((
+            true,
+            !self.in_memory && (outcome.flush_now || interval_elapsed),
+        ))
     }
 
     /// Removes all cached `chat.messages.list` entries (canonical and `before_sequence` pages)

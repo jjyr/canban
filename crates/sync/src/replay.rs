@@ -29,6 +29,33 @@ pub fn is_transient_busy_error(msg: &str) -> bool {
         || lower.contains("agent concurrency budget reached")
 }
 
+/// Returns true when a server rejection indicates transient SQLite lock contention or
+/// disk I/O faults that should defer and retry queued outbox mutations rather than
+/// permanently failing the FIFO queue.
+pub fn is_transient_storage_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("sqlite_busy")
+        || lower.contains("sqlite_locked")
+        || lower.contains("database is locked")
+        || lower.contains("database file is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("database schema is locked")
+        || lower.contains("sqlite_ioerr")
+        || lower.contains("disk i/o error")
+}
+
+/// Pure bounded exponential backoff (`100ms..=2000ms`) for deferred outbox retries after
+/// transient server storage or busy errors.
+pub fn transient_retry_delay_ms(attempts: u32) -> u64 {
+    let shift = attempts.saturating_sub(1).min(5);
+    100u64.saturating_mul(1u64 << shift).min(2_000)
+}
+
+fn is_stale_uncommitted_error(kind: MutationKind, msg: &str) -> bool {
+    msg.contains("revision_conflict")
+        || (kind == MutationKind::MoveCard && is_drop_target_changed_error(msg))
+}
+
 /// Returns true when a server rejection indicates a `409 Conflict` on `action.resolve`
 /// (the pending action was already resolved concurrently by another client or request key).
 pub fn is_action_conflict_error(msg: &str) -> bool {
@@ -61,6 +88,17 @@ pub struct DrainReport {
     pub failed: usize,
     pub deferred: usize,
     pub aborted_by_connection: bool,
+    pub deferred_retry_ms: Option<u64>,
+}
+
+impl DrainReport {
+    fn record_deferral(&mut self, delay_ms: u64) {
+        self.deferred += 1;
+        self.deferred_retry_ms = Some(
+            self.deferred_retry_ms
+                .map_or(delay_ms, |prev| prev.max(delay_ms)),
+        );
+    }
 }
 
 enum PrepareResult {
@@ -571,6 +609,9 @@ pub enum FinishOutcome {
     Continue,
     RetryImmediate,
     Deferred,
+    /// Step was deferred due to a host-wide transient storage condition; stop the
+    /// current drain pass and retry after `DrainReport::deferred_retry_ms`.
+    StopDeferred,
     StopConnection,
 }
 
@@ -594,6 +635,9 @@ pub enum StepDelivery {
         snapshot: Box<Snapshot>,
         allow_revision_rebuild: bool,
     },
+    /// Host or storage hit a transient SQLite lock/IO fault during the RPC or follow-up
+    /// snapshot refresh, deferring the mutation and stopping the current drain pass.
+    TransientStorageError(anyhow::Error),
 }
 
 impl StepDelivery {
@@ -772,154 +816,193 @@ pub fn finish_step(
             // stale request without committing `request_key`, so when the follow-up `app.state`
             // refresh fails with a transport error we must NOT preserve the stale `sent_params`
             // across reconnect; let the next drain re-classify against the fresh snapshot.
-            let stale_uncommitted = msg.contains("revision_conflict")
-                || (outbox.ops[pos].kind == MutationKind::MoveCard
-                    && is_drop_target_changed_error(&msg));
+            let stale_uncommitted = is_stale_uncommitted_error(outbox.ops[pos].kind, &msg);
             outbox.ops[pos].retry_same_params = !stale_uncommitted;
             let _ = outbox.save();
             report.aborted_by_connection = true;
             FinishOutcome::StopConnection
         }
+        StepDelivery::TransientStorageError(error) => {
+            let mut ctx = StepFinishCtx {
+                outbox,
+                snapshot,
+                blocked,
+                report,
+            };
+            ctx.defer_transient(pos, &format!("{error:#}"), true)
+        }
         StepDelivery::Rejected(err) => {
-            finish_rejected_step(outbox, snapshot, pos, err, None, blocked, report)
+            let mut ctx = StepFinishCtx {
+                outbox,
+                snapshot,
+                blocked,
+                report,
+            };
+            ctx.finish_rejected(pos, err, None)
         }
         StepDelivery::RejectedWithSnapshot {
             error,
             snapshot: fresh,
             allow_revision_rebuild,
-        } => finish_rejected_step(
-            outbox,
-            snapshot,
-            pos,
-            error,
-            Some((*fresh, allow_revision_rebuild)),
-            blocked,
-            report,
-        ),
+        } => {
+            let mut ctx = StepFinishCtx {
+                outbox,
+                snapshot,
+                blocked,
+                report,
+            };
+            ctx.finish_rejected(pos, error, Some((*fresh, allow_revision_rebuild)))
+        }
     }
 }
 
-fn finish_rejected_step(
-    outbox: &mut Outbox,
-    snapshot: &mut Snapshot,
-    pos: usize,
-    err: anyhow::Error,
-    refreshed: Option<(Snapshot, bool)>,
-    blocked: &mut BTreeSet<String>,
-    report: &mut DrainReport,
-) -> FinishOutcome {
-    crate::outbox::assert_in_flight_at_finish(&outbox.ops[pos]);
-    let block_key = outbox.ops[pos].block_key();
-    let msg = format!("{err:#}");
-    if let Some((fresh, allow_revision_rebuild)) = refreshed {
-        *snapshot = fresh;
-        let stale_drop_target =
-            outbox.ops[pos].kind == MutationKind::MoveCard && is_drop_target_changed_error(&msg);
-        if msg.contains("revision_conflict") || stale_drop_target {
-            // A `revision_conflict` or `Drop target changed` proves the server never committed
-            // `request_key`, so refreshing and re-classifying / rebuilding is safe.
-            outbox.ops[pos].retry_same_params = false;
-            if stale_drop_target && let Some(obj) = outbox.ops[pos].params.as_object_mut() {
-                obj.remove("before_card_id");
+struct StepFinishCtx<'a> {
+    outbox: &'a mut Outbox,
+    snapshot: &'a mut Snapshot,
+    blocked: &'a mut BTreeSet<String>,
+    report: &'a mut DrainReport,
+}
+
+impl StepFinishCtx<'_> {
+    fn defer_transient(&mut self, pos: usize, msg: &str, stop_pass: bool) -> FinishOutcome {
+        let block_key = self.outbox.ops[pos].block_key();
+        crate::outbox::set_state(&mut self.outbox.ops[pos], MutationState::Queued);
+        self.outbox.ops[pos].retry_same_params =
+            !is_stale_uncommitted_error(self.outbox.ops[pos].kind, msg);
+        let delay_ms = transient_retry_delay_ms(self.outbox.ops[pos].attempts);
+        let _ = self.outbox.save();
+        self.blocked.insert(block_key);
+        self.report.record_deferral(delay_ms);
+        if stop_pass {
+            FinishOutcome::StopDeferred
+        } else {
+            FinishOutcome::Deferred
+        }
+    }
+
+    fn finish_rejected(
+        &mut self,
+        pos: usize,
+        err: anyhow::Error,
+        refreshed: Option<(Snapshot, bool)>,
+    ) -> FinishOutcome {
+        crate::outbox::assert_in_flight_at_finish(&self.outbox.ops[pos]);
+        let block_key = self.outbox.ops[pos].block_key();
+        let msg = format!("{err:#}");
+        if let Some((fresh, allow_revision_rebuild)) = refreshed {
+            *self.snapshot = fresh;
+            let stale_drop_target = self.outbox.ops[pos].kind == MutationKind::MoveCard
+                && is_drop_target_changed_error(&msg);
+            if msg.contains("revision_conflict") || stale_drop_target {
+                // A `revision_conflict` or `Drop target changed` proves the server never committed
+                // `request_key`, so refreshing and re-classifying / rebuilding is safe.
+                self.outbox.ops[pos].retry_same_params = false;
+                if stale_drop_target && let Some(obj) = self.outbox.ops[pos].params.as_object_mut()
+                {
+                    obj.remove("before_card_id");
+                }
+                if allow_revision_rebuild {
+                    crate::outbox::set_state(&mut self.outbox.ops[pos], MutationState::Queued);
+                    let _ = self.outbox.save();
+                    return FinishOutcome::RetryImmediate;
+                }
+                // Immediate rebuild budget for this drain pass is exhausted; re-evaluate against the
+                // freshly fetched snapshot so genuine conflicts, no-ops, or archived/deleted cards
+                // resolve immediately instead of becoming a spurious `Failed("revision_conflict")`,
+                // while still-valid edits stay `Queued` and defer to the next drain pass.
+                match prepare_params(&self.outbox.ops[pos], self.snapshot) {
+                    PrepareResult::AlreadySatisfied => {
+                        self.outbox.ops.remove(pos);
+                        let _ = self.outbox.save();
+                        self.report.applied += 1;
+                        return FinishOutcome::Continue;
+                    }
+                    PrepareResult::Conflict(fields) => {
+                        canban_types::dst_mark!("outbox.conflict_blocks_card_fifo");
+                        crate::outbox::set_state(
+                            &mut self.outbox.ops[pos],
+                            MutationState::Conflict { fields },
+                        );
+                        let _ = self.outbox.save();
+                        self.blocked.insert(block_key);
+                        self.report.conflicts += 1;
+                        return FinishOutcome::Continue;
+                    }
+                    PrepareResult::Failed(message) => {
+                        crate::outbox::set_state(
+                            &mut self.outbox.ops[pos],
+                            MutationState::Failed { message },
+                        );
+                        let _ = self.outbox.save();
+                        self.blocked.insert(block_key);
+                        self.report.failed += 1;
+                        return FinishOutcome::Continue;
+                    }
+                    PrepareResult::Send(_) => {
+                        crate::outbox::set_state(&mut self.outbox.ops[pos], MutationState::Queued);
+                        let _ = self.outbox.save();
+                        self.blocked.insert(block_key);
+                        self.report.record_deferral(100);
+                        return FinishOutcome::Deferred;
+                    }
+                }
             }
-            if allow_revision_rebuild {
-                crate::outbox::set_state(&mut outbox.ops[pos], MutationState::Queued);
-                let _ = outbox.save();
-                return FinishOutcome::RetryImmediate;
-            }
-            // Immediate rebuild budget for this drain pass is exhausted; re-evaluate against the
-            // freshly fetched snapshot so genuine conflicts, no-ops, or archived/deleted cards
-            // resolve immediately instead of becoming a spurious `Failed("revision_conflict")`,
-            // while still-valid edits stay `Queued` and defer to the next drain pass.
-            match prepare_params(&outbox.ops[pos], snapshot) {
-                PrepareResult::AlreadySatisfied => {
-                    outbox.ops.remove(pos);
-                    let _ = outbox.save();
-                    report.applied += 1;
-                    return FinishOutcome::Continue;
-                }
-                PrepareResult::Conflict(fields) => {
-                    canban_types::dst_mark!("outbox.conflict_blocks_card_fifo");
-                    crate::outbox::set_state(
-                        &mut outbox.ops[pos],
-                        MutationState::Conflict { fields },
-                    );
-                    let _ = outbox.save();
-                    blocked.insert(block_key);
-                    report.conflicts += 1;
-                    return FinishOutcome::Continue;
-                }
-                PrepareResult::Failed(message) => {
-                    crate::outbox::set_state(
-                        &mut outbox.ops[pos],
-                        MutationState::Failed { message },
-                    );
-                    let _ = outbox.save();
-                    blocked.insert(block_key);
-                    report.failed += 1;
-                    return FinishOutcome::Continue;
-                }
-                PrepareResult::Send(_) => {
-                    crate::outbox::set_state(&mut outbox.ops[pos], MutationState::Queued);
-                    let _ = outbox.save();
-                    blocked.insert(block_key);
-                    report.deferred += 1;
-                    return FinishOutcome::Deferred;
-                }
+            if msg.contains("request_key_conflict")
+                && card_already_matches_after_key_conflict(&self.outbox.ops[pos], self.snapshot)
+            {
+                self.outbox.ops.remove(pos);
+                let _ = self.outbox.save();
+                self.report.applied += 1;
+                return FinishOutcome::Continue;
             }
         }
-        if msg.contains("request_key_conflict")
-            && card_already_matches_after_key_conflict(&outbox.ops[pos], snapshot)
+        if matches!(
+            self.outbox.ops[pos].kind,
+            MutationKind::ChatMarkRead | MutationKind::ChatCancel | MutationKind::ChatNewContext
+        ) && msg.contains("Chat thread not found")
         {
-            outbox.ops.remove(pos);
-            let _ = outbox.save();
-            report.applied += 1;
+            self.outbox.ops.remove(pos);
+            let _ = self.outbox.save();
+            self.report.applied += 1;
             return FinishOutcome::Continue;
         }
-    }
-    if matches!(
-        outbox.ops[pos].kind,
-        MutationKind::ChatMarkRead | MutationKind::ChatCancel | MutationKind::ChatNewContext
-    ) && msg.contains("Chat thread not found")
-    {
-        outbox.ops.remove(pos);
-        let _ = outbox.save();
-        report.applied += 1;
-        return FinishOutcome::Continue;
-    }
-    if outbox.ops[pos].kind == MutationKind::NotificationsRead
-        && msg.to_ascii_lowercase().contains("not found")
-    {
-        outbox.ops.remove(pos);
-        let _ = outbox.save();
-        report.applied += 1;
-        return FinishOutcome::Continue;
-    }
-    if outbox.ops[pos].kind == MutationKind::ActionResolve && is_action_conflict_error(&msg) {
+        if self.outbox.ops[pos].kind == MutationKind::NotificationsRead
+            && msg.to_ascii_lowercase().contains("not found")
+        {
+            self.outbox.ops.remove(pos);
+            let _ = self.outbox.save();
+            self.report.applied += 1;
+            return FinishOutcome::Continue;
+        }
+        if self.outbox.ops[pos].kind == MutationKind::ActionResolve
+            && is_action_conflict_error(&msg)
+        {
+            crate::outbox::set_state(
+                &mut self.outbox.ops[pos],
+                MutationState::Conflict {
+                    fields: vec!["status".into()],
+                },
+            );
+            let _ = self.outbox.save();
+            self.blocked.insert(block_key);
+            self.report.conflicts += 1;
+            return FinishOutcome::Continue;
+        }
+        if is_transient_storage_error(&msg) {
+            return self.defer_transient(pos, &msg, true);
+        }
+        if is_transient_busy_error(&msg) {
+            return self.defer_transient(pos, &msg, false);
+        }
         crate::outbox::set_state(
-            &mut outbox.ops[pos],
-            MutationState::Conflict {
-                fields: vec!["status".into()],
-            },
+            &mut self.outbox.ops[pos],
+            MutationState::Failed { message: msg },
         );
-        let _ = outbox.save();
-        blocked.insert(block_key);
-        report.conflicts += 1;
-        return FinishOutcome::Continue;
+        let _ = self.outbox.save();
+        self.blocked.insert(block_key);
+        self.report.failed += 1;
+        FinishOutcome::Continue
     }
-    if is_transient_busy_error(&msg) {
-        crate::outbox::set_state(&mut outbox.ops[pos], MutationState::Queued);
-        outbox.ops[pos].retry_same_params = true;
-        let _ = outbox.save();
-        blocked.insert(block_key);
-        report.deferred += 1;
-        return FinishOutcome::Deferred;
-    }
-    crate::outbox::set_state(&mut outbox.ops[pos], MutationState::Failed { message: msg });
-    let _ = outbox.save();
-    blocked.insert(block_key);
-    report.failed += 1;
-    FinishOutcome::Continue
 }
 
 /// Replay queued mutations in FIFO order; blocked cards do not stall other cards.
@@ -980,7 +1063,7 @@ pub fn drain(
             FinishOutcome::RetryImmediate => {
                 *rebuild_counts.entry(mutation_id).or_insert(0) += 1;
             }
-            FinishOutcome::StopConnection => break,
+            FinishOutcome::StopDeferred | FinishOutcome::StopConnection => break,
         }
     }
     report
