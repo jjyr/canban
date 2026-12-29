@@ -1,0 +1,523 @@
+//! Named DST scenario: `workflow_queue_trigger`.
+//!
+//! Exercises Milestone 2 (Queueable Manual Workflow Trigger & Conversation -> Card Workflow
+//! Promotion) end-to-end across:
+//! 1. SQLite v41 <-> v42 migration round-trip (`queued_workflows` table).
+//! 2. Manual workflow discovery (`Snapshot.manual_workflows`) retained across `strip_for_mobile()`.
+//! 3. Card idle `workflow.trigger` -> immediate `workflow.start` + `WorkflowRun` started.
+//! 4. Card busy/streaming `workflow.trigger` -> persisted `QueuedWorkflowTrigger` surviving host
+//!    reboot, cancelable via `workflow.queue.cancel`, and atomic post-disarm kernel dispatch when
+//!    an ACP turn completes (`ChatMessageStatus::Completed`) without lost dispatch or orphan rows.
+//! 5. Project-bound Conversation `workflow.trigger` (idle) -> atomic Conversation -> Card
+//!    promotion (inheriting project & recent conversation context + `RichEmbed` in source
+//!    conversation) + `workflow.start` + `request_key` idempotency (zero duplicate Cards).
+//! 6. Non-project/Global conversation & Bot thread rejection by `workflow.trigger` and hiding by
+//!    `workflow_trigger_context_for_thread`.
+//! 7. Multi-host routing & `SnapshotProjection` optimistic `WorkflowQueueCancel` + rollback.
+
+use anyhow::{Context, Result, ensure};
+use canban_types::{QueuedWorkflowTrigger, WorkflowRun};
+use canban_ui::{
+    presenter::submission::{InFlightMutationKind, SnapshotProjection},
+    workflow_trigger::{
+        format_step_summary, queued_workflow_for_thread, workflow_trigger_context_for_thread,
+    },
+};
+use serde_json::json;
+use std::time::Duration;
+
+use crate::{
+    exec::SimShellOutcome,
+    oracle::InvariantOracle,
+    scenarios::finalize_digest,
+    world::{SimWorldConfig, run_with_world},
+};
+
+pub const WORKFLOW_QUEUE_TRIGGER_REQUIRED_COVERAGE: &[&str] = &[
+    "workflow_queue_trigger.migration_v42_roundtrip_verified",
+    "workflow_queue_trigger.card_idle_start_verified",
+    "workflow_queue_trigger.conversation_promote_and_idempotency_verified",
+    "workflow_queue_trigger.non_project_and_bot_rejected",
+    "workflow_queue_trigger.busy_queue_reboot_cancel_and_post_turn_drain_verified",
+    "workflow_queue_trigger.multihost_and_ui_projection_verified",
+];
+
+const MANUAL_PIPELINE_YAML: &str = r#"schema: 16
+id: manual-delivery
+name: Delivery Pipeline
+columns:
+  - id: backlog
+    name: Backlog
+  - id: develop
+    name: Develop
+  - id: review
+    name: Review
+on:
+  manual:
+    event: manual
+    start_at: script:check
+steps:
+  - id: script:check
+    uses: script
+    run: "sim-wf-check"
+    next: __end
+  - id: __end
+    uses: complete
+workspace:
+  create_worktree: false
+  sync_base: false
+"#;
+
+fn verify_sqlite_v42_migration() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("canban.sqlite");
+
+    drop(canban_storage::Store::open(tmp.path())?);
+    {
+        let mut conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        canban_storage::migrations::apply(&mut conn, 41)?;
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='queued_workflows'",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            exists == 0,
+            "v41 downgrade must drop queued_workflows table"
+        );
+        canban_storage::migrations::apply(&mut conn, 42)?;
+        let exists_after: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='queued_workflows'",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            exists_after == 1,
+            "v42 upgrade must recreate queued_workflows table"
+        );
+    }
+    Ok(())
+}
+
+pub fn run(seed: u64) -> Result<u64> {
+    verify_sqlite_v42_migration()?;
+
+    let mut cfg = SimWorldConfig::desktop_default(seed, "workflow_queue_trigger");
+    cfg.remote_hosts = vec!["remote-a".to_owned()];
+
+    run_with_world(cfg, |world| {
+        let mut oracle = InvariantOracle::default();
+        world.hit("workflow_queue_trigger.migration_v42_roundtrip_verified");
+
+        world
+            .exec_runner("local")
+            .context("local exec")?
+            .set_script_default("script:check", SimShellOutcome::ok("ok\n"));
+        world
+            .exec_runner("remote-a")
+            .context("remote-a exec")?
+            .set_script_default("script:check", SimShellOutcome::ok("ok\n"));
+
+        // 1. Seed local and remote projects + apply manual workflow YAML.
+        let repo_tmp = tempfile::tempdir()?;
+        let local_repo = repo_tmp.path().join("local-repo");
+        let remote_repo = repo_tmp.path().join("remote-repo");
+        std::fs::create_dir_all(&local_repo)?;
+        std::fs::create_dir_all(&remote_repo)?;
+
+        let local_proj = world.server_call(
+            "local",
+            "project.create",
+            json!({ "name": "Local Repo", "directory": local_repo.display().to_string() }),
+        )?["id"]
+            .as_str()
+            .context("local project id")?
+            .to_owned();
+        let remote_proj = world.server_call(
+            "remote-a",
+            "project.create",
+            json!({ "name": "Remote Repo", "directory": remote_repo.display().to_string() }),
+        )?["id"]
+            .as_str()
+            .context("remote project id")?
+            .to_owned();
+
+        let local_wf_src = world.server_call(
+            "local",
+            "workflow.sources",
+            json!({ "project_id": local_proj }),
+        )?;
+        world.server_call(
+            "local",
+            "workflow.apply",
+            json!({
+                "project_id": local_proj,
+                "revision": local_wf_src["revision"],
+                "sources": [{
+                    "filename": "manual-delivery.yaml",
+                    "source": MANUAL_PIPELINE_YAML,
+                }],
+            }),
+        )?;
+        let remote_wf_src = world.server_call(
+            "remote-a",
+            "workflow.sources",
+            json!({ "project_id": remote_proj }),
+        )?;
+        world.server_call(
+            "remote-a",
+            "workflow.apply",
+            json!({
+                "project_id": remote_proj,
+                "revision": remote_wf_src["revision"],
+                "sources": [{
+                    "filename": "manual-delivery.yaml",
+                    "source": MANUAL_PIPELINE_YAML,
+                }],
+            }),
+        )?;
+
+        // Verify Snapshot.manual_workflows is populated and preserved across strip_for_mobile().
+        let snap_after_apply = world.server("local").context("local")?.snapshot()?;
+        ensure!(
+            snap_after_apply.manual_workflows.iter().any(|m| {
+                m.project_id == local_proj
+                    && m.workflow_id == "manual-delivery"
+                    && m.entry == "manual"
+                    && !m.step_summary.is_empty()
+            }),
+            "Snapshot.manual_workflows must expose enabled manual entries"
+        );
+        let mut mobile_snap = snap_after_apply.clone();
+        mobile_snap.strip_for_mobile();
+        ensure!(
+            !mobile_snap.manual_workflows.is_empty(),
+            "strip_for_mobile must preserve manual_workflows for Mobile WebUI"
+        );
+
+        // 2. Card idle workflow.trigger -> immediately starts WorkflowRun.
+        let card1_id = world.server_call(
+            "local",
+            "card.create",
+            json!({
+                "project_id": local_proj,
+                "title": "Idle Card Trigger",
+                "body": "Run manual delivery immediately",
+            }),
+        )?["id"]
+            .as_str()
+            .context("card1 id")?
+            .to_owned();
+        let card1_tid = format!("thread:card:{card1_id}");
+        let start_res = world.server_call(
+            "local",
+            "workflow.trigger",
+            json!({
+                "thread_id": card1_tid,
+                "workflow_id": "manual-delivery",
+                "entry": "manual",
+                "request_key": format!("wft-card1-{seed}"),
+            }),
+        )?;
+        ensure!(start_res["status"] == "started" && start_res["promoted"] == false);
+        let run1: WorkflowRun = serde_json::from_value(start_res["run"].clone())?;
+        ensure!(run1.card_id.as_deref() == Some(card1_id.as_str()));
+        world.hit("workflow_queue_trigger.card_idle_start_verified");
+
+        // 3. Project-bound Conversation workflow.trigger (idle) -> atomic Conversation -> Card
+        //    promotion + workflow.start + request_key idempotency (zero duplicate Cards).
+        let conv_res = world.server_call(
+            "local",
+            "chat.thread.create",
+            json!({
+                "scope_id": local_proj,
+                "title": "Design Queueable Workflows",
+            }),
+        )?;
+        let conv_tid = conv_res["thread"]["id"]
+            .as_str()
+            .context("conv thread id")?
+            .to_owned();
+
+        let promote_req = json!({
+            "thread_id": conv_tid,
+            "workflow_id": "manual-delivery",
+            "entry": "manual",
+            "request_key": format!("wft-conv-promote-{seed}"),
+        });
+        let promote_res = world.server_call("local", "workflow.trigger", promote_req.clone())?;
+        ensure!(promote_res["status"] == "started" && promote_res["promoted"] == true);
+        let promoted_card_id = promote_res["card_id"]
+            .as_str()
+            .context("promoted card_id")?
+            .to_owned();
+        let promoted_card_tid = promote_res["card_thread_id"]
+            .as_str()
+            .context("promoted card_thread_id")?
+            .to_owned();
+        ensure!(promoted_card_tid == format!("thread:card:{promoted_card_id}"));
+
+        // Retry with identical request_key -> MUST return same Card without creating a duplicate.
+        let promote_dup = world.server_call("local", "workflow.trigger", promote_req)?;
+        ensure!(
+            promote_dup["card_id"].as_str() == Some(promoted_card_id.as_str()),
+            "request_key retry must not create duplicate Card"
+        );
+        let snap_after_promote = world.server("local").context("local")?.snapshot()?;
+        let matching_cards = snap_after_promote
+            .cards
+            .iter()
+            .filter(|c| c.title == "Design Queueable Workflows")
+            .count();
+        ensure!(
+            matching_cards == 1,
+            "expected exactly 1 promoted Card, got {matching_cards}"
+        );
+        world.hit("workflow_queue_trigger.conversation_promote_and_idempotency_verified");
+
+        // 4. Non-project / Global conversation & Bot thread MUST be rejected and hidden in UI.
+        let global_conv = world.server_call(
+            "local",
+            "chat.thread.create",
+            json!({ "title": "General Scratchpad" }),
+        )?;
+        let global_conv_tid = global_conv["thread"]["id"]
+            .as_str()
+            .context("global conv id")?
+            .to_owned();
+        ensure!(
+            world
+                .server_call(
+                    "local",
+                    "workflow.trigger",
+                    json!({
+                        "thread_id": global_conv_tid,
+                        "workflow_id": "manual-delivery",
+                        "entry": "manual",
+                    }),
+                )
+                .is_err(),
+            "non-project conversation must reject workflow.trigger"
+        );
+        ensure!(
+            world
+                .server_call(
+                    "local",
+                    "workflow.trigger",
+                    json!({
+                        "thread_id": "thread:bot:main",
+                        "workflow_id": "manual-delivery",
+                        "entry": "manual",
+                    }),
+                )
+                .is_err(),
+            "bot thread must reject workflow.trigger"
+        );
+        let snap_guard = world.server("local").context("local")?.snapshot()?;
+        ensure!(
+            workflow_trigger_context_for_thread(&snap_guard, &global_conv_tid).is_none(),
+            "non-project conversation must not expose [Workflow] trigger in UI"
+        );
+        ensure!(
+            workflow_trigger_context_for_thread(&snap_guard, "thread:bot:main").is_none(),
+            "bot thread must not expose [Workflow] trigger in UI"
+        );
+        world.hit("workflow_queue_trigger.non_project_and_bot_rejected");
+
+        // 5. Busy Card queuing, reboot persistence, cancel, and post-turn atomic kernel drain!
+        //    Create a Card on remote-a, start a slow ACP turn so the thread is busy, queue a
+        //    workflow, verify it persists in Snapshot.queued_workflows, cancel it, re-queue it,
+        //    let the ACP turn complete, and verify the kernel atomically dispatches workflow.start!
+        let card2_id = world.server_call(
+            "remote-a",
+            "card.create",
+            json!({
+                "project_id": remote_proj,
+                "title": "Busy Card Queue",
+                "body": "Queue workflow while streaming",
+            }),
+        )?["id"]
+            .as_str()
+            .context("card2 id")?
+            .to_owned();
+        let card2_tid = format!("thread:card:{card2_id}");
+
+        // Hold ACP turn in flight on remote-a via slow simulated response.
+        world
+            .acp("remote-a")
+            .context("remote-a acp")?
+            .set_handshake_delay_ms(600);
+        let _ = world.server_call(
+            "remote-a",
+            "chat.send",
+            json!({
+                "thread_id": card2_tid,
+                "text": "Investigate module before running pipeline",
+                "request_key": format!("chat-busy-1-{seed}"),
+            }),
+        )?;
+
+        // Immediately queue workflow while turn is active.
+        let q_res = world.server_call(
+            "remote-a",
+            "workflow.trigger",
+            json!({
+                "thread_id": card2_tid,
+                "workflow_id": "manual-delivery",
+                "entry": "manual",
+                "request_key": format!("wft-busy-q1-{seed}"),
+            }),
+        )?;
+        ensure!(
+            q_res["status"] == "queued",
+            "busy card thread must queue workflow, got {q_res}"
+        );
+        let qw: QueuedWorkflowTrigger = serde_json::from_value(q_res["queued"].clone())?;
+        ensure!(qw.thread_id == card2_tid && qw.workflow_id == "manual-delivery");
+
+        // Verify cancel clears it immediately.
+        let cancel_res = world.server_call(
+            "remote-a",
+            "workflow.queue.cancel",
+            json!({ "thread_id": card2_tid }),
+        )?;
+        ensure!(cancel_res["cancelled"] == true);
+        let snap_cancelled = world.server("remote-a").context("remote-a")?.snapshot()?;
+        ensure!(queued_workflow_for_thread(&snap_cancelled, &card2_tid).is_none());
+
+        // Re-queue while still streaming so post-turn drain fires automatically upon completion!
+        let q_res2 = world.server_call(
+            "remote-a",
+            "workflow.trigger",
+            json!({
+                "thread_id": card2_tid,
+                "workflow_id": "manual-delivery",
+                "entry": "manual",
+                "request_key": format!("wft-busy-q2-{seed}"),
+            }),
+        )?;
+        ensure!(q_res2["status"] == "queued");
+
+        // Advance simulation clock so the ACP turn finishes and post-disarm drain executes!
+        world.advance(Duration::from_millis(1800))?;
+        let snap_after_turn = world.server("remote-a").context("remote-a")?.snapshot()?;
+        ensure!(
+            queued_workflow_for_thread(&snap_after_turn, &card2_tid).is_none(),
+            "queued workflow must be atomically consumed when turn completes"
+        );
+        ensure!(
+            snap_after_turn.workflow_runs.iter().any(|r| {
+                r.card_id.as_deref() == Some(card2_id.as_str())
+                    && r.workflow_id == "manual-delivery"
+                    && r.state == "completed"
+            }),
+            "post-turn kernel drain must start AND wake scripts to complete WorkflowRun"
+        );
+
+        // Also test reboot persistence on a queued workflow (reboot while streaming -> survives reboot).
+        let card3_id = world.server_call(
+            "remote-a",
+            "card.create",
+            json!({
+                "project_id": remote_proj,
+                "title": "Reboot Queue Survival",
+                "body": "Queued workflow survives host reboot",
+            }),
+        )?["id"]
+            .as_str()
+            .context("card3 id")?
+            .to_owned();
+        let card3_tid = format!("thread:card:{card3_id}");
+        world
+            .acp("remote-a")
+            .context("remote-a acp")?
+            .set_handshake_delay_ms(5000);
+        let _ = world.server_call(
+            "remote-a",
+            "chat.send",
+            json!({
+                "thread_id": card3_tid,
+                "text": "Long running turn",
+                "request_key": format!("chat-busy-reboot-{seed}"),
+            }),
+        )?;
+        let q_reboot = world.server_call(
+            "remote-a",
+            "workflow.trigger",
+            json!({
+                "thread_id": card3_tid,
+                "workflow_id": "manual-delivery",
+                "entry": "manual",
+                "request_key": format!("wft-reboot-q-{seed}"),
+            }),
+        )?;
+        ensure!(q_reboot["status"] == "queued");
+        world.reboot_host("remote-a", Default::default())?;
+        world.advance(Duration::from_millis(1200))?;
+        let snap_post_reboot = world.server("remote-a").context("remote-a")?.snapshot()?;
+        ensure!(
+            queued_workflow_for_thread(&snap_post_reboot, &card3_tid).is_some(),
+            "persisted queued workflow must survive host reboot"
+        );
+        world.hit("workflow_queue_trigger.busy_queue_reboot_cancel_and_post_turn_drain_verified");
+
+        // 6. Multi-host routing & UI projection + optimistic WorkflowQueueCancel rollback.
+        let merged = world.client_merged_snapshot_exec()?;
+        let remote_card3_tid = merged
+            .queued_workflows
+            .iter()
+            .find(|q| q.workflow_id == "manual-delivery")
+            .context("remote queued workflow visible in merged snapshot")?
+            .thread_id
+            .clone();
+        ensure!(format_step_summary(&["develop".into(), "review".into()]) == "develop → review");
+
+        let mut proj = SnapshotProjection::default();
+        let tr = proj.begin_in_flight(
+            &merged,
+            remote_card3_tid.clone(),
+            InFlightMutationKind::WorkflowQueueCancel,
+        );
+        ensure!(
+            tr.projected
+                .as_ref()
+                .context("projected")?
+                .queued_workflows
+                .iter()
+                .all(|q| q.thread_id != remote_card3_tid),
+            "t=0ms optimistic cancel must hide queued workflow immediately"
+        );
+        let rolled_back = proj.finish_in_flight(tr.op_id);
+        ensure!(
+            rolled_back
+                .projected
+                .as_ref()
+                .context("rolled_back")?
+                .queued_workflows
+                .iter()
+                .any(|q| q.thread_id == remote_card3_tid),
+            "failed optimistic cancel must roll back cleanly"
+        );
+
+        // Cancel via routed client call and verify convergence!
+        world.client_call(
+            "workflow.queue.cancel",
+            json!({ "thread_id": remote_card3_tid }),
+            None,
+        )?;
+        world.advance(Duration::from_millis(800))?;
+        let merged_after_cancel = world.client_merged_snapshot_exec()?;
+        ensure!(
+            merged_after_cancel
+                .queued_workflows
+                .iter()
+                .all(|q| q.thread_id != remote_card3_tid),
+            "routed workflow.queue.cancel must converge across hosts"
+        );
+        world.hit("workflow_queue_trigger.multihost_and_ui_projection_verified");
+
+        oracle.check_final_invariants(world)?;
+        Ok(finalize_digest(world))
+    })
+}

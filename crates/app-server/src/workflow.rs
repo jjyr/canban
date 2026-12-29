@@ -11,6 +11,7 @@ pub(super) fn stop_card(
     state: &str,
     now_ms: u64,
 ) -> Result<()> {
+    let _ = db.delete_queued_workflows_for_card(card);
     crate::scripts::kill_card_scripts_db(db, client, card);
     engine::WorkflowTx::at(db, now_ms).stop_card(card, state)
 }
@@ -1532,6 +1533,8 @@ impl AppServer {
                 let _ = self.pump_workflow_bot_outputs();
                 Ok(res)
             }
+            "workflow.trigger" => self.workflow_trigger_rpc(p),
+            "workflow.queue.cancel" => self.workflow_queue_cancel_rpc(p),
             "workflow.stop" => {
                 let run_id = strp(&p, "run_id")?.to_owned();
                 let mut stopped_card_id: Option<String> = None;

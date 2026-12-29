@@ -3,6 +3,7 @@ pub mod channels;
 pub mod env;
 pub mod migrations;
 pub mod orchestration;
+pub mod queued_workflows;
 pub mod snippets;
 pub mod token_usage;
 pub mod vault;
@@ -812,6 +813,7 @@ impl Db<'_> {
             "merge_batches",
             "schedule_states",
             "prompt_snippets",
+            "queued_workflows",
         ] {
             self.conn.execute(
                 &format!("DELETE FROM {table} WHERE project_id=?1"),
@@ -1095,6 +1097,8 @@ impl Db<'_> {
             .collect::<Vec<_>>()
         };
         let (global_env, scoped_env) = env::list_all_snapshot_env(self.conn)?;
+        let manual_workflows = queued_workflows::compute_manual_workflow_options(&sources, &active);
+        let queued_workflows = self.list_queued_workflows(MAX_QUEUED_WORKFLOWS)?;
         Ok(Snapshot {
             github_sync: Default::default(),
             workflow_runs: self.list()?,
@@ -1141,6 +1145,8 @@ impl Db<'_> {
             channel_bindings: self.list_channel_bindings(None, None)?,
             channel_pairings: self.list_snapshot_channel_pairings(50)?,
             prompt_snippets: self.list_prompt_snippets(MAX_PROMPT_SNIPPETS)?,
+            queued_workflows,
+            manual_workflows,
             ..Default::default()
         })
     }

@@ -1611,6 +1611,8 @@ impl ClientSnapshotMeta {
 
 /// Maximum number of Prompt Snippets persisted per host and included in [`Snapshot`].
 pub const MAX_PROMPT_SNIPPETS: usize = 200;
+/// Maximum number of persisted queued manual workflow triggers included in [`Snapshot`].
+pub const MAX_QUEUED_WORKFLOWS: usize = 200;
 /// Maximum character length of a [`PromptSnippet`] title.
 pub const MAX_PROMPT_SNIPPET_TITLE_CHARS: usize = 120;
 /// Maximum character length of a [`PromptSnippet`] plain-text body.
@@ -1658,6 +1660,33 @@ pub struct PromptSnippet {
     pub revision: u64,
     pub created_at: u64,
     pub updated_at: u64,
+}
+
+/// Persisted manual workflow trigger queued to execute atomically when the active turn finishes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedWorkflowTrigger {
+    pub thread_id: String,
+    pub project_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_id: Option<String>,
+    pub workflow_id: String,
+    pub workflow_name: String,
+    pub entry: String,
+    pub request_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_message_id: Option<String>,
+    pub created_at: u64,
+}
+
+/// Compact bounded summary of an enabled `event == "manual"` workflow entry for Desktop & Mobile.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManualWorkflowOption {
+    pub project_id: String,
+    pub workflow_id: String,
+    pub workflow_name: String,
+    pub entry: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub step_summary: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
@@ -1769,6 +1798,12 @@ pub struct Snapshot {
     /// Bounded user-defined transparent plain-text Prompt Snippets (Global and Project scoped).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prompt_snippets: Vec<PromptSnippet>,
+    /// Bounded persisted manual workflows queued to run after an active turn completes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub queued_workflows: Vec<QueuedWorkflowTrigger>,
+    /// Compact bounded summary of enabled `event == "manual"` workflow entries (kept on Mobile).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manual_workflows: Vec<ManualWorkflowOption>,
     /// Deterministic SHA-256 hex digest of this snapshot view for `if_none_match` short-circuiting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_hash: Option<String>,

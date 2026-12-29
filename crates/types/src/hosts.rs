@@ -828,6 +828,11 @@ impl Snapshot {
         for ps in &self.prompt_snippets {
             self.client.entity_hosts.insert(ps.id.clone(), h.clone());
         }
+        for qw in &self.queued_workflows {
+            self.client
+                .entity_hosts
+                .insert(qw.thread_id.clone(), h.clone());
+        }
     }
 
     pub fn merge_remote_snapshot(&mut self, mut remote: Snapshot, summary: HostSummary) {
@@ -909,6 +914,11 @@ impl Snapshot {
             self.channel_pairings.iter().map(|p| p.id.clone()).collect();
         let existing_prompt_snippets: HashSet<String> =
             self.prompt_snippets.iter().map(|s| s.id.clone()).collect();
+        let existing_queued_workflows: HashSet<String> = self
+            .queued_workflows
+            .iter()
+            .map(|q| q.thread_id.clone())
+            .collect();
 
         let mut project_map: HashMap<String, String> = HashMap::new();
         let mut card_map: HashMap<String, String> = HashMap::new();
@@ -1541,6 +1551,39 @@ impl Snapshot {
                 .entry(ps.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.prompt_snippets.push(ps);
+        }
+
+        for mut qw in remote.queued_workflows {
+            remap_string(&mut qw.project_id, &project_map);
+            remap_opt(&mut qw.card_id, &card_map);
+            if let Some(mapped_tid) = chat_thread_map.get(&qw.thread_id) {
+                qw.thread_id = mapped_tid.clone();
+            } else if let Some(raw_cid) = qw.thread_id.strip_prefix("thread:card:")
+                && let Some(mapped_cid) = card_map.get(raw_cid)
+            {
+                qw.thread_id = format!("thread:card:{mapped_cid}");
+            } else if existing_queued_workflows.contains(&qw.thread_id) {
+                qw.thread_id = qualify_host_id(&host_id, &qw.thread_id);
+            }
+            self.client
+                .entity_hosts
+                .entry(qw.thread_id.clone())
+                .or_insert_with(|| host_id.clone());
+            self.queued_workflows.push(qw);
+        }
+
+        for mut mw in remote.manual_workflows {
+            if mw.project_id != GLOBAL_PROJECT_ID {
+                remap_string(&mut mw.project_id, &project_map);
+            }
+            let dup = self.manual_workflows.iter().any(|existing| {
+                existing.project_id == mw.project_id
+                    && existing.workflow_id == mw.workflow_id
+                    && existing.entry == mw.entry
+            });
+            if !dup {
+                self.manual_workflows.push(mw);
+            }
         }
     }
 

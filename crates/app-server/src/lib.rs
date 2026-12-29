@@ -1820,6 +1820,7 @@ mod project_bundle;
 mod projects;
 mod workflow;
 pub mod workflow_parallel;
+mod workflow_trigger;
 
 mod directory;
 mod lifecycle;

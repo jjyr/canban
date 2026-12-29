@@ -1114,6 +1114,12 @@ impl AppServer {
                     // abrupt-crash drop semantics; disarm on clean non-shutdown completion.
                     if !server.stopped() && !server.sim.sim_abrupt_crash.load(Ordering::SeqCst) {
                         turn_guard.disarm();
+                        let done_msg_id = active_msg_id_cell
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone();
+                        server
+                            .drain_queued_workflow_after_turn(&turn_guard.thread_id, &done_msg_id);
                         // Injectable DST scheduling seam: keep the task alive briefly after
                         // disarming so a back-to-back `chat.send` can start on the reused
                         // session before `turn_guard` drops.
@@ -1275,6 +1281,11 @@ impl AppServer {
         }
         if !self.stopped() && !self.sim.sim_abrupt_crash.load(Ordering::SeqCst) {
             turn_guard.disarm();
+            let done_msg_id = assistant_msg_id
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            self.drain_queued_workflow_after_turn(&turn_guard.thread_id, &done_msg_id);
         }
         let final_msg_id = assistant_msg_id
             .lock()

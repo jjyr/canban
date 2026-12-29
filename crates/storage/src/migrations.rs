@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 41;
+pub const CURRENT: u32 = 42;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -178,6 +178,11 @@ const STEPS: &[Migration] = &[
         version: 41,
         up: prompt_snippets_up,
         down: prompt_snippets_down,
+    },
+    Migration {
+        version: 42,
+        up: queued_workflows_up,
+        down: queued_workflows_down,
     },
 ];
 
@@ -1629,6 +1634,33 @@ fn prompt_snippets_down(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         "DROP INDEX IF EXISTS idx_prompt_snippets_scope_project;\
          DROP TABLE IF EXISTS prompt_snippets;",
+    )?;
+    Ok(())
+}
+
+fn queued_workflows_up(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS queued_workflows (\
+            thread_id TEXT PRIMARY KEY,\
+            project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,\
+            card_id TEXT NULL,\
+            workflow_id TEXT NOT NULL,\
+            workflow_name TEXT NOT NULL,\
+            entry TEXT NOT NULL,\
+            request_key TEXT NOT NULL,\
+            after_message_id TEXT NULL,\
+            created_at INTEGER NOT NULL\
+        );\
+        CREATE INDEX IF NOT EXISTS idx_queued_workflows_project \
+            ON queued_workflows(project_id, created_at ASC, thread_id ASC);",
+    )?;
+    Ok(())
+}
+
+fn queued_workflows_down(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_queued_workflows_project;\
+         DROP TABLE IF EXISTS queued_workflows;",
     )?;
     Ok(())
 }

@@ -199,7 +199,8 @@ impl EntityOwnershipIndex {
 
         if (method.starts_with("chat.")
             || method.starts_with("agent.run")
-            || method.starts_with("swarm."))
+            || method.starts_with("swarm.")
+            || matches!(method, "workflow.trigger" | "workflow.queue.cancel"))
             && let Some(tid) = params["thread_id"]
                 .as_str()
                 .map(str::trim)
@@ -350,6 +351,7 @@ fn entity_id_candidates<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
         }
         m if m.starts_with("project.") => &["project_id", "id"],
         m if m.starts_with("workflow.") => &[
+            "thread_id",
             "run_id",
             "source_id",
             "workflow_id",

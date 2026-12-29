@@ -1551,6 +1551,9 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::PromptSnippets => {
             canban_sim::scenarios::prompt_snippets::PROMPT_SNIPPETS_REQUIRED_COVERAGE
         }
+        Scenario::WorkflowQueueTrigger => {
+            canban_sim::scenarios::workflow_queue_trigger::WORKFLOW_QUEUE_TRIGGER_REQUIRED_COVERAGE
+        }
         _ => &[],
     }
 }

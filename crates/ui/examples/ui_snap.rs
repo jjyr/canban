@@ -742,6 +742,28 @@ steps:
                     updated_at: FIXED_NOW_MS - 3_000_000,
                 },
             ],
+            manual_workflows: vec![canban_types::ManualWorkflowOption {
+                project_id: PROJECT_ID.into(),
+                workflow_id: "development".into(),
+                workflow_name: "Delivery Pipeline".into(),
+                entry: "manual".into(),
+                step_summary: vec![
+                    "develop".into(),
+                    "parallel review".into(),
+                    "merge".into(),
+                ],
+            }],
+            queued_workflows: vec![canban_types::QueuedWorkflowTrigger {
+                thread_id: THREAD_CARD_ID.into(),
+                project_id: PROJECT_ID.into(),
+                card_id: Some(CARD_PROOF_ID.into()),
+                workflow_id: "development".into(),
+                workflow_name: "Delivery Pipeline".into(),
+                entry: "manual".into(),
+                request_key: "snap-wf-q-1".into(),
+                after_message_id: None,
+                created_at: FIXED_NOW_MS - 120_000,
+            }],
             ..Default::default()
         };
 

@@ -338,8 +338,81 @@ impl MobileComposerDock {
             let tid_q = thread_id.clone();
             move || {
                 let items = turn_engine::queued_messages_for_thread(ui, &tid_q);
-                if items.is_empty() {
+                let queued_wf = ui
+                    .snapshot
+                    .with(|snap| crate::workflow_trigger::queued_workflow_for_thread(snap, &tid_q));
+                if items.is_empty() && queued_wf.is_none() {
                     return view().into_element();
+                }
+                let mut stack = view().w_full().min_w(px(0.)).overflow_hidden();
+                if let Some(qw) = queued_wf {
+                    let wf_label = crate::workflow_trigger::queued_workflow_label(&qw);
+                    let tid_cancel = qw.thread_id.clone();
+                    stack = stack.child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .pl_3()
+                            .pr_1()
+                            .border_t_1()
+                            .border_color(BORDER_SUBTLE)
+                            .bg(INSET)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .py_2()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        icon_tinted(Icon::Trigger, ACCENT)
+                                            .w(px(14.))
+                                            .h(px(14.))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        text(format!("Next · Workflow: {wf_label}"))
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(TEXT)
+                                            .truncate()
+                                            .min_w(px(0.)),
+                                    ),
+                            )
+                            .child(
+                                press_target()
+                                    .w(px(44.))
+                                    .h(px(44.))
+                                    .min_w(px(44.))
+                                    .min_h(px(44.))
+                                    .rounded_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .active(|s| s.opacity(0.72))
+                                    .accessibility_label(Some(SharedString::from(
+                                        "Cancel queued workflow",
+                                    )))
+                                    .disabled(move || ui.is_method_pending("workflow.queue.cancel"))
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        crate::workflow_trigger::cancel_queued_workflow(
+                                            ui,
+                                            tid_cancel.clone(),
+                                        );
+                                    })
+                                    .child(icon_tinted(Icon::Close, MUTED).w(px(15.)).h(px(15.))),
+                            ),
+                    );
+                }
+                if items.is_empty() {
+                    return stack.into_element();
                 }
                 let count = items.len();
                 let first_item = items.first().cloned();
@@ -384,135 +457,158 @@ impl MobileComposerDock {
                             .flex_shrink_0(),
                     );
                 }
-                view()
-                    .w_full()
-                    .min_w(px(0.))
-                    .overflow_hidden()
-                    .px_3()
-                    .py_1p5()
-                    .border_t_1()
-                    .border_color(BORDER)
-                    .bg(INSET)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_1p5()
+                stack
                     .child(
                         view()
-                            .flex_1()
+                            .w_full()
                             .min_w(px(0.))
                             .overflow_hidden()
+                            .px_3()
+                            .py_1p5()
+                            .border_t_1()
+                            .border_color(BORDER)
+                            .bg(INSET)
                             .flex_row()
                             .items_center()
+                            .justify_between()
                             .gap_1p5()
-                            .child(prefix_row)
                             .child(
-                                text(preview)
-                                    .text_size(px(13.))
-                                    .line_height(px(18.))
-                                    .text_color(TEXT)
+                                view()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .truncate(),
-                            ),
-                    )
-                    .child(
-                        view()
-                            .flex_shrink_0()
-                            .flex_row()
-                            .items_center()
-                            .gap_0p5()
-                            .child(
-                                press_target()
-                                    .app_class(motion::CONTROL_TRANSITION)
-                                    .w(px(44.))
-                                    .h(px(44.))
-                                    .min_w(px(44.))
-                                    .min_h(px(44.))
-                                    .rounded(px(RADIUS))
+                                    .overflow_hidden()
+                                    .flex_row()
                                     .items_center()
-                                    .justify_center()
-                                    .active(|s| s.opacity(0.82).scale(0.96))
-                                    .accessibility_label(Some(SharedString::from(
-                                        "Edit queued message",
-                                    )))
-                                    .child(icon_tinted(Icon::Edit, MUTED).w(px(16.)).h(px(16.)))
-                                    .on_press(move |_: &()| {
-                                        trigger_haptic(Haptic::Selection);
-                                        let popped = turn_engine::pop_queued_message_by_id(
-                                            ui,
-                                            &tid_edit,
-                                            &first_id_edit,
-                                        );
-                                        if let Some(item) = popped {
-                                            let cur = draft.get_untracked();
-                                            let next_text = if cur.trim().is_empty() {
-                                                item.text
-                                            } else if item.text.trim().is_empty() {
-                                                cur
-                                            } else {
-                                                format!("{}\n{}", item.text, cur)
-                                            };
-                                            draft.set(next_text.clone());
-                                            ui.chats.composer.drafts_by_thread.update(|m| {
-                                                if next_text.is_empty() {
-                                                    m.remove(&tid_edit);
-                                                } else {
-                                                    m.insert(tid_edit.clone(), next_text);
+                                    .gap_1p5()
+                                    .child(prefix_row)
+                                    .child(
+                                        text(preview)
+                                            .text_size(px(13.))
+                                            .line_height(px(18.))
+                                            .text_color(TEXT)
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_shrink_0()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        press_target()
+                                            .app_class(motion::CONTROL_TRANSITION)
+                                            .w(px(44.))
+                                            .h(px(44.))
+                                            .min_w(px(44.))
+                                            .min_h(px(44.))
+                                            .rounded(px(RADIUS))
+                                            .items_center()
+                                            .justify_center()
+                                            .active(|s| s.opacity(0.82).scale(0.96))
+                                            .accessibility_label(Some(SharedString::from(
+                                                "Edit queued message",
+                                            )))
+                                            .child(
+                                                icon_tinted(Icon::Edit, MUTED)
+                                                    .w(px(16.))
+                                                    .h(px(16.)),
+                                            )
+                                            .on_press(move |_: &()| {
+                                                trigger_haptic(Haptic::Selection);
+                                                let popped = turn_engine::pop_queued_message_by_id(
+                                                    ui,
+                                                    &tid_edit,
+                                                    &first_id_edit,
+                                                );
+                                                if let Some(item) = popped {
+                                                    let cur = draft.get_untracked();
+                                                    let next_text = if cur.trim().is_empty() {
+                                                        item.text
+                                                    } else if item.text.trim().is_empty() {
+                                                        cur
+                                                    } else {
+                                                        format!("{}\n{}", item.text, cur)
+                                                    };
+                                                    draft.set(next_text.clone());
+                                                    ui.chats.composer.drafts_by_thread.update(
+                                                        |m| {
+                                                            if next_text.is_empty() {
+                                                                m.remove(&tid_edit);
+                                                            } else {
+                                                                m.insert(
+                                                                    tid_edit.clone(),
+                                                                    next_text,
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                    if !item.images.is_empty() {
+                                                        let restored =
+                                                            from_chat_images(item.images);
+                                                        attached_images.update(|imgs| {
+                                                            imgs.extend(restored);
+                                                        });
+                                                    }
+                                                    composer_input_ref.focus();
                                                 }
-                                            });
-                                            if !item.images.is_empty() {
-                                                let restored = from_chat_images(item.images);
-                                                attached_images.update(|imgs| {
-                                                    imgs.extend(restored);
-                                                });
-                                            }
-                                            composer_input_ref.focus();
-                                        }
-                                    }),
-                            )
-                            .child(
-                                press_target()
-                                    .app_class(motion::CONTROL_TRANSITION)
-                                    .w(px(44.))
-                                    .h(px(44.))
-                                    .min_w(px(44.))
-                                    .min_h(px(44.))
-                                    .rounded(px(RADIUS))
-                                    .bg(SELECTED)
-                                    .items_center()
-                                    .justify_center()
-                                    .active(|s| s.opacity(0.82).scale(0.96))
-                                    .disabled(steer_disabled)
-                                    .disabled_style(|s| s.opacity(0.4))
-                                    .accessibility_label(Some(SharedString::from("Steer now")))
-                                    .child(icon_tinted(Icon::Zap, ACCENT).w(px(16.)).h(px(16.)))
-                                    .on_press(move |_: &()| {
-                                        steer_btn();
-                                    }),
-                            )
-                            .child(
-                                press_target()
-                                    .app_class(motion::CONTROL_TRANSITION)
-                                    .w(px(44.))
-                                    .h(px(44.))
-                                    .min_w(px(44.))
-                                    .min_h(px(44.))
-                                    .rounded(px(RADIUS))
-                                    .bg(CLEAR)
-                                    .items_center()
-                                    .justify_center()
-                                    .active(|s| s.opacity(0.82).scale(0.96))
-                                    .accessibility_label(Some(SharedString::from(
-                                        "Remove queued message",
-                                    )))
-                                    .child(icon_tinted(Icon::Close, MUTED).w(px(16.)).h(px(16.)))
-                                    .on_press(move |_: &()| {
-                                        trigger_haptic(Haptic::Selection);
-                                        turn_engine::remove_queued_message_by_id(
-                                            ui, &tid_rm, &first_id,
-                                        );
-                                    }),
+                                            }),
+                                    )
+                                    .child(
+                                        press_target()
+                                            .app_class(motion::CONTROL_TRANSITION)
+                                            .w(px(44.))
+                                            .h(px(44.))
+                                            .min_w(px(44.))
+                                            .min_h(px(44.))
+                                            .rounded(px(RADIUS))
+                                            .bg(SELECTED)
+                                            .items_center()
+                                            .justify_center()
+                                            .active(|s| s.opacity(0.82).scale(0.96))
+                                            .disabled(steer_disabled)
+                                            .disabled_style(|s| s.opacity(0.4))
+                                            .accessibility_label(Some(SharedString::from(
+                                                "Steer now",
+                                            )))
+                                            .child(
+                                                icon_tinted(Icon::Zap, ACCENT)
+                                                    .w(px(16.))
+                                                    .h(px(16.)),
+                                            )
+                                            .on_press(move |_: &()| {
+                                                steer_btn();
+                                            }),
+                                    )
+                                    .child(
+                                        press_target()
+                                            .app_class(motion::CONTROL_TRANSITION)
+                                            .w(px(44.))
+                                            .h(px(44.))
+                                            .min_w(px(44.))
+                                            .min_h(px(44.))
+                                            .rounded(px(RADIUS))
+                                            .bg(CLEAR)
+                                            .items_center()
+                                            .justify_center()
+                                            .active(|s| s.opacity(0.82).scale(0.96))
+                                            .accessibility_label(Some(SharedString::from(
+                                                "Remove queued message",
+                                            )))
+                                            .child(
+                                                icon_tinted(Icon::Close, MUTED)
+                                                    .w(px(16.))
+                                                    .h(px(16.)),
+                                            )
+                                            .on_press(move |_: &()| {
+                                                trigger_haptic(Haptic::Selection);
+                                                turn_engine::remove_queued_message_by_id(
+                                                    ui, &tid_rm, &first_id,
+                                                );
+                                            }),
+                                    ),
                             ),
                     )
                     .into_element()
@@ -1380,36 +1476,35 @@ impl MobileComposerDock {
                         let (is_external, agent, acp_label) = pill_state.get();
                         let show_model = !is_external && !acp_label.trim().is_empty();
                         let tid_open = tid_btn.clone();
+                        let tid_wf = tid_btn.clone();
+                        let wf_ctx_opt = ui.snapshot.with(|snap| {
+                            crate::workflow_trigger::workflow_trigger_context_for_thread(
+                                snap, &tid_wf,
+                            )
+                        });
                         let snippets_btn = press_target()
                             .app_class(motion::CONTROL_TRANSITION)
+                            .w(px(44.))
+                            .h(px(44.))
+                            .min_w(px(44.))
                             .min_h(px(44.))
                             .flex_shrink_0()
-                            .flex_row()
                             .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .active(|s| s.opacity(0.72).scale(0.98))
+                            .active(|s| s.opacity(0.72).scale(0.96))
                             .accessibility_label(Some(SharedString::from("Snippets")))
                             .child(
                                 view()
+                                    .w(px(30.))
                                     .h(px(30.))
-                                    .px_2p5()
                                     .rounded_full()
                                     .bg(SURFACE)
-                                    .flex_row()
                                     .items_center()
-                                    .gap_1()
+                                    .justify_center()
                                     .pointer_events(PointerEvents::None)
                                     .child(
-                                        icon_tinted(Icon::Bookmark, MUTED)
-                                            .w(px(12.5))
-                                            .h(px(12.5))
-                                            .flex_shrink_0(),
-                                    )
-                                    .child(
-                                        text("Snippets")
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(TEXT),
+                                        icon_tinted(Icon::Bookmark, MUTED).w(px(14.)).h(px(14.)),
                                     ),
                             )
                             .on_press(move |_: &()| {
@@ -1424,6 +1519,50 @@ impl MobileComposerDock {
                                     initial_body: None,
                                 });
                             });
+                        let workflow_btn = wf_ctx_opt.map(|ctx| {
+                            let tid_w = tid_btn.clone();
+                            press_target()
+                                .app_class(motion::CONTROL_TRANSITION)
+                                .w(px(44.))
+                                .h(px(44.))
+                                .min_w(px(44.))
+                                .min_h(px(44.))
+                                .flex_shrink_0()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .active(|s| s.opacity(0.72).scale(0.96))
+                                .accessibility_label(Some(SharedString::from("Run workflow")))
+                                .child(
+                                    view()
+                                        .w(px(30.))
+                                        .h(px(30.))
+                                        .rounded_full()
+                                        .bg(SURFACE)
+                                        .items_center()
+                                        .justify_center()
+                                        .pointer_events(PointerEvents::None)
+                                        .child(
+                                            icon_tinted(Icon::Trigger, MUTED).w(px(14.)).h(px(14.)),
+                                        ),
+                                )
+                                .on_press(move |_: &()| {
+                                    trigger_haptic(Haptic::Selection);
+                                    quick_model_picker_open.set(false);
+                                    state.open_sheet(MobileSheet::WorkflowTrigger {
+                                        thread_id: tid_w.clone(),
+                                        project_id: ctx.project_id.clone(),
+                                        is_conversation: ctx.is_conversation,
+                                    });
+                                })
+                        });
+                        let right_controls = view()
+                            .flex_row()
+                            .items_center()
+                            .gap_0p5()
+                            .flex_shrink_0()
+                            .children(workflow_btn)
+                            .child(snippets_btn);
                         view()
                             .w_full()
                             .min_w(px(0.))
@@ -1496,7 +1635,7 @@ impl MobileComposerDock {
                             } else {
                                 view().flex_1().into_element()
                             })
-                            .child(snippets_btn)
+                            .child(right_controls)
                             .into_element()
                     })
                 };

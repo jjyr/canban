@@ -906,6 +906,8 @@ impl Db<'_> {
     pub fn delete_chat_thread(&self, id: &str) -> Result<bool> {
         self.conn
             .execute("DELETE FROM pending_actions WHERE thread_id = ?1", [id])?;
+        self.conn
+            .execute("DELETE FROM queued_workflows WHERE thread_id = ?1", [id])?;
         let changed = self
             .conn
             .execute("DELETE FROM chat_threads WHERE id = ?1", [id])?;

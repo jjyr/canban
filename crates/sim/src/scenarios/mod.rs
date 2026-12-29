@@ -61,6 +61,7 @@ pub mod workbench_annotations;
 pub mod workflow_bot_acp_execution;
 pub mod workflow_faults;
 pub mod workflow_guardrails;
+pub mod workflow_queue_trigger;
 pub mod workspaces_delivery;
 
 pub use mobile_ui::MOBILE_COMPOSER_QUEUE_BAR_COVERAGE;
@@ -97,6 +98,7 @@ pub enum Scenario {
     WorkspacesDelivery,
     ProjectImportExport,
     PromptSnippets,
+    WorkflowQueueTrigger,
     SessionsAndAdoption,
     ReviewAndEvents,
     SchedulerCrossContention,
@@ -190,6 +192,7 @@ impl Scenario {
         Scenario::ExhaustiveFsm,
         Scenario::UpgradeMigration,
         Scenario::PromptSnippets,
+        Scenario::WorkflowQueueTrigger,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -246,6 +249,7 @@ impl Scenario {
             Scenario::ExhaustiveFsm => "exhaustive_fsm",
             Scenario::UpgradeMigration => "upgrade_migration",
             Scenario::PromptSnippets => "prompt_snippets",
+            Scenario::WorkflowQueueTrigger => "workflow_queue_trigger",
             Scenario::Chaos => "chaos",
         }
     }
@@ -338,6 +342,7 @@ impl Scenario {
             "exhaustive_fsm" | "exhaustive" => Ok(Scenario::ExhaustiveFsm),
             "upgrade_migration" | "upgrade" | "migration" => Ok(Scenario::UpgradeMigration),
             "prompt_snippets" | "snippets" => Ok(Scenario::PromptSnippets),
+            "workflow_queue_trigger" | "workflow_queue" => Ok(Scenario::WorkflowQueueTrigger),
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => {
                 let mut expected: Vec<&str> = Self::ALL_NAMED.iter().map(Scenario::name).collect();
@@ -405,6 +410,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::ExhaustiveFsm => exhaustive_fsm::run(seed),
         Scenario::UpgradeMigration => upgrade_migration::run(seed),
         Scenario::PromptSnippets => prompt_snippets::run(seed),
+        Scenario::WorkflowQueueTrigger => workflow_queue_trigger::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }

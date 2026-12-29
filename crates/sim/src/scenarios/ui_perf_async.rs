@@ -1423,6 +1423,13 @@ fn assert_in_flight_kind_projected(
             !snap.prompt_snippets.iter().any(|s| s.id == entity_id),
             "[{phase}] snippet.delete not optimistically projected"
         ),
+        InFlightMutationKind::WorkflowQueueCancel => ensure!(
+            !snap
+                .queued_workflows
+                .iter()
+                .any(|q| q.thread_id == entity_id),
+            "[{phase}] workflow.queue.cancel not optimistically projected"
+        ),
     }
     Ok(())
 }

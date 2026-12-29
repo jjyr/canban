@@ -2740,6 +2740,8 @@ impl MultiHostClient {
                 | "snippet.create"
                 | "snippet.update"
                 | "snippet.delete"
+                | "workflow.trigger"
+                | "workflow.queue.cancel"
         ) {
             self.record_chat_mutation_in_read_cache(host_id, method, res);
             if method == "chat.thread.create"
@@ -2773,6 +2775,38 @@ impl MultiHostClient {
                 && let Some(id) = res["id"].as_str().filter(|s| !s.trim().is_empty())
             {
                 self.entity_ownership.forget_acknowledged(host_id, id);
+            }
+            if method == "workflow.trigger" && res["status"].as_str() == Some("started") {
+                if let Some(cid) = res["card"]["id"]
+                    .as_str()
+                    .or_else(|| res["card_id"].as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                {
+                    let (tracked_cid, qualified) =
+                        self.entity_ownership.claim_entity_id(host_id, &cid);
+                    if qualified {
+                        if res["card"].is_object() {
+                            res["card"]["id"] = json!(&tracked_cid);
+                        }
+                        res["card_id"] = json!(&tracked_cid);
+                        res["card_thread_id"] = json!(format!("thread:card:{tracked_cid}"));
+                        if res["run"].is_object() {
+                            res["run"]["card_id"] = json!(&tracked_cid);
+                        }
+                    }
+                }
+                if let Some(rid) = res["run"]["id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+                {
+                    let (tracked_rid, qualified) =
+                        self.entity_ownership.claim_entity_id(host_id, &rid);
+                    if qualified {
+                        res["run"]["id"] = json!(tracked_rid);
+                    }
+                }
             }
             self.qualify_remote_response(host_id, res);
             if matches!(

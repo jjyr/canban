@@ -292,6 +292,7 @@ pub struct ThreadMessagesState {
 pub(crate) enum ComposerPopover {
     Runtime,
     Snippets,
+    Workflow,
 }
 
 /// Per-pane UI popover and inline rename dialog state.

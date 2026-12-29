@@ -15,7 +15,8 @@ use canban_types::{
     ChannelBinding, ChatMessage, ChatThreadSummary, ConfigurationSession, EnvEntryMeta, Event,
     MAIN_BOT_ID, MAIN_THREAD_ID, ManagedWorktree, OrchestratorConfig, PairingRequest,
     PairingStatus, PendingAction, PendingActionStatus, Project, PromptSnippet, PromptSnippetScope,
-    ResourceRef, ReviewDraft, ScheduleState, Snapshot, TerminalContext, TerminalEntry, ThreadOwner,
+    QueuedWorkflowTrigger, ResourceRef, ReviewDraft, ScheduleState, Snapshot, TerminalContext,
+    TerminalEntry, ThreadOwner, WorkflowRun,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,6 +60,8 @@ pub fn immediate(method: &str) -> bool {
             | "schedule.run"
             | "workflow.decide"
             | "workflow.deliver"
+            | "workflow.trigger"
+            | "workflow.queue.cancel"
             | "github.issue.add"
             | "github.item.add"
             | "terminal.create"
@@ -168,6 +171,9 @@ pub struct CommittedWrites {
     deleted_bot_schedules: BTreeSet<String>,
     prompt_snippets: BTreeMap<String, (PromptSnippet, String)>,
     deleted_prompt_snippets: BTreeSet<String>,
+    queued_workflows: BTreeMap<String, (QueuedWorkflowTrigger, String)>,
+    cancelled_queued_workflows: BTreeSet<String>,
+    workflow_runs: BTreeMap<String, (WorkflowRun, String)>,
     pending_actions: BTreeMap<String, PendingAction>,
     channel_accounts: BTreeMap<String, (ChannelAccountSummary, String)>,
     deleted_channel_accounts: BTreeSet<String>,
@@ -868,6 +874,37 @@ impl CommittedWrites {
                     self.deleted_prompt_snippets.insert(id.to_owned());
                 }
             }
+            "workflow.trigger" => match reply["status"].as_str() {
+                Some("queued") => {
+                    if let Ok(qw) =
+                        serde_json::from_value::<QueuedWorkflowTrigger>(reply["queued"].clone())
+                    {
+                        self.cancelled_queued_workflows.remove(&qw.thread_id);
+                        self.queued_workflows
+                            .insert(qw.thread_id.clone(), (qw, host.to_owned()));
+                    }
+                }
+                Some("started") => {
+                    if let Some(tid) = reply["card_thread_id"].as_str() {
+                        self.queued_workflows.remove(tid);
+                        self.cancelled_queued_workflows.insert(tid.to_owned());
+                    }
+                    if let Ok(card) = serde_json::from_value::<Card>(reply["card"].clone()) {
+                        self.record_card(card);
+                    }
+                    if let Ok(run) = serde_json::from_value::<WorkflowRun>(reply["run"].clone()) {
+                        self.workflow_runs
+                            .insert(run.id.clone(), (run, host.to_owned()));
+                    }
+                }
+                _ => {}
+            },
+            "workflow.queue.cancel" => {
+                if let Some(tid) = reply["thread_id"].as_str() {
+                    self.queued_workflows.remove(tid);
+                    self.cancelled_queued_workflows.insert(tid.to_owned());
+                }
+            }
             "acp.runtimes.set_default" => {
                 if let Some(agent) = reply["default_acp_agent"]
                     .as_str()
@@ -1308,6 +1345,35 @@ impl CommittedWrites {
                 .client
                 .record_entity_host(snippet.id.clone(), host.clone());
         }
+        if !self.cancelled_queued_workflows.is_empty() {
+            snapshot
+                .queued_workflows
+                .retain(|q| !self.cancelled_queued_workflows.contains(&q.thread_id));
+        }
+        for (qw, host) in self.queued_workflows.values() {
+            if let Some(existing) = snapshot
+                .queued_workflows
+                .iter_mut()
+                .find(|q| q.thread_id == qw.thread_id)
+            {
+                if existing.created_at <= qw.created_at {
+                    *existing = qw.clone();
+                }
+            } else {
+                snapshot.queued_workflows.push(qw.clone());
+            }
+            snapshot
+                .client
+                .record_entity_host(qw.thread_id.clone(), host.clone());
+        }
+        for (run, host) in self.workflow_runs.values() {
+            if !snapshot.workflow_runs.iter().any(|r| r.id == run.id) {
+                snapshot.workflow_runs.push(run.clone());
+            }
+            snapshot
+                .client
+                .record_entity_host(run.id.clone(), host.clone());
+        }
         for action in self.pending_actions.values() {
             if let Some(existing) = snapshot
                 .pending_actions
@@ -1648,6 +1714,20 @@ impl CommittedWrites {
         });
         self.deleted_prompt_snippets
             .retain(|id| snapshot.prompt_snippets.iter().any(|s| &s.id == id));
+        self.queued_workflows.retain(|tid, (saved, _)| {
+            !snapshot
+                .queued_workflows
+                .iter()
+                .any(|q| &q.thread_id == tid && q.request_key == saved.request_key)
+        });
+        self.cancelled_queued_workflows.retain(|tid| {
+            snapshot
+                .queued_workflows
+                .iter()
+                .any(|q| &q.thread_id == tid)
+        });
+        self.workflow_runs
+            .retain(|id, _| !snapshot.workflow_runs.iter().any(|r| &r.id == id));
         self.pending_actions.retain(|id, _| {
             snapshot
                 .pending_actions
@@ -1828,6 +1908,7 @@ pub enum InFlightMutationKind {
         pinned: Option<bool>,
     },
     SnippetDelete,
+    WorkflowQueueCancel,
     ChannelBindingDelete,
     ChannelAccountDelete,
     PairingResolve {
@@ -2348,6 +2429,11 @@ impl InFlightMutations {
                 InFlightMutationKind::SnippetDelete => {
                     snapshot.prompt_snippets.retain(|s| s.id != entry.entity_id);
                 }
+                InFlightMutationKind::WorkflowQueueCancel => {
+                    snapshot
+                        .queued_workflows
+                        .retain(|q| q.thread_id != entry.entity_id);
+                }
                 InFlightMutationKind::ChannelBindingDelete => {
                     snapshot
                         .channel_bindings
@@ -2735,6 +2821,14 @@ pub const MUTATION_POLICIES: &[(&str, MutationPolicy)] = &[
         "snippet.create",
         MutationPolicy::ExplicitAsync {
             reason: "Server validates bounds and allocates authoritative snippet ID",
+        },
+    ),
+    // Queueable manual workflow trigger mutations
+    ("workflow.queue.cancel", MutationPolicy::Optimistic),
+    (
+        "workflow.trigger",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server atomically checks active turn, promotes Conversation->Card if needed, and starts or queues workflow",
         },
     ),
     // Channel & pairing mutations

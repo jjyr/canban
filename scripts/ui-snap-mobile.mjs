@@ -432,7 +432,9 @@ async function main() {
           );
         } else if (pageName === "mobile-chat") {
           await page.waitForFunction(
-            () => document.body.innerText.includes("Snippets"),
+            () =>
+              document.body.innerText.includes("Delivery Pipeline") ||
+              document.body.innerText.includes("Run DST + Lint"),
             { timeout: 20000 }
           );
         } else {
