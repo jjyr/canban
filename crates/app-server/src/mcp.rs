@@ -101,666 +101,927 @@ fn normalize_task_id_params(mut params: Value, map_task_number: bool) -> Value {
     params
 }
 
+macro_rules! define_mcp_tools {
+    ($( $variant:ident => $name:literal ),+ $(,)?) => {
+        /// Closed enumeration of all built-in MCP tools exposed by `AppServer`.
+        ///
+        /// Serving as the single source of truth for [`build_toolset_registry`], declarative
+        /// [`McpScopePolicy`] enforcement, and exhaustive handler dispatch, this eliminates
+        /// split-brain drift between tool registration, security checks, and execution.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum McpToolId {
+            $( $variant, )+
+        }
+
+        impl McpToolId {
+            const ALL: &'static [Self] = &[ $( Self::$variant, )+ ];
+
+            const fn name(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $name, )+
+                }
+            }
+
+            fn from_name(name: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|id| id.name() == name)
+            }
+        }
+    };
+}
+
+define_mcp_tools! {
+    // core
+    PostMessage => "canban_post_message",
+    AskUser => "canban_ask_user",
+    ListNeedsYou => "canban_list_needs_you",
+    // schedule
+    RetrySchedule => "canban_retry_schedule",
+    BotScheduleList => "canban_bot_schedule_list",
+    BotScheduleCreate => "canban_bot_schedule_create",
+    BotScheduleUpdate => "canban_bot_schedule_update",
+    BotScheduleDelete => "canban_bot_schedule_delete",
+    // workflow
+    AutopilotStatus => "canban_autopilot_status",
+    AutopilotCheckpoint => "canban_autopilot_checkpoint",
+    AutopilotControl => "canban_autopilot_control",
+    TriggerWorkflow => "canban_trigger_workflow",
+    ApproveGate => "canban_approve_gate",
+    ReworkGate => "canban_rework_gate",
+    WorkflowCheck => "canban_workflow_check",
+    WorkflowApply => "canban_workflow_apply",
+    ReportOutcome => "canban_report_outcome",
+    // kanban
+    ListProjects => "canban_list_projects",
+    ListTasks => "canban_list_tasks",
+    GetTask => "canban_get_task",
+    CreateTask => "canban_create_task",
+    UpdateTask => "canban_update_task",
+    ResolveTask => "canban_resolve_task",
+    ReopenTask => "canban_reopen_task",
+    ArchiveTask => "canban_archive_task",
+    BatchReport => "canban_batch_report",
+    // git
+    GetDiff => "canban_get_diff",
+    WorktreeList => "canban_worktree_list",
+    WorktreeCreate => "canban_worktree_create",
+    WorktreeStatus => "canban_worktree_status",
+    WorktreeRemove => "canban_worktree_remove",
+    PrCreate => "canban_pr_create",
+    // permission
+    ResolvePermission => "canban_resolve_permission",
+    // cross_host
+    ListHosts => "canban_list_hosts",
+    RemoteCall => "canban_remote_call",
+    // review_readonly
+    ReviewGetTask => "canban_review_get_task",
+    ReviewGetDiff => "canban_review_get_diff",
+    SubmitReviewFindings => "canban_submit_review_findings",
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BotScheduleOp {
+    List,
+    Create,
+    Update,
+    Delete,
+}
+
+impl BotScheduleOp {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::List => "list",
+            Self::Create => "create",
+            Self::Update => "update",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectScopedTool {
+    WorktreeList,
+    WorktreeCreate,
+    WorktreeStatus,
+    WorktreeRemove,
+    PrCreate,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewCardTool {
+    GetTask,
+    GetDiff,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StandardTool {
+    PostMessage,
+    AskUser,
+    ListNeedsYou,
+    RetrySchedule,
+    AutopilotStatus,
+    AutopilotCheckpoint,
+    AutopilotControl,
+    TriggerWorkflow,
+    ApproveGate,
+    ReworkGate,
+    WorkflowCheck,
+    WorkflowApply,
+    ReportOutcome,
+    ListProjects,
+    ListTasks,
+    GetTask,
+    CreateTask,
+    UpdateTask,
+    ResolveTask,
+    ReopenTask,
+    ArchiveTask,
+    BatchReport,
+    GetDiff,
+    ResolvePermission,
+    ListHosts,
+    RemoteCall,
+}
+
+/// Declarative security and scope policy enforced structurally by
+/// [`AppMcpExecutor::prepare_invocation`] before any tool handler executes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McpScopePolicy {
+    /// Standard token + permission policy enforcement with resolved caller thread.
+    Standard(StandardTool),
+    /// Requires an explicit or claims-scoped [`Project`] and enforces bot project scope.
+    ProjectRequired(ProjectScopedTool),
+    /// Resolves [`Project`] from explicit `project_id`, `claims.scope_id`, `worktree_id`,
+    /// or `path`, enforcing bot project scope before handler dispatch.
+    ProjectOrWorktreeInferred(ProjectScopedTool),
+    /// Enforces Bot schedule actor and ownership isolation before handler dispatch.
+    BotScheduleActor(BotScheduleOp),
+    /// Requires a review card scope (`claims.resource_ref` or explicit `task_id`/`card_id`).
+    ReviewCard(ReviewCardTool),
+    /// Requires both a review run scope (`claims.scope_id`) and a card resource scope.
+    ReviewRun,
+}
+
+/// Statically typed, gateway-verified MCP invocation carrying the exact scope proof
+/// required by its target handler (eliminating runtime scope unwrapping).
+enum PreparedMcpCall {
+    Standard(StandardTool),
+    Project {
+        tool: ProjectScopedTool,
+        project: Box<Project>,
+    },
+    BotSchedule(BotScheduleOp),
+    ReviewCard {
+        tool: ReviewCardTool,
+        card_id: String,
+    },
+    ReviewRun {
+        run_id: String,
+        card_id: String,
+    },
+}
+
+impl McpToolId {
+    /// Normalizes legacy pre-upgrade tool names persisted in in-flight `PendingAction`s.
+    fn normalize_legacy_name(tool_name: &str) -> &str {
+        match tool_name {
+            "canban_dispatch_card" => "canban_create_task",
+            "canban_update_card" => "canban_update_task",
+            "canban_resolve_card" => "canban_resolve_task",
+            "canban_reopen_card" => "canban_reopen_task",
+            "canban_archive_card" => "canban_archive_task",
+            "canban_get_card" => "canban_get_task",
+            "canban_list_cards" => "canban_list_tasks",
+            other => other,
+        }
+    }
+
+    fn scope_policy(self) -> McpScopePolicy {
+        match self {
+            Self::WorktreeList => McpScopePolicy::ProjectRequired(ProjectScopedTool::WorktreeList),
+            Self::WorktreeCreate => {
+                McpScopePolicy::ProjectRequired(ProjectScopedTool::WorktreeCreate)
+            }
+            Self::WorktreeStatus => {
+                McpScopePolicy::ProjectOrWorktreeInferred(ProjectScopedTool::WorktreeStatus)
+            }
+            Self::WorktreeRemove => {
+                McpScopePolicy::ProjectOrWorktreeInferred(ProjectScopedTool::WorktreeRemove)
+            }
+            Self::PrCreate => {
+                McpScopePolicy::ProjectOrWorktreeInferred(ProjectScopedTool::PrCreate)
+            }
+            Self::BotScheduleList => McpScopePolicy::BotScheduleActor(BotScheduleOp::List),
+            Self::BotScheduleCreate => McpScopePolicy::BotScheduleActor(BotScheduleOp::Create),
+            Self::BotScheduleUpdate => McpScopePolicy::BotScheduleActor(BotScheduleOp::Update),
+            Self::BotScheduleDelete => McpScopePolicy::BotScheduleActor(BotScheduleOp::Delete),
+            Self::ReviewGetTask => McpScopePolicy::ReviewCard(ReviewCardTool::GetTask),
+            Self::ReviewGetDiff => McpScopePolicy::ReviewCard(ReviewCardTool::GetDiff),
+            Self::SubmitReviewFindings => McpScopePolicy::ReviewRun,
+            Self::PostMessage => McpScopePolicy::Standard(StandardTool::PostMessage),
+            Self::AskUser => McpScopePolicy::Standard(StandardTool::AskUser),
+            Self::ListNeedsYou => McpScopePolicy::Standard(StandardTool::ListNeedsYou),
+            Self::RetrySchedule => McpScopePolicy::Standard(StandardTool::RetrySchedule),
+            Self::AutopilotStatus => McpScopePolicy::Standard(StandardTool::AutopilotStatus),
+            Self::AutopilotCheckpoint => {
+                McpScopePolicy::Standard(StandardTool::AutopilotCheckpoint)
+            }
+            Self::AutopilotControl => McpScopePolicy::Standard(StandardTool::AutopilotControl),
+            Self::TriggerWorkflow => McpScopePolicy::Standard(StandardTool::TriggerWorkflow),
+            Self::ApproveGate => McpScopePolicy::Standard(StandardTool::ApproveGate),
+            Self::ReworkGate => McpScopePolicy::Standard(StandardTool::ReworkGate),
+            Self::WorkflowCheck => McpScopePolicy::Standard(StandardTool::WorkflowCheck),
+            Self::WorkflowApply => McpScopePolicy::Standard(StandardTool::WorkflowApply),
+            Self::ReportOutcome => McpScopePolicy::Standard(StandardTool::ReportOutcome),
+            Self::ListProjects => McpScopePolicy::Standard(StandardTool::ListProjects),
+            Self::ListTasks => McpScopePolicy::Standard(StandardTool::ListTasks),
+            Self::GetTask => McpScopePolicy::Standard(StandardTool::GetTask),
+            Self::CreateTask => McpScopePolicy::Standard(StandardTool::CreateTask),
+            Self::UpdateTask => McpScopePolicy::Standard(StandardTool::UpdateTask),
+            Self::ResolveTask => McpScopePolicy::Standard(StandardTool::ResolveTask),
+            Self::ReopenTask => McpScopePolicy::Standard(StandardTool::ReopenTask),
+            Self::ArchiveTask => McpScopePolicy::Standard(StandardTool::ArchiveTask),
+            Self::BatchReport => McpScopePolicy::Standard(StandardTool::BatchReport),
+            Self::GetDiff => McpScopePolicy::Standard(StandardTool::GetDiff),
+            Self::ResolvePermission => McpScopePolicy::Standard(StandardTool::ResolvePermission),
+            Self::ListHosts => McpScopePolicy::Standard(StandardTool::ListHosts),
+            Self::RemoteCall => McpScopePolicy::Standard(StandardTool::RemoteCall),
+        }
+    }
+
+    fn spec(self) -> McpToolSpec {
+        let non_readonly_safe = || {
+            Some(ToolAnnotations {
+                read_only_hint: Some(false),
+                destructive_hint: Some(false),
+            })
+        };
+        match self {
+            // --- core ---
+            Self::PostMessage => McpToolSpec {
+                name: self.name().into(),
+                toolset: "core".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Post a structured message to a ChatThread.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "thread_id": { "type": "string" },
+                        "text": { "type": "string" },
+                        "embed": { "type": "object" }
+                    },
+                    "required": ["thread_id", "text"]
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::AskUser => McpToolSpec {
+                name: self.name().into(),
+                toolset: "core".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "Ask the user an actionable question and create a PendingAction."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "thread_id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "body": { "type": "string" },
+                        "options": { "type": "array" },
+                        "timeout_seconds": { "type": "integer" }
+                    },
+                    "required": ["title"]
+                }),
+                high_risk_write: false,
+                annotations: non_readonly_safe(),
+            },
+            Self::ListNeedsYou => McpToolSpec {
+                name: self.name().into(),
+                toolset: "core".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "List open PendingActions awaiting user decision.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "scope_id": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            // --- schedule ---
+            Self::RetrySchedule => McpToolSpec {
+                name: self.name().into(),
+                toolset: "schedule".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Trigger or retry a scheduled workflow run.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" },
+                        "schedule_id": { "type": "string" }
+                    },
+                    "required": ["schedule_id"]
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::BotScheduleList => McpToolSpec {
+                name: self.name().into(),
+                toolset: "schedule".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "List recurring Bot schedules (optionally filtered by bot_id).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "bot_id": { "type": "string" }
+                    }
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::BotScheduleCreate => McpToolSpec {
+                name: self.name().into(),
+                toolset: "schedule".into(),
+                domain: McpCapabilityDomain::Config,
+                description: "Create a recurring cron schedule owned by a Bot.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "bot_id": { "type": "string" },
+                        "name": { "type": "string" },
+                        "cron": { "type": "string" },
+                        "timezone": { "type": "string" },
+                        "prompt": { "type": "string" },
+                        "enabled": { "type": "boolean" }
+                    },
+                    "required": ["name", "cron", "prompt"]
+                }),
+                high_risk_write: true,
+                annotations: None,
+            },
+            Self::BotScheduleUpdate => McpToolSpec {
+                name: self.name().into(),
+                toolset: "schedule".into(),
+                domain: McpCapabilityDomain::Config,
+                description: "Update an existing recurring Bot schedule.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" },
+                        "name": { "type": "string" },
+                        "cron": { "type": "string" },
+                        "timezone": { "type": ["string", "null"] },
+                        "prompt": { "type": "string" },
+                        "enabled": { "type": "boolean" }
+                    },
+                    "required": ["id"]
+                }),
+                high_risk_write: true,
+                annotations: None,
+            },
+            Self::BotScheduleDelete => McpToolSpec {
+                name: self.name().into(),
+                toolset: "schedule".into(),
+                domain: McpCapabilityDomain::Config,
+                description: "Delete a recurring Bot schedule by id.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "id": { "type": "string" }
+                    },
+                    "required": ["id"]
+                }),
+                high_risk_write: true,
+                annotations: None,
+            },
+            // --- workflow ---
+            Self::AutopilotStatus => McpToolSpec {
+                name: self.name().into(),
+                toolset: "workflow".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "Inspect Bot Autopilot status for a project or across all projects."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" }
+                    }
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::AutopilotCheckpoint => McpToolSpec {
+                name: self.name().into(),
+                toolset: "workflow".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Report an Autopilot cycle checkpoint ('wait' while tasks are running, or 'pause' when complete/blocked).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" },
+                        "action": { "type": "string", "enum": ["wait", "pause"] },
+                        "reason": { "type": "string", "enum": ["goal_complete", "waiting_for_human", "queue_empty", "agent_requested"] },
+                        "summary": { "type": "string" }
+                    },
+                    "required": ["project_id", "action"]
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::AutopilotControl => McpToolSpec {
+                name: self.name().into(),
+                toolset: "workflow".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Start, pause, drain, resume, or stop Bot Autopilot for a project."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" },
+                        "action": { "type": "string", "enum": ["start", "pause", "drain", "resume", "stop"] },
+                        "goal": { "type": "string" },
+                        "bot_id": { "type": "string" },
+                        "card_cap": { "type": "integer", "minimum": 0 },
+                        "summary": { "type": "string" }
+                    },
+                    "required": ["project_id", "action"]
+                }),
+                high_risk_write: true,
+                annotations: None,
+            },
+            Self::TriggerWorkflow => McpToolSpec {
+                name: self.name().into(),
+                toolset: "workflow".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Trigger a manual workflow rule on a task or conversation thread."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "workflow_id": { "type": "string", "description": "Workflow ID to trigger." },
+                        "entry": { "type": "string", "description": "Manual rule entry name in the workflow. Optional when the workflow has a single enabled manual rule." },
+                        "task_id": { "type": "string", "description": "Task (card) ID to run the workflow on; mapped to thread:card:<task_id> when thread_id is omitted." },
+                        "thread_id": { "type": "string", "description": "Target thread ID (e.g. thread:card:<task_id> or a project-bound conversation thread)." },
+                        "project_id": { "type": "string" }
+                    },
+                    "required": ["workflow_id"]
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::ApproveGate => McpToolSpec {
+                name: self.name().into(),
+                toolset: "workflow".into(),
+                domain: McpCapabilityDomain::Decision,
+                description: "Approve a pending review or workflow gate on a task.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "feedback": { "type": "string" }
+                    },
+                    "required": ["task_id"]
+                }),
+                high_risk_write: true,
+                annotations: None,
+            },
+            Self::ReworkGate => McpToolSpec {
+                name: self.name().into(),
+                toolset: "workflow".into(),
+                domain: McpCapabilityDomain::Decision,
+                description: "Request rework on a task review gate with feedback.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "feedback": { "type": "string" }
+                    },
+                    "required": ["task_id"]
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::WorkflowCheck => McpToolSpec {
+                name: self.name().into(),
+                toolset: "workflow".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "Validate a Workflow YAML document without applying it.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" },
+                        "filename": { "type": "string" },
+                        "source": { "type": "string" }
+                    },
+                    "required": ["source"]
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::WorkflowApply => McpToolSpec {
+                name: self.name().into(),
+                toolset: "workflow".into(),
+                domain: McpCapabilityDomain::Config,
+                description: "Apply a validated Workflow YAML revision.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" },
+                        "filename": { "type": "string" },
+                        "source": { "type": "string" }
+                    },
+                    "required": ["source"]
+                }),
+                high_risk_write: true,
+                annotations: None,
+            },
+            Self::ReportOutcome => McpToolSpec {
+                name: self.name().into(),
+                toolset: "workflow".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "Report an agent execution outcome for a task or workflow step."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string", "description": "Task (card) ID or sequence number. Optional when called from a task-scoped session." },
+                        "outcome": { "type": "string", "enum": ["working", "completed", "backlog", "blocked", "failed"] },
+                        "summary": { "type": "string" }
+                    },
+                    "required": ["outcome"]
+                }),
+                high_risk_write: true,
+                annotations: non_readonly_safe(),
+            },
+            // --- kanban ---
+            Self::ListProjects => McpToolSpec {
+                name: self.name().into(),
+                toolset: "kanban".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "List all active Canban projects.".into(),
+                input_schema: json!({ "type": "object", "properties": {} }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::ListTasks => McpToolSpec {
+                name: self.name().into(),
+                toolset: "kanban".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "List tasks in a project or stage.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" },
+                        "stage": { "type": "string" },
+                        "limit": { "type": "integer" }
+                    }
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::GetTask => McpToolSpec {
+                name: self.name().into(),
+                toolset: "kanban".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "Get full details for a single task.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "project_id": { "type": "string" },
+                        "task": { "type": "integer" }
+                    }
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::CreateTask => McpToolSpec {
+                name: self.name().into(),
+                toolset: "kanban".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Create and optionally start a task on the board. Omit project_id for a general (repo-less) task.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "body": { "type": "string" },
+                        "stage": { "type": "string" }
+                    },
+                    "required": ["title"]
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::UpdateTask => McpToolSpec {
+                name: self.name().into(),
+                toolset: "kanban".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Update a task's title, body, or stage.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "title": { "type": "string" },
+                        "body": { "type": "string" },
+                        "stage": { "type": "string" }
+                    },
+                    "required": ["task_id"]
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::ResolveTask => McpToolSpec {
+                name: self.name().into(),
+                toolset: "kanban".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Mark an active task as resolved, stopping active workflows and clearing attention.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "reason": { "type": "string" },
+                        "message": { "type": "string" },
+                        "revision": { "type": "integer" }
+                    },
+                    "required": ["task_id"]
+                }),
+                high_risk_write: true,
+                annotations: None,
+            },
+            Self::ReopenTask => McpToolSpec {
+                name: self.name().into(),
+                toolset: "kanban".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Reopen a previously resolved task on the board.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "revision": { "type": "integer" }
+                    },
+                    "required": ["task_id"]
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::ArchiveTask => McpToolSpec {
+                name: self.name().into(),
+                toolset: "kanban".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Archive a task, stopping active workflows/agents and removing it from the active board.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" },
+                        "revision": { "type": "integer" }
+                    },
+                    "required": ["task_id"]
+                }),
+                high_risk_write: true,
+                annotations: None,
+            },
+            Self::BatchReport => McpToolSpec {
+                name: self.name().into(),
+                toolset: "kanban".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "Report merge-batch outcome for a task merge queue run.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "batch_id": { "type": "string" },
+                        "outcome": { "type": "string", "enum": ["working", "completed", "blocked", "failed"] },
+                        "summary": { "type": "string" }
+                    },
+                    "required": ["outcome"]
+                }),
+                high_risk_write: true,
+                annotations: non_readonly_safe(),
+            },
+            // --- git ---
+            Self::GetDiff => McpToolSpec {
+                name: self.name().into(),
+                toolset: "git".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "Inspect the Git diff summary for a task worktree.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" }
+                    },
+                    "required": ["task_id"]
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::WorktreeList => McpToolSpec {
+                name: self.name().into(),
+                toolset: "git".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "List managed and Git worktrees and branches for a Project.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" }
+                    }
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::WorktreeCreate => McpToolSpec {
+                name: self.name().into(),
+                toolset: "git".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Create a standalone managed Git worktree and branch for a Project."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" },
+                        "branch": { "type": "string" },
+                        "base_branch": { "type": "string" },
+                        "sync_base": { "type": "boolean" }
+                    },
+                    "required": ["branch"]
+                }),
+                high_risk_write: true,
+                annotations: None,
+            },
+            Self::WorktreeStatus => McpToolSpec {
+                name: self.name().into(),
+                toolset: "git".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "Inspect live Git status, diff shortstat, and open PR info for a Project worktree or branch.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" },
+                        "worktree_id": { "type": "string" },
+                        "path": { "type": "string" },
+                        "branch": { "type": "string" }
+                    }
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::WorktreeRemove => McpToolSpec {
+                name: self.name().into(),
+                toolset: "git".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Safely remove a managed Git worktree (never the main repository directory).".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" },
+                        "worktree_id": { "type": "string" },
+                        "path": { "type": "string" },
+                        "branch": { "type": "string" },
+                        "force": { "type": "boolean" }
+                    }
+                }),
+                high_risk_write: true,
+                annotations: None,
+            },
+            Self::PrCreate => McpToolSpec {
+                name: self.name().into(),
+                toolset: "git".into(),
+                domain: McpCapabilityDomain::Dispatch,
+                description: "Push a Project worktree branch and create a GitHub Pull Request."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "project_id": { "type": "string" },
+                        "worktree_id": { "type": "string" },
+                        "path": { "type": "string" },
+                        "branch": { "type": "string" },
+                        "base_branch": { "type": "string" },
+                        "title": { "type": "string" },
+                        "body": { "type": "string" }
+                    },
+                    "required": ["title"]
+                }),
+                high_risk_write: true,
+                annotations: None,
+            },
+            // --- permission ---
+            Self::ResolvePermission => McpToolSpec {
+                name: self.name().into(),
+                toolset: "permission".into(),
+                domain: McpCapabilityDomain::Decision,
+                description: "Resolve a pending permission or approval action.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "action_id": { "type": "string" },
+                        "decision": { "type": "string" },
+                        "option_id": { "type": "string" },
+                        "request_key": { "type": "string" }
+                    },
+                    "required": ["action_id"]
+                }),
+                high_risk_write: true,
+                annotations: None,
+            },
+            // --- cross_host ---
+            Self::ListHosts => McpToolSpec {
+                name: self.name().into(),
+                toolset: "cross_host".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "List configured peer hosts and primary host designation.".into(),
+                input_schema: json!({ "type": "object", "properties": {} }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::RemoteCall => McpToolSpec {
+                name: self.name().into(),
+                toolset: "cross_host".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "Forward a scoped query or action to a paired remote Canban host."
+                    .into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "host_id": { "type": "string" },
+                        "method": { "type": "string" },
+                        "params": { "type": "object" },
+                        "request_key": { "type": "string" }
+                    },
+                    "required": ["host_id", "method"]
+                }),
+                high_risk_write: false,
+                annotations: non_readonly_safe(),
+            },
+            // --- review_readonly (scoped read-only review runner for #214 & #213) ---
+            Self::ReviewGetTask => McpToolSpec {
+                name: self.name().into(),
+                toolset: "review_readonly".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "Read task title, description, stage, and branch metadata for the reviewed task.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" }
+                    }
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::ReviewGetDiff => McpToolSpec {
+                name: self.name().into(),
+                toolset: "review_readonly".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "Read the git diff for the reviewed task worktree.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "task_id": { "type": "string" }
+                    }
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+            Self::SubmitReviewFindings => McpToolSpec {
+                name: self.name().into(),
+                toolset: "review_readonly".into(),
+                domain: McpCapabilityDomain::Read,
+                description: "Stage structured line-anchored review findings (verdict, summary, findings) for this read-only review run.".into(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "verdict": { "type": "string", "enum": ["approve", "request_changes", "comment"] },
+                        "summary": { "type": "string" },
+                        "findings": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "path": { "type": "string" },
+                                    "start_line": { "type": "integer", "minimum": 0 },
+                                    "end_line": { "type": "integer", "minimum": 1 },
+                                    "side": { "type": "string", "enum": ["RIGHT", "LEFT"] },
+                                    "severity": { "type": "string", "enum": ["blocker", "nit"] },
+                                    "body": { "type": "string" },
+                                    "snippet": { "type": "string" }
+                                },
+                                "required": ["path", "start_line", "severity", "body"]
+                            }
+                        }
+                    },
+                    "required": ["verdict", "findings"]
+                }),
+                high_risk_write: false,
+                annotations: None,
+            },
+        }
+    }
+}
+
 /// Registers all built-in pluggable MCP toolsets for `AppServer`.
 pub fn build_toolset_registry() -> ToolsetRegistry {
     let mut reg = ToolsetRegistry::new();
-    let non_readonly_safe_annotations = Some(ToolAnnotations {
-        read_only_hint: Some(false),
-        destructive_hint: Some(false),
-    });
-    let specs = vec![
-        // --- core ---
-        McpToolSpec {
-            name: "canban_post_message".into(),
-            toolset: "core".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Post a structured message to a ChatThread.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "thread_id": { "type": "string" },
-                    "text": { "type": "string" },
-                    "embed": { "type": "object" }
-                },
-                "required": ["thread_id", "text"]
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_ask_user".into(),
-            toolset: "core".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Ask the user an actionable question and create a PendingAction.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "thread_id": { "type": "string" },
-                    "title": { "type": "string" },
-                    "body": { "type": "string" },
-                    "options": { "type": "array" },
-                    "timeout_seconds": { "type": "integer" }
-                },
-                "required": ["title"]
-            }),
-            high_risk_write: false,
-            annotations: non_readonly_safe_annotations.clone(),
-        },
-        McpToolSpec {
-            name: "canban_list_needs_you".into(),
-            toolset: "core".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "List open PendingActions awaiting user decision.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "scope_id": { "type": "string" },
-                    "limit": { "type": "integer" }
-                }
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        // --- schedule ---
-        McpToolSpec {
-            name: "canban_retry_schedule".into(),
-            toolset: "schedule".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Trigger or retry a scheduled workflow run.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "schedule_id": { "type": "string" }
-                },
-                "required": ["schedule_id"]
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_bot_schedule_list".into(),
-            toolset: "schedule".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "List recurring Bot schedules (optionally filtered by bot_id).".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "bot_id": { "type": "string" }
-                }
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_bot_schedule_create".into(),
-            toolset: "schedule".into(),
-            domain: McpCapabilityDomain::Config,
-            description: "Create a recurring cron schedule owned by a Bot.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "bot_id": { "type": "string" },
-                    "name": { "type": "string" },
-                    "cron": { "type": "string" },
-                    "timezone": { "type": "string" },
-                    "prompt": { "type": "string" },
-                    "enabled": { "type": "boolean" }
-                },
-                "required": ["name", "cron", "prompt"]
-            }),
-            high_risk_write: true,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_bot_schedule_update".into(),
-            toolset: "schedule".into(),
-            domain: McpCapabilityDomain::Config,
-            description: "Update an existing recurring Bot schedule.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string" },
-                    "name": { "type": "string" },
-                    "cron": { "type": "string" },
-                    "timezone": { "type": ["string", "null"] },
-                    "prompt": { "type": "string" },
-                    "enabled": { "type": "boolean" }
-                },
-                "required": ["id"]
-            }),
-            high_risk_write: true,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_bot_schedule_delete".into(),
-            toolset: "schedule".into(),
-            domain: McpCapabilityDomain::Config,
-            description: "Delete a recurring Bot schedule by id.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "id": { "type": "string" }
-                },
-                "required": ["id"]
-            }),
-            high_risk_write: true,
-            annotations: None,
-        },
-        // --- workflow ---
-        McpToolSpec {
-            name: "canban_autopilot_status".into(),
-            toolset: "workflow".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Inspect Bot Autopilot status for a project or across all projects.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" }
-                }
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_autopilot_checkpoint".into(),
-            toolset: "workflow".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Report an Autopilot cycle checkpoint ('wait' while tasks are running, or 'pause' when complete/blocked).".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["wait", "pause"] },
-                    "reason": { "type": "string", "enum": ["goal_complete", "waiting_for_human", "queue_empty", "agent_requested"] },
-                    "summary": { "type": "string" }
-                },
-                "required": ["project_id", "action"]
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_autopilot_control".into(),
-            toolset: "workflow".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Start, pause, drain, resume, or stop Bot Autopilot for a project.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["start", "pause", "drain", "resume", "stop"] },
-                    "goal": { "type": "string" },
-                    "bot_id": { "type": "string" },
-                    "card_cap": { "type": "integer", "minimum": 0 },
-                    "summary": { "type": "string" }
-                },
-                "required": ["project_id", "action"]
-            }),
-            high_risk_write: true,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_trigger_workflow".into(),
-            toolset: "workflow".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Trigger a manual workflow rule on a task or conversation thread.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "workflow_id": { "type": "string", "description": "Workflow ID to trigger." },
-                    "entry": { "type": "string", "description": "Manual rule entry name in the workflow. Optional when the workflow has a single enabled manual rule." },
-                    "task_id": { "type": "string", "description": "Task (card) ID to run the workflow on; mapped to thread:card:<task_id> when thread_id is omitted." },
-                    "thread_id": { "type": "string", "description": "Target thread ID (e.g. thread:card:<task_id> or a project-bound conversation thread)." },
-                    "project_id": { "type": "string" }
-                },
-                "required": ["workflow_id"]
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_approve_gate".into(),
-            toolset: "workflow".into(),
-            domain: McpCapabilityDomain::Decision,
-            description: "Approve a pending review or workflow gate on a task.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" },
-                    "feedback": { "type": "string" }
-                },
-                "required": ["task_id"]
-            }),
-            high_risk_write: true,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_rework_gate".into(),
-            toolset: "workflow".into(),
-            domain: McpCapabilityDomain::Decision,
-            description: "Request rework on a task review gate with feedback.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" },
-                    "feedback": { "type": "string" }
-                },
-                "required": ["task_id"]
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_workflow_check".into(),
-            toolset: "workflow".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Validate a Workflow YAML document without applying it.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "filename": { "type": "string" },
-                    "source": { "type": "string" }
-                },
-                "required": ["source"]
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_workflow_apply".into(),
-            toolset: "workflow".into(),
-            domain: McpCapabilityDomain::Config,
-            description: "Apply a validated Workflow YAML revision.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "filename": { "type": "string" },
-                    "source": { "type": "string" }
-                },
-                "required": ["source"]
-            }),
-            high_risk_write: true,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_report_outcome".into(),
-            toolset: "workflow".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Report an agent execution outcome for a task or workflow step.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string", "description": "Task (card) ID or sequence number. Optional when called from a task-scoped session." },
-                    "outcome": { "type": "string", "enum": ["working", "completed", "backlog", "blocked", "failed"] },
-                    "summary": { "type": "string" }
-                },
-                "required": ["outcome"]
-            }),
-            high_risk_write: true,
-            annotations: non_readonly_safe_annotations.clone(),
-        },
-        // --- kanban ---
-        McpToolSpec {
-            name: "canban_list_projects".into(),
-            toolset: "kanban".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "List all active Canban projects.".into(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_list_tasks".into(),
-            toolset: "kanban".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "List tasks in a project or stage.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "stage": { "type": "string" },
-                    "limit": { "type": "integer" }
-                }
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_get_task".into(),
-            toolset: "kanban".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Get full details for a single task.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" },
-                    "project_id": { "type": "string" },
-                    "task": { "type": "integer" }
-                }
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_create_task".into(),
-            toolset: "kanban".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Create and optionally start a task on the board. Omit project_id for a general (repo-less) task.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "title": { "type": "string" },
-                    "body": { "type": "string" },
-                    "stage": { "type": "string" }
-                },
-                "required": ["title"]
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_update_task".into(),
-            toolset: "kanban".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Update a task's title, body, or stage.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" },
-                    "title": { "type": "string" },
-                    "body": { "type": "string" },
-                    "stage": { "type": "string" }
-                },
-                "required": ["task_id"]
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_resolve_task".into(),
-            toolset: "kanban".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Mark an active task as resolved, stopping active workflows and clearing attention.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" },
-                    "reason": { "type": "string" },
-                    "message": { "type": "string" },
-                    "revision": { "type": "integer" }
-                },
-                "required": ["task_id"]
-            }),
-            high_risk_write: true,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_reopen_task".into(),
-            toolset: "kanban".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Reopen a previously resolved task on the board.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" },
-                    "revision": { "type": "integer" }
-                },
-                "required": ["task_id"]
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_archive_task".into(),
-            toolset: "kanban".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Archive a task, stopping active workflows/agents and removing it from the active board.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" },
-                    "revision": { "type": "integer" }
-                },
-                "required": ["task_id"]
-            }),
-            high_risk_write: true,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_batch_report".into(),
-            toolset: "kanban".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Report merge-batch outcome for a task merge queue run.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "batch_id": { "type": "string" },
-                    "outcome": { "type": "string", "enum": ["working", "completed", "blocked", "failed"] },
-                    "summary": { "type": "string" }
-                },
-                "required": ["outcome"]
-            }),
-            high_risk_write: true,
-            annotations: non_readonly_safe_annotations.clone(),
-        },
-        // --- git ---
-        McpToolSpec {
-            name: "canban_get_diff".into(),
-            toolset: "git".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Inspect the Git diff summary for a task worktree.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" }
-                },
-                "required": ["task_id"]
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_worktree_list".into(),
-            toolset: "git".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "List managed and Git worktrees and branches for a Project.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" }
-                }
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_worktree_create".into(),
-            toolset: "git".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Create a standalone managed Git worktree and branch for a Project.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "branch": { "type": "string" },
-                    "base_branch": { "type": "string" },
-                    "sync_base": { "type": "boolean" }
-                },
-                "required": ["branch"]
-            }),
-            high_risk_write: true,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_worktree_status".into(),
-            toolset: "git".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Inspect live Git status, diff shortstat, and open PR info for a Project worktree or branch.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "worktree_id": { "type": "string" },
-                    "path": { "type": "string" },
-                    "branch": { "type": "string" }
-                }
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_worktree_remove".into(),
-            toolset: "git".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Safely remove a managed Git worktree (never the main repository directory).".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "worktree_id": { "type": "string" },
-                    "path": { "type": "string" },
-                    "branch": { "type": "string" },
-                    "force": { "type": "boolean" }
-                }
-            }),
-            high_risk_write: true,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_pr_create".into(),
-            toolset: "git".into(),
-            domain: McpCapabilityDomain::Dispatch,
-            description: "Push a Project worktree branch and create a GitHub Pull Request.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "project_id": { "type": "string" },
-                    "worktree_id": { "type": "string" },
-                    "path": { "type": "string" },
-                    "branch": { "type": "string" },
-                    "base_branch": { "type": "string" },
-                    "title": { "type": "string" },
-                    "body": { "type": "string" }
-                },
-                "required": ["title"]
-            }),
-            high_risk_write: true,
-            annotations: None,
-        },
-        // --- permission ---
-        McpToolSpec {
-            name: "canban_resolve_permission".into(),
-            toolset: "permission".into(),
-            domain: McpCapabilityDomain::Decision,
-            description: "Resolve a pending permission or approval action.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "action_id": { "type": "string" },
-                    "decision": { "type": "string" },
-                    "option_id": { "type": "string" },
-                    "request_key": { "type": "string" }
-                },
-                "required": ["action_id"]
-            }),
-            high_risk_write: true,
-            annotations: None,
-        },
-        // --- cross_host ---
-        McpToolSpec {
-            name: "canban_list_hosts".into(),
-            toolset: "cross_host".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "List configured peer hosts and primary host designation.".into(),
-            input_schema: json!({ "type": "object", "properties": {} }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_remote_call".into(),
-            toolset: "cross_host".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Forward a scoped query or action to a paired remote Canban host.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "host_id": { "type": "string" },
-                    "method": { "type": "string" },
-                    "params": { "type": "object" },
-                    "request_key": { "type": "string" }
-                },
-                "required": ["host_id", "method"]
-            }),
-            high_risk_write: false,
-            annotations: non_readonly_safe_annotations,
-        },
-        // --- review_readonly (scoped read-only review runner for #214 & #213) ---
-        McpToolSpec {
-            name: "canban_review_get_task".into(),
-            toolset: "review_readonly".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Read task title, description, stage, and branch metadata for the reviewed task.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" }
-                }
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_review_get_diff".into(),
-            toolset: "review_readonly".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Read the git diff for the reviewed task worktree.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "task_id": { "type": "string" }
-                }
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-        McpToolSpec {
-            name: "canban_submit_review_findings".into(),
-            toolset: "review_readonly".into(),
-            domain: McpCapabilityDomain::Read,
-            description: "Stage structured line-anchored review findings (verdict, summary, findings) for this read-only review run.".into(),
-            input_schema: json!({
-                "type": "object",
-                "properties": {
-                    "verdict": { "type": "string", "enum": ["approve", "request_changes", "comment"] },
-                    "summary": { "type": "string" },
-                    "findings": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "path": { "type": "string" },
-                                "start_line": { "type": "integer", "minimum": 0 },
-                                "end_line": { "type": "integer", "minimum": 1 },
-                                "side": { "type": "string", "enum": ["RIGHT", "LEFT"] },
-                                "severity": { "type": "string", "enum": ["blocker", "nit"] },
-                                "body": { "type": "string" },
-                                "snippet": { "type": "string" }
-                            },
-                            "required": ["path", "start_line", "severity", "body"]
-                        }
-                    }
-                },
-                "required": ["verdict", "findings"]
-            }),
-            high_risk_write: false,
-            annotations: None,
-        },
-    ];
-    reg.register_many(specs)
+    reg.register_many(McpToolId::ALL.iter().copied().map(McpToolId::spec))
         .expect("built-in MCP tool specs must be unique and valid");
     reg
 }
@@ -776,12 +1037,20 @@ pub fn build_mcp_dispatcher() -> McpDispatcher {
     .with_instructions("Canban built-in scoped MCP server.")
 }
 
+/// Pre-validated caller context produced by the MCP security gateway
+/// ([`AppMcpExecutor::prepare_invocation`]) alongside a statically typed [`PreparedMcpCall`].
+struct McpInvocationContext<'a> {
+    claims: &'a McpTokenClaims,
+    now_ms: u64,
+    thread_id: String,
+}
+
 struct AppMcpExecutor<'a> {
     server: &'a AppServer,
 }
 
 impl AppMcpExecutor<'_> {
-    fn resolve_thread_for_claims(&self, arguments: &Value, claims: &McpTokenClaims) -> String {
+    fn resolve_thread_for_claims(arguments: &Value, claims: &McpTokenClaims) -> String {
         if let Some(tid) = arguments
             .get("thread_id")
             .and_then(Value::as_str)
@@ -810,7 +1079,7 @@ impl AppMcpExecutor<'_> {
         canban_bots::CHIEF_THREAD_ID.to_owned()
     }
 
-    fn enforce_bot_project_scope(&self, project_id: &str, claims: &McpTokenClaims) -> Result<()> {
+    fn enforce_bot_project_scope(project_id: &str, claims: &McpTokenClaims) -> Result<()> {
         if claims.actor_kind == canban_mcp::McpActorKind::System {
             return Ok(());
         }
@@ -828,12 +1097,15 @@ impl AppMcpExecutor<'_> {
         Ok(())
     }
 
-    fn resolve_project_for_mcp(
+    /// Resolves a [`Project`] for an MCP invocation (optionally inferring from `worktree_id`
+    /// or `path`) and structurally enforces [`Self::enforce_bot_project_scope`] in one place.
+    fn resolve_scoped_project(
         &self,
         arguments: &Value,
         claims: &McpTokenClaims,
+        allow_worktree_inference: bool,
     ) -> Result<Project> {
-        let raw = arguments
+        let explicit_or_scoped = arguments
             .get("project_id")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -842,52 +1114,26 @@ impl AppMcpExecutor<'_> {
                 .scope_id
                 .as_deref()
                 .map(str::trim)
-                .filter(|s| !s.is_empty()))
-            .context("project_id is required")?;
-        let project = {
+                .filter(|s| !s.is_empty()));
+
+        let project = if let Some(raw) = explicit_or_scoped {
             let store = self.server.store.lock().unwrap();
             let db = store.db();
             let pid = super::resolve_project_id(db, raw)?;
             db.get::<Project>(&pid)?
-        };
-        self.enforce_bot_project_scope(&project.id, claims)?;
-        Ok(project)
-    }
-
-    fn resolve_project_for_mcp_or_infer(
-        &self,
-        arguments: &Value,
-        claims: &McpTokenClaims,
-    ) -> Result<Project> {
-        let has_explicit_or_scoped = arguments
-            .get("project_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty())
-            || claims
-                .scope_id
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty());
-        if has_explicit_or_scoped {
-            return self.resolve_project_for_mcp(arguments, claims);
-        }
-        if let Some(wt_id) = arguments
+        } else if !allow_worktree_inference {
+            bail!("project_id is required");
+        } else if let Some(wt_id) = arguments
             .get("worktree_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let project = {
-                let store = self.server.store.lock().unwrap();
-                let db = store.db();
-                let wt: ManagedWorktree = db.get(wt_id)?;
-                db.get::<Project>(&wt.project_id)?
-            };
-            self.enforce_bot_project_scope(&project.id, claims)?;
-            return Ok(project);
-        }
-        if let Some(raw_path) = arguments
+            let store = self.server.store.lock().unwrap();
+            let db = store.db();
+            let wt: ManagedWorktree = db.get(wt_id)?;
+            db.get::<Project>(&wt.project_id)?
+        } else if let Some(raw_path) = arguments
             .get("path")
             .and_then(Value::as_str)
             .map(str::trim)
@@ -908,26 +1154,197 @@ impl AppMcpExecutor<'_> {
             if let Some(wt) = ops.find_matching_path(raw_path, &managed, |w| &w.path)
                 && let Some(proj) = projects.iter().find(|p| p.id == wt.project_id)
             {
-                self.enforce_bot_project_scope(&proj.id, claims)?;
-                return Ok(proj.clone());
+                proj.clone()
+            } else if let Some(proj) = projects.iter().find(|proj| {
+                ops.paths_match(&proj.directory, raw_path)
+                    || ops
+                        .find_matching_path(
+                            raw_path,
+                            &ops.list_git_worktrees(Path::new(&proj.directory)),
+                            |gw| &gw.path,
+                        )
+                        .is_some()
+            }) {
+                proj.clone()
+            } else {
+                bail!("Path '{raw_path}' does not belong to any registered Project worktree");
             }
-            for proj in &projects {
-                if ops.paths_match(&proj.directory, raw_path) {
-                    self.enforce_bot_project_scope(&proj.id, claims)?;
-                    return Ok(proj.clone());
+        } else {
+            bail!("project_id is required");
+        };
+
+        Self::enforce_bot_project_scope(&project.id, claims)?;
+        Ok(project)
+    }
+
+    /// Structurally enforces Bot schedule actor and ownership isolation before dispatch.
+    fn enforce_bot_schedule_scope(
+        &self,
+        op: BotScheduleOp,
+        arguments: &mut Value,
+        claims: &McpTokenClaims,
+    ) -> Result<()> {
+        let verb = op.verb();
+        let scoped_bot: Option<&str> = if claims.actor_kind == canban_mcp::McpActorKind::System {
+            None
+        } else {
+            let caller = claims
+                .bot_id
+                .as_deref()
+                .with_context(|| format!("Only Bots or System actors may {verb} Bot schedules"))?;
+            let caller_id = crate::bots::canonical_bot_id(caller);
+            (caller_id != canban_bots::MAIN_BOT_ID).then_some(caller_id)
+        };
+
+        match op {
+            BotScheduleOp::List => {
+                if !arguments.is_object() {
+                    *arguments = json!({});
                 }
-                let git_wts = ops.list_git_worktrees(Path::new(&proj.directory));
-                if ops
-                    .find_matching_path(raw_path, &git_wts, |gw| &gw.path)
-                    .is_some()
+                if let Some(caller_id) = scoped_bot {
+                    if let Some(requested) = arguments
+                        .get("bot_id")
+                        .and_then(Value::as_str)
+                        .map(crate::bots::canonical_bot_id)
+                        .filter(|s| !s.is_empty())
+                        && requested != caller_id
+                    {
+                        bail!(
+                            "Bot '{caller_id}' is not permitted to {verb} schedules for another bot ('{requested}')"
+                        );
+                    }
+                    if let Some(obj) = arguments.as_object_mut() {
+                        obj.insert("bot_id".into(), json!(caller_id));
+                    }
+                }
+            }
+            BotScheduleOp::Create => {
+                if !arguments.is_object() {
+                    *arguments = json!({});
+                }
+                let target_bot_id = arguments
+                    .get("bot_id")
+                    .and_then(Value::as_str)
+                    .map(crate::bots::canonical_bot_id)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        claims
+                            .bot_id
+                            .as_deref()
+                            .map(crate::bots::canonical_bot_id)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| canban_bots::MAIN_BOT_ID.to_owned());
+                if let Some(caller_id) = scoped_bot
+                    && target_bot_id != caller_id
                 {
-                    self.enforce_bot_project_scope(&proj.id, claims)?;
-                    return Ok(proj.clone());
+                    bail!(
+                        "Bot '{caller_id}' is not permitted to {verb} schedules for another bot ('{target_bot_id}')"
+                    );
+                }
+                if let Some(obj) = arguments.as_object_mut() {
+                    obj.insert("bot_id".into(), json!(target_bot_id));
                 }
             }
-            bail!("Path '{raw_path}' does not belong to any registered Project worktree");
+            BotScheduleOp::Update | BotScheduleOp::Delete => {
+                let sched_id = arguments
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .with_context(|| format!("id is required to {verb} a bot schedule"))?;
+                if let Some(caller_id) = scoped_bot
+                    && let Some(existing) = self
+                        .server
+                        .store
+                        .lock()
+                        .unwrap()
+                        .db()
+                        .get_bot_schedule(sched_id)?
+                    && existing.bot_id != caller_id
+                {
+                    bail!(
+                        "Bot '{caller_id}' is not permitted to {verb} schedule '{sched_id}' owned by '{}'",
+                        existing.bot_id
+                    );
+                }
+            }
         }
-        bail!("project_id is required")
+        Ok(())
+    }
+
+    /// Security gateway invoked for every MCP tool call before handler dispatch.
+    ///
+    /// Resolves caller thread context and enforces the tool's declarative [`McpScopePolicy`],
+    /// returning a statically typed [`PreparedMcpCall`] that carries the exact scope proof
+    /// required by its target handler.
+    fn prepare_invocation<'a>(
+        &self,
+        tool_id: McpToolId,
+        mut arguments: Value,
+        claims: &'a McpTokenClaims,
+    ) -> Result<(McpInvocationContext<'a>, PreparedMcpCall, Value)> {
+        let now_ms = self.server.now_ms();
+        let thread_id = Self::resolve_thread_for_claims(&arguments, claims);
+        let call = match tool_id.scope_policy() {
+            McpScopePolicy::Standard(tool) => PreparedMcpCall::Standard(tool),
+            McpScopePolicy::ProjectRequired(tool) => {
+                let project = self.resolve_scoped_project(&arguments, claims, false)?;
+                PreparedMcpCall::Project {
+                    tool,
+                    project: Box::new(project),
+                }
+            }
+            McpScopePolicy::ProjectOrWorktreeInferred(tool) => {
+                let project = self.resolve_scoped_project(&arguments, claims, true)?;
+                PreparedMcpCall::Project {
+                    tool,
+                    project: Box::new(project),
+                }
+            }
+            McpScopePolicy::BotScheduleActor(op) => {
+                self.enforce_bot_schedule_scope(op, &mut arguments, claims)?;
+                PreparedMcpCall::BotSchedule(op)
+            }
+            McpScopePolicy::ReviewCard(tool) => {
+                let card_id = claims
+                    .resource_ref
+                    .as_ref()
+                    .map(|r| r.id.clone())
+                    .or_else(|| {
+                        arguments
+                            .get("task_id")
+                            .or_else(|| arguments.get("card_id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .with_context(|| format!("Missing card_id scope for {}", tool_id.name()))?;
+                PreparedMcpCall::ReviewCard { tool, card_id }
+            }
+            McpScopePolicy::ReviewRun => {
+                let run_id = claims
+                    .scope_id
+                    .as_deref()
+                    .context("canban_submit_review_findings requires a review run scope")?
+                    .to_owned();
+                let card_id = claims
+                    .resource_ref
+                    .as_ref()
+                    .map(|r| r.id.clone())
+                    .context("canban_submit_review_findings requires a card resource scope")?;
+                PreparedMcpCall::ReviewRun { run_id, card_id }
+            }
+        };
+        Ok((
+            McpInvocationContext {
+                claims,
+                now_ms,
+                thread_id,
+            },
+            call,
+            arguments,
+        ))
     }
 
     fn list_project_managed_worktrees(&self, project_id: &str) -> Result<Vec<ManagedWorktree>> {
@@ -939,17 +1356,12 @@ impl AppMcpExecutor<'_> {
             .collect())
     }
 
-    fn execute_worktree_list(
-        &self,
-        arguments: &Value,
-        claims: &McpTokenClaims,
-    ) -> Result<McpToolCallResult> {
-        let project = self.resolve_project_for_mcp(arguments, claims)?;
+    fn execute_worktree_list(&self, project: &Project) -> Result<McpToolCallResult> {
         let managed = self.list_project_managed_worktrees(&project.id)?;
         let ops = self.server.ops();
         let _permit = self.server.check();
         let git_worktrees = ops.list_git_worktrees(Path::new(&project.directory));
-        let refs = ops.git_refs(&project).ok();
+        let refs = ops.git_refs(project).ok();
         let branches = refs
             .as_ref()
             .and_then(|v| v.get("branches").cloned())
@@ -981,10 +1393,10 @@ impl AppMcpExecutor<'_> {
 
     fn execute_worktree_create(
         &self,
+        ctx: &McpInvocationContext<'_>,
+        project: &Project,
         arguments: &Value,
-        claims: &McpTokenClaims,
     ) -> Result<McpToolCallResult> {
-        let project = self.resolve_project_for_mcp(arguments, claims)?;
         let branch = arguments
             .get("branch")
             .and_then(Value::as_str)
@@ -1002,7 +1414,7 @@ impl AppMcpExecutor<'_> {
                 .target_branch
                 .clone()
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| self.server.cached_github_default_branch(&project))
+                .or_else(|| self.server.cached_github_default_branch(project))
                 .or_else(|| ops.current_branch(&project.directory)),
         };
         let sync_base = arguments
@@ -1010,9 +1422,7 @@ impl AppMcpExecutor<'_> {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let creator_thread_id =
-            crate::bots::canonical_thread_id(&self.resolve_thread_for_claims(arguments, claims))
-                .to_owned();
+        let creator_thread_id = crate::bots::canonical_thread_id(&ctx.thread_id).to_owned();
         let mut create_params = json!({
             "project_id": project.id,
             "branch": branch,
@@ -1061,7 +1471,7 @@ impl AppMcpExecutor<'_> {
         let base_ref = (!wt.base_branch.is_empty()).then_some(wt.base_branch.as_str());
         let (files_changed, insertions, deletions) =
             ops.collect_worktree_diff_stats(wt_path, base_ref);
-        let open_pr = find_open_pr_for_branch(self.server, &project, &resolved_branch);
+        let open_pr = find_open_pr_for_branch(self.server, project, &resolved_branch);
 
         let embed = WorktreeEmbedInput {
             worktree_id: Some(&wt.id),
@@ -1075,9 +1485,9 @@ impl AppMcpExecutor<'_> {
             deletions,
             open_pr: open_pr.as_ref(),
         }
-        .into_rich_embed(&project);
+        .into_rich_embed(project);
         self.server
-            .attach_rich_embed_to_caller_message(claims, embed);
+            .attach_rich_embed_to_caller_message(ctx.claims, embed);
 
         Ok(McpToolCallResult::json(json!({
             "project_id": project.id,
@@ -1097,14 +1507,14 @@ impl AppMcpExecutor<'_> {
 
     fn execute_worktree_status(
         &self,
+        ctx: &McpInvocationContext<'_>,
+        project: &Project,
         arguments: &Value,
-        claims: &McpTokenClaims,
     ) -> Result<McpToolCallResult> {
-        let project = self.resolve_project_for_mcp_or_infer(arguments, claims)?;
         let managed = self.list_project_managed_worktrees(&project.id)?;
         let ops = self.server.ops();
         let target =
-            resolve_worktree_target(self.server, &ops, &project, &managed, arguments, false)?;
+            resolve_worktree_target(self.server, &ops, project, &managed, arguments, false)?;
         let wt_path = Path::new(&target.path);
         let _permit = self.server.check();
         let (state, dirty, live_branch) = ops.worktree_status(wt_path)?;
@@ -1117,7 +1527,7 @@ impl AppMcpExecutor<'_> {
             .or(project.target_branch.as_deref());
         let (files_changed, insertions, deletions) =
             ops.collect_worktree_diff_stats(wt_path, base_ref);
-        let open_pr = find_open_pr_for_branch(self.server, &project, &resolved_branch);
+        let open_pr = find_open_pr_for_branch(self.server, project, &resolved_branch);
 
         let embed = WorktreeEmbedInput {
             worktree_id: target.worktree_id.as_deref(),
@@ -1131,9 +1541,9 @@ impl AppMcpExecutor<'_> {
             deletions,
             open_pr: open_pr.as_ref(),
         }
-        .into_rich_embed(&project);
+        .into_rich_embed(project);
         self.server
-            .attach_rich_embed_to_caller_message(claims, embed);
+            .attach_rich_embed_to_caller_message(ctx.claims, embed);
 
         Ok(McpToolCallResult::json(json!({
             "project_id": project.id,
@@ -1153,18 +1563,17 @@ impl AppMcpExecutor<'_> {
 
     fn execute_worktree_remove(
         &self,
+        project: &Project,
         arguments: &Value,
-        claims: &McpTokenClaims,
     ) -> Result<McpToolCallResult> {
         let force = arguments
             .get("force")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let project = self.resolve_project_for_mcp_or_infer(arguments, claims)?;
         let managed = self.list_project_managed_worktrees(&project.id)?;
         let ops = self.server.ops();
         let target =
-            resolve_worktree_target(self.server, &ops, &project, &managed, arguments, true)?;
+            resolve_worktree_target(self.server, &ops, project, &managed, arguments, true)?;
         let worktree_id = target
             .worktree_id
             .context("Only registered managed worktrees may be removed")?;
@@ -1198,10 +1607,10 @@ impl AppMcpExecutor<'_> {
 
     fn execute_pr_create(
         &self,
+        ctx: &McpInvocationContext<'_>,
+        project: &Project,
         arguments: &Value,
-        claims: &McpTokenClaims,
     ) -> Result<McpToolCallResult> {
-        let project = self.resolve_project_for_mcp_or_infer(arguments, claims)?;
         let title = arguments
             .get("title")
             .and_then(Value::as_str)
@@ -1212,7 +1621,7 @@ impl AppMcpExecutor<'_> {
         let managed = self.list_project_managed_worktrees(&project.id)?;
         let ops = self.server.ops();
         let target =
-            resolve_worktree_target(self.server, &ops, &project, &managed, arguments, false)?;
+            resolve_worktree_target(self.server, &ops, project, &managed, arguments, false)?;
         let wt_path = Path::new(&target.path);
         let _permit = self.server.check();
         let (_, _, live_branch) = ops.worktree_status(wt_path)?;
@@ -1242,7 +1651,7 @@ impl AppMcpExecutor<'_> {
         } else if let Some(proj_target) = project.target_branch.as_deref().filter(|s| !s.is_empty())
         {
             proj_target.to_owned()
-        } else if let Some(gh_default) = self.server.cached_github_default_branch(&project) {
+        } else if let Some(gh_default) = self.server.cached_github_default_branch(project) {
             gh_default
         } else {
             "main".to_owned()
@@ -1258,7 +1667,7 @@ impl AppMcpExecutor<'_> {
             .context("Connect this Project to GitHub before creating a Pull Request")?;
         let repository = gh_source.repository.clone();
         let client = self.server.github_client()?.refreshing();
-        let remote_name = self.server.resolve_sync_remote(&ops, &project);
+        let remote_name = self.server.resolve_sync_remote(&ops, project);
 
         // Push the exact target branch ref using `exec_runner` (never `Command::new`).
         let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
@@ -1308,7 +1717,7 @@ impl AppMcpExecutor<'_> {
         let pr_url = pr_val["html_url"].as_str().unwrap_or("").to_owned();
 
         let embed = build_pr_rich_embed(
-            &project,
+            project,
             &repository,
             &pr_val,
             title,
@@ -1317,7 +1726,7 @@ impl AppMcpExecutor<'_> {
             &base_branch,
         );
         self.server
-            .attach_rich_embed_to_caller_message(claims, embed);
+            .attach_rich_embed_to_caller_message(ctx.claims, embed);
 
         Ok(McpToolCallResult::json(json!({
             "project_id": project.id,
@@ -1333,12 +1742,16 @@ impl AppMcpExecutor<'_> {
         })))
     }
 
-    fn normalize_report_outcome_params(&self, arguments: Value, claims: &McpTokenClaims) -> Value {
+    fn normalize_report_outcome_params(
+        &self,
+        arguments: Value,
+        ctx: &McpInvocationContext<'_>,
+    ) -> Value {
         let mut params = normalize_task_id_params(arguments, true);
         if !params.is_object() {
             params = json!({});
         }
-        let inferred_thread = self.resolve_thread_for_claims(&params, claims);
+        let claims = ctx.claims;
         if let Some(obj) = params.as_object_mut() {
             let has_state = obj
                 .get("state")
@@ -1425,7 +1838,7 @@ impl AppMcpExecutor<'_> {
                         }
                     })
                     .or_else(|| {
-                        inferred_thread
+                        ctx.thread_id
                             .strip_prefix("thread:card:")
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
@@ -1586,671 +1999,428 @@ impl AppMcpExecutor<'_> {
         Ok(out)
     }
 
-    pub(crate) fn execute_tool_inner(
+    fn execute_post_message(
         &self,
-        tool_name: &str,
-        arguments: Value,
-        claims: &McpTokenClaims,
+        ctx: &McpInvocationContext<'_>,
+        arguments: &Value,
     ) -> Result<McpToolCallResult> {
-        let now_ms = self.server.now_ms();
-        let caller_trust = claims.source_trust;
+        let thread_id = &ctx.thread_id;
+        let text = arguments
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mut parts = Vec::new();
+        if !text.is_empty() {
+            parts.push(ChatContentPart::Text { text });
+        }
+        if let Some(embed_val) = arguments.get("embed").filter(|v| !v.is_null())
+            && let Ok(embed) = serde_json::from_value(embed_val.clone())
+        {
+            parts.push(ChatContentPart::RichEmbed(embed));
+        }
+        let sender_id = ctx
+            .claims
+            .bot_id
+            .clone()
+            .unwrap_or_else(|| "system".to_owned());
+        let msg = ChatMessage {
+            id: format!("msg-{}", self.server.next_id()),
+            thread_id: thread_id.clone(),
+            sequence: 0,
+            client_request_key: arguments
+                .get("client_request_key")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            sender_kind: if ctx.claims.bot_id.is_some() {
+                ChatSenderKind::Bot
+            } else {
+                ChatSenderKind::Agent
+            },
+            sender_id,
+            profile_id: None,
+            external_sender: None,
+            parts,
+            status: ChatMessageStatus::Completed,
+            created_at: ctx.now_ms,
+            updated_at: ctx.now_ms,
+        };
+        let (saved, _) = self
+            .server
+            .store
+            .lock()
+            .unwrap()
+            .write_topic("chat", |db| db.append_chat_message(&msg))?;
+        self.server.emit_chat_delta(thread_id, &saved);
+        Ok(McpToolCallResult::json(serde_json::to_value(saved)?))
+    }
 
-        match tool_name {
-            "canban_post_message" => {
-                let thread_id = self.resolve_thread_for_claims(&arguments, claims);
-                let text = arguments
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let mut parts = Vec::new();
-                if !text.is_empty() {
-                    parts.push(ChatContentPart::Text { text });
-                }
-                if let Some(embed_val) = arguments.get("embed").filter(|v| !v.is_null())
-                    && let Ok(embed) = serde_json::from_value(embed_val.clone())
-                {
-                    parts.push(ChatContentPart::RichEmbed(embed));
-                }
-                let sender_id = claims.bot_id.clone().unwrap_or_else(|| "system".to_owned());
-                let msg = ChatMessage {
-                    id: format!("msg-{}", self.server.next_id()),
-                    thread_id: thread_id.clone(),
-                    sequence: 0,
-                    client_request_key: arguments
-                        .get("client_request_key")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    sender_kind: if claims.bot_id.is_some() {
-                        ChatSenderKind::Bot
-                    } else {
-                        ChatSenderKind::Agent
+    fn execute_ask_user(
+        &self,
+        ctx: &McpInvocationContext<'_>,
+        arguments: &Value,
+    ) -> Result<McpToolCallResult> {
+        let thread_id = &ctx.thread_id;
+        let title = arguments
+            .get("title")
+            .and_then(Value::as_str)
+            .context("title is required")?
+            .to_owned();
+        let body = arguments
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let options: Vec<ActionCardOption> = arguments
+            .get("options")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_else(|| {
+                vec![
+                    ActionCardOption {
+                        id: "approve".into(),
+                        label: "Approve".into(),
+                        style: Some("primary".into()),
                     },
-                    sender_id,
-                    profile_id: None,
-                    external_sender: None,
-                    parts,
-                    status: ChatMessageStatus::Completed,
-                    created_at: now_ms,
-                    updated_at: now_ms,
+                    ActionCardOption {
+                        id: "reject".into(),
+                        label: "Decline".into(),
+                        style: Some("danger".into()),
+                    },
+                ]
+            });
+        let expires_at = arguments
+            .get("timeout_seconds")
+            .and_then(Value::as_u64)
+            .map(|secs| ctx.now_ms.saturating_add(secs.saturating_mul(1000)));
+        let action_id = format!("act-{}", self.server.next_id());
+        let resource_ref = ctx.claims.resource_ref.clone();
+        let action = PendingAction {
+            id: action_id.clone(),
+            host_id: "local".into(),
+            kind: "bot_ask".into(),
+            status: PendingActionStatus::Open,
+            thread_id: thread_id.clone(),
+            message_id: None,
+            bot_id: ctx.claims.bot_id.clone(),
+            scope_id: ctx.claims.scope_id.clone(),
+            resource_ref: resource_ref.clone(),
+            acp_session_id: None,
+            source_trust: ctx.claims.source_trust,
+            title: title.clone(),
+            payload: json!({
+                "body": body,
+                "options": options,
+            }),
+            expires_at,
+            created_at: ctx.now_ms,
+            resolved_at: None,
+            resolved_by: None,
+            resolution_request_key: None,
+            resolution: None,
+            host_offline: false,
+        };
+        let (saved_msg, saved_action) =
+            self.server
+                .store
+                .lock()
+                .unwrap()
+                .write_topic("chat", |db| {
+                    let msg = ChatMessage {
+                        id: format!("msg-{}", self.server.next_id()),
+                        thread_id: thread_id.clone(),
+                        sequence: 0,
+                        client_request_key: None,
+                        sender_kind: ChatSenderKind::Bot,
+                        sender_id: ctx
+                            .claims
+                            .bot_id
+                            .clone()
+                            .unwrap_or_else(|| "system".to_owned()),
+                        profile_id: None,
+                        external_sender: None,
+                        parts: vec![ChatContentPart::ActionCard(ActionCard {
+                            action_id: action_id.clone(),
+                            kind: "bot_ask".into(),
+                            title,
+                            body,
+                            status: "open".into(),
+                            options,
+                            resource_ref,
+                            payload: action.payload.clone(),
+                        })],
+                        status: ChatMessageStatus::Completed,
+                        created_at: ctx.now_ms,
+                        updated_at: ctx.now_ms,
+                    };
+                    let (inserted, _) = db.append_chat_message(&msg)?;
+                    let mut act = action;
+                    act.message_id = Some(inserted.id.clone());
+                    db.save_pending_action(&act)?;
+                    Ok((inserted, act))
+                })?;
+        self.server.emit_chat_delta(thread_id, &saved_msg);
+        self.server.dispatch_web_push(WebPushMessage {
+            title: "Needs your input".to_owned(),
+            body: saved_action.title.clone(),
+            url: crate::web_push::build_deep_link(&[
+                ("thread", thread_id),
+                ("action", &saved_action.id),
+            ]),
+            tag: Some(format!("action:{}", saved_action.id)),
+        });
+        Ok(McpToolCallResult::json(json!({
+            "action": saved_action,
+            "message_id": saved_msg.id,
+        })))
+    }
+
+    fn execute_autopilot_control(
+        &self,
+        ctx: &McpInvocationContext<'_>,
+        arguments: Value,
+    ) -> Result<McpToolCallResult> {
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .context("action is required")?;
+        let rpc_method = match action {
+            "start" => "autopilot.start",
+            "pause" => "autopilot.pause",
+            "drain" => "autopilot.drain",
+            "resume" => "autopilot.resume",
+            "stop" => "autopilot.stop",
+            other => bail!("Unsupported autopilot action '{other}'"),
+        };
+        let res = self.server.call(rpc_method, arguments)?;
+        if let Some(ap_val) = res.get("autopilot")
+            && let Ok(ap) = serde_json::from_value::<ProjectAutopilot>(ap_val.clone())
+        {
+            let project_name = self
+                .server
+                .store
+                .lock()
+                .unwrap()
+                .db()
+                .get::<Project>(&ap.project_id)
+                .map(|p| p.name)
+                .unwrap_or_else(|_| ap.project_id.clone());
+            let embed = crate::autopilot::build_autopilot_rich_embed(&project_name, &ap);
+            let _ = self
+                .server
+                .attach_rich_embed_to_caller_message(ctx.claims, embed);
+        }
+        Ok(McpToolCallResult::json(res))
+    }
+
+    fn execute_trigger_workflow(&self, arguments: Value) -> Result<McpToolCallResult> {
+        let mut params = normalize_task_id_params(arguments, false);
+        if let Some(obj) = params.as_object_mut() {
+            let has_thread_id = obj
+                .get("thread_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_thread_id
+                && let Some(cid) = obj
+                    .get("card_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            {
+                obj.insert("thread_id".to_owned(), json!(format!("thread:card:{cid}")));
+            }
+            let has_entry = obj
+                .get("entry")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_entry
+                && let Some(wf_id) = obj
+                    .get("workflow_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            {
+                let inferred_entry = {
+                    let target_thread_id = obj
+                        .get("thread_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let store = self.server.store.lock().unwrap();
+                    let db = store.db();
+                    target_thread_id
+                        .and_then(|tid| {
+                            crate::workflow_trigger::resolve_thread_project_id(db, tid)
+                                .ok()
+                                .flatten()
+                        })
+                        .and_then(|project_id| {
+                            crate::workflow_trigger::select_scoped_workflow_source(
+                                db,
+                                &project_id,
+                                &wf_id,
+                            )
+                            .ok()
+                            .flatten()
+                        })
+                        .filter(|source| source.enabled)
+                        .and_then(|source| {
+                            let manual_entries: Vec<String> = source
+                                .rules
+                                .into_iter()
+                                .filter(|(_, r)| r.enabled && r.event == "manual" && !r.cardless)
+                                .map(|(k, _)| k)
+                                .collect();
+                            (manual_entries.len() == 1)
+                                .then(|| manual_entries.into_iter().next())
+                                .flatten()
+                        })
                 };
-                let (saved, _) = self
-                    .server
+                if let Some(entry) = inferred_entry {
+                    obj.insert("entry".to_owned(), json!(entry));
+                }
+            }
+        }
+        let res = self.server.call("workflow.trigger", params)?;
+        Ok(McpToolCallResult::json(res))
+    }
+
+    fn execute_create_task(
+        &self,
+        ctx: &McpInvocationContext<'_>,
+        mut params: Value,
+    ) -> Result<McpToolCallResult> {
+        let resolved_project_id = params
+            .get("project_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                self.server
                     .store
                     .lock()
                     .unwrap()
-                    .write_topic("chat", |db| db.append_chat_message(&msg))?;
-                self.server.emit_chat_delta(&thread_id, &saved);
-                Ok(McpToolCallResult::json(serde_json::to_value(saved)?))
-            }
-            "canban_ask_user" => {
-                let thread_id = self.resolve_thread_for_claims(&arguments, claims);
-                let title = arguments
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .context("title is required")?
-                    .to_owned();
-                let body = arguments
-                    .get("body")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let options: Vec<ActionCardOption> = arguments
-                    .get("options")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_else(|| {
-                        vec![
-                            ActionCardOption {
-                                id: "approve".into(),
-                                label: "Approve".into(),
-                                style: Some("primary".into()),
-                            },
-                            ActionCardOption {
-                                id: "reject".into(),
-                                label: "Decline".into(),
-                                style: Some("danger".into()),
-                            },
-                        ]
-                    });
-                let expires_at = arguments
-                    .get("timeout_seconds")
-                    .and_then(Value::as_u64)
-                    .map(|secs| now_ms.saturating_add(secs.saturating_mul(1000)));
-                let action_id = format!("act-{}", self.server.next_id());
-                let resource_ref = claims.resource_ref.clone();
-                let action = PendingAction {
-                    id: action_id.clone(),
-                    host_id: "local".into(),
-                    kind: "bot_ask".into(),
-                    status: PendingActionStatus::Open,
-                    thread_id: thread_id.clone(),
-                    message_id: None,
-                    bot_id: claims.bot_id.clone(),
-                    scope_id: claims.scope_id.clone(),
-                    resource_ref: resource_ref.clone(),
-                    acp_session_id: None,
-                    source_trust: caller_trust,
-                    title: title.clone(),
-                    payload: json!({
-                        "body": body,
-                        "options": options,
-                    }),
-                    expires_at,
-                    created_at: now_ms,
-                    resolved_at: None,
-                    resolved_by: None,
-                    resolution_request_key: None,
-                    resolution: None,
-                    host_offline: false,
-                };
-                let (saved_msg, saved_action) =
-                    self.server
-                        .store
-                        .lock()
-                        .unwrap()
-                        .write_topic("chat", |db| {
-                            let msg = ChatMessage {
-                                id: format!("msg-{}", self.server.next_id()),
-                                thread_id: thread_id.clone(),
-                                sequence: 0,
-                                client_request_key: None,
-                                sender_kind: ChatSenderKind::Bot,
-                                sender_id: claims
-                                    .bot_id
-                                    .clone()
-                                    .unwrap_or_else(|| "system".to_owned()),
-                                profile_id: None,
-                                external_sender: None,
-                                parts: vec![ChatContentPart::ActionCard(ActionCard {
-                                    action_id: action_id.clone(),
-                                    kind: "bot_ask".into(),
-                                    title,
-                                    body,
-                                    status: "open".into(),
-                                    options,
-                                    resource_ref,
-                                    payload: action.payload.clone(),
-                                })],
-                                status: ChatMessageStatus::Completed,
-                                created_at: now_ms,
-                                updated_at: now_ms,
-                            };
-                            let (inserted, _) = db.append_chat_message(&msg)?;
-                            let mut act = action;
-                            act.message_id = Some(inserted.id.clone());
-                            db.save_pending_action(&act)?;
-                            Ok((inserted, act))
-                        })?;
-                self.server.emit_chat_delta(&thread_id, &saved_msg);
-                self.server.dispatch_web_push(WebPushMessage {
-                    title: "Needs your input".to_owned(),
-                    body: saved_action.title.clone(),
-                    url: crate::web_push::build_deep_link(&[
-                        ("thread", &thread_id),
-                        ("action", &saved_action.id),
-                    ]),
-                    tag: Some(format!("action:{}", saved_action.id)),
-                });
-                Ok(McpToolCallResult::json(json!({
-                    "action": saved_action,
-                    "message_id": saved_msg.id,
-                })))
-            }
-            "canban_list_needs_you" => {
-                let limit = arguments
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(100) as usize;
-                let scope_filter = arguments.get("scope_id").and_then(Value::as_str);
-                let store = self.server.store.lock().unwrap();
-                let mut actions = store
                     .db()
-                    .list_pending_actions(Some(PendingActionStatus::Open), limit)?;
-                if let Some(scope) = scope_filter {
-                    actions.retain(|a| a.scope_id.as_deref() == Some(scope));
-                }
-                Ok(McpToolCallResult::json(json!({ "actions": actions })))
-            }
-            "canban_retry_schedule" => {
-                let mut params = if arguments.is_object() {
-                    arguments
-                } else {
-                    json!({})
-                };
-                if let Some(obj) = params.as_object_mut() {
-                    obj.remove("execution");
-                }
-                let res = self.server.call("schedule.trigger", params)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_autopilot_status" => {
-                let res = self.server.call("autopilot.status", arguments)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_autopilot_checkpoint" => {
-                let res = self.server.autopilot_checkpoint_rpc(arguments)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_autopilot_control" => {
-                let action = arguments
-                    .get("action")
-                    .and_then(Value::as_str)
-                    .context("action is required")?;
-                let rpc_method = match action {
-                    "start" => "autopilot.start",
-                    "pause" => "autopilot.pause",
-                    "drain" => "autopilot.drain",
-                    "resume" => "autopilot.resume",
-                    "stop" => "autopilot.stop",
-                    other => bail!("Unsupported autopilot action '{other}'"),
-                };
-                let res = self.server.call(rpc_method, arguments)?;
-                if let Some(ap_val) = res.get("autopilot")
-                    && let Ok(ap) = serde_json::from_value::<ProjectAutopilot>(ap_val.clone())
-                {
-                    let project_name = self
-                        .server
-                        .store
-                        .lock()
-                        .unwrap()
-                        .db()
-                        .get::<Project>(&ap.project_id)
-                        .map(|p| p.name)
-                        .unwrap_or_else(|_| ap.project_id.clone());
-                    let embed = crate::autopilot::build_autopilot_rich_embed(&project_name, &ap);
-                    let _ = self
-                        .server
-                        .attach_rich_embed_to_caller_message(claims, embed);
-                }
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_bot_schedule_list" => {
-                let mut params = if arguments.is_object() {
-                    arguments
-                } else {
-                    json!({})
-                };
-                if claims.actor_kind != canban_mcp::McpActorKind::System {
-                    let caller = claims
-                        .bot_id
-                        .as_deref()
-                        .context("Only Bots or System actors may list Bot schedules")?;
-                    let caller_id = crate::bots::canonical_bot_id(caller);
-                    if caller_id != canban_bots::MAIN_BOT_ID {
-                        if let Some(requested) = params
-                            .get("bot_id")
-                            .and_then(Value::as_str)
-                            .map(crate::bots::canonical_bot_id)
-                            .filter(|s| !s.is_empty())
-                            && requested != caller_id
-                        {
-                            bail!(
-                                "Bot '{caller_id}' is not permitted to list schedules for another bot ('{requested}')"
-                            );
-                        }
-                        if let Some(obj) = params.as_object_mut() {
-                            obj.insert("bot_id".into(), json!(caller_id));
-                        }
-                    }
-                }
-                let res = self.server.bot_schedule_list_rpc(params)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_bot_schedule_create" => {
-                let mut params = if arguments.is_object() {
-                    arguments
-                } else {
-                    json!({})
-                };
-                let target_bot_id = params
-                    .get("bot_id")
-                    .and_then(Value::as_str)
-                    .map(crate::bots::canonical_bot_id)
+                    .get_chat_thread(&ctx.thread_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|th| th.scope_id)
+                    .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| {
-                        claims
-                            .bot_id
-                            .as_deref()
-                            .map(crate::bots::canonical_bot_id)
-                            .map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| canban_bots::MAIN_BOT_ID.to_owned());
-                if claims.actor_kind != canban_mcp::McpActorKind::System {
-                    let caller = claims
-                        .bot_id
-                        .as_deref()
-                        .context("Only Bots or System actors may create Bot schedules")?;
-                    let caller_id = crate::bots::canonical_bot_id(caller);
-                    if caller_id != canban_bots::MAIN_BOT_ID && target_bot_id != caller_id {
-                        bail!(
-                            "Bot '{caller_id}' is not permitted to create schedules for another bot ('{target_bot_id}')"
-                        );
-                    }
-                }
-                if let Some(obj) = params.as_object_mut() {
-                    obj.insert("bot_id".into(), json!(target_bot_id));
-                }
-                let res = self.server.bot_schedule_create_rpc(params)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_bot_schedule_update" => {
-                let sched_id = arguments
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .context("id is required to update a bot schedule")?;
-                if claims.actor_kind != canban_mcp::McpActorKind::System {
-                    let caller = claims
-                        .bot_id
-                        .as_deref()
-                        .context("Only Bots or System actors may update Bot schedules")?;
-                    let caller_id = crate::bots::canonical_bot_id(caller);
-                    if caller_id != canban_bots::MAIN_BOT_ID
-                        && let Some(existing) = self
-                            .server
-                            .store
-                            .lock()
-                            .unwrap()
-                            .db()
-                            .get_bot_schedule(sched_id)?
-                        && existing.bot_id != caller_id
-                    {
-                        bail!(
-                            "Bot '{caller_id}' is not permitted to update schedule '{sched_id}' owned by '{}'",
-                            existing.bot_id
-                        );
-                    }
-                }
-                let res = self.server.bot_schedule_update_rpc(arguments)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_bot_schedule_delete" => {
-                let sched_id = arguments
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .context("id is required to delete a bot schedule")?;
-                if claims.actor_kind != canban_mcp::McpActorKind::System {
-                    let caller = claims
-                        .bot_id
-                        .as_deref()
-                        .context("Only Bots or System actors may delete Bot schedules")?;
-                    let caller_id = crate::bots::canonical_bot_id(caller);
-                    if caller_id != canban_bots::MAIN_BOT_ID
-                        && let Some(existing) = self
-                            .server
-                            .store
-                            .lock()
-                            .unwrap()
-                            .db()
-                            .get_bot_schedule(sched_id)?
-                        && existing.bot_id != caller_id
-                    {
-                        bail!(
-                            "Bot '{caller_id}' is not permitted to delete schedule '{sched_id}' owned by '{}'",
-                            existing.bot_id
-                        );
-                    }
-                }
-                let res = self.server.bot_schedule_delete_rpc(arguments)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_trigger_workflow" => {
-                let mut params = normalize_task_id_params(arguments, false);
-                if let Some(obj) = params.as_object_mut() {
-                    let has_thread_id = obj
-                        .get("thread_id")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty());
-                    if !has_thread_id
-                        && let Some(cid) = obj
-                            .get("card_id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    {
-                        obj.insert("thread_id".to_owned(), json!(format!("thread:card:{cid}")));
-                    }
-                    let has_entry = obj
-                        .get("entry")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty());
-                    if !has_entry
-                        && let Some(wf_id) = obj
-                            .get("workflow_id")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    {
-                        let inferred_entry = {
-                            let target_thread_id = obj
-                                .get("thread_id")
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty());
-                            let store = self.server.store.lock().unwrap();
-                            let db = store.db();
-                            target_thread_id
-                                .and_then(|tid| {
-                                    crate::workflow_trigger::resolve_thread_project_id(db, tid)
-                                        .ok()
-                                        .flatten()
-                                })
-                                .and_then(|project_id| {
-                                    crate::workflow_trigger::select_scoped_workflow_source(
-                                        db,
-                                        &project_id,
-                                        &wf_id,
-                                    )
-                                    .ok()
-                                    .flatten()
-                                })
-                                .filter(|source| source.enabled)
-                                .and_then(|source| {
-                                    let manual_entries: Vec<String> = source
-                                        .rules
-                                        .into_iter()
-                                        .filter(|(_, r)| {
-                                            r.enabled && r.event == "manual" && !r.cardless
-                                        })
-                                        .map(|(k, _)| k)
-                                        .collect();
-                                    (manual_entries.len() == 1)
-                                        .then(|| manual_entries.into_iter().next())
-                                        .flatten()
-                                })
-                        };
-                        if let Some(entry) = inferred_entry {
-                            obj.insert("entry".to_owned(), json!(entry));
-                        }
-                    }
-                }
-                let res = self.server.call("workflow.trigger", params)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_approve_gate" => self.execute_workflow_gate_decision(arguments, "approve"),
-            "canban_rework_gate" => self.execute_workflow_gate_decision(arguments, "rework"),
-            "canban_workflow_check" => {
-                let params = self.normalize_workflow_authoring_params(arguments, claims)?;
-                let res = self.server.call("workflow.check", params)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_workflow_apply" => {
-                let params = self.normalize_workflow_authoring_params(arguments, claims)?;
-                let res = self.server.call("workflow.apply", params)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_report_outcome" => {
-                let params = self.normalize_report_outcome_params(arguments, claims);
-                let res = self.server.call("execution.report", params)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_list_projects" => {
-                let projects = self.server.store.lock().unwrap().db().list::<Project>()?;
-                Ok(McpToolCallResult::json(json!({ "projects": projects })))
-            }
-            "canban_list_tasks" => {
-                let res = self.server.call("card.list", arguments)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_get_task" => {
-                let mut params = normalize_task_id_params(arguments, true);
-                if let Some(obj) = params.as_object_mut() {
-                    obj.entry("view".to_owned())
-                        .or_insert_with(|| json!("full"));
-                }
-                let res = self.server.call("card.get", params)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_create_task" => {
-                let mut params = arguments;
-                let resolved_project_id = params
-                    .get("project_id")
-                    .and_then(Value::as_str)
+            })
+            .or_else(|| {
+                ctx.claims
+                    .scope_id
+                    .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned)
-                    .or_else(|| {
-                        let active_tid = self.resolve_thread_for_claims(&params, claims);
-                        self.server
-                            .store
-                            .lock()
-                            .unwrap()
-                            .db()
-                            .get_chat_thread(&active_tid)
-                            .ok()
-                            .flatten()
-                            .and_then(|th| th.scope_id)
-                            .map(|s| s.trim().to_owned())
-                            .filter(|s| !s.is_empty())
-                    })
-                    .or_else(|| {
-                        claims
-                            .scope_id
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    })
-                    .or_else(|| {
-                        claims
-                            .resource_ref
-                            .as_ref()
-                            .and_then(|r| r.scope_id.as_deref())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_owned)
-                    })
-                    .unwrap_or_else(|| GLOBAL_PROJECT_ID.to_owned());
-                if let Some(obj) = params.as_object_mut() {
-                    obj.insert("project_id".to_owned(), json!(resolved_project_id));
-                }
-                let res = self.server.call("card.create", params)?;
-                if let Some(card_id) = res.get("id").and_then(Value::as_str) {
-                    let embed_info = {
-                        let store = self.server.store.lock().unwrap();
-                        let db = store.db();
-                        db.get::<Card>(card_id).ok().map(|card| {
-                            let project_name = if is_global_project_id(&card.project_id) {
-                                "General".to_owned()
-                            } else {
-                                db.get::<Project>(&card.project_id)
-                                    .map(|p| p.name)
-                                    .unwrap_or_else(|_| card.project_id.clone())
-                            };
-                            (card, project_name)
-                        })
-                    };
-                    if let Some((card, project_name)) = embed_info {
-                        let embed = RichEmbed {
-                            kind: "card".to_owned(),
-                            title: card.title.clone(),
-                            subtitle: Some(format!("{project_name} · #{}", card.number)),
-                            status: Some(card.stage.clone()),
-                            resource_ref: Some(ResourceRef::new(
-                                "card",
-                                card.id.clone(),
-                                Some(card.project_id.clone()),
-                            )),
-                            fields: vec![
-                                EmbedField {
-                                    label: "Project".to_owned(),
-                                    value: project_name.clone(),
-                                },
-                                EmbedField {
-                                    label: "Card".to_owned(),
-                                    value: format!("#{}", card.number),
-                                },
-                                EmbedField {
-                                    label: "Stage".to_owned(),
-                                    value: card.stage.clone(),
-                                },
-                            ],
-                            payload: json!({
-                                "card_id": card.id,
-                                "number": card.number,
-                                "card_number": card.number,
-                                "project_id": card.project_id,
-                                "project_name": project_name,
-                                "stage": card.stage,
-                                "title": card.title,
-                            }),
-                        };
-                        self.server
-                            .attach_rich_embed_to_caller_message(claims, embed);
-                    }
-                }
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_update_task" => {
-                let mut params = normalize_task_id_params(arguments, false);
-                let stage = params
-                    .as_object_mut()
-                    .and_then(|obj| obj.remove("stage"))
-                    .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
-                    .filter(|s| !s.is_empty());
-                let has_content_update = params.as_object().is_some_and(|obj| {
-                    obj.contains_key("title")
-                        || obj.contains_key("body")
-                        || obj.contains_key("delivery_mode")
-                });
-                let res = if let Some(target_stage) = stage {
-                    let mut move_params = if has_content_update {
-                        let updated = self.server.call("card.update", params)?;
-                        let cid = updated["id"]
-                            .as_str()
-                            .context("updated card missing id")?
-                            .to_owned();
-                        let rev = updated["revision"]
-                            .as_u64()
-                            .context("updated card missing revision")?;
-                        json!({
-                            "card_id": cid,
-                            "stage": target_stage,
-                            "revision": rev,
-                        })
+            })
+            .or_else(|| {
+                ctx.claims
+                    .resource_ref
+                    .as_ref()
+                    .and_then(|r| r.scope_id.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| GLOBAL_PROJECT_ID.to_owned());
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("project_id".to_owned(), json!(resolved_project_id));
+        }
+        let res = self.server.call("card.create", params)?;
+        if let Some(card_id) = res.get("id").and_then(Value::as_str) {
+            let embed_info = {
+                let store = self.server.store.lock().unwrap();
+                let db = store.db();
+                db.get::<Card>(card_id).ok().map(|card| {
+                    let project_name = if is_global_project_id(&card.project_id) {
+                        "General".to_owned()
                     } else {
-                        let mut mp = params;
-                        if let Some(obj) = mp.as_object_mut() {
-                            obj.insert("stage".to_owned(), json!(target_stage));
-                            let has_rev = obj.get("revision").is_some_and(|v| !v.is_null());
-                            if !has_rev
-                                && let Some(cid) = obj
-                                    .get("card_id")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(str::to_owned)
-                            {
-                                let rev = self
-                                    .server
-                                    .store
-                                    .lock()
-                                    .unwrap()
-                                    .db()
-                                    .get::<Card>(&cid)?
-                                    .revision;
-                                obj.insert("revision".to_owned(), json!(rev));
-                            }
-                        }
-                        mp
+                        db.get::<Project>(&card.project_id)
+                            .map(|p| p.name)
+                            .unwrap_or_else(|_| card.project_id.clone())
                     };
-                    if let Some(obj) = move_params.as_object_mut() {
-                        obj.remove("execution");
-                    }
-                    self.server.call("card.move", move_params)?
-                } else {
-                    self.server.call("card.update", params)?
+                    (card, project_name)
+                })
+            };
+            if let Some((card, project_name)) = embed_info {
+                let embed = RichEmbed {
+                    kind: "card".to_owned(),
+                    title: card.title.clone(),
+                    subtitle: Some(format!("{project_name} · #{}", card.number)),
+                    status: Some(card.stage.clone()),
+                    resource_ref: Some(ResourceRef::new(
+                        "card",
+                        card.id.clone(),
+                        Some(card.project_id.clone()),
+                    )),
+                    fields: vec![
+                        EmbedField {
+                            label: "Project".to_owned(),
+                            value: project_name.clone(),
+                        },
+                        EmbedField {
+                            label: "Card".to_owned(),
+                            value: format!("#{}", card.number),
+                        },
+                        EmbedField {
+                            label: "Stage".to_owned(),
+                            value: card.stage.clone(),
+                        },
+                    ],
+                    payload: json!({
+                        "card_id": card.id,
+                        "number": card.number,
+                        "card_number": card.number,
+                        "project_id": card.project_id,
+                        "project_name": project_name,
+                        "stage": card.stage,
+                        "title": card.title,
+                    }),
                 };
-                Ok(McpToolCallResult::json(res))
+                self.server
+                    .attach_rich_embed_to_caller_message(ctx.claims, embed);
             }
-            "canban_resolve_task" => {
-                let mut params = normalize_task_id_params(arguments, false);
-                if let Some(obj) = params.as_object_mut() {
-                    obj.remove("execution");
-                    obj.insert("agent".to_owned(), json!(true));
-                }
-                let res = self.server.call("card.resolve", params)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_reopen_task" => {
-                let mut params = normalize_task_id_params(arguments, false);
-                if let Some(obj) = params.as_object_mut() {
-                    obj.remove("execution");
-                }
-                let res = self.server.call("card.reopen", params)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_archive_task" => {
-                let mut params = normalize_task_id_params(arguments, false);
-                if let Some(obj) = params.as_object_mut() {
-                    obj.remove("execution");
+        }
+        Ok(McpToolCallResult::json(res))
+    }
+
+    fn execute_update_task(&self, arguments: Value) -> Result<McpToolCallResult> {
+        let mut params = normalize_task_id_params(arguments, false);
+        let stage = params
+            .as_object_mut()
+            .and_then(|obj| obj.remove("stage"))
+            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+            .filter(|s| !s.is_empty());
+        let has_content_update = params.as_object().is_some_and(|obj| {
+            obj.contains_key("title")
+                || obj.contains_key("body")
+                || obj.contains_key("delivery_mode")
+        });
+        let res = if let Some(target_stage) = stage {
+            let mut move_params = if has_content_update {
+                let updated = self.server.call("card.update", params)?;
+                let cid = updated["id"]
+                    .as_str()
+                    .context("updated card missing id")?
+                    .to_owned();
+                let rev = updated["revision"]
+                    .as_u64()
+                    .context("updated card missing revision")?;
+                json!({
+                    "card_id": cid,
+                    "stage": target_stage,
+                    "revision": rev,
+                })
+            } else {
+                let mut mp = params;
+                if let Some(obj) = mp.as_object_mut() {
+                    obj.insert("stage".to_owned(), json!(target_stage));
                     let has_rev = obj.get("revision").is_some_and(|v| !v.is_null());
                     if !has_rev
                         && let Some(cid) = obj
@@ -2271,199 +2441,344 @@ impl AppMcpExecutor<'_> {
                         obj.insert("revision".to_owned(), json!(rev));
                     }
                 }
-                let res = self.server.call("card.archive", params)?;
-                Ok(McpToolCallResult::json(res))
+                mp
+            };
+            if let Some(obj) = move_params.as_object_mut() {
+                obj.remove("execution");
             }
-            "canban_batch_report" => {
-                let params = self.normalize_batch_report_params(arguments);
-                let res = self.server.call("batch.report", params)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_get_diff" => {
-                let params = normalize_task_id_params(arguments, true);
-                let res = self.server.call("review.preview", params)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_review_get_task" => {
-                let card_id = claims
-                    .resource_ref
-                    .as_ref()
-                    .map(|r| r.id.clone())
-                    .or_else(|| {
-                        arguments
-                            .get("task_id")
-                            .or_else(|| arguments.get("card_id"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
-                    .context("Missing card_id scope for canban_review_get_task")?;
-                let res = self
-                    .server
-                    .call("card.get", json!({ "card_id": card_id }))?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_review_get_diff" => {
-                let card_id = claims
-                    .resource_ref
-                    .as_ref()
-                    .map(|r| r.id.clone())
-                    .or_else(|| {
-                        arguments
-                            .get("task_id")
-                            .or_else(|| arguments.get("card_id"))
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                    })
-                    .context("Missing card_id scope for canban_review_get_diff")?;
-                let res = self
-                    .server
-                    .call("review.preview", json!({ "card_id": card_id }))?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_submit_review_findings" => {
-                let run_id = claims
-                    .scope_id
-                    .as_deref()
-                    .context("canban_submit_review_findings requires a review run scope")?;
-                let card_id = claims
-                    .resource_ref
-                    .as_ref()
-                    .map(|r| r.id.as_str())
-                    .context("canban_submit_review_findings requires a card resource scope")?;
-                let res = self
-                    .server
-                    .stage_review_findings(run_id, card_id, &arguments)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_worktree_list" => self.execute_worktree_list(&arguments, claims),
-            "canban_worktree_create" => self.execute_worktree_create(&arguments, claims),
-            "canban_worktree_status" => self.execute_worktree_status(&arguments, claims),
-            "canban_worktree_remove" => self.execute_worktree_remove(&arguments, claims),
-            "canban_pr_create" => self.execute_pr_create(&arguments, claims),
-            "canban_resolve_permission" => {
-                let res = self.server.resolve_action_rpc(arguments)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_list_hosts" => {
-                let hosts_file = crate::hosts::load_hosts_file(&self.server.home);
-                let peers: Vec<Value> = hosts_file
-                    .hosts
-                    .into_iter()
-                    .map(|h| {
-                        let transport = match &h.transport {
-                            canban_types::HostTransport::Local => "local",
-                            canban_types::HostTransport::Tcp { .. } => "tcp",
-                            canban_types::HostTransport::Ssh { .. } => "ssh",
-                        };
-                        json!({
-                            "id": h.id,
-                            "name": h.name,
-                            "enabled": h.enabled,
-                            "transport": transport,
-                        })
-                    })
-                    .collect();
-                Ok(McpToolCallResult::json(json!({
-                    "server_id": self.server.transport.identity,
-                    "primary_host_id": Value::Null,
-                    "is_primary": true,
-                    "hosts": peers,
-                })))
-            }
-            "canban_remote_call" => {
-                const REMOTE_CALL_ALLOWLIST: &[&str] = &[
-                    "app.state",
-                    "project.list",
-                    "project.get",
-                    "card.list",
-                    "card.get",
-                    "card.create",
-                    "card.update",
-                    "card.move",
-                    "card.resolve",
-                    "card.reopen",
-                    "card.archive",
-                    "card.comment",
-                    "comment.add",
-                    "timeline.list",
-                    "schedule.list",
-                    "schedule.run",
-                    "schedule.trigger",
-                    "workflow.sources",
-                    "workflow.get",
-                    "workflow.start",
-                    "workflow.trigger",
-                    "bot.list",
-                    "bot.get",
-                    "bot.memory.get",
-                    "chat.threads.list",
-                    "chat.messages.list",
-                    "chat.send",
-                    "action.list",
-                    "git.status",
-                    "git.diff",
-                    "git.log",
-                ];
-                let host_id = arguments
-                    .get("host_id")
-                    .and_then(Value::as_str)
-                    .context("host_id is required")?;
-                let method = arguments
-                    .get("method")
-                    .and_then(Value::as_str)
-                    .context("method is required")?;
-                let params = arguments
-                    .get("params")
-                    .cloned()
-                    .unwrap_or_else(|| json!({}));
-                let request_key = arguments
-                    .get("request_key")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|k| !k.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| format!("mcp-remote-{}", self.server.next_id()));
-                if host_id.trim().is_empty()
-                    || host_id == "local"
-                    || host_id == self.server.transport.identity
-                {
-                    bail!(
-                        "canban_remote_call cannot target the local host; use the domain-governed local MCP tools instead"
-                    );
-                }
-                if !REMOTE_CALL_ALLOWLIST.contains(&method) {
-                    bail!("Method '{method}' is not permitted via canban_remote_call");
-                }
-                let peer = crate::hosts::resolve_paired_peer(&self.server.home, host_id)?;
-                let response = if let Some(forwarder) = self.server.peer_forwarder() {
-                    let prepared = crate::hosts::prepare_peer_forward_params(
-                        &peer.id,
-                        method,
-                        params,
-                        &request_key,
-                    )?;
-                    forwarder(&peer, method, prepared, &request_key)?
-                } else {
-                    let local_home = self.server.home.clone();
-                    let req = crate::hosts::PeerForwardRequest {
-                        host_id: peer.id.clone(),
-                        method: method.to_owned(),
-                        params,
-                        request_key,
-                    };
-                    std::thread::spawn(move || -> Result<Value> {
-                        let rt = tokio::runtime::Builder::new_current_thread()
-                            .enable_all()
-                            .build()
-                            .context("build tokio runtime for remote peer call")?;
-                        rt.block_on(crate::hosts::forward_to_paired_peer(&local_home, req))
-                    })
-                    .join()
-                    .map_err(|_| anyhow::anyhow!("remote peer forwarding thread panicked"))??
+            self.server.call("card.move", move_params)?
+        } else {
+            self.server.call("card.update", params)?
+        };
+        Ok(McpToolCallResult::json(res))
+    }
+
+    fn execute_list_hosts(&self) -> Result<McpToolCallResult> {
+        let hosts_file = crate::hosts::load_hosts_file(&self.server.home);
+        let peers: Vec<Value> = hosts_file
+            .hosts
+            .into_iter()
+            .map(|h| {
+                let transport = match &h.transport {
+                    canban_types::HostTransport::Local => "local",
+                    canban_types::HostTransport::Tcp { .. } => "tcp",
+                    canban_types::HostTransport::Ssh { .. } => "ssh",
                 };
-                Ok(McpToolCallResult::json(response))
+                json!({
+                    "id": h.id,
+                    "name": h.name,
+                    "enabled": h.enabled,
+                    "transport": transport,
+                })
+            })
+            .collect();
+        Ok(McpToolCallResult::json(json!({
+            "server_id": self.server.transport.identity,
+            "primary_host_id": Value::Null,
+            "is_primary": true,
+            "hosts": peers,
+        })))
+    }
+
+    fn execute_remote_call(&self, arguments: Value) -> Result<McpToolCallResult> {
+        const REMOTE_CALL_ALLOWLIST: &[&str] = &[
+            "app.state",
+            "project.list",
+            "project.get",
+            "card.list",
+            "card.get",
+            "card.create",
+            "card.update",
+            "card.move",
+            "card.resolve",
+            "card.reopen",
+            "card.archive",
+            "card.comment",
+            "comment.add",
+            "timeline.list",
+            "schedule.list",
+            "schedule.run",
+            "schedule.trigger",
+            "workflow.sources",
+            "workflow.get",
+            "workflow.start",
+            "workflow.trigger",
+            "bot.list",
+            "bot.get",
+            "bot.memory.get",
+            "chat.threads.list",
+            "chat.messages.list",
+            "chat.send",
+            "action.list",
+            "git.status",
+            "git.diff",
+            "git.log",
+        ];
+        let host_id = arguments
+            .get("host_id")
+            .and_then(Value::as_str)
+            .context("host_id is required")?;
+        let method = arguments
+            .get("method")
+            .and_then(Value::as_str)
+            .context("method is required")?;
+        let params = arguments
+            .get("params")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        let request_key = arguments
+            .get("request_key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("mcp-remote-{}", self.server.next_id()));
+        if host_id.trim().is_empty()
+            || host_id == "local"
+            || host_id == self.server.transport.identity
+        {
+            bail!(
+                "canban_remote_call cannot target the local host; use the domain-governed local MCP tools instead"
+            );
+        }
+        if !REMOTE_CALL_ALLOWLIST.contains(&method) {
+            bail!("Method '{method}' is not permitted via canban_remote_call");
+        }
+        let peer = crate::hosts::resolve_paired_peer(&self.server.home, host_id)?;
+        let response = if let Some(forwarder) = self.server.peer_forwarder() {
+            let prepared =
+                crate::hosts::prepare_peer_forward_params(&peer.id, method, params, &request_key)?;
+            forwarder(&peer, method, prepared, &request_key)?
+        } else {
+            let local_home = self.server.home.clone();
+            let req = crate::hosts::PeerForwardRequest {
+                host_id: peer.id.clone(),
+                method: method.to_owned(),
+                params,
+                request_key,
+            };
+            std::thread::spawn(move || -> Result<Value> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .context("build tokio runtime for remote peer call")?;
+                rt.block_on(crate::hosts::forward_to_paired_peer(&local_home, req))
+            })
+            .join()
+            .map_err(|_| anyhow::anyhow!("remote peer forwarding thread panicked"))??
+        };
+        Ok(McpToolCallResult::json(response))
+    }
+
+    pub(crate) fn execute_tool_inner(
+        &self,
+        tool_name: &str,
+        arguments: Value,
+        claims: &McpTokenClaims,
+    ) -> Result<McpToolCallResult> {
+        let Some(tool_id) = McpToolId::from_name(tool_name) else {
+            bail!("Unsupported MCP tool: {tool_name}");
+        };
+        let (ctx, call, arguments) = self.prepare_invocation(tool_id, arguments, claims)?;
+        self.dispatch_tool(call, &ctx, arguments)
+    }
+
+    fn dispatch_tool(
+        &self,
+        call: PreparedMcpCall,
+        ctx: &McpInvocationContext<'_>,
+        arguments: Value,
+    ) -> Result<McpToolCallResult> {
+        match call {
+            PreparedMcpCall::Project { tool, project } => match tool {
+                ProjectScopedTool::WorktreeList => self.execute_worktree_list(&project),
+                ProjectScopedTool::WorktreeCreate => {
+                    self.execute_worktree_create(ctx, &project, &arguments)
+                }
+                ProjectScopedTool::WorktreeStatus => {
+                    self.execute_worktree_status(ctx, &project, &arguments)
+                }
+                ProjectScopedTool::WorktreeRemove => {
+                    self.execute_worktree_remove(&project, &arguments)
+                }
+                ProjectScopedTool::PrCreate => self.execute_pr_create(ctx, &project, &arguments),
+            },
+            PreparedMcpCall::BotSchedule(op) => {
+                let res = match op {
+                    BotScheduleOp::List => self.server.bot_schedule_list_rpc(arguments)?,
+                    BotScheduleOp::Create => self.server.bot_schedule_create_rpc(arguments)?,
+                    BotScheduleOp::Update => self.server.bot_schedule_update_rpc(arguments)?,
+                    BotScheduleOp::Delete => self.server.bot_schedule_delete_rpc(arguments)?,
+                };
+                Ok(McpToolCallResult::json(res))
             }
-            other => bail!("Unsupported MCP tool: {other}"),
+            PreparedMcpCall::ReviewCard { tool, card_id } => {
+                let method = match tool {
+                    ReviewCardTool::GetTask => "card.get",
+                    ReviewCardTool::GetDiff => "review.preview",
+                };
+                Ok(McpToolCallResult::json(
+                    self.server.call(method, json!({ "card_id": card_id }))?,
+                ))
+            }
+            PreparedMcpCall::ReviewRun { run_id, card_id } => Ok(McpToolCallResult::json(
+                self.server
+                    .stage_review_findings(&run_id, &card_id, &arguments)?,
+            )),
+            PreparedMcpCall::Standard(tool) => match tool {
+                // --- core ---
+                StandardTool::PostMessage => self.execute_post_message(ctx, &arguments),
+                StandardTool::AskUser => self.execute_ask_user(ctx, &arguments),
+                StandardTool::ListNeedsYou => {
+                    let limit = arguments
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(100) as usize;
+                    let scope_filter = arguments.get("scope_id").and_then(Value::as_str);
+                    let store = self.server.store.lock().unwrap();
+                    let mut actions = store
+                        .db()
+                        .list_pending_actions(Some(PendingActionStatus::Open), limit)?;
+                    if let Some(scope) = scope_filter {
+                        actions.retain(|a| a.scope_id.as_deref() == Some(scope));
+                    }
+                    Ok(McpToolCallResult::json(json!({ "actions": actions })))
+                }
+                // --- schedule ---
+                StandardTool::RetrySchedule => {
+                    let mut params = if arguments.is_object() {
+                        arguments
+                    } else {
+                        json!({})
+                    };
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.remove("execution");
+                    }
+                    Ok(McpToolCallResult::json(
+                        self.server.call("schedule.trigger", params)?,
+                    ))
+                }
+                // --- workflow ---
+                StandardTool::AutopilotStatus => Ok(McpToolCallResult::json(
+                    self.server.call("autopilot.status", arguments)?,
+                )),
+                StandardTool::AutopilotCheckpoint => Ok(McpToolCallResult::json(
+                    self.server.autopilot_checkpoint_rpc(arguments)?,
+                )),
+                StandardTool::AutopilotControl => self.execute_autopilot_control(ctx, arguments),
+                StandardTool::TriggerWorkflow => self.execute_trigger_workflow(arguments),
+                StandardTool::ApproveGate => {
+                    self.execute_workflow_gate_decision(arguments, "approve")
+                }
+                StandardTool::ReworkGate => {
+                    self.execute_workflow_gate_decision(arguments, "rework")
+                }
+                StandardTool::WorkflowCheck => {
+                    let params = self.normalize_workflow_authoring_params(arguments, ctx.claims)?;
+                    Ok(McpToolCallResult::json(
+                        self.server.call("workflow.check", params)?,
+                    ))
+                }
+                StandardTool::WorkflowApply => {
+                    let params = self.normalize_workflow_authoring_params(arguments, ctx.claims)?;
+                    Ok(McpToolCallResult::json(
+                        self.server.call("workflow.apply", params)?,
+                    ))
+                }
+                StandardTool::ReportOutcome => {
+                    let params = self.normalize_report_outcome_params(arguments, ctx);
+                    Ok(McpToolCallResult::json(
+                        self.server.call("execution.report", params)?,
+                    ))
+                }
+                // --- kanban ---
+                StandardTool::ListProjects => {
+                    let projects = self.server.store.lock().unwrap().db().list::<Project>()?;
+                    Ok(McpToolCallResult::json(json!({ "projects": projects })))
+                }
+                StandardTool::ListTasks => Ok(McpToolCallResult::json(
+                    self.server.call("card.list", arguments)?,
+                )),
+                StandardTool::GetTask => {
+                    let mut params = normalize_task_id_params(arguments, true);
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.entry("view".to_owned())
+                            .or_insert_with(|| json!("full"));
+                    }
+                    Ok(McpToolCallResult::json(
+                        self.server.call("card.get", params)?,
+                    ))
+                }
+                StandardTool::CreateTask => self.execute_create_task(ctx, arguments),
+                StandardTool::UpdateTask => self.execute_update_task(arguments),
+                StandardTool::ResolveTask => {
+                    let mut params = normalize_task_id_params(arguments, false);
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.remove("execution");
+                        obj.insert("agent".to_owned(), json!(true));
+                    }
+                    Ok(McpToolCallResult::json(
+                        self.server.call("card.resolve", params)?,
+                    ))
+                }
+                StandardTool::ReopenTask => {
+                    let mut params = normalize_task_id_params(arguments, false);
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.remove("execution");
+                    }
+                    Ok(McpToolCallResult::json(
+                        self.server.call("card.reopen", params)?,
+                    ))
+                }
+                StandardTool::ArchiveTask => {
+                    let mut params = normalize_task_id_params(arguments, false);
+                    if let Some(obj) = params.as_object_mut() {
+                        obj.remove("execution");
+                        let has_rev = obj.get("revision").is_some_and(|v| !v.is_null());
+                        if !has_rev
+                            && let Some(cid) = obj
+                                .get("card_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        {
+                            let rev = self
+                                .server
+                                .store
+                                .lock()
+                                .unwrap()
+                                .db()
+                                .get::<Card>(&cid)?
+                                .revision;
+                            obj.insert("revision".to_owned(), json!(rev));
+                        }
+                    }
+                    Ok(McpToolCallResult::json(
+                        self.server.call("card.archive", params)?,
+                    ))
+                }
+                StandardTool::BatchReport => {
+                    let params = self.normalize_batch_report_params(arguments);
+                    Ok(McpToolCallResult::json(
+                        self.server.call("batch.report", params)?,
+                    ))
+                }
+                // --- git ---
+                StandardTool::GetDiff => {
+                    let params = normalize_task_id_params(arguments, true);
+                    Ok(McpToolCallResult::json(
+                        self.server.call("review.preview", params)?,
+                    ))
+                }
+                // --- permission ---
+                StandardTool::ResolvePermission => Ok(McpToolCallResult::json(
+                    self.server.resolve_action_rpc(arguments)?,
+                )),
+                // --- cross_host ---
+                StandardTool::ListHosts => self.execute_list_hosts(),
+                StandardTool::RemoteCall => self.execute_remote_call(arguments),
+            },
         }
     }
 }
@@ -2486,7 +2801,7 @@ impl McpToolExecutor for AppMcpExecutor<'_> {
         reason: &str,
     ) -> Result<Option<McpToolCallResult>> {
         let now_ms = self.server.now_ms();
-        let thread_id = self.resolve_thread_for_claims(&arguments, claims);
+        let thread_id = Self::resolve_thread_for_claims(&arguments, claims);
         let action_id = format!("act-{}", self.server.next_id());
         let source_trust = claims.source_trust;
         let resource_ref = claims.resource_ref.clone();
@@ -2661,17 +2976,7 @@ impl AppServer {
             .get("tool")
             .and_then(Value::as_str)
             .context("mcp_approval action missing tool name")?;
-        // Normalize legacy pre-upgrade tool names persisted in in-flight PendingActions.
-        let normalized_tool_name = match tool_name {
-            "canban_dispatch_card" => "canban_create_task",
-            "canban_update_card" => "canban_update_task",
-            "canban_resolve_card" => "canban_resolve_task",
-            "canban_reopen_card" => "canban_reopen_task",
-            "canban_archive_card" => "canban_archive_task",
-            "canban_get_card" => "canban_get_task",
-            "canban_list_cards" => "canban_list_tasks",
-            other => other,
-        };
+        let normalized_tool_name = McpToolId::normalize_legacy_name(tool_name);
         let arguments = action
             .payload
             .get("arguments")
@@ -3217,22 +3522,21 @@ impl AppServer {
         None
     }
 
-    /// Compares post-turn Git state against `before` for a scoped thread and attaches
-    /// `RichEmbed(kind: "worktree")` on `msg_id` strictly for worktrees owned or known by this
+    /// Compares post-turn Git state against `obs.before` for a scoped thread and attaches
+    /// `RichEmbed(kind: "worktree")` on `obs.msg_id` strictly for worktrees owned or known by this
     /// thread (never cross-attributing worktrees owned by other Cards or threads, and guarding
     /// newly created unowned worktrees whenever concurrent competing turns ran on the project).
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attach_observed_git_changes_to_message(
-        &self,
-        thread_id: &str,
-        msg_id: &str,
-        acp_session_id: &str,
-        turn_cwd: &str,
-        saw_concurrent_at_settle: bool,
-        start_project_turn_epoch: u64,
-        cancel: &crate::acp_runtime::TurnCancelToken,
-        before: &[ProjectGitTurnSnapshot],
-    ) {
+    pub(crate) fn attach_observed_git_changes_to_message(&self, obs: PostTurnGitObservation<'_>) {
+        let PostTurnGitObservation {
+            thread_id,
+            msg_id,
+            acp_session_id,
+            turn_cwd,
+            saw_concurrent_at_settle,
+            start_project_turn_epoch,
+            cancel,
+            before,
+        } = obs;
         if before.is_empty()
             || cancel.is_cancelled()
             || !self.can_attach_post_turn_git_changes(thread_id, msg_id, acp_session_id)
@@ -3514,6 +3818,18 @@ impl AppServer {
             }
         }
     }
+}
+
+/// Cohesive parameter bundle for post-turn Git change observation and worktree embed attachment.
+pub(crate) struct PostTurnGitObservation<'a> {
+    pub(crate) thread_id: &'a str,
+    pub(crate) msg_id: &'a str,
+    pub(crate) acp_session_id: &'a str,
+    pub(crate) turn_cwd: &'a str,
+    pub(crate) saw_concurrent_at_settle: bool,
+    pub(crate) start_project_turn_epoch: u64,
+    pub(crate) cancel: &'a crate::acp_runtime::TurnCancelToken,
+    pub(crate) before: &'a [ProjectGitTurnSnapshot],
 }
 
 pub(crate) struct WorktreeGitFingerprint {

@@ -1960,27 +1960,31 @@ impl AppServer {
                         }
                         if srv.platform.inline_workers {
                             srv.attach_observed_git_changes_to_message(
-                                &tid,
-                                &mid,
-                                &sid,
-                                &turn_cwd,
-                                saw_concurrent_at_settle,
-                                start_project_turn_epoch,
-                                &cancel_git,
-                                &git_before,
+                                crate::mcp::PostTurnGitObservation {
+                                    thread_id: &tid,
+                                    msg_id: &mid,
+                                    acp_session_id: &sid,
+                                    turn_cwd: &turn_cwd,
+                                    saw_concurrent_at_settle,
+                                    start_project_turn_epoch,
+                                    cancel: &cancel_git,
+                                    before: &git_before,
+                                },
                             );
                         } else {
                             let srv_blocking = Arc::clone(&srv);
                             let _ = tokio::task::spawn_blocking(move || {
                                 srv_blocking.attach_observed_git_changes_to_message(
-                                    &tid,
-                                    &mid,
-                                    &sid,
-                                    &turn_cwd,
-                                    saw_concurrent_at_settle,
-                                    start_project_turn_epoch,
-                                    &cancel_git,
-                                    &git_before,
+                                    crate::mcp::PostTurnGitObservation {
+                                        thread_id: &tid,
+                                        msg_id: &mid,
+                                        acp_session_id: &sid,
+                                        turn_cwd: &turn_cwd,
+                                        saw_concurrent_at_settle,
+                                        start_project_turn_epoch,
+                                        cancel: &cancel_git,
+                                        before: &git_before,
+                                    },
                                 );
                             })
                             .await;
