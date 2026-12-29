@@ -51,6 +51,188 @@ fn expand_schedule_placeholders(
         .replace("{{rule}}", rule_id)
 }
 
+fn resolve_schedule_runtime_target(db: Db<'_>, target: Option<&str>) -> Result<Option<String>> {
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    if let Some(bot) = crate::sessions::find_bot_by_target(db, target)? {
+        ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
+        let a = bot.acp_agent.trim();
+        if !a.is_empty() {
+            Ok(Some(a.to_owned()))
+        } else if !canban_types::is_legacy_role_id(&bot.profile_id)
+            && !bot.profile_id.trim().is_empty()
+        {
+            Ok(Some(bot.profile_id.trim().to_owned()))
+        } else {
+            Ok(None)
+        }
+    } else {
+        Ok(Some(target.to_owned()))
+    }
+}
+
+enum CardlessFailure<'a> {
+    MissingTerminalId(&'a str),
+    MissingTerminalOrRuntime(&'a str),
+    TerminalExited {
+        replaced: bool,
+        replaced_err: String,
+        output_path: Option<String>,
+    },
+}
+
+/// Cohesive lifecycle helper for `ScheduledRun` state predicates, DB transitions,
+/// and cardless completion summaries.
+struct ScheduledRunLifecycle<'a> {
+    server: &'a AppServer,
+}
+
+impl<'a> ScheduledRunLifecycle<'a> {
+    fn new(server: &'a AppServer) -> Self {
+        Self { server }
+    }
+
+    fn is_in_flight(run: &ScheduledRun) -> bool {
+        matches!(
+            run.state.as_str(),
+            "starting" | "unknown" | "running" | "working" | "blocked"
+        )
+    }
+
+    fn is_cancellable_orphan(run: &ScheduledRun) -> bool {
+        run.active() || matches!(run.state.as_str(), "blocked" | "waiting_bot_ask")
+    }
+
+    fn is_settled(run: &ScheduledRun) -> bool {
+        matches!(run.state.as_str(), "completed" | "failed")
+    }
+
+    fn is_step_in_flight(step: &ScheduledStepRecord) -> bool {
+        matches!(step.state.as_str(), "running" | "blocked")
+    }
+
+    fn fail_queued_run(
+        db: Db<'_>,
+        run: &mut ScheduledRun,
+        reason: String,
+        now_ms: u64,
+    ) -> Result<bool> {
+        run.state = "failed".into();
+        run.error = Some(reason);
+        run.completed_at = Some(now_ms);
+        run.updated_at = now_ms;
+        db.save(run)?;
+        run.terminal_id
+            .as_deref()
+            .map(|tid| finish_non_launched_scheduled_terminal(db, tid))
+            .transpose()
+            .map(|opt| opt.unwrap_or(false))
+    }
+
+    fn fail_in_flight(
+        &self,
+        run: &ScheduledRun,
+        now_ms: u64,
+        failure: CardlessFailure<'_>,
+    ) -> Result<()> {
+        if !Self::is_in_flight(run) {
+            return Ok(());
+        }
+        let require_no_terminal = matches!(failure, CardlessFailure::MissingTerminalId(_));
+        let agent_step_only = !require_no_terminal;
+        self.server.store.lock().unwrap().write(|db| {
+            let mut cur: ScheduledRun = db.get(&run.id)?;
+            if (require_no_terminal && cur.terminal_id.is_some()) || !Self::is_in_flight(&cur) {
+                return Ok(());
+            }
+            let (err, out_path) = match failure {
+                CardlessFailure::MissingTerminalId(msg)
+                | CardlessFailure::MissingTerminalOrRuntime(msg) => {
+                    (cur.error.clone().unwrap_or_else(|| msg.to_owned()), None)
+                }
+                CardlessFailure::TerminalExited {
+                    replaced,
+                    replaced_err,
+                    output_path,
+                } => {
+                    let err = if replaced {
+                        replaced_err
+                    } else if cur.state == "blocked" {
+                        "Scheduled Agent terminal exited while waiting for decision".into()
+                    } else if cur.state == "unknown" {
+                        cur.error.clone().unwrap_or_else(|| {
+                            "Scheduled Agent terminal finished before reporting an outcome".into()
+                        })
+                    } else {
+                        "Scheduled Agent exited without reporting an outcome".into()
+                    };
+                    (err, output_path)
+                }
+            };
+            cur.state = "failed".into();
+            cur.error = Some(err);
+            cur.completed_at = Some(now_ms);
+            cur.updated_at = now_ms;
+            if let Some(step) = cur
+                .steps
+                .iter_mut()
+                .rev()
+                .find(|s| (!agent_step_only || s.kind == "agent") && Self::is_step_in_flight(s))
+            {
+                step.state = "failed".into();
+            }
+            if let Some(path) = out_path {
+                cur.output_path = Some(path);
+            }
+            db.save(&cur)?;
+            Ok(())
+        })?;
+        self.server.emit("schedules", None);
+        Ok(())
+    }
+
+    fn complete_cardless_workflow(
+        &self,
+        run: &ScheduledRun,
+        schedule_bot: Option<&str>,
+        script_notes: &[String],
+        default_summary: &str,
+        resource_ref: Option<ResourceRef>,
+    ) -> Result<()> {
+        let summary = if script_notes.is_empty() {
+            default_summary.to_owned()
+        } else {
+            script_notes.join("; ")
+        };
+        if let Some(target_bot) = schedule_bot
+            && !run.steps.iter().any(|s| s.kind == "bot_post")
+        {
+            let now_ms = self.server.now_ms();
+            self.server.store.lock().unwrap().write(|db| {
+                let summary_title = format!("{} #{}", run.workflow_name, run.number);
+                super::workflow::BotPostRequest {
+                    target: super::workflow::BotMessageTarget {
+                        bot_ref: Some(target_bot),
+                        project_id: Some(run.project_id.as_str()),
+                        card_id: run.card_id.as_deref(),
+                    },
+                    title: Some(&summary_title),
+                    message: &summary,
+                    embed: None,
+                    resource_ref,
+                    client_request_key: Some(format!("sched:{}:summary", run.id)),
+                }
+                .persist(db, self.server.platform.id_gen.as_ref(), now_ms)?;
+                Ok(())
+            })?;
+            self.server.emit("chat", None);
+        }
+        self.server
+            .complete_script_only_scheduled_run(run, "completed", Some(summary), None)
+    }
+}
+
 fn finish_non_launched_scheduled_terminal(db: Db<'_>, terminal_id: &str) -> Result<bool> {
     let Ok(mut entry) = db.get::<TerminalEntry>(terminal_id) else {
         return Ok(false);
@@ -268,7 +450,7 @@ pub(super) fn sync_scope_schedules(
         for mut run in db.list::<ScheduledRun>()? {
             if !run.creates_card
                 && removed_schedule_ids.contains(&run.schedule_id)
-                && (run.active() || matches!(run.state.as_str(), "blocked" | "waiting_bot_ask"))
+                && ScheduledRunLifecycle::is_cancellable_orphan(&run)
             {
                 cancel_orphaned_cardless_run(db, &mut run, "Schedule was deleted", now_ms)?;
             }
@@ -319,9 +501,7 @@ pub(super) fn reconcile_startup(db: Db<'_>, now_ms: u64) -> Result<()> {
                 r.terminal.is_some() && r.state != "finished" && r.connection != "replaced"
             });
 
-        if !schedule_exists
-            && (run.active() || matches!(run.state.as_str(), "blocked" | "waiting_bot_ask"))
-        {
+        if !schedule_exists && ScheduledRunLifecycle::is_cancellable_orphan(&run) {
             // Cancel orphaned runs even when a live PTY exists; `finish_non_launched_scheduled_terminal`
             // leaves live/unknown PTYs intact so `observe_and_reclaim_cardless_schedules` kills them
             // via Herdr on the first runtime tick.
@@ -329,12 +509,7 @@ pub(super) fn reconcile_startup(db: Db<'_>, now_ms: u64) -> Result<()> {
             continue;
         }
 
-        if run.terminal_id.is_none()
-            && matches!(
-                run.state.as_str(),
-                "starting" | "running" | "working" | "unknown" | "blocked"
-            )
-        {
+        if run.terminal_id.is_none() && ScheduledRunLifecycle::is_in_flight(&run) {
             run.state = "failed".into();
             run.error = Some(
                 "AppServer restarted while scheduled script run was in flight; not automatically replayed"
@@ -343,7 +518,7 @@ pub(super) fn reconcile_startup(db: Db<'_>, now_ms: u64) -> Result<()> {
             run.completed_at = Some(now_ms);
             run.updated_at = now_ms;
             for step in &mut run.steps {
-                if matches!(step.state.as_str(), "running" | "blocked") {
+                if ScheduledRunLifecycle::is_step_in_flight(step) {
                     step.state = "failed".into();
                 }
             }
@@ -435,18 +610,32 @@ impl ScheduleTriggerKind {
     }
 }
 
+/// Cohesive parameter object for firing one scheduled task invocation
+/// (either a cron tick or a manual `schedule.trigger`).
+pub(super) struct ScheduleFireRequest<'a> {
+    pub home: &'a Path,
+    pub config: &'a Config,
+    pub schedule_id: &'a str,
+    pub trigger: ScheduleTriggerKind,
+    pub now_ms: u64,
+    pub id_gen: &'a dyn canban_types::IdGen,
+}
+
 /// Fires one scheduled task invocation (either cron tick or manual `schedule.trigger`),
 /// creating either a scheduled Board Card + `WorkflowRun` or a queued Cardless `ScheduledRun`
 /// (with lazy `TerminalEntry` creation when `start_step` is an `Agent` step).
 pub(super) fn fire_schedule(
     db: Db<'_>,
-    home: &Path,
-    config: &Config,
-    schedule_id: &str,
-    trigger: ScheduleTriggerKind,
-    now_ms: u64,
-    id_gen: &dyn canban_types::IdGen,
+    req: ScheduleFireRequest<'_>,
 ) -> Result<(ScheduledRun, Option<String>)> {
+    let ScheduleFireRequest {
+        home,
+        config,
+        schedule_id,
+        trigger,
+        now_ms,
+        id_gen,
+    } = req;
     let scheduled_at = trigger.scheduled_at(now_ms);
     let trigger_kind = trigger.as_str();
     let allow_disabled_manual = trigger.allow_disabled();
@@ -653,25 +842,7 @@ pub(super) fn fire_schedule(
             .filter(|id| !canban_types::is_legacy_role_id(id))
             .map(str::to_owned);
         let selected_profile = if starts_with_agent {
-            let explicit_rt = if let Some(ref target) = step_prof {
-                if let Some(bot) = crate::sessions::find_bot_by_target(db, target)? {
-                    ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
-                    let a = bot.acp_agent.trim();
-                    if !a.is_empty() {
-                        Some(a.to_owned())
-                    } else if !canban_types::is_legacy_role_id(&bot.profile_id)
-                        && !bot.profile_id.trim().is_empty()
-                    {
-                        Some(bot.profile_id.trim().to_owned())
-                    } else {
-                        None
-                    }
-                } else {
-                    Some(target.clone())
-                }
-            } else {
-                None
-            };
+            let explicit_rt = resolve_schedule_runtime_target(db, step_prof.as_deref())?;
             Some(canban_scheduler::select_in_project(
                 config,
                 project_opt.as_ref(),
@@ -870,7 +1041,7 @@ impl AppServer {
             if rt.state == "finished" {
                 continue;
             }
-            if matches!(run.state.as_str(), "completed" | "failed") {
+            if ScheduledRunLifecycle::is_settled(run) {
                 if let Some(req_at) = run.close_requested_at {
                     consider(req_at.saturating_add(SCHEDULE_GRACEFUL_EXIT_TIMEOUT_MS + 1));
                 } else if !self.presence.is_protected(tid, None, now_ms)
@@ -1426,12 +1597,14 @@ impl AppServer {
                         }
                         if let Ok((_, card_id)) = fire_schedule(
                             db,
-                            &self.home,
-                            &config,
-                            &schedule_id,
-                            ScheduleTriggerKind::Cron { scheduled_at },
-                            tick_ms,
-                            self.platform.id_gen.as_ref(),
+                            ScheduleFireRequest {
+                                home: &self.home,
+                                config: &config,
+                                schedule_id: &schedule_id,
+                                trigger: ScheduleTriggerKind::Cron { scheduled_at },
+                                now_ms: tick_ms,
+                                id_gen: self.platform.id_gen.as_ref(),
+                            },
                         ) {
                             if let Some(cid) = card_id {
                                 emitted_cards.push(cid);
@@ -1465,117 +1638,43 @@ impl AppServer {
         let snapshot = self.snapshot()?;
         let now_ms = self.now_ms();
         let client = self.herdr_client();
+        let lifecycle = ScheduledRunLifecycle::new(self);
         for run in snapshot.scheduled_runs.iter().filter(|r| !r.creates_card) {
             let Some(tid) = run.terminal_id.as_deref() else {
-                if matches!(
-                    run.state.as_str(),
-                    "blocked" | "unknown" | "starting" | "running" | "working"
-                ) {
-                    self.store.lock().unwrap().write(|db| {
-                        let mut cur: ScheduledRun = db.get(&run.id)?;
-                        if cur.terminal_id.is_none()
-                            && matches!(
-                                cur.state.as_str(),
-                                "blocked" | "unknown" | "starting" | "running" | "working"
-                            )
-                        {
-                            cur.state = "failed".into();
-                            if cur.error.is_none() {
-                                cur.error =
-                                    Some("Scheduled Agent terminal is no longer available".into());
-                            }
-                            cur.completed_at = Some(now_ms);
-                            cur.updated_at = now_ms;
-                            if let Some(step) = cur
-                                .steps
-                                .iter_mut()
-                                .rev()
-                                .find(|s| matches!(s.state.as_str(), "running" | "blocked"))
-                            {
-                                step.state = "failed".into();
-                            }
-                            db.save(&cur)?;
-                        }
-                        Ok(())
-                    })?;
-                    self.emit("schedules", None);
-                }
+                lifecycle.fail_in_flight(
+                    run,
+                    now_ms,
+                    CardlessFailure::MissingTerminalId(
+                        "Scheduled Agent terminal is no longer available",
+                    ),
+                )?;
                 continue;
             };
             let Some(entry) = snapshot.terminals.iter().find(|t| t.id == tid) else {
-                if matches!(
-                    run.state.as_str(),
-                    "starting" | "unknown" | "running" | "working" | "blocked"
-                ) {
-                    self.store.lock().unwrap().write(|db| {
-                        let mut cur: ScheduledRun = db.get(&run.id)?;
-                        if matches!(
-                            cur.state.as_str(),
-                            "starting" | "unknown" | "running" | "working" | "blocked"
-                        ) {
-                            cur.state = "failed".into();
-                            if cur.error.is_none() {
-                                cur.error =
-                                    Some("Scheduled Agent terminal is no longer available".into());
-                            }
-                            cur.completed_at = Some(now_ms);
-                            cur.updated_at = now_ms;
-                            if let Some(step) = cur.steps.iter_mut().rev().find(|s| {
-                                s.kind == "agent"
-                                    && matches!(s.state.as_str(), "running" | "blocked")
-                            }) {
-                                step.state = "failed".into();
-                            }
-                            db.save(&cur)?;
-                        }
-                        Ok(())
-                    })?;
-                    self.emit("schedules", None);
-                }
+                lifecycle.fail_in_flight(
+                    run,
+                    now_ms,
+                    CardlessFailure::MissingTerminalOrRuntime(
+                        "Scheduled Agent terminal is no longer available",
+                    ),
+                )?;
                 continue;
             };
             let Some(rt) = entry.runtime.as_ref() else {
-                if matches!(
-                    run.state.as_str(),
-                    "starting" | "unknown" | "running" | "working" | "blocked"
-                ) {
-                    self.store.lock().unwrap().write(|db| {
-                        let mut cur: ScheduledRun = db.get(&run.id)?;
-                        if matches!(
-                            cur.state.as_str(),
-                            "starting" | "unknown" | "running" | "working" | "blocked"
-                        ) {
-                            cur.state = "failed".into();
-                            if cur.error.is_none() {
-                                cur.error = Some(
-                                    "Scheduled Agent terminal runtime is no longer available"
-                                        .into(),
-                                );
-                            }
-                            cur.completed_at = Some(now_ms);
-                            cur.updated_at = now_ms;
-                            if let Some(step) = cur.steps.iter_mut().rev().find(|s| {
-                                s.kind == "agent"
-                                    && matches!(s.state.as_str(), "running" | "blocked")
-                            }) {
-                                step.state = "failed".into();
-                            }
-                            db.save(&cur)?;
-                        }
-                        Ok(())
-                    })?;
-                    self.emit("schedules", None);
-                }
+                lifecycle.fail_in_flight(
+                    run,
+                    now_ms,
+                    CardlessFailure::MissingTerminalOrRuntime(
+                        "Scheduled Agent terminal runtime is no longer available",
+                    ),
+                )?;
                 continue;
             };
 
             if rt.state == "finished" || rt.connection == "replaced" {
                 let replaced = rt.connection == "replaced";
-                if matches!(
-                    run.state.as_str(),
-                    "starting" | "unknown" | "running" | "working" | "blocked"
-                ) {
-                    let out_path = if replaced {
+                if ScheduledRunLifecycle::is_in_flight(run) {
+                    let output_path = if replaced {
                         None
                     } else {
                         self.capture_scheduled_output(&run.id, entry).ok().flatten()
@@ -1583,43 +1682,15 @@ impl AppServer {
                     let replaced_err = rt.error.clone().unwrap_or_else(|| {
                         "Original Core identity changed; scheduled run interrupted".into()
                     });
-                    self.store.lock().unwrap().write(|db| {
-                        let mut cur: ScheduledRun = db.get(&run.id)?;
-                        if matches!(
-                            cur.state.as_str(),
-                            "starting" | "unknown" | "running" | "working" | "blocked"
-                        ) {
-                            let was_blocked = cur.state == "blocked";
-                            let was_unknown = cur.state == "unknown";
-                            cur.state = "failed".into();
-                            cur.error = Some(if replaced {
-                                replaced_err.clone()
-                            } else if was_blocked {
-                                "Scheduled Agent terminal exited while waiting for decision".into()
-                            } else if was_unknown {
-                                cur.error.clone().unwrap_or_else(|| {
-                                    "Scheduled Agent terminal finished before reporting an outcome"
-                                        .into()
-                                })
-                            } else {
-                                "Scheduled Agent exited without reporting an outcome".into()
-                            });
-                            cur.completed_at = Some(now_ms);
-                            cur.updated_at = now_ms;
-                            if let Some(step) = cur.steps.iter_mut().rev().find(|s| {
-                                s.kind == "agent"
-                                    && matches!(s.state.as_str(), "running" | "blocked")
-                            }) {
-                                step.state = "failed".into();
-                            }
-                            if out_path.is_some() {
-                                cur.output_path = out_path;
-                            }
-                            db.save(&cur)?;
-                        }
-                        Ok(())
-                    })?;
-                    self.emit("schedules", None);
+                    lifecycle.fail_in_flight(
+                        run,
+                        now_ms,
+                        CardlessFailure::TerminalExited {
+                            replaced,
+                            replaced_err,
+                            output_path,
+                        },
+                    )?;
                 }
                 if replaced && rt.state != "finished" {
                     self.mark_scheduled_terminal_finished(tid);
@@ -1701,7 +1772,7 @@ impl AppServer {
                 continue;
             }
 
-            if !matches!(run.state.as_str(), "completed" | "failed") {
+            if !ScheduledRunLifecycle::is_settled(run) {
                 continue;
             }
             let Some(addr) = rt.terminal.as_deref() else {
@@ -2205,17 +2276,12 @@ impl AppServer {
                 match db.get(&run.project_id) {
                     Ok(proj) => Some(proj),
                     Err(e) => {
-                        run.state = "failed".into();
-                        run.error = Some(format!("Scheduled project unavailable: {e:#}"));
-                        run.completed_at = Some(now_ms);
-                        run.updated_at = now_ms;
-                        db.save(&run)?;
-                        let term_changed = run
-                            .terminal_id
-                            .as_deref()
-                            .map(|tid| finish_non_launched_scheduled_terminal(db, tid))
-                            .transpose()?
-                            .unwrap_or(false);
+                        let term_changed = ScheduledRunLifecycle::fail_queued_run(
+                            db,
+                            &mut run,
+                            format!("Scheduled project unavailable: {e:#}"),
+                            now_ms,
+                        )?;
                         cleanup_emits = (true, term_changed, false);
                         return Ok(None);
                     }
@@ -2224,17 +2290,12 @@ impl AppServer {
             let rev: WorkflowRevision = match super::workflow::published(db, &run.workflow_id) {
                 Ok(rev) => rev,
                 Err(e) => {
-                    run.state = "failed".into();
-                    run.error = Some(format!("Scheduled workflow unavailable: {e:#}"));
-                    run.completed_at = Some(now_ms);
-                    run.updated_at = now_ms;
-                    db.save(&run)?;
-                    let term_changed = run
-                        .terminal_id
-                        .as_deref()
-                        .map(|tid| finish_non_launched_scheduled_terminal(db, tid))
-                        .transpose()?
-                        .unwrap_or(false);
+                    let term_changed = ScheduledRunLifecycle::fail_queued_run(
+                        db,
+                        &mut run,
+                        format!("Scheduled workflow unavailable: {e:#}"),
+                        now_ms,
+                    )?;
                     cleanup_emits = (true, term_changed, false);
                     return Ok(None);
                 }
@@ -2391,40 +2452,13 @@ impl AppServer {
                 return Ok(());
             }
             let Some(step_id) = step_cursor.clone() else {
-                let summary = if script_notes.is_empty() {
-                    "Scheduled script workflow completed".to_owned()
-                } else {
-                    script_notes.join("; ")
-                };
-                if let Some(target_bot) = schedule_bot
-                    && !run.steps.iter().any(|s| s.kind == "bot_post")
-                {
-                    let now_ms = self.now_ms();
-                    self.store.lock().unwrap().write(|db| {
-                        let summary_title = format!("{} #{}", run.workflow_name, run.number);
-                        super::workflow::BotPostRequest {
-                            target: super::workflow::BotMessageTarget {
-                                bot_ref: Some(target_bot),
-                                project_id: Some(run.project_id.as_str()),
-                                card_id: run.card_id.as_deref(),
-                            },
-                            title: Some(&summary_title),
-                            message: &summary,
-                            embed: None,
-                            resource_ref: run_resource_ref.clone(),
-                            client_request_key: Some(format!("sched:{}:summary", run.id)),
-                        }
-                        .persist(
-                            db,
-                            self.platform.id_gen.as_ref(),
-                            now_ms,
-                        )?;
-                        Ok(())
-                    })?;
-                    self.emit("chat", None);
-                }
-                self.complete_script_only_scheduled_run(run, "completed", Some(summary), None)?;
-                return Ok(());
+                return ScheduledRunLifecycle::new(self).complete_cardless_workflow(
+                    run,
+                    schedule_bot,
+                    &script_notes,
+                    "Scheduled script workflow completed",
+                    run_resource_ref,
+                );
             };
             let step = rev
                 .definition
@@ -2433,40 +2467,13 @@ impl AppServer {
                 .with_context(|| format!("Unknown scheduled step `{step_id}`"))?;
             match step {
                 WorkflowStep::Complete => {
-                    let summary = if script_notes.is_empty() {
-                        "Scheduled workflow completed".to_owned()
-                    } else {
-                        script_notes.join("; ")
-                    };
-                    if let Some(target_bot) = schedule_bot
-                        && !run.steps.iter().any(|s| s.kind == "bot_post")
-                    {
-                        let now_ms = self.now_ms();
-                        self.store.lock().unwrap().write(|db| {
-                            let summary_title = format!("{} #{}", run.workflow_name, run.number);
-                            super::workflow::BotPostRequest {
-                                target: super::workflow::BotMessageTarget {
-                                    bot_ref: Some(target_bot),
-                                    project_id: Some(run.project_id.as_str()),
-                                    card_id: run.card_id.as_deref(),
-                                },
-                                title: Some(&summary_title),
-                                message: &summary,
-                                embed: None,
-                                resource_ref: run_resource_ref.clone(),
-                                client_request_key: Some(format!("sched:{}:summary", run.id)),
-                            }
-                            .persist(
-                                db,
-                                self.platform.id_gen.as_ref(),
-                                now_ms,
-                            )?;
-                            Ok(())
-                        })?;
-                        self.emit("chat", None);
-                    }
-                    self.complete_script_only_scheduled_run(run, "completed", Some(summary), None)?;
-                    return Ok(());
+                    return ScheduledRunLifecycle::new(self).complete_cardless_workflow(
+                        run,
+                        schedule_bot,
+                        &script_notes,
+                        "Scheduled workflow completed",
+                        run_resource_ref,
+                    );
                 }
                 WorkflowStep::Notify { message, next } => {
                     script_notes.push(message.clone());
@@ -2810,27 +2817,7 @@ impl AppServer {
                             .filter(|id| !canban_types::is_legacy_role_id(id));
                         let resolved_rt = {
                             let store = self.store.lock().unwrap();
-                            let db = store.db();
-                            if let Some(target) = explicit_rt {
-                                if let Some(bot) = crate::sessions::find_bot_by_target(db, target)?
-                                {
-                                    ensure!(bot.enabled, "Bot '{}' is disabled", bot.name);
-                                    let a = bot.acp_agent.trim();
-                                    if !a.is_empty() {
-                                        Some(a.to_owned())
-                                    } else if !canban_types::is_legacy_role_id(&bot.profile_id)
-                                        && !bot.profile_id.trim().is_empty()
-                                    {
-                                        Some(bot.profile_id.trim().to_owned())
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    Some(target.to_owned())
-                                }
-                            } else {
-                                None
-                            }
+                            resolve_schedule_runtime_target(store.db(), explicit_rt)?
                         };
                         let prof = canban_scheduler::select_in_project(
                             &config,
@@ -3168,7 +3155,7 @@ impl AppServer {
                 }
                 cur.updated_at = now_ms;
                 for step in &mut cur.steps {
-                    if matches!(step.state.as_str(), "running" | "blocked") {
+                    if ScheduledRunLifecycle::is_step_in_flight(step) {
                         step.state = "cancelled".into();
                     }
                 }
@@ -3808,12 +3795,14 @@ impl AppServer {
                     let now_ms = self.now_ms();
                     let (run, card_id) = fire_schedule(
                         db,
-                        &self.home,
-                        &config,
-                        &schedule_id,
-                        ScheduleTriggerKind::Manual,
-                        now_ms,
-                        self.platform.id_gen.as_ref(),
+                        ScheduleFireRequest {
+                            home: &self.home,
+                            config: &config,
+                            schedule_id: &schedule_id,
+                            trigger: ScheduleTriggerKind::Manual,
+                            now_ms,
+                            id_gen: self.platform.id_gen.as_ref(),
+                        },
                     )?;
                     created_card = card_id;
                     Ok(serde_json::to_value(run)?)
