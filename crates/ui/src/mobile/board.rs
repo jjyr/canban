@@ -1409,7 +1409,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             }
             let tone = crate::autopilot::autopilot_tone(ap.status, ap.pause_reason);
             let fg = crate::autopilot::autopilot_fg(tone);
-            let pill_text = crate::autopilot::autopilot_compact_pill_label(ap, &snap, true);
+            let pill_text = crate::autopilot::autopilot_compact_pill_label(ap, &snap, false);
             let pid_sheet = pid.clone();
             let pid_act = pid.clone();
             let rev = Some(ap.revision);
@@ -1485,7 +1485,8 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                                 .text_color(TEXT)
                                 .tabular_nums()
                                 .truncate(),
-                        ),
+                        )
+                        .child(text("›").text_size(px(14.)).text_color(MUTED)),
                 )
                 .trailing(right_btn)
                 .into_element()

@@ -2,7 +2,7 @@
 
 Canban is a Kanban-centered engineering workbench built in Rust: a standalone `AppServer` (`canban serve` / remote `canband`) owns SQLite persistence, the Workflow Engine, Scheduler, 100% ACP agent execution, and embedded `canban-pty` (`libghostty-vt`), serving a native NSH Desktop UI (`canban-ui`), a Mobile Web App PWA (`canban-web` / `canban-web-app`), `canban-ios`, and the `canban` CLI.
 
-Code and public APIs are the single source of truth. `docs/` keeps only the five core invariant guides below.
+Code and public APIs are the single source of truth. `docs/` keeps only the core invariant guides below.
 
 ## Code-of-Truth Pointers
 
@@ -17,6 +17,7 @@ Code and public APIs are the single source of truth. `docs/` keeps only the five
 | Document | Scope |
 | --- | --- |
 | [Architecture](architecture.md) | Crate boundaries, `~/.canban/` ownership, acyclic dependency rule, bounded `Snapshot` & write-receipt contracts |
+| [Bot Autopilot](autopilot.md) | Per-project autonomous queue execution, Desktop & Mobile controls, card cap inheritance, debounce/circuit breakers, RPCs & MCP tools |
 | [UI Architecture](ui-architecture.md) | `canban-ui-kit` API as UI source of truth, hard UI invariants, element budgets, `ui-snap` visual loop, NSH workarounds |
 | [Development Guide](development.md) | Naming, Apache-2.0 license, deterministic `Clock`/`canban-exec` rules, branch-scoped `dev` isolation, release pointers |
 | [Deterministic Simulation Testing (DST)](dst.md) | Turmoil-backed `canban-sim` architecture, failpoints, `InvariantOracle`, regression corpus, and CI gates |

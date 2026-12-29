@@ -543,7 +543,8 @@ pub fn autopilot_control_body(
                         .child(
                             view()
                                 .rounded(px(RADIUS_SM))
-                                .bg(SURFACE)
+                                .bg(INSET)
+                                .px_1()
                                 .overflow_hidden()
                                 .child(
                                     cell_field(
@@ -592,7 +593,8 @@ pub fn autopilot_control_body(
                         .child(
                             view()
                                 .rounded(px(RADIUS_SM))
-                                .bg(SURFACE)
+                                .bg(INSET)
+                                .px_1()
                                 .overflow_hidden()
                                 .child(
                                     cell_field(
@@ -655,7 +657,7 @@ pub fn autopilot_control_body(
                         ),
                 )
                 .child(
-                    text(format!("cycle {}/{}", ap.wakeup_count, ap.max_wakeups))
+                    text(format!("Cycle {}/{}", ap.wakeup_count, ap.max_wakeups))
                         .font_family(MONO_FONT)
                         .text_size(px(CAPTION_SIZE))
                         .text_color(MUTED),

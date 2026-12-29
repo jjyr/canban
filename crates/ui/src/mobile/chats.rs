@@ -306,7 +306,29 @@ fn build_thread_view_model(ui: Ui, thread_id: &str) -> ChatThreadViewModel {
             .or_else(|| thread.and_then(|t| t.scope_id.clone()))
             .or_else(|| chat_state::card_for_thread(s, thread_id).map(|c| c.project_id.clone()))
             .or_else(|| bot.and_then(|b| b.scope_id.clone()));
-        let subtitle = if is_conversation || is_autopilot {
+        let subtitle = if is_autopilot {
+            let proj_label = scope_id
+                .as_deref()
+                .filter(|pid| !is_global_project(pid))
+                .and_then(|pid| {
+                    s.projects.iter().find(|p| {
+                        p.id == pid
+                            || (s.host_of(&p.id) == thread_host
+                                && strip_host_prefix(&p.id) == strip_host_prefix(pid))
+                    })
+                })
+                .map(|p| p.name.clone());
+            let ap_status = scope_id
+                .as_deref()
+                .and_then(|pid| crate::autopilot::autopilot_for_project(s, pid))
+                .map(|ap| crate::autopilot::autopilot_status_label(ap.status));
+            match (proj_label, ap_status) {
+                (Some(p), Some(st)) => Some(format!("{p} · {st}")),
+                (Some(p), None) => Some(p),
+                (None, Some(st)) => Some(st.to_owned()),
+                (None, None) => None,
+            }
+        } else if is_conversation {
             let label = match scope_id.as_deref() {
                 None => chat_state::general_display_name(s, &thread_host),
                 Some(pid) if is_global_project(pid) => {
@@ -2805,7 +2827,10 @@ fn pushed_page_shell(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    Some(sub) if !m.acp_label.trim().is_empty() => {
+                    Some(sub)
+                        if !m.acp_label.trim().is_empty()
+                            && !crate::autopilot::is_autopilot_thread(&m.thread_id, None) =>
+                    {
                         Some(format!("{sub} · {}", m.acp_label))
                     }
                     Some(sub) => Some(sub.to_owned()),

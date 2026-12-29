@@ -1086,6 +1086,7 @@ impl AppServer {
                     let _ = ensure_autopilot_thread(db, &ap.project_id, &ap.bot_id, now_ms)?;
 
                     let prompt_text = build_wakeup_prompt(&ap, &project.name, &stats, &coalesced);
+                    let divider_text = format!("Cycle {} / {}", ap.wakeup_count, ap.max_wakeups);
                     let trigger_id = self.next_id();
                     let trigger_msg = ChatMessage {
                         id: trigger_id.clone(),
@@ -1096,9 +1097,7 @@ impl AppServer {
                         sender_id: "autopilot".to_owned(),
                         profile_id: None,
                         external_sender: None,
-                        parts: vec![ChatContentPart::Text {
-                            text: prompt_text.clone(),
-                        }],
+                        parts: vec![ChatContentPart::Text { text: divider_text }],
                         status: ChatMessageStatus::Completed,
                         created_at: now_ms,
                         updated_at: now_ms,
