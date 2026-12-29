@@ -920,7 +920,7 @@ steps:
                     "sender_id": BOT_MAIN_ID,
                     "parts": [{
                         "type": "text",
-                        "text": "## Task #42 Status\n\n- **cargo-check**: passed (`0 warnings`, 4.2s)\n- **dst-corpus**: passed (`48/48 seeds`, 11.8s)\n- **clippy-wasm**: failed (`2 warnings`, exit 101)\n\n### Inline Review Draft\n1. **Blocker** (`crates/sync/src/outbox.rs:44`): tighten revision coalescing comparison from `<=` to `<`.\n2. **Nit** (`crates/ui/src/card/proof_strip.rs:108`): extract `MAX_INLINE_PROOF_CHARS` constant."
+                        "text": "## Task #42 Status\n\n- **cargo-check**: passed (`0 warnings`, 4.2s)\n- **dst-corpus**: passed (`48/48 seeds`, 11.8s)\n- **clippy-wasm**: failed (`2 warnings`, exit 101)\n\n```mermaid\nflowchart LR\n  A[Outbox] --> B{Rev Check}\n  B -->|OK| C[Commit]\n  B -->|Stale| D[Coalesce]\n```\n\n```mermaid\nsequenceDiagram\n  Client->>Server: card.update\n  Server-->>Client: receipt(rev=12)\n```\n\n```mermaid\ninvalid_diagram_syntax %%%\n```"
                     }],
                     "status": "completed",
                     "created_at": FIXED_NOW_MS - 90_000,
@@ -936,7 +936,10 @@ steps:
                 "sequence": 1,
                 "sender_kind": "bot",
                 "sender_id": BOT_MAIN_ID,
-                "parts": [{ "type": "text", "text": "Parallel review completed: Security Reviewer posted 1 blocker and Style Reviewer posted 1 nit." }],
+                "parts": [{
+                    "type": "text",
+                    "text": "Parallel review completed: Security Reviewer posted 1 blocker and Style Reviewer posted 1 nit.\n\n```mermaid\nflowchart LR\n  A[Outbox] --> B{Rev Check}\n  B -->|OK| C[Commit]\n  B -->|Stale| D[Coalesce]\n```\n\n```mermaid\nsequenceDiagram\n  Client->>Server: card.update\n  Server-->>Client: receipt(rev=12)\n```\n\n```mermaid\ninvalid_diagram_syntax %%%\n```"
+                }],
                 "status": "completed",
                 "created_at": FIXED_NOW_MS - 120_000,
                 "updated_at": FIXED_NOW_MS - 120_000

@@ -358,6 +358,12 @@ pub(crate) struct UiCaches {
     pub(crate) report_inflight: Stored<BTreeSet<(String, String)>>,
     pub(crate) parsed_markdown:
         Stored<crate::cache::LruCache<String, nsh_base::text_view::Document>>,
+    pub(crate) mermaid_diagrams: Stored<
+        crate::cache::LruCache<
+            (String, &'static str),
+            Option<canban_ui_kit::mermaid::RenderedMermaid>,
+        >,
+    >,
 }
 
 impl UiCaches {
@@ -368,6 +374,7 @@ impl UiCaches {
             report_bodies: stored(crate::cache::LruCache::new(REPORT_BODY_CACHE_CAP)),
             report_inflight: stored(BTreeSet::new()),
             parsed_markdown: stored(crate::cache::LruCache::new(PARSED_MARKDOWN_CACHE_CAP)),
+            mermaid_diagrams: stored(crate::cache::LruCache::new(64)),
         }
     }
 }
@@ -2276,6 +2283,28 @@ impl Ui {
             return doc;
         }
         nsh_base::text_view::Parser::new().markdown(source)
+    }
+    pub fn render_mermaid_cached(
+        self,
+        source: &str,
+        theme: &canban_themes::Theme,
+    ) -> Option<canban_ui_kit::mermaid::RenderedMermaid> {
+        if source.len() > canban_ui_kit::mermaid::MAX_MERMAID_SOURCE_BYTES {
+            return None;
+        }
+        let key = (source.to_owned(), theme.id);
+        if let Some(hit) = self
+            .caches
+            .mermaid_diagrams
+            .with(|cache| cache.get(&key).cloned())
+        {
+            return hit;
+        }
+        let rendered = canban_ui_kit::mermaid::render_mermaid_svg(source, theme);
+        self.caches
+            .mermaid_diagrams
+            .with(|cache| cache.insert(key, rendered.clone()));
+        rendered
     }
     pub fn cached_report_body(self, card_id: &str, path: &str, min_version: u64) -> Option<String> {
         let key = (card_id.to_owned(), path.to_owned());

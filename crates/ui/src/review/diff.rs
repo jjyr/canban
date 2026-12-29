@@ -2856,11 +2856,7 @@ impl<'a> DiffBodyRenderer<'a> {
                 let content = if is_editing {
                     remote_pr_comment_editor(ui, cid, ctx.pr_target.clone()).into_element()
                 } else {
-                    canban_ui_kit::markdown::reader(move || body_txt.clone())
-                        .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| {
-                            crate::links::open(ui, &e.url)
-                        })
-                        .into_element()
+                    crate::links::rich_reader(ui, &body_txt).into_element()
                 };
                 builder.push_full_width(comment_card.child(content));
             }
@@ -3062,11 +3058,7 @@ fn render_pending_comment_card_with_jump(
                 .child(header_left)
                 .child(actions),
         )
-        .child(
-            canban_ui_kit::markdown::reader(move || body_txt.clone()).on_link_press(
-                move |e: &nsh_base::TextViewLinkPressEvent| crate::links::open(ui, &e.url),
-            ),
-        );
+        .child(crate::links::rich_reader(ui, &body_txt));
     if !is_included {
         row = row.opacity(0.45);
     }

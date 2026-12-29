@@ -1046,12 +1046,14 @@ pub(super) fn render_transcript_message(
 
 fn chat_rich_reader(ui: Ui, thread_id: &str, body: &str) -> View {
     let tid = thread_id.to_owned();
-    canban_ui_kit::markdown::rich_reader_with_links(
+    canban_ui_kit::markdown::rich_reader_with_handlers(
         body,
         move || {
             ui.notify("Copied");
         },
         move |href| crate::links::open_chat_link(ui, &tid, href),
+        move |src, theme| ui.render_mermaid_cached(src, theme),
+        Some(crate::links::mermaid_expand_handler(ui)),
     )
 }
 

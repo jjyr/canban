@@ -2554,7 +2554,7 @@ fn markdown_preview_view(ui: Ui, scope: Scope, doc: Document) -> impl IntoElemen
                 text_sig.get()
             };
             let link_scope = scope.clone();
-            canban_ui_kit::markdown::rich_reader_with_links(
+            canban_ui_kit::markdown::rich_reader_with_handlers(
                 &body,
                 move || ui.notify("Copied code"),
                 move |url| {
@@ -2565,6 +2565,8 @@ fn markdown_preview_view(ui: Ui, scope: Scope, doc: Document) -> impl IntoElemen
                         open_file_link(ui, link_scope.clone(), None, path.to_owned(), jump);
                     }
                 },
+                move |src, theme| ui.render_mermaid_cached(src, theme),
+                Some(crate::links::mermaid_expand_handler(ui)),
             )
         })))
 }

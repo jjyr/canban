@@ -9,6 +9,7 @@ description = "Deterministic Simulation Testing (DST) harness over tokio-rs/turm
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true
+base64.workspace = true
 canban-acp.workspace = true
 canban-app-server.workspace = true
 canban-bot-connector.workspace = true

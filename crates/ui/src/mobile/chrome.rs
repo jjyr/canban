@@ -328,6 +328,237 @@ fn modal_scrim() -> AdaptiveColor {
     }
 }
 
+/// Unified borderless mobile Mermaid diagram block shared by Chat markdown and Card body views.
+/// Renders a `44px` hairline header (`Source`/`Diagram`, icon-only `Copy`, icon-only `Expand`)
+/// and taps through to `MobileSheet::ImagePreview`, silently falling back to `mobile_code_block`.
+pub(crate) fn mobile_mermaid_block(ui: Ui, state: MobileState, code: String) -> View {
+    if ui.render_mermaid_cached(&code, current_theme()).is_none() {
+        return mobile_code_block(ui, "mermaid", code);
+    }
+
+    let show_source = signal(false);
+    let copied = signal(false);
+    let epoch = signal(0_u64);
+    let code_for_copy = code.clone();
+    let code_for_expand = code.clone();
+
+    let toggle_btn = press_target()
+        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+        .min_h(px(44.))
+        .px_2p5()
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .active(|s| s.opacity(0.82).scale(0.96))
+        .accessibility_label(move || {
+            Some(if show_source.get() {
+                "Show Mermaid diagram".into()
+            } else {
+                "Show Mermaid source".into()
+            })
+        })
+        .on_press(move |_: &()| {
+            trigger_haptic(Haptic::Selection);
+            show_source.update(|v| *v = !*v);
+        })
+        .child(dynamic(move || {
+            text(if show_source.get() {
+                "Diagram"
+            } else {
+                "Source"
+            })
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(MUTED)
+            .pointer_events(PointerEvents::None)
+        }));
+
+    let copy_btn = press_target()
+        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+        .min_h(px(44.))
+        .min_w(px(44.))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .active(|s| s.opacity(0.82).scale(0.96))
+        .accessibility_label(Some(SharedString::from("Copy Mermaid source")))
+        .on_press(move |_: &()| {
+            trigger_haptic(Haptic::Selection);
+            drop(set_clipboard_text(&code_for_copy));
+            ui.notify("Copied");
+            let next = epoch.get_untracked().wrapping_add(1);
+            epoch.set(next);
+            copied.set(true);
+            set_timeout(std::time::Duration::from_millis(1500), move || {
+                if epoch.try_get() == Some(next) {
+                    let _ = copied.try_set(false);
+                }
+            });
+        })
+        .child(dynamic(move || {
+            if copied.get() {
+                icon_tinted(Icon::Check, SUCCESS)
+                    .w(px(14.))
+                    .h(px(14.))
+                    .pointer_events(PointerEvents::None)
+            } else {
+                icon_tinted(Icon::Copy, MUTED)
+                    .w(px(14.))
+                    .h(px(14.))
+                    .pointer_events(PointerEvents::None)
+            }
+        }));
+
+    let expand_btn = press_target()
+        .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+        .min_h(px(44.))
+        .min_w(px(44.))
+        .flex_shrink_0()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .active(|s| s.opacity(0.82).scale(0.96))
+        .accessibility_label(Some(SharedString::from("Expand diagram")))
+        .on_press(move |_: &()| {
+            trigger_haptic(Haptic::Selection);
+            if let Some(rendered) = ui.render_mermaid_cached(&code_for_expand, current_theme()) {
+                state.open_sheet(MobileSheet::ImagePreview(
+                    crate::image_preview::ImagePreview {
+                        name: "diagram.svg".to_owned(),
+                        mime_type: "image/svg+xml".to_owned(),
+                        data_base64: rendered.data_base64,
+                        width: Some(rendered.width),
+                        height: Some(rendered.height),
+                    },
+                ));
+            }
+        })
+        .child(
+            icon_tinted(Icon::Expand, MUTED)
+                .w(px(14.))
+                .h(px(14.))
+                .pointer_events(PointerEvents::None),
+        );
+
+    let body = dynamic(move || {
+        if show_source.get() {
+            return scroll()
+                .horizontal()
+                .w_full()
+                .min_w(px(0.))
+                .child(
+                    view().min_w(Percentage(1.0)).px_3().py_2p5().child(
+                        text(code.clone())
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.5))
+                            .line_height(px(18.5))
+                            .text_color(TEXT)
+                            .select_text()
+                            .flex_shrink_0(),
+                    ),
+                )
+                .into_element();
+        }
+        let Some(rendered) = ui.render_mermaid_cached(&code, current_theme()) else {
+            return scroll()
+                .horizontal()
+                .w_full()
+                .min_w(px(0.))
+                .child(
+                    view().min_w(Percentage(1.0)).px_3().py_2p5().child(
+                        text(code.clone())
+                            .font_family(MONO_FONT)
+                            .text_size(px(12.5))
+                            .line_height(px(18.5))
+                            .text_color(TEXT)
+                            .select_text()
+                            .flex_shrink_0(),
+                    ),
+                )
+                .into_element();
+        };
+        let (box_w, box_h) =
+            canban_ui_kit::mermaid::fit_diagram_box(rendered.width, rendered.height, 310.0, 320.0);
+        let preview = crate::image_preview::ImagePreview {
+            name: "diagram.svg".to_owned(),
+            mime_type: "image/svg+xml".to_owned(),
+            data_base64: rendered.data_base64,
+            width: Some(rendered.width),
+            height: Some(rendered.height),
+        };
+        view()
+            .w_full()
+            .min_w(px(0.))
+            .p_3()
+            .items_center()
+            .justify_center()
+            .child(
+                press_target()
+                    .cursor_pointer()
+                    .rounded(px(RADIUS_SM))
+                    .active(|s| s.opacity(0.84))
+                    .accessibility_label(Some(SharedString::from("Open diagram preview")))
+                    .on_press(move |_: &()| {
+                        trigger_haptic(Haptic::Selection);
+                        state.open_sheet(MobileSheet::ImagePreview(preview.clone()));
+                    })
+                    .child(
+                        image(rendered.data_uri)
+                            .w(px(box_w))
+                            .h(px(box_h))
+                            .object_fit(nsh_core::ResizeMode::Contain),
+                    ),
+            )
+            .into_element()
+    });
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .rounded(px(RADIUS))
+        .bg(CODE_BG)
+        .overflow_hidden()
+        .child(
+            view()
+                .w_full()
+                .min_h(px(44.))
+                .pl_3()
+                .pr_1()
+                .border_b_1()
+                .border_color(BORDER_SUBTLE)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text("mermaid")
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(MUTED)
+                        .truncate()
+                        .min_w(px(0.))
+                        .flex_1(),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .child(toggle_btn)
+                        .child(copy_btn)
+                        .child(expand_btn),
+                ),
+        )
+        .child(body)
+}
+
 /// Unified collapsible mobile code block shared by Chat markdown and Card body views.
 /// Renders a compact `36px` header with `44px` `Copy -> ✓ Copied` action, monospace `12.5/18.5`,
 /// and collapses blocks over 20 lines behind a `"Show N more lines"` toggle.

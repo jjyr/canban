@@ -19,7 +19,8 @@ use super::{
     CardSegment, MobileSheet, MobileState, MobileTab,
     chats::{compact_age, is_global_project, status_pill},
     chrome::{
-        MOBILE_BODY, mobile_code_block, mobile_footnote, mobile_inline_button, trigger_haptic,
+        MOBILE_BODY, mobile_code_block, mobile_footnote, mobile_inline_button,
+        mobile_mermaid_block, trigger_haptic,
     },
 };
 use crate::chats::{
@@ -49,62 +50,6 @@ use std::{
     rc::Rc,
 };
 
-enum MarkdownSegment {
-    Prose(String),
-    CodeBlock { lang: String, code: String },
-}
-
-fn split_markdown_fences(source: &str) -> Vec<MarkdownSegment> {
-    let mut segments = Vec::new();
-    let mut prose_lines: Vec<&str> = Vec::new();
-    let mut in_fence = false;
-    let mut fence_lang = String::new();
-    let mut code_lines: Vec<&str> = Vec::new();
-
-    for line in source.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix("```") {
-            if !in_fence {
-                if !prose_lines.is_empty() {
-                    let prose = prose_lines.join("\n");
-                    if !prose.trim().is_empty() {
-                        segments.push(MarkdownSegment::Prose(prose));
-                    }
-                    prose_lines.clear();
-                }
-                in_fence = true;
-                fence_lang = rest.trim().to_owned();
-                code_lines.clear();
-            } else {
-                segments.push(MarkdownSegment::CodeBlock {
-                    lang: std::mem::take(&mut fence_lang),
-                    code: code_lines.join("\n"),
-                });
-                code_lines.clear();
-                in_fence = false;
-            }
-        } else if in_fence {
-            code_lines.push(line);
-        } else {
-            prose_lines.push(line);
-        }
-    }
-
-    if in_fence {
-        segments.push(MarkdownSegment::CodeBlock {
-            lang: fence_lang,
-            code: code_lines.join("\n"),
-        });
-    } else if !prose_lines.is_empty() {
-        let prose = prose_lines.join("\n");
-        if !prose.trim().is_empty() {
-            segments.push(MarkdownSegment::Prose(prose));
-        }
-    }
-
-    segments
-}
-
 /// Renders chat markdown prose and fenced code blocks with cached markdown parsing and
 /// mobile-routed link taps (`open_mobile_file_link`) scoped to `thread_id` for relative paths.
 pub(super) fn render_mobile_markdown(
@@ -119,9 +64,9 @@ pub(super) fn render_mobile_markdown(
         .overflow_hidden()
         .app_class("canban-chat-prose")
         .gap_2();
-    for segment in split_markdown_fences(source) {
+    for segment in canban_ui_kit::markdown::split_markdown_segments(source) {
         match segment {
-            MarkdownSegment::Prose(prose) => {
+            canban_ui_kit::markdown::MarkdownSegment::Prose(prose) => {
                 let doc = ui.parse_markdown_cached(&prose);
                 let tid = thread_id.clone();
                 container = container.child(
@@ -139,8 +84,16 @@ pub(super) fn render_mobile_markdown(
                         }),
                 );
             }
-            MarkdownSegment::CodeBlock { lang, code } => {
-                container = container.child(mobile_code_block(ui, &lang, code));
+            canban_ui_kit::markdown::MarkdownSegment::CodeBlock {
+                language,
+                code,
+                closed,
+            } => {
+                if closed && language.eq_ignore_ascii_case("mermaid") {
+                    container = container.child(mobile_mermaid_block(ui, state, code));
+                } else {
+                    container = container.child(mobile_code_block(ui, &language, code));
+                }
             }
         }
     }

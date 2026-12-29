@@ -41,9 +41,13 @@ pub fn reader_doc(doc: nsh_base::text_view::Document) -> TextViewElement {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum MarkdownSegment {
+pub enum MarkdownSegment {
     Prose(String),
-    CodeBlock { language: String, code: String },
+    CodeBlock {
+        language: String,
+        code: String,
+        closed: bool,
+    },
 }
 
 fn parse_fence_open(line: &str) -> Option<(char, usize, String)> {
@@ -84,7 +88,7 @@ fn is_fence_close(line: &str, fence_char: char, fence_len: usize) -> bool {
     count >= fence_len && rest[count..].trim().is_empty()
 }
 
-fn split_markdown_segments(source: &str) -> Vec<MarkdownSegment> {
+pub fn split_markdown_segments(source: &str) -> Vec<MarkdownSegment> {
     let mut segments = Vec::new();
     let mut prose = String::new();
     let mut active_fence: Option<(char, usize, String, String)> = None;
@@ -101,6 +105,7 @@ fn split_markdown_segments(source: &str) -> Vec<MarkdownSegment> {
                 segments.push(MarkdownSegment::CodeBlock {
                     language: lang,
                     code,
+                    closed: true,
                 });
             } else {
                 code.push_str(line);
@@ -130,6 +135,7 @@ fn split_markdown_segments(source: &str) -> Vec<MarkdownSegment> {
         segments.push(MarkdownSegment::CodeBlock {
             language: lang,
             code,
+            closed: false,
         });
     } else if !prose.trim().is_empty() {
         segments.push(MarkdownSegment::Prose(
@@ -720,7 +726,7 @@ fn render_highlighted_code(lang: SyntaxLang, source: &str) -> Text {
     root
 }
 
-fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'static) -> View {
+pub fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'static) -> View {
     let syntax_lang = SyntaxLang::from_fence(&language);
     let lines: Vec<&str> = code.lines().collect();
     let total_lines = lines.len();
@@ -746,7 +752,7 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
     let copy_btn = crate::press_target()
         .h(px(22.))
         .px_2()
-        .rounded(px(4.))
+        .rounded(px(RADIUS_SM))
         .flex_row()
         .items_center()
         .gap_1()
@@ -827,7 +833,7 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
     view()
         .w_full()
         .min_w(px(0.))
-        .rounded(px(8.))
+        .rounded(px(RADIUS))
         .border_1()
         .border_color(BORDER_SUBTLE)
         .bg(CODE_BG)
@@ -914,11 +920,272 @@ fn render_code_block(language: String, code: String, on_copy: impl Fn() + 'stati
         }))
 }
 
-/// Rich read-only Markdown with a link-press callback wired onto every rendered prose segment.
-pub fn rich_reader_with_links(
+/// Payload forwarded to a host Lightbox preview when a rendered Mermaid diagram is expanded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MermaidPreviewPayload {
+    pub data_base64: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Renders a closed `mermaid` fenced block with a 1px hairline header (`Source`/`Diagram`,
+/// `Copy`, and optional `Expand` lightbox trigger). Silently falls back to [`render_code_block`]
+/// if the source cannot be parsed or exceeds the size cap.
+pub fn render_mermaid_block(
+    code: String,
+    render_fn: impl Fn(&str, &canban_themes::Theme) -> Option<crate::mermaid::RenderedMermaid>
+    + Clone
+    + 'static,
+    on_copy: impl Fn() + Clone + 'static,
+    on_expand: Option<std::rc::Rc<dyn Fn(MermaidPreviewPayload)>>,
+) -> View {
+    let initial = render_fn(&code, current_theme());
+    if initial.is_none() {
+        return render_code_block("mermaid".to_owned(), code, on_copy);
+    }
+
+    let show_source = signal(false);
+    let copied = signal(false);
+    let epoch = signal(0_u64);
+    let code_for_copy = code.clone();
+    let on_copy_btn = on_copy;
+
+    let toggle_btn = crate::press_target()
+        .h(px(22.))
+        .px_2()
+        .rounded(px(RADIUS_SM))
+        .flex_row()
+        .items_center()
+        .bg(CLEAR)
+        .hover(|s| s.bg(CARD_HOVER))
+        .accessibility_label(move || {
+            Some(if show_source.get() {
+                "Show Mermaid diagram".into()
+            } else {
+                "Show Mermaid source".into()
+            })
+        })
+        .on_press(move |_: &()| {
+            show_source.update(|v| *v = !*v);
+        })
+        .child(dynamic(move || {
+            text(if show_source.get() {
+                "Diagram"
+            } else {
+                "Source"
+            })
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(MUTED)
+            .pointer_events(PointerEvents::None)
+        }));
+
+    let copy_btn = crate::press_target()
+        .h(px(22.))
+        .px_2()
+        .rounded(px(RADIUS_SM))
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .bg(CLEAR)
+        .hover(|s| s.bg(CARD_HOVER))
+        .accessibility_label("Copy Mermaid source")
+        .on_press(move |_: &()| {
+            drop(set_clipboard_text(&code_for_copy));
+            on_copy_btn();
+            let next = epoch.get_untracked().wrapping_add(1);
+            epoch.set(next);
+            copied.set(true);
+            set_timeout(std::time::Duration::from_millis(1500), move || {
+                if epoch.try_get() == Some(next) {
+                    let _ = copied.try_set(false);
+                }
+            });
+        })
+        .child(dynamic(move || {
+            if copied.get() {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        super::icon_tinted(super::Icon::Check, SUCCESS)
+                            .w(px(12.))
+                            .h(px(12.)),
+                    )
+                    .child(
+                        text("Copied")
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(SUCCESS),
+                    )
+            } else {
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .pointer_events(PointerEvents::None)
+                    .child(
+                        super::icon_tinted(super::Icon::Copy, MUTED)
+                            .w(px(12.))
+                            .h(px(12.)),
+                    )
+                    .child(
+                        text("Copy")
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(MUTED),
+                    )
+            }
+        }));
+
+    let code_for_expand = code.clone();
+    let render_for_expand = render_fn.clone();
+    let expand_btn = on_expand.clone().map(|cb| {
+        crate::press_target()
+            .h(px(22.))
+            .w(px(24.))
+            .rounded(px(RADIUS_SM))
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .bg(CLEAR)
+            .hover(|s| s.bg(CARD_HOVER))
+            .accessibility_label("Expand diagram")
+            .on_press(move |_: &()| {
+                if let Some(rendered) = render_for_expand(&code_for_expand, current_theme()) {
+                    cb(MermaidPreviewPayload {
+                        data_base64: rendered.data_base64,
+                        width: rendered.width,
+                        height: rendered.height,
+                    });
+                }
+            })
+            .child(
+                super::icon_tinted(super::Icon::Expand, MUTED)
+                    .w(px(12.))
+                    .h(px(12.))
+                    .pointer_events(PointerEvents::None),
+            )
+    });
+
+    let body = dynamic(move || {
+        if show_source.get() {
+            return scroll()
+                .horizontal()
+                .w_full()
+                .min_w(px(0.))
+                .child(
+                    view()
+                        .px_3p5()
+                        .py_3()
+                        .child(render_highlighted_code(SyntaxLang::Plain, &code)),
+                )
+                .into_element();
+        }
+        let theme = current_theme();
+        let Some(rendered) = render_fn(&code, theme) else {
+            return scroll()
+                .horizontal()
+                .w_full()
+                .min_w(px(0.))
+                .child(
+                    view()
+                        .px_3p5()
+                        .py_3()
+                        .child(render_highlighted_code(SyntaxLang::Plain, &code)),
+                )
+                .into_element();
+        };
+        let (box_w, box_h) =
+            crate::mermaid::fit_diagram_box(rendered.width, rendered.height, 640.0, 420.0);
+        let img = image(rendered.data_uri)
+            .w(px(box_w))
+            .h(px(box_h))
+            .object_fit(nsh_core::ResizeMode::Contain);
+        if let Some(cb) = on_expand.clone() {
+            let payload = MermaidPreviewPayload {
+                data_base64: rendered.data_base64,
+                width: rendered.width,
+                height: rendered.height,
+            };
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .p_3()
+                .items_center()
+                .justify_center()
+                .child(
+                    crate::press_target()
+                        .cursor_pointer()
+                        .rounded(px(RADIUS_SM))
+                        .hover(|s| s.opacity(0.92))
+                        .accessibility_label("Open diagram preview")
+                        .on_press(move |_: &()| cb(payload.clone()))
+                        .child(img),
+                )
+                .into_element()
+        } else {
+            view()
+                .w_full()
+                .min_w(px(0.))
+                .p_3()
+                .items_center()
+                .justify_center()
+                .child(img)
+                .into_element()
+        }
+    });
+
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .rounded(px(RADIUS))
+        .border_1()
+        .border_color(BORDER_SUBTLE)
+        .bg(CODE_BG)
+        .overflow_hidden()
+        .child(
+            view()
+                .w_full()
+                .h(px(30.))
+                .px_3()
+                .bg(CODE_BG)
+                .border_b_1()
+                .border_color(BORDER_SUBTLE)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text("mermaid")
+                        .font_family(MONO_FONT)
+                        .text_size(px(11.))
+                        .text_color(MUTED),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_1()
+                        .child(toggle_btn)
+                        .child(copy_btn)
+                        .children(expand_btn),
+                ),
+        )
+        .child(body)
+}
+
+/// Rich read-only Markdown with link, copy, cached Mermaid rendering, and diagram lightbox hooks.
+pub fn rich_reader_with_handlers(
     body: &str,
     on_copy: impl Fn() + Clone + 'static,
     on_link: impl Fn(&str) + Clone + 'static,
+    render_mermaid: impl Fn(&str, &canban_themes::Theme) -> Option<crate::mermaid::RenderedMermaid>
+    + Clone
+    + 'static,
+    on_mermaid_expand: Option<std::rc::Rc<dyn Fn(MermaidPreviewPayload)>>,
 ) -> View {
     let segments = split_markdown_segments(body);
     let mut container = view().w_full().min_w(px(0.)).gap_3();
@@ -938,12 +1205,40 @@ pub fn rich_reader_with_links(
                         move |e: &nsh_base::TextViewLinkPressEvent| on_link(&e.url),
                     ));
             }
-            MarkdownSegment::CodeBlock { language, code } => {
-                container = container.child(render_code_block(language, code, on_copy.clone()));
+            MarkdownSegment::CodeBlock {
+                language,
+                code,
+                closed,
+            } => {
+                if closed && language.eq_ignore_ascii_case("mermaid") {
+                    container = container.child(render_mermaid_block(
+                        code,
+                        render_mermaid.clone(),
+                        on_copy.clone(),
+                        on_mermaid_expand.clone(),
+                    ));
+                } else {
+                    container = container.child(render_code_block(language, code, on_copy.clone()));
+                }
             }
         }
     }
     container
+}
+
+/// Rich read-only Markdown with a link-press callback wired onto every rendered prose segment.
+pub fn rich_reader_with_links(
+    body: &str,
+    on_copy: impl Fn() + Clone + 'static,
+    on_link: impl Fn(&str) + Clone + 'static,
+) -> View {
+    rich_reader_with_handlers(
+        body,
+        on_copy,
+        on_link,
+        crate::mermaid::render_mermaid_svg,
+        None,
+    )
 }
 
 #[cfg(not(target_arch = "wasm32"))]

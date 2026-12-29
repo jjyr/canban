@@ -11,6 +11,8 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+base64.workspace = true
+mermaid-svg.workspace = true
 nsh-core.workspace = true
 nsh-base.workspace = true
 canban-themes.workspace = true

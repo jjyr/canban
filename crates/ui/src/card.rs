@@ -576,6 +576,9 @@ pub(super) fn open_conversation(ui: Ui, card_id: &str) {
 
 /// Task previews, comments and references share one product reader.
 #[cfg(not(target_arch = "wasm32"))]
-pub(super) fn markdown(ui: Ui, body: impl Fn() -> String + 'static) -> nsh_base::TextViewElement {
-    crate::editor::reader(ui, body)
+pub(super) fn markdown(ui: Ui, body: impl Fn() -> String + 'static) -> View {
+    view()
+        .w_full()
+        .min_w(px(0.))
+        .child(dynamic(move || crate::links::rich_reader(ui, &body())))
 }

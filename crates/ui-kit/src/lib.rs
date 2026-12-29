@@ -1,7 +1,9 @@
 //! Canban's shared visual layer. No product/domain or service dependencies.
 pub mod button;
+pub mod cache;
 pub mod checkbox;
 pub mod input;
+pub mod mermaid;
 pub mod scrollbar;
 pub mod surface;
 pub mod tokens;

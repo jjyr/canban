@@ -1016,6 +1016,65 @@ pub fn reader(ui: Ui, body: impl Fn() -> String + 'static) -> nsh_base::TextView
         .on_link_press(move |e: &nsh_base::TextViewLinkPressEvent| open(ui, &e.url))
 }
 
+/// Shared Desktop Lightbox callback for expanding rendered Mermaid diagrams.
+pub fn mermaid_expand_handler(
+    ui: Ui,
+) -> std::rc::Rc<dyn Fn(canban_ui_kit::markdown::MermaidPreviewPayload)> {
+    std::rc::Rc::new(move |payload| {
+        let _ = ui
+            .overlays
+            .image_preview
+            .try_set(Some(crate::image_preview::ImagePreview {
+                name: "diagram.svg".to_owned(),
+                mime_type: "image/svg+xml".to_owned(),
+                data_base64: payload.data_base64,
+                width: Some(payload.width),
+                height: Some(payload.height),
+            }));
+    })
+}
+
+/// Rich Markdown reader for Desktop card descriptions, comments, and PR reviews:
+/// preserves `@bot`/`#card`/`#tag` reference pills in prose segments while rendering
+/// fenced code blocks and closed Mermaid diagrams with cached SVG + Lightbox expand.
+pub fn rich_reader(ui: Ui, body: &str) -> View {
+    let segments = canban_ui_kit::markdown::split_markdown_segments(body);
+    let mut container = view().w_full().min_w(px(0.)).gap_2p5();
+    if segments.is_empty() && !body.is_empty() {
+        let owned = body.to_owned();
+        return container.child(reader(ui, move || owned.clone()));
+    }
+    let expand = Some(mermaid_expand_handler(ui));
+    for segment in segments {
+        match segment {
+            canban_ui_kit::markdown::MarkdownSegment::Prose(prose) => {
+                container = container.child(reader(ui, move || prose.clone()));
+            }
+            canban_ui_kit::markdown::MarkdownSegment::CodeBlock {
+                language,
+                code,
+                closed,
+            } => {
+                if closed && language.eq_ignore_ascii_case("mermaid") {
+                    container = container.child(canban_ui_kit::markdown::render_mermaid_block(
+                        code,
+                        move |src, th| ui.render_mermaid_cached(src, th),
+                        move || ui.notify("Copied"),
+                        expand.clone(),
+                    ));
+                } else {
+                    container = container.child(canban_ui_kit::markdown::render_code_block(
+                        language,
+                        code,
+                        move || ui.notify("Copied"),
+                    ));
+                }
+            }
+        }
+    }
+    container
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

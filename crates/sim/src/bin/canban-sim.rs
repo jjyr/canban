@@ -1555,6 +1555,9 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::WorkflowQueueTrigger => {
             canban_sim::scenarios::workflow_queue_trigger::WORKFLOW_QUEUE_TRIGGER_REQUIRED_COVERAGE
         }
+        Scenario::MermaidRender => {
+            canban_sim::scenarios::mermaid_render::MERMAID_RENDER_REQUIRED_COVERAGE
+        }
         _ => &[],
     }
 }

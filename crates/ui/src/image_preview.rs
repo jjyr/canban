@@ -159,6 +159,10 @@ pub fn infer_dimensions_from_bytes(bytes: &[u8]) -> Option<(u32, u32)> {
             i += seg_len;
         }
     }
+    // SVG: parse `<svg ... width="..." height="..." viewBox="...">`.
+    if let Some(dims) = canban_ui_kit::mermaid::parse_svg_dimensions(bytes) {
+        return Some(dims);
+    }
     None
 }
 
@@ -168,9 +172,11 @@ pub fn infer_dimensions_from_base64(mime_type: &str, data_base64: &str) -> Optio
     if trimmed.is_empty() {
         return None;
     }
-    // JPEG EXIF headers can precede SOF by several KiB; decode up to 48 KiB of base64.
+    // JPEG EXIF headers can precede SOF by several KiB; SVG prologs/attributes may also exceed 512 bytes.
     let prefix_chars = if mime_type.contains("jpeg") || mime_type.contains("jpg") {
         (trimmed.len().min(64 * 1024) / 4) * 4
+    } else if mime_type.contains("svg") {
+        (trimmed.len().min(8 * 1024) / 4) * 4
     } else {
         (trimmed.len().min(512) / 4) * 4
     };

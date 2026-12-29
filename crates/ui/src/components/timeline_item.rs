@@ -1015,7 +1015,7 @@ fn render_narrative(
                         source,
                         false,
                         height,
-                        move || crate::links::reader(ui, move || edit_draft.get()).into_element(),
+                        move || crate::links::rich_reader(ui, &edit_draft.get()).into_element(),
                     ))
                     .child(when(
                         move || !reference_error.get().is_empty(),
@@ -1071,7 +1071,7 @@ fn render_narrative(
                             view()
                                 .flex_shrink_0()
                                 .on_layout(move |b: &Bounds<Points>| measured.set(b.size.height.0))
-                                .child(crate::links::reader(ui, move || body.get())),
+                                .child(dynamic(move || crate::links::rich_reader(ui, &body.get()))),
                         ),
                 )
                 .child(when(move || measured.get() > 256., {

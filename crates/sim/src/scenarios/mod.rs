@@ -22,6 +22,7 @@ mod file_editor_ui;
 pub mod github_sync;
 pub mod herdr_lifecycle;
 pub mod mcp_permission_and_security;
+pub mod mermaid_render;
 mod mobile_ui;
 pub mod multi_client_sync;
 pub mod multi_host_web_payload;
@@ -135,6 +136,7 @@ pub enum Scenario {
     WorkflowGuardrails,
     ExhaustiveFsm,
     UpgradeMigration,
+    MermaidRender,
     Chaos,
 }
 
@@ -193,6 +195,7 @@ impl Scenario {
         Scenario::UpgradeMigration,
         Scenario::PromptSnippets,
         Scenario::WorkflowQueueTrigger,
+        Scenario::MermaidRender,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -250,6 +253,7 @@ impl Scenario {
             Scenario::UpgradeMigration => "upgrade_migration",
             Scenario::PromptSnippets => "prompt_snippets",
             Scenario::WorkflowQueueTrigger => "workflow_queue_trigger",
+            Scenario::MermaidRender => "mermaid_render",
             Scenario::Chaos => "chaos",
         }
     }
@@ -343,6 +347,7 @@ impl Scenario {
             "upgrade_migration" | "upgrade" | "migration" => Ok(Scenario::UpgradeMigration),
             "prompt_snippets" | "snippets" => Ok(Scenario::PromptSnippets),
             "workflow_queue_trigger" | "workflow_queue" => Ok(Scenario::WorkflowQueueTrigger),
+            "mermaid_render" | "mermaid" => Ok(Scenario::MermaidRender),
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => {
                 let mut expected: Vec<&str> = Self::ALL_NAMED.iter().map(Scenario::name).collect();
@@ -411,6 +416,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::UpgradeMigration => upgrade_migration::run(seed),
         Scenario::PromptSnippets => prompt_snippets::run(seed),
         Scenario::WorkflowQueueTrigger => workflow_queue_trigger::run(seed),
+        Scenario::MermaidRender => mermaid_render::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }

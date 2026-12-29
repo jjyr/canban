@@ -153,110 +153,12 @@ fn workflow_step_short_label(id: &str, step: &WorkflowStep) -> String {
     }
 }
 
-enum CardBodySegment {
-    Prose(String),
-    CodeBlock { language: String, code: String },
-}
-
-fn parse_fence_open(line: &str) -> Option<(char, usize, String)> {
-    let stripped = line.trim_end_matches(['\r', '\n']);
-    let leading_spaces = stripped.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return None;
-    }
-    let rest = &stripped[leading_spaces..];
-    let fence_char = rest.chars().next()?;
-    if fence_char != '`' && fence_char != '~' {
-        return None;
-    }
-    let fence_len = rest.chars().take_while(|&c| c == fence_char).count();
-    if fence_len < 3 {
-        return None;
-    }
-    let info = rest[fence_len..].trim();
-    if fence_char == '`' && info.contains('`') {
-        return None;
-    }
-    let language = info
-        .split_whitespace()
-        .next()
-        .unwrap_or_default()
-        .to_owned();
-    Some((fence_char, fence_len, language))
-}
-
-fn is_fence_close(line: &str, fence_char: char, fence_len: usize) -> bool {
-    let stripped = line.trim_end_matches(['\r', '\n']);
-    let leading_spaces = stripped.bytes().take_while(|&b| b == b' ').count();
-    if leading_spaces > 3 {
-        return false;
-    }
-    let rest = &stripped[leading_spaces..];
-    let count = rest.chars().take_while(|&c| c == fence_char).count();
-    count >= fence_len && rest[count..].trim().is_empty()
-}
-
-fn split_card_body_segments(source: &str) -> Vec<CardBodySegment> {
-    let mut segments = Vec::new();
-    let mut prose = String::new();
-    let mut active_fence: Option<(char, usize, String, String)> = None;
-
-    for line in source.split_inclusive('\n') {
-        if let Some((fc, flen, lang, mut code)) = active_fence.take() {
-            if is_fence_close(line, fc, flen) {
-                if code.ends_with('\n') {
-                    code.pop();
-                    if code.ends_with('\r') {
-                        code.pop();
-                    }
-                }
-                segments.push(CardBodySegment::CodeBlock {
-                    language: lang,
-                    code,
-                });
-            } else {
-                code.push_str(line);
-                active_fence = Some((fc, flen, lang, code));
-            }
-        } else if let Some((fc, flen, lang)) = parse_fence_open(line) {
-            if !prose.trim().is_empty() {
-                segments.push(CardBodySegment::Prose(
-                    prose.trim_end_matches(['\r', '\n']).to_owned(),
-                ));
-            }
-            prose.clear();
-            active_fence = Some((fc, flen, lang, String::new()));
-        } else {
-            prose.push_str(line);
-        }
-    }
-
-    if let Some((_, _, lang, mut code)) = active_fence {
-        if code.ends_with('\n') {
-            code.pop();
-            if code.ends_with('\r') {
-                code.pop();
-            }
-        }
-        segments.push(CardBodySegment::CodeBlock {
-            language: lang,
-            code,
-        });
-    } else if !prose.trim().is_empty() {
-        segments.push(CardBodySegment::Prose(
-            prose.trim_end_matches(['\r', '\n']).to_owned(),
-        ));
-    }
-
-    segments
-}
-
 fn render_mobile_card_body(ui: Ui, state: MobileState, card_id: String, source: &str) -> View {
-    let segments = split_card_body_segments(source);
+    let segments = canban_ui_kit::markdown::split_markdown_segments(source);
     let mut col = view().w_full().min_w(px(0.)).gap_2p5();
     for seg in segments {
         match seg {
-            CardBodySegment::Prose(prose) => {
+            canban_ui_kit::markdown::MarkdownSegment::Prose(prose) => {
                 let cid = card_id.clone();
                 col = col.child(
                     canban_ui_kit::markdown::reader(move || prose.clone())
@@ -280,8 +182,16 @@ fn render_mobile_card_body(ui: Ui, state: MobileState, card_id: String, source: 
                         }),
                 );
             }
-            CardBodySegment::CodeBlock { language, code } => {
-                col = col.child(mobile_code_block(ui, &language, code));
+            canban_ui_kit::markdown::MarkdownSegment::CodeBlock {
+                language,
+                code,
+                closed,
+            } => {
+                if closed && language.eq_ignore_ascii_case("mermaid") {
+                    col = col.child(super::chrome::mobile_mermaid_block(ui, state, code));
+                } else {
+                    col = col.child(mobile_code_block(ui, &language, code));
+                }
             }
         }
     }

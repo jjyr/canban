@@ -830,6 +830,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "canban-acp",
  "canban-app-server",
  "canban-bot-connector",
@@ -1009,7 +1010,9 @@ dependencies = [
 name = "canban-ui-kit"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "canban-themes",
+ "mermaid-svg",
  "nsh-base",
  "nsh-core",
 ]
@@ -3101,6 +3104,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "mermaid-svg"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "385c3195b4fe882d9f2f383060c9b1cb46511dfc5e2762dc617f132f2bb13543"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]
