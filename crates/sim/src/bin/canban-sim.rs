@@ -1277,6 +1277,7 @@ const MCP_SECURITY_REQUIRED_COVERAGE: &[&str] = &[
     "mcp.cross_bot_memory_blocked",
     "mcp.remote_call_allowlist_verified",
     "mcp.route_taint_propagation_no_double_prompt",
+    "mcp.task_resolve_reopen_archive_verified",
 ];
 
 const BOT_DECOUPLING_REQUIRED_COVERAGE: &[&str] = &[

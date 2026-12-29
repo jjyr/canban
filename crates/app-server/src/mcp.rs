@@ -426,6 +426,56 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             annotations: None,
         },
         McpToolSpec {
+            name: "canban_resolve_task".into(),
+            toolset: "kanban".into(),
+            domain: McpCapabilityDomain::Dispatch,
+            description: "Mark an active task as resolved, stopping active workflows and clearing attention.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "message": { "type": "string" },
+                    "revision": { "type": "integer" }
+                },
+                "required": ["task_id"]
+            }),
+            high_risk_write: true,
+            annotations: None,
+        },
+        McpToolSpec {
+            name: "canban_reopen_task".into(),
+            toolset: "kanban".into(),
+            domain: McpCapabilityDomain::Dispatch,
+            description: "Reopen a previously resolved task on the board.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "revision": { "type": "integer" }
+                },
+                "required": ["task_id"]
+            }),
+            high_risk_write: false,
+            annotations: None,
+        },
+        McpToolSpec {
+            name: "canban_archive_task".into(),
+            toolset: "kanban".into(),
+            domain: McpCapabilityDomain::Dispatch,
+            description: "Archive a task, stopping active workflows/agents and removing it from the active board.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string" },
+                    "revision": { "type": "integer" }
+                },
+                "required": ["task_id"]
+            }),
+            high_risk_write: true,
+            annotations: None,
+        },
+        McpToolSpec {
             name: "canban_batch_report".into(),
             toolset: "kanban".into(),
             domain: McpCapabilityDomain::Read,
@@ -1702,6 +1752,50 @@ impl AppMcpExecutor<'_> {
                 let res = self.server.call("card.update", params)?;
                 Ok(McpToolCallResult::json(res))
             }
+            "canban_resolve_task" => {
+                let mut params = normalize_task_id_params(arguments, false);
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("execution");
+                    obj.insert("agent".to_owned(), json!(true));
+                }
+                let res = self.server.call("card.resolve", params)?;
+                Ok(McpToolCallResult::json(res))
+            }
+            "canban_reopen_task" => {
+                let mut params = normalize_task_id_params(arguments, false);
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("execution");
+                }
+                let res = self.server.call("card.reopen", params)?;
+                Ok(McpToolCallResult::json(res))
+            }
+            "canban_archive_task" => {
+                let mut params = normalize_task_id_params(arguments, false);
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("execution");
+                    let has_rev = obj.get("revision").is_some_and(|v| !v.is_null());
+                    if !has_rev
+                        && let Some(cid) = obj
+                            .get("card_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    {
+                        let rev = self
+                            .server
+                            .store
+                            .lock()
+                            .unwrap()
+                            .db()
+                            .get::<Card>(&cid)?
+                            .revision;
+                        obj.insert("revision".to_owned(), json!(rev));
+                    }
+                }
+                let res = self.server.call("card.archive", params)?;
+                Ok(McpToolCallResult::json(res))
+            }
             "canban_batch_report" => {
                 let res = self.server.call("batch.report", arguments)?;
                 Ok(McpToolCallResult::json(res))
@@ -1807,6 +1901,9 @@ impl AppMcpExecutor<'_> {
                     "card.create",
                     "card.update",
                     "card.move",
+                    "card.resolve",
+                    "card.reopen",
+                    "card.archive",
                     "card.comment",
                     "comment.add",
                     "timeline.list",
@@ -2089,6 +2186,9 @@ impl AppServer {
         let normalized_tool_name = match tool_name {
             "canban_dispatch_card" => "canban_create_task",
             "canban_update_card" => "canban_update_task",
+            "canban_resolve_card" => "canban_resolve_task",
+            "canban_reopen_card" => "canban_reopen_task",
+            "canban_archive_card" => "canban_archive_task",
             "canban_get_card" => "canban_get_task",
             "canban_list_cards" => "canban_list_tasks",
             other => other,

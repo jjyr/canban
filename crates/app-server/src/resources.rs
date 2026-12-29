@@ -234,12 +234,16 @@ impl AppServer {
             .find(|c| c.id == card_id)
             .context("Card missing")?
             .clone();
-        let project = snapshot
-            .projects
-            .iter()
-            .find(|p| p.id == card.project_id)
-            .unwrap()
-            .clone();
+        let project = if is_global_project_id(&card.project_id) {
+            crate::scripts::global_workflow_project(&self.home)
+        } else {
+            snapshot
+                .projects
+                .iter()
+                .find(|p| p.id == card.project_id)
+                .context("Project missing")?
+                .clone()
+        };
         let filtered = Snapshot {
             worktrees: Vec::new(),
             workflow_sources: Vec::new(),

@@ -554,6 +554,89 @@ pub fn run(seed: u64) -> Result<u64> {
             "bot-less canban_update_task must auto-approve, got: {update_task_val}"
         );
 
+        // TrustedOwner (balanced/auto) canban_resolve_task -> canban_reopen_task -> canban_archive_task
+        // must all auto-execute without approval prompts.
+        let resolve_task_resp = srv
+            .mcp_call_in_process(
+                &botless_token,
+                tool_call_req(
+                    3301,
+                    "canban_resolve_task",
+                    json!({
+                        "task_id": created_task_id,
+                        "reason": "Completed via MCP",
+                    }),
+                ),
+            )
+            .context("expected response for canban_resolve_task")?;
+        let resolve_task_val = parse_tool_json(&resolve_task_resp)?;
+        ensure!(
+            resolve_task_val.get("status").and_then(Value::as_str) != Some("pending_approval"),
+            "TrustedOwner canban_resolve_task must auto-approve, got: {resolve_task_val}"
+        );
+        let resolved_card = srv
+            .snapshot()?
+            .cards
+            .into_iter()
+            .find(|c| c.id == created_task_id)
+            .context("resolved card missing from snapshot")?;
+        ensure!(
+            resolved_card
+                .resolution
+                .as_ref()
+                .is_some_and(|r| r.kind == "agent"),
+            "canban_resolve_task must attribute resolution to agent, got: {:?}",
+            resolved_card.resolution
+        );
+
+        let reopen_task_resp = srv
+            .mcp_call_in_process(
+                &botless_token,
+                tool_call_req(
+                    3302,
+                    "canban_reopen_task",
+                    json!({ "task_id": created_task_id }),
+                ),
+            )
+            .context("expected response for canban_reopen_task")?;
+        let reopen_task_val = parse_tool_json(&reopen_task_resp)?;
+        ensure!(
+            reopen_task_val.get("status").and_then(Value::as_str) != Some("pending_approval"),
+            "TrustedOwner canban_reopen_task must auto-approve, got: {reopen_task_val}"
+        );
+        let reopened_card = srv
+            .snapshot()?
+            .cards
+            .into_iter()
+            .find(|c| c.id == created_task_id)
+            .context("reopened card missing from snapshot")?;
+        ensure!(
+            reopened_card.resolution.is_none(),
+            "canban_reopen_task must clear resolution, got: {:?}",
+            reopened_card.resolution
+        );
+
+        let archive_task_resp = srv
+            .mcp_call_in_process(
+                &botless_token,
+                tool_call_req(
+                    3303,
+                    "canban_archive_task",
+                    json!({ "task_id": created_task_id }),
+                ),
+            )
+            .context("expected response for canban_archive_task")?;
+        let archive_task_val = parse_tool_json(&archive_task_resp)?;
+        ensure!(
+            archive_task_val.get("status").and_then(Value::as_str) != Some("pending_approval"),
+            "TrustedOwner canban_archive_task must auto-approve, got: {archive_task_val}"
+        );
+        ensure!(
+            archive_task_val["archived"].as_bool() == Some(true),
+            "canban_archive_task must archive card cleanly, got: {archive_task_val}"
+        );
+        world.hit("mcp.task_resolve_reopen_archive_verified");
+
         let botless_decision_resp = srv
             .mcp_call_in_process(
                 &botless_token,
@@ -757,6 +840,37 @@ pub fn run(seed: u64) -> Result<u64> {
                 .as_array()
                 .is_some_and(Vec::is_empty),
             "UntrustedExternal must not create schedules without approval, got: {scheds_before}"
+        );
+        // UntrustedExternal hard wall must also block high_risk_write resolve & archive tools.
+        let untrusted_resolve = srv
+            .mcp_call_in_process(
+                &untrusted_token,
+                tool_call_req(
+                    3304,
+                    "canban_resolve_task",
+                    json!({ "task_id": created_task_id }),
+                ),
+            )
+            .context("expected response for untrusted canban_resolve_task")?;
+        let untrusted_resolve_val = parse_tool_json(&untrusted_resolve)?;
+        ensure!(
+            untrusted_resolve_val["status"].as_str() == Some("pending_approval"),
+            "UntrustedExternal canban_resolve_task must hit hard wall, got: {untrusted_resolve_val}"
+        );
+        let untrusted_archive = srv
+            .mcp_call_in_process(
+                &untrusted_token,
+                tool_call_req(
+                    3305,
+                    "canban_archive_task",
+                    json!({ "task_id": created_task_id }),
+                ),
+            )
+            .context("expected response for untrusted canban_archive_task")?;
+        let untrusted_archive_val = parse_tool_json(&untrusted_archive)?;
+        ensure!(
+            untrusted_archive_val["status"].as_str() == Some("pending_approval"),
+            "UntrustedExternal canban_archive_task must hit hard wall, got: {untrusted_archive_val}"
         );
         world.hit("mcp.untrusted_hard_wall_verified");
 
