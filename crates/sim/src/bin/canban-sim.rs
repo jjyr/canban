@@ -1962,13 +1962,14 @@ fn scenario_cost_rank(sc: Scenario) -> u16 {
     }
 }
 
-fn lpt_schedule_key(entry: &ReplayEntry) -> (u16, usize) {
-    let ops_weight = if entry.scenario == Scenario::Chaos {
-        entry.ops
+fn lpt_schedule_key(entry: &ReplayEntry) -> (u64, usize) {
+    let base_rank = u64::from(scenario_cost_rank(entry.scenario));
+    if entry.scenario == Scenario::Chaos {
+        let scaled_rank = base_rank.saturating_mul(entry.ops as u64) / 40;
+        (scaled_rank, entry.ops)
     } else {
-        0
-    };
-    (scenario_cost_rank(entry.scenario), ops_weight)
+        (base_rank, 0)
+    }
 }
 
 fn run_corpus(
@@ -2031,7 +2032,11 @@ fn run_corpus(
                 let failed = failed_ref.load(Ordering::Relaxed);
                 let mut fail_list: Vec<FailureReport> = failures_ref
                     .try_lock()
-                    .map(|guard| guard.iter().map(|f| f.report.clone()).collect())
+                    .map(|guard| {
+                        let mut sorted: Vec<&CorpusFailure> = guard.iter().collect();
+                        sorted.sort_by_key(|f| f.index);
+                        sorted.into_iter().map(|f| f.report.clone()).collect()
+                    })
                     .unwrap_or_default();
                 fail_list.push(build_failure_report(
                     item.scenario,
@@ -2348,7 +2353,11 @@ fn run_suite(args: RunArgs) -> Result<()> {
                 let passed = passed_ref.load(Ordering::Relaxed);
                 let mut fail_list: Vec<FailureReport> = failures_ref
                     .try_lock()
-                    .map(|guard| guard.iter().map(|f| f.report.clone()).collect())
+                    .map(|guard| {
+                        let mut sorted: Vec<&SuiteFailure> = guard.iter().collect();
+                        sorted.sort_by_key(|f| f.index);
+                        sorted.into_iter().map(|f| f.report.clone()).collect()
+                    })
                     .unwrap_or_default();
                 let prior_failed = fail_list.len() as u64;
                 fail_list.push(build_failure_report(
