@@ -6,10 +6,14 @@ use crate::prng::{Prng, Ratio};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use std::collections::BTreeMap;
 
-const NUM_CHAOS_OP_KINDS: usize = 47;
+const NUM_CHAOS_OP_KINDS: usize = 50;
 /// Op kinds whose base weight is seed-randomized; later kinds are weighted deterministically so
 /// adding a kind never shifts the profile RNG stream.
 const RANDOMIZED_OP_KINDS: usize = 46;
+const HOST_FREEZE_OP_KIND: usize = RANDOMIZED_OP_KINDS;
+const PROMPT_SNIPPET_OP_KIND: usize = 47;
+const WORKFLOW_QUEUE_TRIGGER_OP_KIND: usize = 48;
+const AUTOPILOT_OP_KIND: usize = 49;
 
 /// exact determinism for `(seed, ops)` replay and `chaos::shrink`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,11 +328,15 @@ impl ChaosProfile {
             *w = prng.range_inclusive(1, 8) as u32;
         }
         weights[44] = prng.range_inclusive(6, 14) as u32;
-        weights[RANDOMIZED_OP_KINDS] = if enable_partitions || enable_crashes {
+        weights[HOST_FREEZE_OP_KIND] = if enable_partitions || enable_crashes {
             prng.range_inclusive(1, 3) as u32
         } else {
             0
         };
+        // Deterministic weights for appended capability ops (zero PRNG consumption -> zero RNG shift).
+        weights[PROMPT_SNIPPET_OP_KIND] = 8;
+        weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 8 } else { 0 };
+        weights[AUTOPILOT_OP_KIND] = 8;
 
         if !enable_env_sync {
             weights[10] = 0;
@@ -866,6 +874,11 @@ impl ChaosProfile {
         // Ensure Bots/Chat/ACP/MCP/Channels/Worktree observation are exercised reliably across every swarm profile.
         weights[44] += 10;
 
+        // Deterministic weights for appended capability ops (zero RNG consumption -> zero RNG shift).
+        weights[PROMPT_SNIPPET_OP_KIND] = 8;
+        weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 8 } else { 0 };
+        weights[AUTOPILOT_OP_KIND] = 8;
+
         // Zero out weights for disabled subsystems so op selection never wastes steps.
         if !enable_env_sync {
             weights[10] = 0;
@@ -1288,6 +1301,30 @@ pub enum ChaosOp {
     IdleStretch {
         duration_ms: u64,
     },
+    /// Prompt Snippets CRUD + pin/unpin + idempotency (`snippet.create`, `snippet.update`,
+    /// `snippet.delete`) over real `SimClient`, including global-from-remote-view routing.
+    PromptSnippetOp {
+        kind: u8,
+        host_idx: usize,
+        snippet_pick: usize,
+        global_scope: bool,
+        pinned: bool,
+        tag: u32,
+    },
+    /// Queueable manual workflow trigger & cancel (`workflow.trigger`, `workflow.queue.cancel`)
+    /// over real `SimClient` on active cards.
+    WorkflowQueueTriggerOp {
+        kind: u8,
+        card_pick: usize,
+        tag: u32,
+    },
+    /// Bot Autopilot lifecycle (`autopilot.start`, `autopilot.pause`, `autopilot.resume`,
+    /// `autopilot.stop`) over real `SimClient`.
+    AutopilotOp {
+        kind: u8,
+        host_idx: usize,
+        tag: u32,
+    },
 }
 
 /// Deterministic materialized operation for the full-stack WebUI participant in Chaos DST.
@@ -1322,12 +1359,17 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
     // `HostFreeze` is injected through its own RNG stream (never the main op stream) so adding it
     // does not reshuffle the ops, parameters or coverage of every pre-existing seed.
     let mut freeze_rng = StdRng::seed_from_u64(seed ^ 0xF4EE_2E00_5105_70B1);
+    // Appended capability ops (`PromptSnippetOp`, `WorkflowQueueTriggerOp`, `AutopilotOp`) use
+    // their own deterministic RNG stream so existing `0..46` + `HostFreeze` streams never shift.
+    let mut capability_rng = StdRng::seed_from_u64(seed ^ 0x541F_C4A0_5000_2026);
     // Burst/idle cadence uses its own zero-float `Prng` stream and only activates when
     // `idle_on_probability.numerator > 0` (`ContinuousSwarm`), so existing seeds never shift.
     let mut idle_prng = Prng::from_seed(seed ^ 0x1D1E_B057_CA05_2026);
     let mut in_idle_phase = false;
     let mut emitted_idle_phase = false;
-    let freeze_weight = profile.weights[RANDOMIZED_OP_KINDS];
+    let freeze_weight = profile.weights[HOST_FREEZE_OP_KIND];
+    let capability_weights = &profile.weights[PROMPT_SNIPPET_OP_KIND..NUM_CHAOS_OP_KINDS];
+    let capability_weight_total: u32 = capability_weights.iter().sum();
     let total_weight: u32 = profile.weights[..RANDOMIZED_OP_KINDS]
         .iter()
         .sum::<u32>()
@@ -1582,6 +1624,42 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
                 downtime_ms: rng.random_range(500..=15_000),
                 drop_acp_sessions: rng.random_bool(0.45),
             },
+        };
+        let op = if capability_weight_total > 0
+            && capability_rng.random_range(0..total_weight.saturating_add(capability_weight_total))
+                < capability_weight_total
+        {
+            let mut cap_roll = capability_rng.random_range(0..capability_weight_total);
+            let mut cap_idx = 0usize;
+            for (idx, &w) in capability_weights.iter().enumerate() {
+                if cap_roll < w {
+                    cap_idx = idx;
+                    break;
+                }
+                cap_roll -= w;
+            }
+            match PROMPT_SNIPPET_OP_KIND + cap_idx {
+                PROMPT_SNIPPET_OP_KIND => ChaosOp::PromptSnippetOp {
+                    kind: capability_rng.random_range(0..4),
+                    host_idx: capability_rng.random_range(0..16),
+                    snippet_pick: capability_rng.random_range(0..32),
+                    global_scope: capability_rng.random_bool(0.45),
+                    pinned: capability_rng.random_bool(0.55),
+                    tag,
+                },
+                WORKFLOW_QUEUE_TRIGGER_OP_KIND => ChaosOp::WorkflowQueueTriggerOp {
+                    kind: capability_rng.random_range(0..3),
+                    card_pick: capability_rng.random_range(0..64),
+                    tag,
+                },
+                _ => ChaosOp::AutopilotOp {
+                    kind: capability_rng.random_range(0..4),
+                    host_idx: capability_rng.random_range(0..16),
+                    tag,
+                },
+            }
+        } else {
+            op
         };
         let op = if freeze_weight > 0
             && freeze_rng.random_range(0..total_weight.saturating_add(freeze_weight))

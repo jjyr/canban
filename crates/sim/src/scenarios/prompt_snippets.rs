@@ -9,7 +9,7 @@
 //! and UI projection (`visible_snippets_for_context`, `pinned_chips_for_context`,
 //! `snippet_preview`, `SnapshotProjection` optimistic overlay & rollback).
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use canban_types::{PromptSnippet, PromptSnippetScope};
 use canban_ui::{
     presenter::submission::{InFlightMutationKind, SnapshotProjection},
@@ -22,6 +22,7 @@ use serde_json::json;
 use crate::{
     oracle::InvariantOracle,
     scenarios::finalize_digest,
+    webui_sim::WebUiSimSession,
     world::{SimWorldConfig, run_with_world},
 };
 
@@ -74,36 +75,45 @@ pub fn run(seed: u64) -> Result<u64> {
         let mut oracle = InvariantOracle::default();
         world.hit("prompt_snippets.migration_v41_roundtrip_verified");
 
-        // 1. Seed a local project and a remote project in isolated temp dirs.
+        // 1. Seed a local project and a remote project via real SimClient over framed Turmoil transport.
         let repo_tmp = tempfile::tempdir()?;
         let local_repo_dir = repo_tmp.path().join("local-repo");
         let remote_repo_dir = repo_tmp.path().join("remote-repo");
         std::fs::create_dir_all(&local_repo_dir)?;
         std::fs::create_dir_all(&remote_repo_dir)?;
-        let local_proj = world.server_call(
-            "local",
+        let local_proj = world.client_call(
             "project.create",
             json!({
+                "host_id": "local",
                 "name": "Local Repo",
                 "directory": local_repo_dir.display().to_string(),
             }),
+            None,
         )?["id"]
             .as_str()
             .context("local project id")?
             .to_owned();
-        let _remote_proj = world.server_call(
-            "remote-a",
+        let _remote_proj = world.client_call(
             "project.create",
             json!({
+                "host_id": "remote-a",
                 "name": "Remote Repo",
                 "directory": remote_repo_dir.display().to_string(),
             }),
+            None,
         )?["id"]
             .as_str()
             .context("remote project id")?
             .to_owned();
 
-        // 2. Create Global + Project snippets on local host with explicit request_key idempotency.
+        // Mount a real WebUI session on local-server under simulated WAN RTT to verify live
+        // WebSocket push hydration of `prompt_snippets` and wire deduplication.
+        let mut web = WebUiSimSession::new(world, "local-server", seed ^ 0x5119, 150, 150)?;
+        web.pump_until(world, 5_000, true, |sess, _| {
+            Ok(!sess.has_in_flight_or_pending())
+        })?;
+
+        // 2. Create Global + Project snippets on local host via real SimClient with request_key idempotency.
         let g1_req = json!({
             "scope": "global",
             "title": "APOSD Audit",
@@ -111,7 +121,7 @@ pub fn run(seed: u64) -> Result<u64> {
             "pinned": true,
             "request_key": format!("snip-g1-{seed}"),
         });
-        let g1_res = world.server_call("local", "snippet.create", g1_req.clone())?;
+        let g1_res = world.client_call("snippet.create", g1_req.clone(), Some(&local_proj))?;
         let g1: PromptSnippet = serde_json::from_value(g1_res["snippet"].clone())?;
         ensure!(g1.scope == PromptSnippetScope::Global);
         ensure!(g1.project_id.is_none());
@@ -119,15 +129,14 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(g1.revision == 1);
 
         // Repeat with identical request_key -> idempotent return of same snippet ID.
-        let g1_dup = world.server_call("local", "snippet.create", g1_req)?;
+        let g1_dup = world.client_call("snippet.create", g1_req, Some(&local_proj))?;
         let g1_dup_snip: PromptSnippet = serde_json::from_value(g1_dup["snippet"].clone())?;
         ensure!(
             g1_dup_snip.id == g1.id,
             "request_key must deduplicate create"
         );
 
-        let p1_res = world.server_call(
-            "local",
+        let p1_res = world.client_call(
             "snippet.create",
             json!({
                 "scope": "project",
@@ -137,6 +146,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 "pinned": true,
                 "request_key": format!("snip-p1-{seed}"),
             }),
+            Some(&local_proj),
         )?;
         let p1: PromptSnippet = serde_json::from_value(p1_res["snippet"].clone())?;
         ensure!(p1.scope == PromptSnippetScope::Project);
@@ -145,39 +155,38 @@ pub fn run(seed: u64) -> Result<u64> {
         // Validation guards: empty title, missing project_id for project scope, unknown project.
         ensure!(
             world
-                .server_call(
-                    "local",
+                .client_call(
                     "snippet.create",
-                    json!({"scope": "global", "title": "   ", "body": "ok"})
+                    json!({"scope": "global", "title": "   ", "body": "ok"}),
+                    Some(&local_proj),
                 )
                 .is_err(),
             "empty title must fail"
         );
         ensure!(
             world
-                .server_call(
-                    "local",
+                .client_call(
                     "snippet.create",
-                    json!({"scope": "project", "title": "NoProj", "body": "ok"})
+                    json!({"scope": "project", "title": "NoProj", "body": "ok"}),
+                    Some(&local_proj),
                 )
                 .is_err(),
             "project snippet without project_id must fail"
         );
         ensure!(
             world
-                .server_call(
-                    "local",
+                .client_call(
                     "snippet.create",
-                    json!({"scope": "project", "project_id": "proj-missing", "title": "BadProj", "body": "ok"})
+                    json!({"scope": "project", "project_id": "proj-missing", "title": "BadProj", "body": "ok"}),
+                    Some(&local_proj),
                 )
                 .is_err(),
             "project snippet for missing project must fail"
         );
         world.hit("prompt_snippets.crud_and_idempotency_verified");
 
-        // 3. Update snippet + verify optimistic expected_revision conflict rejection.
-        let upd_res = world.server_call(
-            "local",
+        // 3. Update snippet + verify optimistic expected_revision conflict rejection over SimClient.
+        let upd_res = world.client_call(
             "snippet.update",
             json!({
                 "id": g1.id,
@@ -185,20 +194,21 @@ pub fn run(seed: u64) -> Result<u64> {
                 "pinned": false,
                 "expected_revision": 1,
             }),
+            Some(&local_proj),
         )?;
         let g1_v2: PromptSnippet = serde_json::from_value(upd_res["snippet"].clone())?;
         ensure!(g1_v2.revision == 2 && !g1_v2.pinned && g1_v2.title == "APOSD Audit v2");
 
         ensure!(
             world
-                .server_call(
-                    "local",
+                .client_call(
                     "snippet.update",
                     json!({
                         "id": g1.id,
                         "pinned": true,
                         "expected_revision": 1,
-                    })
+                    }),
+                    Some(&local_proj),
                 )
                 .is_err(),
             "stale expected_revision must be rejected"
@@ -206,19 +216,32 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("prompt_snippets.revision_conflict_rejected");
 
         // Re-pin g1 to rev 3 for pinned chip tests.
-        let repin_res = world.server_call(
-            "local",
+        let repin_res = world.client_call(
             "snippet.update",
             json!({
                 "id": g1.id,
                 "pinned": true,
                 "expected_revision": 2,
             }),
+            Some(&local_proj),
         )?;
         let g1_v3: PromptSnippet = serde_json::from_value(repin_res["snippet"].clone())?;
         ensure!(g1_v3.revision == 3 && g1_v3.pinned);
 
+        // Verify mounted WebUI session hydrates both local snippets over WebSocket.
+        let g1_id_for_web = g1.id.clone();
+        let p1_id_for_web = p1.id.clone();
+        web.pump_until(world, 6_000, true, |sess, _| {
+            let snap = sess.merged_snapshot();
+            Ok(snap
+                .prompt_snippets
+                .iter()
+                .any(|s| s.id == g1_id_for_web && s.revision == 3 && s.pinned)
+                && snap.prompt_snippets.iter().any(|s| s.id == p1_id_for_web))
+        })?;
+
         // 4. Verify Snapshot::strip_for_mobile retains prompt_snippets + remote host reboot persistence.
+        // [B-ORACLE] Read authoritative local server snapshot for strip_for_mobile check.
         let pre_snap = world.server("local").context("local server")?.snapshot()?;
         ensure!(pre_snap.prompt_snippets.len() == 2);
         let mut mobile_snap = pre_snap.clone();
@@ -401,11 +424,12 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("prompt_snippets.ui_projection_and_optimistic_verified");
 
         // 7. Project deletion must cascade-clean project snippets while keeping Global snippets.
-        world.server_call(
-            "local",
+        world.client_call(
             "project.delete",
             json!({ "project_id": local_proj }),
+            Some(&local_proj),
         )?;
+        // [B-ORACLE] Confirm authoritative server cascade deletion of project snippets.
         let after_del_proj = world.server("local").context("local")?.snapshot()?;
         ensure!(
             !after_del_proj.prompt_snippets.iter().any(|s| s.id == p1.id),
@@ -417,7 +441,24 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("prompt_snippets.project_delete_cascade_verified");
 
+        // Verify mounted WebUI also reflects cascade deletion over WebSocket.
+        web.pump_until(world, 6_000, true, |sess, _| {
+            let snap = sess.merged_snapshot();
+            Ok(!snap.prompt_snippets.iter().any(|s| s.id == p1_id_for_web)
+                && snap.prompt_snippets.iter().any(|s| s.id == g1_id_for_web))
+        })?;
+
         world.advance(std::time::Duration::from_millis(800))?;
+        let _ = world.sample_remote_transport_wire_stats();
+        let transport_stats = world.wire_transport_totals();
+        ensure!(
+            transport_stats.total_frames > 0,
+            "prompt_snippets must exercise real framed Turmoil wire transport (got 0 frames)"
+        );
+        world
+            .wire_dedup_audit()
+            .assert_all_clean()
+            .map_err(|msg| anyhow!("prompt_snippets WireDedupAudit violation: {msg}"))?;
         oracle.check_final_invariants(world)?;
         Ok(finalize_digest(world))
     })

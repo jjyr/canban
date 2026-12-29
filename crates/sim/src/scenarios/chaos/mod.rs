@@ -66,6 +66,8 @@ pub(super) enum ChaosOpDomain {
     Draft,
     Subscription,
     ProjectBundle,
+    PromptSnippet,
+    Autopilot,
     EnvAndMisc,
     AuthAndWeb,
     StreamProbe,
@@ -402,6 +404,7 @@ fn matches_domain_err(domain: ChaosOpDomain, msg: &str) -> bool {
                 "unknown workflow",
                 "resolved cards do not",
                 "resolved tasks do not need a new review",
+                "cannot run workflow on a resolved card",
                 "unknown card",
                 "card not found",
                 "unknown terminal",
@@ -429,6 +432,14 @@ fn matches_domain_err(domain: ChaosOpDomain, msg: &str) -> bool {
                 "resolve the existing pr delivery",
                 "end the previous agent",
                 "terminal finished",
+                "not a manual",
+                "no manual workflow",
+                "manual workflow",
+                "queued workflow",
+                "cannot trigger",
+                "thread not found",
+                "not project-scoped",
+                "project is archived",
             ],
         ),
         ChaosOpDomain::DeliveryWorktree => contains_any(
@@ -572,6 +583,33 @@ fn matches_domain_err(domain: ChaosOpDomain, msg: &str) -> bool {
                 "duplicate",
             ],
         ),
+        ChaosOpDomain::PromptSnippet => contains_any(
+            msg,
+            &[
+                "not found",
+                "unknown project",
+                "project not found",
+                "revision",
+                "conflict",
+                "stale",
+                "snippet limit",
+                "project_id is required",
+                "archived",
+            ],
+        ),
+        ChaosOpDomain::Autopilot => contains_any(
+            msg,
+            &[
+                "not configured",
+                "unknown project",
+                "project not found",
+                "revision",
+                "conflict",
+                "stale",
+                "archived",
+                "already",
+            ],
+        ),
         ChaosOpDomain::EnvAndMisc => contains_any(msg, &["unknown project", "project not found"]),
         ChaosOpDomain::AuthAndWeb => contains_any(
             msg,
@@ -713,6 +751,9 @@ struct ChaosCoreState {
     archived_cards: BTreeSet<String>,
     draft_revs: BTreeMap<(String, String), u64>,
     tracked_subs: Vec<(String, String, String)>,
+    tracked_snippets: Vec<(String, String, u64)>,
+    tracked_queued_wf_threads: Vec<String>,
+    pub(super) tracked_autopilot_projects: BTreeSet<(String, String)>,
     env_secret_saved_count: u32,
 }
 
@@ -831,6 +872,9 @@ impl<'a> ChaosRunner<'a> {
                 archived_cards: BTreeSet::new(),
                 draft_revs: BTreeMap::new(),
                 tracked_subs: Vec::new(),
+                tracked_snippets: Vec::new(),
+                tracked_queued_wf_threads: Vec::new(),
+                tracked_autopilot_projects: BTreeSet::new(),
                 env_secret_saved_count: 0,
             },
             faults,
@@ -2627,6 +2671,348 @@ impl<'a> ChaosRunner<'a> {
                     }
                 }
                 world.hit("chaos.burst_idle_phase");
+            }
+            ChaosOp::PromptSnippetOp {
+                kind,
+                host_idx,
+                snippet_pick,
+                global_scope,
+                pinned,
+                tag,
+            } => {
+                let (host, pid) =
+                    self.core.host_projects[*host_idx % self.core.host_projects.len()].clone();
+                let use_global = *global_scope && self.profile.is_desktop_local();
+                let target_host = if use_global {
+                    "local".to_owned()
+                } else {
+                    host.clone()
+                };
+                if self.core.tracked_snippets.is_empty() || kind % 4 == 0 {
+                    let req_key = format!("chaos-snip-{seed}-{tag}");
+                    let params = if use_global {
+                        json!({
+                            "scope": "global",
+                            "title": format!("Chaos Global Snip {tag}"),
+                            "body": format!("global-body-{seed}-{tag}"),
+                            "pinned": *pinned,
+                            "request_key": req_key,
+                        })
+                    } else {
+                        json!({
+                            "scope": "project",
+                            "project_id": pid,
+                            "title": format!("Chaos Proj Snip {tag}"),
+                            "body": format!("proj-body-{seed}-{tag}"),
+                            "pinned": *pinned,
+                            "request_key": req_key,
+                        })
+                    };
+                    if let Some(created) = self.check_chaos_err(
+                        world.client_call("snippet.create", params.clone(), Some(&pid)),
+                        world,
+                        "snippet.create",
+                        ChaosOpDomain::PromptSnippet,
+                        Some(PRIMARY_CLIENT),
+                        Some(&target_host),
+                        ChaosActiveFaults::default(),
+                    )? {
+                        if let Some(snip_id) = created["snippet"]["id"].as_str() {
+                            let rev = created["snippet"]["revision"].as_u64().unwrap_or(1);
+                            if !self
+                                .core
+                                .tracked_snippets
+                                .iter()
+                                .any(|(_, id, _)| id == snip_id)
+                            {
+                                self.core.tracked_snippets.push((
+                                    target_host.clone(),
+                                    snip_id.to_owned(),
+                                    rev,
+                                ));
+                            }
+                            if tag.is_multiple_of(3)
+                                && let Some(dup) = self.check_chaos_err(
+                                    world.client_call("snippet.create", params, Some(&pid)),
+                                    world,
+                                    "snippet.create(idempotent_retry)",
+                                    ChaosOpDomain::PromptSnippet,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&target_host),
+                                    ChaosActiveFaults::default(),
+                                )?
+                            {
+                                ensure!(
+                                    dup["snippet"]["id"].as_str() == Some(snip_id),
+                                    "snippet.create request_key retry must deduplicate (expected {snip_id}, got {})",
+                                    dup["snippet"]["id"]
+                                );
+                            }
+                        }
+                        world.hit("chaos.snippet.create");
+                    }
+                } else if kind % 4 == 1 || kind % 4 == 2 {
+                    let idx = *snippet_pick % self.core.tracked_snippets.len();
+                    let (s_host, s_id, s_rev) = self.core.tracked_snippets[idx].clone();
+                    let mut params = json!({
+                        "id": s_id,
+                        "title": format!("Chaos Snip Updated {tag}"),
+                        "pinned": *pinned,
+                    });
+                    if kind % 4 == 1 {
+                        params["expected_revision"] = json!(s_rev);
+                    }
+                    if let Some(updated) = self.check_chaos_err(
+                        world.client_call("snippet.update", params, Some(&pid)),
+                        world,
+                        "snippet.update",
+                        ChaosOpDomain::PromptSnippet,
+                        Some(PRIMARY_CLIENT),
+                        Some(&s_host),
+                        ChaosActiveFaults::default(),
+                    )? {
+                        if let Some(new_rev) = updated["snippet"]["revision"].as_u64() {
+                            self.core.tracked_snippets[idx].2 = new_rev;
+                        }
+                        world.hit("chaos.snippet.update");
+                    }
+                } else {
+                    let idx = *snippet_pick % self.core.tracked_snippets.len();
+                    let (s_host, s_id, _) = self.core.tracked_snippets[idx].clone();
+                    if self
+                        .check_chaos_err(
+                            world.client_call("snippet.delete", json!({ "id": s_id }), Some(&pid)),
+                            world,
+                            "snippet.delete",
+                            ChaosOpDomain::PromptSnippet,
+                            Some(PRIMARY_CLIENT),
+                            Some(&s_host),
+                            ChaosActiveFaults::default(),
+                        )?
+                        .is_some()
+                    {
+                        self.core.tracked_snippets.remove(idx);
+                        world.hit("chaos.snippet.delete");
+                    }
+                }
+            }
+            ChaosOp::WorkflowQueueTriggerOp {
+                kind,
+                card_pick,
+                tag,
+            } => {
+                if self.profile.has_feature(ChaosFeature::Workflows) {
+                    let wf_host = self.wf.wf_host.clone();
+                    let wf_pid = self.wf.wf_pid.clone();
+                    let wf_cards: Vec<String> = self
+                        .core
+                        .cards
+                        .iter()
+                        .filter(|c| {
+                            c.shared
+                                && c.host == wf_host
+                                && !self.core.archived_cards.contains(&c.cid)
+                        })
+                        .map(|c| c.cid.clone())
+                        .collect();
+                    if !wf_cards.is_empty() {
+                        let cid = &wf_cards[*card_pick % wf_cards.len()];
+                        let tid = format!("thread:card:{cid}");
+                        if kind % 3 == 1 && !self.core.tracked_queued_wf_threads.is_empty() {
+                            let q_idx = *card_pick % self.core.tracked_queued_wf_threads.len();
+                            let q_tid = self.core.tracked_queued_wf_threads[q_idx].clone();
+                            if self
+                                .check_chaos_err(
+                                    world.client_call(
+                                        "workflow.queue.cancel",
+                                        json!({ "thread_id": q_tid }),
+                                        Some(&wf_pid),
+                                    ),
+                                    world,
+                                    "workflow.queue.cancel",
+                                    ChaosOpDomain::Workflow,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&wf_host),
+                                    ChaosActiveFaults::default(),
+                                )?
+                                .is_some()
+                            {
+                                self.core.tracked_queued_wf_threads.remove(q_idx);
+                                world.hit("chaos.workflow_queue.cancel");
+                            }
+                        } else if kind % 3 == 1 {
+                            if self
+                                .check_chaos_err(
+                                    world.client_call(
+                                        "workflow.queue.cancel",
+                                        json!({ "thread_id": tid }),
+                                        Some(&wf_pid),
+                                    ),
+                                    world,
+                                    "workflow.queue.cancel",
+                                    ChaosOpDomain::Workflow,
+                                    Some(PRIMARY_CLIENT),
+                                    Some(&wf_host),
+                                    ChaosActiveFaults::default(),
+                                )?
+                                .is_some()
+                            {
+                                world.hit("chaos.workflow_queue.cancel");
+                            }
+                        } else if let Some(res) = self.check_chaos_err(
+                            world.client_call(
+                                "workflow.trigger",
+                                json!({
+                                    "thread_id": tid,
+                                    "workflow_id": "chaos-flow",
+                                    "entry": "start",
+                                    "request_key": format!("chaos-wft-{seed}-{tag}"),
+                                }),
+                                Some(&wf_pid),
+                            ),
+                            world,
+                            "workflow.trigger",
+                            ChaosOpDomain::Workflow,
+                            Some(PRIMARY_CLIENT),
+                            Some(&wf_host),
+                            ChaosActiveFaults::default(),
+                        )? {
+                            match res["status"].as_str() {
+                                Some("queued") => {
+                                    if !self.core.tracked_queued_wf_threads.contains(&tid) {
+                                        self.core.tracked_queued_wf_threads.push(tid);
+                                    }
+                                    world.hit("chaos.workflow_trigger.queued");
+                                }
+                                Some("started") => {
+                                    world.hit("chaos.workflow_trigger.started");
+                                }
+                                other => {
+                                    bail!("unexpected workflow.trigger status: {other:?}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ChaosOp::AutopilotOp {
+                kind,
+                host_idx,
+                tag,
+            } => {
+                let (host, pid) =
+                    if kind % 4 != 0 && !self.core.tracked_autopilot_projects.is_empty() {
+                        let tracked: Vec<(String, String)> = self
+                            .core
+                            .tracked_autopilot_projects
+                            .iter()
+                            .cloned()
+                            .collect();
+                        tracked[*host_idx % tracked.len()].clone()
+                    } else {
+                        self.core.host_projects[*host_idx % self.core.host_projects.len()].clone()
+                    };
+                let key = (host.clone(), pid.clone());
+                let is_tracked = self.core.tracked_autopilot_projects.contains(&key);
+                if !is_tracked || kind % 4 == 0 {
+                    if let Some(res) = self.check_chaos_err(
+                        world.client_call(
+                            "autopilot.start",
+                            json!({
+                                "project_id": pid,
+                                "goal": format!("Chaos autopilot goal {tag}"),
+                                "card_cap": 2,
+                                "max_wakeups": 3,
+                            }),
+                            Some(&pid),
+                        ),
+                        world,
+                        "autopilot.start",
+                        ChaosOpDomain::Autopilot,
+                        Some(PRIMARY_CLIENT),
+                        Some(&host),
+                        ChaosActiveFaults::default(),
+                    )? {
+                        ensure!(
+                            res["autopilot"]["status"].as_str() == Some("running"),
+                            "autopilot.start must return running status, got {}",
+                            res["autopilot"]["status"]
+                        );
+                        self.core.tracked_autopilot_projects.insert(key);
+                        world.hit("chaos.autopilot.start");
+                    }
+                } else if kind % 4 == 1 {
+                    if let Some(res) = self.check_chaos_err(
+                        world.client_call(
+                            "autopilot.pause",
+                            json!({
+                                "project_id": pid,
+                                "summary": format!("Chaos pause {tag}"),
+                            }),
+                            Some(&pid),
+                        ),
+                        world,
+                        "autopilot.pause",
+                        ChaosOpDomain::Autopilot,
+                        Some(PRIMARY_CLIENT),
+                        Some(&host),
+                        ChaosActiveFaults::default(),
+                    )? {
+                        ensure!(
+                            res["autopilot"]["status"].as_str() == Some("paused"),
+                            "autopilot.pause must return paused status, got {}",
+                            res["autopilot"]["status"]
+                        );
+                        ensure!(
+                            res["autopilot"]["pending_wakeup_at"].is_null(),
+                            "autopilot.pause must clear pending_wakeup_at, got {}",
+                            res["autopilot"]["pending_wakeup_at"]
+                        );
+                        world.hit("chaos.autopilot.pause");
+                    }
+                } else if kind % 4 == 2 {
+                    if let Some(res) = self.check_chaos_err(
+                        world.client_call(
+                            "autopilot.resume",
+                            json!({ "project_id": pid }),
+                            Some(&pid),
+                        ),
+                        world,
+                        "autopilot.resume",
+                        ChaosOpDomain::Autopilot,
+                        Some(PRIMARY_CLIENT),
+                        Some(&host),
+                        ChaosActiveFaults::default(),
+                    )? {
+                        ensure!(
+                            res["autopilot"]["status"].as_str() == Some("running"),
+                            "autopilot.resume must return running status, got {}",
+                            res["autopilot"]["status"]
+                        );
+                        world.hit("chaos.autopilot.resume");
+                    }
+                } else if let Some(res) = self.check_chaos_err(
+                    world.client_call("autopilot.stop", json!({ "project_id": pid }), Some(&pid)),
+                    world,
+                    "autopilot.stop",
+                    ChaosOpDomain::Autopilot,
+                    Some(PRIMARY_CLIENT),
+                    Some(&host),
+                    ChaosActiveFaults::default(),
+                )? {
+                    ensure!(
+                        res["autopilot"]["status"].as_str() == Some("off"),
+                        "autopilot.stop must return off status, got {}",
+                        res["autopilot"]["status"]
+                    );
+                    ensure!(
+                        res["autopilot"]["pending_wakeup_at"].is_null(),
+                        "autopilot.stop must clear pending_wakeup_at, got {}",
+                        res["autopilot"]["pending_wakeup_at"]
+                    );
+                    self.core.tracked_autopilot_projects.remove(&key);
+                    world.hit("chaos.autopilot.stop");
+                }
             }
 
             _ => unreachable!("non-core ChaosOp routed to exec_core_op"),

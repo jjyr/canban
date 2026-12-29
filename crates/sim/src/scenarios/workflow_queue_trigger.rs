@@ -15,8 +15,8 @@
 //!    `workflow_trigger_context_for_thread`.
 //! 7. Multi-host routing & `SnapshotProjection` optimistic `WorkflowQueueCancel` + rollback.
 
-use anyhow::{Context, Result, ensure};
-use canban_types::{QueuedWorkflowTrigger, WorkflowRun};
+use anyhow::{Context, Result, anyhow, ensure};
+use canban_types::{QueuedWorkflowTrigger, WorkflowRun, unqualified_entity_id};
 use canban_ui::{
     presenter::submission::{InFlightMutationKind, SnapshotProjection},
     workflow_trigger::{
@@ -30,6 +30,7 @@ use crate::{
     exec::SimShellOutcome,
     oracle::InvariantOracle,
     scenarios::finalize_digest,
+    webui_sim::WebUiSimSession,
     world::{SimWorldConfig, run_with_world},
 };
 
@@ -110,6 +111,7 @@ pub fn run(seed: u64) -> Result<u64> {
         let mut oracle = InvariantOracle::default();
         world.hit("workflow_queue_trigger.migration_v42_roundtrip_verified");
 
+        // [B-SETUP] Register deterministic simulated shell script outcomes on both hosts.
         world
             .exec_runner("local")
             .context("local exec")?
@@ -119,37 +121,55 @@ pub fn run(seed: u64) -> Result<u64> {
             .context("remote-a exec")?
             .set_script_default("script:check", SimShellOutcome::ok("ok\n"));
 
-        // 1. Seed local and remote projects + apply manual workflow YAML.
+        // 1. Seed local and remote projects + apply manual workflow YAML via real SimClient over
+        //    framed Turmoil transport (zero network bypass).
         let repo_tmp = tempfile::tempdir()?;
         let local_repo = repo_tmp.path().join("local-repo");
         let remote_repo = repo_tmp.path().join("remote-repo");
         std::fs::create_dir_all(&local_repo)?;
         std::fs::create_dir_all(&remote_repo)?;
 
-        let local_proj = world.server_call(
-            "local",
+        let local_proj = world.client_call(
             "project.create",
-            json!({ "name": "Local Repo", "directory": local_repo.display().to_string() }),
+            json!({
+                "host_id": "local",
+                "name": "Local Repo",
+                "directory": local_repo.display().to_string(),
+            }),
+            None,
         )?["id"]
             .as_str()
             .context("local project id")?
             .to_owned();
-        let remote_proj = world.server_call(
-            "remote-a",
+        let _remote_proj_raw = world.client_call(
             "project.create",
-            json!({ "name": "Remote Repo", "directory": remote_repo.display().to_string() }),
+            json!({
+                "host_id": "remote-a",
+                "name": "Remote Repo",
+                "directory": remote_repo.display().to_string(),
+            }),
+            None,
         )?["id"]
             .as_str()
             .context("remote project id")?
             .to_owned();
 
-        let local_wf_src = world.server_call(
-            "local",
+        world.advance(Duration::from_millis(600))?;
+        let merged_init = world.client_merged_snapshot_exec()?;
+        let remote_proj = merged_init
+            .projects
+            .iter()
+            .find(|p| p.name == "Remote Repo")
+            .context("remote project visible in merged snapshot")?
+            .id
+            .clone();
+
+        let local_wf_src = world.client_call(
             "workflow.sources",
             json!({ "project_id": local_proj }),
+            Some(&local_proj),
         )?;
-        world.server_call(
-            "local",
+        world.client_call(
             "workflow.apply",
             json!({
                 "project_id": local_proj,
@@ -159,14 +179,14 @@ pub fn run(seed: u64) -> Result<u64> {
                     "source": MANUAL_PIPELINE_YAML,
                 }],
             }),
+            Some(&local_proj),
         )?;
-        let remote_wf_src = world.server_call(
-            "remote-a",
+        let remote_wf_src = world.client_call(
             "workflow.sources",
             json!({ "project_id": remote_proj }),
+            Some(&remote_proj),
         )?;
-        world.server_call(
-            "remote-a",
+        world.client_call(
             "workflow.apply",
             json!({
                 "project_id": remote_proj,
@@ -176,9 +196,24 @@ pub fn run(seed: u64) -> Result<u64> {
                     "source": MANUAL_PIPELINE_YAML,
                 }],
             }),
+            Some(&remote_proj),
         )?;
 
+        // Mount a real WebUI session on local-server under simulated WAN RTT and confirm
+        // `manual_workflows` hydrates over WebSocket.
+        let mut web = WebUiSimSession::new(world, "local-server", seed ^ 0x7F11, 150, 150)?;
+        let local_proj_for_web = local_proj.clone();
+        web.pump_until(world, 6_000, true, |sess, _| {
+            let snap = sess.merged_snapshot();
+            Ok(snap.manual_workflows.iter().any(|m| {
+                m.project_id == local_proj_for_web
+                    && m.workflow_id == "manual-delivery"
+                    && m.entry == "manual"
+            }))
+        })?;
+
         // Verify Snapshot.manual_workflows is populated and preserved across strip_for_mobile().
+        // [B-ORACLE] Read authoritative local server snapshot for strip_for_mobile check.
         let snap_after_apply = world.server("local").context("local")?.snapshot()?;
         ensure!(
             snap_after_apply.manual_workflows.iter().any(|m| {
@@ -196,22 +231,21 @@ pub fn run(seed: u64) -> Result<u64> {
             "strip_for_mobile must preserve manual_workflows for Mobile WebUI"
         );
 
-        // 2. Card idle workflow.trigger -> immediately starts WorkflowRun.
-        let card1_id = world.server_call(
-            "local",
+        // 2. Card idle workflow.trigger -> immediately starts WorkflowRun via real SimClient.
+        let card1_id = world.client_call(
             "card.create",
             json!({
                 "project_id": local_proj,
                 "title": "Idle Card Trigger",
                 "body": "Run manual delivery immediately",
             }),
+            Some(&local_proj),
         )?["id"]
             .as_str()
             .context("card1 id")?
             .to_owned();
         let card1_tid = format!("thread:card:{card1_id}");
-        let start_res = world.server_call(
-            "local",
+        let start_res = world.client_call(
             "workflow.trigger",
             json!({
                 "thread_id": card1_tid,
@@ -219,6 +253,7 @@ pub fn run(seed: u64) -> Result<u64> {
                 "entry": "manual",
                 "request_key": format!("wft-card1-{seed}"),
             }),
+            Some(&local_proj),
         )?;
         ensure!(start_res["status"] == "started" && start_res["promoted"] == false);
         let run1: WorkflowRun = serde_json::from_value(start_res["run"].clone())?;
@@ -227,13 +262,13 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // 3. Project-bound Conversation workflow.trigger (idle) -> atomic Conversation -> Card
         //    promotion + workflow.start + request_key idempotency (zero duplicate Cards).
-        let conv_res = world.server_call(
-            "local",
+        let conv_res = world.client_call(
             "chat.thread.create",
             json!({
                 "scope_id": local_proj,
                 "title": "Design Queueable Workflows",
             }),
+            Some(&local_proj),
         )?;
         let conv_tid = conv_res["thread"]["id"]
             .as_str()
@@ -246,7 +281,8 @@ pub fn run(seed: u64) -> Result<u64> {
             "entry": "manual",
             "request_key": format!("wft-conv-promote-{seed}"),
         });
-        let promote_res = world.server_call("local", "workflow.trigger", promote_req.clone())?;
+        let promote_res =
+            world.client_call("workflow.trigger", promote_req.clone(), Some(&local_proj))?;
         ensure!(promote_res["status"] == "started" && promote_res["promoted"] == true);
         let promoted_card_id = promote_res["card_id"]
             .as_str()
@@ -259,11 +295,12 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(promoted_card_tid == format!("thread:card:{promoted_card_id}"));
 
         // Retry with identical request_key -> MUST return same Card without creating a duplicate.
-        let promote_dup = world.server_call("local", "workflow.trigger", promote_req)?;
+        let promote_dup = world.client_call("workflow.trigger", promote_req, Some(&local_proj))?;
         ensure!(
             promote_dup["card_id"].as_str() == Some(promoted_card_id.as_str()),
             "request_key retry must not create duplicate Card"
         );
+        // [B-ORACLE] Confirm authoritative server holds exactly 1 promoted Card.
         let snap_after_promote = world.server("local").context("local")?.snapshot()?;
         let matching_cards = snap_after_promote
             .cards
@@ -277,10 +314,10 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("workflow_queue_trigger.conversation_promote_and_idempotency_verified");
 
         // 4. Non-project / Global conversation & Bot thread MUST be rejected and hidden in UI.
-        let global_conv = world.server_call(
-            "local",
+        let global_conv = world.client_call(
             "chat.thread.create",
             json!({ "title": "General Scratchpad" }),
+            Some(&local_proj),
         )?;
         let global_conv_tid = global_conv["thread"]["id"]
             .as_str()
@@ -288,32 +325,33 @@ pub fn run(seed: u64) -> Result<u64> {
             .to_owned();
         ensure!(
             world
-                .server_call(
-                    "local",
+                .client_call(
                     "workflow.trigger",
                     json!({
                         "thread_id": global_conv_tid,
                         "workflow_id": "manual-delivery",
                         "entry": "manual",
                     }),
+                    Some(&local_proj),
                 )
                 .is_err(),
             "non-project conversation must reject workflow.trigger"
         );
         ensure!(
             world
-                .server_call(
-                    "local",
+                .client_call(
                     "workflow.trigger",
                     json!({
                         "thread_id": "thread:bot:main",
                         "workflow_id": "manual-delivery",
                         "entry": "manual",
                     }),
+                    Some(&local_proj),
                 )
                 .is_err(),
             "bot thread must reject workflow.trigger"
         );
+        // [B-ORACLE] Read local snapshot to verify UI guard predicates.
         let snap_guard = world.server("local").context("local")?.snapshot()?;
         ensure!(
             workflow_trigger_context_for_thread(&snap_guard, &global_conv_tid).is_none(),
@@ -326,89 +364,97 @@ pub fn run(seed: u64) -> Result<u64> {
         world.hit("workflow_queue_trigger.non_project_and_bot_rejected");
 
         // 5. Busy Card queuing, reboot persistence, cancel, and post-turn atomic kernel drain!
-        //    Create a Card on remote-a, start a slow ACP turn so the thread is busy, queue a
-        //    workflow, verify it persists in Snapshot.queued_workflows, cancel it, re-queue it,
-        //    let the ACP turn complete, and verify the kernel atomically dispatches workflow.start!
-        let card2_id = world.server_call(
-            "remote-a",
+        //    Create a Card on remote-a via real SimClient, start a slow ACP turn so the thread is
+        //    busy, queue a workflow, verify it persists in Snapshot.queued_workflows, cancel it,
+        //    re-queue it, let the ACP turn complete, and verify the kernel atomically dispatches
+        //    workflow.start!
+        let card2_id = world.client_call(
             "card.create",
             json!({
                 "project_id": remote_proj,
                 "title": "Busy Card Queue",
                 "body": "Queue workflow while streaming",
             }),
+            Some(&remote_proj),
         )?["id"]
             .as_str()
             .context("card2 id")?
             .to_owned();
-        let card2_tid = format!("thread:card:{card2_id}");
+        let card2_raw_id = unqualified_entity_id(&card2_id).to_owned();
+        let card2_client_tid = format!("thread:card:{card2_id}");
+        let card2_server_tid = format!("thread:card:{card2_raw_id}");
 
-        // Hold ACP turn in flight on remote-a via slow simulated response.
+        // [B-SETUP] Hold ACP turn in flight on remote-a via slow simulated response.
         world
             .acp("remote-a")
             .context("remote-a acp")?
-            .set_handshake_delay_ms(600);
-        let _ = world.server_call(
-            "remote-a",
+            .set_handshake_delay_ms(1200);
+        let _ = world.client_call(
             "chat.send",
             json!({
-                "thread_id": card2_tid,
+                "thread_id": card2_client_tid,
                 "text": "Investigate module before running pipeline",
                 "request_key": format!("chat-busy-1-{seed}"),
             }),
+            Some(&remote_proj),
         )?;
 
-        // Immediately queue workflow while turn is active.
-        let q_res = world.server_call(
-            "remote-a",
+        // Immediately queue workflow while turn is active over real SimClient.
+        let q_res = world.client_call(
             "workflow.trigger",
             json!({
-                "thread_id": card2_tid,
+                "thread_id": card2_client_tid,
                 "workflow_id": "manual-delivery",
                 "entry": "manual",
                 "request_key": format!("wft-busy-q1-{seed}"),
             }),
+            Some(&remote_proj),
         )?;
         ensure!(
             q_res["status"] == "queued",
             "busy card thread must queue workflow, got {q_res}"
         );
         let qw: QueuedWorkflowTrigger = serde_json::from_value(q_res["queued"].clone())?;
-        ensure!(qw.thread_id == card2_tid && qw.workflow_id == "manual-delivery");
+        ensure!(
+            unqualified_entity_id(&qw.thread_id) == card2_server_tid
+                && qw.workflow_id == "manual-delivery"
+        );
 
-        // Verify cancel clears it immediately.
-        let cancel_res = world.server_call(
-            "remote-a",
+        // Verify cancel clears it immediately over real SimClient.
+        let cancel_res = world.client_call(
             "workflow.queue.cancel",
-            json!({ "thread_id": card2_tid }),
+            json!({ "thread_id": card2_client_tid }),
+            Some(&remote_proj),
         )?;
         ensure!(cancel_res["cancelled"] == true);
+        // [B-ORACLE] Confirm remote-a authoritative snapshot cleared queued workflow.
         let snap_cancelled = world.server("remote-a").context("remote-a")?.snapshot()?;
-        ensure!(queued_workflow_for_thread(&snap_cancelled, &card2_tid).is_none());
+        ensure!(queued_workflow_for_thread(&snap_cancelled, &card2_server_tid).is_none());
 
         // Re-queue while still streaming so post-turn drain fires automatically upon completion!
-        let q_res2 = world.server_call(
-            "remote-a",
+        let q_res2 = world.client_call(
             "workflow.trigger",
             json!({
-                "thread_id": card2_tid,
+                "thread_id": card2_client_tid,
                 "workflow_id": "manual-delivery",
                 "entry": "manual",
                 "request_key": format!("wft-busy-q2-{seed}"),
             }),
+            Some(&remote_proj),
         )?;
         ensure!(q_res2["status"] == "queued");
 
         // Advance simulation clock so the ACP turn finishes and post-disarm drain executes!
-        world.advance(Duration::from_millis(1800))?;
+        world.advance(Duration::from_millis(2400))?;
+        // [B-ORACLE] Confirm remote-a drained the queued workflow and completed the WorkflowRun.
         let snap_after_turn = world.server("remote-a").context("remote-a")?.snapshot()?;
         ensure!(
-            queued_workflow_for_thread(&snap_after_turn, &card2_tid).is_none(),
+            queued_workflow_for_thread(&snap_after_turn, &card2_server_tid).is_none(),
             "queued workflow must be atomically consumed when turn completes"
         );
         ensure!(
             snap_after_turn.workflow_runs.iter().any(|r| {
-                r.card_id.as_deref() == Some(card2_id.as_str())
+                r.card_id.as_deref() == Some(card2_raw_id.as_str())
                     && r.workflow_id == "manual-delivery"
                     && r.state == "completed"
             }),
@@ -416,48 +462,52 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Also test reboot persistence on a queued workflow (reboot while streaming -> survives reboot).
-        let card3_id = world.server_call(
-            "remote-a",
+        let card3_id = world.client_call(
             "card.create",
             json!({
                 "project_id": remote_proj,
                 "title": "Reboot Queue Survival",
                 "body": "Queued workflow survives host reboot",
             }),
+            Some(&remote_proj),
         )?["id"]
             .as_str()
             .context("card3 id")?
             .to_owned();
-        let card3_tid = format!("thread:card:{card3_id}");
+        let card3_raw_id = unqualified_entity_id(&card3_id).to_owned();
+        let card3_client_tid = format!("thread:card:{card3_id}");
+        let card3_server_tid = format!("thread:card:{card3_raw_id}");
+        // [B-SETUP] Hold ACP turn in flight across remote-a reboot.
         world
             .acp("remote-a")
             .context("remote-a acp")?
             .set_handshake_delay_ms(5000);
-        let _ = world.server_call(
-            "remote-a",
+        let _ = world.client_call(
             "chat.send",
             json!({
-                "thread_id": card3_tid,
+                "thread_id": card3_client_tid,
                 "text": "Long running turn",
                 "request_key": format!("chat-busy-reboot-{seed}"),
             }),
+            Some(&remote_proj),
         )?;
-        let q_reboot = world.server_call(
-            "remote-a",
+        let q_reboot = world.client_call(
             "workflow.trigger",
             json!({
-                "thread_id": card3_tid,
+                "thread_id": card3_client_tid,
                 "workflow_id": "manual-delivery",
                 "entry": "manual",
                 "request_key": format!("wft-reboot-q-{seed}"),
             }),
+            Some(&remote_proj),
         )?;
         ensure!(q_reboot["status"] == "queued");
         world.reboot_host("remote-a", Default::default())?;
         world.advance(Duration::from_millis(1200))?;
+        // [B-ORACLE] Confirm persisted queued workflow survived remote-a reboot.
         let snap_post_reboot = world.server("remote-a").context("remote-a")?.snapshot()?;
         ensure!(
-            queued_workflow_for_thread(&snap_post_reboot, &card3_tid).is_some(),
+            queued_workflow_for_thread(&snap_post_reboot, &card3_server_tid).is_some(),
             "persisted queued workflow must survive host reboot"
         );
         world.hit("workflow_queue_trigger.busy_queue_reboot_cancel_and_post_turn_drain_verified");
@@ -516,6 +566,17 @@ pub fn run(seed: u64) -> Result<u64> {
             "routed workflow.queue.cancel must converge across hosts"
         );
         world.hit("workflow_queue_trigger.multihost_and_ui_projection_verified");
+
+        let _ = world.sample_remote_transport_wire_stats();
+        let transport_stats = world.wire_transport_totals();
+        ensure!(
+            transport_stats.total_frames > 0,
+            "workflow_queue_trigger must exercise real framed Turmoil wire transport (got 0 frames)"
+        );
+        world
+            .wire_dedup_audit()
+            .assert_all_clean()
+            .map_err(|msg| anyhow!("workflow_queue_trigger WireDedupAudit violation: {msg}"))?;
 
         oracle.check_final_invariants(world)?;
         Ok(finalize_digest(world))

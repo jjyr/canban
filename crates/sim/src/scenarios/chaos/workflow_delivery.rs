@@ -1975,6 +1975,25 @@ impl ChaosRunner<'_> {
                 Some(&self.wf.gh_pid),
             );
         }
+        let active_autopilots: Vec<(String, String)> = self
+            .core
+            .tracked_autopilot_projects
+            .iter()
+            .cloned()
+            .collect();
+        for (ap_host, ap_pid) in active_autopilots {
+            let stop_params = json!({ "project_id": ap_pid });
+            if world
+                .client_call("autopilot.stop", stop_params.clone(), Some(&ap_pid))
+                .is_err()
+            {
+                let _ = world.wait_until(2 * RPC_READ_TIMEOUT_MS, |w| {
+                    Ok(host_is_connected(w, PRIMARY_CLIENT, &ap_host))
+                });
+                let _ = world.client_call("autopilot.stop", stop_params, Some(&ap_pid));
+            }
+        }
+        self.core.tracked_autopilot_projects.clear();
         Ok(())
     }
     fn start_workflow_on_wf_host(
