@@ -34,6 +34,7 @@ DESKTOP_PAGES = [
     "ui-kit-gallery",
 ]
 MOBILE_PAGES = [
+    "mobile-card",
     "mobile-diff",
     "mobile-insights",
     "mobile-chat",

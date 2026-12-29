@@ -1130,6 +1130,42 @@ pub fn run(seed: u64) -> Result<u64> {
             main_after_c3 == c3_integrated_sha && main_after_c3 != main_after_c2,
             "Expected main HEAD to advance to clean Card 3 integrated commit ({c3_integrated_sha}), got {main_after_c3}"
         );
+        // Verify `BatchFinalizeMode::Resolved` stamped exact ancestor-verified batch range on Card 3.
+        {
+            let snap = world.server("remote-a").unwrap().snapshot()?;
+            let c3_del = snap
+                .cards
+                .iter()
+                .find(|c| c.id == raw_cid3)
+                .and_then(|c| c.delivery.as_ref())
+                .expect("Card 3 must have Delivery after resolved batch");
+            ensure!(
+                c3_del.base_commit.as_deref() == Some(main_after_c2.as_str())
+                    && c3_del.commit == main_after_c3
+                    && c3_del.strategy == Some(canban_types::MergeStrategy::Rebase)
+                    && c3_del.batch_id.as_deref() == Some(conflict_batch_id.as_str()),
+                "Unexpected resolved batch Delivery provenance on Card 3: {c3_del:?}"
+            );
+            ensure!(
+                c3_del.short_range().contains(".."),
+                "Expected short_range to format base..head, got {}",
+                c3_del.short_range()
+            );
+            // Verify legacy Delivery JSON without base_commit/strategy/batch_id still deserializes cleanly.
+            let legacy: canban_types::Delivery = serde_json::from_value(json!({
+                "target_branch": "main",
+                "commit": "abcdef1234567890",
+                "request_key": "legacy-key",
+                "merged_at": 123456
+            }))?;
+            ensure!(
+                legacy.base_commit.is_none()
+                    && legacy.strategy.is_none()
+                    && legacy.batch_id.is_none()
+                    && legacy.short_range() == "abcdef1",
+                "Legacy Delivery JSON must deserialize cleanly: {legacy:?}"
+            );
+        }
         let c4_timeline = world.client_call(
             "timeline.list",
             json!({ "card_id": cid4, "tail": true, "limit": 50, "view": "full" }),
@@ -1641,8 +1677,126 @@ pub fn run(seed: u64) -> Result<u64> {
                 && b_cmds.iter().any(|c| c.args.iter().any(|a| a == "push")),
             "Expected recorded git merge --squash, git fetch, and git push on remote-b"
         );
+        // Verify Card B1 squash AutoMerged Delivery provenance (`base_commit`, `commit`, `strategy`, `batch_id`).
+        {
+            let snap = world.server("remote-b").unwrap().snapshot()?;
+            let b1_del = snap
+                .cards
+                .iter()
+                .find(|c| c.id == raw_cid_b1)
+                .and_then(|c| c.delivery.as_ref())
+                .expect("Card B1 must have Delivery after squash merge");
+            ensure!(
+                b1_del.base_commit.as_deref() == Some(upstream_before_b1.as_str())
+                    && b1_del.commit == main_after_b1
+                    && b1_del.strategy == Some(canban_types::MergeStrategy::Squash)
+                    && b1_del.batch_id.is_some(),
+                "Unexpected squash Delivery provenance on Card B1: {b1_del:?}"
+            );
+        }
         world.hit("delivery.squash_or_merge");
         world.hit("delivery.sync_upstream_pushed");
+
+        // Verify clean 2-card `AutoMerged` batch stamps distinct, contiguous per-card commit ranges
+        // (`T0 -> C1` on Card 1, `C1 -> C2` on Card 2, NOT the same batch tip SHA on both cards!).
+        {
+            let main_before_pair = exec.head_sha(&dir).unwrap();
+            let p1 = world.client_call(
+                "card.create",
+                json!({ "project_id": pid, "title": format!("Clean Batch Pair 1 ({seed})") }),
+                Some(&pid),
+            )?;
+            let pid1 = p1["id"].as_str().unwrap().to_owned();
+            let raw_p1 = strip_host(&pid1);
+            let p2 = world.client_call(
+                "card.create",
+                json!({ "project_id": pid, "title": format!("Clean Batch Pair 2 ({seed})") }),
+                Some(&pid),
+            )?;
+            let pid2 = p2["id"].as_str().unwrap().to_owned();
+            let raw_p2 = strip_host(&pid2);
+
+            exec.set_worktree_dirty(&dir, true)?;
+            for (cid, raw, msg, tag) in [
+                (&pid1, &raw_p1, "feat: clean pair card 1", "p1"),
+                (&pid2, &raw_p2, "feat: clean pair card 2", "p2"),
+            ] {
+                hold_next_bot_turn(world, "remote-a");
+                let _ = world.client_call(
+                    "workflow.start",
+                    json!({
+                        "workflow_id": "ws-delivery-flow",
+                        "card_id": cid,
+                        "entry": "start",
+                        "request_key": format!("ws-pair-{tag}-start-{seed}"),
+                    }),
+                    Some(&pid),
+                )?;
+                let act = wait_bot_turn_paused(world, "remote-a", raw)?;
+                let wt = world
+                    .server("remote-a")
+                    .unwrap()
+                    .snapshot()?
+                    .cards
+                    .into_iter()
+                    .find(|c| c.id == *raw)
+                    .unwrap()
+                    .worktree
+                    .expect("pair card worktree");
+                let _ = exec.commit_in_worktree(&wt, msg)?;
+                release_bot_turn(
+                    world,
+                    "remote-a",
+                    &act,
+                    &format!("ws-pair-{tag}-done-{seed}"),
+                )?;
+                world.wait_until(10_000, |w| {
+                    let snap = w.server("remote-a").unwrap().snapshot()?;
+                    Ok(snap.workflow_runs.iter().any(|r| {
+                        r.card_id.as_deref() == Some(raw.as_str()) && r.state == "waiting_delivery"
+                    }))
+                })?;
+            }
+            exec.set_worktree_dirty(&dir, false)?;
+            world.wait_until(15_000, |w| {
+                let snap = w.server("remote-a").unwrap().snapshot()?;
+                let m1 = snap.cards.iter().any(|c| {
+                    c.id == raw_p1
+                        && c.resolution.as_ref().map(|r| r.kind.as_str()) == Some("merged")
+                });
+                let m2 = snap.cards.iter().any(|c| {
+                    c.id == raw_p2
+                        && c.resolution.as_ref().map(|r| r.kind.as_str()) == Some("merged")
+                });
+                Ok(m1 && m2)
+            })?;
+            let main_after_pair = exec.head_sha(&dir).unwrap();
+            let snap = world.server("remote-a").unwrap().snapshot()?;
+            let d1 = snap
+                .cards
+                .iter()
+                .find(|c| c.id == raw_p1)
+                .and_then(|c| c.delivery.as_ref())
+                .expect("pair card 1 delivery");
+            let d2 = snap
+                .cards
+                .iter()
+                .find(|c| c.id == raw_p2)
+                .and_then(|c| c.delivery.as_ref())
+                .expect("pair card 2 delivery");
+            ensure!(
+                d1.base_commit.as_deref() == Some(main_before_pair.as_str())
+                    && d1.commit != d2.commit
+                    && d2.base_commit.as_deref() == Some(d1.commit.as_str())
+                    && d2.commit == main_after_pair
+                    && d1.strategy == Some(canban_types::MergeStrategy::Rebase)
+                    && d2.strategy == Some(canban_types::MergeStrategy::Rebase)
+                    && d1.batch_id.is_some()
+                    && d1.batch_id == d2.batch_id,
+                "Clean 2-card AutoMerged batch must stamp contiguous distinct per-card commit ranges: d1={d1:?} d2={d2:?} before={main_before_pair} after={main_after_pair}"
+            );
+            world.hit("delivery.per_card_batch_provenance_verified");
+        }
 
         // Also exercise `strategy: merge` (`--no-ff`, 2-parent merge commit) + `sync_upstream: true` on Card B2!
         let cb2 = world.client_call(

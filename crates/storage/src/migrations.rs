@@ -5053,6 +5053,7 @@ mod tests {
                 branch: "card/12".into(),
                 worktree: "/tmp/wt12".into(),
                 base_head: "base".into(),
+                pre_commit: None,
                 integrated_commit: None,
                 evicted: false,
             }],

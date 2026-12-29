@@ -90,6 +90,7 @@ pub fn run_view(run: WorkflowRun) -> impl IntoElement {
                 target_branch,
                 strategy,
                 sync_upstream,
+                test_command,
                 ..
             } => {
                 let strat_note = match strategy {
@@ -102,10 +103,18 @@ pub fn run_view(run: WorkflowRun) -> impl IntoElement {
                 } else {
                     " (local only)"
                 };
-                if let Some(branch) = target_branch {
-                    format!("Queue merge{strat_note} into {branch}{sync_note}")
+                let gate_note = if test_command
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    " · tested"
                 } else {
-                    format!("Queue merge{strat_note}{sync_note}")
+                    " · no tests"
+                };
+                if let Some(branch) = target_branch {
+                    format!("Queue merge{strat_note} into {branch}{sync_note}{gate_note}")
+                } else {
+                    format!("Queue merge{strat_note}{sync_note}{gate_note}")
                 }
             }
             WorkflowStep::Condition {

@@ -224,6 +224,7 @@ struct CardHeaderModel {
     stages: Vec<(String, String)>,
     active: bool,
     hold_auto_merge: bool,
+    delivery: Option<canban_types::Delivery>,
     workflow_strip: Option<MobileWorkflowStrip>,
     pr_info: Option<MobilePrInfo>,
 }
@@ -504,6 +505,7 @@ fn build_card_model(ui: Ui, card_id: &str) -> Option<CardHeaderModel> {
             stages,
             active: card.active(),
             hold_auto_merge: card.hold_auto_merge,
+            delivery: card.delivery.clone(),
             workflow_strip,
             pr_info,
         })
@@ -773,6 +775,73 @@ fn conversation_view(
                         .child(render_mobile_card_body(ui, state, cid, &body_md))
                 },
             ));
+        }
+
+        if let Some(delivery) = m.delivery.clone() {
+            let range = delivery.short_range();
+            let branch = delivery.target_branch.clone();
+            let strategy = delivery.strategy_label();
+            let copy_sha = delivery.commit.clone();
+            ctx = ctx.child(
+                view()
+                    .w_full()
+                    .pt_2()
+                    .gap_1()
+                    .child(hairline_divider())
+                    .child(
+                        press_target()
+                            .w_full()
+                            .min_h(px(44.))
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .min_w(px(0.))
+                            .cursor_pointer()
+                            .active(|s| s.opacity(0.75))
+                            .accessibility_label(Some(SharedString::from(format!(
+                                "Copy delivered commit {range}"
+                            ))))
+                            .on_press(move |_: &()| {
+                                trigger_haptic(Haptic::Selection);
+                                drop(set_clipboard_text(&copy_sha));
+                                ui.notify("Copied commit");
+                            })
+                            .child(
+                                icon_tinted(Icon::GitMerge, SUCCESS)
+                                    .w(px(14.))
+                                    .h(px(14.))
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                text("Delivered")
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(MUTED)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                text(range)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(12.5))
+                                    .tabular_nums()
+                                    .text_color(TEXT)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                text(format!("→ {branch}"))
+                                    .text_size(px(13.))
+                                    .text_color(MUTED)
+                                    .truncate()
+                                    .min_w(px(0.)),
+                            )
+                            .children(strategy.map(|strat| {
+                                text(format!("· {strat}"))
+                                    .text_size(px(12.5))
+                                    .text_color(MUTED)
+                                    .flex_shrink_0()
+                            })),
+                    ),
+            );
         }
 
         if let Some(wf) = m.workflow_strip.clone() {

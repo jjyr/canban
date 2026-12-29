@@ -714,8 +714,46 @@ pub struct CardResolution {
 pub struct Delivery {
     pub target_branch: String,
     pub commit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strategy: Option<MergeStrategy>,
+    /// Opaque correlation ID when delivered via a `MergeBatch`.
+    /// Transient `AutoMerged` batch rows are deleted upon completion, so consumers
+    /// must not assume a `MergeBatch` record remains persisted for every `batch_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_id: Option<String>,
     pub request_key: String,
     pub merged_at: u64,
+}
+
+impl Delivery {
+    /// UTF-8-safe short commit range (`abc1234..def5678`) when `base_commit` is known
+    /// and differs from `commit`, or single short SHA (`def5678`) otherwise.
+    pub fn short_range(&self) -> String {
+        let head: String = self.commit.chars().take(7).collect();
+        match self
+            .base_commit
+            .as_deref()
+            .map(str::trim)
+            .filter(|b| !b.is_empty() && *b != self.commit.trim())
+        {
+            Some(base) => {
+                let base_short: String = base.chars().take(7).collect();
+                format!("{base_short}..{head}")
+            }
+            None => head,
+        }
+    }
+
+    /// Human-readable merge strategy label (`Rebase`, `Squash`, `Merge`), when recorded.
+    pub fn strategy_label(&self) -> Option<&'static str> {
+        self.strategy.map(|s| match s {
+            MergeStrategy::Rebase => "Rebase",
+            MergeStrategy::Squash => "Squash",
+            MergeStrategy::Merge => "Merge",
+        })
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ReviewPreview {
@@ -2837,6 +2875,9 @@ mod tests {
         merged_mid.delivery = Some(Delivery {
             target_branch: "main".into(),
             commit: "abc123".into(),
+            base_commit: None,
+            strategy: None,
+            batch_id: None,
             request_key: "k1".into(),
             merged_at: 200,
         });

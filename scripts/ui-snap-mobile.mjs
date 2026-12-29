@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
-const MOBILE_PAGES = ["mobile-diff", "mobile-insights", "mobile-chat"];
+const MOBILE_PAGES = ["mobile-card", "mobile-diff", "mobile-insights", "mobile-chat"];
 
 function parseArgs(argv) {
   let fixturePath = null;
@@ -416,14 +416,29 @@ async function main() {
         const cardId = encodeURIComponent(fixture.card_proof_id);
         const threadId = encodeURIComponent(fixture.thread_card_id || "thread:card:" + fixture.card_proof_id);
         const hash =
-          pageName === "mobile-diff"
-            ? `#card/${cardId}/diff`
-            : pageName === "mobile-chat"
-              ? `#chat/${threadId}`
-              : "#settings/insights";
+          pageName === "mobile-card"
+            ? `#card/${cardId}`
+            : pageName === "mobile-diff"
+              ? `#card/${cardId}/diff`
+              : pageName === "mobile-chat"
+                ? `#chat/${threadId}`
+                : "#settings/insights";
         await page.goto(`${baseUrl}${hash}`, { waitUntil: "domcontentloaded" });
 
-        if (pageName === "mobile-diff") {
+        if (pageName === "mobile-card") {
+          await page.waitForFunction(
+            () =>
+              document.body.innerText.includes("Delivered") ||
+              document.body.innerText.includes("Deterministic review proof"),
+            { timeout: 20000 }
+          );
+          await page.waitForTimeout(300);
+          await page.evaluate(() => {
+            for (const el of document.querySelectorAll("*")) {
+              if (el.scrollTop > 0) el.scrollTop = 0;
+            }
+          });
+        } else if (pageName === "mobile-diff") {
           await page.waitForFunction(
             () =>
               document.body.innerText.includes("outbox.rs") ||

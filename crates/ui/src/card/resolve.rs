@@ -408,6 +408,9 @@ mod tests {
         c.delivery = Some(canban_types::Delivery {
             target_branch: "main".into(),
             commit: "abc1234".into(),
+            base_commit: None,
+            strategy: None,
+            batch_id: None,
             request_key: "k1".into(),
             merged_at: 20,
         });

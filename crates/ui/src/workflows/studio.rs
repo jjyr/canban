@@ -421,7 +421,7 @@ fn step_model(
                 MergeStrategy::Merge => "Merge",
             };
             let batch_summary = if test_command.trim().is_empty() {
-                format!("batch ×{batch_size}")
+                format!("batch ×{batch_size} · no tests")
             } else {
                 format!("batch ×{batch_size} · tested")
             };
@@ -433,17 +433,12 @@ fn step_model(
                     if sync_upstream { "Sync" } else { "Local" }
                 ),
                 format!(
-                    "{}{} · {batch_summary} · {conflict_summary}",
+                    "{} · {batch_summary} · {conflict_summary}",
                     if target_branch.is_empty() {
                         "Project branch".to_owned()
                     } else {
                         target_branch.clone()
                     },
-                    if sync_upstream {
-                        " + upstream"
-                    } else {
-                        " (local)"
-                    }
                 ),
             )
         }
@@ -2122,6 +2117,19 @@ fn step_settings(ctx: Ctx, node: ReadSignal<StepModel>) -> AnyElement {
                     ),
                 ))
                 .child(setting_row(
+                    "Test command",
+                    text_setting(
+                        ctx,
+                        id.clone(),
+                        model.test_command.clone(),
+                        "e.g. cargo test",
+                        |ctx, id, v| {
+                            let v = v.trim().to_owned();
+                            ctx.set_with(id, "test_command", (!v.is_empty()).then(|| json!(v)));
+                        },
+                    ),
+                ))
+                .child(setting_row(
                     "Target branch",
                     text_setting(
                         ctx,
@@ -2150,19 +2158,6 @@ fn step_settings(ctx: Ctx, node: ReadSignal<StepModel>) -> AnyElement {
                                 "batch_size",
                                 (k != canban_types::DEFAULT_MERGE_BATCH_SIZE).then(|| json!(k)),
                             )
-                        },
-                    ),
-                ))
-                .child(setting_row(
-                    "Test command",
-                    text_setting(
-                        ctx,
-                        id.clone(),
-                        model.test_command.clone(),
-                        "Optional (skip tests when empty)",
-                        |ctx, id, v| {
-                            let v = v.trim().to_owned();
-                            ctx.set_with(id, "test_command", (!v.is_empty()).then(|| json!(v)));
                         },
                     ),
                 ))

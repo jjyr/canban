@@ -77,6 +77,12 @@ on:
     match:
       column: develop
     enabled: true
+  review:
+    event: card.column_entered
+    start_at: ship
+    match:
+      column: review
+    enabled: true
 steps:
   - id: implement
     uses: agent
@@ -109,6 +115,13 @@ steps:
     uses: card.move
     with:
       column: review
+  - id: ship
+    uses: deliver
+    with:
+      target_branch: main
+      strategy: rebase
+      sync_upstream: true
+      batch_size: 5
 "#;
 
 #[derive(Clone, Debug)]
@@ -366,7 +379,15 @@ impl FixtureData {
             branch: Some("feat/review-proof-strip".into()),
             base_commit: Some("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678".into()),
             human_gate: None,
-            delivery: None,
+            delivery: Some(canban_types::Delivery {
+                target_branch: "main".into(),
+                commit: "9f8e7d6c5b4a3210fedcba9876543210abcdef12".into(),
+                base_commit: Some("a1b2c3d4e5f60718293a4b5c6d7e8f9012345678".into()),
+                strategy: Some(canban_types::MergeStrategy::Rebase),
+                batch_id: Some("batch-snap-01".into()),
+                request_key: "batch:snap01:42".into(),
+                merged_at: FIXED_NOW_MS - 30 * 60_000,
+            }),
             resolution: None,
             created_at: FIXED_NOW_MS - 18 * HOUR_MS,
         };

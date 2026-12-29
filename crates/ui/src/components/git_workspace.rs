@@ -181,11 +181,18 @@ pub fn panel(ui: Ui) -> impl IntoElement {
                 )));
             }
             if let Some(delivery) = ui.current_card().and_then(|c| c.delivery) {
-                area = area.child(muted(format!(
-                    "Delivered {} → {}",
-                    delivery.commit.chars().take(12).collect::<String>(),
-                    delivery.target_branch
-                )));
+                let range = delivery.short_range();
+                let line = match delivery.strategy_label() {
+                    Some(strat) => {
+                        format!("Delivered {range} → {} · {strat}", delivery.target_branch)
+                    }
+                    None => format!("Delivered {range} → {}", delivery.target_branch),
+                };
+                area = area.child(
+                    muted(line)
+                        .font_family(canban_ui_kit::tokens::MONO_FONT)
+                        .tabular_nums(),
+                );
             }
             area.into_element()
         }))

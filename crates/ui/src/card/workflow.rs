@@ -67,6 +67,7 @@ fn step_badge_label(id: &str, step: &WorkflowStep) -> String {
         WorkflowStep::Deliver {
             strategy,
             sync_upstream,
+            test_command,
             ..
         } => {
             let strat = match strategy {
@@ -74,11 +75,16 @@ fn step_badge_label(id: &str, step: &WorkflowStep) -> String {
                 MergeStrategy::Squash => "Queue squash",
                 MergeStrategy::Merge => "Queue merge commit",
             };
-            if *sync_upstream {
-                format!("{strat} · Sync")
+            let sync = if *sync_upstream { "Sync" } else { "Local" };
+            let gate = if test_command
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                "tested"
             } else {
-                format!("{strat} · Local")
-            }
+                "no tests"
+            };
+            format!("{strat} · {sync} · {gate}")
         }
         WorkflowStep::Condition { .. } => "Rule check".into(),
         WorkflowStep::Notify { .. } => "Notify".into(),

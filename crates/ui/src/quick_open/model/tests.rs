@@ -203,6 +203,9 @@ fn quick_open_excludes_archived_removed_and_merged_cards_and_their_sessions() {
     local_merged.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "abc1234".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "merge-1".into(),
         merged_at: 200,
     });
@@ -473,6 +476,9 @@ fn hash_tag_search_matches_tagged_cards_without_false_matching_title_subsequence
     merged_tagged.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "abc1234".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "merge-tag".into(),
         merged_at: 200,
     });

@@ -80,6 +80,9 @@ fn counts_only_merged_cards_and_excludes_unmerged_archived_or_removed_cards() {
     c_local.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "abc1234".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "merge:c-local".into(),
         merged_at: ts_utc8(2026, 11, 15, 11, 0),
     });
@@ -90,6 +93,9 @@ fn counts_only_merged_cards_and_excludes_unmerged_archived_or_removed_cards() {
     c_pr.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "def5678".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "github:jjyr/canban#42".into(),
         merged_at: ts_utc8(2026, 11, 15, 0, 30),
     });
@@ -104,6 +110,9 @@ fn counts_only_merged_cards_and_excludes_unmerged_archived_or_removed_cards() {
     c_removed.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "000".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "merge:removed".into(),
         merged_at: ts_utc8(2026, 11, 15, 12, 0),
     });
@@ -187,6 +196,9 @@ fn separates_queue_wait_per_provider_and_computes_weekly_wow_trajectory() {
     c_prev.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "prev1".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "merge:prev".into(),
         merged_at: ts_utc8(2026, 11, 10, 12, 0),
     });
@@ -233,6 +245,9 @@ fn separates_queue_wait_per_provider_and_computes_weekly_wow_trajectory() {
         c.delivery = Some(Delivery {
             target_branch: "main".into(),
             commit: format!("sha{idx}"),
+            base_commit: None,
+            strategy: None,
+            batch_id: None,
             request_key: format!("merge:{cid}"),
             merged_at: ts_utc8(2026, 11, d, 10, 30),
         });
@@ -458,6 +473,7 @@ fn deduplicates_agent_runs_across_queued_continued_interim_working_and_merger_ba
             branch: "canban/10".into(),
             worktree: "/tmp/wt10".into(),
             base_head: "000".into(),
+            pre_commit: None,
             integrated_commit: None,
             evicted: false,
         }],
@@ -548,6 +564,9 @@ fn computes_period_over_period_deltas_and_median_lead_time() {
     prev_card.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "111".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "m1".into(),
         merged_at: ts_utc8(2026, 11, 5, 10, 0),
     });
@@ -563,6 +582,9 @@ fn computes_period_over_period_deltas_and_median_lead_time() {
         c.delivery = Some(Delivery {
             target_branch: "main".into(),
             commit: format!("sha{idx}"),
+            base_commit: None,
+            strategy: None,
+            batch_id: None,
             request_key: format!("m{idx}"),
             merged_at: merged,
         });
@@ -610,6 +632,9 @@ fn merged(s: &mut Snapshot, id: &str, at: u64) {
     c.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: id.into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: format!("merge:{id}"),
         merged_at: at,
     });
@@ -1086,6 +1111,7 @@ fn stage_queue_and_mention_timings_aggregate_cleanly() {
             branch: "b1".into(),
             worktree: "/tmp/wt1".into(),
             base_head: "def".into(),
+            pre_commit: None,
             integrated_commit: None,
             evicted: false,
         }],
@@ -1137,6 +1163,9 @@ fn activity_totals_timeline_day_rows_and_model_grouping() {
     c1.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "abc".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "merge:c1".into(),
         merged_at: ts_utc8(2026, 11, 21, 11, 0),
     });
@@ -1147,6 +1176,9 @@ fn activity_totals_timeline_day_rows_and_model_grouping() {
     old_resolved.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "old".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "merge:c0".into(),
         merged_at: ts_utc8(2026, 11, 1, 10, 0),
     });
@@ -1443,6 +1475,9 @@ fn prev_merges_and_human_asks_per_resolved_match_classification() {
     prev_local.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "p1a".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "merge:prev-local".into(),
         merged_at: ts_utc8(2026, 11, 20, 11, 0),
     });
@@ -1450,6 +1485,9 @@ fn prev_merges_and_human_asks_per_resolved_match_classification() {
     prev_pr.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "p2a".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "github:jjyr/canban#91".into(),
         merged_at: ts_utc8(2026, 11, 20, 14, 0),
     });
@@ -1464,6 +1502,9 @@ fn prev_merges_and_human_asks_per_resolved_match_classification() {
     prev_late.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "p4a".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "merge:prev-late".into(),
         merged_at: ts_utc8(2026, 11, 20, 20, 0),
     });
@@ -1473,6 +1514,9 @@ fn prev_merges_and_human_asks_per_resolved_match_classification() {
     cur_local_1.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "c1a".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "merge:cur-local-1".into(),
         merged_at: ts_utc8(2026, 11, 21, 10, 0),
     });
@@ -1480,6 +1524,9 @@ fn prev_merges_and_human_asks_per_resolved_match_classification() {
     cur_local_2.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "c2a".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "merge:cur-local-2".into(),
         merged_at: ts_utc8(2026, 11, 21, 12, 0),
     });
@@ -1487,6 +1534,9 @@ fn prev_merges_and_human_asks_per_resolved_match_classification() {
     cur_pr.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "c3a".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "github:jjyr/canban#92".into(),
         merged_at: ts_utc8(2026, 11, 21, 13, 0),
     });

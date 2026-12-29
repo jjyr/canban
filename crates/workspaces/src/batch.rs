@@ -325,6 +325,7 @@ impl Ops {
                 branch,
                 worktree: wt_str.to_owned(),
                 base_head: card_head.clone(),
+                pre_commit: None,
                 integrated_commit: None,
                 evicted: false,
             });
@@ -335,6 +336,7 @@ impl Ops {
         let mut cur_head = target_head.to_owned();
 
         for (idx, (card, card_head)) in resolved.into_iter().enumerate() {
+            items[idx].pre_commit = Some(cur_head.clone());
             if card_head == cur_head
                 || self
                     .git(&wt, &["merge-base", "--is-ancestor", &card_head, &cur_head])?

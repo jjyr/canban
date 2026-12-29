@@ -350,6 +350,9 @@ impl AppServer {
                             .as_str()
                             .unwrap_or(&next.head)
                             .into(),
+                        base_commit: None,
+                        strategy: None,
+                        batch_id: None,
                         request_key: format!("github:{}:{}", next.repository_id, next.number),
                         merged_at: resolved_at,
                     });
@@ -1295,6 +1298,9 @@ impl AppServer {
                     current.delivery = Some(Delivery {
                         target_branch: base_branch.clone(),
                         commit: commit.clone(),
+                        base_commit: None,
+                        strategy: None,
+                        batch_id: None,
                         request_key,
                         merged_at: resolved_at,
                     });
@@ -1418,6 +1424,9 @@ impl AppServer {
                 current.delivery = Some(Delivery {
                     target_branch: pr.base_branch.clone(),
                     commit: commit.into(),
+                    base_commit: None,
+                    strategy: None,
+                    batch_id: None,
                     request_key: format!("github:{}:{}", pr.repository_id, pr.number),
                     merged_at: resolved_at,
                 });

@@ -227,7 +227,7 @@ impl AppServer {
                 Ok(commit)=>{
                     let resolved_at = now_ms;
                     current.delivery_mode=Some(DeliveryMode::Local);
-                    current.delivery=Some(Delivery{target_branch:plan.target_branch.clone(),commit:commit.clone(),request_key:key.clone(),merged_at:resolved_at});
+                    current.delivery=Some(Delivery{target_branch:plan.target_branch.clone(),commit:commit.clone(),base_commit:Some(plan.target_head.clone()),strategy:Some(strategy),batch_id:None,request_key:key.clone(),merged_at:resolved_at});
                     current.resolution=Some(CardResolution{resolved_at,kind:"merged".into(),reason:None,actor:"user".into()});
                     current.attention=None;
                     let gate = current.human_gate.take();
@@ -835,6 +835,9 @@ impl AppServer {
                     current_card.delivery = Some(Delivery {
                         target_branch: plan.target_branch.clone(),
                         commit: commit.clone(),
+                        base_commit: Some(plan.target_head.clone()),
+                        strategy: Some(strategy),
+                        batch_id: None,
                         request_key: key.clone(),
                         merged_at: resolved_at,
                     });

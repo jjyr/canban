@@ -993,6 +993,7 @@ const FULL_SUITE_EXTRA_REQUIRED_COVERAGE: &[&str] = &[
     "delivery.multi_card_batch",
     "delivery.conflict_evict",
     "delivery.squash_or_merge",
+    "delivery.per_card_batch_provenance_verified",
     "delivery.sync_upstream_pushed",
     "bundle.exported",
     "bundle.managed_files_roundtrip",

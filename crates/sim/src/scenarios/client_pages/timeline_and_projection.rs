@@ -735,6 +735,9 @@ pub(super) fn verify(
     delivered_card.delivery = Some(Delivery {
         target_branch: "main".into(),
         commit: "abc123".into(),
+        base_commit: None,
+        strategy: None,
+        batch_id: None,
         request_key: "req-1".into(),
         merged_at: 1,
     });

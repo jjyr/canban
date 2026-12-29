@@ -839,6 +839,9 @@ mod tests {
         card.delivery = Some(canban_types::Delivery {
             target_branch: "main".into(),
             commit: "abc1234".into(),
+            base_commit: None,
+            strategy: None,
+            batch_id: None,
             request_key: "k".into(),
             merged_at: 2,
         });
@@ -1050,6 +1053,7 @@ mod tests {
                 branch: "feat/9".into(),
                 worktree: "/tmp/wt-9".into(),
                 base_head: "cafe".into(),
+                pre_commit: None,
                 integrated_commit: None,
                 evicted: false,
             }],

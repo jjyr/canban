@@ -1024,20 +1024,100 @@ pub fn render_compact(
                 view()
                     .w_full()
                     .min_w(px(0.))
-                    .px_2p5()
-                    .py_1p5()
-                    .border_t_1()
-                    .border_color(BORDER)
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap_1p5()
-                    .child(left_info)
-                    .child(actions),
+                    .child(
+                        view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .px_2p5()
+                            .py_1p5()
+                            .border_t_1()
+                            .border_color(BORDER)
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap_1p5()
+                            .child(left_info)
+                            .child(actions),
+                    )
+                    .child(dynamic(move || {
+                        ui.current_card()
+                            .and_then(|c| c.delivery)
+                            .map(|d| delivery_provenance_chip(ui, d, true))
+                    })),
             )
         }))
         .child(quick_merge::confirm_dialog(ui))
         .child(resolve::confirm_dialog(ui))
+}
+
+fn delivery_provenance_chip(
+    ui: Ui,
+    delivery: canban_types::Delivery,
+    full_row: bool,
+) -> impl IntoElement {
+    let range = delivery.short_range();
+    let copy_sha = delivery.commit.clone();
+    let branch = delivery.target_branch.clone();
+    let strategy = delivery.strategy_label();
+    let label_text = match strategy {
+        Some(strat) => format!("{range} → {branch} · {strat}"),
+        None => format!("{range} → {branch}"),
+    };
+    let mut btn = canban_ui_kit::press_target()
+        .min_w(px(0.))
+        .flex_row()
+        .items_center()
+        .gap_1p5()
+        .bg(CLEAR)
+        .hover(|st| st.bg(INSET))
+        .accessibility_label(Some(SharedString::from(format!("Delivered {label_text}"))))
+        .on_press(move |_: &()| {
+            drop(set_clipboard_text(&copy_sha));
+            ui.notify("Copied commit");
+        });
+    btn = if full_row {
+        btn.w_full()
+            .px_2p5()
+            .py_1()
+            .border_t_1()
+            .border_color(BORDER_SUBTLE)
+    } else {
+        btn.h(px(26.)).px_2().rounded(px(RADIUS_MD))
+    };
+    btn.child(
+        icon_tinted(Icon::GitMerge, SUCCESS)
+            .w(px(11.5))
+            .h(px(11.5))
+            .flex_shrink_0(),
+    )
+    .children(full_row.then(|| {
+        text("Delivered")
+            .text_size(px(11.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(MUTED)
+            .flex_shrink_0()
+    }))
+    .child(
+        text(range)
+            .font_family(MONO_FONT)
+            .text_size(px(11.5))
+            .tabular_nums()
+            .text_color(TEXT)
+            .flex_shrink_0(),
+    )
+    .child(
+        text(format!("→ {branch}"))
+            .text_size(px(11.5))
+            .text_color(MUTED)
+            .truncate()
+            .min_w(px(0.)),
+    )
+    .children(strategy.map(|strat| {
+        text(format!("· {strat}"))
+            .text_size(px(11.5))
+            .text_color(MUTED)
+            .flex_shrink_0()
+    }))
 }
 
 pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElement {
@@ -1526,6 +1606,11 @@ pub fn render(ui: Ui, draft: Signal<Draft>, reading: Reading) -> impl IntoElemen
                         }
                     }))
                     .child(dynamic(move || {
+                        ui.current_card()
+                            .and_then(|c| c.delivery)
+                            .map(|d| delivery_provenance_chip(ui, d, false))
+                    }))
+                    .child(dynamic(move || {
                         let info = pr_view_model.get()?;
                         crate::components::pr_status::pill(ui, &info, false)
                     }))
@@ -1900,6 +1985,9 @@ mod tests {
         merged.delivery = Some(canban_types::Delivery {
             target_branch: "main".into(),
             commit: "abc1234".into(),
+            base_commit: None,
+            strategy: None,
+            batch_id: None,
             request_key: "req-1".into(),
             merged_at: 10,
         });

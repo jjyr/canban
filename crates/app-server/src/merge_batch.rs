@@ -519,6 +519,7 @@ impl AppServer {
                 branch: card.branch.clone().unwrap_or_default(),
                 worktree: card.worktree.clone().unwrap_or_default(),
                 base_head: String::new(),
+                pre_commit: None,
                 integrated_commit: None,
                 evicted: false,
             })
@@ -958,11 +959,14 @@ impl AppServer {
         mode: BatchFinalizeMode<'_>,
     ) -> Result<()> {
         let delete_transient_row = mode.deletes_transient_row();
+        let is_auto_merged = matches!(mode, BatchFinalizeMode::AutoMerged);
         let verb = mode.verb();
         let actor = mode.actor();
         let short_id = batch.short_id().to_owned();
         let batch_id = batch.id.clone();
         let target_branch = batch.target_branch.clone();
+        let batch_target_head = batch.target_head.clone();
+        let batch_strategy = batch.strategy;
         let active_items: Vec<MergeBatchItem> =
             batch.items.iter().filter(|i| !i.evicted).cloned().collect();
         let batch_size = active_items.len();
@@ -997,10 +1001,27 @@ impl AppServer {
                     continue;
                 }
                 let resolved_at = now_ms;
+                // Clean `AutoMerged` batches have a contiguous, unmodified per-card commit chain
+                // (`pre_commit -> integrated_commit`). After AI conflict/test resolution (`Resolved`),
+                // pre-agent per-card SHAs may be rewritten or orphaned, so stamp the ancestor-verified
+                // batch range (`batch.target_head -> resolved_head`).
+                let (item_base_commit, item_commit) = if is_auto_merged {
+                    (
+                        item.pre_commit.clone(),
+                        item.integrated_commit
+                            .clone()
+                            .unwrap_or_else(|| head_sha.to_owned()),
+                    )
+                } else {
+                    (Some(batch_target_head.clone()), head_sha.to_owned())
+                };
                 card.delivery_mode = Some(DeliveryMode::Local);
                 card.delivery = Some(Delivery {
                     target_branch: target_branch.clone(),
-                    commit: head_sha.to_owned(),
+                    commit: item_commit.clone(),
+                    base_commit: item_base_commit.clone(),
+                    strategy: Some(batch_strategy),
+                    batch_id: Some(batch_id.clone()),
                     request_key: format!("batch:{short_id}:{}", card.number),
                     merged_at: resolved_at,
                 });
@@ -1017,7 +1038,7 @@ impl AppServer {
                 if !push_ok {
                     let reason = push_err_msg.clone().unwrap_or_default();
                     db.save(&card)?;
-                    log(db, &card, crate::CardEvent { kind: "review.upstream_sync_failed", actor, message: &reason, terminal_id: if delete_transient_row { None } else { Some(batch_id.as_str()) }, data: json!({"commit":head_sha,"target_branch":target_branch,"batch_id":batch_id,"workflow_run_id":run.id}) }, resolved_at)?;
+                    log(db, &card, crate::CardEvent { kind: "review.upstream_sync_failed", actor, message: &reason, terminal_id: if delete_transient_row { None } else { Some(batch_id.as_str()) }, data: json!({"commit":item_commit,"base_commit":item_base_commit,"strategy":batch_strategy,"target_branch":target_branch,"batch_id":batch_id,"workflow_run_id":run.id}) }, resolved_at)?;
                     canban_workflow_engine::runtime::WorkflowTx::at(db, resolved_at)
                         .hold_delivery(&mut card, &mut run, &reason)?;
                 } else {
@@ -1034,8 +1055,8 @@ impl AppServer {
                         ),
                     };
                     let queued_at = run.inputs["queued_at"].as_u64();
-                    let mut merged_data = json!({"commit":head_sha,"target_branch":target_branch,"synced_upstream":synced,"batch_id":batch_id,"batch_size":batch_size,"workflow_run_id":run.id});
-                    let mut delivery_out = json!({"state":"merged","commit":head_sha,"target_branch":target_branch,"synced_upstream":synced,"batch_id":batch_id,"batch_size":batch_size});
+                    let mut merged_data = json!({"commit":item_commit,"base_commit":item_base_commit,"strategy":batch_strategy,"target_branch":target_branch,"synced_upstream":synced,"batch_id":batch_id,"batch_size":batch_size,"workflow_run_id":run.id});
+                    let mut delivery_out = json!({"state":"merged","commit":item_commit,"base_commit":item_base_commit,"strategy":batch_strategy,"target_branch":target_branch,"synced_upstream":synced,"batch_id":batch_id,"batch_size":batch_size});
                     if let Some(q) = queued_at {
                         merged_data["queued_at"] = json!(q);
                         delivery_out["queued_at"] = json!(q);

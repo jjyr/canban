@@ -1379,6 +1379,10 @@ pub struct MergeBatchItem {
     pub branch: String,
     pub worktree: String,
     pub base_head: String,
+    /// Target-branch HEAD SHA immediately before this Card's commits were integrated
+    /// in the merge-queue worktree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_commit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrated_commit: Option<String>,
     #[serde(default, skip_serializing_if = "is_false")]
