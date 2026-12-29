@@ -388,7 +388,201 @@ fn augment_chat_messages_with_pending(
     response
 }
 
+/// Outcome of a single remote RPC invocation with uniform success/auth/connection classification.
+enum RemoteRpcOutcome {
+    Ok {
+        value: Value,
+        client: Arc<ClientTransport>,
+    },
+    AuthDisconnected(anyhow::Error),
+    ConnectionDropped {
+        err: anyhow::Error,
+        disconnected: bool,
+    },
+    RpcError(anyhow::Error),
+    NotConnected,
+}
+
+/// Cohesive parameter bundle for [`MultiHostClient::enqueue_offline_mutation`].
+struct PendingOfflineMutation<'a> {
+    host_id: &'a str,
+    kind: MutationKind,
+    mutation_id: String,
+    params: Value,
+    sent_before_drop: bool,
+    should_drain: bool,
+}
+
+#[derive(Clone, Copy)]
+enum PostWriteStrategy {
+    /// On-demand workspace file operations: skip snapshot write-gen, qualification, and events.
+    Passthrough,
+    /// Config/env writes: apply locally into slot cache and wake host if push stream is inactive.
+    LocalConfigWrite,
+    /// Standard mutations: update read cache, claim/forget entities, qualify response, and wake
+    /// host only when push stream is inactive.
+    PushOrWake,
+    /// Structural mutations (default): claim entities, qualify response, and perform an immediate
+    /// inline `app.state` refresh.
+    ImmediateRefresh,
+}
+
+#[derive(Clone, Copy)]
+enum EntityOwnershipOp {
+    /// Claim entity ID at a JSON object path and rewrite in place if host-qualified on collision.
+    ClaimPath(&'static [&'static str]),
+    /// Forget acknowledged ownership of an entity ID at a JSON object path after deletion.
+    ForgetPath(&'static [&'static str]),
+    /// Claim `workflow.trigger` started card (`card.id` or `card_id`, propagating `card_thread_id`
+    /// and `run.card_id`) and run (`run.id`).
+    ClaimWorkflowTrigger,
+    /// Claim `bot.create` bot (`bot.id`, propagating `thread.bot_id` and `thread.owner.bot_id`)
+    /// and thread (`thread.id`).
+    ClaimBotCreate,
+}
+
+#[derive(Clone, Copy)]
+struct PostWriteSpec {
+    strategy: PostWriteStrategy,
+    pre_qualify: &'static [EntityOwnershipOp],
+    post_qualify: &'static [EntityOwnershipOp],
+}
+
+impl PostWriteSpec {
+    fn for_method(method: &str) -> Self {
+        match method {
+            "workspace.file.list"
+            | "workspace.file.search"
+            | "workspace.file.read"
+            | "workspace.file.read_chunk"
+            | "workspace.file.save"
+            | "workspace.file.save_as" => Self {
+                strategy: PostWriteStrategy::Passthrough,
+                pre_qualify: &[],
+                post_qualify: &[],
+            },
+            "config.agents.save" | "agent.setup" | "scheduler.configure" | "env.save" => Self {
+                strategy: PostWriteStrategy::LocalConfigWrite,
+                pre_qualify: &[],
+                post_qualify: &[],
+            },
+            "card.create" | "github.issue.add" | "github.item.add" | "terminal.create" => Self {
+                strategy: PostWriteStrategy::PushOrWake,
+                pre_qualify: &[],
+                post_qualify: &[EntityOwnershipOp::ClaimPath(&["id"])],
+            },
+            "chat.thread.create" => Self {
+                strategy: PostWriteStrategy::PushOrWake,
+                pre_qualify: &[EntityOwnershipOp::ClaimPath(&["thread", "id"])],
+                post_qualify: &[],
+            },
+            "chat.thread.delete" => Self {
+                strategy: PostWriteStrategy::PushOrWake,
+                pre_qualify: &[EntityOwnershipOp::ForgetPath(&["thread_id"])],
+                post_qualify: &[],
+            },
+            "snippet.create" => Self {
+                strategy: PostWriteStrategy::PushOrWake,
+                pre_qualify: &[EntityOwnershipOp::ClaimPath(&["snippet", "id"])],
+                post_qualify: &[],
+            },
+            "snippet.delete" => Self {
+                strategy: PostWriteStrategy::PushOrWake,
+                pre_qualify: &[EntityOwnershipOp::ForgetPath(&["id"])],
+                post_qualify: &[],
+            },
+            "workflow.trigger" => Self {
+                strategy: PostWriteStrategy::PushOrWake,
+                pre_qualify: &[EntityOwnershipOp::ClaimWorkflowTrigger],
+                post_qualify: &[],
+            },
+            "autopilot.start" | "autopilot.pause" | "autopilot.drain" | "autopilot.resume"
+            | "autopilot.stop" | "autopilot.update" => Self {
+                strategy: PostWriteStrategy::PushOrWake,
+                pre_qualify: &[EntityOwnershipOp::ClaimPath(&["autopilot", "thread_id"])],
+                post_qualify: &[],
+            },
+            "card.update"
+            | "card.move"
+            | "card.resolve"
+            | "card.reopen"
+            | "card.hold_auto_merge"
+            | "comment.add"
+            | "comment.update"
+            | "comment.delete"
+            | "notifications.read"
+            | "schedule.toggle"
+            | "action.resolve"
+            | "chat.send"
+            | "chat.steer"
+            | "chat.cancel"
+            | "chat.new_context"
+            | "chat.thread.update"
+            | "chat.mark_read"
+            | "snippet.update"
+            | "workflow.queue.cancel" => Self {
+                strategy: PostWriteStrategy::PushOrWake,
+                pre_qualify: &[],
+                post_qualify: &[],
+            },
+            "bot.create" => Self {
+                strategy: PostWriteStrategy::ImmediateRefresh,
+                pre_qualify: &[EntityOwnershipOp::ClaimBotCreate],
+                post_qualify: &[],
+            },
+            _ => Self {
+                strategy: PostWriteStrategy::ImmediateRefresh,
+                pre_qualify: &[],
+                post_qualify: &[],
+            },
+        }
+    }
+}
+
+fn json_str_at_path<'a>(val: &'a Value, path: &[&str]) -> Option<&'a str> {
+    let mut cur = val;
+    for &key in path {
+        cur = cur.get(key)?;
+    }
+    cur.as_str().filter(|s| !s.trim().is_empty())
+}
+
+fn set_json_str_at_path(val: &mut Value, path: &[&str], replacement: String) {
+    let Some((&last, parents)) = path.split_last() else {
+        return;
+    };
+    let mut cur = val;
+    for &key in parents {
+        let Some(next) = cur.get_mut(key) else {
+            return;
+        };
+        cur = next;
+    }
+    if let Some(obj) = cur.as_object_mut() {
+        obj.insert(last.to_owned(), json!(replacement));
+    }
+}
+
 impl MultiHostClient {
+    fn default_remote_options(
+        config: RemoteClientConfig,
+        connector: Arc<dyn HostConnector>,
+        capabilities: ClientCapabilities,
+    ) -> MultiHostClientOptions {
+        let host_store = Arc::new(CredentialHostStore::new(config.data_dir.clone()));
+        MultiHostClientOptions {
+            config,
+            host_store,
+            connector,
+            capabilities,
+            local_host: None,
+            global_env_provider: None,
+            min_api_version: None,
+            clock: system_clock(),
+            fs_durability: FsDurability::Full,
+        }
+    }
+
     /// Creates a new [`MultiHostClient`] owning a multi-thread Tokio runtime using the built-in
     /// [`TcpConnector`] and [`ClientCapabilities::mobile()`].
     pub fn new(config: RemoteClientConfig, creds: Arc<dyn CredentialStore>) -> Result<Arc<Self>> {
@@ -411,18 +605,11 @@ impl MultiHostClient {
         connector: Arc<dyn HostConnector>,
         capabilities: ClientCapabilities,
     ) -> Result<Arc<Self>> {
-        let host_store = Arc::new(CredentialHostStore::new(config.data_dir.clone()));
-        Self::from_options(MultiHostClientOptions {
+        Self::from_options(Self::default_remote_options(
             config,
-            host_store,
             connector,
             capabilities,
-            local_host: None,
-            global_env_provider: None,
-            min_api_version: None,
-            clock: system_clock(),
-            fs_durability: FsDurability::Full,
-        })
+        ))
     }
 
     /// Creates a new [`MultiHostClient`] bound to an existing caller Tokio runtime handle.
@@ -452,19 +639,8 @@ impl MultiHostClient {
         capabilities: ClientCapabilities,
         runtime_handle: tokio::runtime::Handle,
     ) -> Result<Arc<Self>> {
-        let host_store = Arc::new(CredentialHostStore::new(config.data_dir.clone()));
         Self::from_options_with_runtime(
-            MultiHostClientOptions {
-                config,
-                host_store,
-                connector,
-                capabilities,
-                local_host: None,
-                global_env_provider: None,
-                min_api_version: None,
-                clock: system_clock(),
-                fs_durability: FsDurability::Full,
-            },
+            Self::default_remote_options(config, connector, capabilities),
             runtime_handle,
         )
     }
@@ -473,7 +649,7 @@ impl MultiHostClient {
     /// (used by Desktop to inject a local host driver, `config/hosts.json` store, SSH connector,
     /// global-env replication provider, and minimum API version).
     pub fn from_options(options: MultiHostClientOptions) -> Result<Arc<Self>> {
-        Self::from_options_with_id_gen(options, system_id_gen())
+        Self::build(options, None, system_id_gen(), None)
     }
 
     /// Creates a new [`MultiHostClient`] owning a multi-thread Tokio runtime from full options
@@ -482,14 +658,7 @@ impl MultiHostClient {
         options: MultiHostClientOptions,
         id_gen: Arc<dyn IdGen>,
     ) -> Result<Arc<Self>> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .thread_name("canban-client")
-            .build()
-            .context("Failed to build MultiHostClient Tokio runtime")?;
-        let handle = runtime.handle().clone();
-        Self::build(options, handle, Some(runtime), id_gen, None)
+        Self::build(options, None, id_gen, None)
     }
 
     /// Creates a new [`MultiHostClient`] bound to an existing Tokio runtime from full options.
@@ -497,7 +666,7 @@ impl MultiHostClient {
         options: MultiHostClientOptions,
         runtime_handle: tokio::runtime::Handle,
     ) -> Result<Arc<Self>> {
-        Self::from_options_with_runtime_and_id_gen(options, runtime_handle, system_id_gen())
+        Self::build(options, Some(runtime_handle), system_id_gen(), None)
     }
 
     /// Creates a new [`MultiHostClient`] bound to an existing Tokio runtime from full options
@@ -507,7 +676,7 @@ impl MultiHostClient {
         runtime_handle: tokio::runtime::Handle,
         id_gen: Arc<dyn IdGen>,
     ) -> Result<Arc<Self>> {
-        Self::build(options, runtime_handle, None, id_gen, None)
+        Self::build(options, Some(runtime_handle), id_gen, None)
     }
 
     /// Creates a new [`MultiHostClient`] bound to an existing Tokio runtime from full options
@@ -519,7 +688,7 @@ impl MultiHostClient {
         id_gen: Arc<dyn IdGen>,
         failpoints: Option<Arc<Failpoints>>,
     ) -> Result<Arc<Self>> {
-        Self::build(options, runtime_handle, None, id_gen, failpoints)
+        Self::build(options, Some(runtime_handle), id_gen, failpoints)
     }
 
     /// Updates the optional per-instance [`Failpoints`] registry on this client and propagates
@@ -548,11 +717,23 @@ impl MultiHostClient {
 
     fn build(
         options: MultiHostClientOptions,
-        runtime_handle: tokio::runtime::Handle,
-        owned_runtime: Option<tokio::runtime::Runtime>,
+        runtime_handle: Option<tokio::runtime::Handle>,
         id_gen: Arc<dyn IdGen>,
         failpoints: Option<Arc<Failpoints>>,
     ) -> Result<Arc<Self>> {
+        let (runtime_handle, owned_runtime) = match runtime_handle {
+            Some(handle) => (handle, None),
+            None => {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .thread_name("canban-client")
+                    .build()
+                    .context("Failed to build MultiHostClient Tokio runtime")?;
+                let handle = runtime.handle().clone();
+                (handle, Some(runtime))
+            }
+        };
         let _rt_guard = runtime_handle.enter();
         let MultiHostClientOptions {
             config,
@@ -2356,53 +2537,36 @@ impl MultiHostClient {
                 self.qualify_remote_response(&host_id, &mut val);
                 return Ok(val);
             }
-            let (client_opt, client_gen) = {
-                let guard = self.hosts.read().unwrap();
-                let slot = guard
-                    .get(&host_id)
-                    .with_context(|| format!("Unknown host '{host_id}'"))?;
-                (slot.conn.client_cloned(), slot.conn.conn_gen())
-            };
-            if let Some(client) = client_opt {
-                match client.call_async(method, &params).await {
-                    Ok(mut val) => {
-                        self.record_rpc_success(&host_id, client_gen);
-                        if params.get("view").and_then(Value::as_str) == Some("full")
-                            && !requested_card_id.is_empty()
-                            && self.has_pending_card_ops(&host_id, requested_card_id)
-                            && let Some(projected) = self.projected_card_get(&host_id, &params)
-                        {
-                            val = projected;
-                        }
+            match self.execute_remote_rpc(&host_id, method, &params).await? {
+                RemoteRpcOutcome::Ok { value: mut val, .. } => {
+                    if params.get("view").and_then(Value::as_str) == Some("full")
+                        && !requested_card_id.is_empty()
+                        && self.has_pending_card_ops(&host_id, requested_card_id)
+                        && let Some(projected) = self.projected_card_get(&host_id, &params)
+                    {
+                        val = projected;
+                    }
+                    self.qualify_remote_response(&host_id, &mut val);
+                    return Ok(val);
+                }
+                RemoteRpcOutcome::AuthDisconnected(err) | RemoteRpcOutcome::RpcError(err) => {
+                    return Err(err);
+                }
+                RemoteRpcOutcome::ConnectionDropped { err, .. } => {
+                    if let Some(mut val) = self.projected_card_get(&host_id, &params) {
                         self.qualify_remote_response(&host_id, &mut val);
                         return Ok(val);
                     }
-                    Err(err) if is_auth_error(&err) => {
-                        self.mark_slot_disconnected(
-                            &host_id,
-                            Some(client_gen),
-                            err.to_string(),
-                            true,
-                            false,
-                        );
-                        return Err(err);
+                    return Err(err);
+                }
+                RemoteRpcOutcome::NotConnected => {
+                    if let Some(mut val) = self.projected_card_get(&host_id, &params) {
+                        self.qualify_remote_response(&host_id, &mut val);
+                        return Ok(val);
                     }
-                    Err(err) if is_connection_error(&err) => {
-                        self.handle_rpc_connection_error(&host_id, client_gen, &err, true);
-                        if let Some(mut val) = self.projected_card_get(&host_id, &params) {
-                            self.qualify_remote_response(&host_id, &mut val);
-                            return Ok(val);
-                        }
-                        return Err(err);
-                    }
-                    Err(err) => return Err(err),
+                    return Err(anyhow!("Remote host is offline"));
                 }
             }
-            if let Some(mut val) = self.projected_card_get(&host_id, &params) {
-                self.qualify_remote_response(&host_id, &mut val);
-                return Ok(val);
-            }
-            return Err(anyhow!("Remote host is offline"));
         }
 
         if canban_sync::is_read_cacheable_method(method) {
@@ -2432,71 +2596,57 @@ impl MultiHostClient {
                 self.qualify_remote_response(&host_id, &mut fallback);
                 return Ok(fallback);
             }
-            let (client_opt, client_gen) = {
-                let guard = self.hosts.read().unwrap();
-                let slot = guard
-                    .get(&host_id)
-                    .with_context(|| format!("Unknown host '{host_id}'"))?;
-                (slot.conn.client_cloned(), slot.conn.conn_gen())
-            };
-            if let Some(client) = client_opt {
-                match client.call_async(method, &params).await {
-                    Ok(mut val) => {
-                        self.record_rpc_success(&host_id, client_gen);
-                        self.record_online_read_cache(&host_id, method, &params, &val);
-                        if method == "timeline.list"
-                            && let Some(cid) = params["card_id"].as_str().filter(|s| !s.is_empty())
-                        {
-                            let guard = self.hosts.read().unwrap();
-                            if let Some(slot) = guard.get(&host_id) {
-                                let outbox = slot.sync.lock_outbox();
-                                val = cache_and_augment_timeline(
-                                    val,
-                                    method,
-                                    &outbox,
-                                    slot.cache.snapshot(),
-                                    cid,
-                                );
-                            }
-                        } else if method == "chat.messages.list"
-                            && let Some(tid) =
-                                params["thread_id"].as_str().filter(|s| !s.is_empty())
-                        {
-                            let guard = self.hosts.read().unwrap();
-                            if let Some(slot) = guard.get(&host_id) {
-                                let outbox = slot.sync.lock_outbox();
-                                val = augment_chat_messages_with_pending(val, &outbox, tid);
-                            }
+            match self.execute_remote_rpc(&host_id, method, &params).await? {
+                RemoteRpcOutcome::Ok { value: mut val, .. } => {
+                    self.record_online_read_cache(&host_id, method, &params, &val);
+                    if method == "timeline.list"
+                        && let Some(cid) = params["card_id"].as_str().filter(|s| !s.is_empty())
+                    {
+                        let guard = self.hosts.read().unwrap();
+                        if let Some(slot) = guard.get(&host_id) {
+                            let outbox = slot.sync.lock_outbox();
+                            val = cache_and_augment_timeline(
+                                val,
+                                method,
+                                &outbox,
+                                slot.cache.snapshot(),
+                                cid,
+                            );
                         }
-                        self.qualify_remote_response(&host_id, &mut val);
-                        return Ok(val);
+                    } else if method == "chat.messages.list"
+                        && let Some(tid) = params["thread_id"].as_str().filter(|s| !s.is_empty())
+                    {
+                        let guard = self.hosts.read().unwrap();
+                        if let Some(slot) = guard.get(&host_id) {
+                            let outbox = slot.sync.lock_outbox();
+                            val = augment_chat_messages_with_pending(val, &outbox, tid);
+                        }
                     }
-                    Err(err) if is_auth_error(&err) => {
-                        self.mark_slot_disconnected(
-                            &host_id,
-                            Some(client_gen),
-                            err.to_string(),
-                            true,
-                            false,
-                        );
-                        return Err(err);
-                    }
-                    Err(err) if is_connection_error(&err) => {
-                        self.handle_rpc_connection_error(&host_id, client_gen, &err, true);
-                        let mut fallback = self.offline_fallback(&host_id, method, params, err)?;
-                        self.qualify_remote_response(&host_id, &mut fallback);
-                        return Ok(fallback);
-                    }
-                    Err(err) => return Err(err),
+                    self.qualify_remote_response(&host_id, &mut val);
+                    return Ok(val);
+                }
+                RemoteRpcOutcome::AuthDisconnected(err) | RemoteRpcOutcome::RpcError(err) => {
+                    return Err(err);
+                }
+                RemoteRpcOutcome::ConnectionDropped { err, .. } => {
+                    let mut fallback = self.offline_fallback(&host_id, method, params, err)?;
+                    self.qualify_remote_response(&host_id, &mut fallback);
+                    return Ok(fallback);
+                }
+                RemoteRpcOutcome::NotConnected => {
+                    let mut fallback = self.offline_fallback(
+                        &host_id,
+                        method,
+                        params,
+                        anyhow!("Remote host is offline"),
+                    )?;
+                    self.qualify_remote_response(&host_id, &mut fallback);
+                    return Ok(fallback);
                 }
             }
-            let mut fallback =
-                self.offline_fallback(&host_id, method, params, anyhow!("Remote host is offline"))?;
-            self.qualify_remote_response(&host_id, &mut fallback);
-            return Ok(fallback);
         }
 
-        let (host_name, status_str, client_opt, client_gen, card_blocked) = {
+        let (host_name, status_str, has_client, card_blocked) = {
             let guard = self.hosts.read().unwrap();
             let slot = guard
                 .get(&host_id)
@@ -2505,64 +2655,32 @@ impl MultiHostClient {
             (
                 slot.saved.name.clone(),
                 slot.conn.state().short_status(),
-                slot.conn.client_cloned(),
-                slot.conn.conn_gen(),
+                slot.conn.has_client(),
                 blocked,
             )
         };
         let unavailable_err =
             || anyhow!("Host '{host_name}' is currently unavailable ({status_str})");
 
-        let mut res = match canban_sync::classify_remote_mutation(method, &params) {
+        let (mut res, client) = match canban_sync::classify_remote_mutation(method, &params) {
             QueueDecision::RejectOffline(msg) => {
-                if let Some(client) = client_opt.as_ref() {
-                    match client.call_async(method, &params).await {
-                        Ok(val) => {
-                            self.record_rpc_success(&host_id, client_gen);
-                            val
-                        }
-                        Err(err) if is_auth_error(&err) => {
-                            self.mark_slot_disconnected(
-                                &host_id,
-                                Some(client_gen),
-                                err.to_string(),
-                                true,
-                                false,
-                            );
-                            return Err(err);
-                        }
-                        Err(err) if is_connection_error(&err) => {
-                            self.handle_rpc_connection_error(&host_id, client_gen, &err, true);
-                            bail!("{msg} ({host_name})");
-                        }
-                        Err(err) => return Err(err),
+                match self.execute_remote_rpc(&host_id, method, &params).await? {
+                    RemoteRpcOutcome::Ok { value, client } => (value, client),
+                    RemoteRpcOutcome::AuthDisconnected(err) | RemoteRpcOutcome::RpcError(err) => {
+                        return Err(err);
                     }
-                } else {
-                    bail!("{msg} ({host_name})");
+                    RemoteRpcOutcome::ConnectionDropped { .. } | RemoteRpcOutcome::NotConnected => {
+                        bail!("{msg} ({host_name})");
+                    }
                 }
             }
             QueueDecision::NotQueueable => {
-                let client = client_opt.as_ref().ok_or_else(unavailable_err)?;
-                match client.call_async(method, &params).await {
-                    Ok(val) => {
-                        self.record_rpc_success(&host_id, client_gen);
-                        val
-                    }
-                    Err(err) if is_auth_error(&err) => {
-                        self.mark_slot_disconnected(
-                            &host_id,
-                            Some(client_gen),
-                            err.to_string(),
-                            true,
-                            false,
-                        );
-                        return Err(err);
-                    }
-                    Err(err) if is_connection_error(&err) => {
-                        self.handle_rpc_connection_error(&host_id, client_gen, &err, true);
-                        return Err(err);
-                    }
-                    Err(err) => return Err(err),
+                match self.execute_remote_rpc(&host_id, method, &params).await? {
+                    RemoteRpcOutcome::Ok { value, client } => (value, client),
+                    RemoteRpcOutcome::AuthDisconnected(err)
+                    | RemoteRpcOutcome::ConnectionDropped { err, .. }
+                    | RemoteRpcOutcome::RpcError(err) => return Err(err),
+                    RemoteRpcOutcome::NotConnected => return Err(unavailable_err()),
                 }
             }
             QueueDecision::Queue(kind) => {
@@ -2597,86 +2715,161 @@ impl MultiHostClient {
                     }
                 }
 
-                let (live_reply, sent_before_drop, kept_healthy_on_timeout) =
-                    if let (Some(client), false) = (client_opt.as_ref(), card_blocked) {
-                        match client.call_async(method, &params).await {
-                            Ok(val) => {
-                                self.record_rpc_success(&host_id, client_gen);
-                                (Some(val), false, false)
-                            }
-                            Err(err) if is_auth_error(&err) => {
-                                self.mark_slot_disconnected(
-                                    &host_id,
-                                    Some(client_gen),
-                                    err.to_string(),
-                                    true,
-                                    false,
-                                );
-                                return Err(err);
-                            }
-                            Err(err) if is_connection_error(&err) => {
-                                let disconnected = self
-                                    .handle_rpc_connection_error(&host_id, client_gen, &err, true);
-                                (None, true, !disconnected)
-                            }
-                            Err(err) => return Err(err),
-                        }
-                    } else {
-                        (None, false, false)
-                    };
-
-                if let Some(val) = live_reply {
-                    val
+                let live_outcome = if card_blocked {
+                    None
                 } else {
-                    let receipt = self.enqueue_offline_mutation(
-                        &host_id,
-                        kind,
-                        request_key,
-                        params,
-                        sent_before_drop,
-                        client_opt.is_some() && !kept_healthy_on_timeout,
-                    )?;
-                    if kept_healthy_on_timeout && let Some(this) = self.upgrade_self() {
-                        let hid = host_id.clone();
-                        let mut shutdown_rx = self.shutdown_tx.subscribe();
-                        self.runtime_handle.spawn(async move {
-                            tokio::select! {
-                                biased;
-                                _ = shutdown_rx.changed() => {}
-                                _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                                    this.wake_host(&hid);
-                                }
+                    Some(self.execute_remote_rpc(&host_id, method, &params).await?)
+                };
+                match live_outcome {
+                    Some(RemoteRpcOutcome::Ok { value, client }) => (value, client),
+                    Some(
+                        RemoteRpcOutcome::AuthDisconnected(err) | RemoteRpcOutcome::RpcError(err),
+                    ) => return Err(err),
+                    other => {
+                        let (sent_before_drop, kept_healthy_on_timeout, should_drain) = match other
+                        {
+                            Some(RemoteRpcOutcome::ConnectionDropped { disconnected, .. }) => {
+                                (true, !disconnected, disconnected)
                             }
-                        });
+                            Some(RemoteRpcOutcome::NotConnected) => (false, false, false),
+                            None => (false, false, has_client),
+                            Some(
+                                RemoteRpcOutcome::Ok { .. }
+                                | RemoteRpcOutcome::AuthDisconnected(_)
+                                | RemoteRpcOutcome::RpcError(_),
+                            ) => unreachable!(),
+                        };
+                        let receipt = self.enqueue_offline_mutation(PendingOfflineMutation {
+                            host_id: &host_id,
+                            kind,
+                            mutation_id: request_key,
+                            params,
+                            sent_before_drop,
+                            should_drain,
+                        })?;
+                        if kept_healthy_on_timeout && let Some(this) = self.upgrade_self() {
+                            let hid = host_id.clone();
+                            let mut shutdown_rx = self.shutdown_tx.subscribe();
+                            self.runtime_handle.spawn(async move {
+                                tokio::select! {
+                                    biased;
+                                    _ = shutdown_rx.changed() => {}
+                                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                                        this.wake_host(&hid);
+                                    }
+                                }
+                            });
+                        }
+                        return Ok(receipt);
                     }
-                    return Ok(receipt);
                 }
             }
         };
 
-        self.finalize_online_remote_call(&host_id, method, client_opt.as_ref(), &mut res)
+        self.finalize_online_remote_call(&host_id, method, &client, &mut res)
             .await;
         Ok(res)
+    }
+
+    fn apply_entity_ownership_ops(
+        &self,
+        host_id: &str,
+        ops: &[EntityOwnershipOp],
+        res: &mut Value,
+    ) {
+        for &op in ops {
+            match op {
+                EntityOwnershipOp::ClaimPath(path) => {
+                    if let Some(id) = json_str_at_path(res, path).map(str::to_owned) {
+                        let (tracked_id, qualified) =
+                            self.entity_ownership.claim_entity_id(host_id, &id);
+                        if qualified {
+                            set_json_str_at_path(res, path, tracked_id);
+                        }
+                    }
+                }
+                EntityOwnershipOp::ForgetPath(path) => {
+                    if let Some(id) = json_str_at_path(res, path) {
+                        self.entity_ownership.forget_acknowledged(host_id, id);
+                    }
+                }
+                EntityOwnershipOp::ClaimWorkflowTrigger => {
+                    if res["status"].as_str() != Some("started") {
+                        continue;
+                    }
+                    if let Some(cid) = json_str_at_path(res, &["card", "id"])
+                        .or_else(|| json_str_at_path(res, &["card_id"]))
+                        .map(str::to_owned)
+                    {
+                        let (tracked_cid, qualified) =
+                            self.entity_ownership.claim_entity_id(host_id, &cid);
+                        if qualified {
+                            if res["card"].is_object() {
+                                res["card"]["id"] = json!(&tracked_cid);
+                            }
+                            res["card_id"] = json!(&tracked_cid);
+                            res["card_thread_id"] = json!(format!("thread:card:{tracked_cid}"));
+                            if res["run"].is_object() {
+                                res["run"]["card_id"] = json!(&tracked_cid);
+                            }
+                        }
+                    }
+                    if let Some(rid) = json_str_at_path(res, &["run", "id"]).map(str::to_owned) {
+                        let (tracked_rid, qualified) =
+                            self.entity_ownership.claim_entity_id(host_id, &rid);
+                        if qualified {
+                            res["run"]["id"] = json!(tracked_rid);
+                        }
+                    }
+                }
+                EntityOwnershipOp::ClaimBotCreate => {
+                    let mut qualified_bot_id: Option<(String, String)> = None;
+                    if let Some(id) = json_str_at_path(res, &["bot", "id"]).map(str::to_owned) {
+                        let (tracked_id, qualified) =
+                            self.entity_ownership.claim_entity_id(host_id, &id);
+                        if qualified {
+                            res["bot"]["id"] = json!(&tracked_id);
+                            qualified_bot_id = Some((id, tracked_id));
+                        }
+                    }
+                    if let Some((orig_bid, qual_bid)) = qualified_bot_id
+                        && let Some(thread_obj) =
+                            res.get_mut("thread").and_then(Value::as_object_mut)
+                    {
+                        if thread_obj.get("bot_id").and_then(Value::as_str)
+                            == Some(orig_bid.as_str())
+                        {
+                            thread_obj.insert("bot_id".to_owned(), json!(&qual_bid));
+                        }
+                        if let Some(owner_obj) =
+                            thread_obj.get_mut("owner").and_then(Value::as_object_mut)
+                            && owner_obj.get("bot_id").and_then(Value::as_str)
+                                == Some(orig_bid.as_str())
+                        {
+                            owner_obj.insert("bot_id".to_owned(), json!(&qual_bid));
+                        }
+                    }
+                    if let Some(id) = json_str_at_path(res, &["thread", "id"]).map(str::to_owned) {
+                        let (tracked_id, qualified) =
+                            self.entity_ownership.claim_entity_id(host_id, &id);
+                        if qualified {
+                            res["thread"]["id"] = json!(tracked_id);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     async fn finalize_online_remote_call(
         &self,
         host_id: &str,
         method: &str,
-        client_opt: Option<&Arc<ClientTransport>>,
+        client: &Arc<ClientTransport>,
         res: &mut Value,
     ) {
-        // File contents and their receipts are on-demand and never refresh the
-        // application snapshot or pass through recursive entity ID qualification.
-        if matches!(
-            method,
-            "workspace.file.list"
-                | "workspace.file.search"
-                | "workspace.file.read"
-                | "workspace.file.read_chunk"
-                | "workspace.file.save"
-                | "workspace.file.save_as"
-        ) {
+        let spec = PostWriteSpec::for_method(method);
+        if matches!(spec.strategy, PostWriteStrategy::Passthrough) {
             return;
         }
         if canban_types::RpcPolicy::for_method(method).read_only {
@@ -2696,209 +2889,45 @@ impl MultiHostClient {
             }
         }
         let mut emitted_application = false;
-        if matches!(
-            method,
-            "config.agents.save" | "agent.setup" | "scheduler.configure" | "env.save"
-        ) {
-            let has_active_push = {
-                let mut guard = self.hosts.write().unwrap();
-                if let Some(slot) = guard.get_mut(host_id) {
-                    slot.cache.apply_local_config_write(method, res);
-                    slot.conn.push_stream_active()
-                } else {
-                    false
-                }
-            };
-            if !has_active_push {
-                self.wake_host(host_id);
-            }
-        } else if matches!(
-            method,
-            "card.create"
-                | "card.update"
-                | "card.move"
-                | "card.resolve"
-                | "card.reopen"
-                | "card.hold_auto_merge"
-                | "comment.add"
-                | "comment.update"
-                | "comment.delete"
-                | "notifications.read"
-                | "schedule.toggle"
-                | "github.issue.add"
-                | "github.item.add"
-                | "terminal.create"
-                | "action.resolve"
-                | "chat.send"
-                | "chat.steer"
-                | "chat.cancel"
-                | "chat.new_context"
-                | "chat.thread.create"
-                | "chat.thread.update"
-                | "chat.thread.delete"
-                | "chat.mark_read"
-                | "snippet.create"
-                | "snippet.update"
-                | "snippet.delete"
-                | "workflow.trigger"
-                | "workflow.queue.cancel"
-                | "autopilot.start"
-                | "autopilot.pause"
-                | "autopilot.drain"
-                | "autopilot.resume"
-                | "autopilot.stop"
-                | "autopilot.update"
-        ) {
-            self.record_chat_mutation_in_read_cache(host_id, method, res);
-            if method == "chat.thread.create"
-                && let Some(id) = res["thread"]["id"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-            {
-                let (tracked_id, qualified) = self.entity_ownership.claim_entity_id(host_id, &id);
-                if qualified {
-                    res["thread"]["id"] = json!(tracked_id);
-                }
-            }
-            if method == "chat.thread.delete"
-                && let Some(id) = res["thread_id"].as_str().filter(|s| !s.trim().is_empty())
-            {
-                self.entity_ownership.forget_acknowledged(host_id, id);
-            }
-            if method == "snippet.create"
-                && let Some(id) = res["snippet"]["id"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-            {
-                let (tracked_id, qualified) = self.entity_ownership.claim_entity_id(host_id, &id);
-                if qualified {
-                    res["snippet"]["id"] = json!(tracked_id);
-                }
-            }
-            if method == "snippet.delete"
-                && let Some(id) = res["id"].as_str().filter(|s| !s.trim().is_empty())
-            {
-                self.entity_ownership.forget_acknowledged(host_id, id);
-            }
-            if method == "workflow.trigger" && res["status"].as_str() == Some("started") {
-                if let Some(cid) = res["card"]["id"]
-                    .as_str()
-                    .or_else(|| res["card_id"].as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                {
-                    let (tracked_cid, qualified) =
-                        self.entity_ownership.claim_entity_id(host_id, &cid);
-                    if qualified {
-                        if res["card"].is_object() {
-                            res["card"]["id"] = json!(&tracked_cid);
-                        }
-                        res["card_id"] = json!(&tracked_cid);
-                        res["card_thread_id"] = json!(format!("thread:card:{tracked_cid}"));
-                        if res["run"].is_object() {
-                            res["run"]["card_id"] = json!(&tracked_cid);
-                        }
+        match spec.strategy {
+            PostWriteStrategy::Passthrough => unreachable!(),
+            PostWriteStrategy::LocalConfigWrite => {
+                let has_active_push = {
+                    let mut guard = self.hosts.write().unwrap();
+                    if let Some(slot) = guard.get_mut(host_id) {
+                        slot.cache.apply_local_config_write(method, res);
+                        slot.conn.push_stream_active()
+                    } else {
+                        false
                     }
-                }
-                if let Some(rid) = res["run"]["id"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                {
-                    let (tracked_rid, qualified) =
-                        self.entity_ownership.claim_entity_id(host_id, &rid);
-                    if qualified {
-                        res["run"]["id"] = json!(tracked_rid);
-                    }
+                };
+                if !has_active_push {
+                    self.wake_host(host_id);
                 }
             }
-            if matches!(
-                method,
-                "autopilot.start"
-                    | "autopilot.pause"
-                    | "autopilot.drain"
-                    | "autopilot.resume"
-                    | "autopilot.stop"
-                    | "autopilot.update"
-            ) && let Some(tid) = res["autopilot"]["thread_id"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-            {
-                let (tracked_tid, qualified) = self.entity_ownership.claim_entity_id(host_id, &tid);
-                if qualified {
-                    res["autopilot"]["thread_id"] = json!(tracked_tid);
+            PostWriteStrategy::PushOrWake => {
+                self.record_chat_mutation_in_read_cache(host_id, method, res);
+                self.apply_entity_ownership_ops(host_id, spec.pre_qualify, res);
+                self.qualify_remote_response(host_id, res);
+                self.apply_entity_ownership_ops(host_id, spec.post_qualify, res);
+                // Avoid calling `wake_host` when an active `app.subscribe` push stream is already
+                // driving debounced server refreshes. This branch does not mutate
+                // `slot.cached.snapshot` locally, so `local_cache_gen` must stay untouched and
+                // `apply_state_to_slot`'s cursor monotonicity check guards any concurrent `app.state`.
+                let has_active_push = {
+                    let guard = self.hosts.read().unwrap();
+                    guard
+                        .get(host_id)
+                        .is_some_and(|slot| slot.conn.push_stream_active())
+                };
+                if !has_active_push {
+                    self.wake_host(host_id);
                 }
             }
-            self.qualify_remote_response(host_id, res);
-            if matches!(
-                method,
-                "card.create" | "github.issue.add" | "github.item.add" | "terminal.create"
-            ) && let Some(id) = res["id"].as_str().map(str::to_owned)
-            {
-                let (tracked_id, qualified) = self.entity_ownership.claim_entity_id(host_id, &id);
-                if qualified {
-                    res["id"] = json!(tracked_id);
-                }
-            }
-            // Avoid calling `wake_host` when an active `app.subscribe` push stream is already
-            // driving debounced server refreshes. This branch does not mutate
-            // `slot.cached.snapshot` locally, so `local_cache_gen` must stay untouched and
-            // `apply_state_to_slot`'s cursor monotonicity check guards any concurrent `app.state`.
-            let has_active_push = {
-                let guard = self.hosts.read().unwrap();
-                guard
-                    .get(host_id)
-                    .is_some_and(|slot| slot.conn.push_stream_active())
-            };
-            if !has_active_push {
-                self.wake_host(host_id);
-            }
-        } else {
-            if method == "bot.create" {
-                let mut qualified_bot_id: Option<(String, String)> = None;
-                if let Some(id) = res["bot"]["id"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                {
-                    let (tracked_id, qualified) =
-                        self.entity_ownership.claim_entity_id(host_id, &id);
-                    if qualified {
-                        res["bot"]["id"] = json!(&tracked_id);
-                        qualified_bot_id = Some((id, tracked_id));
-                    }
-                }
-                if let Some((orig_bid, qual_bid)) = qualified_bot_id
-                    && let Some(thread_obj) = res.get_mut("thread").and_then(Value::as_object_mut)
-                {
-                    if thread_obj.get("bot_id").and_then(Value::as_str) == Some(orig_bid.as_str()) {
-                        thread_obj.insert("bot_id".to_owned(), json!(&qual_bid));
-                    }
-                    if let Some(owner_obj) =
-                        thread_obj.get_mut("owner").and_then(Value::as_object_mut)
-                        && owner_obj.get("bot_id").and_then(Value::as_str)
-                            == Some(orig_bid.as_str())
-                    {
-                        owner_obj.insert("bot_id".to_owned(), json!(&qual_bid));
-                    }
-                }
-                if let Some(id) = res["thread"]["id"]
-                    .as_str()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                {
-                    let (tracked_id, qualified) =
-                        self.entity_ownership.claim_entity_id(host_id, &id);
-                    if qualified {
-                        res["thread"]["id"] = json!(tracked_id);
-                    }
-                }
-            }
-            self.qualify_remote_response(host_id, res);
-            if let Some(client) = client_opt {
+            PostWriteStrategy::ImmediateRefresh => {
+                self.apply_entity_ownership_ops(host_id, spec.pre_qualify, res);
+                self.qualify_remote_response(host_id, res);
+                self.apply_entity_ownership_ops(host_id, spec.post_qualify, res);
                 emitted_application = self
                     .refresh_host_now_async(host_id, client, None, None, None)
                     .await
@@ -2916,15 +2945,15 @@ impl MultiHostClient {
         }
     }
 
-    fn enqueue_offline_mutation(
-        &self,
-        host_id: &str,
-        kind: MutationKind,
-        mutation_id: String,
-        params: Value,
-        sent_before_drop: bool,
-        should_drain: bool,
-    ) -> Result<Value> {
+    fn enqueue_offline_mutation(&self, req: PendingOfflineMutation<'_>) -> Result<Value> {
+        let PendingOfflineMutation {
+            host_id,
+            kind,
+            mutation_id,
+            params,
+            sent_before_drop,
+            should_drain,
+        } = req;
         let card_id = match kind {
             MutationKind::SyncGlobalEnv => String::new(),
             MutationKind::CreateCard => {
@@ -3007,31 +3036,15 @@ impl MultiHostClient {
     }
 
     async fn handle_resolve_preview_async(&self, host_id: &str, params: &Value) -> Result<Value> {
-        let client_opt = {
-            let guard = self.hosts.read().unwrap();
-            guard.get(host_id).and_then(|s| s.conn.client_with_gen())
-        };
-        if let Some((client, client_gen)) = client_opt {
-            match client.call_async("card.resolve.preview", params).await {
-                Ok(v) => {
-                    self.record_rpc_success(host_id, client_gen);
-                    return Ok(v);
-                }
-                Err(err) if is_auth_error(&err) => {
-                    self.mark_slot_disconnected(
-                        host_id,
-                        Some(client_gen),
-                        err.to_string(),
-                        true,
-                        false,
-                    );
-                    return Err(err);
-                }
-                Err(err) if !is_connection_error(&err) => return Err(err),
-                Err(err) => {
-                    self.handle_rpc_connection_error(host_id, client_gen, &err, true);
-                }
+        match self
+            .execute_remote_rpc(host_id, "card.resolve.preview", params)
+            .await?
+        {
+            RemoteRpcOutcome::Ok { value, .. } => return Ok(value),
+            RemoteRpcOutcome::AuthDisconnected(err) | RemoteRpcOutcome::RpcError(err) => {
+                return Err(err);
             }
+            RemoteRpcOutcome::ConnectionDropped { .. } | RemoteRpcOutcome::NotConnected => {}
         }
         let guard = self.hosts.read().unwrap();
         let slot = guard
@@ -3170,6 +3183,59 @@ impl MultiHostClient {
         };
         if let Some(reads) = reads {
             let _ = reads.lock().unwrap().flush_dirty();
+        }
+    }
+
+    /// Executes a single remote RPC on `host_id` with uniform slot lookup, `conn_gen` capture,
+    /// transport invocation, and success/auth/connection-error classification.
+    async fn execute_remote_rpc(
+        &self,
+        host_id: &str,
+        method: &str,
+        params: &Value,
+    ) -> Result<RemoteRpcOutcome> {
+        let client_opt = {
+            let guard = self.hosts.read().unwrap();
+            let slot = guard
+                .get(host_id)
+                .with_context(|| format!("Unknown host '{host_id}'"))?;
+            slot.conn.client_with_gen()
+        };
+        let Some((client, client_gen)) = client_opt else {
+            return Ok(RemoteRpcOutcome::NotConnected);
+        };
+        let raw_res = client.call_async(method, params).await;
+        Ok(self.classify_remote_rpc_result(host_id, client, client_gen, raw_res))
+    }
+
+    fn classify_remote_rpc_result(
+        &self,
+        host_id: &str,
+        client: Arc<ClientTransport>,
+        client_gen: u64,
+        raw_res: Result<Value>,
+    ) -> RemoteRpcOutcome {
+        match raw_res {
+            Ok(value) => {
+                self.record_rpc_success(host_id, client_gen);
+                RemoteRpcOutcome::Ok { value, client }
+            }
+            Err(err) if is_auth_error(&err) => {
+                self.mark_slot_disconnected(
+                    host_id,
+                    Some(client_gen),
+                    err.to_string(),
+                    true,
+                    false,
+                );
+                RemoteRpcOutcome::AuthDisconnected(err)
+            }
+            Err(err) if is_connection_error(&err) => {
+                let disconnected =
+                    self.handle_rpc_connection_error(host_id, client_gen, &err, true);
+                RemoteRpcOutcome::ConnectionDropped { err, disconnected }
+            }
+            Err(err) => RemoteRpcOutcome::RpcError(err),
         }
     }
 
@@ -3415,21 +3481,24 @@ impl MultiHostClient {
         method: &str,
         params: Value,
     ) -> Vec<(String, Result<Value>)> {
-        let targets: Vec<(String, Arc<ClientTransport>)> = {
+        let targets: Vec<(String, Arc<ClientTransport>, u64)> = {
             let guard = self.hosts.read().unwrap();
             guard
                 .values()
                 .filter(|s| s.saved.enabled && s.conn.is_connected())
-                .filter_map(|s| Some((s.saved.id.clone(), s.conn.client_cloned()?)))
+                .filter_map(|s| {
+                    let (client, client_gen) = s.conn.client_with_gen()?;
+                    Some((s.saved.id.clone(), client, client_gen))
+                })
                 .collect()
         };
         let mut set = tokio::task::JoinSet::new();
-        for (host_id, client) in targets {
+        for (host_id, client, client_gen) in targets {
             let method_owned = method.to_owned();
             let p = params.clone();
             set.spawn(async move {
                 let res = client.call_async(&method_owned, &p).await;
-                (host_id, res)
+                (host_id, client, client_gen, res)
             });
         }
         let mut out = Vec::new();
@@ -3438,8 +3507,16 @@ impl MultiHostClient {
         }
         let mut remote_out = Vec::new();
         while let Some(joined) = set.join_next().await {
-            if let Ok(item) = joined {
-                remote_out.push(item);
+            if let Ok((host_id, client, client_gen, raw_res)) = joined {
+                let res =
+                    match self.classify_remote_rpc_result(&host_id, client, client_gen, raw_res) {
+                        RemoteRpcOutcome::Ok { value, .. } => Ok(value),
+                        RemoteRpcOutcome::AuthDisconnected(err)
+                        | RemoteRpcOutcome::ConnectionDropped { err, .. }
+                        | RemoteRpcOutcome::RpcError(err) => Err(err),
+                        RemoteRpcOutcome::NotConnected => Err(anyhow!("Remote host is offline")),
+                    };
+                remote_out.push((host_id, res));
             }
         }
         remote_out.sort_by(|a, b| a.0.cmp(&b.0));
