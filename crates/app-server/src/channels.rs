@@ -4,10 +4,11 @@
 use super::*;
 use crate::acp_runtime::SessionTurnRequest;
 use canban_bot_connector::{
-    ChannelBotIdentity, ChannelTransport, ChannelTransportError, DiscordTransport, FeishuTransport,
-    InboundEvent, OutboundSend, PAIRING_CODE_TTL_MS, RouteOutcome, SlackTransport,
-    TELEGRAM_MAX_UTF16_UNITS, TelegramHttpTransport, chunk_utf16, evaluate_inbound,
-    generate_pairing_code, markdown_to_telegram_html,
+    ChannelBotIdentity, ChannelTransport, ChannelTransportError, DISCORD_MAX_CHARS,
+    DiscordTransport, FEISHU_MAX_CHARS, FeishuTransport, InboundEvent, OutboundSend,
+    PAIRING_CODE_TTL_MS, RouteOutcome, SLACK_MAX_CHARS, SlackTransport, TELEGRAM_MAX_UTF16_UNITS,
+    TelegramHttpTransport, chunk_utf16, evaluate_inbound, generate_pairing_code,
+    markdown_to_telegram_html,
 };
 use canban_bots::{
     ChannelAccountStatus, ChannelAccountSummary, ChannelBinding, ChannelBindingKind,
@@ -387,6 +388,135 @@ fn push_unique(list: &mut Vec<String>, value: &str) {
     if !list.iter().any(|existing| existing == value) {
         list.push(value.to_owned());
     }
+}
+
+/// Update Markdown code-fence state across `s`, returning the active opening fence
+/// header (e.g. `"```rust"`) if a fenced block remains open at the end of `s`.
+fn track_open_code_fence(initial: Option<String>, s: &str) -> Option<String> {
+    let mut active = initial;
+    for line in s.split('\n') {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("```") {
+            if active.is_some() {
+                active = None;
+            } else {
+                let lang: String = rest
+                    .trim()
+                    .chars()
+                    .take(32)
+                    .take_while(|c| !c.is_whitespace())
+                    .collect();
+                active = Some(format!("```{lang}"));
+            }
+        }
+    }
+    active
+}
+
+/// Choose a clean split point within `s[..hard_end]`, preferring paragraph (`\n\n`),
+/// line (`\n`), then whitespace boundaries.
+fn choose_char_split_point(s: &str, hard_end: usize) -> usize {
+    if hard_end >= s.len() {
+        return s.len();
+    }
+    let window = &s[..hard_end];
+    let min_preferred = hard_end / 4;
+
+    if let Some(pos) = window.rfind("\n\n")
+        && pos >= min_preferred
+    {
+        return pos + 2;
+    }
+    if let Some(pos) = window.rfind('\n')
+        && pos >= min_preferred
+    {
+        return pos + 1;
+    }
+    if let Some(pos) = window.rfind([' ', '\t'])
+        && pos >= min_preferred
+    {
+        return pos + 1;
+    }
+    hard_end
+}
+
+/// Split plain Markdown text into chunks where every chunk has `chars().count() <= max_chars`,
+/// preferring paragraph/line/word boundaries and closing/reopening fenced code blocks across
+/// split boundaries so every chunk has balanced ```` ``` ```` fences.
+fn chunk_markdown_chars(text: &str, max_chars: usize) -> Vec<String> {
+    if text.is_empty() || max_chars == 0 {
+        return Vec::new();
+    }
+    if text.chars().count() <= max_chars {
+        return vec![text.to_owned()];
+    }
+
+    const FENCE_CLOSE: &str = "\n```";
+    const FENCE_CLOSE_CHARS: usize = 4;
+
+    let mut chunks = Vec::new();
+    let mut remaining = text;
+    let mut open_fence: Option<String> = None;
+
+    while !remaining.is_empty() {
+        let prefix = match &open_fence {
+            Some(fence) => format!("{fence}\n"),
+            None => String::new(),
+        };
+        let prefix_chars = prefix.chars().count();
+
+        if prefix_chars + remaining.chars().count() <= max_chars {
+            let mut chunk = prefix;
+            chunk.push_str(remaining);
+            chunks.push(chunk);
+            break;
+        }
+
+        let can_manage_fences = max_chars > prefix_chars + FENCE_CLOSE_CHARS + 1;
+        let content_budget = if can_manage_fences {
+            max_chars - prefix_chars - FENCE_CLOSE_CHARS
+        } else {
+            max_chars.saturating_sub(prefix_chars).max(1)
+        };
+
+        let hard_end = remaining
+            .char_indices()
+            .nth(content_budget)
+            .map_or(remaining.len(), |(idx, _)| idx);
+        if hard_end == 0 {
+            let ch = remaining.chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            chunks.push(remaining[..ch_len].to_owned());
+            remaining = &remaining[ch_len..];
+            open_fence = None;
+            continue;
+        }
+
+        let split_at = choose_char_split_point(remaining, hard_end);
+        let piece = &remaining[..split_at];
+        let next_open_fence = if can_manage_fences {
+            track_open_code_fence(open_fence.clone(), piece)
+        } else {
+            None
+        };
+
+        let mut chunk = String::with_capacity(prefix.len() + piece.len() + FENCE_CLOSE.len());
+        chunk.push_str(&prefix);
+        chunk.push_str(piece);
+        if next_open_fence.is_some() {
+            if chunk.ends_with('\n') {
+                chunk.push_str("```");
+            } else {
+                chunk.push_str(FENCE_CLOSE);
+            }
+        }
+        chunks.push(chunk);
+
+        remaining = &remaining[split_at..];
+        open_fence = next_open_fence;
+    }
+
+    chunks
 }
 
 fn deterministic_seed_from_id(id: &str, attempt: u64) -> u64 {
@@ -2046,9 +2176,16 @@ impl AppServer {
                 parts
             }
             ChannelPlatform::Discord | ChannelPlatform::Slack | ChannelPlatform::Feishu => {
-                // Discord, Slack, and Feishu transports accept clean markdown/text directly
-                // and perform their own platform-specific chunking internally.
-                vec![(scrubbed_text, None)]
+                let max_chars = match account.platform {
+                    ChannelPlatform::Discord => DISCORD_MAX_CHARS,
+                    ChannelPlatform::Slack => SLACK_MAX_CHARS,
+                    ChannelPlatform::Feishu => FEISHU_MAX_CHARS,
+                    ChannelPlatform::Telegram => unreachable!(),
+                };
+                chunk_markdown_chars(&scrubbed_text, max_chars)
+                    .into_iter()
+                    .map(|chunk| (chunk, None))
+                    .collect()
             }
         };
         for (idx, (text, parse_mode)) in outbound_parts.into_iter().enumerate() {

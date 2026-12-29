@@ -12,8 +12,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use canban_app_server::{ChannelTransportCredentials, ChannelTransportFactory};
 use canban_bot_connector::{
-    ChannelTransportError, InboundEvent, OutboundSend, PAIRING_CODE_ALPHABET, PAIRING_CODE_TTL_MS,
-    TELEGRAM_MAX_UTF16_UNITS, channel_thread_id, utf16_len,
+    ChannelTransportError, DISCORD_MAX_CHARS, FEISHU_MAX_CHARS, InboundEvent, OutboundSend,
+    PAIRING_CODE_ALPHABET, PAIRING_CODE_TTL_MS, SLACK_MAX_CHARS, TELEGRAM_MAX_UTF16_UNITS,
+    channel_thread_id, utf16_len,
 };
 use canban_bots::{
     ChannelPlatform, ChatMessage, ChatMessageStatus, ChatSenderKind, MAIN_BOT_ID, PermissionMode,
@@ -878,6 +879,190 @@ pub fn run(seed: u64) -> Result<u64> {
             );
         }
         oracle.check_step_invariants(world)?;
+
+        // =========================================================================
+        // Part 6: Non-Telegram Plain-Text Chunker Code-Fence Preservation
+        //         (Discord <= 2000, Slack <= 3900, Feishu <= 3500)
+        // =========================================================================
+        let mut fenced_code_reply = String::from("Diagnostics report:\n\n```rust\n");
+        for idx in 0..140 {
+            fenced_code_reply.push_str(&format!(
+                "fn verify_fence_line_{idx:03}(val: usize) -> usize {{ val.saturating_add({idx}) }}\n"
+            ));
+        }
+        fenced_code_reply.push_str("```\n\nAll checks finished.");
+        ensure!(
+            fenced_code_reply.chars().count() > SLACK_MAX_CHARS * 2,
+            "fenced_code_reply must exceed 2x SLACK_MAX_CHARS, got {} chars",
+            fenced_code_reply.chars().count()
+        );
+
+        let platform_cases = [
+            (
+                ChannelPlatform::Discord,
+                DISCORD_MAX_CHARS,
+                json!({
+                    "host_id": TARGET_HOST,
+                    "platform": "discord",
+                    "name": "Formatting Discord",
+                    "token": "MTIzNDU2Nzg5.discord-formatting-token",
+                    "default_bot_id": MAIN_BOT_ID,
+                    "policy": {
+                        "dm_policy": "pairing",
+                        "dm_scope": "per_peer",
+                        "group_policy": "open",
+                        "group_sender_policy": "everyone_untrusted",
+                        "group_trigger": "mention_only",
+                        "owner_user_ids": ["dc-fmt-owner"],
+                    },
+                }),
+                "dc-fmt-chan",
+                "dc-fmt-owner",
+                501i64,
+            ),
+            (
+                ChannelPlatform::Slack,
+                SLACK_MAX_CHARS,
+                json!({
+                    "host_id": TARGET_HOST,
+                    "platform": "slack",
+                    "name": "Formatting Slack",
+                    "bot_token": "xoxb-slack-formatting-token",
+                    "app_token": "xapp-slack-formatting-app-token",
+                    "default_bot_id": MAIN_BOT_ID,
+                    "policy": {
+                        "dm_policy": "pairing",
+                        "dm_scope": "per_peer",
+                        "group_policy": "open",
+                        "group_sender_policy": "everyone_untrusted",
+                        "group_trigger": "mention_only",
+                        "owner_user_ids": ["sl-fmt-owner"],
+                    },
+                }),
+                "C-SL-FMT",
+                "sl-fmt-owner",
+                502i64,
+            ),
+            (
+                ChannelPlatform::Feishu,
+                FEISHU_MAX_CHARS,
+                json!({
+                    "host_id": TARGET_HOST,
+                    "platform": "feishu",
+                    "name": "Formatting Feishu",
+                    "app_id": "cli_fmt_feishu_01",
+                    "app_secret": "feishu-formatting-secret",
+                    "default_bot_id": MAIN_BOT_ID,
+                    "policy": {
+                        "dm_policy": "pairing",
+                        "dm_scope": "per_peer",
+                        "group_policy": "open",
+                        "group_sender_policy": "everyone_untrusted",
+                        "group_trigger": "mention_only",
+                        "owner_user_ids": ["fs-fmt-owner"],
+                    },
+                }),
+                "oc_fs_fmt_01",
+                "fs-fmt-owner",
+                503i64,
+            ),
+        ];
+
+        for (platform, max_chars, create_params, chat_id, owner_id, update_id) in platform_cases {
+            let created = world.client_call("channel.account.create", create_params, None)?;
+            let plat_account_id = unqualified_entity_id(
+                created["account"]["id"]
+                    .as_str()
+                    .context("platform account id missing")?,
+            )
+            .to_owned();
+            let plat_thread_id = channel_thread_id(&plat_account_id, MAIN_BOT_ID, chat_id, None);
+
+            acp.enqueue_turn(SimAcpScriptedTurn {
+                updates: vec![json!({
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": fenced_code_reply.clone() }
+                })],
+                ..SimAcpScriptedTurn::default()
+            });
+            channel.push_inbound(InboundEvent {
+                update_id,
+                account_id: plat_account_id.clone(),
+                platform,
+                chat_id: chat_id.to_owned(),
+                topic_id: None,
+                chat_title: None,
+                is_group: false,
+                message_id: format!("fmt-msg-{update_id}"),
+                sender_user_id: owner_id.to_owned(),
+                sender_username: Some(owner_id.to_owned()),
+                sender_display_name: owner_id.to_owned(),
+                sender_is_bot: false,
+                bot_hop_count: 0,
+                mentions_bot: false,
+                reply_to_bot: false,
+                text: "Dump fenced diagnostics".to_owned(),
+                received_at_ms: world.server(TARGET_HOST).unwrap().now_ms(),
+            });
+            ensure!(world.server(TARGET_HOST).unwrap().poll_channels_once()? == 1);
+            wait_for_completed_assistant_count(world, &plat_thread_id, 1)?;
+            world.wait_until(5_000, |_| {
+                Ok(channel.recorded_for(&plat_account_id).len() >= 3)
+            })?;
+
+            let plat_ops = channel.recorded_for(&plat_account_id);
+            ensure!(
+                plat_ops.len() >= 3,
+                "{platform:?}: expected >= 3 chunks for oversized fenced reply, got {}",
+                plat_ops.len()
+            );
+            for (idx, op) in plat_ops.iter().enumerate() {
+                let char_len = op.text.chars().count();
+                ensure!(
+                    char_len <= max_chars && !op.text.is_empty(),
+                    "{platform:?} chunk {idx} violated max_chars ({max_chars}) or was empty: len={char_len}"
+                );
+                ensure!(
+                    op.parse_mode.is_none(),
+                    "{platform:?} chunk {idx} must use plain text (parse_mode=None), got {:?}",
+                    op.parse_mode
+                );
+                let fence_lines: Vec<&str> = op
+                    .text
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| line.starts_with("```"))
+                    .collect();
+                ensure!(
+                    fence_lines.len() >= 2 && fence_lines.len().is_multiple_of(2),
+                    "{platform:?} chunk {idx} has unbalanced code fences ({} fence lines): {:?}",
+                    fence_lines.len(),
+                    op.text
+                );
+                if idx > 0 {
+                    ensure!(
+                        op.text.starts_with("```rust\n"),
+                        "{platform:?} chunk {idx} must reopen ```rust fence cleanly, got prefix: {:?}",
+                        op.text.chars().take(32).collect::<String>()
+                    );
+                }
+                if idx + 1 < plat_ops.len() {
+                    ensure!(
+                        op.text.ends_with("\n```"),
+                        "{platform:?} chunk {idx} must close open fence with \\n``` cleanly, got suffix: {:?}",
+                        op.text
+                            .chars()
+                            .rev()
+                            .take(32)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect::<String>()
+                    );
+                }
+            }
+            oracle.check_step_invariants(world)?;
+        }
 
         world.heal_and_quiesce(5_000)?;
         oracle.check_quiescent_invariants(world)?;

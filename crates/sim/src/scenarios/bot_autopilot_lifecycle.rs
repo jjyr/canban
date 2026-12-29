@@ -26,8 +26,8 @@ use canban_mcp::{
     PermissionDecision, PermissionEvaluator,
 };
 use canban_types::{
-    AutopilotPauseReason, AutopilotStatus, ProjectAutopilot, autopilot_thread_id,
-    effective_autopilot_card_cap,
+    AUTOPILOT_GOAL_MAX_CHARS, AUTOPILOT_SUMMARY_MAX_CHARS, AutopilotPauseReason, AutopilotStatus,
+    ProjectAutopilot, autopilot_thread_id, effective_autopilot_card_cap,
 };
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -230,15 +230,91 @@ pub fn run(seed: u64) -> Result<u64> {
                 || upd_inherit["autopilot_card_cap"].is_null()
         );
 
-        // 2. Breaker 1: Empty queue 0-token stop.
+        // 2. Breaker 1: Empty queue 0-token stop + word-boundary ellipsis truncation on overlong
+        //    `goal` and `pause_summary` (never mid-word hard slice without trailing `…`).
+        let overlong_goal = format!(
+            "{}supercalifragilistic trailing words",
+            "ship deterministic queue items cleanly ".repeat(7)
+        );
+        ensure!(
+            overlong_goal.chars().count() > AUTOPILOT_GOAL_MAX_CHARS,
+            "test overlong_goal must exceed AUTOPILOT_GOAL_MAX_CHARS"
+        );
         let start_empty = world.client_call(
             "autopilot.start",
-            json!({ "project_id": pid_local, "goal": "Ship empty queue" }),
+            json!({ "project_id": pid_local, "goal": overlong_goal }),
             Some(&pid_local),
         )?;
         let ap_empty: ProjectAutopilot = serde_json::from_value(start_empty["autopilot"].clone())?;
         ensure!(ap_empty.status == AutopilotStatus::Running);
         ensure!(ap_empty.card_cap == Some(4));
+        let sanitized_goal = ap_empty
+            .goal
+            .as_deref()
+            .context("expected sanitized goal on autopilot.start")?;
+        ensure!(
+            sanitized_goal.chars().count() <= AUTOPILOT_GOAL_MAX_CHARS
+                && sanitized_goal.ends_with("cleanly…")
+                && !sanitized_goal.contains("superc"),
+            "overlong goal must truncate cleanly on word boundary with '…' within {AUTOPILOT_GOAL_MAX_CHARS} chars, got ({} chars): {sanitized_goal:?}",
+            sanitized_goal.chars().count()
+        );
+
+        let unbroken_goal = format!(
+            "https://example.com/{}",
+            "x".repeat(AUTOPILOT_GOAL_MAX_CHARS)
+        );
+        let upd_unbroken = world.client_call(
+            "autopilot.update",
+            json!({ "project_id": pid_local, "goal": unbroken_goal }),
+            Some(&pid_local),
+        )?;
+        let ap_unbroken: ProjectAutopilot =
+            serde_json::from_value(upd_unbroken["autopilot"].clone())?;
+        let sanitized_unbroken = ap_unbroken
+            .goal
+            .as_deref()
+            .context("expected sanitized unbroken goal")?;
+        ensure!(
+            sanitized_unbroken.chars().count() == AUTOPILOT_GOAL_MAX_CHARS
+                && sanitized_unbroken.ends_with('…'),
+            "unbroken overlong goal must fallback cleanly to exact budget with '…', got ({} chars): {sanitized_unbroken:?}",
+            sanitized_unbroken.chars().count()
+        );
+
+        let overlong_summary = format!(
+            "{}now awaiting unsplitboundarytoken trailing details",
+            "paused after verifying queue state ".repeat(4)
+        );
+        ensure!(
+            overlong_summary.chars().count() > AUTOPILOT_SUMMARY_MAX_CHARS,
+            "test overlong_summary must exceed AUTOPILOT_SUMMARY_MAX_CHARS"
+        );
+        let pause_trunc = world.client_call(
+            "autopilot.pause",
+            json!({ "project_id": pid_local, "summary": overlong_summary }),
+            Some(&pid_local),
+        )?;
+        let ap_pause_trunc: ProjectAutopilot =
+            serde_json::from_value(pause_trunc["autopilot"].clone())?;
+        let sanitized_summary = ap_pause_trunc
+            .pause_summary
+            .as_deref()
+            .context("expected sanitized pause_summary on autopilot.pause")?;
+        ensure!(
+            sanitized_summary.chars().count() <= AUTOPILOT_SUMMARY_MAX_CHARS
+                && sanitized_summary.ends_with("awaiting…")
+                && !sanitized_summary.contains("unspli"),
+            "overlong pause_summary must truncate cleanly on word boundary with '…' within {AUTOPILOT_SUMMARY_MAX_CHARS} chars, got ({} chars): {sanitized_summary:?}",
+            sanitized_summary.chars().count()
+        );
+
+        // Restart cleanly with short goal to exercise empty queue 0-token breaker.
+        let _ = world.client_call(
+            "autopilot.start",
+            json!({ "project_id": pid_local, "goal": "Ship empty queue" }),
+            Some(&pid_local),
+        )?;
 
         // Verify strip_for_mobile() preserves project_autopilots.
         let mut mobile_snap = local_srv.snapshot()?;

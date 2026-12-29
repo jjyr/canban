@@ -52,18 +52,41 @@ pub(crate) struct ProjectBoardStats {
 }
 
 pub(crate) fn sanitize_single_line(raw: &str, max_chars: usize) -> Option<String> {
+    const WORD_BOUNDARY_WINDOW_CHARS: usize = 24;
+
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed.trim();
-    if trimmed.is_empty() {
+    if collapsed.is_empty() || max_chars == 0 {
         return None;
     }
-    let mut out = String::new();
-    for (idx, ch) in trimmed.chars().enumerate() {
-        if idx >= max_chars {
-            break;
-        }
-        out.push(ch);
+    if collapsed.chars().count() <= max_chars {
+        return Some(collapsed);
     }
+    if max_chars == 1 {
+        return Some("…".to_owned());
+    }
+
+    let body_budget = max_chars - 1;
+    let cut_byte = collapsed
+        .char_indices()
+        .nth(body_budget)
+        .map_or(collapsed.len(), |(idx, _)| idx);
+    let prefix = &collapsed[..cut_byte];
+    let next_is_boundary = collapsed[cut_byte..].starts_with(' ');
+
+    let truncated = if next_is_boundary || prefix.ends_with(' ') {
+        prefix.trim_end()
+    } else if let Some(last_space) = prefix.rfind(' ')
+        && last_space > 0
+        && prefix[last_space..].chars().count() <= WORD_BOUNDARY_WINDOW_CHARS
+    {
+        prefix[..last_space].trim_end()
+    } else {
+        prefix
+    };
+
+    let mut out = String::with_capacity(truncated.len() + '…'.len_utf8());
+    out.push_str(truncated);
+    out.push('…');
     Some(out)
 }
 
