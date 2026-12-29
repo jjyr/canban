@@ -44,6 +44,11 @@ pub struct RuntimeWorkflowOracle {
     /// Observed `(repo, pr_number) -> baseline reviews+comments request count` after a PR
     /// is observed closed, verifying closed PRs are never repeatedly polled for reviews/comments.
     gh_closed_pr_baselines: BTreeMap<(String, u64), u64>,
+    /// Memoized `(host_name -> (state_revision_cursor, ephemeral_counts))` for
+    /// `check_snapshot_boundedness` so unchanged revisions skip redundant full `Snapshot` JSON
+    /// serialization on intermediate steps (every revision change and quiescence still check).
+    checked_snapshot_json_cursors:
+        BTreeMap<String, (serde_json::Value, usize, usize, usize, usize)>,
 }
 
 impl RuntimeWorkflowOracle {
@@ -183,6 +188,9 @@ impl RuntimeWorkflowOracle {
             let Some(snap) = cache.server(host_name) else {
                 continue;
             };
+            // Always verify full Snapshot JSON boundedness unconditionally at quiescence,
+            // independent of step-level revision memoization.
+            Self::check_snapshot_json_boundedness(host_name, cache)?;
             let current_core_id = handle.herdr.core_id();
             for term in &snap.terminals {
                 if let Some(rt) = term.runtime.as_ref()
@@ -978,20 +986,180 @@ impl RuntimeWorkflowOracle {
                     sr.project_id
                 );
             }
+
+            // Universal step invariants for `queued_workflows`:
+            // - unique thread_id, non-empty thread_id / workflow_id / entry / request_key
+            // - valid project_id
+            // - any referenced card (via `card_id` or `thread:card:<cid>`) exists, is active
+            //   (not archived/removed), and belongs to `project_id`
+            let mut seen_queued_threads = BTreeSet::new();
+            for qw in &snap.queued_workflows {
+                ensure!(
+                    !qw.thread_id.trim().is_empty(),
+                    "[{host_name}] QUEUED_WORKFLOW INVARIANT: empty thread_id in {qw:?}"
+                );
+                ensure!(
+                    seen_queued_threads.insert(qw.thread_id.as_str()),
+                    "[{host_name}] QUEUED_WORKFLOW INVARIANT: duplicate queued workflow for thread '{}'",
+                    qw.thread_id
+                );
+                ensure!(
+                    !qw.workflow_id.trim().is_empty()
+                        && !qw.entry.trim().is_empty()
+                        && !qw.request_key.trim().is_empty(),
+                    "[{host_name}] QUEUED_WORKFLOW INVARIANT: thread '{}' has empty workflow_id/entry/request_key: {qw:?}",
+                    qw.thread_id
+                );
+                ensure!(
+                    proj_ids.contains(qw.project_id.as_str()),
+                    "[{host_name}] QUEUED_WORKFLOW INVARIANT: thread '{}' references missing project '{}'",
+                    qw.thread_id,
+                    qw.project_id
+                );
+                if let Some(cid) = qw.card_id.as_deref() {
+                    let card = cards_by_id.get(cid).copied().with_context(|| {
+                        format!(
+                            "[{host_name}] QUEUED_WORKFLOW INVARIANT: thread '{}' references missing card '{cid}'",
+                            qw.thread_id
+                        )
+                    })?;
+                    ensure!(
+                        card.active(),
+                        "[{host_name}] QUEUED_WORKFLOW INVARIANT: thread '{}' left dangling on archived/removed card '{cid}' (archived_at={:?}, removed_at={:?})",
+                        qw.thread_id,
+                        card.archived_at,
+                        card.removed_at
+                    );
+                    ensure!(
+                        card.project_id == qw.project_id,
+                        "[{host_name}] QUEUED_WORKFLOW INVARIANT: thread '{}' project_id='{}' != card '{cid}' project_id='{}'",
+                        qw.thread_id,
+                        qw.project_id,
+                        card.project_id
+                    );
+                }
+                if let Some(cid) = qw.thread_id.strip_prefix("thread:card:") {
+                    let card = cards_by_id.get(cid).copied().with_context(|| {
+                        format!(
+                            "[{host_name}] QUEUED_WORKFLOW INVARIANT: card thread '{}' references missing card '{cid}'",
+                            qw.thread_id
+                        )
+                    })?;
+                    ensure!(
+                        card.active(),
+                        "[{host_name}] QUEUED_WORKFLOW INVARIANT: card thread '{}' left dangling on archived/removed card '{cid}'",
+                        qw.thread_id
+                    );
+                }
+            }
+
+            // Universal step invariants for `prompt_snippets`:
+            // - unique id, non-empty trimmed title & body within configured bounds
+            // - Global => project_id == None; Project => project_id references an existing project
+            ensure!(
+                snap.prompt_snippets.len() <= canban_types::MAX_PROMPT_SNIPPETS,
+                "[{host_name}] PROMPT_SNIPPET INVARIANT: count {} exceeded MAX_PROMPT_SNIPPETS ({})",
+                snap.prompt_snippets.len(),
+                canban_types::MAX_PROMPT_SNIPPETS
+            );
+            let mut seen_snippet_ids = BTreeSet::new();
+            for ps in &snap.prompt_snippets {
+                ensure!(
+                    !ps.id.trim().is_empty(),
+                    "[{host_name}] PROMPT_SNIPPET INVARIANT: empty id in {ps:?}"
+                );
+                ensure!(
+                    seen_snippet_ids.insert(ps.id.as_str()),
+                    "[{host_name}] PROMPT_SNIPPET INVARIANT: duplicate snippet id '{}'",
+                    ps.id
+                );
+                ensure!(
+                    !ps.title.trim().is_empty() && !ps.body.trim().is_empty(),
+                    "[{host_name}] PROMPT_SNIPPET INVARIANT: snippet '{}' has empty title or body",
+                    ps.id
+                );
+                ensure!(
+                    ps.title.chars().count() <= canban_types::MAX_PROMPT_SNIPPET_TITLE_CHARS
+                        && ps.body.chars().count() <= canban_types::MAX_PROMPT_SNIPPET_BODY_CHARS,
+                    "[{host_name}] PROMPT_SNIPPET INVARIANT: snippet '{}' exceeded title/body char limits",
+                    ps.id
+                );
+                match ps.scope {
+                    canban_types::PromptSnippetScope::Global => {
+                        ensure!(
+                            ps.project_id.is_none(),
+                            "[{host_name}] PROMPT_SNIPPET INVARIANT: Global snippet '{}' must have project_id=None, got {:?}",
+                            ps.id,
+                            ps.project_id
+                        );
+                    }
+                    canban_types::PromptSnippetScope::Project => {
+                        let pid = ps.project_id.as_deref().with_context(|| {
+                            format!(
+                                "[{host_name}] PROMPT_SNIPPET INVARIANT: Project snippet '{}' missing project_id",
+                                ps.id
+                            )
+                        })?;
+                        ensure!(
+                            proj_ids.contains(pid),
+                            "[{host_name}] PROMPT_SNIPPET INVARIANT: Project snippet '{}' references missing project '{pid}'",
+                            ps.id
+                        );
+                    }
+                }
+            }
+
+            // Universal step invariants for `Card.delivery` provenance consistency.
+            for card in &snap.cards {
+                if let Some(d) = card.delivery.as_ref() {
+                    ensure!(
+                        !d.commit.trim().is_empty(),
+                        "[{host_name}] CARD DELIVERY PROVENANCE INVARIANT: card '{}' has empty delivery.commit",
+                        card.id
+                    );
+                    ensure!(
+                        !d.target_branch.trim().is_empty(),
+                        "[{host_name}] CARD DELIVERY PROVENANCE INVARIANT: card '{}' has empty delivery.target_branch",
+                        card.id
+                    );
+                    ensure!(
+                        !d.request_key.trim().is_empty(),
+                        "[{host_name}] CARD DELIVERY PROVENANCE INVARIANT: card '{}' has empty delivery.request_key",
+                        card.id
+                    );
+                    if let Some(base) = d.base_commit.as_deref() {
+                        ensure!(
+                            !base.trim().is_empty() && base.trim() != d.commit.trim(),
+                            "[{host_name}] CARD DELIVERY PROVENANCE INVARIANT: card '{}' has invalid base_commit={base:?} for commit={:?}",
+                            card.id,
+                            d.commit
+                        );
+                    }
+                    if let Some(batch_id) = d.batch_id.as_deref() {
+                        ensure!(
+                            !batch_id.trim().is_empty() && d.strategy.is_some(),
+                            "[{host_name}] CARD DELIVERY PROVENANCE INVARIANT: card '{}' has batch_id={batch_id:?} without valid strategy ({:?})",
+                            card.id,
+                            d.strategy
+                        );
+                    }
+                }
+            }
         }
         Ok(())
     }
 
     /// Snapshot boundedness invariants across all live servers.
     pub(super) fn check_snapshot_boundedness(
-        &self,
+        &mut self,
         world: &SimWorld,
         cache: &StepSnapshotCache,
     ) -> Result<()> {
         for (host_name, handle) in &world.servers {
-            if handle.server().is_none() {
+            let Some(server) = handle.server() else {
+                self.checked_snapshot_json_cursors.remove(host_name);
                 continue;
-            }
+            };
             let Some(snap) = cache.server(host_name) else {
                 continue;
             };
@@ -1053,43 +1221,62 @@ impl RuntimeWorkflowOracle {
                 snap.cards.len()
             );
 
-            const MAX_SIM_SNAPSHOT_JSON_BYTES: usize = 512 * 1024;
-            let raw_bytes = cache
-                .server_snapshot_json(host_name)?
-                .with_context(|| format!("[{host_name}] missing cached server Snapshot JSON"))?;
-            const FORBIDDEN_SNAPSHOT_KEYS: &[&str] = &[
-                "agent_runs",
-                "agent_run_items",
-                "swarm_groups",
-                "swarm_board_messages",
-            ];
-            if let Some(forbidden) =
-                json_object_has_forbidden_top_level_key(&raw_bytes, FORBIDDEN_SNAPSHOT_KEYS)
-            {
-                bail!(
-                    "[{host_name}] BOUNDED SNAPSHOT VIOLATION: Snapshot must never embed '{forbidden}'"
-                );
+            // Memoize full Snapshot JSON serialization per `(host_name, revision cursor)` so
+            // unchanged revisions skip redundant JSON serialization on intermediate steps.
+            // Every revision change and quiescence still execute the full check.
+            let memo_key = (
+                server.state_revision_for_sim(),
+                snap.merging_cards.len(),
+                snap.active_reviews.len(),
+                snap.reclaim_status.len(),
+                snap.terminal_contexts.len(),
+            );
+            if self.checked_snapshot_json_cursors.get(host_name) != Some(&memo_key) {
+                Self::check_snapshot_json_boundedness(host_name, cache)?;
+                self.checked_snapshot_json_cursors
+                    .insert(host_name.clone(), memo_key);
             }
-            if raw_bytes.len() > MAX_SIM_SNAPSHOT_JSON_BYTES {
-                let snap_val: serde_json::Value =
-                    serde_json::from_slice(&raw_bytes).unwrap_or(serde_json::Value::Null);
-                let mut fields: Vec<(String, usize)> =
-                    crate::wire_telemetry::measure_snapshot_fields(&snap_val)
-                        .into_iter()
-                        .collect();
-                fields.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                let top_fields: Vec<String> = fields
+        }
+        Ok(())
+    }
+
+    fn check_snapshot_json_boundedness(host_name: &str, cache: &StepSnapshotCache) -> Result<()> {
+        const MAX_SIM_SNAPSHOT_JSON_BYTES: usize = 512 * 1024;
+        let raw_bytes = cache
+            .server_snapshot_json(host_name)?
+            .with_context(|| format!("[{host_name}] missing cached server Snapshot JSON"))?;
+        const FORBIDDEN_SNAPSHOT_KEYS: &[&str] = &[
+            "agent_runs",
+            "agent_run_items",
+            "swarm_groups",
+            "swarm_board_messages",
+        ];
+        if let Some(forbidden) =
+            json_object_has_forbidden_top_level_key(&raw_bytes, FORBIDDEN_SNAPSHOT_KEYS)
+        {
+            bail!(
+                "[{host_name}] BOUNDED SNAPSHOT VIOLATION: Snapshot must never embed '{forbidden}'"
+            );
+        }
+        if raw_bytes.len() > MAX_SIM_SNAPSHOT_JSON_BYTES {
+            let snap_val: serde_json::Value =
+                serde_json::from_slice(&raw_bytes).unwrap_or(serde_json::Value::Null);
+            let mut fields: Vec<(String, usize)> =
+                crate::wire_telemetry::measure_snapshot_fields(&snap_val)
                     .into_iter()
-                    .take(8)
-                    .map(|(k, v)| format!("{k}={v}B"))
                     .collect();
-                bail!(
-                    "[{host_name}] server Snapshot serialized JSON size {}B exceeded ceiling {}B (top fields: {})",
-                    raw_bytes.len(),
-                    MAX_SIM_SNAPSHOT_JSON_BYTES,
-                    top_fields.join(", ")
-                );
-            }
+            fields.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let top_fields: Vec<String> = fields
+                .into_iter()
+                .take(8)
+                .map(|(k, v)| format!("{k}={v}B"))
+                .collect();
+            bail!(
+                "[{host_name}] server Snapshot serialized JSON size {}B exceeded ceiling {}B (top fields: {})",
+                raw_bytes.len(),
+                MAX_SIM_SNAPSHOT_JSON_BYTES,
+                top_fields.join(", ")
+            );
         }
         Ok(())
     }

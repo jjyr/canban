@@ -265,11 +265,220 @@ fn assert_workflow_run_substantive_parity(
     Ok(())
 }
 
+fn normalize_thread_id(id: &str) -> String {
+    let unqualified = strip_host_prefix(id);
+    if let Some(rest) = unqualified.strip_prefix("thread:card:") {
+        format!("thread:card:{}", strip_host_prefix(rest))
+    } else if let Some(rest) = unqualified.strip_prefix("thread:autopilot:") {
+        format!("thread:autopilot:{}", strip_host_prefix(rest))
+    } else {
+        unqualified
+    }
+}
+
+fn assert_prompt_snippets_parity(
+    ctx: &str,
+    host_id: &str,
+    server_snap: &Snapshot,
+    client_snap: &Snapshot,
+) -> Result<()> {
+    let srv_snippets: BTreeMap<String, &canban_types::PromptSnippet> = server_snap
+        .prompt_snippets
+        .iter()
+        .map(|s| (strip_host_prefix(&s.id), s))
+        .collect();
+    let mut cli_snippets: BTreeMap<String, &canban_types::PromptSnippet> = BTreeMap::new();
+    for s in &client_snap.prompt_snippets {
+        if !entity_belongs_to_host(client_snap, &s.id, host_id) {
+            continue;
+        }
+        let raw_id = strip_host_prefix(&s.id);
+        ensure!(
+            cli_snippets.insert(raw_id.clone(), s).is_none(),
+            "[{ctx}] DUPLICATE PROMPT_SNIPPET ID: '{raw_id}'"
+        );
+    }
+    let srv_ids: BTreeSet<&str> = srv_snippets.keys().map(String::as_str).collect();
+    let cli_ids: BTreeSet<&str> = cli_snippets.keys().map(String::as_str).collect();
+    ensure!(
+        srv_ids == cli_ids,
+        "[{ctx}] PROMPT_SNIPPETS SET MISMATCH (missing={:?}, ghost={:?})",
+        srv_ids.difference(&cli_ids).collect::<Vec<_>>(),
+        cli_ids.difference(&srv_ids).collect::<Vec<_>>(),
+    );
+    for (raw_id, ss) in &srv_snippets {
+        let cs = cli_snippets[raw_id];
+        let s_pid = ss.project_id.as_deref().map(strip_host_prefix);
+        let c_pid = cs.project_id.as_deref().map(strip_host_prefix);
+        ensure!(
+            cs.scope == ss.scope
+                && c_pid == s_pid
+                && cs.title == ss.title
+                && cs.body == ss.body
+                && cs.pinned == ss.pinned
+                && cs.sort_order == ss.sort_order
+                && cs.revision == ss.revision,
+            "[{ctx}] PROMPT_SNIPPET '{raw_id}' DIVERGED: server={ss:?} client={cs:?}"
+        );
+    }
+    Ok(())
+}
+
+fn assert_queued_workflows_parity(
+    ctx: &str,
+    host_id: &str,
+    server_snap: &Snapshot,
+    client_snap: &Snapshot,
+) -> Result<()> {
+    let srv_queued: BTreeMap<String, &canban_types::QueuedWorkflowTrigger> = server_snap
+        .queued_workflows
+        .iter()
+        .map(|q| (normalize_thread_id(&q.thread_id), q))
+        .collect();
+    let mut cli_queued: BTreeMap<String, &canban_types::QueuedWorkflowTrigger> = BTreeMap::new();
+    for q in &client_snap.queued_workflows {
+        if !entity_belongs_to_host(client_snap, &q.thread_id, host_id) {
+            continue;
+        }
+        let raw_tid = normalize_thread_id(&q.thread_id);
+        ensure!(
+            cli_queued.insert(raw_tid.clone(), q).is_none(),
+            "[{ctx}] DUPLICATE QUEUED_WORKFLOW THREAD_ID: '{raw_tid}'"
+        );
+    }
+    let srv_tids: BTreeSet<&str> = srv_queued.keys().map(String::as_str).collect();
+    let cli_tids: BTreeSet<&str> = cli_queued.keys().map(String::as_str).collect();
+    ensure!(
+        srv_tids == cli_tids,
+        "[{ctx}] QUEUED_WORKFLOWS SET MISMATCH (missing={:?}, ghost={:?})",
+        srv_tids.difference(&cli_tids).collect::<Vec<_>>(),
+        cli_tids.difference(&srv_tids).collect::<Vec<_>>(),
+    );
+    for (raw_tid, sq) in &srv_queued {
+        let cq = cli_queued[raw_tid];
+        let s_pid = strip_host_prefix(&sq.project_id);
+        let c_pid = strip_host_prefix(&cq.project_id);
+        let s_cid = sq.card_id.as_deref().map(strip_host_prefix);
+        let c_cid = cq.card_id.as_deref().map(strip_host_prefix);
+        let s_after = sq.after_message_id.as_deref().map(strip_host_prefix);
+        let c_after = cq.after_message_id.as_deref().map(strip_host_prefix);
+        ensure!(
+            c_pid == s_pid
+                && c_cid == s_cid
+                && cq.workflow_id == sq.workflow_id
+                && cq.workflow_name == sq.workflow_name
+                && cq.entry == sq.entry
+                && cq.request_key == sq.request_key
+                && c_after == s_after,
+            "[{ctx}] QUEUED_WORKFLOW '{raw_tid}' DIVERGED: server={sq:?} client={cq:?}"
+        );
+    }
+    Ok(())
+}
+
+fn assert_manual_workflows_parity(
+    ctx: &str,
+    host_id: &str,
+    server_snap: &Snapshot,
+    client_snap: &Snapshot,
+) -> Result<()> {
+    type ManualKey = (String, String, String);
+
+    let mut srv_proj: BTreeMap<ManualKey, &canban_types::ManualWorkflowOption> = BTreeMap::new();
+    let mut srv_global: BTreeMap<ManualKey, &canban_types::ManualWorkflowOption> = BTreeMap::new();
+    for mw in &server_snap.manual_workflows {
+        let key = (
+            strip_host_prefix(&mw.project_id),
+            mw.workflow_id.clone(),
+            mw.entry.clone(),
+        );
+        if canban_types::is_global_project_id(&mw.project_id) {
+            srv_global.insert(key, mw);
+        } else {
+            srv_proj.insert(key, mw);
+        }
+    }
+
+    let mut cli_proj: BTreeMap<ManualKey, &canban_types::ManualWorkflowOption> = BTreeMap::new();
+    let mut cli_global: BTreeMap<ManualKey, &canban_types::ManualWorkflowOption> = BTreeMap::new();
+    for mw in &client_snap.manual_workflows {
+        if canban_types::is_global_project_id(&mw.project_id) {
+            let key = (
+                strip_host_prefix(&mw.project_id),
+                mw.workflow_id.clone(),
+                mw.entry.clone(),
+            );
+            ensure!(
+                cli_global.insert(key.clone(), mw).is_none(),
+                "[{ctx}] DUPLICATE GLOBAL MANUAL_WORKFLOW: {key:?}"
+            );
+        } else {
+            if !entity_belongs_to_host(client_snap, &mw.project_id, host_id) {
+                continue;
+            }
+            let key = (
+                strip_host_prefix(&mw.project_id),
+                mw.workflow_id.clone(),
+                mw.entry.clone(),
+            );
+            ensure!(
+                cli_proj.insert(key.clone(), mw).is_none(),
+                "[{ctx}] DUPLICATE PROJECT MANUAL_WORKFLOW: {key:?}"
+            );
+        }
+    }
+
+    let srv_proj_keys: BTreeSet<&ManualKey> = srv_proj.keys().collect();
+    let cli_proj_keys: BTreeSet<&ManualKey> = cli_proj.keys().collect();
+    ensure!(
+        srv_proj_keys == cli_proj_keys,
+        "[{ctx}] MANUAL_WORKFLOWS (PROJECT) SET MISMATCH (missing={:?}, ghost={:?})",
+        srv_proj_keys.difference(&cli_proj_keys).collect::<Vec<_>>(),
+        cli_proj_keys.difference(&srv_proj_keys).collect::<Vec<_>>(),
+    );
+    for (key, sm) in &srv_proj {
+        let cm = cli_proj[key];
+        ensure!(
+            cm.workflow_name == sm.workflow_name && cm.step_summary == sm.step_summary,
+            "[{ctx}] MANUAL_WORKFLOW {key:?} DIVERGED: server={sm:?} client={cm:?}"
+        );
+    }
+
+    let single_host_snapshot = client_snap.client.host_summaries.len() <= 1;
+    if single_host_snapshot {
+        let srv_global_keys: BTreeSet<&ManualKey> = srv_global.keys().collect();
+        let cli_global_keys: BTreeSet<&ManualKey> = cli_global.keys().collect();
+        ensure!(
+            srv_global_keys == cli_global_keys,
+            "[{ctx}] MANUAL_WORKFLOWS (GLOBAL) SET MISMATCH (missing={:?}, ghost={:?})",
+            srv_global_keys
+                .difference(&cli_global_keys)
+                .collect::<Vec<_>>(),
+            cli_global_keys
+                .difference(&srv_global_keys)
+                .collect::<Vec<_>>(),
+        );
+    }
+    for (key, sm) in &srv_global {
+        let Some(cm) = cli_global.get(key) else {
+            bail!("[{ctx}] GLOBAL MANUAL_WORKFLOW {key:?} missing from client snapshot");
+        };
+        ensure!(
+            cm.workflow_name == sm.workflow_name && cm.step_summary == sm.step_summary,
+            "[{ctx}] GLOBAL MANUAL_WORKFLOW {key:?} DIVERGED: server={sm:?} client={cm:?}"
+        );
+    }
+
+    Ok(())
+}
+
 /// Reusable quiescent Server <-> WebUI (`WebUiSimSession` / `WebSyncEngine`) convergence oracle.
 ///
-/// Compares substantive Tasks (`projects`, `cards`, `workflow_runs`) + Conversations & Bots
+/// Compares substantive Tasks (`projects`, `cards`, `workflow_runs`), Conversations & Bots
 /// (`chat_threads`, `bots`, `bot_schedules`, `pending_actions`, `acp_sessions`,
-/// `channel_accounts`, `channel_bindings`, `channel_pairings`) with bidirectional set equality —
+/// `channel_accounts`, `channel_bindings`, `channel_pairings`, `project_autopilots`), and
+/// newly shipped collections preserved by `strip_for_mobile()` (`prompt_snippets`,
+/// `queued_workflows`, `manual_workflows`) with bidirectional set equality —
 /// catching BOTH missing items AND ghost deleted items AND duplicate rows on WebUI!
 pub fn assert_webui_snapshot_converged(
     server_snap: &Snapshot,
@@ -375,8 +584,13 @@ pub fn assert_webui_snapshot_converged(
         assert_workflow_run_substantive_parity(&ctx, raw_id, sr, wr)?;
     }
 
-    // 4. Conversations & Bots bidirectional set equality + substantive content parity.
+    // 4. Conversations, Bots & ProjectAutopilots bidirectional set equality + substantive parity.
     crate::oracle_bots::assert_bots_snapshot_parity(server_snap, webui_snap, host_id, "webui")?;
+
+    // 5. PromptSnippets, QueuedWorkflows & ManualWorkflows (all preserved by `strip_for_mobile()`).
+    assert_prompt_snippets_parity(&ctx, host_id, server_snap, webui_snap)?;
+    assert_queued_workflows_parity(&ctx, host_id, server_snap, webui_snap)?;
+    assert_manual_workflows_parity(&ctx, host_id, server_snap, webui_snap)?;
 
     Ok(())
 }
@@ -742,6 +956,12 @@ pub fn assert_host_converged(
             mn.revision
         );
     }
+
+    // 11. ProjectAutopilots, PromptSnippets, QueuedWorkflows & ManualWorkflows bidirectional parity.
+    crate::oracle_bots::assert_project_autopilots_parity(server_snap, merged, host_id, host_id)?;
+    assert_prompt_snippets_parity(host_id, host_id, server_snap, merged)?;
+    assert_queued_workflows_parity(host_id, host_id, server_snap, merged)?;
+    assert_manual_workflows_parity(host_id, host_id, server_snap, merged)?;
 
     Ok(())
 }

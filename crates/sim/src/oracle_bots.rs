@@ -1677,6 +1677,94 @@ pub fn assert_bots_snapshot_parity(
         );
     }
 
+    // 9. ProjectAutopilots: bidirectional set equality + substantive state.
+    assert_project_autopilots_parity(server_snap, client_snap, host_id, &ctx)?;
+
+    Ok(())
+}
+
+/// Bidirectional set + substantive field parity check for `Snapshot.project_autopilots`
+/// between an authoritative server snapshot and a Desktop/Mobile/WebUI client snapshot.
+pub(crate) fn assert_project_autopilots_parity(
+    server_snap: &canban_types::Snapshot,
+    client_snap: &canban_types::Snapshot,
+    host_id: &str,
+    ctx: &str,
+) -> Result<()> {
+    let normalize_ap_thread = |id: &str| -> String {
+        let unq = canban_types::unqualified_entity_id(id);
+        if let Some(rest) = unq.strip_prefix("thread:autopilot:") {
+            format!(
+                "thread:autopilot:{}",
+                canban_types::unqualified_entity_id(rest)
+            )
+        } else {
+            unq.to_owned()
+        }
+    };
+
+    let srv_aps: BTreeMap<&str, &canban_types::ProjectAutopilot> = server_snap
+        .project_autopilots
+        .iter()
+        .map(|ap| (canban_types::unqualified_entity_id(&ap.project_id), ap))
+        .collect();
+    let mut cli_aps: BTreeMap<&str, &canban_types::ProjectAutopilot> = BTreeMap::new();
+    for ap in &client_snap.project_autopilots {
+        if !entity_belongs_to_host(client_snap, &ap.project_id, host_id) {
+            continue;
+        }
+        let raw_pid = canban_types::unqualified_entity_id(&ap.project_id);
+        ensure!(
+            cli_aps.insert(raw_pid, ap).is_none(),
+            "[{ctx}] DUPLICATE PROJECT AUTOPILOT IN CLIENT SNAPSHOT: '{raw_pid}'"
+        );
+    }
+    let srv_ap_ids: BTreeSet<&str> = srv_aps.keys().copied().collect();
+    let cli_ap_ids: BTreeSet<&str> = cli_aps.keys().copied().collect();
+    ensure!(
+        srv_ap_ids == cli_ap_ids,
+        "[{ctx}] QUIESCENT PARITY VIOLATION: project_autopilots ID set mismatch (missing={:?}, ghost={:?})",
+        srv_ap_ids.difference(&cli_ap_ids).collect::<Vec<_>>(),
+        cli_ap_ids.difference(&srv_ap_ids).collect::<Vec<_>>(),
+    );
+    for (raw_pid, s_ap) in &srv_aps {
+        let m_ap = cli_aps[raw_pid];
+        let s_active_cards: Vec<&str> = s_ap
+            .active_card_ids
+            .iter()
+            .map(|c| canban_types::unqualified_entity_id(c))
+            .collect();
+        let m_active_cards: Vec<&str> = m_ap
+            .active_card_ids
+            .iter()
+            .map(|c| canban_types::unqualified_entity_id(c))
+            .collect();
+        ensure!(
+            canban_types::unqualified_entity_id(&m_ap.bot_id)
+                == canban_types::unqualified_entity_id(&s_ap.bot_id)
+                && normalize_ap_thread(&m_ap.thread_id) == normalize_ap_thread(&s_ap.thread_id)
+                && m_ap.status == s_ap.status
+                && m_ap.goal == s_ap.goal
+                && m_ap.card_cap == s_ap.card_cap
+                && m_ap.max_wakeups == s_ap.max_wakeups
+                && m_ap.shipped_count == s_ap.shipped_count
+                && m_ap.wakeup_count == s_ap.wakeup_count
+                && m_ap.consecutive_failures == s_ap.consecutive_failures
+                && m_ap.consecutive_idle_turns == s_ap.consecutive_idle_turns
+                && m_active_cards == s_active_cards
+                && m_ap.pause_reason == s_ap.pause_reason
+                && m_ap.pause_summary == s_ap.pause_summary
+                && m_ap.pause_acknowledged == s_ap.pause_acknowledged
+                && m_ap.event_cursor == s_ap.event_cursor
+                && m_ap.pending_wakeup_at == s_ap.pending_wakeup_at
+                && m_ap.pending_first_event_at == s_ap.pending_first_event_at
+                && m_ap.pending_event_summary == s_ap.pending_event_summary
+                && m_ap.revision == s_ap.revision
+                && m_ap.started_at == s_ap.started_at
+                && m_ap.updated_at == s_ap.updated_at,
+            "[{ctx}] QUIESCENT PARITY VIOLATION: project_autopilot '{raw_pid}' diverged (server={s_ap:?}, client={m_ap:?})",
+        );
+    }
     Ok(())
 }
 
