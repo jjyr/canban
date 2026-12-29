@@ -557,6 +557,194 @@ pub enum PullRefreshTarget {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct PullRefreshSlot {
+    refreshing: Signal<bool>,
+    hold_ready: Signal<bool>,
+    ticket: Signal<u64>,
+}
+
+impl PullRefreshSlot {
+    fn new() -> Self {
+        Self {
+            refreshing: signal(false),
+            hold_ready: signal(false),
+            ticket: signal(0),
+        }
+    }
+
+    pub(crate) fn is_refreshing(self) -> bool {
+        self.refreshing.get()
+    }
+
+    pub(crate) fn is_refreshing_untracked(self) -> bool {
+        self.refreshing.get_untracked()
+    }
+
+    /// Starts a new pull-to-refresh cycle: advances the cancellation ticket,
+    /// clears `hold_ready`, and marks the slot `refreshing`. Returns the new ticket.
+    pub(crate) fn begin(self) -> u64 {
+        let next = self.ticket.get_untracked() + 1;
+        self.ticket.set(next);
+        self.hold_ready.set(false);
+        self.refreshing.set(true);
+        next
+    }
+
+    /// Arms `hold_ready` if `ticket` is still current. Returns `true` when armed.
+    pub(crate) fn mark_hold_ready(self, ticket: u64) -> bool {
+        if self.ticket.try_get() == Some(ticket) {
+            self.hold_ready.set(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Clears `refreshing` for an offline/no-op bounce if `ticket` is still current.
+    pub(crate) fn cancel_if_current(self, ticket: u64) {
+        if self.ticket.try_get() == Some(ticket) {
+            self.refreshing.set(false);
+        }
+    }
+
+    /// Ends the refresh spinner when both active and past the minimum hold window.
+    pub(crate) fn finish_if_ready(self) {
+        if self.refreshing.get_untracked() && self.hold_ready.get_untracked() {
+            self.refreshing.set(false);
+        }
+    }
+
+    /// Invalidates any in-flight hold timer and immediately stops refreshing.
+    pub(crate) fn reset(self) {
+        self.ticket.update(|n| *n += 1);
+        self.hold_ready.set(false);
+        self.refreshing.set(false);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PullRefreshSlots {
+    slots: [PullRefreshSlot; 3],
+}
+
+impl PullRefreshSlots {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: [
+                PullRefreshSlot::new(),
+                PullRefreshSlot::new(),
+                PullRefreshSlot::new(),
+            ],
+        }
+    }
+
+    const fn index(target: PullRefreshTarget) -> usize {
+        match target {
+            PullRefreshTarget::Commits => 0,
+            PullRefreshTarget::Files => 1,
+            PullRefreshTarget::Diff => 2,
+        }
+    }
+
+    pub(crate) fn slot(self, target: PullRefreshTarget) -> PullRefreshSlot {
+        self.slots[Self::index(target)]
+    }
+
+    pub(crate) fn is_refreshing(self, target: PullRefreshTarget) -> bool {
+        self.slot(target).is_refreshing()
+    }
+
+    pub(crate) fn is_refreshing_untracked(self, target: PullRefreshTarget) -> bool {
+        self.slot(target).is_refreshing_untracked()
+    }
+
+    pub(crate) fn finish_ready(self) {
+        for slot in self.slots {
+            slot.finish_if_ready();
+        }
+    }
+
+    pub(crate) fn reset_all(self) {
+        for slot in self.slots {
+            slot.reset();
+        }
+    }
+}
+
+/// Mutually-exclusive inline action state for a remote GitHub PR comment.
+/// Enforces at compile time that editing and deleting cannot be active simultaneously
+/// and that drafts/errors cannot outlive their active comment action.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RemoteCommentAction {
+    #[default]
+    Idle,
+    Editing {
+        id: u64,
+        draft: String,
+        error: String,
+    },
+    Deleting {
+        id: u64,
+        error: String,
+    },
+}
+
+impl RemoteCommentAction {
+    pub(crate) fn editing_id(&self) -> Option<u64> {
+        match self {
+            Self::Editing { id, .. } => Some(*id),
+            Self::Idle | Self::Deleting { .. } => None,
+        }
+    }
+
+    pub(crate) fn deleting_id(&self) -> Option<u64> {
+        match self {
+            Self::Deleting { id, .. } => Some(*id),
+            Self::Idle | Self::Editing { .. } => None,
+        }
+    }
+
+    pub(crate) fn edit_draft(&self) -> &str {
+        match self {
+            Self::Editing { draft, .. } => draft.as_str(),
+            Self::Idle | Self::Deleting { .. } => "",
+        }
+    }
+
+    pub(crate) fn edit_error(&self) -> &str {
+        match self {
+            Self::Editing { error, .. } => error.as_str(),
+            Self::Idle | Self::Deleting { .. } => "",
+        }
+    }
+
+    pub(crate) fn delete_error(&self) -> &str {
+        match self {
+            Self::Deleting { error, .. } => error.as_str(),
+            Self::Idle | Self::Editing { .. } => "",
+        }
+    }
+
+    pub(crate) fn set_edit_draft(&mut self, next: String) {
+        if let Self::Editing { draft, .. } = self {
+            *draft = next;
+        }
+    }
+
+    pub(crate) fn set_edit_error(&mut self, next: String) {
+        if let Self::Editing { error, .. } = self {
+            *error = next;
+        }
+    }
+
+    pub(crate) fn set_delete_error(&mut self, next: String) {
+        if let Self::Deleting { error, .. } = self {
+            *error = next;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct DiffViewport {
     pub scroll: ElementRef,
     pub content: ElementRef,
@@ -608,22 +796,18 @@ pub struct State {
     pub pending_comments: Signal<Vec<PendingInlineComment>>,
     pub active_line: Signal<Option<LineTarget>>,
     pub line_draft: Signal<String>,
-    pub editing_remote_comment: Signal<Option<u64>>,
-    pub remote_edit_draft: Signal<String>,
-    pub remote_edit_error: Signal<String>,
-    pub deleting_remote_comment: Signal<Option<u64>>,
-    pub remote_delete_error: Signal<String>,
+    pub(crate) remote_comment_action: Signal<RemoteCommentAction>,
     pub submit_open: Signal<bool>,
     pub submit_summary: Signal<String>,
-    pub submit_action: Signal<String>,
-    pub submit_profile: Signal<String>,
+    pub(crate) submit_action: Signal<String>,
+    pub(crate) submit_profile: Signal<String>,
     pub submit_gh_event: Signal<String>,
-    pub submit_move_develop: Signal<bool>,
-    pub submit_create_worktree: Signal<bool>,
-    pub submit_new_card_title: Signal<String>,
-    pub delivery_customize: Signal<bool>,
-    pub delivery_mode: Signal<String>,
-    pub delivery_strategy: Signal<String>,
+    pub(crate) submit_move_develop: Signal<bool>,
+    pub(crate) submit_create_worktree: Signal<bool>,
+    pub(crate) submit_new_card_title: Signal<String>,
+    pub(crate) delivery_customize: Signal<bool>,
+    pub(crate) delivery_mode: Signal<String>,
+    pub(crate) delivery_strategy: Signal<String>,
     /// Active checkout path override for Git client operations (empty = Project main directory).
     pub checkout_cwd: Signal<String>,
     pub repository: Signal<Option<RepositoryLocation>>,
@@ -634,15 +818,7 @@ pub struct State {
     pub log_commits: Signal<Vec<Value>>,
     pub log_has_more: Signal<bool>,
     pub log_loading: Signal<bool>,
-    pub log_refreshing: Signal<bool>,
-    pub files_refreshing: Signal<bool>,
-    pub diff_refreshing: Signal<bool>,
-    pub log_refresh_hold_ready: Signal<bool>,
-    pub files_refresh_hold_ready: Signal<bool>,
-    pub diff_refresh_hold_ready: Signal<bool>,
-    pub log_refresh_ticket: Signal<u64>,
-    pub files_refresh_ticket: Signal<u64>,
-    pub diff_refresh_ticket: Signal<u64>,
+    pub(crate) pull_refresh: PullRefreshSlots,
     pub log_ticket: Signal<u64>,
     /// Saved `(mode, base_ref, compare_ref)` when drilling into a commit from `Commits in range`.
     pub range_backup: Signal<Option<(String, String, String)>>,
@@ -714,11 +890,7 @@ impl State {
             pending_comments: signal(Vec::new()),
             active_line: signal(None),
             line_draft: signal(String::new()),
-            editing_remote_comment: signal(None),
-            remote_edit_draft: signal(String::new()),
-            remote_edit_error: signal(String::new()),
-            deleting_remote_comment: signal(None),
-            remote_delete_error: signal(String::new()),
+            remote_comment_action: signal(RemoteCommentAction::Idle),
             submit_open: signal(false),
             submit_summary: signal(String::new()),
             submit_action: signal("terminal".into()),
@@ -738,15 +910,7 @@ impl State {
             log_commits: signal(Vec::new()),
             log_has_more: signal(false),
             log_loading: signal(false),
-            log_refreshing: signal(false),
-            files_refreshing: signal(false),
-            diff_refreshing: signal(false),
-            log_refresh_hold_ready: signal(false),
-            files_refresh_hold_ready: signal(false),
-            diff_refresh_hold_ready: signal(false),
-            log_refresh_ticket: signal(0),
-            files_refresh_ticket: signal(0),
-            diff_refresh_ticket: signal(0),
+            pull_refresh: PullRefreshSlots::new(),
             log_ticket: signal(0),
             range_backup: signal(None),
             commit_summary: signal(String::new()),
@@ -765,26 +929,6 @@ impl State {
             file_lines_errors: signal(Default::default()),
             file_lines_revision: signal(0),
             anchor_targets: stored(Default::default()),
-        }
-    }
-
-    pub fn pull_slot(self, target: PullRefreshTarget) -> (Signal<bool>, Signal<bool>, Signal<u64>) {
-        match target {
-            PullRefreshTarget::Commits => (
-                self.log_refreshing,
-                self.log_refresh_hold_ready,
-                self.log_refresh_ticket,
-            ),
-            PullRefreshTarget::Files => (
-                self.files_refreshing,
-                self.files_refresh_hold_ready,
-                self.files_refresh_ticket,
-            ),
-            PullRefreshTarget::Diff => (
-                self.diff_refreshing,
-                self.diff_refresh_hold_ready,
-                self.diff_refresh_ticket,
-            ),
         }
     }
 }

@@ -50,16 +50,12 @@ fn start_pull_refresh_hold(ui: Ui, target: super::PullRefreshTarget) {
         return;
     }
     let st = ui.review_state;
-    let (refreshing, hold_ready, ticket_sig) = st.pull_slot(target);
-    let ticket = ticket_sig.get_untracked() + 1;
-    ticket_sig.set(ticket);
-    hold_ready.set(false);
-    refreshing.set(true);
+    let slot = st.pull_refresh.slot(target);
+    let ticket = slot.begin();
     let hold_until = nsh_core::time::now() + super::MIN_PULL_REFRESH_HOLD;
     ui.spawn(async move {
         timer_until(hold_until).await;
-        if ticket_sig.try_get() == Some(ticket) {
-            hold_ready.set(true);
+        if slot.mark_hold_ready(ticket) {
             super::maybe_finish_pull_refresh(st);
         }
     });
@@ -113,11 +109,8 @@ pub fn select_checkout(ui: Ui, cwd: String) {
         st.selected_file.set(String::new());
         st.active_line.set(None);
         st.pending_file.replace(String::new());
-        st.editing_remote_comment.set(None);
-        st.remote_edit_draft.set(String::new());
-        st.remote_edit_error.set(String::new());
-        st.deleting_remote_comment.set(None);
-        st.remote_delete_error.set(String::new());
+        st.remote_comment_action
+            .set(super::model::RemoteCommentAction::Idle);
         st.error.set(String::new());
         super::sync_draft_scope(ui);
     });
@@ -179,7 +172,10 @@ pub fn load_branch_log(ui: Ui, branch: String, append: bool) {
         branch
     };
     if st.log_branch.get_untracked() != rev {
-        if !st.log_refreshing.get_untracked() {
+        if !st
+            .pull_refresh
+            .is_refreshing_untracked(super::PullRefreshTarget::Commits)
+        {
             st.log_commits.set(Vec::new());
         }
         st.log_has_more.set(false);
@@ -288,9 +284,6 @@ pub fn load_branch_log(ui: Ui, branch: String, append: bool) {
 pub fn pull_refresh(ui: Ui, target: super::PullRefreshTarget) {
     super::prepare_context(ui);
     let st = ui.review_state;
-    let (refreshing, hold_ready, ticket_sig) = st.pull_slot(target);
-    let ticket = ticket_sig.get_untracked() + 1;
-    ticket_sig.set(ticket);
 
     if untracked(|| super::git_host_offline(ui))
         || (crate::backend::is_connected()
@@ -299,13 +292,11 @@ pub fn pull_refresh(ui: Ui, target: super::PullRefreshTarget) {
     {
         // Briefly toggle `true -> false` across a frame so NSH clears any native
         // `pulled_to_refresh` latch and smoothly bounces back.
-        hold_ready.set(false);
-        refreshing.set(true);
+        let slot = st.pull_refresh.slot(target);
+        let ticket = slot.begin();
         ui.spawn(async move {
             next_frame().await;
-            if ticket_sig.try_get() == Some(ticket) {
-                refreshing.set(false);
-            }
+            slot.cancel_if_current(ticket);
         });
         return;
     }

@@ -393,7 +393,10 @@ fn render_commits(ui: Ui) -> impl IntoElement {
                         .child(dynamic(move || render_commit_rows(ui))),
                 ),
             commits_scroll,
-            move || st.log_refreshing.get(),
+            move || {
+                st.pull_refresh
+                    .is_refreshing(super::PullRefreshTarget::Commits)
+            },
             move || git_ops::pull_refresh(ui, super::PullRefreshTarget::Commits),
         ))
 }

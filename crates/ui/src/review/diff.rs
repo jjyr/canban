@@ -5,7 +5,7 @@ use super::context::{
 use super::git_ops;
 use super::model::{
     AnchorEdge, AnnotationSource, AutoFoldReason, DiffHunk, DiffLine, LineTarget,
-    PendingInlineComment, auto_fold_reason, parse_unified_hunks,
+    PendingInlineComment, RemoteCommentAction, auto_fold_reason, parse_unified_hunks,
 };
 use super::sidebar::LayoutDensity;
 use crate::presenter::*;
@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 fn multiline_comment_input(
-    value: Signal<String>,
+    action: Signal<RemoteCommentAction>,
     label_text: &'static str,
     placeholder: &'static str,
     height: f32,
@@ -35,8 +35,10 @@ fn multiline_comment_input(
         .overflow_hidden()
         .child(
             nsh_base::editor()
-                .value(move || Some(value.get().into()))
-                .on_change(move |v: &SharedString| value.set(v.to_string()))
+                .value(move || Some(action.with(|a| a.edit_draft().to_owned()).into()))
+                .on_change(move |v: &SharedString| {
+                    action.update(|a| a.set_edit_draft(v.to_string()));
+                })
                 .on_focus(move |_: &()| {
                     let _ = focused.try_set(true);
                 })
@@ -253,7 +255,7 @@ pub fn workbench(ui: Ui) -> impl IntoElement {
                                         .child(view().h(move || px(viewport.bottom_space.get()))),
                                 ),
                                 viewport.scroll,
-                                move || st.diff_refreshing.get(),
+                                move || st.pull_refresh.is_refreshing(super::PullRefreshTarget::Diff),
                                 move || git_ops::pull_refresh(ui, super::PullRefreshTarget::Diff),
                             )
                             .label("Git diff code"),
@@ -825,7 +827,10 @@ fn render_files_pane(ui: Ui, data: Memo<Arc<Value>>, density: LayoutDensity) -> 
                 .child(pull_refresh_scroll(
                     scroll().label("Git files list").child(list_body()),
                     files_scroll,
-                    move || st.files_refreshing.get(),
+                    move || {
+                        st.pull_refresh
+                            .is_refreshing(super::PullRefreshTarget::Files)
+                    },
                     move || git_ops::pull_refresh(ui, super::PullRefreshTarget::Files),
                 ))
                 .child(commit_bar)
@@ -2041,15 +2046,13 @@ impl FileDiffSignals {
         );
         let edit_ids = thread_ids.clone();
         let editing_remote = computed(move || {
-            st.editing_remote_comment
-                .get()
-                .filter(|id| edit_ids.contains(id))
+            st.remote_comment_action
+                .with(|a| a.editing_id().filter(|id| edit_ids.contains(id)))
         });
         let del_ids = thread_ids;
         let deleting_remote = computed(move || {
-            st.deleting_remote_comment
-                .get()
-                .filter(|id| del_ids.contains(id))
+            st.remote_comment_action
+                .with(|a| a.deleting_id().filter(|id| del_ids.contains(id)))
         });
         let gaps_key = key.clone();
         let expanded_gaps = computed(move || {
@@ -2784,22 +2787,21 @@ impl<'a> DiffBodyRenderer<'a> {
                                     popup_menu_at(
                                         vec![
                                             MenuItem::new("Edit comment").on_select(move || {
-                                                let b = body_val.clone();
-                                                batch(move || {
-                                                    st.remote_edit_error.set(String::new());
-                                                    st.remote_delete_error.set(String::new());
-                                                    st.deleting_remote_comment.set(None);
-                                                    st.remote_edit_draft.set(b);
-                                                    st.editing_remote_comment.set(Some(cid));
-                                                });
+                                                st.remote_comment_action.set(
+                                                    RemoteCommentAction::Editing {
+                                                        id: cid,
+                                                        draft: body_val.clone(),
+                                                        error: String::new(),
+                                                    },
+                                                );
                                             }),
                                             MenuItem::new("Delete comment…").on_select(move || {
-                                                batch(move || {
-                                                    st.remote_delete_error.set(String::new());
-                                                    st.remote_edit_error.set(String::new());
-                                                    st.editing_remote_comment.set(None);
-                                                    st.deleting_remote_comment.set(Some(cid));
-                                                });
+                                                st.remote_comment_action.set(
+                                                    RemoteCommentAction::Deleting {
+                                                        id: cid,
+                                                        error: String::new(),
+                                                    },
+                                                );
                                             }),
                                         ],
                                         point(
@@ -3332,14 +3334,19 @@ fn remote_pr_comment_editor(ui: Ui, comment_id: u64, pr_target: Option<Value>) -
     view()
         .gap_2()
         .child(multiline_comment_input(
-            st.remote_edit_draft,
+            st.remote_comment_action,
             "Edit GitHub PR inline comment",
             "Update your GitHub PR comment…",
             72.,
         ))
         .child(when(
-            move || !st.remote_edit_error.get().is_empty(),
-            move || notice(move || st.remote_edit_error.get(), Tone::Danger),
+            move || st.remote_comment_action.with(|a| !a.edit_error().is_empty()),
+            move || {
+                notice(
+                    move || st.remote_comment_action.with(|a| a.edit_error().to_owned()),
+                    Tone::Danger,
+                )
+            },
         ))
         .child(
             view()
@@ -3348,17 +3355,16 @@ fn remote_pr_comment_editor(ui: Ui, comment_id: u64, pr_target: Option<Value>) -
                 .justify_end()
                 .gap_2()
                 .child(compact_action("Cancel", Variant::Quiet, move |_| {
-                    batch(move || {
-                        st.editing_remote_comment.set(None);
-                        st.remote_edit_draft.set(String::new());
-                        st.remote_edit_error.set(String::new());
-                    });
+                    st.remote_comment_action.set(RemoteCommentAction::Idle);
                 }))
                 .child(
                     compact_action("Save", Variant::Primary, move |_| {
-                        let next_body = st.remote_edit_draft.get_untracked();
+                        let next_body = st
+                            .remote_comment_action
+                            .with_untracked(|a| a.edit_draft().to_owned());
                         if next_body.trim().is_empty() {
-                            st.remote_edit_error.set("Comment cannot be empty".into());
+                            st.remote_comment_action
+                                .update(|a| a.set_edit_error("Comment cannot be empty".into()));
                             return;
                         }
                         let Some(ref pr) = pr_target else {
@@ -3371,11 +3377,13 @@ fn remote_pr_comment_editor(ui: Ui, comment_id: u64, pr_target: Option<Value>) -
                             .map(str::to_owned)
                             .unwrap_or_else(|| format!("https://github.com/{repo}/pull/{number}"));
                         if repo.is_empty() || number == 0 {
-                            st.remote_edit_error
-                                .set("Missing GitHub pull request reference".into());
+                            st.remote_comment_action.update(|a| {
+                                a.set_edit_error("Missing GitHub pull request reference".into())
+                            });
                             return;
                         }
-                        st.remote_edit_error.set(String::new());
+                        st.remote_comment_action
+                            .update(|a| a.set_edit_error(String::new()));
                         if !crate::backend::is_connected() {
                             st.compare_data.update(|cd| {
                                 if let Some(arr) = cd["threads"].as_array_mut()
@@ -3386,8 +3394,7 @@ fn remote_pr_comment_editor(ui: Ui, comment_id: u64, pr_target: Option<Value>) -
                                     item["updated_at"] = json!("2026-04-19T12:00:00Z");
                                 }
                             });
-                            st.editing_remote_comment.set(None);
-                            st.remote_edit_draft.set(String::new());
+                            st.remote_comment_action.set(RemoteCommentAction::Idle);
                             ui.notify("Saved");
                             return;
                         }
@@ -3410,33 +3417,37 @@ fn remote_pr_comment_editor(ui: Ui, comment_id: u64, pr_target: Option<Value>) -
                             }),
                             move |res| match res {
                                 Ok(val) if val["state"] == "published" => {
-                                    st.editing_remote_comment.set(None);
-                                    st.remote_edit_draft.set(String::new());
-                                    st.remote_edit_error.set(String::new());
+                                    st.remote_comment_action.set(RemoteCommentAction::Idle);
                                     crate::review::refresh_active_diff(ui, true);
                                     ui.notify("Saved");
                                 }
                                 Ok(val) if val["state"] == "unknown" => {
-                                    st.remote_edit_error.set(
-                                        "Publication outcome is unknown; check GitHub before retrying."
-                                            .into(),
-                                    );
+                                    st.remote_comment_action.update(|a| {
+                                        a.set_edit_error(
+                                            "Publication outcome is unknown; check GitHub before retrying."
+                                                .into(),
+                                        )
+                                    });
                                 }
                                 Ok(val) => {
                                     let msg = val["message"]
                                         .as_str()
                                         .unwrap_or("Could not update GitHub PR comment");
-                                    st.remote_edit_error.set(msg.to_owned());
+                                    st.remote_comment_action
+                                        .update(|a| a.set_edit_error(msg.to_owned()));
                                 }
                                 Err(err) => {
-                                    st.remote_edit_error.set(err);
+                                    st.remote_comment_action
+                                        .update(|a| a.set_edit_error(err));
                                 }
                             },
                         );
                     })
                     .disabled(move || {
                         ui.is_method_pending("github.remote.comment.update")
-                            || st.remote_edit_draft.with(|s| s.trim().is_empty())
+                            || st
+                                .remote_comment_action
+                                .with(|a| a.edit_draft().trim().is_empty())
                     }),
                 ),
         )
@@ -3473,10 +3484,7 @@ fn remote_pr_comment_delete_confirm(
                         .gap_1p5()
                         .child(
                             compact_action("Cancel", Variant::Quiet, move |_| {
-                                batch(move || {
-                                    st.deleting_remote_comment.set(None);
-                                    st.remote_delete_error.set(String::new());
-                                });
+                                st.remote_comment_action.set(RemoteCommentAction::Idle);
                             })
                             .disabled(move || ui.is_method_pending("github.remote.comment.delete")),
                         )
@@ -3494,18 +3502,22 @@ fn remote_pr_comment_delete_confirm(
                                         format!("https://github.com/{repo}/pull/{number}")
                                     });
                                 if repo.is_empty() || number == 0 {
-                                    st.remote_delete_error
-                                        .set("Missing GitHub pull request reference".into());
+                                    st.remote_comment_action.update(|a| {
+                                        a.set_delete_error(
+                                            "Missing GitHub pull request reference".into(),
+                                        )
+                                    });
                                     return;
                                 }
-                                st.remote_delete_error.set(String::new());
+                                st.remote_comment_action
+                                    .update(|a| a.set_delete_error(String::new()));
                                 if !crate::backend::is_connected() {
                                     st.compare_data.update(|cd| {
                                         if let Some(arr) = cd["threads"].as_array_mut() {
                                             arr.retain(|x| x["id"].as_u64() != Some(comment_id));
                                         }
                                     });
-                                    st.deleting_remote_comment.set(None);
+                                    st.remote_comment_action.set(RemoteCommentAction::Idle);
                                     ui.notify("Comment deleted");
                                     return;
                                 }
@@ -3527,33 +3539,32 @@ fn remote_pr_comment_delete_confirm(
                                     }),
                                     move |res| match res {
                                         Ok(val) if val["state"] == "published" => {
-                                            st.deleting_remote_comment.set(None);
-                                            st.remote_delete_error.set(String::new());
+                                            st.remote_comment_action
+                                                .set(RemoteCommentAction::Idle);
                                             crate::review::refresh_active_diff(ui, true);
                                             ui.notify("Comment deleted");
                                         }
                                         Ok(val) if val["state"] == "unknown" => {
-                                            st.remote_delete_error.set(
-                                                val["message"]
-                                                    .as_str()
-                                                    .unwrap_or(
-                                                        "Deletion outcome is unknown; check GitHub before retrying.",
-                                                    )
-                                                    .to_owned(),
-                                            );
+                                            let msg = val["message"]
+                                                .as_str()
+                                                .unwrap_or(
+                                                    "Deletion outcome is unknown; check GitHub before retrying.",
+                                                )
+                                                .to_owned();
+                                            st.remote_comment_action
+                                                .update(|a| a.set_delete_error(msg));
                                         }
                                         Ok(val) => {
-                                            st.remote_delete_error.set(
-                                                val["message"]
-                                                    .as_str()
-                                                    .unwrap_or(
-                                                        "Could not delete GitHub PR comment",
-                                                    )
-                                                    .to_owned(),
-                                            );
+                                            let msg = val["message"]
+                                                .as_str()
+                                                .unwrap_or("Could not delete GitHub PR comment")
+                                                .to_owned();
+                                            st.remote_comment_action
+                                                .update(|a| a.set_delete_error(msg));
                                         }
                                         Err(err) => {
-                                            st.remote_delete_error.set(err);
+                                            st.remote_comment_action
+                                                .update(|a| a.set_delete_error(err));
                                         }
                                     },
                                 );
@@ -3563,8 +3574,19 @@ fn remote_pr_comment_delete_confirm(
                 ),
         )
         .child(when(
-            move || !st.remote_delete_error.get().is_empty(),
-            move || notice(move || st.remote_delete_error.get(), Tone::Danger),
+            move || {
+                st.remote_comment_action
+                    .with(|a| !a.delete_error().is_empty())
+            },
+            move || {
+                notice(
+                    move || {
+                        st.remote_comment_action
+                            .with(|a| a.delete_error().to_owned())
+                    },
+                    Tone::Danger,
+                )
+            },
         ))
         .into_element()
 }

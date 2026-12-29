@@ -561,11 +561,8 @@ fn reset_transient_review_inputs(st: State) {
     st.line_draft.set(String::new());
     st.submit_open.set(false);
     st.submit_new_card_title.set(String::new());
-    st.editing_remote_comment.set(None);
-    st.remote_edit_draft.set(String::new());
-    st.remote_edit_error.set(String::new());
-    st.deleting_remote_comment.set(None);
-    st.remote_delete_error.set(String::new());
+    st.remote_comment_action
+        .set(model::RemoteCommentAction::Idle);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -967,11 +964,8 @@ fn reset_git_selection(ui: Ui) {
     st.selected_file.set(String::new());
     st.active_line.set(None);
     st.line_draft.set(String::new());
-    st.editing_remote_comment.set(None);
-    st.remote_edit_draft.set(String::new());
-    st.remote_edit_error.set(String::new());
-    st.deleting_remote_comment.set(None);
-    st.remote_delete_error.set(String::new());
+    st.remote_comment_action
+        .set(model::RemoteCommentAction::Idle);
     st.error.set(String::new());
     st.refs_data.set(json!({}));
     st.compare_data.set(json!({}));
@@ -1353,29 +1347,12 @@ pub(crate) fn maybe_finish_pull_refresh(st: State) {
     if reads_busy_untracked(st) {
         return;
     }
-    for (refreshing, hold_ready) in [
-        (st.log_refreshing, st.log_refresh_hold_ready),
-        (st.files_refreshing, st.files_refresh_hold_ready),
-        (st.diff_refreshing, st.diff_refresh_hold_ready),
-    ] {
-        if refreshing.get_untracked() && hold_ready.get_untracked() {
-            refreshing.set(false);
-        }
-    }
+    st.pull_refresh.finish_ready();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn reset_pull_refresh(st: State) {
-    for target in [
-        PullRefreshTarget::Commits,
-        PullRefreshTarget::Files,
-        PullRefreshTarget::Diff,
-    ] {
-        let (refreshing, hold_ready, ticket) = st.pull_slot(target);
-        ticket.update(|n| *n += 1);
-        hold_ready.set(false);
-        refreshing.set(false);
-    }
+    st.pull_refresh.reset_all();
 }
 
 #[cfg(not(target_arch = "wasm32"))]
