@@ -465,6 +465,7 @@ mod tests {
             directory: "/example".into(),
             workflow: Workflow::default(),
             target_branch: None,
+            autopilot_card_cap: None,
             created_at: 1,
         });
         s

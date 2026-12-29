@@ -1488,6 +1488,7 @@ mod tests {
             directory: source.to_str().unwrap().into(),
             workflow,
             target_branch: None,
+            autopilot_card_cap: None,
             created_at: 0,
         };
         let mut card = Card {
@@ -1712,6 +1713,7 @@ mod sync_tests {
                 directory: source.to_string_lossy().into(),
                 workflow: Default::default(),
                 target_branch: Some("main".into()),
+                autopilot_card_cap: None,
                 created_at: 0,
             };
             let card:Card=serde_json::from_value(serde_json::json!({"id":"c","project_id":"p","number":42,"title":"Task","body":"","stage":"develop","revision":1,"created_at":0})).unwrap();
@@ -2374,6 +2376,7 @@ mod sync_tests {
             directory: source.to_string_lossy().into(),
             workflow: Default::default(),
             target_branch: Some("lsp-support".into()),
+            autopilot_card_cap: None,
             created_at: 0,
         };
 
@@ -2503,6 +2506,7 @@ mod sync_tests {
             directory: source.to_string_lossy().into(),
             workflow: Default::default(),
             target_branch: None,
+            autopilot_card_cap: None,
             created_at: 0,
         };
         let ops = Ops::local();
@@ -2684,6 +2688,7 @@ mod sync_tests {
             directory: source.to_string_lossy().into(),
             workflow: Default::default(),
             target_branch: Some("lsp-support".into()),
+            autopilot_card_cap: None,
             created_at: 0,
         };
         let ops = Ops::local();

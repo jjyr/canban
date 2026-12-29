@@ -892,6 +892,10 @@ impl AppServer {
             }
         }
 
+        if sender_kind == ChatSenderKind::User {
+            self.on_autopilot_thread_human_message(&thread_id);
+        }
+
         let spawn_ctx = if trigger_turn {
             self.self_weak
                 .get()

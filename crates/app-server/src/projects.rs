@@ -55,9 +55,20 @@ impl AppServer {
             .get("target_branch")
             .and_then(Value::as_str)
             .map(|s| s.trim().to_owned());
+        let has_autopilot_cap = p.get("autopilot_card_cap").is_some();
+        let next_autopilot_cap = match p.get("autopilot_card_cap") {
+            None => None,
+            Some(Value::Null) => Some(None),
+            Some(v) => Some(Some(u32::try_from(v.as_u64().context(
+                "autopilot_card_cap must be a nonnegative integer or null",
+            )?)?)),
+        };
         ensure!(
-            next_directory.is_some() || next_name.is_some() || next_target_branch.is_some(),
-            "At least one of directory, name, or target_branch is required"
+            next_directory.is_some()
+                || next_name.is_some()
+                || next_target_branch.is_some()
+                || has_autopilot_cap,
+            "At least one of directory, name, target_branch, or autopilot_card_cap is required"
         );
         if let Some(branch) = next_target_branch.as_deref().filter(|b| !b.is_empty()) {
             self.ops().validate_branch_name(branch)?;
@@ -114,6 +125,9 @@ impl AppServer {
             }
             if let Some(branch) = next_target_branch {
                 project.target_branch = (!branch.is_empty()).then_some(branch);
+            }
+            if let Some(cap) = next_autopilot_cap {
+                project.autopilot_card_cap = cap;
             }
             db.save(&project)?;
             if let Some((previous, directory)) = directory_changed {

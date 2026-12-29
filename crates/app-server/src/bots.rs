@@ -62,6 +62,61 @@ pub(crate) fn canonical_thread_id(raw: &str) -> &str {
     }
 }
 
+/// Ensures the dedicated project-scoped Autopilot thread (`thread:autopilot:<project_id>`)
+/// exists with `ThreadOwner::Resource(ResourceRef::new("autopilot", project_id, Some(project_id)))`,
+/// `scope_id = Some(project_id)`, and `bot_id = Some(bot_id)`.
+pub(crate) fn ensure_autopilot_thread(
+    db: Db<'_>,
+    project_id: &str,
+    bot_id: &str,
+    now_ms: u64,
+) -> Result<ChatThread> {
+    let tid = autopilot_thread_id(project_id);
+    if let Some(mut existing) = db.get_chat_thread(&tid)? {
+        let mut dirty = false;
+        if existing.bot_id.as_deref() != Some(bot_id) {
+            existing.bot_id = Some(bot_id.to_owned());
+            dirty = true;
+        }
+        if existing.scope_id.as_deref() != Some(project_id) {
+            existing.scope_id = Some(project_id.to_owned());
+            dirty = true;
+        }
+        if existing.archived {
+            existing.archived = false;
+            dirty = true;
+        }
+        if dirty {
+            db.save_chat_thread(&existing)?;
+        }
+        return Ok(existing);
+    }
+    let thread = ChatThread {
+        id: tid,
+        owner: ThreadOwner::Resource(ResourceRef::new(
+            "autopilot",
+            project_id,
+            Some(project_id.to_owned()),
+        )),
+        scope_id: Some(project_id.to_owned()),
+        bot_id: Some(bot_id.to_owned()),
+        title: "Autopilot".to_owned(),
+        acp_agent: None,
+        acp_model: None,
+        reasoning_effort: None,
+        orchestrator: None,
+        pinned: true,
+        last_message_at: 0,
+        last_sequence: 0,
+        archived: false,
+        external_channel: None,
+        selected_worktree_path: None,
+        created_at: now_ms,
+    };
+    db.save_chat_thread(&thread)?;
+    Ok(thread)
+}
+
 /// Resolves the default ACP agent identifier (`"agy"` | `"codex"` | `"pi"`) from config and
 /// detected local ACP runtimes via the injected `CommandRunner`.
 pub(crate) fn resolve_default_acp_agent(
@@ -569,6 +624,10 @@ impl AppServer {
             db.save_bot(&bot)?;
 
             became_disabled = orig_enabled && !bot.enabled;
+            if became_disabled {
+                let _ =
+                    crate::autopilot::pause_autopilots_for_unavailable_bot(db, &bot.id, now_ms)?;
+            }
             invalidate_sessions = bot.acp_agent != orig_acp_agent
                 || bot.role_instruction != orig_role_instruction
                 || bot.enabled_toolsets != orig_enabled_toolsets
@@ -653,6 +712,8 @@ impl AppServer {
                     db.save_channel_account(&acc)?;
                 }
             }
+            let _ =
+                crate::autopilot::pause_autopilots_for_unavailable_bot(db, &bot_id, self.now_ms())?;
             let deleted = db.delete_bot(&bot_id)?;
             Ok(json!({
                 "deleted": deleted,

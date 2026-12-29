@@ -1524,7 +1524,11 @@ impl AppServer {
             });
         let actor_kind = match &thread.owner {
             canban_bots::ThreadOwner::Bot { .. } => McpActorKind::Bot,
-            canban_bots::ThreadOwner::Resource(r) if r.kind == "conversation" => McpActorKind::Bot,
+            canban_bots::ThreadOwner::Resource(r)
+                if r.kind == "conversation" || r.kind == "autopilot" =>
+            {
+                McpActorKind::Bot
+            }
             canban_bots::ThreadOwner::Resource(r) if r.kind == "card" => McpActorKind::CardAgent,
             canban_bots::ThreadOwner::Resource(_) => McpActorKind::WorkflowAgent,
         };

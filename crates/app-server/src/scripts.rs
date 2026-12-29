@@ -74,6 +74,7 @@ pub(crate) fn global_workflow_project(home: &Path) -> Project {
         delivery_mode: DeliveryMode::default(),
         agent_overrides: BTreeMap::new(),
         tags: Vec::new(),
+        autopilot_card_cap: None,
         created_at: 0,
     }
 }

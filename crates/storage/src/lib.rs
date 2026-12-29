@@ -1,3 +1,4 @@
+pub mod autopilots;
 pub mod bots;
 pub mod channels;
 pub mod env;
@@ -814,6 +815,7 @@ impl Db<'_> {
             "schedule_states",
             "prompt_snippets",
             "queued_workflows",
+            "project_autopilots",
         ] {
             self.conn.execute(
                 &format!("DELETE FROM {table} WHERE project_id=?1"),
@@ -965,6 +967,7 @@ impl Db<'_> {
         snapshot.projects = self.list()?;
         snapshot.reports = self.list()?;
         snapshot.schedule_states = self.list()?;
+        snapshot.project_autopilots = self.list_project_autopilots()?;
         Ok(snapshot)
     }
 
@@ -1147,6 +1150,7 @@ impl Db<'_> {
             prompt_snippets: self.list_prompt_snippets(MAX_PROMPT_SNIPPETS)?,
             queued_workflows,
             manual_workflows,
+            project_autopilots: self.list_project_autopilots()?,
             ..Default::default()
         })
     }

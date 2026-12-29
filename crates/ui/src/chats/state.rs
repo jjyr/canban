@@ -4161,6 +4161,10 @@ pub fn open_resource_ref(ui: Ui, resource: &ResourceRef) {
             ui.project.set(resource.id.clone());
             ui.open_board();
         }
+        "autopilot" if !is_global_project(&resource.id) => {
+            ui.project.set(resource.id.clone());
+            open_thread(ui, canban_types::autopilot_thread_id(&resource.id));
+        }
         _ => {}
     }
 }

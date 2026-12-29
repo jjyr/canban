@@ -2083,6 +2083,7 @@ impl AppServer {
         self.reconcile_merge_batches()?;
         self.pump_configuration()?;
         self.pump_schedules()?;
+        let _ = self.pump_autopilots();
         self.pump_merge_batches()?;
         let reclaim_at = self.now_ms();
         self.presence.prune_expired(reclaim_at);

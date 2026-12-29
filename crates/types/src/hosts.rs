@@ -1585,6 +1585,32 @@ impl Snapshot {
                 self.manual_workflows.push(mw);
             }
         }
+
+        for mut ap in remote.project_autopilots {
+            remap_string(&mut ap.project_id, &project_map);
+            remap_string(&mut ap.bot_id, &bot_map);
+            if let Some(mapped_tid) = chat_thread_map.get(&ap.thread_id) {
+                ap.thread_id = mapped_tid.clone();
+            } else {
+                ap.thread_id = autopilot_thread_id(&ap.project_id);
+            }
+            for cid in &mut ap.active_card_ids {
+                remap_string(cid, &card_map);
+            }
+            self.client
+                .entity_hosts
+                .entry(ap.thread_id.clone())
+                .or_insert_with(|| host_id.clone());
+            if let Some(existing) = self
+                .project_autopilots
+                .iter_mut()
+                .find(|existing| existing.project_id == ap.project_id)
+            {
+                *existing = ap;
+            } else {
+                self.project_autopilots.push(ap);
+            }
+        }
     }
 
     pub fn host_of<'a>(&'a self, entity_id: &str) -> &'a str {

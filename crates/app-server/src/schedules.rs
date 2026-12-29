@@ -845,6 +845,13 @@ impl AppServer {
         {
             consider(at);
         }
+        for ap in &snapshot.project_autopilots {
+            if ap.status == AutopilotStatus::Running
+                && let Some(at) = ap.pending_wakeup_at
+            {
+                consider(at);
+            }
+        }
         for run in &snapshot.scheduled_runs {
             if run.creates_card {
                 continue;

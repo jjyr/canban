@@ -149,6 +149,7 @@ mod tests {
                 ..Default::default()
             },
             target_branch: Some("main".into()),
+            autopilot_card_cap: None,
             created_at: 0,
         };
         let mut card:Card=serde_json::from_value(serde_json::json!({"id":"card","project_id":"project","number":1,"title":"Greeting","body":"","stage":"review","revision":1,"attention":null,"archived_at":null,"archive":null,"archive_error":null,"worktree":null,"created_at":0})).unwrap();

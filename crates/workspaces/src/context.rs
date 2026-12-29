@@ -684,6 +684,7 @@ mod tests {
             directory: source.to_str().unwrap().into(),
             workflow: Workflow::default(),
             target_branch: None,
+            autopilot_card_cap: None,
             created_at: 0,
         };
         let worktree = dir.path().join("separate checkout");
@@ -769,6 +770,7 @@ mod cache_tests {
             directory: cwd.into(),
             workflow: Default::default(),
             target_branch: None,
+            autopilot_card_cap: None,
             created_at: 0,
         });
         assert_eq!(
@@ -862,6 +864,7 @@ mod cache_tests {
                 directory: source.to_str().unwrap().into(),
                 workflow: Default::default(),
                 target_branch: None,
+                autopilot_card_cap: None,
                 created_at: 0,
             }],
             worktrees: vec![canban_types::ManagedWorktree {

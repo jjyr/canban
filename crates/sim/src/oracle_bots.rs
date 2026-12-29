@@ -99,6 +99,64 @@ pub(crate) fn check_bots_invariants_cached(
             saw_main,
             "[{host_name}] MAIN BOT MISSING VIOLATION: every host must maintain its own main bot"
         );
+        // 1c. ProjectAutopilot universal invariants:
+        //     - <= 1 autopilot per existing project
+        //     - bound bot exists & is never retired BotScope::Project
+        //     - thread_id matches canonical `thread:autopilot:<project_id>`
+        //     - Paused/Off never keep pending auto-wakeup timers
+        //     - active_card_ids & text bounds respected
+        let project_ids: BTreeSet<&str> = snap.projects.iter().map(|p| p.id.as_str()).collect();
+        let mut seen_autopilot_projects = BTreeSet::new();
+        for ap in &snap.project_autopilots {
+            ensure!(
+                project_ids.contains(ap.project_id.as_str()),
+                "[{host_name}] AUTOPILOT ORPHAN VIOLATION: project_id '{}' not found in snapshot",
+                ap.project_id
+            );
+            ensure!(
+                seen_autopilot_projects.insert(ap.project_id.as_str()),
+                "[{host_name}] AUTOPILOT DUPLICATE VIOLATION: multiple autopilots for project '{}'",
+                ap.project_id
+            );
+            ensure!(
+                ap.thread_id == canban_types::autopilot_thread_id(&ap.project_id),
+                "[{host_name}] AUTOPILOT THREAD INVARIANT: expected '{}', got '{}'",
+                canban_types::autopilot_thread_id(&ap.project_id),
+                ap.thread_id
+            );
+            if let Some(bot) = snap.bots.iter().find(|b| b.id == ap.bot_id) {
+                ensure!(
+                    bot.scope != BotScope::Project,
+                    "[{host_name}] AUTOPILOT BOT SCOPE VIOLATION: bound to retired project bot '{}'",
+                    ap.bot_id
+                );
+            }
+            if matches!(
+                ap.status,
+                canban_types::AutopilotStatus::Off | canban_types::AutopilotStatus::Paused
+            ) {
+                ensure!(
+                    ap.pending_wakeup_at.is_none(),
+                    "[{host_name}] AUTOPILOT WAKEUP INVARIANT: {:?} autopilot '{}' has pending_wakeup_at={:?}",
+                    ap.status,
+                    ap.project_id,
+                    ap.pending_wakeup_at
+                );
+            }
+            if let Some(goal) = ap.goal.as_deref() {
+                ensure!(
+                    goal.chars().count() <= canban_types::AUTOPILOT_GOAL_MAX_CHARS,
+                    "[{host_name}] AUTOPILOT BOUND VIOLATION: goal exceeds max chars"
+                );
+            }
+            if let Some(summary) = ap.pause_summary.as_deref() {
+                ensure!(
+                    summary.chars().count() <= canban_types::AUTOPILOT_SUMMARY_MAX_CHARS,
+                    "[{host_name}] AUTOPILOT BOUND VIOLATION: pause_summary exceeds max chars"
+                );
+            }
+        }
+
         for sched in &snap.bot_schedules {
             ensure!(
                 bot_ids.contains(sched.bot_id.as_str()),

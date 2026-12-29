@@ -1559,6 +1559,9 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::MermaidRender => {
             canban_sim::scenarios::mermaid_render::MERMAID_RENDER_REQUIRED_COVERAGE
         }
+        Scenario::BotAutopilotLifecycle => {
+            canban_sim::scenarios::bot_autopilot_lifecycle::BOT_AUTOPILOT_LIFECYCLE_REQUIRED_COVERAGE
+        }
         _ => &[],
     }
 }

@@ -442,6 +442,7 @@ mod tests {
             directory: "/tmp".into(),
             workflow: Default::default(),
             target_branch: None,
+            autopilot_card_cap: None,
             created_at: 0,
         };
         let selected = select_in_project(&resolved, Some(&proj), Some("custom-dev")).unwrap();

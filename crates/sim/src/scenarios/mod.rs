@@ -4,6 +4,7 @@ pub mod acp_state_machine_and_steer;
 pub mod acp_subagent_protocols;
 pub mod agy_swarm;
 pub mod ask_reviewer;
+pub mod bot_autopilot_lifecycle;
 pub mod bot_kanban_decoupling;
 pub mod bot_redesign_lifecycle;
 pub mod card_automation;
@@ -137,6 +138,7 @@ pub enum Scenario {
     ExhaustiveFsm,
     UpgradeMigration,
     MermaidRender,
+    BotAutopilotLifecycle,
     Chaos,
 }
 
@@ -196,6 +198,7 @@ impl Scenario {
         Scenario::PromptSnippets,
         Scenario::WorkflowQueueTrigger,
         Scenario::MermaidRender,
+        Scenario::BotAutopilotLifecycle,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -254,6 +257,7 @@ impl Scenario {
             Scenario::PromptSnippets => "prompt_snippets",
             Scenario::WorkflowQueueTrigger => "workflow_queue_trigger",
             Scenario::MermaidRender => "mermaid_render",
+            Scenario::BotAutopilotLifecycle => "bot_autopilot_lifecycle",
             Scenario::Chaos => "chaos",
         }
     }
@@ -348,6 +352,7 @@ impl Scenario {
             "prompt_snippets" | "snippets" => Ok(Scenario::PromptSnippets),
             "workflow_queue_trigger" | "workflow_queue" => Ok(Scenario::WorkflowQueueTrigger),
             "mermaid_render" | "mermaid" => Ok(Scenario::MermaidRender),
+            "bot_autopilot_lifecycle" | "autopilot" => Ok(Scenario::BotAutopilotLifecycle),
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => {
                 let mut expected: Vec<&str> = Self::ALL_NAMED.iter().map(Scenario::name).collect();
@@ -417,6 +422,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::PromptSnippets => prompt_snippets::run(seed),
         Scenario::WorkflowQueueTrigger => workflow_queue_trigger::run(seed),
         Scenario::MermaidRender => mermaid_render::run(seed),
+        Scenario::BotAutopilotLifecycle => bot_autopilot_lifecycle::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }

@@ -661,6 +661,7 @@ mod tests {
                 agent_overrides: Default::default(),
                 tags: Default::default(),
                 target_branch: Some("main".into()),
+                autopilot_card_cap: None,
                 created_at: 1,
             };
             Self {

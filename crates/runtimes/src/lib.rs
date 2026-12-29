@@ -1324,6 +1324,7 @@ mod tests {
             directory: "/tmp".into(),
             workflow: Default::default(),
             target_branch: None,
+            autopilot_card_cap: None,
             created_at: 0,
         };
         let dev = c.runtimes.iter().find(|p| p.id == "custom-dev").unwrap();
@@ -1815,6 +1816,7 @@ mod tests {
             directory: "/tmp".into(),
             workflow: Default::default(),
             target_branch: None,
+            autopilot_card_cap: None,
             created_at: 0,
         };
         let dev_proj = apply_project_override(&cfg, Some(&proj), dev);
@@ -1977,6 +1979,7 @@ mod tests {
             directory: "/tmp".into(),
             workflow: Default::default(),
             target_branch: None,
+            autopilot_card_cap: None,
             created_at: 0,
         };
         let dev_on_agy = apply_project_override(&cfg_with_agy, Some(&proj), dev);

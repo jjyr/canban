@@ -3765,6 +3765,7 @@ mod cardless_runtime_tests {
             tags: Vec::new(),
             workflow: Workflow::default(),
             target_branch: None,
+            autopilot_card_cap: None,
             created_at: now(),
         };
         store.write(|db| db.save(&project)).unwrap();

@@ -390,6 +390,7 @@ fn entity_id_candidates<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
             "id",
         ],
         m if m.starts_with("snippet.") => &["snippet_id", "id", "project_id"],
+        m if m.starts_with("autopilot.") => &["project_id"],
         _ => &[
             "card_id",
             "project_id",

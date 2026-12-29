@@ -1621,6 +1621,7 @@ mod tests {
             directory: "/tmp/fiber".into(),
             workflow,
             target_branch: target_branch.map(str::to_owned),
+            autopilot_card_cap: None,
             created_at: 1,
         }
     }

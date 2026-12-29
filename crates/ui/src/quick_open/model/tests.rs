@@ -15,6 +15,7 @@ fn fixture() -> Snapshot {
             directory: format!("/example/{id}"),
             workflow: Workflow::default(),
             target_branch: None,
+            autopilot_card_cap: None,
             created_at: 1,
         });
     }
@@ -676,6 +677,7 @@ fn quick_open_shows_host_names_on_duplicate_and_unique_multi_host_entries() {
             directory: format!("/local/{id}"),
             workflow: Workflow::default(),
             target_branch: None,
+            autopilot_card_cap: None,
             created_at: 1,
         });
     }
@@ -738,6 +740,7 @@ fn quick_open_shows_host_names_on_duplicate_and_unique_multi_host_entries() {
         directory: "/home/devpc/fiber".into(),
         workflow: Workflow::default(),
         target_branch: None,
+        autopilot_card_cap: None,
         created_at: 2,
     });
     remote.terminals.push(TerminalEntry {

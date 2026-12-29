@@ -1566,6 +1566,7 @@ mod tests {
             directory: repo.to_string_lossy().into_owned(),
             workflow: Default::default(),
             target_branch: Some("main".into()),
+            autopilot_card_cap: None,
             created_at: 0,
         };
         (tmp, project)
@@ -1784,6 +1785,7 @@ mod tests {
             directory: source.to_string_lossy().into_owned(),
             workflow,
             target_branch: Some("main".into()),
+            autopilot_card_cap: None,
             created_at: 0,
         };
         let mut card_same = canban_types::Card {
@@ -2259,6 +2261,7 @@ mod tests {
             directory: repo.to_string_lossy().into_owned(),
             workflow: Default::default(),
             target_branch: Some("lsp-support".into()),
+            autopilot_card_cap: None,
             created_at: 0,
         };
 

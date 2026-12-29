@@ -336,6 +336,7 @@ impl FixtureData {
                 ],
             },
             target_branch: Some("main".into()),
+            autopilot_card_cap: None,
             created_at: FIXED_NOW_MS - 21 * DAY_MS,
         };
 

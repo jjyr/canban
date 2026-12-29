@@ -361,6 +361,24 @@ pub fn default_idle_minutes() -> u64 {
 pub fn default_max_agents() -> usize {
     64
 }
+pub fn default_autopilot_card_cap() -> u32 {
+    5
+}
+
+/// Resolves the effective per-run Autopilot card cap (`None` = Unlimited, `Some(n)` with `n >= 1`).
+///
+/// Convention:
+/// - `global`: `0` = Unlimited, `n >= 1` = cap `n`.
+/// - `project_override`: `None` = inherit global, `Some(0)` = Unlimited, `Some(n)` = cap `n`.
+/// - `run_override`: `None` = inherit project/global, `Some(0)` = Unlimited, `Some(n)` = cap `n`.
+pub fn effective_autopilot_card_cap(
+    global: u32,
+    project_override: Option<u32>,
+    run_override: Option<u32>,
+) -> Option<u32> {
+    let raw = run_override.or(project_override).unwrap_or(global);
+    if raw == 0 { None } else { Some(raw) }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SchedulerSettings {
@@ -369,12 +387,16 @@ pub struct SchedulerSettings {
     pub idle_minutes: u64,
     #[serde(default = "default_max_agents")]
     pub max_agents: usize,
+    /// Default per-run Autopilot shipped-card limit (`0` = Unlimited).
+    #[serde(default = "default_autopilot_card_cap")]
+    pub autopilot_card_cap: u32,
 }
 impl Default for SchedulerSettings {
     fn default() -> Self {
         Self {
             max_agents: default_max_agents(),
             idle_minutes: default_idle_minutes(),
+            autopilot_card_cap: default_autopilot_card_cap(),
         }
     }
 }
@@ -603,7 +625,129 @@ pub struct Project {
     pub workflow: Workflow,
     #[serde(default)]
     pub target_branch: Option<String>,
+    /// Per-project override for Autopilot card cap (`None` = inherit global, `Some(0)` = Unlimited).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autopilot_card_cap: Option<u32>,
     pub created_at: u64,
+}
+
+pub const AUTOPILOT_THREAD_PREFIX: &str = "thread:autopilot:";
+pub const AUTOPILOT_GOAL_MAX_CHARS: usize = 280;
+pub const AUTOPILOT_SUMMARY_MAX_CHARS: usize = 160;
+pub const AUTOPILOT_DEFAULT_MAX_WAKEUPS: u32 = 25;
+pub const AUTOPILOT_PENDING_SUMMARY_LIMIT: usize = 20;
+
+pub fn autopilot_thread_id(project_id: &str) -> String {
+    format!("{AUTOPILOT_THREAD_PREFIX}{project_id}")
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AutopilotStatus {
+    #[default]
+    Off,
+    Running,
+    Draining,
+    Paused,
+}
+
+impl AutopilotStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Running => "running",
+            Self::Draining => "draining",
+            Self::Paused => "paused",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Running | Self::Draining)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AutopilotPauseReason {
+    UserPaused,
+    GoalComplete,
+    QueueEmpty,
+    CardCapReached,
+    MaxWakeupsReached,
+    ConsecutiveFailures,
+    IdleNoProgress,
+    WaitingForHuman,
+    AgentRequested,
+    BotUnavailable,
+    TurnError,
+}
+
+impl AutopilotPauseReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::UserPaused => "Paused",
+            Self::GoalComplete => "Goal complete",
+            Self::QueueEmpty => "Queue empty",
+            Self::CardCapReached => "Task limit reached",
+            Self::MaxWakeupsReached => "Cycle limit reached",
+            Self::ConsecutiveFailures => "Repeated failures",
+            Self::IdleNoProgress => "No progress",
+            Self::WaitingForHuman => "Needs your input",
+            Self::AgentRequested => "Paused by agent",
+            Self::BotUnavailable => "Bot unavailable",
+            Self::TurnError => "Run error",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProjectAutopilot {
+    pub project_id: String,
+    pub bot_id: String,
+    pub thread_id: String,
+    #[serde(default)]
+    pub status: AutopilotStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// Resolved effective cap for the current run (`None` = Unlimited, `Some(n)` with `n >= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_cap: Option<u32>,
+    #[serde(default = "default_autopilot_max_wakeups")]
+    pub max_wakeups: u32,
+    #[serde(default)]
+    pub shipped_count: u32,
+    #[serde(default)]
+    pub wakeup_count: u32,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub consecutive_idle_turns: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_card_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<AutopilotPauseReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_summary: Option<String>,
+    #[serde(default)]
+    pub pause_acknowledged: bool,
+    #[serde(default)]
+    pub event_cursor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_wakeup_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_first_event_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_event_summary: Vec<String>,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+fn default_autopilot_max_wakeups() -> u32 {
+    AUTOPILOT_DEFAULT_MAX_WAKEUPS
 }
 pub const MAX_TAG_CHARS: usize = 48;
 /// Normalize a `#tag` or `tag` token when it is a valid indexing tag name.
@@ -1842,6 +1986,9 @@ pub struct Snapshot {
     /// Compact bounded summary of enabled `event == "manual"` workflow entries (kept on Mobile).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub manual_workflows: Vec<ManualWorkflowOption>,
+    /// Bounded per-project Bot Autopilot state (<= 1 per project; kept on Mobile).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub project_autopilots: Vec<ProjectAutopilot>,
     /// Deterministic SHA-256 hex digest of this snapshot view for `if_none_match` short-circuiting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_hash: Option<String>,

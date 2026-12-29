@@ -3158,6 +3158,7 @@ fn verify_upstream_default_base_ref_and_numstat(world: &mut SimWorld) -> Result<
         directory: dir.to_string_lossy().into_owned(),
         workflow: Default::default(),
         target_branch: Some(stale_target.to_owned()),
+        autopilot_card_cap: None,
         created_at: 0,
     };
     let ops = canban_workspaces::Ops::local_with_runner(Arc::clone(&runner));

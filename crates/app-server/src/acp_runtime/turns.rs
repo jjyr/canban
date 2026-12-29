@@ -49,6 +49,7 @@ pub(crate) struct InheritedTurnHooks {
     pub delegation: Option<DelegationWriteback>,
     pub workflow: Option<WorkflowTurnHook>,
     pub merge_batch: Option<MergeBatchTurnHook>,
+    pub autopilot: Option<AutopilotTurnHook>,
     pub delegation_chain: Vec<String>,
 }
 
@@ -57,6 +58,7 @@ impl InheritedTurnHooks {
         self.delegation.is_none()
             && self.workflow.is_none()
             && self.merge_batch.is_none()
+            && self.autopilot.is_none()
             && self.delegation_chain.is_empty()
     }
 }
@@ -95,6 +97,14 @@ pub(crate) struct WorkflowTurnHook {
 #[derive(Clone, Debug)]
 pub(crate) struct MergeBatchTurnHook {
     pub batch_id: String,
+}
+
+/// Callback metadata for updating a `ProjectAutopilot` state machine and enforcing
+/// post-turn circuit breakers when an Autopilot Bot turn completes or fails.
+#[derive(Clone, Debug)]
+pub(crate) struct AutopilotTurnHook {
+    pub project_id: String,
+    pub active_cards_before: Vec<String>,
 }
 
 /// Cancellation signal shared between an active ACP turn and its persistent pump.
@@ -271,6 +281,7 @@ pub(crate) struct AcpTurnRegistry {
     delegation_writebacks: Mutex<BTreeMap<String, DelegationWriteback>>,
     workflow_hooks: Mutex<BTreeMap<String, WorkflowTurnHook>>,
     merge_batch_hooks: Mutex<BTreeMap<String, MergeBatchTurnHook>>,
+    autopilot_hooks: Mutex<BTreeMap<String, AutopilotTurnHook>>,
     folded_swarm_tool_calls: Mutex<BTreeMap<String, BTreeMap<String, String>>>,
 }
 
@@ -289,8 +300,13 @@ impl AcpTurnRegistry {
             delegation_writebacks: Mutex::new(BTreeMap::new()),
             workflow_hooks: Mutex::new(BTreeMap::new()),
             merge_batch_hooks: Mutex::new(BTreeMap::new()),
+            autopilot_hooks: Mutex::new(BTreeMap::new()),
             folded_swarm_tool_calls: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    pub(super) fn active_thread_ids(&self) -> std::collections::BTreeSet<String> {
+        self.active_turns.lock().unwrap().keys().cloned().collect()
     }
 
     pub(super) fn thread_lock(&self, thread_id: &str) -> Arc<Mutex<()>> {
@@ -610,6 +626,24 @@ impl AcpTurnRegistry {
             .remove(assistant_msg_id)
     }
 
+    pub(super) fn register_autopilot_hook(
+        &self,
+        assistant_msg_id: String,
+        hook: AutopilotTurnHook,
+    ) {
+        self.autopilot_hooks
+            .lock()
+            .unwrap()
+            .insert(assistant_msg_id, hook);
+    }
+
+    pub(super) fn take_autopilot_hook(&self, assistant_msg_id: &str) -> Option<AutopilotTurnHook> {
+        self.autopilot_hooks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(assistant_msg_id)
+    }
+
     pub(crate) fn record_folded_swarm_tool_call(
         &self,
         key: &str,
@@ -677,6 +711,9 @@ impl AcpTurnRegistry {
         if let Some(hook) = self.take_merge_batch_hook(old_msg_id) {
             self.register_merge_batch_hook(new_msg_id.to_owned(), hook);
         }
+        if let Some(hook) = self.take_autopilot_hook(old_msg_id) {
+            self.register_autopilot_hook(new_msg_id.to_owned(), hook);
+        }
         if let Ok(mut folded) = self.folded_swarm_tool_calls.lock()
             && let Some(entries) = folded.remove(old_msg_id)
         {
@@ -691,6 +728,7 @@ impl AcpTurnRegistry {
         self.delegation_writebacks.lock().unwrap().clear();
         self.workflow_hooks.lock().unwrap().clear();
         self.merge_batch_hooks.lock().unwrap().clear();
+        self.autopilot_hooks.lock().unwrap().clear();
         self.active_turns.lock().unwrap().clear();
         self.folded_swarm_tool_calls.lock().unwrap().clear();
     }
@@ -946,6 +984,17 @@ impl Drop for ActiveTurnGuard {
                 true,
             );
         }
+        if let Some(ap_hook) = self.server.acp_runtime.take_autopilot_hook(&active_msg_id)
+            && !abrupt_crash
+            && !graceful_stop
+            && can_lock_store
+        {
+            self.server.apply_autopilot_turn_outcome(
+                &ap_hook,
+                ChatMessageStatus::Failed,
+                Some("Autopilot turn terminated unexpectedly".to_owned()),
+            );
+        }
         // Release `active_turns[thread_id]` last so no newer turn can race in mid-cleanup.
         self.server
             .acp_runtime
@@ -978,6 +1027,49 @@ impl AppServer {
     /// the initial `streaming` row so callers can correlate deltas.
     pub fn spawn_session_turn(self: &Arc<Self>, req: SessionTurnRequest) -> Result<Option<String>> {
         self.spawn_session_turn_with_outbound_target(req, None)
+    }
+
+    pub(crate) fn spawn_session_turn_with_hooks(
+        self: &Arc<Self>,
+        req: SessionTurnRequest,
+        inherited_hooks: InheritedTurnHooks,
+    ) -> Result<Option<String>> {
+        let handle = self.workers.runtime_handle.lock().unwrap().clone();
+        let Some(handle) = handle else {
+            return Ok(None);
+        };
+        let canonical_tid = bots::canonical_thread_id(&req.thread_id).to_owned();
+        let thread_lock = self.acp_runtime.thread_lock(&canonical_tid);
+        let _thread_guard = thread_lock.lock().unwrap();
+        let cancel = self.acp_runtime.try_acquire_active_turn(
+            &canonical_tid,
+            TurnSlotScope {
+                bot_id: req
+                    .bot_id
+                    .as_deref()
+                    .map(|b| bots::canonical_bot_id(b).to_owned()),
+                delegation_chain: inherited_hooks.delegation_chain.clone(),
+                workflow_run_id: req.workflow_run_id.clone(),
+                workflow_step_key: req.workflow_step_key.clone(),
+                card_id: req.card_id.clone(),
+            },
+        )?;
+        let mut slot_guard = SlotReleaseGuard {
+            server: self,
+            thread_id: canonical_tid,
+            armed: true,
+        };
+        let prepared = self.prepare_acp_turn(&req)?;
+        slot_guard.armed = false;
+        let assistant_msg_id = self.spawn_prepared_acp_turn_with_hooks(
+            handle,
+            req,
+            prepared,
+            cancel,
+            inherited_hooks,
+            None,
+        );
+        Ok(Some(assistant_msg_id))
     }
 
     pub(crate) fn spawn_session_turn_with_outbound_target(
@@ -1075,6 +1167,10 @@ impl AppServer {
                 assistant_msg_id.clone(),
                 MergeBatchTurnHook { batch_id },
             );
+        }
+        if let Some(ap_hook) = inherited_hooks.autopilot {
+            self.acp_runtime
+                .register_autopilot_hook(assistant_msg_id.clone(), ap_hook);
         }
         if let Some(target) = outbound_target {
             self.persist_pending_channel_reply_target(&assistant_msg_id, &target);
@@ -2329,6 +2425,17 @@ impl AppServer {
                     );
                 }
             }
+            if let Some(ap_hook) = self.acp_runtime.take_autopilot_hook(&msg.id) {
+                if for_steer {
+                    inherited.autopilot = Some(ap_hook);
+                } else {
+                    self.apply_autopilot_turn_outcome(
+                        &ap_hook,
+                        ChatMessageStatus::Interrupted,
+                        Some("Autopilot turn cancelled".to_owned()),
+                    );
+                }
+            }
         }
         // Also check `removed_active.assistant_msg_id` and `live_active_msg_id` in case the
         // previous turn's message was already finalized or not in `interrupted_msgs` while hooks
@@ -2350,6 +2457,9 @@ impl AppServer {
                 }
                 if inherited.merge_batch.is_none() {
                     inherited.merge_batch = self.acp_runtime.take_merge_batch_hook(candidate_mid);
+                }
+                if inherited.autopilot.is_none() {
+                    inherited.autopilot = self.acp_runtime.take_autopilot_hook(candidate_mid);
                 }
             }
         }
@@ -2632,9 +2742,12 @@ impl AppServer {
             self.apply_merge_batch_turn_outcome(
                 &mb_hook,
                 msg_status,
-                last_error_for_hook,
+                last_error_for_hook.clone(),
                 unexpected_exit,
             );
+        }
+        if let Some(ap_hook) = self.acp_runtime.take_autopilot_hook(msg_id) {
+            self.apply_autopilot_turn_outcome(&ap_hook, msg_status, last_error_for_hook);
         }
         self.wake_runtime();
     }

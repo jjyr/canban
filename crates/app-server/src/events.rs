@@ -23,7 +23,7 @@ pub(super) fn highwater(db: Db<'_>) -> Result<u64> {
         .unwrap_or(0);
     Ok(max_offset.max(seq))
 }
-fn page(db: Db<'_>, after: u64, limit: usize) -> Result<Vec<JournalEvent>> {
+pub(crate) fn page(db: Db<'_>, after: u64, limit: usize) -> Result<Vec<JournalEvent>> {
     let mut q=db.conn.prepare("SELECT j.offset,e.data FROM event_journal j JOIN events e ON e.id=j.event_id WHERE j.offset>?1 ORDER BY j.offset LIMIT ?2")?;
     let rows = q.query_map(params![after, limit as u64], |r| {
         Ok((r.get::<_, u64>(0)?, r.get::<_, String>(1)?))
@@ -256,7 +256,20 @@ pub(super) fn pump_at_with_prune_state(
                 .compare_exchange(last_prune, current_ts, Ordering::Relaxed, Ordering::Relaxed)
                 .is_ok()
         {
-            let safe_offset = min_enabled_cursor.unwrap_or(top);
+            let min_autopilot_cursor = db
+                .list_project_autopilots()
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter(|ap| ap.status.is_active())
+                .map(|ap| ap.event_cursor)
+                .min();
+            let safe_offset = match (min_enabled_cursor, min_autopilot_cursor) {
+                (Some(a), Some(b)) => a.min(b),
+                (Some(a), None) => a,
+                (None, Some(b)) => b,
+                (None, None) => top,
+            };
             let _ = db.prune_cardless_events(
                 CARDLESS_RETENTION_MS,
                 CARDLESS_KEEP_RECENT,

@@ -639,6 +639,7 @@ pub(super) fn project(id: &str, name: &str) -> Project {
         directory: format!("/sim/{id}"),
         target_branch: Some("main".into()),
         workflow: Default::default(),
+        autopilot_card_cap: None,
         created_at: 1,
         github: None,
         detected_github: None,

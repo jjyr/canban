@@ -249,6 +249,58 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
         },
         // --- workflow ---
         McpToolSpec {
+            name: "canban_autopilot_status".into(),
+            toolset: "workflow".into(),
+            domain: McpCapabilityDomain::Read,
+            description: "Inspect Bot Autopilot status for a project or across all projects.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" }
+                }
+            }),
+            high_risk_write: false,
+            annotations: None,
+        },
+        McpToolSpec {
+            name: "canban_autopilot_checkpoint".into(),
+            toolset: "workflow".into(),
+            domain: McpCapabilityDomain::Dispatch,
+            description: "Report an Autopilot cycle checkpoint ('wait' while tasks are running, or 'pause' when complete/blocked).".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["wait", "pause"] },
+                    "reason": { "type": "string", "enum": ["goal_complete", "waiting_for_human", "queue_empty", "agent_requested"] },
+                    "summary": { "type": "string" }
+                },
+                "required": ["project_id", "action"]
+            }),
+            high_risk_write: false,
+            annotations: None,
+        },
+        McpToolSpec {
+            name: "canban_autopilot_control".into(),
+            toolset: "workflow".into(),
+            domain: McpCapabilityDomain::Dispatch,
+            description: "Start, pause, drain, resume, or stop Bot Autopilot for a project.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["start", "pause", "drain", "resume", "stop"] },
+                    "goal": { "type": "string" },
+                    "bot_id": { "type": "string" },
+                    "card_cap": { "type": "integer", "minimum": 0 },
+                    "summary": { "type": "string" }
+                },
+                "required": ["project_id", "action"]
+            }),
+            high_risk_write: true,
+            annotations: None,
+        },
+        McpToolSpec {
             name: "canban_trigger_workflow".into(),
             toolset: "workflow".into(),
             domain: McpCapabilityDomain::Dispatch,
@@ -1466,6 +1518,47 @@ impl AppMcpExecutor<'_> {
             }
             "canban_retry_schedule" => {
                 let res = self.server.call("schedule.run", arguments)?;
+                Ok(McpToolCallResult::json(res))
+            }
+            "canban_autopilot_status" => {
+                let res = self.server.call("autopilot.status", arguments)?;
+                Ok(McpToolCallResult::json(res))
+            }
+            "canban_autopilot_checkpoint" => {
+                let res = self.server.autopilot_checkpoint_rpc(arguments)?;
+                Ok(McpToolCallResult::json(res))
+            }
+            "canban_autopilot_control" => {
+                let action = arguments
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .context("action is required")?;
+                let rpc_method = match action {
+                    "start" => "autopilot.start",
+                    "pause" => "autopilot.pause",
+                    "drain" => "autopilot.drain",
+                    "resume" => "autopilot.resume",
+                    "stop" => "autopilot.stop",
+                    other => bail!("Unsupported autopilot action '{other}'"),
+                };
+                let res = self.server.call(rpc_method, arguments)?;
+                if let Some(ap_val) = res.get("autopilot")
+                    && let Ok(ap) = serde_json::from_value::<ProjectAutopilot>(ap_val.clone())
+                {
+                    let project_name = self
+                        .server
+                        .store
+                        .lock()
+                        .unwrap()
+                        .db()
+                        .get::<Project>(&ap.project_id)
+                        .map(|p| p.name)
+                        .unwrap_or_else(|_| ap.project_id.clone());
+                    let embed = crate::autopilot::build_autopilot_rich_embed(&project_name, &ap);
+                    let _ = self
+                        .server
+                        .attach_rich_embed_to_caller_message(claims, embed);
+                }
                 Ok(McpToolCallResult::json(res))
             }
             "canban_bot_schedule_list" => {

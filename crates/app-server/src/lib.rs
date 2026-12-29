@@ -25,6 +25,7 @@ pub use canban_storage::{StorageFaultInjector, StorageFaultKind};
 pub use canban_transport::auth;
 pub use delivery_gates::GateGuard;
 pub use env::ResolvedEnv;
+mod autopilot;
 pub mod instance;
 mod updates;
 mod web;

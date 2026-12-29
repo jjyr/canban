@@ -1012,6 +1012,7 @@ mod tests {
                 directory: source.to_str().unwrap().into(),
                 workflow,
                 target_branch: Some("main".into()),
+                autopilot_card_cap: None,
                 created_at: 0,
             };
             let mut card: Card = serde_json::from_value(serde_json::json!({"id":"c","project_id":"p","number":1,"title":"Task","body":"","stage":"review","revision":1,"created_at":0})).unwrap();

@@ -43,8 +43,8 @@ pub(crate) use prompt::{
 };
 pub(crate) use sessions::{IdleFlushSnapshot, PendingPermissionEntry};
 pub(crate) use turns::{
-    CancelMode, DelegationWriteback, InheritedTurnHooks, MergeBatchTurnHook, TurnCancelToken,
-    TurnSlotScope, WorkflowTurnHook,
+    AutopilotTurnHook, CancelMode, DelegationWriteback, InheritedTurnHooks, MergeBatchTurnHook,
+    TurnCancelToken, TurnSlotScope, WorkflowTurnHook,
 };
 
 /// Maximum nested cross-bot delegation depth allowed before rejecting potential loops.
@@ -109,6 +109,10 @@ impl AcpRuntime {
     pub(crate) fn has_active_turn(&self, thread_id: &str) -> bool {
         let canonical = bots::canonical_thread_id(thread_id);
         self.turns.has_active_turn(canonical) || self.sessions.is_busy_uninterrupted(canonical)
+    }
+
+    pub(crate) fn active_thread_ids(&self) -> std::collections::BTreeSet<String> {
+        self.turns.active_thread_ids()
     }
 
     pub(crate) fn has_active_workflow_turn(&self, workflow_run_id: &str, step_key: &str) -> bool {
@@ -195,6 +199,18 @@ impl AcpRuntime {
         assistant_msg_id: &str,
     ) -> Option<MergeBatchTurnHook> {
         self.turns.take_merge_batch_hook(assistant_msg_id)
+    }
+
+    pub(crate) fn register_autopilot_hook(
+        &self,
+        assistant_msg_id: String,
+        hook: AutopilotTurnHook,
+    ) {
+        self.turns.register_autopilot_hook(assistant_msg_id, hook);
+    }
+
+    pub(crate) fn take_autopilot_hook(&self, assistant_msg_id: &str) -> Option<AutopilotTurnHook> {
+        self.turns.take_autopilot_hook(assistant_msg_id)
     }
 
     /// Atomically rotates in-memory turn ownership, state-machine active message ID, shared
@@ -345,6 +361,7 @@ pub(crate) fn reconcile_startup_db(db: Db<'_>, now_ms: u64) -> Result<ReconcileR
             db.save(&batch)?;
         }
     }
+    let _ = crate::autopilot::reconcile_startup_autopilots(db, now_ms)?;
     Ok(ReconcileReport {
         interrupted_messages,
         interrupted_sessions,

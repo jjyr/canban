@@ -95,6 +95,7 @@ fn default_web_policy(method: &str) -> WebRpcPolicy {
         "activity.",
         "draft.",
         "snippet.",
+        "autopilot.",
     ];
     if ALLOWED_PREFIXES.iter().any(|p| method.starts_with(p)) {
         ALLOW
@@ -120,6 +121,7 @@ impl RpcPolicy {
             "profile.presets" => policy(false, false, true, false, ALLOW),
             "agent.catalog" => policy(true, false, true, false, BLOCK),
             "snippet.list" => policy(true, false, true, true, ALLOW),
+            "autopilot.status" => policy(true, false, true, true, ALLOW),
             "device.list" => policy(false, false, true, false, BLOCK),
             "directory.list" => policy(true, false, false, false, BLOCK),
             "workspace.file.read" => policy(true, false, false, false, ALLOW),

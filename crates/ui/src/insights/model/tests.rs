@@ -35,6 +35,7 @@ fn sample_project(id: &str, name: &str) -> Project {
         tags: Vec::new(),
         workflow: Workflow::default(),
         target_branch: Some("main".into()),
+        autopilot_card_cap: None,
         created_at: 1,
     }
 }

@@ -1909,6 +1909,7 @@ mod tests {
             directory: "/example/canban".into(),
             workflow: canban_types::Workflow::default(),
             target_branch: None,
+            autopilot_card_cap: None,
             created_at: 1,
         };
         if !stages.is_empty() {

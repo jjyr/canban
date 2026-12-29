@@ -155,6 +155,7 @@ pub fn project_at(name: &str, directory: &str, workflow: Workflow, now_ms: u64) 
         directory: std::fs::canonicalize(path)?.to_string_lossy().into_owned(),
         workflow,
         target_branch: None,
+        autopilot_card_cap: None,
         created_at: now_ms,
     })
 }

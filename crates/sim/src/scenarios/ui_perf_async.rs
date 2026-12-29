@@ -185,6 +185,7 @@ fn build_fixture_at(scale: usize, now_ms: u64, project_id: &str, root: &str) -> 
         directory: root.into(),
         workflow: workflow.clone(),
         target_branch: Some("main".into()),
+        autopilot_card_cap: None,
         created_at: now_ms.saturating_sub(86_400_000),
         github: Some(
             serde_json::from_value(json!({
@@ -205,6 +206,7 @@ fn build_fixture_at(scale: usize, now_ms: u64, project_id: &str, root: &str) -> 
         directory: "/tmp/sim-repo-b".into(),
         workflow,
         target_branch: Some("main".into()),
+        autopilot_card_cap: None,
         created_at: now_ms.saturating_sub(86_400_000),
         github: None,
         detected_github: None,

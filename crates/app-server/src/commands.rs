@@ -218,6 +218,9 @@ impl AppServer {
         if method.starts_with("snippet.") {
             return self.snippet_call(method, p);
         }
+        if method.starts_with("autopilot.") {
+            return self.autopilot_call(method, p);
+        }
         if method.starts_with("worktree.") {
             return self.worktree_call(method, p);
         }
@@ -527,6 +530,12 @@ impl AppServer {
                         "idle_minutes must be at most one year"
                     );
                 }
+                if let Some(cap) = p.get("autopilot_card_cap") {
+                    settings.autopilot_card_cap = u32::try_from(
+                        cap.as_u64()
+                            .context("autopilot_card_cap must be a nonnegative integer")?,
+                    )?;
+                }
                 ensure!(
                     settings.max_agents > 0,
                     "max_agents must be greater than zero"
@@ -538,6 +547,7 @@ impl AppServer {
                 }
                 raw["scheduler"]["max_agents"] = json!(settings.max_agents);
                 raw["scheduler"]["idle_minutes"] = json!(settings.idle_minutes);
+                raw["scheduler"]["autopilot_card_cap"] = json!(settings.autopilot_card_cap);
                 canban_context::atomic_with_durability(
                     &path,
                     &serde_json::to_vec_pretty(&raw)?,
@@ -774,6 +784,7 @@ impl AppServer {
                     directory: directory.clone(),
                     workflow,
                     target_branch,
+                    autopilot_card_cap: None,
                     created_at,
                 };
                 let result = self.mutate(method, &p, |db| {

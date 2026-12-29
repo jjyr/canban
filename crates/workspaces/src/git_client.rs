@@ -1026,6 +1026,7 @@ mod tests {
             directory: repo.to_string_lossy().into_owned(),
             workflow: Default::default(),
             target_branch: Some("main".into()),
+            autopilot_card_cap: None,
             created_at: 0,
         };
         (tmp, project, remote)

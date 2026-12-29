@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 42;
+pub const CURRENT: u32 = 43;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -183,6 +183,11 @@ const STEPS: &[Migration] = &[
         version: 42,
         up: queued_workflows_up,
         down: queued_workflows_down,
+    },
+    Migration {
+        version: 43,
+        up: project_autopilots_up,
+        down: project_autopilots_down,
     },
 ];
 
@@ -1662,6 +1667,22 @@ fn queued_workflows_down(tx: &Transaction<'_>) -> Result<()> {
         "DROP INDEX IF EXISTS idx_queued_workflows_project;\
          DROP TABLE IF EXISTS queued_workflows;",
     )?;
+    Ok(())
+}
+
+fn project_autopilots_up(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS project_autopilots (\
+            project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,\
+            data TEXT NOT NULL,\
+            updated_at INTEGER NOT NULL\
+        );",
+    )?;
+    Ok(())
+}
+
+fn project_autopilots_down(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch("DROP TABLE IF EXISTS project_autopilots;")?;
     Ok(())
 }
 

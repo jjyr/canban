@@ -3993,6 +3993,7 @@ mod tests {
             directory: "/tmp/proj-sched".into(),
             workflow: Workflow::default(),
             target_branch: Some("main".into()),
+            autopilot_card_cap: None,
             created_at: 1,
         });
         ui.snapshot.set(snap);
@@ -4074,6 +4075,7 @@ mod tests {
             tags: Vec::new(),
             workflow: Workflow::default(),
             target_branch: Some("main".into()),
+            autopilot_card_cap: None,
             created_at: 2,
         });
         remote.schedule_states.push(ScheduleState {
