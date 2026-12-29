@@ -1548,6 +1548,9 @@ fn required_coverage_for_scenario(sc: Scenario) -> &'static [&'static str] {
         Scenario::UpgradeMigration => {
             canban_sim::scenarios::upgrade_migration::UPGRADE_MIGRATION_REQUIRED_COVERAGE
         }
+        Scenario::PromptSnippets => {
+            canban_sim::scenarios::prompt_snippets::PROMPT_SNIPPETS_REQUIRED_COVERAGE
+        }
         _ => &[],
     }
 }

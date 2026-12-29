@@ -1024,7 +1024,7 @@ pub fn open_create_bot_drawer_for_host(ui: Ui, host_id: Option<String>) {
             pane.files.sidebar_open.set(false);
             pane.files.sidebar_focused.set(false);
         }
-        pane.chats.popovers.acp_picker_open.set(false);
+        pane.chats.popovers.close_composer_popover();
         pane.chats.orchestration.close();
         pane.chats.drawer_tab.set(DrawerTab::General);
         pane.chats.drawer_open.set(true);
@@ -1120,7 +1120,7 @@ fn open_drawer_for_bot(ui: Ui, bot: Bot, tab: DrawerTab) {
             ui.files.sidebar_open.set(false);
             ui.files.sidebar_focused.set(false);
         }
-        ui.chats.popovers.acp_picker_open.set(false);
+        ui.chats.popovers.close_composer_popover();
         ui.chats.orchestration.close();
         ui.chats.drawer_tab.set(tab);
         ui.chats.drawer_open.set(true);

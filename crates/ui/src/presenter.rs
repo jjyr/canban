@@ -1477,7 +1477,7 @@ impl Ui {
     pub fn has_blocking_overlay(self) -> bool {
         let base = self.overlays.has_blocking_untracked()
             || !self.utility_bar.popup.get_untracked().is_empty()
-            || self.chats.popovers.acp_picker_open.get_untracked()
+            || self.chats.popovers.any_composer_popover_open_untracked()
             || self.review_state.repository_picker.get_untracked()
             || self.terminals.rename.get_untracked().is_some()
             || self.terminals.close_confirm.get_untracked().is_some()
@@ -1499,7 +1499,7 @@ impl Ui {
     pub fn has_blocking_overlay_tracked(self) -> bool {
         let base = self.overlays.has_blocking_tracked()
             || !self.utility_bar.popup.get().is_empty()
-            || self.chats.popovers.acp_picker_open.get()
+            || self.chats.popovers.any_composer_popover_open()
             || self.review_state.repository_picker.get()
             || self.terminals.rename.get().is_some()
             || self.terminals.close_confirm.get().is_some()

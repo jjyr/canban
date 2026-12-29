@@ -1609,6 +1609,57 @@ impl ClientSnapshotMeta {
     }
 }
 
+/// Maximum number of Prompt Snippets persisted per host and included in [`Snapshot`].
+pub const MAX_PROMPT_SNIPPETS: usize = 200;
+/// Maximum character length of a [`PromptSnippet`] title.
+pub const MAX_PROMPT_SNIPPET_TITLE_CHARS: usize = 120;
+/// Maximum character length of a [`PromptSnippet`] plain-text body.
+pub const MAX_PROMPT_SNIPPET_BODY_CHARS: usize = 8192;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptSnippetScope {
+    #[default]
+    Global,
+    Project,
+}
+
+impl PromptSnippetScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "global",
+            Self::Project => "project",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "global" => Some(Self::Global),
+            "project" => Some(Self::Project),
+            _ => None,
+        }
+    }
+}
+
+/// Transparent, plain-text reusable prompt template owned globally or by a specific project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptSnippet {
+    pub id: String,
+    pub scope: PromptSnippetScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub revision: u64,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
 pub struct Snapshot {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1715,6 +1766,9 @@ pub struct Snapshot {
     /// Resolved default ACP agent runtime (`"agy"` | `"codex"` | `"pi"`) for newly created Bots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_acp_agent: Option<String>,
+    /// Bounded user-defined transparent plain-text Prompt Snippets (Global and Project scoped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_snippets: Vec<PromptSnippet>,
     /// Deterministic SHA-256 hex digest of this snapshot view for `if_none_match` short-circuiting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_hash: Option<String>,

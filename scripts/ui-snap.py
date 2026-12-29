@@ -36,6 +36,7 @@ DESKTOP_PAGES = [
 MOBILE_PAGES = [
     "mobile-diff",
     "mobile-insights",
+    "mobile-chat",
 ]
 ALL_PAGES = DESKTOP_PAGES + MOBILE_PAGES
 

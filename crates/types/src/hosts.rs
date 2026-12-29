@@ -825,6 +825,9 @@ impl Snapshot {
         for cp in &self.channel_pairings {
             self.client.entity_hosts.insert(cp.id.clone(), h.clone());
         }
+        for ps in &self.prompt_snippets {
+            self.client.entity_hosts.insert(ps.id.clone(), h.clone());
+        }
     }
 
     pub fn merge_remote_snapshot(&mut self, mut remote: Snapshot, summary: HostSummary) {
@@ -904,6 +907,8 @@ impl Snapshot {
             self.channel_bindings.iter().map(|b| b.id.clone()).collect();
         let existing_channel_pairings: HashSet<String> =
             self.channel_pairings.iter().map(|p| p.id.clone()).collect();
+        let existing_prompt_snippets: HashSet<String> =
+            self.prompt_snippets.iter().map(|s| s.id.clone()).collect();
 
         let mut project_map: HashMap<String, String> = HashMap::new();
         let mut card_map: HashMap<String, String> = HashMap::new();
@@ -1522,6 +1527,20 @@ impl Snapshot {
                 .entry(cp.id.clone())
                 .or_insert_with(|| host_id.clone());
             self.channel_pairings.push(cp);
+        }
+
+        for mut ps in remote.prompt_snippets {
+            if ps.scope == PromptSnippetScope::Project {
+                remap_opt(&mut ps.project_id, &project_map);
+            }
+            if existing_prompt_snippets.contains(&ps.id) {
+                ps.id = qualify_host_id(&host_id, &ps.id);
+            }
+            self.client
+                .entity_hosts
+                .entry(ps.id.clone())
+                .or_insert_with(|| host_id.clone());
+            self.prompt_snippets.push(ps);
         }
     }
 

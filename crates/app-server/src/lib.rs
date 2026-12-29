@@ -1837,6 +1837,7 @@ mod scripts;
 mod server_state;
 mod sessions;
 mod shell_integration;
+mod snippets;
 mod terminals;
 mod workspace_files;
 mod worktrees;

@@ -215,6 +215,9 @@ impl AppServer {
         if method.starts_with("draft.") {
             return self.draft_call(method, p);
         }
+        if method.starts_with("snippet.") {
+            return self.snippet_call(method, p);
+        }
         if method.starts_with("worktree.") {
             return self.worktree_call(method, p);
         }

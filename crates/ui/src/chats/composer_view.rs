@@ -94,7 +94,7 @@ fn acp_runtime_dropdown_pill(
     ui: Ui,
     picker: Memo<Option<ComposerModelPicker>>,
 ) -> impl IntoElement {
-    let open = ui.chats.popovers.acp_picker_open;
+    let popovers = ui.chats.popovers.composer_popover;
     let trigger = press_target()
         .h(px(28.))
         .px_2()
@@ -136,7 +136,7 @@ fn acp_runtime_dropdown_pill(
 
     let sub_menu_open = signal(false);
     nsh_base::popover()
-        .open(move || Some(open.get()))
+        .open(move || Some(popovers.is_open(&state::ComposerPopover::Runtime)))
         .close_on_press_outside(move || !sub_menu_open.get())
         .placement(Placement::Top)
         .align(Align::Start)
@@ -149,27 +149,28 @@ fn acp_runtime_dropdown_pill(
             if let nsh_base::PopoverEvent::OpenChange(next, _) = e {
                 if !*next {
                     sub_menu_open.set(false);
-                }
-                open.set(*next);
-                if *next
-                    && let Some(host_id) =
+                    popovers.close_if(&state::ComposerPopover::Runtime);
+                } else {
+                    popovers.open(state::ComposerPopover::Runtime);
+                    if let Some(host_id) =
                         picker.with_untracked(|p| p.as_ref().map(|m| m.host_id.clone()))
-                {
-                    state::refresh_acp_runtimes_for_host(ui, &host_id);
+                    {
+                        state::refresh_acp_runtimes_for_host(ui, &host_id);
+                    }
                 }
             }
         })
         .trigger(trigger)
         .child(when(
-            move || open.get(),
-            move || acp_runtime_popover_body(ui, picker, open, sub_menu_open),
+            move || popovers.is_open(&state::ComposerPopover::Runtime),
+            move || acp_runtime_popover_body(ui, picker, popovers, sub_menu_open),
         ))
 }
 
 fn acp_runtime_popover_body(
     ui: Ui,
     picker: Memo<Option<ComposerModelPicker>>,
-    open: Signal<bool>,
+    popovers: DisclosureState<state::ComposerPopover>,
     sub_menu_open: Signal<bool>,
 ) -> impl IntoElement {
     on_key_with(
@@ -180,7 +181,7 @@ fn acp_runtime_popover_body(
             ..Default::default()
         },
         move |_| {
-            let _ = open.try_set(false);
+            popovers.close_if(&state::ComposerPopover::Runtime);
         },
     );
 
@@ -282,7 +283,7 @@ fn acp_runtime_popover_body(
     });
     let apply_choice = move |choice: &ModelChoice| {
         if !choice.keep_open {
-            open.set(false);
+            popovers.close_if(&state::ComposerPopover::Runtime);
         }
         if !choice.selected {
             state::update_conversation(
@@ -763,10 +764,553 @@ fn acp_runtime_popover_body(
                         .items_center()
                         .justify_between()
                         .on_press(move || {
-                            open.set(false);
+                            popovers.close_if(&state::ComposerPopover::Runtime);
                             ui.open_settings_section("agents");
                         })
                         .child(muted("Agent Runtimes…").text_size(px(12.)))
+                        .child(muted("›").text_size(px(13.))),
+                ),
+        )
+}
+
+fn snippets_dropdown_pill(ui: Ui, editor: MarkdownInput, can_send: Memo<bool>) -> impl IntoElement {
+    let popovers = ui.chats.popovers.composer_popover;
+    let trigger = press_target()
+        .h(px(28.))
+        .px_2()
+        .rounded(px(RADIUS_MD))
+        .bg(INSET)
+        .hover(|s| s.bg(SELECTED))
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .flex_shrink_0()
+        .accessibility_label("Snippets")
+        .child(
+            icon_tinted(Icon::Bookmark, MUTED)
+                .w(px(12.5))
+                .h(px(12.5))
+                .flex_shrink_0(),
+        )
+        .child(
+            label("Snippets")
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(TEXT),
+        )
+        .child(
+            icon_tinted(Icon::ChevronDown, MUTED)
+                .w(px(11.))
+                .h(px(11.))
+                .flex_shrink_0(),
+        );
+
+    nsh_base::popover()
+        .open(move || Some(popovers.is_open(&state::ComposerPopover::Snippets)))
+        .close_on_press_outside(true)
+        .placement(Placement::Top)
+        .align(Align::Start)
+        .offset(px(6.))
+        .margin(px(8.))
+        .popup_class(motion::POPUP_CLASS)
+        .popup_starting_class(motion::POPUP_STARTING_CLASS)
+        .popup_ending_class(motion::POPUP_ENDING_CLASS)
+        .on_open_change(move |e: &nsh_base::PopoverEvent| {
+            if let nsh_base::PopoverEvent::OpenChange(next, _) = e {
+                if *next {
+                    if let Some(api) = editor.editor.api::<nsh_base::EditorApi>() {
+                        api.hide_completions();
+                    }
+                    popovers.open(state::ComposerPopover::Snippets);
+                } else {
+                    popovers.close_if(&state::ComposerPopover::Snippets);
+                }
+            }
+        })
+        .trigger(trigger)
+        .child(when(
+            move || popovers.is_open(&state::ComposerPopover::Snippets),
+            move || snippets_popover_body(ui, popovers, can_send),
+        ))
+}
+
+fn snippets_popover_body(
+    ui: Ui,
+    popovers: DisclosureState<state::ComposerPopover>,
+    can_send: Memo<bool>,
+) -> impl IntoElement {
+    let search_query = signal(String::new());
+    let creating = signal(false);
+    let new_title = signal(String::new());
+    let new_body = signal(String::new());
+    let new_scope = signal(canban_types::PromptSnippetScope::Global);
+    let form_error = signal(String::new());
+    let saving = signal(false);
+    let highlighted_idx = signal(0usize);
+
+    let active_project_id = computed(move || {
+        let tid = ui.chats.selected_thread.get();
+        ui.snapshot
+            .with(|snap| crate::snippets::active_thread_project_id(snap, &tid))
+    });
+
+    let grouped = computed(move || {
+        let pid = active_project_id.get();
+        let q = search_query.get();
+        ui.snapshot.with(|snap| {
+            crate::snippets::visible_snippets_for_context(&snap.prompt_snippets, pid.as_deref(), &q)
+        })
+    });
+
+    let flat_items: Memo<Vec<canban_types::PromptSnippet>> = computed(move || {
+        let (proj, glob) = grouped.get();
+        proj.into_iter().chain(glob).collect()
+    });
+
+    effect(move || {
+        let len = flat_items.with(Vec::len);
+        let cur = highlighted_idx.get_untracked();
+        if len == 0 {
+            if cur != 0 {
+                highlighted_idx.set(0);
+            }
+        } else if cur >= len {
+            highlighted_idx.set(0);
+        }
+    });
+
+    on_key_with(
+        "escape",
+        KeyOptions {
+            when: nsh_core::keymap::When::Always,
+            over_focused: nsh_core::keymap::OverFocused::Always,
+            ..Default::default()
+        },
+        move |_| {
+            if creating.get_untracked() {
+                creating.set(false);
+                form_error.set(String::new());
+            } else {
+                popovers.close_if(&state::ComposerPopover::Snippets);
+                ui.chats.composer_focus.update(|n| *n += 1);
+            }
+        },
+    );
+
+    let trigger_send = move |snippet: canban_types::PromptSnippet| {
+        if !can_send.get_untracked() {
+            return;
+        }
+        let tid = ui.chats.selected_thread.get_untracked();
+        if tid.is_empty() {
+            return;
+        }
+        let outcome = state::send_or_queue_text(ui, tid, snippet.body);
+        if let state::DirectSendOutcome::Blocked(reason) = outcome {
+            let _ = ui.operation_error.try_set(reason);
+        } else {
+            popovers.close_if(&state::ComposerPopover::Snippets);
+        }
+    };
+
+    let trigger_insert = move |body: String| {
+        ui.chats.draft.set(body);
+        popovers.close_if(&state::ComposerPopover::Snippets);
+        ui.chats.composer_focus.update(|n| *n += 1);
+    };
+
+    let open_create_form = move |prefill_body: String| {
+        let default_scope = if active_project_id.get_untracked().is_some() {
+            canban_types::PromptSnippetScope::Project
+        } else {
+            canban_types::PromptSnippetScope::Global
+        };
+        new_title.set(String::new());
+        new_body.set(prefill_body);
+        new_scope.set(default_scope);
+        form_error.set(String::new());
+        creating.set(true);
+    };
+
+    let submit_create = move || {
+        if saving.get_untracked() {
+            return;
+        }
+        let title = new_title.get_untracked();
+        let body = new_body.get_untracked();
+        let scope = new_scope.get_untracked();
+        let pid = active_project_id.get_untracked();
+        saving.set(true);
+        form_error.set(String::new());
+        crate::snippets::create_snippet(ui, scope, pid, title, body, false, move |res| {
+            saving.set(false);
+            match res {
+                Ok(_) => {
+                    creating.set(false);
+                    new_title.set(String::new());
+                    new_body.set(String::new());
+                    form_error.set(String::new());
+                }
+                Err(err) => {
+                    form_error.set(err);
+                }
+            }
+        });
+    };
+
+    let search_el = nsh_base::input()
+        .w_full()
+        .h(px(28.))
+        .px_2()
+        .rounded(px(RADIUS_SM))
+        .bg(INSET)
+        .text_size(px(12.))
+        .text_color(TEXT)
+        .placeholder("Search snippets…")
+        .value(move || search_query.get())
+        .on_change(move |v: &str| {
+            search_query.set(v.to_owned());
+            highlighted_idx.set(0);
+        });
+
+    effect(move || {
+        if creating.get() {
+            return;
+        }
+        on_key_with(
+            "up",
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: nsh_core::keymap::OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| {
+                let len = flat_items.with_untracked(Vec::len);
+                if len > 0 {
+                    highlighted_idx.update(|i| *i = if *i == 0 { len - 1 } else { *i - 1 });
+                }
+            },
+        );
+        on_key_with(
+            "down",
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: nsh_core::keymap::OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| {
+                let len = flat_items.with_untracked(Vec::len);
+                if len > 0 {
+                    highlighted_idx.update(|i| *i = (*i + 1) % len);
+                }
+            },
+        );
+        on_key_with(
+            "enter",
+            KeyOptions {
+                when: nsh_core::keymap::When::Always,
+                over_focused: nsh_core::keymap::OverFocused::Always,
+                ..Default::default()
+            },
+            move |_| {
+                let idx = highlighted_idx.get_untracked();
+                if let Some(snippet) = flat_items.with_untracked(|v| v.get(idx).cloned()) {
+                    trigger_send(snippet);
+                }
+            },
+        );
+    });
+
+    let draft_has_text = computed(move || !ui.chats.draft.with(|d| d.trim().is_empty()));
+
+    view()
+        .w(px(360.))
+        .max_h(px(420.))
+        .rounded(px(RADIUS))
+        .bg(ELEVATED)
+        .shadow_lg()
+        .overflow_hidden()
+        .child(
+            // Header: search + Save draft (when draft non-empty) + New
+            view()
+                .px_2p5()
+                .py_2()
+                .flex_row()
+                .items_center()
+                .gap_1p5()
+                .border_b_1()
+                .border_color(BORDER_SUBTLE)
+                .child(view().flex_1().min_w(px(0.)).child(search_el))
+                .child(when(
+                    move || draft_has_text.get() && !creating.get(),
+                    move || {
+                        compact_action("Save draft", Variant::Quiet, move |_| {
+                            let body = ui.chats.draft.get_untracked();
+                            open_create_form(body);
+                        })
+                    },
+                ))
+                .child(compact_action(
+                    move || if creating.get() { "Cancel" } else { "+ New" },
+                    Variant::Secondary,
+                    move |_| {
+                        if creating.get_untracked() {
+                            creating.set(false);
+                            form_error.set(String::new());
+                        } else {
+                            open_create_form(String::new());
+                        }
+                    },
+                )),
+        )
+        .child(when(
+            move || creating.get(),
+            move || {
+                let has_project = active_project_id.with(Option::is_some);
+                view()
+                    .px_2p5()
+                    .py_2()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(BORDER_SUBTLE)
+                    .child(
+                        nsh_base::input()
+                            .w_full()
+                            .h(px(28.))
+                            .px_2()
+                            .rounded(px(RADIUS_SM))
+                            .bg(INSET)
+                            .text_size(px(12.))
+                            .text_color(TEXT)
+                            .placeholder("Title")
+                            .value(move || new_title.get())
+                            .on_change(move |v: &str| {
+                                new_title.set(v.to_owned());
+                            }),
+                    )
+                    .child(when(
+                        move || has_project,
+                        move || {
+                            segmented()
+                                .child(compact_segment(
+                                    "Project",
+                                    None,
+                                    move || {
+                                        new_scope.get() == canban_types::PromptSnippetScope::Project
+                                    },
+                                    move |_| {
+                                        new_scope.set(canban_types::PromptSnippetScope::Project);
+                                    },
+                                ))
+                                .child(compact_segment(
+                                    "Global",
+                                    None,
+                                    move || {
+                                        new_scope.get() == canban_types::PromptSnippetScope::Global
+                                    },
+                                    move |_| {
+                                        new_scope.set(canban_types::PromptSnippetScope::Global);
+                                    },
+                                ))
+                        },
+                    ))
+                    .child(
+                        nsh_base::input()
+                            .multiline(true)
+                            .w_full()
+                            .h(px(76.))
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(RADIUS_SM))
+                            .bg(INSET)
+                            .text_size(px(12.))
+                            .text_color(TEXT)
+                            .placeholder("Prompt text")
+                            .value(move || new_body.get())
+                            .on_change(move |v: &str| {
+                                new_body.set(v.to_owned());
+                            }),
+                    )
+                    .child(when(
+                        move || !form_error.with(String::is_empty),
+                        move || label(move || form_error.get()).text_xs().text_color(DANGER),
+                    ))
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_end()
+                            .gap_1p5()
+                            .child(compact_action("Cancel", Variant::Quiet, move |_| {
+                                creating.set(false);
+                                form_error.set(String::new());
+                            }))
+                            .child(
+                                compact_action("Save", Variant::Primary, move |_| submit_create())
+                                    .disabled(move || saving.get()),
+                            ),
+                    )
+            },
+        ))
+        .child(scroll().max_h(px(300.)).child(dynamic(move || {
+            let (proj, glob) = grouped.get();
+            let query_non_empty = !search_query.with(|q| q.trim().is_empty());
+            if proj.is_empty() && glob.is_empty() {
+                let empty_msg = if query_non_empty {
+                    "No matching snippets"
+                } else {
+                    "No snippets"
+                };
+                return view()
+                    .px_3()
+                    .py_4()
+                    .items_center()
+                    .child(muted(empty_msg).text_size(px(12.)))
+                    .into_element();
+            }
+            let mut list = view().w_full();
+            let mut row_idx = 0usize;
+            for (heading, items) in [("PROJECT", proj), ("GLOBAL", glob)] {
+                if items.is_empty() {
+                    continue;
+                }
+                list = list.child(
+                    view().px_2p5().pt_2().pb_1().child(
+                        label(heading)
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(MUTED),
+                    ),
+                );
+                for snippet in items {
+                    let idx = row_idx;
+                    row_idx += 1;
+                    let preview = crate::snippets::snippet_preview(&snippet.body, 110);
+                    let full_body = snippet.body.clone();
+                    let snippet_send = snippet.clone();
+                    let body_insert = snippet.body.clone();
+                    let snippet_pin = snippet.clone();
+                    let is_pinned = snippet.pinned;
+                    list = list.child(
+                        view()
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .border_t_1()
+                            .border_color(BORDER_SUBTLE)
+                            .bg(move || {
+                                if highlighted_idx.get() == idx {
+                                    INSET.resolve()
+                                } else {
+                                    ELEVATED.resolve()
+                                }
+                            })
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                view()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .tooltip(hint_tooltip(full_body).placement(Placement::Right))
+                                    .child(
+                                        press_target()
+                                            .w_full()
+                                            .px_1()
+                                            .py_0p5()
+                                            .rounded(px(RADIUS_SM))
+                                            .hover(|s| s.bg(INSET))
+                                            .disabled(move || !can_send.get())
+                                            .on_press(move || {
+                                                trigger_send(snippet_send.clone());
+                                            })
+                                            .child(
+                                                view()
+                                                    .w_full()
+                                                    .min_w(px(0.))
+                                                    .gap_0p5()
+                                                    .child(
+                                                        label(snippet.title.clone())
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(TEXT)
+                                                            .truncate(),
+                                                    )
+                                                    .child(
+                                                        muted(preview)
+                                                            .text_size(px(11.5))
+                                                            .truncate(),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                press_target()
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .rounded(px(RADIUS_SM))
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .hover(|s| s.bg(SELECTED))
+                                    .accessibility_label("Insert into draft")
+                                    .on_press(move || {
+                                        trigger_insert(body_insert.clone());
+                                    })
+                                    .child(icon_tinted(Icon::Edit, MUTED).w(px(12.5)).h(px(12.5))),
+                            )
+                            .child(
+                                press_target()
+                                    .w(px(26.))
+                                    .h(px(26.))
+                                    .rounded(px(RADIUS_SM))
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .hover(|s| s.bg(SELECTED))
+                                    .accessibility_label(if is_pinned {
+                                        "Unpin snippet"
+                                    } else {
+                                        "Pin snippet"
+                                    })
+                                    .on_press(move || {
+                                        crate::snippets::toggle_pin_snippet(ui, &snippet_pin);
+                                    })
+                                    .child(
+                                        icon_tinted(
+                                            Icon::Pin,
+                                            if is_pinned { ACCENT } else { MUTED },
+                                        )
+                                        .w(px(12.5))
+                                        .h(px(12.5)),
+                                    ),
+                            ),
+                    );
+                }
+            }
+            list.into_element()
+        })))
+        .child(
+            view()
+                .px_2()
+                .py_1()
+                .border_t_1()
+                .border_color(BORDER_SUBTLE)
+                .child(
+                    press_target()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(RADIUS_SM))
+                        .hover(|s| s.bg(INSET))
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .on_press(move || {
+                            popovers.close_if(&state::ComposerPopover::Snippets);
+                            ui.open_settings_section("snippets");
+                        })
+                        .child(muted("Manage Snippets…").text_size(px(12.)))
                         .child(muted("›").text_size(px(13.))),
                 ),
         )
@@ -845,6 +1389,7 @@ pub(super) fn composer(ui: Ui) -> impl IntoElement {
         ui.overlays.quick_open.get()
             || !ui.utility_bar.popup.get().is_empty()
             || ui.chats.popovers.rename_conv_open.get()
+            || ui.chats.popovers.any_composer_popover_open()
     });
     let current = computed(move || ui.page.get() == "chats" && !ui.files.sidebar_focused.get());
     editor.restore_after(covered, current);
@@ -866,6 +1411,7 @@ pub(super) fn composer(ui: Ui) -> impl IntoElement {
             && !ui.overlays.quick_open.get()
             && ui.utility_bar.popup.get().is_empty()
             && !ui.chats.popovers.rename_conv_open.get()
+            && !ui.chats.popovers.any_composer_popover_open()
     };
 
     editor.on_submit(shortcut_allowed, move || {
@@ -1348,6 +1894,94 @@ pub(super) fn composer(ui: Ui) -> impl IntoElement {
                 })
             },
         ))
+        .child(when(
+            move || {
+                let tid = ui.chats.selected_thread.get();
+                ui.snapshot.with(|snap| {
+                    let pid = crate::snippets::active_thread_project_id(snap, &tid);
+                    !crate::snippets::pinned_chips_for_context(
+                        &snap.prompt_snippets,
+                        pid.as_deref(),
+                        crate::snippets::MAX_PINNED_CHIPS,
+                    )
+                    .is_empty()
+                })
+            },
+            move || {
+                dynamic(move || {
+                    let tid = ui.chats.selected_thread.get();
+                    let fm = footer_model.get();
+                    let can_send = fm.bot_enabled && fm.has_acp_runtime;
+                    let chips = ui.snapshot.with(|snap| {
+                        let pid = crate::snippets::active_thread_project_id(snap, &tid);
+                        crate::snippets::pinned_chips_for_context(
+                            &snap.prompt_snippets,
+                            pid.as_deref(),
+                            crate::snippets::MAX_PINNED_CHIPS,
+                        )
+                    });
+                    let mut row = view()
+                        .w_full()
+                        .max_w(px(FEED_MAX_WIDTH))
+                        .pb_1p5()
+                        .flex_row()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1p5();
+                    for chip in chips {
+                        let tid_send = tid.clone();
+                        let body_send = chip.body.clone();
+                        let tooltip_body = chip.body.clone();
+                        row = row.child(
+                            view()
+                                .tooltip(hint_tooltip(tooltip_body).placement(Placement::Top))
+                                .child(
+                                    press_target()
+                                        .h(px(24.))
+                                        .px_2()
+                                        .rounded(px(RADIUS_MD))
+                                        .bg(INSET)
+                                        .hover(|s| s.bg(SELECTED))
+                                        .flex_row()
+                                        .items_center()
+                                        .gap_1()
+                                        .max_w(px(180.))
+                                        .disabled(move || !can_send)
+                                        .on_press(move || {
+                                            if tid_send.is_empty() {
+                                                return;
+                                            }
+                                            if let state::DirectSendOutcome::Blocked(reason) =
+                                                state::send_or_queue_text(
+                                                    ui,
+                                                    tid_send.clone(),
+                                                    body_send.clone(),
+                                                )
+                                            {
+                                                let _ = ui.operation_error.try_set(reason);
+                                            }
+                                        })
+                                        .child(
+                                            icon_tinted(Icon::Pin, ACCENT)
+                                                .w(px(11.))
+                                                .h(px(11.))
+                                                .flex_shrink_0(),
+                                        )
+                                        .child(
+                                            label(chip.title)
+                                                .text_size(px(11.5))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(TEXT)
+                                                .truncate()
+                                                .min_w(px(0.)),
+                                        ),
+                                ),
+                        );
+                    }
+                    row.into_element()
+                })
+            },
+        ))
         .child(
             crate::components::composer::desktop_composer_card(editor)
                 .max_w(px(FEED_MAX_WIDTH))
@@ -1517,6 +2151,14 @@ pub(super) fn composer(ui: Ui) -> impl IntoElement {
                                                     ),
                                             )
                                     },
+                                ))
+                                .child(snippets_dropdown_pill(
+                                    ui,
+                                    editor,
+                                    computed(move || {
+                                        footer_model
+                                            .with(|fm| fm.bot_enabled && fm.has_acp_runtime)
+                                    }),
                                 ))
                                 .child(when(
                                     move || model_picker.with(Option::is_some),

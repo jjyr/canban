@@ -75,6 +75,7 @@ pub mod schedules;
 pub mod sessions;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod settings;
+pub mod snippets;
 #[cfg(feature = "local-host")]
 pub mod startup;
 pub mod tags;

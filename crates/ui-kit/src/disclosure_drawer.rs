@@ -32,12 +32,22 @@ impl<K: PartialEq + Clone + 'static> DisclosureState<K> {
         self.active.get()
     }
 
+    pub fn active_untracked(&self) -> Option<K> {
+        self.active.get_untracked()
+    }
+
     pub fn is_open(&self, key: &K) -> bool {
         self.active.with(|cur| cur.as_ref() == Some(key))
     }
 
     pub fn open(&self, key: K) {
         self.active.set(Some(key));
+    }
+
+    pub fn close_if(&self, key: &K) {
+        if self.active.with_untracked(|cur| cur.as_ref() == Some(key)) {
+            let _ = self.active.try_set(None);
+        }
     }
 
     pub fn toggle(&self, key: K) {

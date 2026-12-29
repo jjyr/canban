@@ -187,6 +187,11 @@ impl EntityOwnershipIndex {
                     _ => "local".into(),
                 };
             }
+            if matches!(method, "snippet.create" | "snippet.list")
+                && params["scope"].as_str().map(str::trim) == Some("global")
+            {
+                return "local".into();
+            }
             if canban_types::RpcPolicy::for_method(method).local_only {
                 return "local".into();
             }
@@ -382,6 +387,7 @@ fn entity_id_candidates<'a>(method: &str, params: &'a Value) -> Vec<&'a str> {
             "default_bot_id",
             "id",
         ],
+        m if m.starts_with("snippet.") => &["snippet_id", "id", "project_id"],
         _ => &[
             "card_id",
             "project_id",
@@ -447,4 +453,5 @@ fn snapshot_contains_entity(snap: &Snapshot, id: &str) -> bool {
         || snap.channel_accounts.iter().any(|a| a.id == id)
         || snap.channel_bindings.iter().any(|b| b.id == id)
         || snap.channel_pairings.iter().any(|p| p.id == id)
+        || snap.prompt_snippets.iter().any(|s| s.id == id)
 }

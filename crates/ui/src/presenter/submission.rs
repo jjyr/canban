@@ -14,8 +14,8 @@ use canban_types::{
     AcpSessionState, Bot, BotSchedule, Card, CardRead, CardResolution, ChannelAccountSummary,
     ChannelBinding, ChatMessage, ChatThreadSummary, ConfigurationSession, EnvEntryMeta, Event,
     MAIN_BOT_ID, MAIN_THREAD_ID, ManagedWorktree, OrchestratorConfig, PairingRequest,
-    PairingStatus, PendingAction, PendingActionStatus, Project, ResourceRef, ReviewDraft,
-    ScheduleState, Snapshot, TerminalContext, TerminalEntry, ThreadOwner,
+    PairingStatus, PendingAction, PendingActionStatus, Project, PromptSnippet, PromptSnippetScope,
+    ResourceRef, ReviewDraft, ScheduleState, Snapshot, TerminalContext, TerminalEntry, ThreadOwner,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -99,6 +99,9 @@ pub fn immediate(method: &str) -> bool {
             | "channel.binding.delete"
             | "channel.pairing.approve"
             | "channel.pairing.reject"
+            | "snippet.create"
+            | "snippet.update"
+            | "snippet.delete"
             | "host.set_primary"
     )
 }
@@ -163,6 +166,8 @@ pub struct CommittedWrites {
     deleted_bots: BTreeSet<String>,
     bot_schedules: BTreeMap<String, (BotSchedule, String)>,
     deleted_bot_schedules: BTreeSet<String>,
+    prompt_snippets: BTreeMap<String, (PromptSnippet, String)>,
+    deleted_prompt_snippets: BTreeSet<String>,
     pending_actions: BTreeMap<String, PendingAction>,
     channel_accounts: BTreeMap<String, (ChannelAccountSummary, String)>,
     deleted_channel_accounts: BTreeSet<String>,
@@ -365,6 +370,10 @@ impl CommittedWrites {
         self.bot_schedules.len() + self.deleted_bot_schedules.len()
     }
 
+    pub fn pending_prompt_snippet_count(&self) -> usize {
+        self.prompt_snippets.len() + self.deleted_prompt_snippets.len()
+    }
+
     pub fn pending_action_count(&self) -> usize {
         self.pending_actions.len()
     }
@@ -484,6 +493,18 @@ impl CommittedWrites {
         if replace {
             self.bot_schedules
                 .insert(schedule.id.clone(), (schedule, host.to_owned()));
+        }
+    }
+
+    fn record_prompt_snippet(&mut self, snippet: PromptSnippet, host: &str) {
+        self.deleted_prompt_snippets.remove(&snippet.id);
+        let replace = self
+            .prompt_snippets
+            .get(&snippet.id)
+            .is_none_or(|(prev, _)| prev.revision <= snippet.revision);
+        if replace {
+            self.prompt_snippets
+                .insert(snippet.id.clone(), (snippet, host.to_owned()));
         }
     }
 
@@ -830,6 +851,21 @@ impl CommittedWrites {
                 {
                     self.bot_schedules.remove(id);
                     self.deleted_bot_schedules.insert(id.to_owned());
+                }
+            }
+            "snippet.create" | "snippet.update" => {
+                if let Ok(snippet) =
+                    serde_json::from_value::<PromptSnippet>(reply["snippet"].clone())
+                {
+                    self.record_prompt_snippet(snippet, host);
+                }
+            }
+            "snippet.delete" => {
+                if reply["deleted"] == true
+                    && let Some(id) = reply["id"].as_str()
+                {
+                    self.prompt_snippets.remove(id);
+                    self.deleted_prompt_snippets.insert(id.to_owned());
                 }
             }
             "acp.runtimes.set_default" => {
@@ -1251,6 +1287,27 @@ impl CommittedWrites {
                 .client
                 .record_entity_host(sched.id.clone(), host.clone());
         }
+        if !self.deleted_prompt_snippets.is_empty() {
+            snapshot
+                .prompt_snippets
+                .retain(|s| !self.deleted_prompt_snippets.contains(&s.id));
+        }
+        for (snippet, host) in self.prompt_snippets.values() {
+            if let Some(existing) = snapshot
+                .prompt_snippets
+                .iter_mut()
+                .find(|s| s.id == snippet.id)
+            {
+                if existing.revision <= snippet.revision {
+                    *existing = snippet.clone();
+                }
+            } else {
+                snapshot.prompt_snippets.push(snippet.clone());
+            }
+            snapshot
+                .client
+                .record_entity_host(snippet.id.clone(), host.clone());
+        }
         for action in self.pending_actions.values() {
             if let Some(existing) = snapshot
                 .pending_actions
@@ -1583,6 +1640,14 @@ impl CommittedWrites {
         });
         self.deleted_bot_schedules
             .retain(|id| snapshot.bot_schedules.iter().any(|s| &s.id == id));
+        self.prompt_snippets.retain(|id, (saved, _)| {
+            !snapshot
+                .prompt_snippets
+                .iter()
+                .any(|s| &s.id == id && s.revision >= saved.revision)
+        });
+        self.deleted_prompt_snippets
+            .retain(|id| snapshot.prompt_snippets.iter().any(|s| &s.id == id));
         self.pending_actions.retain(|id, _| {
             snapshot
                 .pending_actions
@@ -1755,6 +1820,14 @@ pub enum InFlightMutationKind {
         enabled: bool,
     },
     BotScheduleDelete,
+    SnippetUpdate {
+        title: Option<String>,
+        body: Option<String>,
+        scope: Option<PromptSnippetScope>,
+        project_id: Option<Option<String>>,
+        pinned: Option<bool>,
+    },
+    SnippetDelete,
     ChannelBindingDelete,
     ChannelAccountDelete,
     PairingResolve {
@@ -2243,6 +2316,38 @@ impl InFlightMutations {
                 InFlightMutationKind::BotScheduleDelete => {
                     snapshot.bot_schedules.retain(|s| s.id != entry.entity_id);
                 }
+                InFlightMutationKind::SnippetUpdate {
+                    title,
+                    body,
+                    scope,
+                    project_id,
+                    pinned,
+                } => {
+                    if let Some(snippet) = snapshot
+                        .prompt_snippets
+                        .iter_mut()
+                        .find(|s| s.id == entry.entity_id)
+                    {
+                        if let Some(t) = title {
+                            snippet.title = t.clone();
+                        }
+                        if let Some(b) = body {
+                            snippet.body = b.clone();
+                        }
+                        if let Some(sc) = scope {
+                            snippet.scope = *sc;
+                        }
+                        if let Some(pid) = project_id {
+                            snippet.project_id = pid.clone();
+                        }
+                        if let Some(p) = pinned {
+                            snippet.pinned = *p;
+                        }
+                    }
+                }
+                InFlightMutationKind::SnippetDelete => {
+                    snapshot.prompt_snippets.retain(|s| s.id != entry.entity_id);
+                }
                 InFlightMutationKind::ChannelBindingDelete => {
                     snapshot
                         .channel_bindings
@@ -2621,6 +2726,15 @@ pub const MUTATION_POLICIES: &[(&str, MutationPolicy)] = &[
         "bot.schedule.create",
         MutationPolicy::ExplicitAsync {
             reason: "Server validates cron expression and allocates schedule ID",
+        },
+    ),
+    // Prompt snippet mutations
+    ("snippet.update", MutationPolicy::Optimistic),
+    ("snippet.delete", MutationPolicy::Optimistic),
+    (
+        "snippet.create",
+        MutationPolicy::ExplicitAsync {
+            reason: "Server validates bounds and allocates authoritative snippet ID",
         },
     ),
     // Channel & pairing mutations

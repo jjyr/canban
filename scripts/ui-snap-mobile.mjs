@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
-const MOBILE_PAGES = ["mobile-diff", "mobile-insights"];
+const MOBILE_PAGES = ["mobile-diff", "mobile-insights", "mobile-chat"];
 
 function parseArgs(argv) {
   let fixturePath = null;
@@ -414,7 +414,13 @@ async function main() {
         page.on("pageerror", (err) => pageErrors.push(`${pageName}/${themeLabel}: ${err.message}`));
 
         const cardId = encodeURIComponent(fixture.card_proof_id);
-        const hash = pageName === "mobile-diff" ? `#card/${cardId}/diff` : "#settings/insights";
+        const threadId = encodeURIComponent(fixture.thread_card_id || "thread:card:" + fixture.card_proof_id);
+        const hash =
+          pageName === "mobile-diff"
+            ? `#card/${cardId}/diff`
+            : pageName === "mobile-chat"
+              ? `#chat/${threadId}`
+              : "#settings/insights";
         await page.goto(`${baseUrl}${hash}`, { waitUntil: "domcontentloaded" });
 
         if (pageName === "mobile-diff") {
@@ -422,6 +428,11 @@ async function main() {
             () =>
               document.body.innerText.includes("outbox.rs") ||
               document.body.innerText.includes("proof_strip.rs"),
+            { timeout: 20000 }
+          );
+        } else if (pageName === "mobile-chat") {
+          await page.waitForFunction(
+            () => document.body.innerText.includes("Snippets"),
             { timeout: 20000 }
           );
         } else {

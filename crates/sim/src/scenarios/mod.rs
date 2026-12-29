@@ -31,6 +31,7 @@ pub mod multihost_ui_interaction;
 pub mod notifications;
 pub mod perf_benchmark;
 pub mod project_import_export;
+pub mod prompt_snippets;
 pub mod reclaim;
 pub mod remote_faults;
 pub mod remote_host_reboot;
@@ -95,6 +96,7 @@ pub enum Scenario {
     TransportAuth,
     WorkspacesDelivery,
     ProjectImportExport,
+    PromptSnippets,
     SessionsAndAdoption,
     ReviewAndEvents,
     SchedulerCrossContention,
@@ -187,6 +189,7 @@ impl Scenario {
         Scenario::WorkflowGuardrails,
         Scenario::ExhaustiveFsm,
         Scenario::UpgradeMigration,
+        Scenario::PromptSnippets,
     ];
 
     pub fn name(&self) -> &'static str {
@@ -242,6 +245,7 @@ impl Scenario {
             Scenario::WorkflowGuardrails => "workflow_guardrails",
             Scenario::ExhaustiveFsm => "exhaustive_fsm",
             Scenario::UpgradeMigration => "upgrade_migration",
+            Scenario::PromptSnippets => "prompt_snippets",
             Scenario::Chaos => "chaos",
         }
     }
@@ -333,6 +337,7 @@ impl Scenario {
             "workflow_guardrails" | "guardrails" => Ok(Scenario::WorkflowGuardrails),
             "exhaustive_fsm" | "exhaustive" => Ok(Scenario::ExhaustiveFsm),
             "upgrade_migration" | "upgrade" | "migration" => Ok(Scenario::UpgradeMigration),
+            "prompt_snippets" | "snippets" => Ok(Scenario::PromptSnippets),
             "chaos" | "fuzz" => Ok(Scenario::Chaos),
             other => {
                 let mut expected: Vec<&str> = Self::ALL_NAMED.iter().map(Scenario::name).collect();
@@ -399,6 +404,7 @@ pub fn run_scenario(scenario: Scenario, seed: u64, ops: usize) -> Result<u64> {
         Scenario::WorkflowGuardrails => workflow_guardrails::run(seed),
         Scenario::ExhaustiveFsm => exhaustive_fsm::run(seed),
         Scenario::UpgradeMigration => upgrade_migration::run(seed),
+        Scenario::PromptSnippets => prompt_snippets::run(seed),
         Scenario::Chaos => chaos::run(seed, ops),
     }
 }

@@ -1220,8 +1220,64 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             })
             .into_element();
 
+        let snippet_count = ui.snapshot.with(|s| s.prompt_snippets.len());
+        let snippets_row = press_target()
+            .w_full()
+            .min_h(px(50.))
+            .px_4()
+            .py_2p5()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .cursor_pointer()
+            .active(|s| s.opacity(0.72))
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_3()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .child(
+                        icon_tinted(Icon::Bookmark, ACCENT)
+                            .w(px(ROW_ICON_SIZE))
+                            .h(px(ROW_ICON_SIZE))
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        text("Snippets")
+                            .text_size(px(MOBILE_BODY))
+                            .text_color(TEXT)
+                            .truncate()
+                            .min_w(px(0.)),
+                    ),
+            )
+            .child(
+                view()
+                    .flex_row()
+                    .items_center()
+                    .gap_2()
+                    .flex_shrink_0()
+                    .children(
+                        (snippet_count > 0)
+                            .then(|| mobile_footnote(snippet_count.to_string()).tabular_nums()),
+                    )
+                    .child(disclosure_chevron()),
+            )
+            .on_press(move |_: &()| {
+                trigger_haptic(Haptic::Selection);
+                state.open_sheet(MobileSheet::Snippets {
+                    thread_id: None,
+                    project_id: None,
+                    initial_body: None,
+                });
+            })
+            .into_element();
+
         let pref_rows: Vec<AnyElement> = vec![
             theme_row.into_element(),
+            snippets_row,
             insights_row,
             schedules_row,
             channels_row,

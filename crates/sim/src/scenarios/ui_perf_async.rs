@@ -1400,6 +1400,29 @@ fn assert_in_flight_kind_projected(
                 .is_some_and(|r| r.sequence >= *seq)),
             "[{phase}] notifications.read_all not optimistically projected"
         ),
+        InFlightMutationKind::SnippetUpdate {
+            title,
+            body,
+            scope,
+            project_id,
+            pinned,
+        } => ensure!(
+            snap.prompt_snippets
+                .iter()
+                .find(|s| s.id == entity_id)
+                .is_some_and(|s| {
+                    title.as_ref().is_none_or(|t| &s.title == t)
+                        && body.as_ref().is_none_or(|b| &s.body == b)
+                        && scope.is_none_or(|sc| s.scope == sc)
+                        && project_id.as_ref().is_none_or(|pid| &s.project_id == pid)
+                        && pinned.is_none_or(|p| s.pinned == p)
+                }),
+            "[{phase}] snippet.update not optimistically projected"
+        ),
+        InFlightMutationKind::SnippetDelete => ensure!(
+            !snap.prompt_snippets.iter().any(|s| s.id == entity_id),
+            "[{phase}] snippet.delete not optimistically projected"
+        ),
     }
     Ok(())
 }

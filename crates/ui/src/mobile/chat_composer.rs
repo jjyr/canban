@@ -1279,7 +1279,93 @@ impl MobileComposerDock {
                             .line_height(px(21.))
                             .text_color(TEXT),
                     );
-                let composer_model_pill = {
+                let tid_for_snippets = thread_id.clone();
+                let pinned_strip = {
+                    let tid_pin = tid_for_snippets.clone();
+                    let trigger_active = computed(move || {
+                        let text = draft.get();
+                        detect_composer_trigger(&text).is_some()
+                    });
+                    dynamic(move || {
+                        if trigger_active.get() {
+                            return view().hidden().into_element();
+                        }
+                        let chips = ui.snapshot.with(|snap| {
+                            let pid = crate::snippets::active_thread_project_id(snap, &tid_pin);
+                            crate::snippets::pinned_chips_for_context(
+                                &snap.prompt_snippets,
+                                pid.as_deref(),
+                                crate::snippets::MAX_PINNED_CHIPS,
+                            )
+                        });
+                        if chips.is_empty() {
+                            return view().hidden().into_element();
+                        }
+                        let mut row = view()
+                            .w_full()
+                            .min_w(px(0.))
+                            .overflow_hidden()
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5();
+                        for chip in chips {
+                            let tid_send = tid_pin.clone();
+                            let body_send = chip.body.clone();
+                            row = row.child(
+                                press_target()
+                                    .min_h(px(44.))
+                                    .max_w(px(160.))
+                                    .min_w(px(0.))
+                                    .flex_row()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .active(|s| s.opacity(0.72).scale(0.98))
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        if let chat_state::DirectSendOutcome::Blocked(reason) =
+                                            chat_state::send_or_queue_text(
+                                                ui,
+                                                tid_send.clone(),
+                                                body_send.clone(),
+                                            )
+                                        {
+                                            let _ = ui.operation_error.try_set(reason);
+                                        }
+                                    })
+                                    .child(
+                                        view()
+                                            .h(px(30.))
+                                            .max_w(Percentage(1.0))
+                                            .min_w(px(0.))
+                                            .px_2p5()
+                                            .rounded_full()
+                                            .bg(SURFACE)
+                                            .overflow_hidden()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .pointer_events(PointerEvents::None)
+                                            .child(
+                                                icon_tinted(Icon::Pin, ACCENT)
+                                                    .w(px(11.5))
+                                                    .h(px(11.5))
+                                                    .flex_shrink_0(),
+                                            )
+                                            .child(
+                                                text(chip.title)
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(TEXT)
+                                                    .truncate()
+                                                    .min_w(px(0.)),
+                                            ),
+                                    ),
+                            );
+                        }
+                        row.into_element()
+                    })
+                };
+                let composer_utility_row = {
                     let pill_state = computed(move || {
                         model.with(|m| {
                             (
@@ -1289,22 +1375,67 @@ impl MobileComposerDock {
                             )
                         })
                     });
+                    let tid_btn = tid_for_snippets.clone();
                     dynamic(move || {
                         let (is_external, agent, acp_label) = pill_state.get();
-                        if is_external || acp_label.trim().is_empty() {
-                            return view().hidden().into_element();
-                        }
+                        let show_model = !is_external && !acp_label.trim().is_empty();
+                        let tid_open = tid_btn.clone();
+                        let snippets_btn = press_target()
+                            .app_class(motion::CONTROL_TRANSITION)
+                            .min_h(px(44.))
+                            .flex_shrink_0()
+                            .flex_row()
+                            .items_center()
+                            .cursor_pointer()
+                            .active(|s| s.opacity(0.72).scale(0.98))
+                            .accessibility_label(Some(SharedString::from("Snippets")))
+                            .child(
+                                view()
+                                    .h(px(30.))
+                                    .px_2p5()
+                                    .rounded_full()
+                                    .bg(SURFACE)
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .pointer_events(PointerEvents::None)
+                                    .child(
+                                        icon_tinted(Icon::Bookmark, MUTED)
+                                            .w(px(12.5))
+                                            .h(px(12.5))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        text("Snippets")
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(TEXT),
+                                    ),
+                            )
+                            .on_press(move |_: &()| {
+                                trigger_haptic(Haptic::Selection);
+                                quick_model_picker_open.set(false);
+                                let pid = ui.snapshot.with_untracked(|snap| {
+                                    crate::snippets::active_thread_project_id(snap, &tid_open)
+                                });
+                                state.open_sheet(MobileSheet::Snippets {
+                                    thread_id: Some(tid_open.clone()),
+                                    project_id: pid,
+                                    initial_body: None,
+                                });
+                            });
                         view()
                             .w_full()
                             .min_w(px(0.))
                             .flex_row()
                             .items_center()
-                            .justify_start()
-                            .child(
+                            .justify_between()
+                            .gap_2()
+                            .child(if show_model {
                                 press_target()
                                     .app_class(motion::CONTROL_TRANSITION)
+                                    .flex_1()
                                     .min_h(px(44.))
-                                    .max_w(Percentage(1.0))
                                     .min_w(px(0.))
                                     .flex_row()
                                     .items_center()
@@ -1353,14 +1484,19 @@ impl MobileComposerDock {
                                     )
                                     .on_press(move |_: &()| {
                                         trigger_haptic(Haptic::Selection);
+                                        state.close_sheet();
                                         let host_id = model.with_untracked(|m| m.host_id.clone());
                                         open_quick_model_picker(
                                             ui,
                                             &host_id,
                                             quick_model_picker_open,
                                         );
-                                    }),
-                            )
+                                    })
+                                    .into_element()
+                            } else {
+                                view().flex_1().into_element()
+                            })
+                            .child(snippets_btn)
                             .into_element()
                     })
                 };
@@ -1374,7 +1510,8 @@ impl MobileComposerDock {
                     .pb(bottom_pad)
                     .bg(BACKGROUND)
                     .gap_0p5()
-                    .child(composer_model_pill)
+                    .child(pinned_strip)
+                    .child(composer_utility_row)
                     .child(
                         view()
                             .w_full()

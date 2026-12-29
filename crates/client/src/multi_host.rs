@@ -2737,6 +2737,9 @@ impl MultiHostClient {
                 | "chat.thread.update"
                 | "chat.thread.delete"
                 | "chat.mark_read"
+                | "snippet.create"
+                | "snippet.update"
+                | "snippet.delete"
         ) {
             self.record_chat_mutation_in_read_cache(host_id, method, res);
             if method == "chat.thread.create"
@@ -2752,6 +2755,22 @@ impl MultiHostClient {
             }
             if method == "chat.thread.delete"
                 && let Some(id) = res["thread_id"].as_str().filter(|s| !s.trim().is_empty())
+            {
+                self.entity_ownership.forget_acknowledged(host_id, id);
+            }
+            if method == "snippet.create"
+                && let Some(id) = res["snippet"]["id"]
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            {
+                let (tracked_id, qualified) = self.entity_ownership.claim_entity_id(host_id, &id);
+                if qualified {
+                    res["snippet"]["id"] = json!(tracked_id);
+                }
+            }
+            if method == "snippet.delete"
+                && let Some(id) = res["id"].as_str().filter(|s| !s.trim().is_empty())
             {
                 self.entity_ownership.forget_acknowledged(host_id, id);
             }

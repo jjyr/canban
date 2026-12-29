@@ -3,6 +3,7 @@ pub mod channels;
 pub mod env;
 pub mod migrations;
 pub mod orchestration;
+pub mod snippets;
 pub mod token_usage;
 pub mod vault;
 pub mod web_push;
@@ -810,6 +811,7 @@ impl Db<'_> {
             "configuration_sessions",
             "merge_batches",
             "schedule_states",
+            "prompt_snippets",
         ] {
             self.conn.execute(
                 &format!("DELETE FROM {table} WHERE project_id=?1"),
@@ -1138,6 +1140,7 @@ impl Db<'_> {
             channel_accounts: self.list_channel_accounts()?,
             channel_bindings: self.list_channel_bindings(None, None)?,
             channel_pairings: self.list_snapshot_channel_pairings(50)?,
+            prompt_snippets: self.list_prompt_snippets(MAX_PROMPT_SNIPPETS)?,
             ..Default::default()
         })
     }

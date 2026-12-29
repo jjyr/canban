@@ -24,6 +24,7 @@ pub mod orchestration;
 pub mod pairing;
 pub mod schedules;
 pub mod settings;
+mod snippets;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod terminals;
 #[cfg(target_arch = "wasm32")]
@@ -185,6 +186,11 @@ pub enum MobileSheet {
     },
     ImagePreview(crate::image_preview::ImagePreview),
     FilePreview(file_preview::MobileFilePreview),
+    Snippets {
+        thread_id: Option<String>,
+        project_id: Option<String>,
+        initial_body: Option<String>,
+    },
 }
 
 impl MobileSheet {
@@ -1563,6 +1569,15 @@ fn render_sheet_modal(ui: Ui, state: MobileState, active: MobileSheet) -> AnyEle
                 file_preview::file_preview_sheet_body(ui, req).into_element(),
             )
         }
+        MobileSheet::Snippets {
+            thread_id,
+            project_id,
+            initial_body,
+        } => (
+            "Snippets".into(),
+            snippets::snippets_sheet_body(ui, state, thread_id, project_id, initial_body)
+                .into_element(),
+        ),
     };
     chrome::mobile_sheet(title, medium_default, close_cb, body).into_element()
 }

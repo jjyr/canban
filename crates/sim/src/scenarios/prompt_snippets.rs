@@ -1,0 +1,424 @@
+//! Named DST scenario: `prompt_snippets`.
+//!
+//! Exercises Milestone 1 (Prompt Snippets) end-to-end across SQLite migration v40<->v41,
+//! AppServer CRUD & validation, `request_key` idempotency, optimistic `expected_revision`
+//! conflict rejection, host reboot persistence, `project.delete` cascade cleanup,
+//! multi-host routing (`MultiHostClient` / `EntityOwnershipIndex`: global snippets always
+//! route to `"local"` even when viewing a remote project; project snippets route to the
+//! project host and converge without ID collision), `Snapshot::strip_for_mobile()` retention,
+//! and UI projection (`visible_snippets_for_context`, `pinned_chips_for_context`,
+//! `snippet_preview`, `SnapshotProjection` optimistic overlay & rollback).
+
+use anyhow::{Context, Result, ensure};
+use canban_types::{PromptSnippet, PromptSnippetScope};
+use canban_ui::{
+    presenter::submission::{InFlightMutationKind, SnapshotProjection},
+    snippets::{
+        MAX_PINNED_CHIPS, pinned_chips_for_context, snippet_preview, visible_snippets_for_context,
+    },
+};
+use serde_json::json;
+
+use crate::{
+    oracle::InvariantOracle,
+    scenarios::finalize_digest,
+    world::{SimWorldConfig, run_with_world},
+};
+
+pub const PROMPT_SNIPPETS_REQUIRED_COVERAGE: &[&str] = &[
+    "prompt_snippets.migration_v41_roundtrip_verified",
+    "prompt_snippets.crud_and_idempotency_verified",
+    "prompt_snippets.revision_conflict_rejected",
+    "prompt_snippets.restart_persistence_verified",
+    "prompt_snippets.project_delete_cascade_verified",
+    "prompt_snippets.multihost_routing_and_convergence_verified",
+    "prompt_snippets.ui_projection_and_optimistic_verified",
+];
+
+fn verify_sqlite_v41_migration() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db_path = tmp.path().join("canban.sqlite");
+
+    drop(canban_storage::Store::open(tmp.path())?);
+    {
+        let mut conn = rusqlite::Connection::open(&db_path)?;
+        conn.execute_batch("PRAGMA foreign_keys=ON;")?;
+        canban_storage::migrations::apply(&mut conn, 40)?;
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='prompt_snippets'",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(exists == 0, "v40 downgrade must drop prompt_snippets table");
+        canban_storage::migrations::apply(&mut conn, 41)?;
+        let exists_after: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='prompt_snippets'",
+            [],
+            |r| r.get(0),
+        )?;
+        ensure!(
+            exists_after == 1,
+            "v41 upgrade must recreate prompt_snippets"
+        );
+    }
+    Ok(())
+}
+
+pub fn run(seed: u64) -> Result<u64> {
+    verify_sqlite_v41_migration()?;
+
+    let mut cfg = SimWorldConfig::desktop_default(seed, "prompt_snippets");
+    cfg.remote_hosts = vec!["remote-a".to_owned()];
+
+    run_with_world(cfg, |world| {
+        let mut oracle = InvariantOracle::default();
+        world.hit("prompt_snippets.migration_v41_roundtrip_verified");
+
+        // 1. Seed a local project and a remote project in isolated temp dirs.
+        let repo_tmp = tempfile::tempdir()?;
+        let local_repo_dir = repo_tmp.path().join("local-repo");
+        let remote_repo_dir = repo_tmp.path().join("remote-repo");
+        std::fs::create_dir_all(&local_repo_dir)?;
+        std::fs::create_dir_all(&remote_repo_dir)?;
+        let local_proj = world.server_call(
+            "local",
+            "project.create",
+            json!({
+                "name": "Local Repo",
+                "directory": local_repo_dir.display().to_string(),
+            }),
+        )?["id"]
+            .as_str()
+            .context("local project id")?
+            .to_owned();
+        let _remote_proj = world.server_call(
+            "remote-a",
+            "project.create",
+            json!({
+                "name": "Remote Repo",
+                "directory": remote_repo_dir.display().to_string(),
+            }),
+        )?["id"]
+            .as_str()
+            .context("remote project id")?
+            .to_owned();
+
+        // 2. Create Global + Project snippets on local host with explicit request_key idempotency.
+        let g1_req = json!({
+            "scope": "global",
+            "title": "APOSD Audit",
+            "body": "Review diff for shallow wrappers,\nduplicated state, and leaked complexity.",
+            "pinned": true,
+            "request_key": format!("snip-g1-{seed}"),
+        });
+        let g1_res = world.server_call("local", "snippet.create", g1_req.clone())?;
+        let g1: PromptSnippet = serde_json::from_value(g1_res["snippet"].clone())?;
+        ensure!(g1.scope == PromptSnippetScope::Global);
+        ensure!(g1.project_id.is_none());
+        ensure!(g1.pinned);
+        ensure!(g1.revision == 1);
+
+        // Repeat with identical request_key -> idempotent return of same snippet ID.
+        let g1_dup = world.server_call("local", "snippet.create", g1_req)?;
+        let g1_dup_snip: PromptSnippet = serde_json::from_value(g1_dup["snippet"].clone())?;
+        ensure!(
+            g1_dup_snip.id == g1.id,
+            "request_key must deduplicate create"
+        );
+
+        let p1_res = world.server_call(
+            "local",
+            "snippet.create",
+            json!({
+                "scope": "project",
+                "project_id": local_proj,
+                "title": "Run DST",
+                "body": "Run mise run check && mise run lint && canban-sim corpus",
+                "pinned": true,
+                "request_key": format!("snip-p1-{seed}"),
+            }),
+        )?;
+        let p1: PromptSnippet = serde_json::from_value(p1_res["snippet"].clone())?;
+        ensure!(p1.scope == PromptSnippetScope::Project);
+        ensure!(p1.project_id.as_deref() == Some(local_proj.as_str()));
+
+        // Validation guards: empty title, missing project_id for project scope, unknown project.
+        ensure!(
+            world
+                .server_call(
+                    "local",
+                    "snippet.create",
+                    json!({"scope": "global", "title": "   ", "body": "ok"})
+                )
+                .is_err(),
+            "empty title must fail"
+        );
+        ensure!(
+            world
+                .server_call(
+                    "local",
+                    "snippet.create",
+                    json!({"scope": "project", "title": "NoProj", "body": "ok"})
+                )
+                .is_err(),
+            "project snippet without project_id must fail"
+        );
+        ensure!(
+            world
+                .server_call(
+                    "local",
+                    "snippet.create",
+                    json!({"scope": "project", "project_id": "proj-missing", "title": "BadProj", "body": "ok"})
+                )
+                .is_err(),
+            "project snippet for missing project must fail"
+        );
+        world.hit("prompt_snippets.crud_and_idempotency_verified");
+
+        // 3. Update snippet + verify optimistic expected_revision conflict rejection.
+        let upd_res = world.server_call(
+            "local",
+            "snippet.update",
+            json!({
+                "id": g1.id,
+                "title": "APOSD Audit v2",
+                "pinned": false,
+                "expected_revision": 1,
+            }),
+        )?;
+        let g1_v2: PromptSnippet = serde_json::from_value(upd_res["snippet"].clone())?;
+        ensure!(g1_v2.revision == 2 && !g1_v2.pinned && g1_v2.title == "APOSD Audit v2");
+
+        ensure!(
+            world
+                .server_call(
+                    "local",
+                    "snippet.update",
+                    json!({
+                        "id": g1.id,
+                        "pinned": true,
+                        "expected_revision": 1,
+                    })
+                )
+                .is_err(),
+            "stale expected_revision must be rejected"
+        );
+        world.hit("prompt_snippets.revision_conflict_rejected");
+
+        // Re-pin g1 to rev 3 for pinned chip tests.
+        let repin_res = world.server_call(
+            "local",
+            "snippet.update",
+            json!({
+                "id": g1.id,
+                "pinned": true,
+                "expected_revision": 2,
+            }),
+        )?;
+        let g1_v3: PromptSnippet = serde_json::from_value(repin_res["snippet"].clone())?;
+        ensure!(g1_v3.revision == 3 && g1_v3.pinned);
+
+        // 4. Verify Snapshot::strip_for_mobile retains prompt_snippets + remote host reboot persistence.
+        let pre_snap = world.server("local").context("local server")?.snapshot()?;
+        ensure!(pre_snap.prompt_snippets.len() == 2);
+        let mut mobile_snap = pre_snap.clone();
+        mobile_snap.strip_for_mobile();
+        ensure!(
+            mobile_snap.prompt_snippets.len() == 2,
+            "strip_for_mobile must preserve prompt_snippets for Mobile WebUI"
+        );
+
+        // 5. Multi-host routing & convergence + remote host reboot persistence:
+        //    - Global snippet created while viewing remote project MUST route to "local".
+        //    - Project snippet created for remote project routes to "remote-a" and survives reboot.
+        world.advance(std::time::Duration::from_millis(800))?;
+        let merged_before = world.client_merged_snapshot_exec()?;
+        let remote_proj_in_client = merged_before
+            .projects
+            .iter()
+            .find(|p| p.name == "Remote Repo")
+            .context("remote project visible in merged snapshot")?
+            .id
+            .clone();
+
+        let routed_global = world.client_call(
+            "snippet.create",
+            json!({
+                "scope": "global",
+                "title": "Global From Remote View",
+                "body": "Always stored locally.",
+                "pinned": false,
+            }),
+            Some(&remote_proj_in_client),
+        )?;
+        let routed_global_snip: PromptSnippet =
+            serde_json::from_value(routed_global["snippet"].clone())?;
+        let local_after_global = world.server("local").context("local")?.snapshot()?;
+        let remote_after_global = world.server("remote-a").context("remote-a")?.snapshot()?;
+        ensure!(
+            local_after_global
+                .prompt_snippets
+                .iter()
+                .any(|s| s.id == routed_global_snip.id),
+            "global snippet created while viewing remote project must route to local host"
+        );
+        ensure!(
+            !remote_after_global
+                .prompt_snippets
+                .iter()
+                .any(|s| s.title == "Global From Remote View"),
+            "global snippet must not leak onto remote host"
+        );
+
+        let routed_remote_proj = world.client_call(
+            "snippet.create",
+            json!({
+                "scope": "project",
+                "project_id": remote_proj_in_client,
+                "title": "Remote Checks",
+                "body": "Run remote integration suite.",
+                "pinned": true,
+            }),
+            Some(&remote_proj_in_client),
+        )?;
+        let remote_snip: PromptSnippet =
+            serde_json::from_value(routed_remote_proj["snippet"].clone())?;
+        world.advance(std::time::Duration::from_millis(800))?;
+        let merged_after = world.client_merged_snapshot_exec()?;
+        ensure!(
+            merged_after.prompt_snippets.iter().any(|s| {
+                s.id == remote_snip.id
+                    && s.project_id.as_deref() == Some(remote_proj_in_client.as_str())
+            }),
+            "remote project snippet must appear in merged snapshot with remapped project_id"
+        );
+
+        // Reboot remote-a and confirm its persisted snippet survives verbatim.
+        world.reboot_host("remote-a", Default::default())?;
+        world.advance(std::time::Duration::from_millis(1200))?;
+        let remote_post_reboot = world.server("remote-a").context("remote-a")?.snapshot()?;
+        ensure!(
+            remote_post_reboot
+                .prompt_snippets
+                .iter()
+                .any(|s| s.title == "Remote Checks" && s.pinned),
+            "prompt_snippets must survive host reboot verbatim"
+        );
+        world.hit("prompt_snippets.restart_persistence_verified");
+
+        // Update and delete the remote snippet via routed client call.
+        world.client_call(
+            "snippet.update",
+            json!({
+                "id": remote_snip.id,
+                "title": "Remote Checks Updated",
+                "pinned": false,
+            }),
+            Some(&remote_proj_in_client),
+        )?;
+        world.advance(std::time::Duration::from_millis(800))?;
+        let merged_upd = world.client_merged_snapshot_exec()?;
+        ensure!(
+            merged_upd
+                .prompt_snippets
+                .iter()
+                .any(|s| s.id == remote_snip.id && s.title == "Remote Checks Updated" && !s.pinned),
+            "routed update on remote snippet must converge"
+        );
+
+        world.client_call(
+            "snippet.delete",
+            json!({ "id": remote_snip.id }),
+            Some(&remote_proj_in_client),
+        )?;
+        world.advance(std::time::Duration::from_millis(800))?;
+        let merged_del = world.client_merged_snapshot_exec()?;
+        ensure!(
+            !merged_del
+                .prompt_snippets
+                .iter()
+                .any(|s| s.id == remote_snip.id),
+            "routed delete on remote snippet must converge"
+        );
+        world.hit("prompt_snippets.multihost_routing_and_convergence_verified");
+
+        // 6. UI projection & optimistic SnapshotProjection (InFlightMutations overlay + rollback).
+        let local_snap = world.server("local").context("local")?.snapshot()?;
+        let (proj_list, glob_list) =
+            visible_snippets_for_context(&local_snap.prompt_snippets, Some(&local_proj), "");
+        ensure!(proj_list.len() == 1 && proj_list[0].id == p1.id);
+        ensure!(glob_list.len() == 2);
+
+        let chips = pinned_chips_for_context(
+            &local_snap.prompt_snippets,
+            Some(&local_proj),
+            MAX_PINNED_CHIPS,
+        );
+        ensure!(chips.len() == 2);
+        ensure!(
+            chips[0].id == p1.id && chips[1].id == g1.id,
+            "pinned chips must prioritize Project pinned before Global pinned"
+        );
+        ensure!(
+            snippet_preview("Line 1\n  Line 2\tLine 3", 60) == "Line 1 Line 2 Line 3",
+            "snippet_preview must collapse whitespace cleanly"
+        );
+
+        let mut proj = SnapshotProjection::default();
+        let tr = proj.begin_in_flight(
+            &local_snap,
+            g1.id.clone(),
+            InFlightMutationKind::SnippetUpdate {
+                title: None,
+                body: None,
+                scope: None,
+                project_id: None,
+                pinned: Some(false),
+            },
+        );
+        ensure!(
+            tr.projected
+                .as_ref()
+                .context("projected snapshot")?
+                .prompt_snippets
+                .iter()
+                .find(|s| s.id == g1.id)
+                .is_some_and(|s| !s.pinned),
+            "t=0ms optimistic unpin must apply immediately"
+        );
+        let rolled_back = proj.finish_in_flight(tr.op_id);
+        ensure!(
+            rolled_back
+                .projected
+                .as_ref()
+                .context("rolled back snapshot")?
+                .prompt_snippets
+                .iter()
+                .find(|s| s.id == g1.id)
+                .is_some_and(|s| s.pinned),
+            "failed optimistic snippet update must roll back cleanly"
+        );
+        world.hit("prompt_snippets.ui_projection_and_optimistic_verified");
+
+        // 7. Project deletion must cascade-clean project snippets while keeping Global snippets.
+        world.server_call(
+            "local",
+            "project.delete",
+            json!({ "project_id": local_proj }),
+        )?;
+        let after_del_proj = world.server("local").context("local")?.snapshot()?;
+        ensure!(
+            !after_del_proj.prompt_snippets.iter().any(|s| s.id == p1.id),
+            "deleting project must cascade-delete its project snippets"
+        );
+        ensure!(
+            after_del_proj.prompt_snippets.iter().any(|s| s.id == g1.id),
+            "deleting project must preserve global snippets"
+        );
+        world.hit("prompt_snippets.project_delete_cascade_verified");
+
+        world.advance(std::time::Duration::from_millis(800))?;
+        oracle.check_final_invariants(world)?;
+        Ok(finalize_digest(world))
+    })
+}

@@ -287,11 +287,18 @@ pub struct ThreadMessagesState {
     pub error: String,
 }
 
+/// Mutually exclusive composer footer popovers (enforced via `DisclosureState`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComposerPopover {
+    Runtime,
+    Snippets,
+}
+
 /// Per-pane UI popover and inline rename dialog state.
 #[derive(Clone, Copy)]
 pub(crate) struct ChatPopoverState {
     pub(crate) needs_you_collapsed: Signal<bool>,
-    pub(crate) acp_picker_open: Signal<bool>,
+    pub(crate) composer_popover: canban_ui_kit::DisclosureState<ComposerPopover>,
     pub(crate) conv_menu_open: Signal<bool>,
     pub(crate) branch_picker_open: Signal<bool>,
     pub(crate) rename_conv_open: Signal<bool>,
@@ -303,13 +310,25 @@ impl ChatPopoverState {
     pub(crate) fn new() -> Self {
         Self {
             needs_you_collapsed: signal(false),
-            acp_picker_open: signal(false),
+            composer_popover: canban_ui_kit::DisclosureState::new(),
             conv_menu_open: signal(false),
             branch_picker_open: signal(false),
             rename_conv_open: signal(false),
             rename_conv_thread_id: signal(String::new()),
             rename_conv_title: signal(String::new()),
         }
+    }
+
+    pub(crate) fn any_composer_popover_open(self) -> bool {
+        self.composer_popover.active().is_some()
+    }
+
+    pub(crate) fn any_composer_popover_open_untracked(self) -> bool {
+        self.composer_popover.active_untracked().is_some()
+    }
+
+    pub(crate) fn close_composer_popover(self) {
+        self.composer_popover.close();
     }
 }
 
@@ -860,7 +879,7 @@ fn open_thread_inner(ui: Ui, thread_id: String, fetch_messages: bool) {
             ui.chats.orchestration.close();
         }
         let _ = ui.chats.selected_thread.try_set(selected);
-        let _ = ui.chats.popovers.acp_picker_open.try_set(false);
+        ui.chats.popovers.close_composer_popover();
         let _ = ui.chats.popovers.conv_menu_open.try_set(false);
         let _ = ui.chats.popovers.branch_picker_open.try_set(false);
         let _ = ui.chats.popovers.rename_conv_open.try_set(false);

@@ -5,7 +5,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 pub const BASELINE: u32 = 8;
-pub const CURRENT: u32 = 40;
+pub const CURRENT: u32 = 41;
 pub struct Migration {
     pub version: u32,
     pub up: fn(&Transaction<'_>) -> Result<()>,
@@ -173,6 +173,11 @@ const STEPS: &[Migration] = &[
         version: 40,
         up: decouple_conversation_main_bot_up,
         down: decouple_conversation_main_bot_down,
+    },
+    Migration {
+        version: 41,
+        up: prompt_snippets_up,
+        down: prompt_snippets_down,
     },
 ];
 
@@ -1596,6 +1601,35 @@ fn decouple_conversation_main_bot_up(tx: &Transaction<'_>) -> Result<()> {
 fn decouple_conversation_main_bot_down(_tx: &Transaction<'_>) -> Result<()> {
     // Non-structural data cleanup (detaching legacy default `main` bot from conversations and
     // normalizing legacy `"You are Mentat,..."` instruction); safe no-op on downgrade.
+    Ok(())
+}
+
+fn prompt_snippets_up(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS prompt_snippets (\
+            id TEXT PRIMARY KEY,\
+            scope TEXT NOT NULL CHECK (scope IN ('global', 'project')),\
+            project_id TEXT NULL REFERENCES projects(id) ON DELETE CASCADE,\
+            title TEXT NOT NULL,\
+            body TEXT NOT NULL,\
+            pinned INTEGER NOT NULL DEFAULT 0,\
+            sort_order INTEGER NOT NULL DEFAULT 0,\
+            revision INTEGER NOT NULL DEFAULT 1,\
+            created_at INTEGER NOT NULL,\
+            updated_at INTEGER NOT NULL,\
+            CHECK ((scope = 'global' AND project_id IS NULL) OR (scope = 'project' AND project_id IS NOT NULL))\
+        );\
+        CREATE INDEX IF NOT EXISTS idx_prompt_snippets_scope_project \
+            ON prompt_snippets(scope, project_id, pinned DESC, sort_order ASC, updated_at DESC, id ASC);",
+    )?;
+    Ok(())
+}
+
+fn prompt_snippets_down(tx: &Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_prompt_snippets_scope_project;\
+         DROP TABLE IF EXISTS prompt_snippets;",
+    )?;
     Ok(())
 }
 

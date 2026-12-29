@@ -4800,9 +4800,10 @@ pub fn run(seed: u64) -> Result<u64> {
                     });
                     if committed_raw.is_none() {
                         // Severe loss streak during flush: temporarily lift loss while keeping
-                        // extreme WAN latency so the idempotent outbox drains, then re-arm loss.
+                        // extreme WAN latency so any in-flight RPC past DEFAULT_RPC_READ_TIMEOUT
+                        // (90s) can time out, reconnect, and drain the idempotent outbox.
                         world.set_link_fail_rate(PRIMARY_CLIENT, "devpc", 0.0);
-                        world.wait_until(20_000, |w| {
+                        world.wait_until(100_000, |w| {
                             if let Some(id) = find_committed(w)? {
                                 committed_raw = Some(id);
                                 return Ok(true);

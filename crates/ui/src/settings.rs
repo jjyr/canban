@@ -4,13 +4,14 @@ use canban_ui_kit::{tokens::*, *};
 use nsh_core::prelude::*;
 use serde_json::json;
 
-pub const SECTION_COUNT: usize = 12;
+pub const SECTION_COUNT: usize = 13;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SectionId {
     Appearance,
     Terminal,
     Environment,
+    Snippets,
     Channels,
     GitHub,
     Hosts,
@@ -27,6 +28,7 @@ impl SectionId {
         Self::Appearance,
         Self::Terminal,
         Self::Environment,
+        Self::Snippets,
         Self::Channels,
         Self::GitHub,
         Self::Hosts,
@@ -43,6 +45,7 @@ impl SectionId {
             Self::Appearance => "appearance",
             Self::Terminal => "terminal",
             Self::Environment => "environment",
+            Self::Snippets => "snippets",
             Self::Channels => "channels",
             Self::GitHub => "github",
             Self::Hosts => "hosts",
@@ -60,6 +63,7 @@ impl SectionId {
             "appearance" | "theme" => Some(Self::Appearance),
             "terminal" | "terminal-env" => Some(Self::Terminal),
             "environment" => Some(Self::Environment),
+            "snippets" | "prompt-snippets" => Some(Self::Snippets),
             "channels" | "telegram" | "channel" => Some(Self::Channels),
             "github" | "github-account" => Some(Self::GitHub),
             "hosts" => Some(Self::Hosts),
@@ -82,6 +86,7 @@ impl SectionId {
             Self::Appearance => "Appearance",
             Self::Terminal => "Terminal",
             Self::Environment => "Environment & Secrets",
+            Self::Snippets => "Snippets",
             Self::Channels => "Channels",
             Self::GitHub => "GitHub",
             Self::Hosts => "Hosts & Pairing",
@@ -1060,6 +1065,7 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                                         SectionId::Environment => {
                                             global_env_section(ui).into_element()
                                         }
+                                        SectionId::Snippets => snippets_section(ui).into_element(),
                                         SectionId::Channels => {
                                             crate::channels_settings::section_view(ui)
                                                 .into_element()
@@ -1578,5 +1584,386 @@ pub fn archived_projects_section(ui: Ui) -> impl IntoElement {
                         )
                 }))
                 .into_element()
+        }))
+}
+
+fn snippets_section(ui: Ui) -> impl IntoElement {
+    let editing_id: Signal<Option<String>> = signal(None);
+    let editing_rev = signal(1_u64);
+    let form_open = signal(false);
+    let form_title = signal(String::new());
+    let form_body = signal(String::new());
+    let form_scope = signal(canban_types::PromptSnippetScope::Global);
+    let form_project_id = signal(String::new());
+    let form_pinned = signal(false);
+    let form_error = signal(String::new());
+    let saving = signal(false);
+
+    let reset_form = move || {
+        editing_id.set(None);
+        editing_rev.set(1);
+        form_title.set(String::new());
+        form_body.set(String::new());
+        form_scope.set(canban_types::PromptSnippetScope::Global);
+        form_project_id.set(String::new());
+        form_pinned.set(false);
+        form_error.set(String::new());
+        form_open.set(false);
+    };
+
+    let submit_form = move || {
+        if saving.get_untracked() {
+            return;
+        }
+        let title = form_title.get_untracked();
+        let body = form_body.get_untracked();
+        let scope = form_scope.get_untracked();
+        let pid = form_project_id.get_untracked();
+        let project_opt = if scope == canban_types::PromptSnippetScope::Project && !pid.is_empty() {
+            Some(pid)
+        } else {
+            None
+        };
+        let pinned = form_pinned.get_untracked();
+        saving.set(true);
+        form_error.set(String::new());
+        if let Some(id) = editing_id.get_untracked() {
+            let rev = editing_rev.get_untracked();
+            crate::snippets::update_snippet(
+                ui,
+                id,
+                scope,
+                project_opt,
+                title,
+                body,
+                pinned,
+                rev,
+                move |res| {
+                    saving.set(false);
+                    match res {
+                        Ok(_) => reset_form(),
+                        Err(err) => form_error.set(err),
+                    }
+                },
+            );
+        } else {
+            crate::snippets::create_snippet(
+                ui,
+                scope,
+                project_opt,
+                title,
+                body,
+                pinned,
+                move |res| {
+                    saving.set(false);
+                    match res {
+                        Ok(_) => reset_form(),
+                        Err(err) => form_error.set(err),
+                    }
+                },
+            );
+        }
+    };
+
+    let header_actions = compact_action(
+        move || if form_open.get() { "Cancel" } else { "+ New" },
+        Variant::Secondary,
+        move |_| {
+            if form_open.get_untracked() {
+                reset_form();
+            } else {
+                reset_form();
+                form_open.set(true);
+            }
+        },
+    );
+
+    settings_section("Snippets", "")
+        .trailing(header_actions)
+        .child(when(
+            move || form_open.get(),
+            move || {
+                let projects = ui.snapshot.with(|s| {
+                    s.projects
+                        .iter()
+                        .map(|p| (p.id.clone(), p.name.clone()))
+                        .collect::<Vec<_>>()
+                });
+                let has_projects = !projects.is_empty();
+                let first_pid = projects
+                    .first()
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_default();
+                settings_group()
+                    .title(if editing_id.with(Option::is_some) {
+                        "EDIT SNIPPET"
+                    } else {
+                        "NEW SNIPPET"
+                    })
+                    .row(
+                        view()
+                            .py_3()
+                            .gap_2p5()
+                            .child(
+                                nsh_base::input()
+                                    .w_full()
+                                    .h(px(32.))
+                                    .px_2p5()
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(INSET)
+                                    .text_size(px(13.))
+                                    .text_color(TEXT)
+                                    .placeholder("Title")
+                                    .value(move || form_title.get())
+                                    .on_change(move |v: &str| {
+                                        form_title.set(v.to_owned());
+                                    }),
+                            )
+                            .child(when(
+                                move || has_projects,
+                                move || {
+                                    let fp = first_pid.clone();
+                                    let projects_for_list = projects.clone();
+                                    view()
+                                        .flex_row()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            segmented()
+                                                .child(compact_segment(
+                                                    "Global",
+                                                    None,
+                                                    move || {
+                                                        form_scope.get()
+                                                            == canban_types::PromptSnippetScope::Global
+                                                    },
+                                                    move |_| {
+                                                        form_scope.set(
+                                                            canban_types::PromptSnippetScope::Global,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(compact_segment(
+                                                    "Project",
+                                                    None,
+                                                    move || {
+                                                        form_scope.get()
+                                                            == canban_types::PromptSnippetScope::Project
+                                                    },
+                                                    move |_| {
+                                                        form_scope.set(
+                                                            canban_types::PromptSnippetScope::Project,
+                                                        );
+                                                        if form_project_id
+                                                            .with_untracked(String::is_empty)
+                                                        {
+                                                            form_project_id.set(fp.clone());
+                                                        }
+                                                    },
+                                                )),
+                                        )
+                                        .child(when(
+                                            move || {
+                                                form_scope.get()
+                                                    == canban_types::PromptSnippetScope::Project
+                                            },
+                                            move || {
+                                                let mut row = view()
+                                                    .flex_row()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap_1();
+                                                for (pid, pname) in projects_for_list.clone() {
+                                                    let pid_cmp = pid.clone();
+                                                    let pid_set = pid.clone();
+                                                    row = row.child(
+                                                        press_target()
+                                                            .h(px(26.))
+                                                            .px_2()
+                                                            .rounded(px(RADIUS_SM))
+                                                            .bg(move || {
+                                                                if form_project_id.get() == pid_cmp
+                                                                {
+                                                                    SELECTED.resolve()
+                                                                } else {
+                                                                    INSET.resolve()
+                                                                }
+                                                            })
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .on_press(move || {
+                                                                form_project_id
+                                                                    .set(pid_set.clone());
+                                                            })
+                                                            .child(
+                                                                label(pname)
+                                                                    .text_size(px(12.))
+                                                                    .text_color(TEXT),
+                                                            ),
+                                                    );
+                                                }
+                                                row
+                                            },
+                                        ))
+                                },
+                            ))
+                            .child(
+                                nsh_base::input()
+                                    .multiline(true)
+                                    .w_full()
+                                    .h(px(96.))
+                                    .px_2p5()
+                                    .py_2()
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(INSET)
+                                    .text_size(px(13.))
+                                    .text_color(TEXT)
+                                    .placeholder("Prompt text")
+                                    .value(move || form_body.get())
+                                    .on_change(move |v: &str| {
+                                        form_body.set(v.to_owned());
+                                    }),
+                            )
+                            .child(when(
+                                move || !form_error.with(String::is_empty),
+                                move || {
+                                    label(move || form_error.get())
+                                        .text_xs()
+                                        .text_color(DANGER)
+                                },
+                            ))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_end()
+                                    .gap_2()
+                                    .child(compact_action("Cancel", Variant::Quiet, move |_| {
+                                        reset_form();
+                                    }))
+                                    .child(
+                                        compact_action("Save", Variant::Primary, move |_| {
+                                            submit_form()
+                                        })
+                                        .disabled(move || saving.get()),
+                                    ),
+                            ),
+                    )
+            },
+        ))
+        .child(dynamic(move || {
+            let (mut snippets, project_names) = ui.snapshot.with(|s| {
+                let map = s
+                    .projects
+                    .iter()
+                    .map(|p| (p.id.clone(), p.name.clone()))
+                    .collect::<std::collections::BTreeMap<_, _>>();
+                (s.prompt_snippets.clone(), map)
+            });
+            crate::snippets::sort_snippets(&mut snippets);
+            if snippets.is_empty() {
+                return settings_group()
+                    .title("SAVED SNIPPETS")
+                    .row(view().py_3().child(muted("No snippets").text_size(px(13.))))
+                    .into_element();
+            }
+            let mut group = settings_group().title("SAVED SNIPPETS");
+            for snippet in snippets {
+                let scope_label = match snippet.scope {
+                    canban_types::PromptSnippetScope::Global => "Global".to_owned(),
+                    canban_types::PromptSnippetScope::Project => snippet
+                        .project_id
+                        .as_deref()
+                        .and_then(|pid| project_names.get(pid))
+                        .cloned()
+                        .unwrap_or_else(|| "Project".to_owned()),
+                };
+                let preview = crate::snippets::snippet_preview(&snippet.body, 140);
+                let s_pin = snippet.clone();
+                let s_edit = snippet.clone();
+                let id_del = snippet.id.clone();
+                let is_pinned = snippet.pinned;
+                let row = view()
+                    .py_2p5()
+                    .min_w(px(0.))
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_0p5()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        label(snippet.title.clone())
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .truncate(),
+                                    )
+                                    .child(
+                                        label(scope_label)
+                                            .text_xs()
+                                            .text_color(MUTED),
+                                    ),
+                            )
+                            .child(muted(preview).text_xs().truncate()),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                press_target()
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .rounded(px(RADIUS_SM))
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(INSET))
+                                    .accessibility_label(if is_pinned {
+                                        "Unpin snippet"
+                                    } else {
+                                        "Pin snippet"
+                                    })
+                                    .on_press(move || {
+                                        crate::snippets::toggle_pin_snippet(ui, &s_pin);
+                                    })
+                                    .child(
+                                        icon_tinted(
+                                            Icon::Pin,
+                                            if is_pinned { ACCENT } else { MUTED },
+                                        )
+                                        .w(px(13.))
+                                        .h(px(13.)),
+                                    ),
+                            )
+                            .child(compact_action("Edit", Variant::Quiet, move |_| {
+                                editing_id.set(Some(s_edit.id.clone()));
+                                editing_rev.set(s_edit.revision);
+                                form_title.set(s_edit.title.clone());
+                                form_body.set(s_edit.body.clone());
+                                form_scope.set(s_edit.scope);
+                                form_project_id.set(
+                                    s_edit.project_id.clone().unwrap_or_default(),
+                                );
+                                form_pinned.set(s_edit.pinned);
+                                form_error.set(String::new());
+                                form_open.set(true);
+                            }))
+                            .child(compact_action("Delete", Variant::Danger, move |_| {
+                                crate::snippets::delete_snippet(ui, id_del.clone());
+                            })),
+                    );
+                group = group.row(row);
+            }
+            group.into_element()
         }))
 }
