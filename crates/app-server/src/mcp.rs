@@ -393,8 +393,8 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "task_id": { "type": "string" },
-                    "outcome": { "type": "string" },
+                    "task_id": { "type": "string", "description": "Task (card) ID or sequence number. Optional when called from a task-scoped session." },
+                    "outcome": { "type": "string", "enum": ["working", "completed", "backlog", "blocked", "failed"] },
                     "summary": { "type": "string" }
                 },
                 "required": ["outcome"]
@@ -539,7 +539,7 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
                 "type": "object",
                 "properties": {
                     "batch_id": { "type": "string" },
-                    "outcome": { "type": "string" },
+                    "outcome": { "type": "string", "enum": ["working", "completed", "blocked", "failed"] },
                     "summary": { "type": "string" }
                 },
                 "required": ["outcome"]
@@ -1333,6 +1333,259 @@ impl AppMcpExecutor<'_> {
         })))
     }
 
+    fn normalize_report_outcome_params(&self, arguments: Value, claims: &McpTokenClaims) -> Value {
+        let mut params = normalize_task_id_params(arguments, true);
+        if !params.is_object() {
+            params = json!({});
+        }
+        let inferred_thread = self.resolve_thread_for_claims(&params, claims);
+        if let Some(obj) = params.as_object_mut() {
+            let has_state = obj
+                .get("state")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_state && let Some(outcome) = obj.remove("outcome") {
+                obj.insert("state".to_owned(), outcome);
+            }
+            let has_message = obj
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_message && let Some(summary) = obj.remove("summary") {
+                obj.insert("message".to_owned(), summary);
+            }
+            let has_request_key = obj
+                .get("request_key")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_request_key {
+                obj.insert(
+                    "request_key".to_owned(),
+                    json!(format!("mcp-report-{}", self.server.next_id())),
+                );
+            }
+            if let Some(raw_cid) = obj.get("card_id").and_then(Value::as_str).map(str::trim)
+                && let Some(stripped) = raw_cid.strip_prefix("thread:card:")
+                && !stripped.is_empty()
+            {
+                obj.insert("card_id".to_owned(), json!(stripped));
+            }
+            let has_project_id = obj
+                .get("project_id")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_project_id {
+                let inferred_project = claims
+                    .scope_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        claims
+                            .resource_ref
+                            .as_ref()
+                            .and_then(|r| r.scope_id.as_deref())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(pid) = inferred_project {
+                    obj.insert("project_id".to_owned(), json!(pid));
+                }
+            }
+            let has_card_target = obj.get("card_id").is_some_and(|v| {
+                v.as_str().is_some_and(|s| !s.trim().is_empty()) || v.as_u64().is_some()
+            }) || obj.get("card").is_some_and(|v| !v.is_null());
+            let is_non_card_report = obj
+                .get("batch_id")
+                .or_else(|| obj.get("batch"))
+                .or_else(|| obj.get("schedule_run_id"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_card_target && !is_non_card_report {
+                let inferred_card_id = claims
+                    .resource_ref
+                    .as_ref()
+                    .and_then(|r| {
+                        let trimmed = r.id.trim();
+                        if trimmed.is_empty() {
+                            return None;
+                        }
+                        if r.kind == "card" {
+                            Some(
+                                trimmed
+                                    .strip_prefix("thread:card:")
+                                    .unwrap_or(trimmed)
+                                    .to_owned(),
+                            )
+                        } else {
+                            trimmed
+                                .strip_prefix("thread:card:")
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        }
+                    })
+                    .or_else(|| {
+                        inferred_thread
+                            .strip_prefix("thread:card:")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    });
+                if let Some(cid) = inferred_card_id {
+                    obj.insert("card_id".to_owned(), json!(cid));
+                }
+            }
+        }
+        params
+    }
+
+    fn normalize_batch_report_params(&self, arguments: Value) -> Value {
+        let mut params = if arguments.is_object() {
+            arguments
+        } else {
+            json!({})
+        };
+        if let Some(obj) = params.as_object_mut() {
+            let has_state = obj
+                .get("state")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_state && let Some(outcome) = obj.remove("outcome") {
+                obj.insert("state".to_owned(), outcome);
+            }
+            let has_message = obj
+                .get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_message && let Some(summary) = obj.remove("summary") {
+                obj.insert("message".to_owned(), summary);
+            }
+            let has_request_key = obj
+                .get("request_key")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            if !has_request_key {
+                obj.insert(
+                    "request_key".to_owned(),
+                    json!(format!("mcp-batch-report-{}", self.server.next_id())),
+                );
+            }
+        }
+        params
+    }
+
+    fn execute_workflow_gate_decision(
+        &self,
+        arguments: Value,
+        decision: &str,
+    ) -> Result<McpToolCallResult> {
+        let mut params = normalize_task_id_params(arguments, true);
+        if !params.is_object() {
+            params = json!({});
+        }
+        if let Some(obj) = params.as_object_mut() {
+            obj.remove("execution");
+            obj.insert("decision".to_owned(), json!(decision));
+            let needs_run_id = obj
+                .get("run_id")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty());
+            let needs_visit = obj.get("visit").is_none_or(Value::is_null);
+            let needs_revision = obj.get("revision").is_none_or(Value::is_null);
+            if needs_run_id || needs_visit || needs_revision {
+                let (run_id, visit, revision) = {
+                    let store = self.server.store.lock().unwrap();
+                    let db = store.db();
+                    let card = super::resolve_card(db, &Value::Object(obj.clone()))?;
+                    let run = db
+                        .list::<WorkflowRun>()?
+                        .into_iter()
+                        .find(|r| r.card_id.as_deref() == Some(card.id.as_str()) && r.active())
+                        .context("No active workflow run waiting for gate decision on this task")?;
+                    (run.id, run.visit, card.revision)
+                };
+                if needs_run_id {
+                    obj.insert("run_id".to_owned(), json!(run_id));
+                }
+                if needs_visit {
+                    obj.insert("visit".to_owned(), json!(visit));
+                }
+                if needs_revision {
+                    obj.insert("revision".to_owned(), json!(revision));
+                }
+            }
+        }
+        let res = self.server.call("workflow.decide", params)?;
+        Ok(McpToolCallResult::json(res))
+    }
+
+    fn normalize_workflow_authoring_params(
+        &self,
+        arguments: Value,
+        claims: &McpTokenClaims,
+    ) -> Result<Value> {
+        if arguments.get("sources").is_some_and(Value::is_array) {
+            return Ok(arguments);
+        }
+        let Some(source) = arguments.get("source").and_then(Value::as_str) else {
+            return Ok(arguments);
+        };
+        let project_id = arguments
+            .get("project_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                claims
+                    .scope_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or(GLOBAL_PROJECT_ID);
+        let current = self
+            .server
+            .call("workflow.sources", json!({ "project_id": project_id }))?;
+        let filename = arguments
+            .get("filename")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("development.yaml");
+        let mut merged_sources = Vec::new();
+        let mut replaced = false;
+        if let Some(existing) = current.get("sources").and_then(Value::as_array) {
+            for item in existing {
+                let item_name = item
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if item_name == filename {
+                    merged_sources.push(json!({ "filename": filename, "source": source }));
+                    replaced = true;
+                } else if let Some(item_src) = item.get("source").and_then(Value::as_str) {
+                    merged_sources.push(json!({ "filename": item_name, "source": item_src }));
+                }
+            }
+        }
+        if !replaced {
+            merged_sources.push(json!({ "filename": filename, "source": source }));
+        }
+        let mut out = json!({
+            "project_id": current["project_id"],
+            "revision": current["revision"],
+            "sources": merged_sources,
+        });
+        if let Some(req_key) = arguments
+            .get("request_key")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            out["request_key"] = json!(req_key);
+        }
+        Ok(out)
+    }
+
     pub(crate) fn execute_tool_inner(
         &self,
         tool_name: &str,
@@ -1520,7 +1773,15 @@ impl AppMcpExecutor<'_> {
                 Ok(McpToolCallResult::json(json!({ "actions": actions })))
             }
             "canban_retry_schedule" => {
-                let res = self.server.call("schedule.run", arguments)?;
+                let mut params = if arguments.is_object() {
+                    arguments
+                } else {
+                    json!({})
+                };
+                if let Some(obj) = params.as_object_mut() {
+                    obj.remove("execution");
+                }
+                let res = self.server.call("schedule.trigger", params)?;
                 Ok(McpToolCallResult::json(res))
             }
             "canban_autopilot_status" => {
@@ -1759,26 +2020,20 @@ impl AppMcpExecutor<'_> {
                 let res = self.server.call("workflow.trigger", params)?;
                 Ok(McpToolCallResult::json(res))
             }
-            "canban_approve_gate" => {
-                let params = normalize_task_id_params(arguments, false);
-                let res = self.server.call("review.approve", params)?;
-                Ok(McpToolCallResult::json(res))
-            }
-            "canban_rework_gate" => {
-                let params = normalize_task_id_params(arguments, false);
-                let res = self.server.call("review.rework", params)?;
-                Ok(McpToolCallResult::json(res))
-            }
+            "canban_approve_gate" => self.execute_workflow_gate_decision(arguments, "approve"),
+            "canban_rework_gate" => self.execute_workflow_gate_decision(arguments, "rework"),
             "canban_workflow_check" => {
-                let res = self.server.call("workflow.check", arguments)?;
+                let params = self.normalize_workflow_authoring_params(arguments, claims)?;
+                let res = self.server.call("workflow.check", params)?;
                 Ok(McpToolCallResult::json(res))
             }
             "canban_workflow_apply" => {
-                let res = self.server.call("workflow.apply", arguments)?;
+                let params = self.normalize_workflow_authoring_params(arguments, claims)?;
+                let res = self.server.call("workflow.apply", params)?;
                 Ok(McpToolCallResult::json(res))
             }
             "canban_report_outcome" => {
-                let params = normalize_task_id_params(arguments, false);
+                let params = self.normalize_report_outcome_params(arguments, claims);
                 let res = self.server.call("execution.report", params)?;
                 Ok(McpToolCallResult::json(res))
             }
@@ -2006,12 +2261,13 @@ impl AppMcpExecutor<'_> {
                 Ok(McpToolCallResult::json(res))
             }
             "canban_batch_report" => {
-                let res = self.server.call("batch.report", arguments)?;
+                let params = self.normalize_batch_report_params(arguments);
+                let res = self.server.call("batch.report", params)?;
                 Ok(McpToolCallResult::json(res))
             }
             "canban_get_diff" => {
-                let params = normalize_task_id_params(arguments, false);
-                let res = self.server.call("git.diff", params)?;
+                let params = normalize_task_id_params(arguments, true);
+                let res = self.server.call("review.preview", params)?;
                 Ok(McpToolCallResult::json(res))
             }
             "canban_review_get_task" => {

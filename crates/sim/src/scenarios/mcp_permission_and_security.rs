@@ -18,7 +18,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use canban_bots::{
-    MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PermissionMode, PermissionPolicy, SourceTrust,
+    MAIN_BOT_ID, MAIN_THREAD_ID, PendingAction, PermissionMode, PermissionPolicy, ResourceRef,
+    SourceTrust,
 };
 use canban_mcp::{
     ERR_METHOD_NOT_FOUND, ERR_UNAUTHORIZED, JSONRPC_VERSION, JsonRpcId, JsonRpcRequest,
@@ -281,6 +282,20 @@ pub fn run(seed: u64) -> Result<u64> {
                     desc["annotations"]
                 );
             }
+
+            let report_outcome_desc = find_tool("canban_report_outcome")
+                .context("expected canban_report_outcome in tools/list")?;
+            let outcome_enum: Vec<&str> =
+                report_outcome_desc["inputSchema"]["properties"]["outcome"]["enum"]
+                    .as_array()
+                    .context("canban_report_outcome must document outcome enum values")?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+            ensure!(
+                outcome_enum == vec!["working", "completed", "backlog", "blocked", "failed"],
+                "unexpected canban_report_outcome outcome enum: {outcome_enum:?}"
+            );
 
             let _ = stop_tx.send(true);
             drop(w);
@@ -731,6 +746,210 @@ pub fn run(seed: u64) -> Result<u64> {
             untrusted_update_task_val["status"].as_str() == Some("pending_approval"),
             "bot-less UntrustedExternal canban_update_task must require approval, got: {untrusted_update_task_val}"
         );
+
+        // 4e. Schema-compliant `canban_report_outcome` on a card-scoped token:
+        //     `{ outcome, summary }` with NO `state`, NO `request_key`, and omitted `task_id`
+        //     must succeed (`accepted: true`) and record `blocked`, `backlog`, and `completed`
+        //     transitions accurately, while preserving legacy `state`/`message`/`request_key` aliases.
+        let outcome_repo_tmp = tempfile::tempdir().context("create temp repo for outcome test")?;
+        let outcome_proj = world.server_call(
+            TARGET_HOST,
+            "project.create",
+            json!({
+                "name": "MCP Outcome Project",
+                "directory": outcome_repo_tmp.path().display().to_string(),
+            }),
+        )?;
+        let outcome_pid = outcome_proj["id"]
+            .as_str()
+            .context("outcome project id")?
+            .to_owned();
+        let stages = outcome_proj["workflow"]["stages"]
+            .as_array()
+            .context("outcome project workflow stages")?;
+        let backlog_stage = stages
+            .first()
+            .and_then(|s| s["id"].as_str())
+            .unwrap_or("backlog")
+            .to_owned();
+        let active_stage = stages
+            .get(1)
+            .and_then(|s| s["id"].as_str())
+            .unwrap_or("develop")
+            .to_owned();
+        let outcome_card = world.server_call(
+            TARGET_HOST,
+            "card.create",
+            json!({
+                "project_id": outcome_pid,
+                "title": "Schema-Compliant Report Outcome Card",
+                "body": "Exercises canban_report_outcome schema-to-RPC mapping.",
+            }),
+        )?;
+        let outcome_card_id = outcome_card["id"]
+            .as_str()
+            .context("outcome card id")?
+            .to_owned();
+        let outcome_card_number = outcome_card["number"]
+            .as_u64()
+            .context("outcome card number")?;
+        let outcome_card_rev = outcome_card["revision"]
+            .as_u64()
+            .context("outcome card revision")?;
+        if outcome_card["stage"].as_str() != Some(active_stage.as_str()) {
+            let _ = world.server_call(
+                TARGET_HOST,
+                "card.move",
+                json!({
+                    "card_id": outcome_card_id,
+                    "stage": active_stage,
+                    "revision": outcome_card_rev,
+                }),
+            )?;
+        }
+
+        let card_scoped_token = srv.mcp_registry().issue_token(
+            "sess-card-scoped-outcome",
+            McpTokenClaims {
+                actor_kind: McpActorKind::CardAgent,
+                bot_id: None,
+                scope_id: Some(outcome_pid.clone()),
+                resource_ref: Some(ResourceRef::new(
+                    "card",
+                    outcome_card_id.clone(),
+                    Some(outcome_pid.clone()),
+                )),
+                source_trust: McpSourceTrust::TrustedOwner,
+                enabled_toolsets: vec!["core".into(), "workflow".into(), "kanban".into()],
+                issued_at: srv.now_ms() as i64,
+                expires_at: None,
+            },
+        )?;
+
+        // 4e-1: `outcome: "blocked"` with omitted `task_id`, no `state`, no `request_key`.
+        let blocked_resp = srv
+            .mcp_call_in_process(
+                &card_scoped_token,
+                tool_call_req(
+                    3801,
+                    "canban_report_outcome",
+                    json!({
+                        "outcome": "blocked",
+                        "summary": "Blocked awaiting API clarification",
+                    }),
+                ),
+            )
+            .context("expected response for schema-compliant blocked canban_report_outcome")?;
+        let blocked_val = parse_tool_json(&blocked_resp)?;
+        ensure!(
+            blocked_val["accepted"].as_bool() == Some(true)
+                && blocked_val["recorded_state"].as_str() == Some("blocked")
+                && blocked_val["card_id"].as_str() == Some(outcome_card_id.as_str()),
+            "schema-compliant blocked canban_report_outcome must succeed, got: {blocked_val}"
+        );
+        let card_after_blocked = srv
+            .snapshot()?
+            .cards
+            .into_iter()
+            .find(|c| c.id == outcome_card_id)
+            .context("outcome card missing after blocked report")?;
+        ensure!(
+            card_after_blocked.attention.is_some(),
+            "blocked outcome must set card attention, got: {:?}",
+            card_after_blocked.attention
+        );
+
+        // 4e-2: `outcome: "backlog"` with omitted `task_id`, no `state`, no `request_key`.
+        let backlog_resp = srv
+            .mcp_call_in_process(
+                &card_scoped_token,
+                tool_call_req(
+                    3802,
+                    "canban_report_outcome",
+                    json!({
+                        "outcome": "backlog",
+                        "summary": "Returning to backlog pending dependency",
+                    }),
+                ),
+            )
+            .context("expected response for schema-compliant backlog canban_report_outcome")?;
+        let backlog_val = parse_tool_json(&backlog_resp)?;
+        ensure!(
+            backlog_val["accepted"].as_bool() == Some(true)
+                && backlog_val["recorded_state"].as_str() == Some("backlog")
+                && backlog_val["card_id"].as_str() == Some(outcome_card_id.as_str()),
+            "schema-compliant backlog canban_report_outcome must succeed, got: {backlog_val}"
+        );
+        let card_after_backlog = srv
+            .snapshot()?
+            .cards
+            .into_iter()
+            .find(|c| c.id == outcome_card_id)
+            .context("outcome card missing after backlog report")?;
+        ensure!(
+            card_after_backlog.stage == backlog_stage && card_after_backlog.attention.is_none(),
+            "backlog outcome must return card to '{backlog_stage}' and clear attention, got stage='{}', attention={:?}",
+            card_after_backlog.stage,
+            card_after_backlog.attention
+        );
+
+        // 4e-3: `outcome: "completed"` with numeric string `task_id` (`"1"`), no `state`, no `request_key`.
+        let completed_resp = srv
+            .mcp_call_in_process(
+                &card_scoped_token,
+                tool_call_req(
+                    3803,
+                    "canban_report_outcome",
+                    json!({
+                        "task_id": outcome_card_number.to_string(),
+                        "outcome": "completed",
+                        "summary": "Completed task cleanly via schema fields",
+                    }),
+                ),
+            )
+            .context("expected response for schema-compliant completed canban_report_outcome")?;
+        let completed_val = parse_tool_json(&completed_resp)?;
+        ensure!(
+            completed_val["accepted"].as_bool() == Some(true)
+                && completed_val["recorded_state"].as_str() == Some("completed")
+                && completed_val["card_id"].as_str() == Some(outcome_card_id.as_str()),
+            "schema-compliant completed canban_report_outcome with numeric task_id must succeed, got: {completed_val}"
+        );
+
+        // 4e-4: Legacy `execution.report` aliases (`state`, `message`, `request_key`, `card_id`) + idempotent replay.
+        let legacy_key = format!("legacy-mcp-report-{seed}");
+        let legacy_args = json!({
+            "card_id": outcome_card_id,
+            "state": "working",
+            "message": "Legacy alias heartbeat",
+            "request_key": legacy_key,
+        });
+        let legacy_first = parse_tool_json(
+            &srv.mcp_call_in_process(
+                &card_scoped_token,
+                tool_call_req(3804, "canban_report_outcome", legacy_args.clone()),
+            )
+            .context("expected response for legacy canban_report_outcome")?,
+        )?;
+        ensure!(
+            legacy_first["accepted"].as_bool() == Some(true)
+                && legacy_first["duplicate"].as_bool() == Some(false)
+                && legacy_first["recorded_state"].as_str() == Some("working"),
+            "legacy canban_report_outcome must succeed, got: {legacy_first}"
+        );
+        let legacy_replay = parse_tool_json(
+            &srv.mcp_call_in_process(
+                &card_scoped_token,
+                tool_call_req(3805, "canban_report_outcome", legacy_args),
+            )
+            .context("expected response for idempotent replay of canban_report_outcome")?,
+        )?;
+        ensure!(
+            legacy_replay["accepted"].as_bool() == Some(true)
+                && legacy_replay["duplicate"].as_bool() == Some(true),
+            "replayed request_key must be idempotent duplicate, got: {legacy_replay}"
+        );
+        world.hit("mcp.report_outcome_schema_verified");
 
         // Approve the pending post and verify it executes cleanly.
         let resolved_post = world.client_call(
