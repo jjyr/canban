@@ -3,6 +3,15 @@ use anyhow::{Context, Result};
 use canban_types::{PromptSnippet, PromptSnippetScope};
 use rusqlite::{OptionalExtension, Row, params};
 
+/// Aggregate UTF-8 byte ceiling across all stored prompt snippets (`title.len() + body.len()`),
+/// keeping `Snapshot.prompt_snippets` well below the 512 KiB `Snapshot` ceiling on both
+/// Desktop and Mobile.
+pub const MAX_PROMPT_SNIPPETS_TOTAL_BYTES: usize = 128 * 1024;
+
+pub fn prompt_snippet_bytes(title: &str, body: &str) -> usize {
+    title.len().saturating_add(body.len())
+}
+
 fn prompt_snippet_from_row(row: &Row<'_>) -> rusqlite::Result<PromptSnippet> {
     let scope_raw: String = row.get(1)?;
     let pinned_i: i64 = row.get(5)?;
@@ -40,11 +49,50 @@ impl Db<'_> {
         Ok(out)
     }
 
+    pub fn list_prompt_snippets_bounded(
+        &self,
+        limit: usize,
+        max_total_bytes: usize,
+    ) -> Result<Vec<PromptSnippet>> {
+        let all = self.list_prompt_snippets(limit)?;
+        let mut out = Vec::with_capacity(all.len());
+        let mut total_bytes = 0usize;
+        for snippet in all {
+            let sz = prompt_snippet_bytes(&snippet.title, &snippet.body);
+            if total_bytes.saturating_add(sz) > max_total_bytes {
+                continue;
+            }
+            total_bytes = total_bytes.saturating_add(sz);
+            out.push(snippet);
+        }
+        Ok(out)
+    }
+
     pub fn count_prompt_snippets(&self) -> Result<usize> {
         let count: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM prompt_snippets", [], |r| r.get(0))?;
         Ok(count.max(0) as usize)
+    }
+
+    /// Total UTF-8 byte size (`title.len() + body.len()`) across all stored prompt snippets,
+    /// optionally excluding one snippet ID (used when validating `snippet.update`).
+    pub fn total_prompt_snippets_bytes(&self, exclude_id: Option<&str>) -> Result<usize> {
+        let total: i64 = match exclude_id {
+            Some(id) => self.conn.query_row(
+                "SELECT COALESCE(SUM(LENGTH(CAST(title AS BLOB)) + LENGTH(CAST(body AS BLOB))), 0) \
+                 FROM prompt_snippets WHERE id != ?1",
+                [id],
+                |r| r.get(0),
+            )?,
+            None => self.conn.query_row(
+                "SELECT COALESCE(SUM(LENGTH(CAST(title AS BLOB)) + LENGTH(CAST(body AS BLOB))), 0) \
+                 FROM prompt_snippets",
+                [],
+                |r| r.get(0),
+            )?,
+        };
+        Ok(total.max(0) as usize)
     }
 
     pub fn get_prompt_snippet(&self, id: &str) -> Result<Option<PromptSnippet>> {

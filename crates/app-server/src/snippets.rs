@@ -1,5 +1,6 @@
 use crate::AppServer;
 use anyhow::{Result, bail, ensure};
+use canban_storage::snippets::{MAX_PROMPT_SNIPPETS_TOTAL_BYTES, prompt_snippet_bytes};
 use canban_types::{
     MAX_PROMPT_SNIPPET_BODY_CHARS, MAX_PROMPT_SNIPPET_TITLE_CHARS, MAX_PROMPT_SNIPPETS, Project,
     PromptSnippet, PromptSnippetScope,
@@ -91,6 +92,12 @@ impl AppServer {
                 count < MAX_PROMPT_SNIPPETS,
                 "prompt snippet limit ({MAX_PROMPT_SNIPPETS}) reached"
             );
+            let current_bytes = db.total_prompt_snippets_bytes(None)?;
+            let next_bytes = current_bytes.saturating_add(prompt_snippet_bytes(&title, &body));
+            ensure!(
+                next_bytes <= MAX_PROMPT_SNIPPETS_TOTAL_BYTES,
+                "prompt snippets total size ({next_bytes} bytes) exceeds limit ({MAX_PROMPT_SNIPPETS_TOTAL_BYTES} bytes)"
+            );
             if let Some(pid) = project_id.as_deref() {
                 db.get::<Project>(pid)
                     .map_err(|_| anyhow::anyhow!("project '{pid}' not found"))?;
@@ -173,6 +180,13 @@ impl AppServer {
                         .map_err(|_| anyhow::anyhow!("project '{pid}' not found"))?;
                 }
             }
+            let other_bytes = db.total_prompt_snippets_bytes(Some(&id))?;
+            let next_bytes =
+                other_bytes.saturating_add(prompt_snippet_bytes(&snippet.title, &snippet.body));
+            ensure!(
+                next_bytes <= MAX_PROMPT_SNIPPETS_TOTAL_BYTES,
+                "prompt snippets total size ({next_bytes} bytes) exceeds limit ({MAX_PROMPT_SNIPPETS_TOTAL_BYTES} bytes)"
+            );
             snippet.revision = snippet.revision.saturating_add(1);
             snippet.updated_at = now;
             db.update_prompt_snippet(&snippet)?;

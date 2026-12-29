@@ -1989,15 +1989,29 @@ impl AppMcpExecutor<'_> {
                             .map(str::to_owned)
                     {
                         let inferred_entry = {
+                            let target_thread_id = obj
+                                .get("thread_id")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty());
                             let store = self.server.store.lock().unwrap();
                             let db = store.db();
-                            db.list::<canban_types::WorkflowSource>()
-                                .ok()
-                                .and_then(|sources| {
-                                    sources
-                                        .into_iter()
-                                        .find(|s| s.workflow_id == wf_id && s.enabled)
+                            target_thread_id
+                                .and_then(|tid| {
+                                    crate::workflow_trigger::resolve_thread_project_id(db, tid)
+                                        .ok()
+                                        .flatten()
                                 })
+                                .and_then(|project_id| {
+                                    crate::workflow_trigger::select_scoped_workflow_source(
+                                        db,
+                                        &project_id,
+                                        &wf_id,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                })
+                                .filter(|source| source.enabled)
                                 .and_then(|source| {
                                     let manual_entries: Vec<String> = source
                                         .rules

@@ -82,38 +82,73 @@ fn validate_card_workflow_eligibility(db: Db<'_>, card: &Card) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn select_scoped_workflow_source(
+    db: Db<'_>,
+    project_id: &str,
+    workflow_id: &str,
+) -> Result<Option<WorkflowSource>> {
+    let sources = db.list::<WorkflowSource>()?;
+    if let Some(proj_src) = sources
+        .iter()
+        .find(|s| s.workflow_id == workflow_id && s.project_id == project_id)
+    {
+        return Ok(Some(proj_src.clone()));
+    }
+    Ok(sources
+        .into_iter()
+        .find(|s| s.workflow_id == workflow_id && s.project_id == GLOBAL_PROJECT_ID))
+}
+
+pub(crate) fn resolve_thread_project_id(db: Db<'_>, thread_id: &str) -> Result<Option<String>> {
+    if let Some(card_id) = thread_id.strip_prefix("thread:card:") {
+        return Ok(db.get::<Card>(card_id).ok().map(|c| c.project_id));
+    }
+    Ok(db
+        .get_chat_thread(thread_id)?
+        .and_then(|t| t.scope_id)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && s != GLOBAL_PROJECT_ID))
+}
+
 fn resolve_manual_workflow(
     db: Db<'_>,
     project_id: &str,
     workflow_id: &str,
     entry: &str,
 ) -> Result<(WorkflowRevision, String)> {
-    let w = db
+    let all_revisions: Vec<WorkflowRevision> = db
         .list::<WorkflowRevision>()?
         .into_iter()
         .filter(|r| r.workflow_id == workflow_id)
+        .collect();
+    if all_revisions.is_empty() {
+        bail!("workflow '{workflow_id}' not found");
+    }
+    let w = all_revisions
+        .iter()
+        .filter(|r| r.project_id == project_id)
         .max_by_key(|r| r.revision)
-        .ok_or_else(|| anyhow::anyhow!("workflow '{workflow_id}' not found"))?;
-    ensure!(
-        w.project_id == project_id || w.project_id == GLOBAL_PROJECT_ID,
-        "Workflow belongs to a different Project"
-    );
-    if let Some(source) = db
+        .or_else(|| {
+            all_revisions
+                .iter()
+                .filter(|r| r.project_id == GLOBAL_PROJECT_ID)
+                .max_by_key(|r| r.revision)
+        })
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Workflow belongs to a different Project"))?;
+    let source = db
         .list::<WorkflowSource>()?
         .into_iter()
-        .find(|s| s.workflow_id == w.workflow_id)
-    {
-        ensure!(
-            source.enabled
-                && source
-                    .rules
-                    .get(entry)
-                    .is_some_and(|r| r.enabled && r.event == "manual" && !r.cardless),
-            "This Workflow entry is disabled or is not a manual trigger"
-        );
-    } else {
-        bail!("Workflow source '{workflow_id}' not found");
-    }
+        .find(|s| s.workflow_id == w.workflow_id && s.project_id == w.project_id)
+        .ok_or_else(|| anyhow::anyhow!("Workflow source '{workflow_id}' not found"))?;
+    ensure!(
+        source.enabled
+            && source
+                .rules
+                .get(entry)
+                .is_some_and(|r| r.enabled && r.event == "manual" && !r.cardless),
+        "This Workflow entry is disabled or is not a manual trigger"
+    );
     let workflow_name = if w.definition.name.trim().is_empty() {
         w.workflow_id.clone()
     } else {

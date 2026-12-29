@@ -16,6 +16,7 @@ use canban_types::*;
 pub use channels::ChannelAmbientMessage;
 use rusqlite::{Connection, params};
 use serde::{Serialize, de::DeserializeOwned};
+pub use snippets::MAX_PROMPT_SNIPPETS_TOTAL_BYTES;
 use std::path::{Path, PathBuf};
 
 pub const SNAPSHOT_ACTIVE_CHAT_THREADS_LIMIT: usize = 200;
@@ -1147,7 +1148,10 @@ impl Db<'_> {
             channel_accounts: self.list_channel_accounts()?,
             channel_bindings: self.list_channel_bindings(None, None)?,
             channel_pairings: self.list_snapshot_channel_pairings(50)?,
-            prompt_snippets: self.list_prompt_snippets(MAX_PROMPT_SNIPPETS)?,
+            prompt_snippets: self.list_prompt_snippets_bounded(
+                MAX_PROMPT_SNIPPETS,
+                MAX_PROMPT_SNIPPETS_TOTAL_BYTES,
+            )?,
             queued_workflows,
             manual_workflows,
             project_autopilots: self.list_project_autopilots()?,

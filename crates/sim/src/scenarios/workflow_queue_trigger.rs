@@ -16,7 +16,11 @@
 //! 7. Multi-host routing & `SnapshotProjection` optimistic `WorkflowQueueCancel` + rollback.
 
 use anyhow::{Context, Result, anyhow, ensure};
-use canban_types::{QueuedWorkflowTrigger, WorkflowRun, unqualified_entity_id};
+use canban_bots::{MAIN_BOT_ID, SourceTrust};
+use canban_mcp::{JSONRPC_VERSION, JsonRpcId, JsonRpcRequest, McpActorKind, McpTokenClaims};
+use canban_types::{
+    QueuedWorkflowTrigger, WorkflowRevision, WorkflowRun, WorkflowSource, unqualified_entity_id,
+};
 use canban_ui::{
     presenter::submission::{InFlightMutationKind, SnapshotProjection},
     workflow_trigger::{
@@ -41,7 +45,87 @@ pub const WORKFLOW_QUEUE_TRIGGER_REQUIRED_COVERAGE: &[&str] = &[
     "workflow_queue_trigger.non_project_and_bot_rejected",
     "workflow_queue_trigger.busy_queue_reboot_cancel_and_post_turn_drain_verified",
     "workflow_queue_trigger.multihost_and_ui_projection_verified",
+    "workflow_queue_trigger.cross_project_workflow_id_scoping_verified",
 ];
+
+const MANUAL_PIPELINE_PROJECT_B_YAML: &str = r#"schema: 16
+id: manual-delivery
+name: Delivery Pipeline Project B
+columns:
+  - id: backlog
+    name: Backlog
+  - id: develop
+    name: Develop
+  - id: review
+    name: Review
+on:
+  deploy_b:
+    event: manual
+    start_at: script:check
+steps:
+  - id: script:check
+    uses: script
+    run: "sim-wf-check"
+    next: __end
+  - id: __end
+    uses: complete
+workspace:
+  create_worktree: false
+  sync_base: false
+"#;
+
+const MANUAL_PIPELINE_PROJECT_A_V2_YAML: &str = r#"schema: 16
+id: manual-delivery
+name: Delivery Pipeline Project A v2
+columns:
+  - id: backlog
+    name: Backlog
+  - id: develop
+    name: Develop
+  - id: review
+    name: Review
+on:
+  manual:
+    event: manual
+    start_at: script:check
+steps:
+  - id: script:check
+    uses: script
+    run: "sim-wf-check"
+    next: __end
+  - id: __end
+    uses: complete
+workspace:
+  create_worktree: false
+  sync_base: false
+"#;
+
+fn mcp_tool_call_req(id: i64, name: &str, arguments: serde_json::Value) -> JsonRpcRequest {
+    JsonRpcRequest {
+        jsonrpc: JSONRPC_VERSION.to_owned(),
+        id: Some(JsonRpcId::Number(id)),
+        method: "tools/call".to_owned(),
+        params: json!({
+            "name": name,
+            "arguments": arguments,
+        }),
+    }
+}
+
+fn parse_mcp_json_result(resp: &canban_mcp::JsonRpcResponse) -> Result<serde_json::Value> {
+    if let Some(err) = &resp.error {
+        anyhow::bail!("JSON-RPC error {}: {}", err.code, err.message);
+    }
+    let result = resp.result.as_ref().context("missing JSON-RPC result")?;
+    if result["isError"].as_bool() == Some(true) {
+        let msg = result["content"][0]["text"].as_str().unwrap_or("mcp error");
+        anyhow::bail!("MCP tool error: {msg}");
+    }
+    let text = result["content"][0]["text"]
+        .as_str()
+        .context("missing MCP text content")?;
+    Ok(serde_json::from_str(text).unwrap_or_else(|_| serde_json::Value::String(text.to_owned())))
+}
 
 const MANUAL_PIPELINE_YAML: &str = r#"schema: 16
 id: manual-delivery
@@ -566,6 +650,218 @@ pub fn run(seed: u64) -> Result<u64> {
             "routed workflow.queue.cancel must converge across hosts"
         );
         world.hit("workflow_queue_trigger.multihost_and_ui_projection_verified");
+
+        // 7. PROD_BUG-4 regression: two projects on the same host sharing the same `workflow_id`
+        //    ("manual-delivery") with distinct manual entries ("manual" vs "deploy_b") and
+        //    different revisions must resolve strictly within the target `project_id` for both
+        //    `workflow.trigger` and MCP `canban_trigger_workflow`.
+        let local_repo_b = repo_tmp.path().join("local-repo-b");
+        std::fs::create_dir_all(&local_repo_b)?;
+        let local_proj_b = world.client_call(
+            "project.create",
+            json!({
+                "host_id": "local",
+                "name": "Local Repo B",
+                "directory": local_repo_b.display().to_string(),
+            }),
+            None,
+        )?["id"]
+            .as_str()
+            .context("local project B id")?
+            .to_owned();
+
+        // Bump Project A's "manual-delivery" to revision 2 first, then seed Project B at
+        // revision 3 so Project A's revision (2) < Project B's revision (3):
+        // - Unscoped `WorkflowRevision` lookup on Project A picks Project B (rev 3) and fails.
+        // - Unscoped `WorkflowSource` lookup on Project B picks Project A's source (first row)
+        //   and fails to match Project B's `"deploy_b"` entry (both in `workflow.trigger` and
+        //   MCP `canban_trigger_workflow` entry inference).
+        let local_wf_src_v2 = world.client_call(
+            "workflow.sources",
+            json!({ "project_id": local_proj }),
+            Some(&local_proj),
+        )?;
+        world.client_call(
+            "workflow.apply",
+            json!({
+                "project_id": local_proj,
+                "revision": local_wf_src_v2["revision"],
+                "sources": [{
+                    "filename": "manual-delivery.yaml",
+                    "source": MANUAL_PIPELINE_PROJECT_A_V2_YAML,
+                }],
+            }),
+            Some(&local_proj),
+        )?;
+
+        // [B-SETUP] Seed Project B's "manual-delivery" workflow (distinct entry "deploy_b",
+        // revision 3) directly in storage to simulate imported/migrated projects that share the
+        // same `workflow_id` on one host.
+        {
+            let doc_b = canban_workflow_engine::source::parse(MANUAL_PIPELINE_PROJECT_B_YAML)?;
+            let def_b = doc_b.compile()?;
+            let rev_b_id = format!("{local_proj_b}:manual-delivery:3");
+            let now_ms = world.now_ms();
+            let mut store = canban_storage::Store::open(&world.servers["local-server"].home)?;
+            store.write_topic("application", |db| {
+                db.save(&WorkflowRevision {
+                    host_id: String::new(),
+                    source_yaml: Some(MANUAL_PIPELINE_PROJECT_B_YAML.to_owned()),
+                    id: rev_b_id.clone(),
+                    project_id: local_proj_b.clone(),
+                    workflow_id: def_b.id.clone(),
+                    revision: 3,
+                    definition: def_b.clone(),
+                    created_at: now_ms,
+                })?;
+                db.save(&WorkflowSource {
+                    host_id: String::new(),
+                    id: format!("{local_proj_b}:manual-delivery.yaml"),
+                    project_id: local_proj_b.clone(),
+                    filename: "manual-delivery.yaml".to_owned(),
+                    workflow_id: def_b.id.clone(),
+                    revision: 3,
+                    hash: "sim-proj-b-hash".to_owned(),
+                    revision_id: rev_b_id,
+                    enabled: doc_b.enabled,
+                    columns: doc_b.columns.clone(),
+                    rules: doc_b.on,
+                })?;
+                Ok(())
+            })?;
+        }
+
+        let card_b1_id = world.client_call(
+            "card.create",
+            json!({
+                "project_id": local_proj_b,
+                "title": "Project B Explicit Trigger",
+                "body": "Must resolve Project B deploy_b entry",
+            }),
+            Some(&local_proj_b),
+        )?["id"]
+            .as_str()
+            .context("card_b1 id")?
+            .to_owned();
+        let card_b1_tid = format!("thread:card:{card_b1_id}");
+
+        // Project A's entry ("manual") MUST be rejected on Project B's card.
+        ensure!(
+            world
+                .client_call(
+                    "workflow.trigger",
+                    json!({
+                        "thread_id": card_b1_tid,
+                        "workflow_id": "manual-delivery",
+                        "entry": "manual",
+                    }),
+                    Some(&local_proj_b),
+                )
+                .is_err(),
+            "Project A's manual entry must not be accepted on Project B's card"
+        );
+
+        // Project B's entry ("deploy_b") MUST succeed on Project B's card via workflow.trigger.
+        let trig_b1 = world.client_call(
+            "workflow.trigger",
+            json!({
+                "thread_id": card_b1_tid,
+                "workflow_id": "manual-delivery",
+                "entry": "deploy_b",
+                "request_key": format!("wft-proj-b-explicit-{seed}"),
+            }),
+            Some(&local_proj_b),
+        )?;
+        ensure!(
+            trig_b1["status"] == "started" && trig_b1["card_id"] == card_b1_id,
+            "workflow.trigger must resolve Project B's workflow_id + entry, got {trig_b1}"
+        );
+        let run_b1: WorkflowRun = serde_json::from_value(trig_b1["run"].clone())?;
+        ensure!(
+            run_b1.project_id == local_proj_b && run_b1.workflow_id == "manual-delivery",
+            "WorkflowRun must belong to Project B"
+        );
+
+        // MCP `canban_trigger_workflow` without explicit `entry` MUST infer "deploy_b" for
+        // Project B's card and "manual" for Project A's card, strictly scoped by project_id.
+        let card_b2_id = world.client_call(
+            "card.create",
+            json!({
+                "project_id": local_proj_b,
+                "title": "Project B MCP Inferred Trigger",
+                "body": "Must infer deploy_b via MCP",
+            }),
+            Some(&local_proj_b),
+        )?["id"]
+            .as_str()
+            .context("card_b2 id")?
+            .to_owned();
+        let card_a2_id = world.client_call(
+            "card.create",
+            json!({
+                "project_id": local_proj,
+                "title": "Project A MCP Inferred Trigger",
+                "body": "Must infer manual via MCP",
+            }),
+            Some(&local_proj),
+        )?["id"]
+            .as_str()
+            .context("card_a2 id")?
+            .to_owned();
+
+        // [B-INTERNAL] Direct MCP server boundary check via `mcp_call_in_process`.
+        let local_srv = world.server("local").context("local server")?;
+        let mcp_token = local_srv.mcp_registry().issue_token(
+            "sess-wft-scoping-sim",
+            McpTokenClaims {
+                actor_kind: McpActorKind::Bot,
+                bot_id: Some(MAIN_BOT_ID.to_owned()),
+                scope_id: None,
+                resource_ref: None,
+                source_trust: SourceTrust::TrustedOwner,
+                enabled_toolsets: vec!["core".into(), "workflow".into(), "kanban".into()],
+                issued_at: local_srv.now_ms() as i64,
+                expires_at: None,
+            },
+        )?;
+        let mcp_b_resp = local_srv
+            .mcp_call_in_process(
+                &mcp_token,
+                mcp_tool_call_req(
+                    101,
+                    "canban_trigger_workflow",
+                    json!({
+                        "workflow_id": "manual-delivery",
+                        "task_id": card_b2_id,
+                    }),
+                ),
+            )
+            .context("mcp canban_trigger_workflow on Project B")?;
+        let mcp_b = parse_mcp_json_result(&mcp_b_resp)?;
+        ensure!(
+            mcp_b["status"] == "started" && mcp_b["card_id"] == card_b2_id,
+            "MCP canban_trigger_workflow must infer Project B's entry strictly by project_id, got {mcp_b}"
+        );
+        let mcp_a_resp = local_srv
+            .mcp_call_in_process(
+                &mcp_token,
+                mcp_tool_call_req(
+                    102,
+                    "canban_trigger_workflow",
+                    json!({
+                        "workflow_id": "manual-delivery",
+                        "task_id": card_a2_id,
+                    }),
+                ),
+            )
+            .context("mcp canban_trigger_workflow on Project A")?;
+        let mcp_a = parse_mcp_json_result(&mcp_a_resp)?;
+        ensure!(
+            mcp_a["status"] == "started" && mcp_a["card_id"] == card_a2_id,
+            "MCP canban_trigger_workflow must infer Project A's entry strictly by project_id, got {mcp_a}"
+        );
+        world.hit("workflow_queue_trigger.cross_project_workflow_id_scoping_verified");
+        world.advance(Duration::from_millis(800))?;
 
         let _ = world.sample_remote_transport_wire_stats();
         let transport_stats = world.wire_transport_totals();

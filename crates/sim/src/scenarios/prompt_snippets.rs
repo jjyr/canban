@@ -10,6 +10,7 @@
 //! `snippet_preview`, `SnapshotProjection` optimistic overlay & rollback).
 
 use anyhow::{Context, Result, anyhow, ensure};
+use canban_storage::snippets::{MAX_PROMPT_SNIPPETS_TOTAL_BYTES, prompt_snippet_bytes};
 use canban_types::{PromptSnippet, PromptSnippetScope};
 use canban_ui::{
     presenter::submission::{InFlightMutationKind, SnapshotProjection},
@@ -34,6 +35,7 @@ pub const PROMPT_SNIPPETS_REQUIRED_COVERAGE: &[&str] = &[
     "prompt_snippets.project_delete_cascade_verified",
     "prompt_snippets.multihost_routing_and_convergence_verified",
     "prompt_snippets.ui_projection_and_optimistic_verified",
+    "prompt_snippets.aggregate_byte_cap_enforced",
 ];
 
 fn verify_sqlite_v41_migration() -> Result<()> {
@@ -447,6 +449,127 @@ pub fn run(seed: u64) -> Result<u64> {
             Ok(!snap.prompt_snippets.iter().any(|s| s.id == p1_id_for_web)
                 && snap.prompt_snippets.iter().any(|s| s.id == g1_id_for_web))
         })?;
+
+        // 8. PROD_BUG-3 regression: enforce MAX_PROMPT_SNIPPETS_TOTAL_BYTES aggregate ceiling
+        //    across `snippet.create` and `snippet.update` so `Snapshot.prompt_snippets` can never
+        //    push `Snapshot` near the 512 KiB ceiling on Desktop or Mobile.
+        let bulk_body = "x".repeat(7_900);
+        for idx in 0..16 {
+            world.client_call(
+                "snippet.create",
+                json!({
+                    "scope": "global",
+                    "title": format!("Bulk Cap {idx:02}"),
+                    "body": bulk_body,
+                    "pinned": false,
+                }),
+                None,
+            )?;
+        }
+        // [B-ORACLE] Compute exact remaining byte headroom before testing ceiling rejection.
+        let snap_near_cap = world.server("local").context("local")?.snapshot()?;
+        let used_bytes: usize = snap_near_cap
+            .prompt_snippets
+            .iter()
+            .map(|s| prompt_snippet_bytes(&s.title, &s.body))
+            .sum();
+        ensure!(
+            used_bytes < MAX_PROMPT_SNIPPETS_TOTAL_BYTES,
+            "bulk setup should still be under MAX_PROMPT_SNIPPETS_TOTAL_BYTES (used {used_bytes})"
+        );
+        let filler_title = "Bulk Cap Filler";
+        let filler_body_len = MAX_PROMPT_SNIPPETS_TOTAL_BYTES
+            .saturating_sub(used_bytes)
+            .saturating_sub(filler_title.len())
+            .saturating_sub(100);
+        let filler_res = world.client_call(
+            "snippet.create",
+            json!({
+                "scope": "global",
+                "title": filler_title,
+                "body": "y".repeat(filler_body_len),
+                "pinned": false,
+            }),
+            None,
+        )?;
+        let filler_snip: PromptSnippet = serde_json::from_value(filler_res["snippet"].clone())?;
+
+        // [B-ORACLE] Record authoritative count before overflow attempts.
+        let snap_before_overflow = world.server("local").context("local")?.snapshot()?;
+        let count_before_overflow = snap_before_overflow.prompt_snippets.len();
+
+        // Overflow via `snippet.create` must fail cleanly without mutating state.
+        let create_overflow = world.client_call(
+            "snippet.create",
+            json!({
+                "scope": "global",
+                "title": "Overflow Create",
+                "body": "z".repeat(256),
+                "pinned": false,
+            }),
+            None,
+        );
+        ensure!(
+            create_overflow.is_err(),
+            "snippet.create exceeding MAX_PROMPT_SNIPPETS_TOTAL_BYTES must be rejected"
+        );
+        let create_err = create_overflow.unwrap_err().to_string();
+        ensure!(
+            create_err.contains("exceeds limit"),
+            "unexpected snippet.create cap error: {create_err}"
+        );
+
+        // Overflow via `snippet.update` must also fail cleanly without mutating body or revision.
+        let update_overflow = world.client_call(
+            "snippet.update",
+            json!({
+                "id": filler_snip.id,
+                "body": "y".repeat(filler_body_len + 256),
+                "expected_revision": filler_snip.revision,
+            }),
+            None,
+        );
+        ensure!(
+            update_overflow.is_err(),
+            "snippet.update exceeding MAX_PROMPT_SNIPPETS_TOTAL_BYTES must be rejected"
+        );
+        let update_err = update_overflow.unwrap_err().to_string();
+        ensure!(
+            update_err.contains("exceeds limit"),
+            "unexpected snippet.update cap error: {update_err}"
+        );
+
+        // [B-ORACLE] Confirm zero state mutation and Snapshot stays well under 512 KiB.
+        let snap_after_overflow = world.server("local").context("local")?.snapshot()?;
+        ensure!(
+            snap_after_overflow.prompt_snippets.len() == count_before_overflow,
+            "rejected snippet.create must not mutate stored snippet count"
+        );
+        let filler_after = snap_after_overflow
+            .prompt_snippets
+            .iter()
+            .find(|s| s.id == filler_snip.id)
+            .context("filler snippet still present")?;
+        ensure!(
+            filler_after.revision == filler_snip.revision
+                && filler_after.body.len() == filler_body_len,
+            "rejected snippet.update must not mutate revision or body"
+        );
+        let total_stored_bytes: usize = snap_after_overflow
+            .prompt_snippets
+            .iter()
+            .map(|s| prompt_snippet_bytes(&s.title, &s.body))
+            .sum();
+        ensure!(
+            total_stored_bytes <= MAX_PROMPT_SNIPPETS_TOTAL_BYTES,
+            "stored prompt snippets bytes ({total_stored_bytes}) exceeded cap ({MAX_PROMPT_SNIPPETS_TOTAL_BYTES})"
+        );
+        let snap_json_bytes = serde_json::to_vec(&snap_after_overflow)?.len();
+        ensure!(
+            snap_json_bytes < 512 * 1024,
+            "Snapshot JSON size ({snap_json_bytes}B) must remain well under 512 KiB"
+        );
+        world.hit("prompt_snippets.aggregate_byte_cap_enforced");
 
         world.advance(std::time::Duration::from_millis(800))?;
         let _ = world.sample_remote_transport_wire_stats();
