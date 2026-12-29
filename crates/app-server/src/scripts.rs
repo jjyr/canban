@@ -609,6 +609,7 @@ impl AppServer {
         let mut bound = project.clone();
         bound.workflow.workspace = run.definition.workspace.clone();
         bound.directory = directory.clone();
+        ops.normalize_local_sync_base(&mut bound);
 
         let (ws_path, workspace) = if let Some(card) = &card {
             let mut prepared = card.clone();

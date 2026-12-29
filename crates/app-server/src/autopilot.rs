@@ -119,7 +119,7 @@ pub(crate) fn project_board_stats(
     }
 
     for run in db.list::<WorkflowRun>()? {
-        if run.project_id != project_id || !run.active() {
+        if run.project_id != project_id || !run.active() || run.state == "failed" {
             continue;
         }
         if let Some(cid) = run.card_id.as_deref()

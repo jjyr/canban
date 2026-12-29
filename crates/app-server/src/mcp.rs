@@ -304,14 +304,17 @@ pub fn build_toolset_registry() -> ToolsetRegistry {
             name: "canban_trigger_workflow".into(),
             toolset: "workflow".into(),
             domain: McpCapabilityDomain::Dispatch,
-            description: "Trigger a workflow rule manually.".into(),
+            description: "Trigger a manual workflow rule on a task or conversation thread.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "project_id": { "type": "string" },
-                    "workflow_id": { "type": "string" },
-                    "task_id": { "type": "string" }
-                }
+                    "workflow_id": { "type": "string", "description": "Workflow ID to trigger." },
+                    "entry": { "type": "string", "description": "Manual rule entry name in the workflow. Optional when the workflow has a single enabled manual rule." },
+                    "task_id": { "type": "string", "description": "Task (card) ID to run the workflow on; mapped to thread:card:<task_id> when thread_id is omitted." },
+                    "thread_id": { "type": "string", "description": "Target thread ID (e.g. thread:card:<task_id> or a project-bound conversation thread)." },
+                    "project_id": { "type": "string" }
+                },
+                "required": ["workflow_id"]
             }),
             high_risk_write: false,
             annotations: None,
@@ -1696,7 +1699,63 @@ impl AppMcpExecutor<'_> {
                 Ok(McpToolCallResult::json(res))
             }
             "canban_trigger_workflow" => {
-                let params = normalize_task_id_params(arguments, false);
+                let mut params = normalize_task_id_params(arguments, false);
+                if let Some(obj) = params.as_object_mut() {
+                    let has_thread_id = obj
+                        .get("thread_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if !has_thread_id
+                        && let Some(cid) = obj
+                            .get("card_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    {
+                        obj.insert("thread_id".to_owned(), json!(format!("thread:card:{cid}")));
+                    }
+                    let has_entry = obj
+                        .get("entry")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.trim().is_empty());
+                    if !has_entry
+                        && let Some(wf_id) = obj
+                            .get("workflow_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                    {
+                        let inferred_entry = {
+                            let store = self.server.store.lock().unwrap();
+                            let db = store.db();
+                            db.list::<canban_types::WorkflowSource>()
+                                .ok()
+                                .and_then(|sources| {
+                                    sources
+                                        .into_iter()
+                                        .find(|s| s.workflow_id == wf_id && s.enabled)
+                                })
+                                .and_then(|source| {
+                                    let manual_entries: Vec<String> = source
+                                        .rules
+                                        .into_iter()
+                                        .filter(|(_, r)| {
+                                            r.enabled && r.event == "manual" && !r.cardless
+                                        })
+                                        .map(|(k, _)| k)
+                                        .collect();
+                                    (manual_entries.len() == 1)
+                                        .then(|| manual_entries.into_iter().next())
+                                        .flatten()
+                                })
+                        };
+                        if let Some(entry) = inferred_entry {
+                            obj.insert("entry".to_owned(), json!(entry));
+                        }
+                    }
+                }
                 let res = self.server.call("workflow.trigger", params)?;
                 Ok(McpToolCallResult::json(res))
             }
@@ -1841,8 +1900,65 @@ impl AppMcpExecutor<'_> {
                 Ok(McpToolCallResult::json(res))
             }
             "canban_update_task" => {
-                let params = normalize_task_id_params(arguments, false);
-                let res = self.server.call("card.update", params)?;
+                let mut params = normalize_task_id_params(arguments, false);
+                let stage = params
+                    .as_object_mut()
+                    .and_then(|obj| obj.remove("stage"))
+                    .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
+                    .filter(|s| !s.is_empty());
+                let has_content_update = params.as_object().is_some_and(|obj| {
+                    obj.contains_key("title")
+                        || obj.contains_key("body")
+                        || obj.contains_key("delivery_mode")
+                });
+                let res = if let Some(target_stage) = stage {
+                    let mut move_params = if has_content_update {
+                        let updated = self.server.call("card.update", params)?;
+                        let cid = updated["id"]
+                            .as_str()
+                            .context("updated card missing id")?
+                            .to_owned();
+                        let rev = updated["revision"]
+                            .as_u64()
+                            .context("updated card missing revision")?;
+                        json!({
+                            "card_id": cid,
+                            "stage": target_stage,
+                            "revision": rev,
+                        })
+                    } else {
+                        let mut mp = params;
+                        if let Some(obj) = mp.as_object_mut() {
+                            obj.insert("stage".to_owned(), json!(target_stage));
+                            let has_rev = obj.get("revision").is_some_and(|v| !v.is_null());
+                            if !has_rev
+                                && let Some(cid) = obj
+                                    .get("card_id")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_owned)
+                            {
+                                let rev = self
+                                    .server
+                                    .store
+                                    .lock()
+                                    .unwrap()
+                                    .db()
+                                    .get::<Card>(&cid)?
+                                    .revision;
+                                obj.insert("revision".to_owned(), json!(rev));
+                            }
+                        }
+                        mp
+                    };
+                    if let Some(obj) = move_params.as_object_mut() {
+                        obj.remove("execution");
+                    }
+                    self.server.call("card.move", move_params)?
+                } else {
+                    self.server.call("card.update", params)?
+                };
                 Ok(McpToolCallResult::json(res))
             }
             "canban_resolve_task" => {

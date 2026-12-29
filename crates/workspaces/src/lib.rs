@@ -302,6 +302,16 @@ impl Ops {
         self.git(source, &["remote", "get-url", "--push", remote])
             .is_ok_and(|out| out.status.success())
     }
+    /// Disables `sync_base` when the local repository has no configured push remote
+    /// or is not on a local branch (e.g. detached HEAD or fresh repo without a remote).
+    pub fn normalize_local_sync_base(&self, project: &mut Project) {
+        if project.workflow.workspace.create_worktree
+            && project.workflow.workspace.sync_base
+            && (!self.has_push_remote(project) || self.current_branch(&project.directory).is_none())
+        {
+            project.workflow.workspace.sync_base = false;
+        }
+    }
     /// Lists Git remote `(name, url)` pairs configured on `directory`, placing
     /// `preferred_remote` (default `"origin"`) first when present. Returns empty
     /// when `directory` does not exist or is not inside a Git repository.

@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 use crate::{
+    exec::SimGitRepo,
     oracle::InvariantOracle,
     scenarios::finalize_digest,
     world::{SimWorldConfig, run_with_world},
@@ -45,7 +46,73 @@ pub const BOT_AUTOPILOT_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
     "bot_autopilot.circuit_breakers_verified",
     "bot_autopilot.restart_and_steer_verified",
     "bot_autopilot.multihost_and_mcp_verified",
+    "bot_autopilot.mcp_update_task_stage_move_verified",
+    "bot_autopilot.mcp_trigger_workflow_mapping_verified",
+    "bot_autopilot.local_only_sync_base_guard_verified",
+    "bot_autopilot.early_workflow_failure_journals_and_wakes_verified",
 ];
+
+const FACTORY_LOCAL_SYNC_BASE_YAML: &str = r#"schema: 12
+id: factory-local-flow
+name: Factory Local Flow
+workspace:
+  create_worktree: true
+  sync_base: true
+columns:
+  - id: backlog
+    name: Backlog
+  - id: develop
+    name: Develop
+  - id: review
+    name: Review
+on:
+  develop:
+    event: card.column_entered
+    match:
+      column: develop
+    start_at: build
+  manual_build:
+    event: manual
+    start_at: build
+steps:
+  - id: build
+    uses: agent
+    with:
+      bot: main
+      instruction: Implement the task.
+    next: __end
+  - id: __end
+    uses: complete
+"#;
+
+const FACTORY_BROKEN_WORKTREE_YAML: &str = r#"schema: 12
+id: factory-broken-wt
+name: Factory Broken Worktree
+workspace:
+  create_worktree: true
+  sync_base: false
+  base_branch: invalid..base-branch
+columns:
+  - id: backlog
+    name: Backlog
+  - id: develop
+    name: Develop
+on:
+  develop:
+    event: card.column_entered
+    match:
+      column: develop
+    start_at: build
+steps:
+  - id: build
+    uses: agent
+    with:
+      bot: main
+      instruction: Implement the task.
+    next: __end
+  - id: __end
+    uses: complete
+"#;
 
 fn tool_call_req(id: i64, name: &str, arguments: Value) -> JsonRpcRequest {
     JsonRpcRequest {
@@ -629,6 +696,385 @@ pub fn run(seed: u64) -> Result<u64> {
         let mcp_status = parse_mcp_json_result(&mcp_status_resp)?;
         ensure!(mcp_status["autopilot"]["status"] == json!("off"));
         world.hit("bot_autopilot.multihost_and_mcp_verified");
+
+        // 7. Regression coverage for live Autopilot Software Factory blockers:
+        //    (a) Local-only repo (no Git remote) with `sync_base: true` worktree prep succeeds.
+        //    (b) `canban_update_task(stage="develop")` routes through `card.move`, emits
+        //        `card.stage_changed`, and starts the workflow.
+        //    (c) `canban_trigger_workflow` auto-maps `task_id` -> `thread:card:<task_id>` and
+        //        supports both explicit `entry` and single-manual-entry inference.
+        //    (d) Early card-bound worktree-prep / agent-dispatch failure during active Autopilot
+        //        journals `workflow.failed`, clears `active_card_ids`, increments
+        //        `consecutive_failures`, and wakes Autopilot instead of wedging.
+        let local_exec = world
+            .exec_runner("local")
+            .context("local SimExec unavailable")?;
+
+        let factory_dir = world.project_dir(&format!("autopilot-factory-{seed}"))?;
+        let mut local_only_repo = SimGitRepo::default();
+        local_only_repo.remotes.clear();
+        local_exec.register_git_repo(&factory_dir, local_only_repo);
+
+        let p_factory = world.server_call(
+            "local",
+            "project.create",
+            json!({
+                "name": "Autopilot Factory Local-Only",
+                "directory": factory_dir,
+                "target_branch": "main",
+            }),
+        )?;
+        let pid_factory = p_factory["id"]
+            .as_str()
+            .context("factory project id")?
+            .to_owned();
+
+        let factory_sources = world.server_call(
+            "local",
+            "workflow.sources",
+            json!({ "project_id": pid_factory }),
+        )?;
+        let _ = world.server_call(
+            "local",
+            "workflow.apply",
+            json!({
+                "project_id": pid_factory,
+                "revision": factory_sources["revision"],
+                "sources": [{
+                    "filename": "factory-local-flow.yaml",
+                    "source": FACTORY_LOCAL_SYNC_BASE_YAML,
+                }],
+            }),
+        )?;
+
+        let factory_token = local_srv.mcp_registry().issue_token(
+            "sess-autopilot-factory",
+            McpTokenClaims {
+                actor_kind: McpActorKind::Bot,
+                bot_id: Some(MAIN_BOT_ID.to_owned()),
+                scope_id: Some(pid_factory.clone()),
+                resource_ref: None,
+                source_trust: SourceTrust::TrustedOwner,
+                enabled_toolsets: vec!["core".into(), "workflow".into(), "kanban".into()],
+                issued_at: local_srv.now_ms() as i64,
+                expires_at: None,
+            },
+        )?;
+
+        // (a) + (b): Dispatch Backlog -> Develop strictly via MCP `canban_update_task(stage="develop")`
+        // on a local-only repo with `sync_base: true`.
+        let card_a = world.server_call(
+            "local",
+            "card.create",
+            json!({
+                "project_id": pid_factory,
+                "title": "Build 2048",
+                "body": "Initial spec"
+            }),
+        )?;
+        let card_a_id = card_a["id"].as_str().context("card_a id")?.to_owned();
+        let upd_move_resp = local_srv
+            .mcp_call_in_process(
+                &factory_token,
+                tool_call_req(
+                    5,
+                    "canban_update_task",
+                    json!({
+                        "task_id": card_a_id,
+                        "title": "Build 2048 Core",
+                        "stage": "develop"
+                    }),
+                ),
+            )
+            .context("mcp update_task with title+stage")?;
+        let upd_move = parse_mcp_json_result(&upd_move_resp)?;
+        ensure!(
+            upd_move["stage"] == json!("develop") && upd_move["revision"] == json!(3),
+            "canban_update_task(title+stage) must update title (rev 2) and move stage (rev 3), got: {upd_move}"
+        );
+
+        // Stage-only `canban_update_task` (no title/body) must also move cleanly.
+        let card_b = world.server_call(
+            "local",
+            "card.create",
+            json!({
+                "project_id": pid_factory,
+                "title": "Stage-only move",
+                "body": "Body"
+            }),
+        )?;
+        let card_b_id = card_b["id"].as_str().context("card_b id")?.to_owned();
+        let stage_only_resp = local_srv
+            .mcp_call_in_process(
+                &factory_token,
+                tool_call_req(
+                    6,
+                    "canban_update_task",
+                    json!({
+                        "task_id": card_b_id,
+                        "stage": "develop"
+                    }),
+                ),
+            )
+            .context("mcp update_task stage-only")?;
+        let stage_only = parse_mcp_json_result(&stage_only_resp)?;
+        ensure!(
+            stage_only["stage"] == json!("develop"),
+            "canban_update_task(stage) must move stage, got: {stage_only}"
+        );
+
+        world.advance(Duration::from_millis(800))?;
+        let snap_factory = local_srv.snapshot()?;
+        let card_a_after = snap_factory
+            .cards
+            .iter()
+            .find(|c| c.id == card_a_id)
+            .context("card_a missing from snapshot")?;
+        ensure!(
+            card_a_after.title == "Build 2048 Core" && card_a_after.stage == "develop",
+            "card_a must have updated title and develop stage, got title={} stage={}",
+            card_a_after.title,
+            card_a_after.stage
+        );
+        ensure!(
+            card_a_after
+                .worktree
+                .as_deref()
+                .is_some_and(|wt| !wt.is_empty()),
+            "local-only repo with sync_base: true must prepare worktree cleanly"
+        );
+        let run_a = snap_factory
+            .workflow_runs
+            .iter()
+            .find(|r| r.card_id.as_deref() == Some(card_a_id.as_str()))
+            .context("canban_update_task(stage=develop) must start workflow run")?;
+        ensure!(
+            run_a.state != "failed",
+            "local-only sync_base: true workflow run must not fail, got state={} error={:?}",
+            run_a.state,
+            run_a.error
+        );
+        let card_a_timeline =
+            world.server_call("local", "timeline.list", json!({ "card_id": card_a_id }))?;
+        let has_stage_changed = card_a_timeline["events"]
+            .as_array()
+            .is_some_and(|evs| evs.iter().any(|e| e["kind"] == json!("card.stage_changed")));
+        ensure!(
+            has_stage_changed,
+            "canban_update_task(stage=develop) must emit card.stage_changed event"
+        );
+        world.hit("bot_autopilot.mcp_update_task_stage_move_verified");
+        world.hit("bot_autopilot.local_only_sync_base_guard_verified");
+
+        // (c): `canban_trigger_workflow` auto-maps `task_id` -> `thread:card:<task_id>` with
+        // explicit `entry` AND inferred single manual `entry`.
+        let card_c = world.server_call(
+            "local",
+            "card.create",
+            json!({
+                "project_id": pid_factory,
+                "title": "Manual Trigger Explicit",
+                "body": "Body"
+            }),
+        )?;
+        let card_c_id = card_c["id"].as_str().context("card_c id")?.to_owned();
+        let trig_explicit_resp = local_srv
+            .mcp_call_in_process(
+                &factory_token,
+                tool_call_req(
+                    7,
+                    "canban_trigger_workflow",
+                    json!({
+                        "workflow_id": "factory-local-flow",
+                        "task_id": card_c_id,
+                        "entry": "manual_build"
+                    }),
+                ),
+            )
+            .context("mcp trigger_workflow explicit entry")?;
+        let trig_explicit = parse_mcp_json_result(&trig_explicit_resp)?;
+        ensure!(
+            trig_explicit["status"] == json!("started")
+                && trig_explicit["card_thread_id"] == json!(format!("thread:card:{card_c_id}")),
+            "canban_trigger_workflow(task_id, entry) must start run on card thread, got: {trig_explicit}"
+        );
+
+        let card_d = world.server_call(
+            "local",
+            "card.create",
+            json!({
+                "project_id": pid_factory,
+                "title": "Manual Trigger Inferred",
+                "body": "Body"
+            }),
+        )?;
+        let card_d_id = card_d["id"].as_str().context("card_d id")?.to_owned();
+        let trig_inferred_resp = local_srv
+            .mcp_call_in_process(
+                &factory_token,
+                tool_call_req(
+                    8,
+                    "canban_trigger_workflow",
+                    json!({
+                        "workflow_id": "factory-local-flow",
+                        "task_id": card_d_id
+                    }),
+                ),
+            )
+            .context("mcp trigger_workflow inferred entry")?;
+        let trig_inferred = parse_mcp_json_result(&trig_inferred_resp)?;
+        ensure!(
+            trig_inferred["status"] == json!("started")
+                && trig_inferred["card_thread_id"] == json!(format!("thread:card:{card_d_id}")),
+            "canban_trigger_workflow(task_id) must infer single manual entry, got: {trig_inferred}"
+        );
+        world.hit("bot_autopilot.mcp_trigger_workflow_mapping_verified");
+
+        // (d): Early worktree-prep failure during active Autopilot journals `workflow.failed`,
+        // clears `active_card_ids`, increments `consecutive_failures`, and wakes Autopilot
+        // instead of permanently wedging.
+        let fail_dir = world.project_dir(&format!("autopilot-fail-{seed}"))?;
+        let mut fail_repo = SimGitRepo::default();
+        fail_repo.remotes.clear();
+        local_exec.register_git_repo(&fail_dir, fail_repo);
+
+        let p_fail = world.server_call(
+            "local",
+            "project.create",
+            json!({
+                "name": "Autopilot Early Failure",
+                "directory": fail_dir,
+                "target_branch": "main",
+            }),
+        )?;
+        let pid_fail = p_fail["id"].as_str().context("fail project id")?.to_owned();
+        let fail_sources = world.server_call(
+            "local",
+            "workflow.sources",
+            json!({ "project_id": pid_fail }),
+        )?;
+        let _ = world.server_call(
+            "local",
+            "workflow.apply",
+            json!({
+                "project_id": pid_fail,
+                "revision": fail_sources["revision"],
+                "sources": [{
+                    "filename": "factory-broken-wt.yaml",
+                    "source": FACTORY_BROKEN_WORKTREE_YAML,
+                }],
+            }),
+        )?;
+
+        let card_f = world.server_call(
+            "local",
+            "card.create",
+            json!({
+                "project_id": pid_fail,
+                "title": "Failing Worktree Task",
+                "body": "Triggers early worktree prep failure"
+            }),
+        )?;
+        let card_f_id = card_f["id"].as_str().context("card_f id")?.to_owned();
+
+        let _ = world.server_call(
+            "local",
+            "autopilot.start",
+            json!({ "project_id": pid_fail, "goal": "Verify early workflow.failed recovery" }),
+        )?;
+        world.advance(Duration::from_millis(500))?;
+        let ap_before_fail: ProjectAutopilot = serde_json::from_value(
+            world.server_call(
+                "local",
+                "autopilot.status",
+                json!({ "project_id": pid_fail }),
+            )?["autopilot"]
+                .clone(),
+        )?;
+        let wakeups_before_fail = ap_before_fail.wakeup_count;
+
+        let fail_token = local_srv.mcp_registry().issue_token(
+            "sess-autopilot-fail",
+            McpTokenClaims {
+                actor_kind: McpActorKind::Bot,
+                bot_id: Some(MAIN_BOT_ID.to_owned()),
+                scope_id: Some(pid_fail.clone()),
+                resource_ref: None,
+                source_trust: SourceTrust::TrustedOwner,
+                enabled_toolsets: vec!["core".into(), "workflow".into(), "kanban".into()],
+                issued_at: local_srv.now_ms() as i64,
+                expires_at: None,
+            },
+        )?;
+        let _ = parse_mcp_json_result(
+            &local_srv
+                .mcp_call_in_process(
+                    &fail_token,
+                    tool_call_req(
+                        9,
+                        "canban_update_task",
+                        json!({
+                            "task_id": card_f_id,
+                            "stage": "develop"
+                        }),
+                    ),
+                )
+                .context("move card_f to develop")?,
+        )?;
+
+        world.advance(Duration::from_millis(500))?;
+        let journal =
+            world.server_call("local", "event.list", json!({ "after": 0, "limit": 500 }))?;
+        let has_wf_failed = journal["events"].as_array().is_some_and(|evs| {
+            evs.iter().any(|row| {
+                row["kind"] == json!("workflow.failed") && row["card_id"] == json!(card_f_id)
+            })
+        });
+        ensure!(
+            has_wf_failed,
+            "Early card-bound worktree prep failure must journal workflow.failed event"
+        );
+
+        let ap_after_fail: ProjectAutopilot = serde_json::from_value(
+            world.server_call(
+                "local",
+                "autopilot.status",
+                json!({ "project_id": pid_fail }),
+            )?["autopilot"]
+                .clone(),
+        )?;
+        ensure!(
+            ap_after_fail.active_card_ids.is_empty(),
+            "active_card_ids must clear after early workflow failure, got: {:?}",
+            ap_after_fail.active_card_ids
+        );
+        ensure!(
+            ap_after_fail.consecutive_failures >= 1,
+            "consecutive_failures must increment on early workflow.failed, got: {}",
+            ap_after_fail.consecutive_failures
+        );
+        ensure!(
+            ap_after_fail.pending_wakeup_at.is_some(),
+            "pending_wakeup_at must be armed after early workflow.failed instead of staying null"
+        );
+
+        // Advance past 3s debounce -> Autopilot wakes cleanly instead of wedging.
+        world.advance(Duration::from_secs(4))?;
+        let ap_after_wake: ProjectAutopilot = serde_json::from_value(
+            world.server_call(
+                "local",
+                "autopilot.status",
+                json!({ "project_id": pid_fail }),
+            )?["autopilot"]
+                .clone(),
+        )?;
+        ensure!(
+            ap_after_wake.wakeup_count > wakeups_before_fail,
+            "Autopilot must wake after debounced workflow.failed (before={}, after={})",
+            wakeups_before_fail,
+            ap_after_wake.wakeup_count
+        );
+        world.hit("bot_autopilot.early_workflow_failure_journals_and_wakes_verified");
 
         oracle.check_final_invariants(world)?;
         Ok(finalize_digest(world))

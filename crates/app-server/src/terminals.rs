@@ -620,12 +620,7 @@ impl AppServer {
         }
         project.directory = directory.clone();
         let source_dir = Path::new(&directory);
-        if project.workflow.workspace.create_worktree
-            && project.workflow.workspace.sync_base
-            && (!ops.has_push_remote(&project) || ops.current_branch(&directory).is_none())
-        {
-            project.workflow.workspace.sync_base = false;
-        }
+        ops.normalize_local_sync_base(&mut project);
         let mut prepared = card.clone();
         let pr_tracking = if prepared.worktree.is_none() && prepared.branch.is_none() {
             self.prepare_pr_card_source(&prepared, &mut project, &ops)?

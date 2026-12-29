@@ -4,6 +4,31 @@ use canban_workflow_engine::runtime as engine;
 fn latest(db: Db<'_>, id: &str) -> Result<WorkflowRevision> {
     engine::latest(db, id)
 }
+pub(crate) fn record_card_workflow_failed(
+    db: Db<'_>,
+    card: &Card,
+    run: &WorkflowRun,
+    message: &str,
+    now_ms: u64,
+) -> Result<()> {
+    log(
+        db,
+        card,
+        crate::CardEvent {
+            kind: "workflow.failed",
+            actor: "system",
+            message,
+            terminal_id: run.terminal_id.as_deref(),
+            data: json!({
+                "workflow_run_id": run.id,
+                "step": run.step,
+                "visit": run.visit,
+                "state": run.state,
+            }),
+        },
+        now_ms,
+    )
+}
 pub(super) fn stop_card(
     db: Db<'_>,
     client: &canban_pty::Client,
@@ -1067,6 +1092,7 @@ impl AppServer {
             return Ok(false);
         }
 
+        let mut had_failure = false;
         for mut item in dispatches {
             if item.saved_created {
                 self.emit_chat_delta(&item.thread_id, &item.saved_msg);
@@ -1152,7 +1178,25 @@ impl AppServer {
                             let _ = attention(db, &mut card, &err_msg, fail_now);
                             card.revision += 1;
                             let _ = db.save(&card);
+                            let _ =
+                                record_card_workflow_failed(db, &card, &run, &err_msg, fail_now);
+                        } else {
+                            let _ = db.append(canban_timeline::event_at(
+                                &run.project_id,
+                                &cid,
+                                "workflow.failed",
+                                "system",
+                                &err_msg,
+                                json!({
+                                    "workflow_run_id": run.id,
+                                    "step": run.step,
+                                    "visit": run.visit,
+                                    "state": run.state,
+                                }),
+                                fail_now,
+                            ));
                         }
+                        had_failure = true;
                     } else {
                         let _ = engine::WorkflowTx::at(db, fail_now).complete_cardless_agent(
                             &mut run,
@@ -1164,6 +1208,7 @@ impl AppServer {
                             }),
                             "failed",
                         );
+                        had_failure = true;
                     }
                     Ok(())
                 });
@@ -1171,6 +1216,9 @@ impl AppServer {
         }
         self.emit("chat", None);
         self.emit("application", None);
+        if had_failure {
+            let _ = self.pump_autopilots();
+        }
         Ok(true)
     }
 
@@ -1196,6 +1244,7 @@ impl AppServer {
         let mut bound = project;
         bound.workflow.workspace = workspace_config.clone();
         bound.directory = directory.clone();
+        ops.normalize_local_sync_base(&mut bound);
 
         let mut prepared = card.clone();
         if let Some(existing) = &card.workspace

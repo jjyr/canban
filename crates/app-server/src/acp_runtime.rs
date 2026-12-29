@@ -336,6 +336,7 @@ pub(crate) fn reconcile_startup_db(db: Db<'_>, now_ms: u64) -> Result<ReconcileR
                 attention(db, &mut card, reason, now_ms)?;
                 card.revision += 1;
                 db.save(&card)?;
+                crate::workflow::record_card_workflow_failed(db, &card, &run, reason, now_ms)?;
             }
         } else {
             let _ = canban_workflow_engine::runtime::WorkflowTx::at(db, now_ms)
