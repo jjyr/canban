@@ -13,10 +13,11 @@
 use canban_types::{
     AcpSessionState, AutopilotPauseReason, AutopilotStatus, Bot, BotSchedule, Card, CardRead,
     CardResolution, ChannelAccountSummary, ChannelBinding, ChatMessage, ChatThreadSummary,
-    ConfigurationSession, EnvEntryMeta, Event, MAIN_BOT_ID, MAIN_THREAD_ID, ManagedWorktree,
-    OrchestratorConfig, PairingRequest, PairingStatus, PendingAction, PendingActionStatus, Project,
-    ProjectAutopilot, PromptSnippet, PromptSnippetScope, QueuedWorkflowTrigger, ResourceRef,
-    ReviewDraft, ScheduleState, Snapshot, TerminalContext, TerminalEntry, ThreadOwner, WorkflowRun,
+    ClientSnapshotMeta, ConfigurationSession, EnvEntryMeta, Event, MAIN_BOT_ID, MAIN_THREAD_ID,
+    ManagedWorktree, OrchestratorConfig, PairingRequest, PairingStatus, PendingAction,
+    PendingActionStatus, Project, ProjectAutopilot, PromptSnippet, PromptSnippetScope,
+    QueuedWorkflowTrigger, ResourceRef, ReviewDraft, ScheduleState, Snapshot, TerminalContext,
+    TerminalEntry, ThreadOwner, WorkflowRun,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -145,6 +146,169 @@ struct WriteStamp {
     remote_write_gen: Option<u64>,
 }
 
+/// Entity-specific identity and version-ordering policy for [`EntityJournal`].
+trait JournalEntity: Clone {
+    fn journal_id(&self) -> &str;
+
+    /// Whether an incoming receipt should replace an already-recorded pending receipt.
+    fn accept_upsert(prev: &Self, incoming: &Self) -> bool;
+
+    /// Whether a pending receipt should overwrite an existing entity in the snapshot.
+    fn overlay_replaces(existing: &Self, receipt: &Self) -> bool;
+
+    /// Whether an authoritative snapshot entity causally covers a pending receipt.
+    fn snapshot_covers(snap: &Self, receipt: &Self) -> bool;
+}
+
+macro_rules! impl_versioned_journal_entity {
+    ($ty:ty, $ver:ident) => {
+        impl JournalEntity for $ty {
+            fn journal_id(&self) -> &str {
+                &self.id
+            }
+
+            fn accept_upsert(prev: &Self, incoming: &Self) -> bool {
+                prev.$ver <= incoming.$ver
+            }
+
+            fn overlay_replaces(existing: &Self, receipt: &Self) -> bool {
+                existing.$ver <= receipt.$ver
+            }
+
+            fn snapshot_covers(snap: &Self, receipt: &Self) -> bool {
+                snap.$ver >= receipt.$ver
+            }
+        }
+    };
+}
+
+impl_versioned_journal_entity!(Bot, updated_at);
+impl_versioned_journal_entity!(BotSchedule, updated_at);
+impl_versioned_journal_entity!(PromptSnippet, revision);
+impl_versioned_journal_entity!(ChannelAccountSummary, updated_at);
+impl_versioned_journal_entity!(ChannelBinding, updated_at);
+
+impl JournalEntity for ManagedWorktree {
+    fn journal_id(&self) -> &str {
+        &self.id
+    }
+
+    fn accept_upsert(_prev: &Self, _incoming: &Self) -> bool {
+        true
+    }
+
+    fn overlay_replaces(_existing: &Self, _receipt: &Self) -> bool {
+        false
+    }
+
+    fn snapshot_covers(_snap: &Self, _receipt: &Self) -> bool {
+        true
+    }
+}
+
+impl JournalEntity for QueuedWorkflowTrigger {
+    fn journal_id(&self) -> &str {
+        &self.thread_id
+    }
+
+    fn accept_upsert(_prev: &Self, _incoming: &Self) -> bool {
+        true
+    }
+
+    fn overlay_replaces(existing: &Self, receipt: &Self) -> bool {
+        existing.created_at <= receipt.created_at
+    }
+
+    fn snapshot_covers(snap: &Self, receipt: &Self) -> bool {
+        snap.request_key == receipt.request_key
+    }
+}
+
+#[derive(Clone, Debug)]
+enum JournalEntry<T> {
+    Upsert(T, String),
+    Tombstone,
+}
+
+/// Atomic upsert + tombstone journal for a single entity collection in [`CommittedWrites`].
+///
+/// Stores a single `BTreeMap<String, JournalEntry<T>>` so dual upsert/tombstone membership
+/// for the same entity ID is unrepresentable by construction, unifying host-provenance
+/// recording, overlay, and reconciliation.
+#[derive(Clone, Debug)]
+struct EntityJournal<T> {
+    entries: BTreeMap<String, JournalEntry<T>>,
+}
+
+impl<T> Default for EntityJournal<T> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+        }
+    }
+}
+
+impl<T: JournalEntity> EntityJournal<T> {
+    fn record_upsert(&mut self, entity: T, host: &str) {
+        let id = entity.journal_id();
+        let replace = match self.entries.get(id) {
+            None | Some(JournalEntry::Tombstone) => true,
+            Some(JournalEntry::Upsert(prev, _)) => T::accept_upsert(prev, &entity),
+        };
+        if replace {
+            self.entries
+                .insert(id.to_owned(), JournalEntry::Upsert(entity, host.to_owned()));
+        }
+    }
+
+    fn record_delete(&mut self, id: &str) {
+        self.entries.insert(id.to_owned(), JournalEntry::Tombstone);
+    }
+
+    fn retain_non_tombstoned<U>(&self, items: &mut Vec<U>, key: impl Fn(&U) -> &str) {
+        if self
+            .entries
+            .values()
+            .any(|e| matches!(e, JournalEntry::Tombstone))
+        {
+            items.retain(|item| {
+                !matches!(self.entries.get(key(item)), Some(JournalEntry::Tombstone))
+            });
+        }
+    }
+
+    fn overlay(&self, items: &mut Vec<T>, client: &mut ClientSnapshotMeta) {
+        self.retain_non_tombstoned(items, T::journal_id);
+        for entry in self.entries.values() {
+            let JournalEntry::Upsert(entity, host) = entry else {
+                continue;
+            };
+            let id = entity.journal_id();
+            if let Some(existing) = items.iter_mut().find(|item| item.journal_id() == id) {
+                if T::overlay_replaces(existing, entity) {
+                    *existing = entity.clone();
+                }
+            } else {
+                items.push(entity.clone());
+            }
+            client.record_entity_host(id.to_owned(), host.clone());
+        }
+    }
+
+    fn reconcile(&mut self, items: &[T]) {
+        self.entries.retain(|id, entry| match entry {
+            JournalEntry::Upsert(saved, _) => !items
+                .iter()
+                .any(|item| item.journal_id() == id && T::snapshot_covers(item, saved)),
+            JournalEntry::Tombstone => items.iter().any(|item| item.journal_id() == id),
+        });
+    }
+
+    fn pending_count(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 #[derive(Default, Debug)]
 pub struct CommittedWrites {
     write_epoch: u64,
@@ -162,8 +326,7 @@ pub struct CommittedWrites {
     terminal_hints: BTreeMap<String, TerminalContext>,
     last_terminal_contexts: BTreeMap<String, TerminalContext>,
     review_drafts: BTreeMap<String, (Option<ReviewDraft>, u64)>,
-    worktrees: BTreeMap<String, (ManagedWorktree, String)>,
-    removed_worktrees: BTreeSet<String>,
+    worktrees: EntityJournal<ManagedWorktree>,
     configuration_sessions: BTreeMap<String, ConfigurationSession>,
     projects: BTreeMap<String, (Project, WriteStamp)>,
     env_updates: BTreeMap<String, (BTreeMap<String, EnvEntryMeta>, WriteStamp)>,
@@ -172,20 +335,14 @@ pub struct CommittedWrites {
     chat_read_cursors: BTreeMap<String, u64>,
     chat_activity: BTreeMap<(String, String), ChatActivityReceipt>,
     chat_cancelled_turns: BTreeSet<(String, String)>,
-    bots: BTreeMap<String, (Bot, String)>,
-    deleted_bots: BTreeSet<String>,
-    bot_schedules: BTreeMap<String, (BotSchedule, String)>,
-    deleted_bot_schedules: BTreeSet<String>,
-    prompt_snippets: BTreeMap<String, (PromptSnippet, String)>,
-    deleted_prompt_snippets: BTreeSet<String>,
-    queued_workflows: BTreeMap<String, (QueuedWorkflowTrigger, String)>,
-    cancelled_queued_workflows: BTreeSet<String>,
+    bots: EntityJournal<Bot>,
+    bot_schedules: EntityJournal<BotSchedule>,
+    prompt_snippets: EntityJournal<PromptSnippet>,
+    queued_workflows: EntityJournal<QueuedWorkflowTrigger>,
     workflow_runs: BTreeMap<String, (WorkflowRun, String)>,
     pending_actions: BTreeMap<String, PendingAction>,
-    channel_accounts: BTreeMap<String, (ChannelAccountSummary, String)>,
-    deleted_channel_accounts: BTreeSet<String>,
-    channel_bindings: BTreeMap<String, (ChannelBinding, String)>,
-    deleted_channel_bindings: BTreeSet<String>,
+    channel_accounts: EntityJournal<ChannelAccountSummary>,
+    channel_bindings: EntityJournal<ChannelBinding>,
     channel_pairings: BTreeMap<String, PairingRequest>,
     default_acp_agent: Option<(String, WriteStamp)>,
 }
@@ -348,7 +505,7 @@ impl CommittedWrites {
     }
 
     pub fn pending_worktree_count(&self) -> usize {
-        self.worktrees.len() + self.removed_worktrees.len()
+        self.worktrees.pending_count()
     }
 
     pub fn pending_configuration_session_count(&self) -> usize {
@@ -376,15 +533,15 @@ impl CommittedWrites {
     }
 
     pub fn pending_bot_count(&self) -> usize {
-        self.bots.len() + self.deleted_bots.len()
+        self.bots.pending_count()
     }
 
     pub fn pending_bot_schedule_count(&self) -> usize {
-        self.bot_schedules.len() + self.deleted_bot_schedules.len()
+        self.bot_schedules.pending_count()
     }
 
     pub fn pending_prompt_snippet_count(&self) -> usize {
-        self.prompt_snippets.len() + self.deleted_prompt_snippets.len()
+        self.prompt_snippets.pending_count()
     }
 
     pub fn pending_autopilot_count(&self) -> usize {
@@ -392,7 +549,7 @@ impl CommittedWrites {
     }
 
     pub fn pending_queued_workflow_count(&self) -> usize {
-        self.queued_workflows.len() + self.cancelled_queued_workflows.len()
+        self.queued_workflows.pending_count()
     }
 
     pub fn pending_action_count(&self) -> usize {
@@ -400,10 +557,8 @@ impl CommittedWrites {
     }
 
     pub fn pending_channel_count(&self) -> usize {
-        self.channel_accounts.len()
-            + self.deleted_channel_accounts.len()
-            + self.channel_bindings.len()
-            + self.deleted_channel_bindings.len()
+        self.channel_accounts.pending_count()
+            + self.channel_bindings.pending_count()
             + self.channel_pairings.len()
     }
 
@@ -494,41 +649,6 @@ impl CommittedWrites {
         self.chat_threads.insert(thread.id.clone(), (thread, stamp));
     }
 
-    fn record_bot(&mut self, bot: Bot, host: &str) {
-        self.deleted_bots.remove(&bot.id);
-        let replace = self
-            .bots
-            .get(&bot.id)
-            .is_none_or(|(prev, _)| prev.updated_at <= bot.updated_at);
-        if replace {
-            self.bots.insert(bot.id.clone(), (bot, host.to_owned()));
-        }
-    }
-
-    fn record_bot_schedule(&mut self, schedule: BotSchedule, host: &str) {
-        self.deleted_bot_schedules.remove(&schedule.id);
-        let replace = self
-            .bot_schedules
-            .get(&schedule.id)
-            .is_none_or(|(prev, _)| prev.updated_at <= schedule.updated_at);
-        if replace {
-            self.bot_schedules
-                .insert(schedule.id.clone(), (schedule, host.to_owned()));
-        }
-    }
-
-    fn record_prompt_snippet(&mut self, snippet: PromptSnippet, host: &str) {
-        self.deleted_prompt_snippets.remove(&snippet.id);
-        let replace = self
-            .prompt_snippets
-            .get(&snippet.id)
-            .is_none_or(|(prev, _)| prev.revision <= snippet.revision);
-        if replace {
-            self.prompt_snippets
-                .insert(snippet.id.clone(), (snippet, host.to_owned()));
-        }
-    }
-
     fn record_project_autopilot(&mut self, ap: ProjectAutopilot, host: &str) {
         let replace = self
             .project_autopilots
@@ -539,31 +659,6 @@ impl CommittedWrites {
                 .insert(ap.project_id.clone(), (ap, host.to_owned()));
         }
     }
-
-    fn record_channel_account(&mut self, account: ChannelAccountSummary, host: &str) {
-        self.deleted_channel_accounts.remove(&account.id);
-        let replace = self
-            .channel_accounts
-            .get(&account.id)
-            .is_none_or(|(prev, _)| prev.updated_at <= account.updated_at);
-        if replace {
-            self.channel_accounts
-                .insert(account.id.clone(), (account, host.to_owned()));
-        }
-    }
-
-    fn record_channel_binding(&mut self, binding: ChannelBinding, host: &str) {
-        self.deleted_channel_bindings.remove(&binding.id);
-        let replace = self
-            .channel_bindings
-            .get(&binding.id)
-            .is_none_or(|(prev, _)| prev.updated_at <= binding.updated_at);
-        if replace {
-            self.channel_bindings
-                .insert(binding.id.clone(), (binding, host.to_owned()));
-        }
-    }
-
     fn record_channel_pairing(&mut self, pairing: PairingRequest) {
         let replace = self.channel_pairings.get(&pairing.id).is_none_or(|prev| {
             prev.status == PairingStatus::Pending
@@ -727,8 +822,7 @@ impl CommittedWrites {
                 let created_wt =
                     serde_json::from_value::<ManagedWorktree>(reply["worktree"].clone()).ok();
                 if let Some(wt) = created_wt.clone() {
-                    self.removed_worktrees.remove(&wt.id);
-                    self.worktrees.insert(wt.id.clone(), (wt, host.into()));
+                    self.worktrees.record_upsert(wt, host);
                 }
                 if let Ok(terminal) =
                     serde_json::from_value::<TerminalEntry>(reply["terminal"].clone())
@@ -760,8 +854,7 @@ impl CommittedWrites {
                     self.record_card(card);
                 }
                 if let Some(wt_id) = reply["promoted_from_worktree_id"].as_str() {
-                    self.worktrees.remove(wt_id);
-                    self.removed_worktrees.insert(wt_id.to_owned());
+                    self.worktrees.record_delete(wt_id);
                 }
             }
             "comment.add" | "comment.update" => {
@@ -849,7 +942,7 @@ impl CommittedWrites {
             }
             "bot.create" => {
                 if let Ok(bot) = serde_json::from_value::<Bot>(reply["bot"].clone()) {
-                    self.record_bot(bot, host);
+                    self.bots.record_upsert(bot, host);
                 }
                 if let Ok(thread) =
                     serde_json::from_value::<ChatThreadSummary>(reply["thread"].clone())
@@ -859,45 +952,42 @@ impl CommittedWrites {
             }
             "bot.update" => {
                 if let Ok(bot) = serde_json::from_value::<Bot>(reply["bot"].clone()) {
-                    self.record_bot(bot, host);
+                    self.bots.record_upsert(bot, host);
                 }
             }
             "bot.delete" => {
                 if reply["deleted"] == true
                     && let Some(bot_id) = reply["bot_id"].as_str()
                 {
-                    self.bots.remove(bot_id);
-                    self.deleted_bots.insert(bot_id.to_owned());
+                    self.bots.record_delete(bot_id);
                 }
             }
             "bot.schedule.create" | "bot.schedule.update" => {
                 if let Ok(schedule) =
                     serde_json::from_value::<BotSchedule>(reply["schedule"].clone())
                 {
-                    self.record_bot_schedule(schedule, host);
+                    self.bot_schedules.record_upsert(schedule, host);
                 }
             }
             "bot.schedule.delete" => {
                 if reply["deleted"] == true
                     && let Some(id) = reply["id"].as_str()
                 {
-                    self.bot_schedules.remove(id);
-                    self.deleted_bot_schedules.insert(id.to_owned());
+                    self.bot_schedules.record_delete(id);
                 }
             }
             "snippet.create" | "snippet.update" => {
                 if let Ok(snippet) =
                     serde_json::from_value::<PromptSnippet>(reply["snippet"].clone())
                 {
-                    self.record_prompt_snippet(snippet, host);
+                    self.prompt_snippets.record_upsert(snippet, host);
                 }
             }
             "snippet.delete" => {
                 if reply["deleted"] == true
                     && let Some(id) = reply["id"].as_str()
                 {
-                    self.prompt_snippets.remove(id);
-                    self.deleted_prompt_snippets.insert(id.to_owned());
+                    self.prompt_snippets.record_delete(id);
                 }
             }
             "workflow.trigger" => match reply["status"].as_str() {
@@ -905,15 +995,12 @@ impl CommittedWrites {
                     if let Ok(qw) =
                         serde_json::from_value::<QueuedWorkflowTrigger>(reply["queued"].clone())
                     {
-                        self.cancelled_queued_workflows.remove(&qw.thread_id);
-                        self.queued_workflows
-                            .insert(qw.thread_id.clone(), (qw, host.to_owned()));
+                        self.queued_workflows.record_upsert(qw, host);
                     }
                 }
                 Some("started") => {
                     if let Some(tid) = reply["card_thread_id"].as_str() {
-                        self.queued_workflows.remove(tid);
-                        self.cancelled_queued_workflows.insert(tid.to_owned());
+                        self.queued_workflows.record_delete(tid);
                     }
                     if let Ok(card) = serde_json::from_value::<Card>(reply["card"].clone()) {
                         self.record_card(card);
@@ -927,8 +1014,7 @@ impl CommittedWrites {
             },
             "workflow.queue.cancel" => {
                 if let Some(tid) = reply["thread_id"].as_str() {
-                    self.queued_workflows.remove(tid);
-                    self.cancelled_queued_workflows.insert(tid.to_owned());
+                    self.queued_workflows.record_delete(tid);
                 }
             }
             "autopilot.start" | "autopilot.pause" | "autopilot.drain" | "autopilot.resume"
@@ -953,30 +1039,28 @@ impl CommittedWrites {
                 if let Ok(account) =
                     serde_json::from_value::<ChannelAccountSummary>(reply["account"].clone())
                 {
-                    self.record_channel_account(account, host);
+                    self.channel_accounts.record_upsert(account, host);
                 }
             }
             "channel.account.delete" => {
                 if reply["deleted"] == true
                     && let Some(id) = reply["account_id"].as_str()
                 {
-                    self.channel_accounts.remove(id);
-                    self.deleted_channel_accounts.insert(id.to_owned());
+                    self.channel_accounts.record_delete(id);
                 }
             }
             "channel.binding.upsert" => {
                 if let Ok(binding) =
                     serde_json::from_value::<ChannelBinding>(reply["binding"].clone())
                 {
-                    self.record_channel_binding(binding, host);
+                    self.channel_bindings.record_upsert(binding, host);
                 }
             }
             "channel.binding.delete" => {
                 if reply["deleted"] == true
                     && let Some(id) = reply["binding_id"].as_str()
                 {
-                    self.channel_bindings.remove(id);
-                    self.deleted_channel_bindings.insert(id.to_owned());
+                    self.channel_bindings.record_delete(id);
                 }
             }
             "channel.pairing.approve" | "channel.pairing.reject" => {
@@ -988,7 +1072,7 @@ impl CommittedWrites {
                 if let Ok(account) =
                     serde_json::from_value::<ChannelAccountSummary>(reply["account"].clone())
                 {
-                    self.record_channel_account(account, host);
+                    self.channel_accounts.record_upsert(account, host);
                 }
             }
             "chat.send" | "chat.steer" => {
@@ -1191,19 +1275,8 @@ impl CommittedWrites {
                 }
             }
         }
-        if !self.removed_worktrees.is_empty() {
-            snapshot
-                .worktrees
-                .retain(|w| !self.removed_worktrees.contains(&w.id));
-        }
-        for (wt, host) in self.worktrees.values() {
-            if !snapshot.worktrees.iter().any(|w| w.id == wt.id) {
-                snapshot.worktrees.push(wt.clone());
-            }
-            snapshot
-                .client
-                .record_entity_host(wt.id.clone(), host.clone());
-        }
+        self.worktrees
+            .overlay(&mut snapshot.worktrees, &mut snapshot.client);
         for session in self.configuration_sessions.values() {
             if let Some(existing) = snapshot
                 .configuration_sessions
@@ -1344,80 +1417,13 @@ impl CommittedWrites {
                 }
             }
         }
-        if !self.deleted_bots.is_empty() {
-            snapshot.bots.retain(|b| !self.deleted_bots.contains(&b.id));
-        }
-        for (bot, host) in self.bots.values() {
-            if let Some(existing) = snapshot.bots.iter_mut().find(|b| b.id == bot.id) {
-                if existing.updated_at <= bot.updated_at {
-                    *existing = bot.clone();
-                }
-            } else {
-                snapshot.bots.push(bot.clone());
-            }
-            snapshot
-                .client
-                .record_entity_host(bot.id.clone(), host.clone());
-        }
-        if !self.deleted_bot_schedules.is_empty() {
-            snapshot
-                .bot_schedules
-                .retain(|s| !self.deleted_bot_schedules.contains(&s.id));
-        }
-        for (sched, host) in self.bot_schedules.values() {
-            if let Some(existing) = snapshot.bot_schedules.iter_mut().find(|s| s.id == sched.id) {
-                if existing.updated_at <= sched.updated_at {
-                    *existing = sched.clone();
-                }
-            } else {
-                snapshot.bot_schedules.push(sched.clone());
-            }
-            snapshot
-                .client
-                .record_entity_host(sched.id.clone(), host.clone());
-        }
-        if !self.deleted_prompt_snippets.is_empty() {
-            snapshot
-                .prompt_snippets
-                .retain(|s| !self.deleted_prompt_snippets.contains(&s.id));
-        }
-        for (snippet, host) in self.prompt_snippets.values() {
-            if let Some(existing) = snapshot
-                .prompt_snippets
-                .iter_mut()
-                .find(|s| s.id == snippet.id)
-            {
-                if existing.revision <= snippet.revision {
-                    *existing = snippet.clone();
-                }
-            } else {
-                snapshot.prompt_snippets.push(snippet.clone());
-            }
-            snapshot
-                .client
-                .record_entity_host(snippet.id.clone(), host.clone());
-        }
-        if !self.cancelled_queued_workflows.is_empty() {
-            snapshot
-                .queued_workflows
-                .retain(|q| !self.cancelled_queued_workflows.contains(&q.thread_id));
-        }
-        for (qw, host) in self.queued_workflows.values() {
-            if let Some(existing) = snapshot
-                .queued_workflows
-                .iter_mut()
-                .find(|q| q.thread_id == qw.thread_id)
-            {
-                if existing.created_at <= qw.created_at {
-                    *existing = qw.clone();
-                }
-            } else {
-                snapshot.queued_workflows.push(qw.clone());
-            }
-            snapshot
-                .client
-                .record_entity_host(qw.thread_id.clone(), host.clone());
-        }
+        self.bots.overlay(&mut snapshot.bots, &mut snapshot.client);
+        self.bot_schedules
+            .overlay(&mut snapshot.bot_schedules, &mut snapshot.client);
+        self.prompt_snippets
+            .overlay(&mut snapshot.prompt_snippets, &mut snapshot.client);
+        self.queued_workflows
+            .overlay(&mut snapshot.queued_workflows, &mut snapshot.client);
         for (run, host) in self.workflow_runs.values() {
             if !snapshot.workflow_runs.iter().any(|r| r.id == run.id) {
                 snapshot.workflow_runs.push(run.clone());
@@ -1437,54 +1443,14 @@ impl CommittedWrites {
                 *existing = action.clone();
             }
         }
-        if !self.deleted_channel_accounts.is_empty() {
-            snapshot
-                .channel_accounts
-                .retain(|a| !self.deleted_channel_accounts.contains(&a.id));
-            snapshot
-                .channel_bindings
-                .retain(|b| !self.deleted_channel_accounts.contains(&b.account_id));
-            snapshot
-                .channel_pairings
-                .retain(|p| !self.deleted_channel_accounts.contains(&p.account_id));
-        }
-        for (acc, host) in self.channel_accounts.values() {
-            if let Some(existing) = snapshot
-                .channel_accounts
-                .iter_mut()
-                .find(|a| a.id == acc.id)
-            {
-                if existing.updated_at <= acc.updated_at {
-                    *existing = acc.clone();
-                }
-            } else {
-                snapshot.channel_accounts.push(acc.clone());
-            }
-            snapshot
-                .client
-                .record_entity_host(acc.id.clone(), host.clone());
-        }
-        if !self.deleted_channel_bindings.is_empty() {
-            snapshot
-                .channel_bindings
-                .retain(|b| !self.deleted_channel_bindings.contains(&b.id));
-        }
-        for (binding, host) in self.channel_bindings.values() {
-            if let Some(existing) = snapshot
-                .channel_bindings
-                .iter_mut()
-                .find(|b| b.id == binding.id)
-            {
-                if existing.updated_at <= binding.updated_at {
-                    *existing = binding.clone();
-                }
-            } else {
-                snapshot.channel_bindings.push(binding.clone());
-            }
-            snapshot
-                .client
-                .record_entity_host(binding.id.clone(), host.clone());
-        }
+        self.channel_accounts
+            .overlay(&mut snapshot.channel_accounts, &mut snapshot.client);
+        self.channel_accounts
+            .retain_non_tombstoned(&mut snapshot.channel_bindings, |b| &b.account_id);
+        self.channel_accounts
+            .retain_non_tombstoned(&mut snapshot.channel_pairings, |p| &p.account_id);
+        self.channel_bindings
+            .overlay(&mut snapshot.channel_bindings, &mut snapshot.client);
         for pairing in self.channel_pairings.values() {
             if let Some(existing) = snapshot
                 .channel_pairings
@@ -1656,10 +1622,7 @@ impl CommittedWrites {
                     .iter()
                     .any(|d| d.card_id == *card_id && d.updated_at <= *ts),
             });
-        self.worktrees
-            .retain(|id, _| !snapshot.worktrees.iter().any(|w| &w.id == id));
-        self.removed_worktrees
-            .retain(|id| snapshot.worktrees.iter().any(|w| &w.id == id));
+        self.worktrees.reconcile(&snapshot.worktrees);
         self.configuration_sessions.retain(|id, session| {
             !snapshot
                 .configuration_sessions
@@ -1742,42 +1705,10 @@ impl CommittedWrites {
                 .iter()
                 .any(|s| matched_ids.contains(&s.thread_id.as_str()) && s.state.is_active())
         });
-        self.bots.retain(|id, (saved, _)| {
-            !snapshot
-                .bots
-                .iter()
-                .any(|b| &b.id == id && b.updated_at >= saved.updated_at)
-        });
-        self.deleted_bots
-            .retain(|id| snapshot.bots.iter().any(|b| &b.id == id));
-        self.bot_schedules.retain(|id, (saved, _)| {
-            !snapshot
-                .bot_schedules
-                .iter()
-                .any(|s| &s.id == id && s.updated_at >= saved.updated_at)
-        });
-        self.deleted_bot_schedules
-            .retain(|id| snapshot.bot_schedules.iter().any(|s| &s.id == id));
-        self.prompt_snippets.retain(|id, (saved, _)| {
-            !snapshot
-                .prompt_snippets
-                .iter()
-                .any(|s| &s.id == id && s.revision >= saved.revision)
-        });
-        self.deleted_prompt_snippets
-            .retain(|id| snapshot.prompt_snippets.iter().any(|s| &s.id == id));
-        self.queued_workflows.retain(|tid, (saved, _)| {
-            !snapshot
-                .queued_workflows
-                .iter()
-                .any(|q| &q.thread_id == tid && q.request_key == saved.request_key)
-        });
-        self.cancelled_queued_workflows.retain(|tid| {
-            snapshot
-                .queued_workflows
-                .iter()
-                .any(|q| &q.thread_id == tid)
-        });
+        self.bots.reconcile(&snapshot.bots);
+        self.bot_schedules.reconcile(&snapshot.bot_schedules);
+        self.prompt_snippets.reconcile(&snapshot.prompt_snippets);
+        self.queued_workflows.reconcile(&snapshot.queued_workflows);
         self.workflow_runs
             .retain(|id, _| !snapshot.workflow_runs.iter().any(|r| &r.id == id));
         self.project_autopilots.retain(|pid, (saved, _)| {
@@ -1792,22 +1723,8 @@ impl CommittedWrites {
                 .iter()
                 .any(|a| &a.id == id && a.status == PendingActionStatus::Open)
         });
-        self.channel_accounts.retain(|id, (saved, _)| {
-            !snapshot
-                .channel_accounts
-                .iter()
-                .any(|a| &a.id == id && a.updated_at >= saved.updated_at)
-        });
-        self.deleted_channel_accounts
-            .retain(|id| snapshot.channel_accounts.iter().any(|a| &a.id == id));
-        self.channel_bindings.retain(|id, (saved, _)| {
-            !snapshot
-                .channel_bindings
-                .iter()
-                .any(|b| &b.id == id && b.updated_at >= saved.updated_at)
-        });
-        self.deleted_channel_bindings
-            .retain(|id| snapshot.channel_bindings.iter().any(|b| &b.id == id));
+        self.channel_accounts.reconcile(&snapshot.channel_accounts);
+        self.channel_bindings.reconcile(&snapshot.channel_bindings);
         self.channel_pairings.retain(|id, _| {
             snapshot
                 .channel_pairings
