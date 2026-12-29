@@ -7,7 +7,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    marker::PhantomData,
     sync::{
         Arc,
         atomic::{AtomicI64, Ordering},
@@ -19,12 +18,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use canban_chat::TokenUsage;
 use serde_json::{Map, Value, json};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     sync::{Mutex, mpsc, oneshot},
-    task::JoinHandle,
 };
 
 use crate::{
+    jsonl_transport::{
+        JsonlReaderHandler, JsonlStdioTransport, JsonlWriterHandler, ReadClose, WriteOp,
+    },
     normalize::{AgentRunControlAction, ChildTranscriptItem, ChildTranscriptPage},
     protocol::{
         ACP_PROTOCOL_VERSION, AcpContentBlock, AcpEvent, AcpImplementationInfo,
@@ -40,9 +41,6 @@ use crate::{
     transport::{BoxFuture, StructuredSession},
 };
 
-const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
-const EVENT_CHANNEL_CAPACITY: usize = 512;
-const READ_CHUNK_SIZE: usize = 8192;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_STREAM_CLOSED: i64 = -32099;
 const SKILLS_LIST_TIMEOUT: Duration = Duration::from_secs(5);
@@ -96,17 +94,12 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     next_id: AtomicI64,
-    outbound_tx: mpsc::Sender<Vec<u8>>,
+    transport: JsonlStdioTransport<R, W>,
     pending: Arc<Mutex<PendingMap>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
     root_thread_id: Arc<Mutex<Option<String>>>,
     resumed_threads: Arc<Mutex<BTreeSet<String>>>,
     state: Mutex<CodexSessionState>,
-    event_tx: mpsc::Sender<AcpEvent>,
-    event_rx: Mutex<mpsc::Receiver<AcpEvent>>,
-    reader_task: JoinHandle<()>,
-    writer_task: JoinHandle<()>,
-    _io: PhantomData<fn() -> (R, W)>,
 }
 
 impl<R, W> std::fmt::Debug for CodexAppServerSession<R, W>
@@ -121,17 +114,6 @@ where
     }
 }
 
-impl<R, W> Drop for CodexAppServerSession<R, W>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    fn drop(&mut self) {
-        self.reader_task.abort();
-        self.writer_task.abort();
-    }
-}
-
 impl<R, W> CodexAppServerSession<R, W>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -139,51 +121,35 @@ where
 {
     /// Starts background reader and writer tasks over `(reader, writer)`.
     pub fn new(reader: R, writer: W) -> Self {
-        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_CHANNEL_CAPACITY);
-        let (event_tx, event_rx) = mpsc::channel::<AcpEvent>(EVENT_CHANNEL_CAPACITY);
         let pending = Arc::new(Mutex::new(PendingMap::new()));
         let active_turn = Arc::new(Mutex::new(None));
         let root_thread_id = Arc::new(Mutex::new(None));
         let resumed_threads = Arc::new(Mutex::new(BTreeSet::new()));
 
-        let writer_pending = Arc::clone(&pending);
-        let writer_active_turn = Arc::clone(&active_turn);
-        let writer_task = tokio::spawn(run_writer(
-            writer,
-            outbound_rx,
-            writer_pending,
-            writer_active_turn,
-        ));
-
-        let reader_pending = Arc::clone(&pending);
-        let reader_active_turn = Arc::clone(&active_turn);
-        let reader_root_thread = Arc::clone(&root_thread_id);
-        let reader_resumed_threads = Arc::clone(&resumed_threads);
-        let reader_outbound = outbound_tx.clone();
-        let reader_event_tx = event_tx.clone();
-        let reader_task = tokio::spawn(run_reader(
+        let transport = JsonlStdioTransport::spawn(
             reader,
-            reader_pending,
-            reader_active_turn,
-            reader_root_thread,
-            reader_resumed_threads,
-            reader_outbound,
-            reader_event_tx,
-        ));
+            writer,
+            CodexReaderLoop {
+                pending: Arc::clone(&pending),
+                active_turn: Arc::clone(&active_turn),
+                root_thread_id: Arc::clone(&root_thread_id),
+                resumed_threads: Arc::clone(&resumed_threads),
+                reader_state: ReaderState::default(),
+            },
+            CodexWriterHandler {
+                pending: Arc::clone(&pending),
+                active_turn: Arc::clone(&active_turn),
+            },
+        );
 
         Self {
             next_id: AtomicI64::new(1),
-            outbound_tx,
+            transport,
             pending,
             active_turn,
             root_thread_id,
             resumed_threads,
             state: Mutex::new(CodexSessionState::default()),
-            event_tx,
-            event_rx: Mutex::new(event_rx),
-            reader_task,
-            writer_task,
-            _io: PhantomData,
         }
     }
 
@@ -211,7 +177,7 @@ where
                 },
             );
         }
-        if self.outbound_tx.send(frame).await.is_err() {
+        if self.transport.outbound_tx().send(frame).await.is_err() {
             let mut map = self.pending.lock().await;
             map.remove(&id);
             bail!("codex app-server outbound writer closed before sending '{method}'");
@@ -228,7 +194,7 @@ where
     /// Sends a JSON-RPC 2.0 notification (no response expected).
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
         let frame = encode_jsonrpc_notification(method, params)?;
-        self.outbound_tx.send(frame).await.map_err(|_| {
+        self.transport.outbound_tx().send(frame).await.map_err(|_| {
             anyhow!("codex app-server outbound writer closed before sending '{method}'")
         })
     }
@@ -479,7 +445,11 @@ where
             }),
             meta: None,
         };
-        let _ = self.event_tx.send(AcpEvent::SessionUpdate(update)).await;
+        let _ = self
+            .transport
+            .event_tx()
+            .send(AcpEvent::SessionUpdate(update))
+            .await;
     }
 
     pub async fn session_prompt(
@@ -526,7 +496,8 @@ where
                         }
                     };
                     let _ = self
-                        .event_tx
+                        .transport
+                        .event_tx()
                         .send(AcpEvent::SessionUpdate(AcpSessionUpdateParams {
                             session_id: thread_id,
                             update: json!({
@@ -789,20 +760,19 @@ where
     ) -> Result<()> {
         let payload = encode_codex_approval_result(&response);
         let frame = encode_jsonrpc_response(&request_id, payload)?;
-        self.outbound_tx
+        self.transport
+            .outbound_tx()
             .send(frame)
             .await
             .map_err(|_| anyhow!("codex app-server outbound writer is closed"))
     }
 
     pub async fn next_event(&self) -> Option<AcpEvent> {
-        let mut rx = self.event_rx.lock().await;
-        rx.recv().await
+        self.transport.next_event().await
     }
 
     pub fn try_next_event(&self) -> Option<AcpEvent> {
-        let mut rx = self.event_rx.try_lock().ok()?;
-        rx.try_recv().ok()
+        self.transport.try_next_event()
     }
 
     async fn find_child_turn(
@@ -1505,23 +1475,18 @@ fn build_turn_result(
     })
 }
 
-async fn run_writer<W: AsyncWrite + Unpin + Send + 'static>(
-    mut writer: W,
-    mut outbound_rx: mpsc::Receiver<Vec<u8>>,
+struct CodexWriterHandler {
     pending: Arc<Mutex<PendingMap>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
-) {
-    while let Some(frame) = outbound_rx.recv().await {
-        if let Err(err) = writer.write_all(&frame).await {
-            let msg = format!("codex app-server write failed: {err}");
-            fail_all_pending(&pending, &active_turn, msg).await;
-            return;
-        }
-        if let Err(err) = writer.flush().await {
-            let msg = format!("codex app-server flush failed: {err}");
-            fail_all_pending(&pending, &active_turn, msg).await;
-            return;
-        }
+}
+
+impl JsonlWriterHandler for CodexWriterHandler {
+    async fn on_write_error(&mut self, op: WriteOp, err: std::io::Error) {
+        let msg = match op {
+            WriteOp::Write => format!("codex app-server write failed: {err}"),
+            WriteOp::Flush => format!("codex app-server flush failed: {err}"),
+        };
+        fail_all_pending(&self.pending, &self.active_turn, msg).await;
     }
 }
 
@@ -1638,92 +1603,56 @@ async fn emit_reader_event(
     }
 }
 
-async fn run_reader<R: AsyncRead + Unpin + Send + 'static>(
-    reader: R,
-    pending: Arc<Mutex<PendingMap>>,
-    active_turn: Arc<Mutex<Option<ActiveTurn>>>,
-    root_thread_id: Arc<Mutex<Option<String>>>,
-    resumed_threads: Arc<Mutex<BTreeSet<String>>>,
-    outbound_tx: mpsc::Sender<Vec<u8>>,
-    event_tx: mpsc::Sender<AcpEvent>,
-) {
-    let mut runner = CodexReaderLoop {
-        pending,
-        active_turn,
-        root_thread_id,
-        resumed_threads,
-        outbound_tx,
-        event_tx,
-        reader_state: ReaderState::default(),
-    };
-    runner.run(reader).await;
-}
-
 struct CodexReaderLoop {
     pending: Arc<Mutex<PendingMap>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
     root_thread_id: Arc<Mutex<Option<String>>>,
     resumed_threads: Arc<Mutex<BTreeSet<String>>>,
-    outbound_tx: mpsc::Sender<Vec<u8>>,
-    event_tx: mpsc::Sender<AcpEvent>,
     reader_state: ReaderState,
 }
 
-impl CodexReaderLoop {
-    async fn run<R: AsyncRead + Unpin + Send + 'static>(&mut self, mut reader: R) {
-        let mut line_buf: Vec<u8> = Vec::with_capacity(READ_CHUNK_SIZE);
-        let mut chunk = [0u8; READ_CHUNK_SIZE];
+impl JsonlReaderHandler for CodexReaderLoop {
+    async fn on_line(
+        &mut self,
+        line: &[u8],
+        outbound_tx: &mpsc::Sender<Vec<u8>>,
+        event_tx: &mpsc::Sender<AcpEvent>,
+    ) {
+        self.handle_raw_line(line, outbound_tx, event_tx).await;
+    }
 
-        loop {
-            match reader.read(&mut chunk).await {
-                Ok(0) => {
-                    if !line_buf.is_empty() {
-                        let trailing = std::mem::take(&mut line_buf);
-                        self.handle_raw_line(&trailing).await;
-                    }
-                    fail_all_pending(
-                        &self.pending,
-                        &self.active_turn,
-                        "codex app-server stdio stream closed (EOF)".to_owned(),
-                    )
-                    .await;
-                    let _ = self.event_tx.send(AcpEvent::Closed { reason: None }).await;
-                    return;
-                }
-                Ok(n) => {
-                    line_buf.extend_from_slice(&chunk[..n]);
-                    while let Some(newline_pos) = line_buf.iter().position(|&b| b == b'\n') {
-                        let mut raw_line: Vec<u8> = line_buf.drain(..=newline_pos).collect();
-                        raw_line.pop();
-                        if raw_line.last() == Some(&b'\r') {
-                            raw_line.pop();
-                        }
-                        self.handle_raw_line(&raw_line).await;
-                    }
-                }
-                Err(err) => {
-                    let reason = format!("codex app-server stdio read error: {err}");
-                    fail_all_pending(&self.pending, &self.active_turn, reason.clone()).await;
-                    let _ = self
-                        .event_tx
-                        .send(AcpEvent::Closed {
-                            reason: Some(reason),
-                        })
-                        .await;
-                    return;
-                }
+    async fn on_close(&mut self, close: ReadClose) -> Option<String> {
+        match close {
+            ReadClose::Eof => {
+                fail_all_pending(
+                    &self.pending,
+                    &self.active_turn,
+                    "codex app-server stdio stream closed (EOF)".to_owned(),
+                )
+                .await;
+                None
+            }
+            ReadClose::Error(err) => {
+                let reason = format!("codex app-server stdio read error: {err}");
+                fail_all_pending(&self.pending, &self.active_turn, reason.clone()).await;
+                Some(reason)
             }
         }
     }
+}
 
-    async fn handle_raw_line(&mut self, raw_bytes: &[u8]) {
+impl CodexReaderLoop {
+    async fn handle_raw_line(
+        &mut self,
+        raw_bytes: &[u8],
+        outbound_tx: &mpsc::Sender<Vec<u8>>,
+        event_tx: &mpsc::Sender<AcpEvent>,
+    ) {
         let Self {
             pending,
             active_turn,
             root_thread_id,
             resumed_threads,
-            outbound_tx,
-            event_tx,
             reader_state,
         } = self;
         let line = match std::str::from_utf8(raw_bytes) {

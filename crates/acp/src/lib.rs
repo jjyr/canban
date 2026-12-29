@@ -5,6 +5,7 @@
 //! partial-line buffering, request/response correlation, and interleaved event routing.
 
 pub mod codex_app_server;
+mod jsonl_transport;
 pub mod launch;
 pub mod normalize;
 pub mod normalize_acp_v1;

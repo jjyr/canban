@@ -13,7 +13,6 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    marker::PhantomData,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -25,12 +24,14 @@ use anyhow::{Context, Result, anyhow, bail};
 use canban_chat::TokenUsage;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     sync::{Mutex, mpsc, oneshot},
-    task::JoinHandle,
 };
 
 use crate::{
+    jsonl_transport::{
+        JsonlReaderHandler, JsonlStdioTransport, JsonlWriterHandler, ReadClose, WriteOp,
+    },
     protocol::{
         ACP_PROTOCOL_VERSION, AcpContentBlock, AcpEvent, AcpImplementationInfo,
         AcpInitializeParams, AcpInitializeResult, AcpJsonRpcId, AcpPermissionResponse,
@@ -42,9 +43,6 @@ use crate::{
     transport::{BoxFuture, StructuredSession},
 };
 
-const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
-const EVENT_CHANNEL_CAPACITY: usize = 512;
-const READ_CHUNK_SIZE: usize = 8192;
 const RPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const COMMANDS_LIST_TIMEOUT: Duration = Duration::from_secs(4);
 const PI_DEFAULT_REASONING_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh"];
@@ -82,15 +80,10 @@ where
     W: AsyncWrite + Unpin + Send + 'static,
 {
     next_id: AtomicU64,
-    outbound_tx: mpsc::Sender<Vec<u8>>,
+    transport: JsonlStdioTransport<R, W>,
     pending: Arc<Mutex<PendingMap>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
     state: Mutex<PiSessionState>,
-    event_tx: mpsc::Sender<AcpEvent>,
-    event_rx: Mutex<mpsc::Receiver<AcpEvent>>,
-    reader_task: JoinHandle<()>,
-    writer_task: JoinHandle<()>,
-    _io: PhantomData<fn() -> (R, W)>,
 }
 
 impl<R, W> std::fmt::Debug for PiRpcSession<R, W>
@@ -105,53 +98,34 @@ where
     }
 }
 
-impl<R, W> Drop for PiRpcSession<R, W>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    fn drop(&mut self) {
-        self.reader_task.abort();
-        self.writer_task.abort();
-    }
-}
-
 impl<R, W> PiRpcSession<R, W>
 where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
     pub fn new(reader: R, writer: W) -> Self {
-        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_CHANNEL_CAPACITY);
-        let (event_tx, event_rx) = mpsc::channel::<AcpEvent>(EVENT_CHANNEL_CAPACITY);
         let pending = Arc::new(Mutex::new(PendingMap::new()));
         let active_turn = Arc::new(Mutex::new(None));
 
-        let writer_task = tokio::spawn(run_writer(
-            writer,
-            outbound_rx,
-            Arc::clone(&pending),
-            Arc::clone(&active_turn),
-        ));
-        let reader_task = tokio::spawn(run_reader(
+        let transport = JsonlStdioTransport::spawn(
             reader,
-            outbound_tx.clone(),
-            Arc::clone(&pending),
-            Arc::clone(&active_turn),
-            event_tx.clone(),
-        ));
+            writer,
+            PiReaderHandler {
+                pending: Arc::clone(&pending),
+                active_turn: Arc::clone(&active_turn),
+            },
+            PiWriterHandler {
+                pending: Arc::clone(&pending),
+                active_turn: Arc::clone(&active_turn),
+            },
+        );
 
         Self {
             next_id: AtomicU64::new(1),
-            outbound_tx,
+            transport,
             pending,
             active_turn,
             state: Mutex::new(PiSessionState::default()),
-            event_tx,
-            event_rx: Mutex::new(event_rx),
-            reader_task,
-            writer_task,
-            _io: PhantomData,
         }
     }
 
@@ -176,7 +150,7 @@ where
         let (tx, rx) = oneshot::channel();
         self.pending.lock().await.insert(req_id.clone(), tx);
 
-        if self.outbound_tx.send(frame).await.is_err() {
+        if self.transport.outbound_tx().send(frame).await.is_err() {
             self.pending.lock().await.remove(&req_id);
             bail!("pi rpc outbound channel closed while sending '{command_name}'");
         }
@@ -348,13 +322,13 @@ where
             .await
             && let Some(commands_json) = build_available_commands_update(&cmd_data)
         {
-            let _ = self
-                .event_tx
-                .try_send(AcpEvent::SessionUpdate(AcpSessionUpdateParams {
+            let _ = self.transport.event_tx().try_send(AcpEvent::SessionUpdate(
+                AcpSessionUpdateParams {
                     session_id: session_id.clone(),
                     update: commands_json,
                     meta: None,
-                }));
+                },
+            ));
         }
 
         let mut models_obj = serde_json::Map::new();
@@ -584,42 +558,58 @@ where
     }
 
     fn next_event(&self) -> BoxFuture<'_, Option<AcpEvent>> {
-        Box::pin(async move { self.event_rx.lock().await.recv().await })
+        Box::pin(async move { self.transport.next_event().await })
     }
 
     fn try_next_event(&self) -> Option<AcpEvent> {
-        self.event_rx
-            .try_lock()
-            .ok()
-            .and_then(|mut rx| rx.try_recv().ok())
+        self.transport.try_next_event()
     }
 }
 
-async fn run_writer<W: AsyncWrite + Unpin>(
-    mut writer: W,
-    mut outbound_rx: mpsc::Receiver<Vec<u8>>,
+struct PiWriterHandler {
     pending: Arc<Mutex<PendingMap>>,
     active_turn: Arc<Mutex<Option<ActiveTurn>>>,
-) {
-    while let Some(frame) = outbound_rx.recv().await {
-        if let Err(err) = writer.write_all(&frame).await {
-            fail_inflight(
-                &pending,
-                &active_turn,
-                &format!("pi rpc stdin write failed: {err}"),
-            )
-            .await;
-            break;
-        }
-        if let Err(err) = writer.flush().await {
-            fail_inflight(
-                &pending,
-                &active_turn,
-                &format!("pi rpc stdin flush failed: {err}"),
-            )
-            .await;
-            break;
-        }
+}
+
+impl JsonlWriterHandler for PiWriterHandler {
+    async fn on_write_error(&mut self, op: WriteOp, err: std::io::Error) {
+        let reason = match op {
+            WriteOp::Write => format!("pi rpc stdin write failed: {err}"),
+            WriteOp::Flush => format!("pi rpc stdin flush failed: {err}"),
+        };
+        fail_inflight(&self.pending, &self.active_turn, &reason).await;
+    }
+}
+
+struct PiReaderHandler {
+    pending: Arc<Mutex<PendingMap>>,
+    active_turn: Arc<Mutex<Option<ActiveTurn>>>,
+}
+
+impl JsonlReaderHandler for PiReaderHandler {
+    async fn on_line(
+        &mut self,
+        line: &[u8],
+        outbound_tx: &mpsc::Sender<Vec<u8>>,
+        event_tx: &mpsc::Sender<AcpEvent>,
+    ) {
+        handle_wire_line(
+            line,
+            outbound_tx,
+            &self.pending,
+            &self.active_turn,
+            event_tx,
+        )
+        .await;
+    }
+
+    async fn on_close(&mut self, close: ReadClose) -> Option<String> {
+        let close_reason = match close {
+            ReadClose::Eof => "pi rpc stdout closed".to_owned(),
+            ReadClose::Error(err) => format!("pi rpc stdout read error: {err}"),
+        };
+        fail_inflight(&self.pending, &self.active_turn, &close_reason).await;
+        Some(close_reason)
     }
 }
 
@@ -637,52 +627,6 @@ async fn fail_inflight(
     if let Some(turn) = active_turn.lock().await.take() {
         let _ = turn.done_tx.send(Err(anyhow!("{reason}")));
     }
-}
-
-async fn run_reader<R: AsyncRead + Unpin>(
-    mut reader: R,
-    outbound_tx: mpsc::Sender<Vec<u8>>,
-    pending: Arc<Mutex<PendingMap>>,
-    active_turn: Arc<Mutex<Option<ActiveTurn>>>,
-    event_tx: mpsc::Sender<AcpEvent>,
-) {
-    let mut buf = Vec::with_capacity(READ_CHUNK_SIZE);
-    let mut chunk = [0u8; READ_CHUNK_SIZE];
-    let mut close_reason = "pi rpc stdout closed".to_owned();
-
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                // Strict LF-only JSONL framing (never split on Unicode U+2028/U+2029).
-                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-                    let mut line: Vec<u8> = buf.drain(..=pos).collect();
-                    line.pop(); // strip '\n'
-                    if line.last() == Some(&b'\r') {
-                        line.pop();
-                    }
-                    if line.is_empty() {
-                        continue;
-                    }
-                    handle_wire_line(&line, &outbound_tx, &pending, &active_turn, &event_tx).await;
-                }
-            }
-            Err(err) => {
-                close_reason = format!("pi rpc stdout read error: {err}");
-                break;
-            }
-        }
-    }
-
-    // Flush any remaining pending requests and active turn on EOF/error, and emit
-    // `AcpEvent::Closed` so `next_event()` never hangs while `self.event_tx` is still alive.
-    fail_inflight(&pending, &active_turn, &close_reason).await;
-    let _ = event_tx
-        .send(AcpEvent::Closed {
-            reason: Some(close_reason),
-        })
-        .await;
 }
 
 async fn handle_wire_line(

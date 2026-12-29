@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
     future::Future,
-    marker::PhantomData,
     pin::Pin,
     sync::{
         Arc, Mutex as StdMutex,
@@ -13,12 +12,14 @@ use std::{
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncWrite},
     sync::{Mutex, mpsc, oneshot, watch},
-    task::JoinHandle,
 };
 
 use crate::{
+    jsonl_transport::{
+        JsonlReaderHandler, JsonlStdioTransport, JsonlWriterHandler, ReadClose, WriteOp,
+    },
     launch::AcpBackendKind,
     normalize::UnsupportedCapabilityError,
     protocol::{
@@ -34,9 +35,6 @@ use crate::{
     transport::{BoxFuture, StructuredSession},
 };
 
-const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
-const EVENT_CHANNEL_CAPACITY: usize = 512;
-const READ_CHUNK_SIZE: usize = 8192;
 const ERR_METHOD_NOT_FOUND: i64 = -32601;
 const ERR_INVALID_PARAMS: i64 = -32602;
 const ERR_STREAM_CLOSED: i64 = -32099;
@@ -46,45 +44,449 @@ type RpcResponse = std::result::Result<Value, AcpJsonRpcError>;
 type PendingMap = BTreeMap<AcpJsonRpcId, oneshot::Sender<RpcResponse>>;
 type BatonMessage = Option<(u64, oneshot::Receiver<RpcResponse>)>;
 
-/// Active `session/prompt` baton-handoff coordination state for backends that support
+/// Startup ordering barrier state for the initial `session/prompt` (P1).
+///
+/// Tracks P1's wire flush and initial turn-level `session/update` activity (which may arrive
+/// in either order on fast `tokio::io::duplex` streams) while scoping `frame_sig` strictly to
+/// the pre-flush states.
+enum P1Startup {
+    /// Slot registered before P1's frame is queued to `outbound_tx`.
+    Registered,
+    /// P1 queued; awaiting both wire flush and initial turn activity.
+    Sent { frame_sig: (usize, Vec<u8>) },
+    /// P1 queued and initial turn activity observed; awaiting wire flush.
+    SentWithActivity { frame_sig: (usize, Vec<u8>) },
+    /// P1 flushed on wire; awaiting initial turn activity.
+    Flushed,
+    /// Both P1 wire flush and initial turn activity observed; startup barrier satisfied.
+    Ready,
+}
+
+impl P1Startup {
+    fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
+/// Wire-level acceptance boundary tracking for an in-flight steer candidate.
+enum SteerBoundaryState {
+    /// `AcpEvent::SteerBoundary` has not been emitted yet; `AcpJsonRpcId` is the steer request ID.
+    AwaitingWireAcceptance(AcpJsonRpcId),
+    /// Boundary already emitted at stdout wire acceptance (or suppressed on steer rejection).
+    Settled,
+}
+
+/// Teardown context preserved when [`BatonPhase::Closed`] is entered (e.g. on stream EOF)
+/// while a `session/cancel` or in-flight steer handoff is still unwinding between tasks.
+#[derive(Clone, Copy)]
+enum CloseDisposition {
+    /// Closed normally without cancellation or an in-flight steer handoff.
+    Idle,
+    /// Closed after `session/cancel`, with no in-flight steer handoff.
+    Cancelled,
+    /// Closed while steer `steer_seq` was in flight (un-cancelled); cleared once
+    /// `session_steer` aborts or commits.
+    SteerInFlight { steer_seq: u64 },
+    /// Closed after `session/cancel` while steer `steer_seq` was in flight; cleared once
+    /// `session_steer` hands P2's settlement to `session_prompt` or aborts.
+    CancelledSteerInFlight { steer_seq: u64 },
+}
+
+/// Turn-level baton-handoff lifecycle phase.
+///
+/// Makes illegal flag combinations (such as a wire `SteerBoundary` firing after cancellation
+/// or close, or a stray `pending_steer_id` without a pending steer) unrepresentable at compile
+/// time, while preserving cancel/steer unwinding state across stream EOF.
+enum BatonPhase {
+    /// Active prompt `current_seq`, no steer in flight.
+    Active,
+    /// Active prompt `current_seq`, with steer candidate `steer_seq` in flight.
+    SteerPending {
+        steer_seq: u64,
+        boundary: SteerBoundaryState,
+    },
+    /// `session/cancel` fired while steer `steer_seq` was already on the wire; `session_steer`
+    /// will hand `rx2` off to `session_prompt` and transition to [`Self::Cancelled`].
+    /// Carries no boundary ID so `SteerBoundary` emission is unrepresentable once cancelled.
+    SteerCancelling { steer_seq: u64 },
+    /// Turn cancelled via `session/cancel`; no steer can be started or accepted.
+    Cancelled,
+    /// Turn completed, dropped, or stream closed; carries no boundary ID so `SteerBoundary`
+    /// cannot fire, and rejects new steers while preserving unwinding cancel/steer context.
+    Closed(CloseDisposition),
+}
+
+enum SteerBarrierStatus {
+    Ready(u64),
+    Wait(watch::Receiver<u64>),
+    SessionMismatch(String),
+    Rejected(&'static str),
+}
+
+enum PromptSettlement {
+    HoldForPendingSteer,
+    Superseded,
+    Final,
+}
+
+/// Active `session/prompt` baton-handoff state machine for backends that support
 /// non-interrupting concurrent `session/prompt` steering (`AcpBackendKind::Agy`).
-struct ActivePromptSlot {
+///
+/// All state mutations go through transition methods that enforce legal phase transitions
+/// and automatically notify `state_tx` watchers on state change.
+struct PromptBatonMachine {
     turn_token: u64,
     session_id: String,
     /// Sequence number of the currently committed baton holder (`1` for P1, `2` for P2, ...).
     current_seq: u64,
-    /// Sequence number of an in-flight candidate steer awaiting server acceptance, if any.
-    pending_steer_seq: Option<u64>,
-    /// JSON-RPC request ID of the in-flight candidate steer awaiting stdout boundary emission.
-    /// Cleared atomically by `run_reader` when either `SteerBoundary` is emitted at wire
-    /// acceptance or the steer candidate is rejected with a JSON-RPC error.
-    pending_steer_id: Option<AcpJsonRpcId>,
     /// Maps in-flight `session/prompt` JSON-RPC request IDs to their baton sequence numbers
-    /// so `run_reader` can emit `AcpEvent::SteerBoundary` strictly in stdout FIFO order.
+    /// so the reader can emit `AcpEvent::SteerBoundary` strictly in stdout FIFO order.
     prompt_ids: BTreeMap<AcpJsonRpcId, u64>,
-    /// Highest prompt `seq` whose terminal JSON-RPC response was already read by `run_reader`.
+    /// Highest prompt `seq` whose terminal JSON-RPC response was already read on stdout.
     reader_retired_seq: u64,
     /// Highest prompt `seq` retired while superseded or awaiting baton handoff.
     retired_seq: u64,
-    /// True once P1 was queued to `outbound_tx` so fast `duplex` updates count as P1 activity.
-    p1_sent: bool,
-    /// Signature `(total_len, prefix_bytes)` of P1's serialized JSON-RPC frame, cleared once flushed.
-    p1_frame_sig: Option<(usize, Vec<u8>)>,
-    /// True once `run_writer` has written and flushed P1's frame to the underlying pipe.
-    p1_flushed: bool,
-    /// True once `run_reader` observes a turn-level `session/update` for `session_id` after P1 send.
-    p1_activity: bool,
-    /// True once `session_cancel` has been invoked for this session.
-    cancelled: bool,
-    /// True once `session_prompt` has completed or been dropped.
-    closed: bool,
+    startup: P1Startup,
+    phase: BatonPhase,
     baton_tx: mpsc::UnboundedSender<BatonMessage>,
     state_tx: watch::Sender<u64>,
 }
 
-fn bump_state(tx: &watch::Sender<u64>) {
-    let next = tx.borrow().wrapping_add(1);
-    let _ = tx.send(next);
+impl PromptBatonMachine {
+    fn new(
+        turn_token: u64,
+        session_id: String,
+        baton_tx: mpsc::UnboundedSender<BatonMessage>,
+        state_tx: watch::Sender<u64>,
+    ) -> Self {
+        Self {
+            turn_token,
+            session_id,
+            current_seq: 1,
+            prompt_ids: BTreeMap::new(),
+            reader_retired_seq: 0,
+            retired_seq: 0,
+            startup: P1Startup::Registered,
+            phase: BatonPhase::Active,
+            baton_tx,
+            state_tx,
+        }
+    }
+
+    fn notify_state_changed(&self) {
+        let next = self.state_tx.borrow().wrapping_add(1);
+        let _ = self.state_tx.send(next);
+    }
+
+    fn pending_steer_seq(&self) -> Option<u64> {
+        match self.phase {
+            BatonPhase::SteerPending { steer_seq, .. }
+            | BatonPhase::SteerCancelling { steer_seq }
+            | BatonPhase::Closed(
+                CloseDisposition::SteerInFlight { steer_seq }
+                | CloseDisposition::CancelledSteerInFlight { steer_seq },
+            ) => Some(steer_seq),
+            BatonPhase::Active
+            | BatonPhase::Cancelled
+            | BatonPhase::Closed(CloseDisposition::Idle | CloseDisposition::Cancelled) => None,
+        }
+    }
+
+    fn has_pending_steer(&self) -> bool {
+        self.pending_steer_seq().is_some()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        matches!(
+            self.phase,
+            BatonPhase::Cancelled
+                | BatonPhase::SteerCancelling { .. }
+                | BatonPhase::Closed(
+                    CloseDisposition::Cancelled | CloseDisposition::CancelledSteerInFlight { .. }
+                )
+        )
+    }
+
+    fn is_closed(&self) -> bool {
+        matches!(self.phase, BatonPhase::Closed(_))
+    }
+
+    fn record_p1_sent(&mut self, id: AcpJsonRpcId, frame_sig: (usize, Vec<u8>)) {
+        if matches!(self.startup, P1Startup::Registered) {
+            self.startup = P1Startup::Sent { frame_sig };
+        }
+        self.prompt_ids.insert(id, 1);
+    }
+
+    fn record_frame_flushed(&mut self, frame: &[u8]) {
+        let next = match &self.startup {
+            P1Startup::Sent { frame_sig }
+                if frame.len() == frame_sig.0 && frame.starts_with(&frame_sig.1) =>
+            {
+                Some(P1Startup::Flushed)
+            }
+            P1Startup::SentWithActivity { frame_sig }
+                if frame.len() == frame_sig.0 && frame.starts_with(&frame_sig.1) =>
+            {
+                Some(P1Startup::Ready)
+            }
+            _ => None,
+        };
+        if let Some(next_startup) = next {
+            self.startup = next_startup;
+            self.notify_state_changed();
+        }
+    }
+
+    fn record_turn_activity(&mut self, session_id: &str) {
+        if self.session_id != session_id {
+            return;
+        }
+        let changed = match std::mem::replace(&mut self.startup, P1Startup::Registered) {
+            P1Startup::Sent { frame_sig } => {
+                self.startup = P1Startup::SentWithActivity { frame_sig };
+                true
+            }
+            P1Startup::Flushed => {
+                self.startup = P1Startup::Ready;
+                true
+            }
+            other => {
+                self.startup = other;
+                false
+            }
+        };
+        if changed {
+            self.notify_state_changed();
+        }
+    }
+
+    fn check_steer_barrier(&self, session_id: &str) -> SteerBarrierStatus {
+        if self.session_id != session_id {
+            return SteerBarrierStatus::SessionMismatch(self.session_id.clone());
+        }
+        if self.is_closed() || self.reader_retired_seq >= self.current_seq {
+            return SteerBarrierStatus::Rejected(
+                "active ACP prompt already settled before native prompt steer",
+            );
+        }
+        if self.is_cancelled() {
+            return SteerBarrierStatus::Rejected(
+                "active ACP prompt cancelled before native prompt steer",
+            );
+        }
+        if self.startup.is_ready() {
+            SteerBarrierStatus::Ready(self.turn_token)
+        } else {
+            SteerBarrierStatus::Wait(self.state_tx.subscribe())
+        }
+    }
+
+    fn begin_steer(
+        &mut self,
+        turn_token: u64,
+        session_id: &str,
+        steer_id: AcpJsonRpcId,
+    ) -> Option<(u64, u64, watch::Receiver<u64>)> {
+        if self.turn_token != turn_token
+            || self.session_id != session_id
+            || !matches!(self.phase, BatonPhase::Active)
+            || self.reader_retired_seq >= self.current_seq
+        {
+            return None;
+        }
+        let prev_seq = self.current_seq;
+        let new_seq = prev_seq + 1;
+        self.phase = BatonPhase::SteerPending {
+            steer_seq: new_seq,
+            boundary: SteerBoundaryState::AwaitingWireAcceptance(steer_id.clone()),
+        };
+        self.prompt_ids.insert(steer_id, new_seq);
+        Some((prev_seq, new_seq, self.state_tx.subscribe()))
+    }
+
+    /// Commits a steer handoff to `session_prompt` (used on fast P2 `Ok` completion or
+    /// when `prev_seq` retires cleanly).
+    fn commit_steer(&mut self, new_seq: u64, rx: oneshot::Receiver<RpcResponse>) {
+        self.current_seq = new_seq;
+        self.phase = match self.phase {
+            BatonPhase::SteerCancelling { .. } | BatonPhase::Cancelled => BatonPhase::Cancelled,
+            BatonPhase::Closed(
+                CloseDisposition::Cancelled | CloseDisposition::CancelledSteerInFlight { .. },
+            ) => BatonPhase::Closed(CloseDisposition::Cancelled),
+            BatonPhase::Closed(CloseDisposition::Idle | CloseDisposition::SteerInFlight { .. }) => {
+                BatonPhase::Closed(CloseDisposition::Idle)
+            }
+            BatonPhase::Active | BatonPhase::SteerPending { .. } => BatonPhase::Active,
+        };
+        let _ = self.baton_tx.send(Some((new_seq, rx)));
+        self.notify_state_changed();
+    }
+
+    /// Hands an already-dispatched steer off to `session_prompt` after `session/cancel`
+    /// fired so `session_prompt` settles as cancelled instead of returning stale P1 output.
+    fn handoff_cancelled_steer(&mut self, new_seq: u64, rx: oneshot::Receiver<RpcResponse>) {
+        self.current_seq = new_seq;
+        self.phase = match self.phase {
+            BatonPhase::Closed(_) => BatonPhase::Closed(CloseDisposition::Cancelled),
+            _ => BatonPhase::Cancelled,
+        };
+        let _ = self.baton_tx.send(Some((new_seq, rx)));
+        self.notify_state_changed();
+    }
+
+    /// Handles a JSON-RPC error response for an in-flight steer candidate.
+    fn fail_steer_rpc(&mut self, new_seq: u64, rpc_err: AcpJsonRpcError) {
+        if self.is_cancelled() {
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let _ = ready_tx.send(Err(rpc_err));
+            self.handoff_cancelled_steer(new_seq, ready_rx);
+            return;
+        }
+        if self.pending_steer_seq() == Some(new_seq) {
+            self.phase = match self.phase {
+                BatonPhase::Closed(_) => BatonPhase::Closed(CloseDisposition::Idle),
+                _ => BatonPhase::Active,
+            };
+        }
+        let _ = self.baton_tx.send(None);
+        self.notify_state_changed();
+    }
+
+    /// Aborts a pending steer on stream close, oneshot drop, or `PendingSteerGuard` drop.
+    fn abort_steer(&mut self, steer_id: &AcpJsonRpcId, steer_seq: u64, notify_watch: bool) {
+        self.prompt_ids.remove(steer_id);
+        let was_matching = self.pending_steer_seq() == Some(steer_seq);
+        if was_matching {
+            self.phase = match self.phase {
+                BatonPhase::SteerCancelling { .. } => BatonPhase::Cancelled,
+                BatonPhase::SteerPending { .. } => BatonPhase::Active,
+                BatonPhase::Closed(CloseDisposition::CancelledSteerInFlight { .. }) => {
+                    BatonPhase::Closed(CloseDisposition::Cancelled)
+                }
+                BatonPhase::Closed(CloseDisposition::SteerInFlight { .. }) => {
+                    BatonPhase::Closed(CloseDisposition::Idle)
+                }
+                BatonPhase::Active => BatonPhase::Active,
+                BatonPhase::Cancelled => BatonPhase::Cancelled,
+                BatonPhase::Closed(disposition) => BatonPhase::Closed(disposition),
+            };
+        }
+        let _ = self.baton_tx.send(None);
+        if notify_watch {
+            self.notify_state_changed();
+        }
+    }
+
+    /// Records a prompt response arriving in `session_prompt` and determines whether the
+    /// turn should continue waiting or close and return.
+    fn on_prompt_settled(&mut self, seq: u64) -> PromptSettlement {
+        if self.has_pending_steer() {
+            self.retired_seq = self.retired_seq.max(seq);
+            self.notify_state_changed();
+            return PromptSettlement::HoldForPendingSteer;
+        }
+        if seq < self.current_seq {
+            self.retired_seq = self.retired_seq.max(seq);
+            self.notify_state_changed();
+            return PromptSettlement::Superseded;
+        }
+        self.close();
+        PromptSettlement::Final
+    }
+
+    /// Updates stdout-ordered retirement tracking and returns `true` iff the reader should
+    /// emit `AcpEvent::SteerBoundary` before forwarding the response.
+    fn on_wire_response(&mut self, id: &AcpJsonRpcId, is_err: bool) -> bool {
+        let Some(resp_seq) = self.prompt_ids.remove(id) else {
+            return false;
+        };
+        let matches_pending_steer_id = matches!(
+            &self.phase,
+            BatonPhase::SteerPending {
+                boundary: SteerBoundaryState::AwaitingWireAcceptance(steer_id),
+                ..
+            } if steer_id == id
+        );
+        if matches_pending_steer_id && is_err {
+            if let BatonPhase::SteerPending { boundary, .. } = &mut self.phase {
+                *boundary = SteerBoundaryState::Settled;
+            }
+            return false;
+        }
+        if resp_seq <= self.current_seq || !is_err {
+            self.reader_retired_seq = self.reader_retired_seq.max(resp_seq);
+        }
+        if let BatonPhase::SteerPending {
+            steer_seq,
+            boundary,
+        } = &mut self.phase
+            && matches!(boundary, SteerBoundaryState::AwaitingWireAcceptance(_))
+            && (resp_seq < *steer_seq || (!is_err && matches_pending_steer_id))
+        {
+            *boundary = SteerBoundaryState::Settled;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel(&mut self, session_id: &str) {
+        if self.session_id != session_id {
+            return;
+        }
+        let next = match self.phase {
+            BatonPhase::Active => BatonPhase::Cancelled,
+            BatonPhase::SteerPending { steer_seq, .. } => BatonPhase::SteerCancelling { steer_seq },
+            BatonPhase::Closed(CloseDisposition::Idle) => {
+                BatonPhase::Closed(CloseDisposition::Cancelled)
+            }
+            BatonPhase::Closed(CloseDisposition::SteerInFlight { steer_seq }) => {
+                BatonPhase::Closed(CloseDisposition::CancelledSteerInFlight { steer_seq })
+            }
+            BatonPhase::SteerCancelling { .. }
+            | BatonPhase::Cancelled
+            | BatonPhase::Closed(
+                CloseDisposition::Cancelled | CloseDisposition::CancelledSteerInFlight { .. },
+            ) => return,
+        };
+        self.phase = next;
+        self.notify_state_changed();
+    }
+
+    fn close(&mut self) {
+        let next = match self.phase {
+            BatonPhase::Active => BatonPhase::Closed(CloseDisposition::Idle),
+            BatonPhase::Cancelled => BatonPhase::Closed(CloseDisposition::Cancelled),
+            BatonPhase::SteerPending { steer_seq, .. } => {
+                BatonPhase::Closed(CloseDisposition::SteerInFlight { steer_seq })
+            }
+            BatonPhase::SteerCancelling { steer_seq } => {
+                BatonPhase::Closed(CloseDisposition::CancelledSteerInFlight { steer_seq })
+            }
+            BatonPhase::Closed(_) => return,
+        };
+        self.phase = next;
+        self.notify_state_changed();
+    }
+}
+
+fn try_finish_if_idle(
+    active_prompt: &Arc<StdMutex<Option<PromptBatonMachine>>>,
+    turn_token: u64,
+) -> bool {
+    let mut guard = active_prompt.lock().unwrap_or_else(|e| e.into_inner());
+    let done = guard
+        .as_ref()
+        .is_none_or(|s| s.turn_token != turn_token || !s.has_pending_steer());
+    if done
+        && let Some(slot) = guard.as_mut()
+        && slot.turn_token == turn_token
+    {
+        slot.close();
+        *guard = None;
+    }
+    done
 }
 
 fn is_turn_activity_session_update(update: &Value) -> bool {
@@ -153,7 +555,7 @@ async fn next_in_flight(
 }
 
 struct ActivePromptSlotGuard {
-    active_prompt: Arc<StdMutex<Option<ActivePromptSlot>>>,
+    active_prompt: Arc<StdMutex<Option<PromptBatonMachine>>>,
     turn_token: u64,
 }
 
@@ -163,15 +565,14 @@ impl Drop for ActivePromptSlotGuard {
         if let Some(slot) = guard.as_mut()
             && slot.turn_token == self.turn_token
         {
-            slot.closed = true;
-            bump_state(&slot.state_tx);
+            slot.close();
             *guard = None;
         }
     }
 }
 
 struct PendingSteerGuard {
-    active_prompt: Arc<StdMutex<Option<ActivePromptSlot>>>,
+    active_prompt: Arc<StdMutex<Option<PromptBatonMachine>>>,
     turn_token: u64,
     steer_seq: u64,
     steer_id: AcpJsonRpcId,
@@ -193,12 +594,10 @@ impl Drop for PendingSteerGuard {
         if let Some(slot) = guard.as_mut()
             && slot.turn_token == self.turn_token
         {
-            slot.prompt_ids.remove(&self.steer_id);
-            if slot.pending_steer_seq == Some(self.steer_seq) {
-                slot.pending_steer_seq = None;
-                slot.pending_steer_id = None;
-                let _ = slot.baton_tx.send(None);
-                bump_state(&slot.state_tx);
+            if slot.pending_steer_seq() == Some(self.steer_seq) {
+                slot.abort_steer(&self.steer_id, self.steer_seq, true);
+            } else {
+                slot.prompt_ids.remove(&self.steer_id);
             }
         }
     }
@@ -217,15 +616,11 @@ where
     next_id: AtomicI64,
     next_turn_token: AtomicU64,
     supports_prompt_steer: bool,
-    outbound_tx: mpsc::Sender<Vec<u8>>,
+    transport: JsonlStdioTransport<R, W>,
     pending: Arc<Mutex<PendingMap>>,
-    active_prompt: Arc<StdMutex<Option<ActivePromptSlot>>>,
+    active_prompt: Arc<StdMutex<Option<PromptBatonMachine>>>,
     stream_closed: Arc<AtomicBool>,
     steer_mutex: Mutex<()>,
-    event_rx: Mutex<mpsc::Receiver<AcpEvent>>,
-    reader_task: JoinHandle<()>,
-    writer_task: JoinHandle<()>,
-    _io: PhantomData<fn() -> (R, W)>,
 }
 
 impl<R, W> std::fmt::Debug for AcpStdioClient<R, W>
@@ -238,17 +633,6 @@ where
             .field("next_id", &self.next_id.load(Ordering::Relaxed))
             .field("supports_prompt_steer", &self.supports_prompt_steer)
             .finish_non_exhaustive()
-    }
-}
-
-impl<R, W> Drop for AcpStdioClient<R, W>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    fn drop(&mut self) {
-        self.reader_task.abort();
-        self.writer_task.abort();
     }
 }
 
@@ -272,49 +656,34 @@ where
     }
 
     fn new_with_prompt_steer(reader: R, writer: W, supports_prompt_steer: bool) -> Self {
-        let (outbound_tx, outbound_rx) = mpsc::channel::<Vec<u8>>(OUTBOUND_CHANNEL_CAPACITY);
-        let (event_tx, event_rx) = mpsc::channel::<AcpEvent>(EVENT_CHANNEL_CAPACITY);
         let pending = Arc::new(Mutex::new(PendingMap::new()));
         let active_prompt = Arc::new(StdMutex::new(None));
         let stream_closed = Arc::new(AtomicBool::new(false));
 
-        let writer_pending = Arc::clone(&pending);
-        let writer_active_prompt = Arc::clone(&active_prompt);
-        let writer_stream_closed = Arc::clone(&stream_closed);
-        let writer_task = tokio::spawn(run_writer(
-            writer,
-            outbound_rx,
-            writer_pending,
-            writer_active_prompt,
-            writer_stream_closed,
-        ));
-
-        let reader_pending = Arc::clone(&pending);
-        let reader_outbound = outbound_tx.clone();
-        let reader_active_prompt = Arc::clone(&active_prompt);
-        let reader_stream_closed = Arc::clone(&stream_closed);
-        let reader_task = tokio::spawn(run_reader(
+        let transport = JsonlStdioTransport::spawn(
             reader,
-            reader_pending,
-            reader_outbound,
-            event_tx,
-            reader_active_prompt,
-            reader_stream_closed,
-        ));
+            writer,
+            AcpReaderHandler {
+                pending: Arc::clone(&pending),
+                active_prompt: Arc::clone(&active_prompt),
+                stream_closed: Arc::clone(&stream_closed),
+            },
+            AcpWriterHandler {
+                pending: Arc::clone(&pending),
+                active_prompt: Arc::clone(&active_prompt),
+                stream_closed: Arc::clone(&stream_closed),
+            },
+        );
 
         Self {
             next_id: AtomicI64::new(1),
             next_turn_token: AtomicU64::new(1),
             supports_prompt_steer,
-            outbound_tx,
+            transport,
             pending,
             active_prompt,
             stream_closed,
             steer_mutex: Mutex::new(()),
-            event_rx: Mutex::new(event_rx),
-            reader_task,
-            writer_task,
-            _io: PhantomData,
         }
     }
 
@@ -332,7 +701,7 @@ where
             let mut map = self.pending.lock().await;
             map.insert(id.clone(), tx);
         }
-        if self.outbound_tx.send(frame).await.is_err() {
+        if self.transport.outbound_tx().send(frame).await.is_err() {
             let mut map = self.pending.lock().await;
             map.remove(&id);
             bail!("ACP outbound writer closed before sending '{method}'");
@@ -347,7 +716,8 @@ where
     /// Sends a JSON-RPC 2.0 notification (no response expected).
     pub async fn notify(&self, method: &str, params: Value) -> Result<()> {
         let frame = encode_jsonrpc_notification(method, params)?;
-        self.outbound_tx
+        self.transport
+            .outbound_tx()
             .send(frame)
             .await
             .map_err(|_| anyhow::anyhow!("ACP outbound writer closed before sending '{method}'"))
@@ -384,7 +754,7 @@ where
     }
 
     /// Starts a `session/prompt` turn. When `supports_prompt_steer` is enabled (`Agy`),
-    /// synchronously registers the [`ActivePromptSlot`] before returning the future so any
+    /// synchronously registers the [`PromptBatonMachine`] before returning the future so any
     /// immediate [`Self::session_steer`] call after `PromptStarted` sees the active slot with
     /// zero pre-registration race window.
     pub fn start_session_prompt(
@@ -406,27 +776,14 @@ where
         {
             let mut guard = self.active_prompt.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(prev) = guard.as_mut() {
-                prev.closed = true;
-                bump_state(&prev.state_tx);
+                prev.close();
             }
-            *guard = Some(ActivePromptSlot {
+            *guard = Some(PromptBatonMachine::new(
                 turn_token,
-                session_id: params.session_id.clone(),
-                current_seq: 1,
-                pending_steer_seq: None,
-                pending_steer_id: None,
-                prompt_ids: BTreeMap::new(),
-                reader_retired_seq: 0,
-                retired_seq: 0,
-                p1_sent: false,
-                p1_frame_sig: None,
-                p1_flushed: false,
-                p1_activity: false,
-                cancelled: false,
-                closed: false,
+                params.session_id.clone(),
                 baton_tx,
                 state_tx,
-            });
+            ));
         }
         let slot_guard = ActivePromptSlotGuard {
             active_prompt: Arc::clone(&self.active_prompt),
@@ -452,12 +809,10 @@ where
                 if let Some(slot) = guard.as_mut()
                     && slot.turn_token == turn_token
                 {
-                    slot.p1_sent = true;
-                    slot.p1_frame_sig = Some(frame1_sig);
-                    slot.prompt_ids.insert(id1.clone(), 1);
+                    slot.record_p1_sent(id1.clone(), frame1_sig);
                 }
             }
-            if self.outbound_tx.send(frame1).await.is_err() {
+            if self.transport.outbound_tx().send(frame1).await.is_err() {
                 let mut map = self.pending.lock().await;
                 map.remove(&id1);
                 bail!("ACP outbound writer closed before sending 'session/prompt'");
@@ -477,32 +832,14 @@ where
                 // If `in_flight` is empty after draining `baton_rx` (e.g. a `None` abort/reject
                 // notification arrived ahead of the loop iteration), check atomically whether no
                 // pending steer remains and finish cleanly rather than hanging in `select!`.
-                if in_flight.is_empty() {
-                    let should_finish = {
-                        let mut guard =
-                            self.active_prompt.lock().unwrap_or_else(|e| e.into_inner());
-                        let done = guard.as_ref().is_none_or(|s| {
-                            s.turn_token != turn_token || s.pending_steer_seq.is_none()
-                        });
-                        if done
-                            && let Some(slot) = guard.as_mut()
-                            && slot.turn_token == turn_token
-                        {
-                            slot.closed = true;
-                            bump_state(&slot.state_tx);
-                            *guard = None;
-                        }
-                        done
-                    };
-                    if should_finish {
-                        return last_retired_outcome.unwrap_or_else(|| {
-                            Ok(AcpSessionPromptResult {
-                                stop_reason: "end_turn".to_owned(),
-                                usage: accumulated_usage,
-                                meta: None,
-                            })
-                        });
-                    }
+                if in_flight.is_empty() && try_finish_if_idle(&self.active_prompt, turn_token) {
+                    return last_retired_outcome.unwrap_or_else(|| {
+                        Ok(AcpSessionPromptResult {
+                            stop_reason: "end_turn".to_owned(),
+                            usage: accumulated_usage,
+                            meta: None,
+                        })
+                    });
                 }
 
                 tokio::select! {
@@ -516,35 +853,16 @@ where
                             Some(None) => {
                                 // A pending steer was rejected or aborted. If the previous prompt
                                 // already settled cleanly while awaiting the baton, finish now.
-                                if in_flight.is_empty() {
-                                    let should_finish = {
-                                        let mut guard = self
-                                            .active_prompt
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner());
-                                        let done = guard.as_ref().is_none_or(|s| {
-                                            s.turn_token != turn_token
-                                                || s.pending_steer_seq.is_none()
-                                        });
-                                        if done
-                                            && let Some(slot) = guard.as_mut()
-                                            && slot.turn_token == turn_token
-                                        {
-                                            slot.closed = true;
-                                            bump_state(&slot.state_tx);
-                                            *guard = None;
-                                        }
-                                        done
-                                    };
-                                    if should_finish {
-                                        return last_retired_outcome.unwrap_or_else(|| {
-                                            Ok(AcpSessionPromptResult {
-                                                stop_reason: "end_turn".to_owned(),
-                                                usage: accumulated_usage,
-                                                meta: None,
-                                            })
-                                        });
-                                    }
+                                if in_flight.is_empty()
+                                    && try_finish_if_idle(&self.active_prompt, turn_token)
+                                {
+                                    return last_retired_outcome.unwrap_or_else(|| {
+                                        Ok(AcpSessionPromptResult {
+                                            stop_reason: "end_turn".to_owned(),
+                                            usage: accumulated_usage,
+                                            meta: None,
+                                        })
+                                    });
                                 }
                             }
                             None => {
@@ -563,80 +881,32 @@ where
                             }
                         }
 
-                        match recv_res {
+                        let outcome: Result<AcpSessionPromptResult> = match recv_res {
                             Ok(Ok(value)) => {
                                 let mut decoded: AcpSessionPromptResult =
                                     serde_json::from_value(value)
                                         .context("failed to decode ACP session/prompt result")?;
-                                accumulated_usage =
-                                    merge_prompt_usage(accumulated_usage.take(), decoded.usage.take());
+                                accumulated_usage = merge_prompt_usage(
+                                    accumulated_usage.take(),
+                                    decoded.usage.take(),
+                                );
                                 decoded.usage = accumulated_usage.clone();
-
-                                let mut guard = self
-                                    .active_prompt
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                let Some(slot) =
-                                    guard.as_mut().filter(|s| s.turn_token == turn_token)
-                                else {
-                                    return Ok(decoded);
-                                };
-                                if slot.pending_steer_seq.is_some() {
-                                    slot.retired_seq = slot.retired_seq.max(seq);
-                                    bump_state(&slot.state_tx);
-                                    last_retired_outcome = Some(Ok(decoded));
-                                    continue;
-                                }
-                                if seq < slot.current_seq {
-                                    slot.retired_seq = slot.retired_seq.max(seq);
-                                    bump_state(&slot.state_tx);
-                                    continue;
-                                }
-                                slot.closed = true;
-                                bump_state(&slot.state_tx);
-                                *guard = None;
-                                return Ok(decoded);
+                                Ok(decoded)
                             }
-                            Ok(Err(rpc_err)) => {
-                                if rpc_err.code == ERR_STREAM_CLOSED {
-                                    let mut guard = self
-                                        .active_prompt
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner());
-                                    if let Some(slot) = guard.as_mut()
-                                        && slot.turn_token == turn_token
-                                    {
-                                        slot.closed = true;
-                                        bump_state(&slot.state_tx);
-                                        *guard = None;
-                                    }
-                                    return Err(rpc_err.into());
-                                }
+                            Ok(Err(rpc_err)) if rpc_err.code == ERR_STREAM_CLOSED => {
                                 let mut guard = self
                                     .active_prompt
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner());
-                                let Some(slot) =
-                                    guard.as_mut().filter(|s| s.turn_token == turn_token)
-                                else {
-                                    return Err(rpc_err.into());
-                                };
-                                if slot.pending_steer_seq.is_some() {
-                                    slot.retired_seq = slot.retired_seq.max(seq);
-                                    bump_state(&slot.state_tx);
-                                    last_retired_outcome = Some(Err(rpc_err.into()));
-                                    continue;
+                                if let Some(slot) = guard.as_mut()
+                                    && slot.turn_token == turn_token
+                                {
+                                    slot.close();
+                                    *guard = None;
                                 }
-                                if seq < slot.current_seq {
-                                    slot.retired_seq = slot.retired_seq.max(seq);
-                                    bump_state(&slot.state_tx);
-                                    continue;
-                                }
-                                slot.closed = true;
-                                bump_state(&slot.state_tx);
-                                *guard = None;
                                 return Err(rpc_err.into());
                             }
+                            Ok(Err(rpc_err)) => Err(rpc_err.into()),
                             Err(_) => {
                                 let mut guard = self
                                     .active_prompt
@@ -645,14 +915,37 @@ where
                                 if let Some(slot) = guard.as_mut()
                                     && slot.turn_token == turn_token
                                 {
-                                    slot.closed = true;
-                                    bump_state(&slot.state_tx);
+                                    slot.close();
                                     *guard = None;
                                 }
                                 bail!(
                                     "ACP connection closed while awaiting response for 'session/prompt'"
                                 );
                             }
+                        };
+
+                        let settlement = {
+                            let mut guard = self
+                                .active_prompt
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let Some(slot) =
+                                guard.as_mut().filter(|s| s.turn_token == turn_token)
+                            else {
+                                return outcome;
+                            };
+                            let s = slot.on_prompt_settled(seq);
+                            if matches!(s, PromptSettlement::Final) {
+                                *guard = None;
+                            }
+                            s
+                        };
+                        match settlement {
+                            PromptSettlement::HoldForPendingSteer => {
+                                last_retired_outcome = Some(outcome);
+                            }
+                            PromptSettlement::Superseded => {}
+                            PromptSettlement::Final => return outcome,
                         }
                     }
                 }
@@ -686,28 +979,24 @@ where
             if self.stream_closed.load(Ordering::SeqCst) {
                 bail!("ACP stream closed before native prompt steer");
             }
-            let mut wait_rx = {
+            let status = {
                 let guard = self.active_prompt.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(slot) = guard.as_ref() else {
                     bail!("no active ACP prompt slot for native prompt steer");
                 };
-                if slot.session_id != params.session_id {
+                slot.check_steer_barrier(&params.session_id)
+            };
+            let mut wait_rx = match status {
+                SteerBarrierStatus::Ready(token) => break token,
+                SteerBarrierStatus::Wait(rx) => rx,
+                SteerBarrierStatus::SessionMismatch(active_id) => {
                     bail!(
                         "active ACP prompt session '{}' does not match steer session '{}'",
-                        slot.session_id,
+                        active_id,
                         params.session_id
                     );
                 }
-                if slot.closed || slot.reader_retired_seq >= slot.current_seq {
-                    bail!("active ACP prompt already settled before native prompt steer");
-                }
-                if slot.cancelled {
-                    bail!("active ACP prompt cancelled before native prompt steer");
-                }
-                if slot.p1_flushed && slot.p1_activity {
-                    break slot.turn_token;
-                }
-                slot.state_tx.subscribe()
+                SteerBarrierStatus::Rejected(msg) => bail!("{msg}"),
             };
             if wait_rx.changed().await.is_err() {
                 bail!("active ACP prompt closed while awaiting startup ordering barrier");
@@ -725,9 +1014,9 @@ where
         let (tx2, mut rx2) = oneshot::channel();
 
         // Reserve outbound capacity BEFORE taking `active_prompt` lock so sending `frame2`
-        // cannot fail or block after `pending_steer_seq` is published. `AcpEvent::SteerBoundary`
-        // is emitted strictly from `run_reader` at the stdout wire acceptance boundary.
-        let permit = self.outbound_tx.reserve().await.map_err(|_| {
+        // cannot fail or block after steer registration. `AcpEvent::SteerBoundary` is emitted
+        // strictly from the reader task at the stdout wire acceptance boundary.
+        let permit = self.transport.outbound_tx().reserve().await.map_err(|_| {
             anyhow::anyhow!("ACP outbound writer closed before sending steer prompt")
         })?;
 
@@ -738,24 +1027,13 @@ where
 
         let dispatched = {
             let mut guard = self.active_prompt.lock().unwrap_or_else(|e| e.into_inner());
-            let valid = !self.stream_closed.load(Ordering::SeqCst)
-                && guard.as_ref().is_some_and(|slot| {
-                    slot.turn_token == turn_token
-                        && slot.session_id == params.session_id
-                        && !slot.closed
-                        && !slot.cancelled
-                        && slot.reader_retired_seq < slot.current_seq
-                });
-            if valid {
-                let slot = guard.as_mut().expect("verified active prompt slot");
-                let prev_seq = slot.current_seq;
-                let new_seq = prev_seq + 1;
-                slot.pending_steer_seq = Some(new_seq);
-                slot.pending_steer_id = Some(id2.clone());
-                slot.prompt_ids.insert(id2.clone(), new_seq);
-                let state_rx = slot.state_tx.subscribe();
+            if self.stream_closed.load(Ordering::SeqCst) {
+                None
+            } else if let Some(slot) = guard.as_mut()
+                && let Some(started) = slot.begin_steer(turn_token, &params.session_id, id2.clone())
+            {
                 permit.send(frame2);
-                Some((prev_seq, new_seq, state_rx))
+                Some(started)
             } else {
                 None
             }
@@ -791,11 +1069,7 @@ where
                             if let Some(slot) = guard.as_mut()
                                 && slot.turn_token == turn_token
                             {
-                                slot.current_seq = new_seq;
-                                slot.pending_steer_seq = None;
-                                slot.pending_steer_id = None;
-                                let _ = slot.baton_tx.send(Some((new_seq, ready_rx)));
-                                bump_state(&slot.state_tx);
+                                slot.commit_steer(new_seq, ready_rx);
                             }
                             pending_guard.disarm();
                             return Ok(AcpSessionSteerResult { turn_id: None });
@@ -808,25 +1082,7 @@ where
                             if let Some(slot) = guard.as_mut()
                                 && slot.turn_token == turn_token
                             {
-                                if slot.cancelled {
-                                    // Explicit cancel fired after P2 was sent on wire and P2
-                                    // resolved with a JSON-RPC error (e.g. `-32800`): forward the
-                                    // error to `session_prompt` so it settles as cancelled rather
-                                    // than returning a stale retired `Ok(end_turn)`.
-                                    let (ready_tx, ready_rx) = oneshot::channel();
-                                    let _ = ready_tx.send(Err(rpc_err.clone()));
-                                    slot.current_seq = new_seq;
-                                    slot.pending_steer_seq = None;
-                                    slot.pending_steer_id = None;
-                                    let _ = slot.baton_tx.send(Some((new_seq, ready_rx)));
-                                } else {
-                                    if slot.pending_steer_seq == Some(new_seq) {
-                                        slot.pending_steer_seq = None;
-                                        slot.pending_steer_id = None;
-                                    }
-                                    let _ = slot.baton_tx.send(None);
-                                }
-                                bump_state(&slot.state_tx);
+                                slot.fail_steer_rpc(new_seq, rpc_err.clone());
                             }
                             pending_guard.disarm();
                             return Err(rpc_err.into());
@@ -839,13 +1095,7 @@ where
                             if let Some(slot) = guard.as_mut()
                                 && slot.turn_token == turn_token
                             {
-                                slot.prompt_ids.remove(&id2);
-                                if slot.pending_steer_seq == Some(new_seq) {
-                                    slot.pending_steer_seq = None;
-                                    slot.pending_steer_id = None;
-                                }
-                                let _ = slot.baton_tx.send(None);
-                                bump_state(&slot.state_tx);
+                                slot.abort_steer(&id2, new_seq, true);
                             }
                             pending_guard.disarm();
                             bail!("ACP connection closed while awaiting steer prompt acceptance");
@@ -862,34 +1112,21 @@ where
                         pending_guard.disarm();
                         bail!("active ACP prompt closed during native prompt steer");
                     };
-                    if slot.cancelled {
+                    if slot.is_cancelled() {
                         // P2 is already on the wire and `session/cancel` was sent after it:
                         // hand P2 to `session_prompt` so it awaits cancel settlement cleanly,
                         // and return Err so native steer is not reported as succeeded.
-                        slot.current_seq = new_seq;
-                        slot.pending_steer_seq = None;
-                        slot.pending_steer_id = None;
-                        let _ = slot.baton_tx.send(Some((new_seq, rx2)));
-                        bump_state(&slot.state_tx);
+                        slot.handoff_cancelled_steer(new_seq, rx2);
                         pending_guard.disarm();
                         bail!("ACP prompt cancelled during native prompt steer");
                     }
                     if slot.retired_seq >= prev_seq {
-                        slot.current_seq = new_seq;
-                        slot.pending_steer_seq = None;
-                        slot.pending_steer_id = None;
-                        let _ = slot.baton_tx.send(Some((new_seq, rx2)));
-                        bump_state(&slot.state_tx);
+                        slot.commit_steer(new_seq, rx2);
                         pending_guard.disarm();
                         return Ok(AcpSessionSteerResult { turn_id: None });
                     }
-                    if slot.closed || stream_dead || changed.is_err() {
-                        slot.prompt_ids.remove(&id2);
-                        if slot.pending_steer_seq == Some(new_seq) {
-                            slot.pending_steer_seq = None;
-                            slot.pending_steer_id = None;
-                        }
-                        let _ = slot.baton_tx.send(None);
+                    if slot.is_closed() || stream_dead || changed.is_err() {
+                        slot.abort_steer(&id2, new_seq, false);
                         pending_guard.disarm();
                         bail!("ACP prompt stream closed before native prompt steer acceptance");
                     }
@@ -915,11 +1152,8 @@ where
     pub async fn session_cancel(&self, params: AcpSessionCancelParams) -> Result<()> {
         {
             let mut guard = self.active_prompt.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = guard.as_mut()
-                && slot.session_id == params.session_id
-            {
-                slot.cancelled = true;
-                bump_state(&slot.state_tx);
+            if let Some(slot) = guard.as_mut() {
+                slot.cancel(&params.session_id);
             }
         }
         self.notify("session/cancel", serde_json::to_value(params)?)
@@ -951,7 +1185,8 @@ where
         response: AcpPermissionResponse,
     ) -> Result<()> {
         let frame = encode_jsonrpc_response(&request_id, serde_json::to_value(response)?)?;
-        self.outbound_tx
+        self.transport
+            .outbound_tx()
             .send(frame)
             .await
             .map_err(|_| anyhow::anyhow!("ACP outbound writer is closed"))
@@ -960,14 +1195,12 @@ where
     /// Receives the next interleaved ACP event (`session/update`, `session/request_permission`,
     /// protocol error, or stream close).
     pub async fn next_event(&self) -> Option<AcpEvent> {
-        let mut rx = self.event_rx.lock().await;
-        rx.recv().await
+        self.transport.next_event().await
     }
 
     /// Non-blocking drain of an already-buffered ACP event without awaiting.
     pub fn try_next_event(&self) -> Option<AcpEvent> {
-        let mut rx = self.event_rx.try_lock().ok()?;
-        rx.try_recv().ok()
+        self.transport.try_next_event()
     }
 }
 
@@ -1052,96 +1285,77 @@ where
 
 fn mark_stream_closed(
     stream_closed: &Arc<AtomicBool>,
-    active_prompt: &Arc<StdMutex<Option<ActivePromptSlot>>>,
+    active_prompt: &Arc<StdMutex<Option<PromptBatonMachine>>>,
 ) {
     stream_closed.store(true, Ordering::SeqCst);
     let mut guard = active_prompt.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(slot) = guard.as_mut() {
-        slot.closed = true;
-        bump_state(&slot.state_tx);
+        slot.close();
     }
 }
 
-async fn run_writer<W: AsyncWrite + Unpin + Send + 'static>(
-    mut writer: W,
-    mut outbound_rx: mpsc::Receiver<Vec<u8>>,
+struct AcpWriterHandler {
     pending: Arc<Mutex<PendingMap>>,
-    active_prompt: Arc<StdMutex<Option<ActivePromptSlot>>>,
+    active_prompt: Arc<StdMutex<Option<PromptBatonMachine>>>,
     stream_closed: Arc<AtomicBool>,
-) {
-    while let Some(frame) = outbound_rx.recv().await {
-        if let Err(err) = writer.write_all(&frame).await {
-            mark_stream_closed(&stream_closed, &active_prompt);
-            fail_all_pending(&pending, format!("ACP write failed: {err}")).await;
-            return;
-        }
-        if let Err(err) = writer.flush().await {
-            mark_stream_closed(&stream_closed, &active_prompt);
-            fail_all_pending(&pending, format!("ACP flush failed: {err}")).await;
-            return;
-        }
-        let mut guard = active_prompt.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(slot) = guard.as_mut()
-            && !slot.p1_flushed
-            && let Some((expected_len, ref prefix)) = slot.p1_frame_sig
-            && frame.len() == expected_len
-            && frame.starts_with(prefix)
-        {
-            slot.p1_frame_sig = None;
-            slot.p1_flushed = true;
-            bump_state(&slot.state_tx);
-        }
-    }
-    mark_stream_closed(&stream_closed, &active_prompt);
 }
 
-async fn run_reader<R: AsyncRead + Unpin + Send + 'static>(
-    mut reader: R,
-    pending: Arc<Mutex<PendingMap>>,
-    outbound_tx: mpsc::Sender<Vec<u8>>,
-    event_tx: mpsc::Sender<AcpEvent>,
-    active_prompt: Arc<StdMutex<Option<ActivePromptSlot>>>,
-    stream_closed: Arc<AtomicBool>,
-) {
-    let mut line_buf: Vec<u8> = Vec::with_capacity(READ_CHUNK_SIZE);
-    let mut chunk = [0u8; READ_CHUNK_SIZE];
+impl JsonlWriterHandler for AcpWriterHandler {
+    async fn on_write_error(&mut self, op: WriteOp, err: std::io::Error) {
+        mark_stream_closed(&self.stream_closed, &self.active_prompt);
+        let msg = match op {
+            WriteOp::Write => format!("ACP write failed: {err}"),
+            WriteOp::Flush => format!("ACP flush failed: {err}"),
+        };
+        fail_all_pending(&self.pending, msg).await;
+    }
 
-    loop {
-        match reader.read(&mut chunk).await {
-            Ok(0) => {
-                // Handle any trailing unterminated bytes before closing.
-                if !line_buf.is_empty() {
-                    let trailing = std::mem::take(&mut line_buf);
-                    handle_raw_line(&trailing, &pending, &outbound_tx, &event_tx, &active_prompt)
-                        .await;
-                }
-                mark_stream_closed(&stream_closed, &active_prompt);
-                fail_all_pending(&pending, "ACP stdio stream closed (EOF)".to_owned()).await;
-                let _ = event_tx.send(AcpEvent::Closed { reason: None }).await;
-                return;
+    fn on_flushed(&mut self, frame: &[u8]) {
+        let mut guard = self.active_prompt.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = guard.as_mut() {
+            slot.record_frame_flushed(frame);
+        }
+    }
+
+    fn on_shutdown(&mut self) {
+        mark_stream_closed(&self.stream_closed, &self.active_prompt);
+    }
+}
+
+struct AcpReaderHandler {
+    pending: Arc<Mutex<PendingMap>>,
+    active_prompt: Arc<StdMutex<Option<PromptBatonMachine>>>,
+    stream_closed: Arc<AtomicBool>,
+}
+
+impl JsonlReaderHandler for AcpReaderHandler {
+    async fn on_line(
+        &mut self,
+        line: &[u8],
+        outbound_tx: &mpsc::Sender<Vec<u8>>,
+        event_tx: &mpsc::Sender<AcpEvent>,
+    ) {
+        handle_raw_line(
+            line,
+            &self.pending,
+            outbound_tx,
+            event_tx,
+            &self.active_prompt,
+        )
+        .await;
+    }
+
+    async fn on_close(&mut self, close: ReadClose) -> Option<String> {
+        mark_stream_closed(&self.stream_closed, &self.active_prompt);
+        match close {
+            ReadClose::Eof => {
+                fail_all_pending(&self.pending, "ACP stdio stream closed (EOF)".to_owned()).await;
+                None
             }
-            Ok(n) => {
-                line_buf.extend_from_slice(&chunk[..n]);
-                while let Some(newline_pos) = line_buf.iter().position(|&b| b == b'\n') {
-                    let mut raw_line: Vec<u8> = line_buf.drain(..=newline_pos).collect();
-                    raw_line.pop(); // strip '\n'
-                    if raw_line.last() == Some(&b'\r') {
-                        raw_line.pop(); // strip optional '\r'
-                    }
-                    handle_raw_line(&raw_line, &pending, &outbound_tx, &event_tx, &active_prompt)
-                        .await;
-                }
-            }
-            Err(err) => {
+            ReadClose::Error(err) => {
                 let reason = format!("ACP stdio read error: {err}");
-                mark_stream_closed(&stream_closed, &active_prompt);
-                fail_all_pending(&pending, reason.clone()).await;
-                let _ = event_tx
-                    .send(AcpEvent::Closed {
-                        reason: Some(reason),
-                    })
-                    .await;
-                return;
+                fail_all_pending(&self.pending, reason.clone()).await;
+                Some(reason)
             }
         }
     }
@@ -1152,7 +1366,7 @@ async fn handle_raw_line(
     pending: &Arc<Mutex<PendingMap>>,
     outbound_tx: &mpsc::Sender<Vec<u8>>,
     event_tx: &mpsc::Sender<AcpEvent>,
-    active_prompt: &Arc<StdMutex<Option<ActivePromptSlot>>>,
+    active_prompt: &Arc<StdMutex<Option<PromptBatonMachine>>>,
 ) {
     let line = match std::str::from_utf8(raw_bytes) {
         Ok(s) => s.trim(),
@@ -1267,13 +1481,8 @@ async fn handle_raw_line(
                         let _ = event_tx.send(AcpEvent::SessionUpdate(update)).await;
                         if is_activity {
                             let mut guard = active_prompt.lock().unwrap_or_else(|e| e.into_inner());
-                            if let Some(slot) = guard.as_mut()
-                                && slot.session_id == upd_session_id
-                                && slot.p1_sent
-                                && !slot.p1_activity
-                            {
-                                slot.p1_activity = true;
-                                bump_state(&slot.state_tx);
+                            if let Some(slot) = guard.as_mut() {
+                                slot.record_turn_activity(&upd_session_id);
                             }
                         }
                     }
@@ -1319,32 +1528,9 @@ async fn handle_raw_line(
             // awaiting `event_tx.send(...)`.
             let should_emit_boundary = {
                 let mut guard = active_prompt.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(slot) = guard.as_mut()
-                    && let Some(resp_seq) = slot.prompt_ids.remove(&id)
-                {
-                    let matches_pending_steer_id = slot.pending_steer_id.as_ref() == Some(&id);
-                    if matches_pending_steer_id && is_err {
-                        slot.pending_steer_id = None;
-                        false
-                    } else {
-                        if resp_seq <= slot.current_seq || !is_err {
-                            slot.reader_retired_seq = slot.reader_retired_seq.max(resp_seq);
-                        }
-                        if let Some(steer_seq) = slot.pending_steer_seq
-                            && slot.pending_steer_id.is_some()
-                            && !slot.cancelled
-                            && !slot.closed
-                            && (resp_seq < steer_seq || (!is_err && matches_pending_steer_id))
-                        {
-                            slot.pending_steer_id = None;
-                            true
-                        } else {
-                            false
-                        }
-                    }
-                } else {
-                    false
-                }
+                guard
+                    .as_mut()
+                    .is_some_and(|slot| slot.on_wire_response(&id, is_err))
             };
             if should_emit_boundary {
                 let _ = event_tx.send(AcpEvent::SteerBoundary).await;
