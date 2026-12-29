@@ -950,74 +950,80 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                             )),
                     ),
             )
-            .child(dynamic(move || {
-                let has_archived = !archived_cards_for_project.with(Vec::is_empty);
-                let pid = ui.project.get();
-                let ap_off = ui.snapshot.with(|s| {
-                    crate::autopilot::autopilot_for_project(s, &pid)
-                        .is_none_or(|a| a.status == canban_types::AutopilotStatus::Off)
+            .child({
+                let autopilot_is_off = computed(move || {
+                    let pid = ui.project.get();
+                    ui.snapshot.with(|s| {
+                        crate::autopilot::autopilot_for_project(s, &pid)
+                            .is_none_or(|a| a.status == canban_types::AutopilotStatus::Off)
+                    })
                 });
-                if has_archived {
-                    view()
-                        .flex_shrink_0()
-                        .pr_2()
-                        .pl_1()
-                        .border_l_1()
-                        .border_color(BORDER)
-                        .child(
-                            press_target()
-                                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                                .w(px(44.))
-                                .h(px(44.))
-                                .min_w(px(44.))
-                                .min_h(px(44.))
-                                .rounded(px(RADIUS))
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .active(|s| s.opacity(0.65).scale(0.94))
-                                .accessibility_label(Some(SharedString::from("Archived cards")))
-                                .child(icon_tinted(Icon::Archive, MUTED).w(px(18.)).h(px(18.)))
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    archive_open.set(true);
-                                }),
-                        )
-                        .into_element()
-                } else if !pid.is_empty() && ap_off {
-                    let pid_open = pid.clone();
-                    view()
-                        .flex_shrink_0()
-                        .pr_2()
-                        .pl_1()
-                        .border_l_1()
-                        .border_color(BORDER)
-                        .child(
-                            press_target()
-                                .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
-                                .w(px(44.))
-                                .h(px(44.))
-                                .min_w(px(44.))
-                                .min_h(px(44.))
-                                .rounded(px(RADIUS))
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .active(|s| s.opacity(0.65).scale(0.94))
-                                .accessibility_label(Some(SharedString::from("Autopilot")))
-                                .child(icon_tinted(Icon::Agent, ACCENT).w(px(16.)).h(px(16.)))
-                                .on_press(move |_: &()| {
-                                    trigger_haptic(Haptic::Selection);
-                                    state
-                                        .sheet
-                                        .set(Some(MobileSheet::Autopilot(pid_open.clone())));
-                                }),
-                        )
-                        .into_element()
-                } else {
-                    view().into_element()
-                }
-            }))
+                dynamic(move || {
+                    let has_archived = !archived_cards_for_project.with(Vec::is_empty);
+                    let pid = ui.project.get();
+                    let ap_off = autopilot_is_off.get();
+                    if has_archived {
+                        view()
+                            .flex_shrink_0()
+                            .pr_2()
+                            .pl_1()
+                            .border_l_1()
+                            .border_color(BORDER)
+                            .child(
+                                press_target()
+                                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                                    .w(px(44.))
+                                    .h(px(44.))
+                                    .min_w(px(44.))
+                                    .min_h(px(44.))
+                                    .rounded(px(RADIUS))
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .active(|s| s.opacity(0.65).scale(0.94))
+                                    .accessibility_label(Some(SharedString::from("Archived cards")))
+                                    .child(icon_tinted(Icon::Archive, MUTED).w(px(18.)).h(px(18.)))
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        archive_open.set(true);
+                                    }),
+                            )
+                            .into_element()
+                    } else if !pid.is_empty() && ap_off {
+                        let pid_open = pid.clone();
+                        view()
+                            .flex_shrink_0()
+                            .pr_2()
+                            .pl_1()
+                            .border_l_1()
+                            .border_color(BORDER)
+                            .child(
+                                press_target()
+                                    .app_class(canban_ui_kit::motion::CONTROL_TRANSITION)
+                                    .w(px(44.))
+                                    .h(px(44.))
+                                    .min_w(px(44.))
+                                    .min_h(px(44.))
+                                    .rounded(px(RADIUS))
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .active(|s| s.opacity(0.65).scale(0.94))
+                                    .accessibility_label(Some(SharedString::from("Autopilot")))
+                                    .child(icon_tinted(Icon::Agent, ACCENT).w(px(16.)).h(px(16.)))
+                                    .on_press(move |_: &()| {
+                                        trigger_haptic(Haptic::Selection);
+                                        state
+                                            .sheet
+                                            .set(Some(MobileSheet::Autopilot(pid_open.clone())));
+                                    }),
+                            )
+                            .into_element()
+                    } else {
+                        view().into_element()
+                    }
+                })
+            })
     });
 
     let pager = view()
@@ -1388,6 +1394,22 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         },
     );
 
+    let autopilot_banner = computed(move || {
+        let pid = ui.project.get();
+        if pid.is_empty() {
+            return None;
+        }
+        ui.snapshot.with(|snap| {
+            let ap = crate::autopilot::autopilot_for_project(snap, &pid)?;
+            if ap.status == canban_types::AutopilotStatus::Off {
+                return None;
+            }
+            let tone = crate::autopilot::autopilot_tone(ap.status, ap.pause_reason);
+            let pill_text = crate::autopilot::autopilot_compact_pill_label(ap, snap, false);
+            Some((pid, ap.status, tone, ap.revision, pill_text))
+        })
+    });
+
     view()
         .size_full()
         .relative()
@@ -1396,31 +1418,27 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         .bg(BACKGROUND)
         .child(stage_strip)
         .child(dynamic(move || {
-            let pid = ui.project.get();
-            if pid.is_empty() {
-                return view().into_element();
-            }
-            let snap = ui.snapshot.get();
-            let Some(ap) = crate::autopilot::autopilot_for_project(&snap, &pid) else {
+            let Some((pid, status, tone, revision, pill_text)) = autopilot_banner.get() else {
                 return view().into_element();
             };
-            if ap.status == canban_types::AutopilotStatus::Off {
-                return view().into_element();
-            }
-            let tone = crate::autopilot::autopilot_tone(ap.status, ap.pause_reason);
             let fg = crate::autopilot::autopilot_fg(tone);
-            let pill_text = crate::autopilot::autopilot_compact_pill_label(ap, &snap, false);
             let pid_sheet = pid.clone();
             let pid_act = pid.clone();
-            let rev = Some(ap.revision);
-            let right_btn: AnyElement = match ap.status {
+            let pid_dis = pid;
+            let rev = Some(revision);
+            let right_btn: AnyElement = match status {
                 canban_types::AutopilotStatus::Running => press_target()
                     .min_w(px(44.))
                     .min_h(px(44.))
                     .px_3()
                     .items_center()
                     .justify_center()
+                    .disabled(move || crate::autopilot::is_autopilot_pending(ui, &pid_dis))
+                    .disabled_style(|s| s.opacity(0.45))
                     .on_press(move |_: &()| {
+                        if crate::autopilot::is_autopilot_pending_untracked(ui, &pid_act) {
+                            return;
+                        }
                         trigger_haptic(Haptic::Selection);
                         crate::autopilot::dispatch_autopilot_action(
                             ui,
@@ -1442,7 +1460,12 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
                     .px_3()
                     .items_center()
                     .justify_center()
+                    .disabled(move || crate::autopilot::is_autopilot_pending(ui, &pid_dis))
+                    .disabled_style(|s| s.opacity(0.45))
                     .on_press(move |_: &()| {
+                        if crate::autopilot::is_autopilot_pending_untracked(ui, &pid_act) {
+                            return;
+                        }
                         trigger_haptic(Haptic::Selection);
                         crate::autopilot::dispatch_autopilot_action(
                             ui,

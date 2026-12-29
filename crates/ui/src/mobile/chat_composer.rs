@@ -1378,22 +1378,27 @@ impl MobileComposerDock {
                 let tid_for_snippets = thread_id.clone();
                 let pinned_strip = {
                     let tid_pin = tid_for_snippets.clone();
+                    let tid_pin_memo = tid_pin.clone();
                     let trigger_active = computed(move || {
                         let text = draft.get();
                         detect_composer_trigger(&text).is_some()
                     });
-                    dynamic(move || {
-                        if trigger_active.get() {
-                            return view().hidden().into_element();
-                        }
-                        let chips = ui.snapshot.with(|snap| {
-                            let pid = crate::snippets::active_thread_project_id(snap, &tid_pin);
+                    let pinned_chips = computed(move || {
+                        ui.snapshot.with(|snap| {
+                            let pid =
+                                crate::snippets::active_thread_project_id(snap, &tid_pin_memo);
                             crate::snippets::pinned_chips_for_context(
                                 &snap.prompt_snippets,
                                 pid.as_deref(),
                                 crate::snippets::MAX_PINNED_CHIPS,
                             )
-                        });
+                        })
+                    });
+                    dynamic(move || {
+                        if trigger_active.get() {
+                            return view().hidden().into_element();
+                        }
+                        let chips = pinned_chips.get();
                         if chips.is_empty() {
                             return view().hidden().into_element();
                         }
@@ -1472,16 +1477,20 @@ impl MobileComposerDock {
                         })
                     });
                     let tid_btn = tid_for_snippets.clone();
+                    let tid_wf_memo = tid_btn.clone();
+                    let wf_ctx_memo = computed(move || {
+                        ui.snapshot.with(|snap| {
+                            crate::workflow_trigger::workflow_trigger_context_for_thread(
+                                snap,
+                                &tid_wf_memo,
+                            )
+                        })
+                    });
                     dynamic(move || {
                         let (is_external, agent, acp_label) = pill_state.get();
                         let show_model = !is_external && !acp_label.trim().is_empty();
                         let tid_open = tid_btn.clone();
-                        let tid_wf = tid_btn.clone();
-                        let wf_ctx_opt = ui.snapshot.with(|snap| {
-                            crate::workflow_trigger::workflow_trigger_context_for_thread(
-                                snap, &tid_wf,
-                            )
-                        });
+                        let wf_ctx_opt = wf_ctx_memo.get();
                         let snippets_btn = press_target()
                             .app_class(motion::CONTROL_TRANSITION)
                             .w(px(44.))

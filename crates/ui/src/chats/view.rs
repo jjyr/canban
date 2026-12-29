@@ -1052,74 +1052,87 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                     left.into_element()
                 })),
         )
-        .child(view().flex_shrink_0().child(dynamic(move || {
-            let Some(pid) = header.with(|h| h.autopilot_project_id.clone()) else {
-                return view().into_element();
-            };
-            let snap = ui.snapshot.get();
-            let Some(ap) = crate::autopilot::autopilot_for_project(&snap, &pid) else {
-                return view().into_element();
-            };
-            let tone = crate::autopilot::autopilot_tone(ap.status, ap.pause_reason);
-            let fg = crate::autopilot::autopilot_fg(tone);
-            let pill_text =
-                crate::autopilot::autopilot_compact_pill_label(ap, &snap, ui.narrow.get());
-            let pid_board = pid.clone();
-            let pid_ctrl = pid.clone();
-            let rev = Some(ap.revision);
-            let mut row = view()
-                .flex_row()
-                .items_center()
-                .gap_1p5()
-                .flex_shrink_0()
-                .window_drag(false)
-                .child(
-                    view()
-                        .h(px(24.))
-                        .px_2()
-                        .rounded(px(RADIUS_SM))
-                        .bg(INSET)
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(canban_ui_kit::status_dot(fg))
-                        .child(
-                            text(pill_text)
-                                .font_family(MONO_FONT)
-                                .text_size(px(CAPTION_SIZE))
-                                .text_color(TEXT)
-                                .tabular_nums(),
-                        ),
-                );
-            match ap.status {
-                canban_types::AutopilotStatus::Running => {
-                    row = row.child(compact_action("Pause", Variant::Secondary, move |_| {
-                        crate::autopilot::dispatch_autopilot_action(
-                            ui,
-                            "autopilot.pause",
-                            pid_ctrl.clone(),
-                            rev,
+        .child(view().flex_shrink_0().child({
+            let autopilot_pill = computed(move || {
+                let pid = header.with(|h| h.autopilot_project_id.clone())?;
+                let narrow = ui.narrow.get();
+                ui.snapshot.with(|snap| {
+                    let ap = crate::autopilot::autopilot_for_project(snap, &pid)?;
+                    let tone = crate::autopilot::autopilot_tone(ap.status, ap.pause_reason);
+                    let pill_text =
+                        crate::autopilot::autopilot_compact_pill_label(ap, snap, narrow);
+                    Some((pid, ap.status, tone, ap.revision, pill_text))
+                })
+            });
+            dynamic(move || {
+                let Some((pid, status, tone, revision, pill_text)) = autopilot_pill.get() else {
+                    return view().into_element();
+                };
+                let fg = crate::autopilot::autopilot_fg(tone);
+                let pid_board = pid.clone();
+                let pid_ctrl = pid.clone();
+                let pid_dis = pid;
+                let rev = Some(revision);
+                let mut row = view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_shrink_0()
+                    .window_drag(false)
+                    .child(
+                        view()
+                            .h(px(24.))
+                            .px_2()
+                            .rounded(px(RADIUS_SM))
+                            .bg(INSET)
+                            .flex_row()
+                            .items_center()
+                            .gap_1p5()
+                            .child(canban_ui_kit::status_dot(fg))
+                            .child(
+                                text(pill_text)
+                                    .font_family(MONO_FONT)
+                                    .text_size(px(CAPTION_SIZE))
+                                    .text_color(TEXT)
+                                    .tabular_nums(),
+                            ),
+                    );
+                match status {
+                    canban_types::AutopilotStatus::Running => {
+                        row = row.child(
+                            compact_action("Pause", Variant::Secondary, move |_| {
+                                crate::autopilot::dispatch_autopilot_action(
+                                    ui,
+                                    "autopilot.pause",
+                                    pid_ctrl.clone(),
+                                    rev,
+                                );
+                            })
+                            .disabled(move || crate::autopilot::is_autopilot_pending(ui, &pid_dis)),
                         );
-                    }));
-                }
-                canban_types::AutopilotStatus::Paused => {
-                    row = row.child(compact_action("Resume", Variant::Primary, move |_| {
-                        crate::autopilot::dispatch_autopilot_action(
-                            ui,
-                            "autopilot.resume",
-                            pid_ctrl.clone(),
-                            rev,
+                    }
+                    canban_types::AutopilotStatus::Paused => {
+                        row = row.child(
+                            compact_action("Resume", Variant::Primary, move |_| {
+                                crate::autopilot::dispatch_autopilot_action(
+                                    ui,
+                                    "autopilot.resume",
+                                    pid_ctrl.clone(),
+                                    rev,
+                                );
+                            })
+                            .disabled(move || crate::autopilot::is_autopilot_pending(ui, &pid_dis)),
                         );
-                    }));
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-            row = row.child(compact_action("Board ↗", Variant::Quiet, move |_| {
-                ui.project.set(pid_board.clone());
-                ui.open_board();
-            }));
-            row.into_element()
-        })))
+                row = row.child(compact_action("Board ↗", Variant::Quiet, move |_| {
+                    ui.project.set(pid_board.clone());
+                    ui.open_board();
+                }));
+                row.into_element()
+            })
+        }))
         .child(view().flex_shrink_0().child(dynamic(move || {
             let Some((tid, title, swarm_id, working, total, subagents, wait_perm)) =
                 thread_swarm_chip.get()

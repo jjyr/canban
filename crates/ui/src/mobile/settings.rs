@@ -1016,6 +1016,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
         })
     };
 
+    let snippet_count_memo = computed(move || ui.snapshot.with(|s| s.prompt_snippets.len()));
     let prefs_section = dynamic(move || {
         let theme_name = theme_name_memo.get();
         let theme_row = press_target()
@@ -1220,7 +1221,7 @@ pub(crate) fn screen(ui: Ui, state: MobileState) -> impl IntoElement {
             })
             .into_element();
 
-        let snippet_count = ui.snapshot.with(|s| s.prompt_snippets.len());
+        let snippet_count = snippet_count_memo.get();
         let snippets_row = press_target()
             .w_full()
             .min_h(px(50.))

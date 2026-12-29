@@ -943,16 +943,18 @@ fn snippets_popover_body(
         saving.set(true);
         form_error.set(String::new());
         crate::snippets::create_snippet(ui, scope, pid, title, body, false, move |res| {
-            saving.set(false);
+            let _ = saving.try_set(false);
             match res {
                 Ok(_) => {
-                    creating.set(false);
-                    new_title.set(String::new());
-                    new_body.set(String::new());
-                    form_error.set(String::new());
+                    let _ = creating.try_set(false);
+                    let _ = new_title.try_set(String::new());
+                    let _ = new_body.try_set(String::new());
+                    let _ = form_error.try_set(String::new());
                 }
                 Err(err) => {
-                    form_error.set(err);
+                    if !form_error.try_set(err.clone()) {
+                        ui.notify_error(format!("Failed to save snippet: {err}"));
+                    }
                 }
             }
         });
@@ -2194,94 +2196,89 @@ pub(super) fn composer(ui: Ui) -> impl IntoElement {
                 })
             },
         ))
-        .child(when(
-            move || {
+        .child({
+            let pinned_chips = computed(move || {
                 let tid = ui.chats.selected_thread.get();
-                ui.snapshot.with(|snap| {
+                let chips = ui.snapshot.with(|snap| {
                     let pid = crate::snippets::active_thread_project_id(snap, &tid);
-                    !crate::snippets::pinned_chips_for_context(
+                    crate::snippets::pinned_chips_for_context(
                         &snap.prompt_snippets,
                         pid.as_deref(),
                         crate::snippets::MAX_PINNED_CHIPS,
                     )
-                    .is_empty()
-                })
-            },
-            move || {
-                dynamic(move || {
-                    let tid = ui.chats.selected_thread.get();
-                    let fm = footer_model.get();
-                    let can_send = fm.bot_enabled && fm.has_acp_runtime;
-                    let chips = ui.snapshot.with(|snap| {
-                        let pid = crate::snippets::active_thread_project_id(snap, &tid);
-                        crate::snippets::pinned_chips_for_context(
-                            &snap.prompt_snippets,
-                            pid.as_deref(),
-                            crate::snippets::MAX_PINNED_CHIPS,
-                        )
-                    });
-                    let mut row = view()
-                        .w_full()
-                        .max_w(px(FEED_MAX_WIDTH))
-                        .pb_1p5()
-                        .flex_row()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_1p5();
-                    for chip in chips {
-                        let tid_send = tid.clone();
-                        let body_send = chip.body.clone();
-                        let tooltip_body = chip.body.clone();
-                        row = row.child(
-                            view()
-                                .tooltip(hint_tooltip(tooltip_body).placement(Placement::Top))
-                                .child(
-                                    press_target()
-                                        .h(px(24.))
-                                        .px_2()
-                                        .rounded(px(RADIUS_MD))
-                                        .bg(INSET)
-                                        .hover(|s| s.bg(SELECTED))
-                                        .flex_row()
-                                        .items_center()
-                                        .gap_1()
-                                        .max_w(px(180.))
-                                        .disabled(move || !can_send)
-                                        .on_press(move || {
-                                            if tid_send.is_empty() {
-                                                return;
-                                            }
-                                            if let state::DirectSendOutcome::Blocked(reason) =
-                                                state::send_or_queue_text(
-                                                    ui,
-                                                    tid_send.clone(),
-                                                    body_send.clone(),
-                                                )
-                                            {
-                                                let _ = ui.operation_error.try_set(reason);
-                                            }
-                                        })
-                                        .child(
-                                            icon_tinted(Icon::Pin, ACCENT)
-                                                .w(px(11.))
-                                                .h(px(11.))
-                                                .flex_shrink_0(),
-                                        )
-                                        .child(
-                                            label(chip.title)
-                                                .text_size(px(11.5))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(TEXT)
-                                                .truncate()
-                                                .min_w(px(0.)),
-                                        ),
-                                ),
-                        );
-                    }
-                    row.into_element()
-                })
-            },
-        ))
+                });
+                (tid, chips)
+            });
+            when(
+                move || pinned_chips.with(|(_, chips)| !chips.is_empty()),
+                move || {
+                    dynamic(move || {
+                        let (tid, chips) = pinned_chips.get();
+                        let fm = footer_model.get();
+                        let can_send = fm.bot_enabled && fm.has_acp_runtime;
+                        let mut row = view()
+                            .w_full()
+                            .max_w(px(FEED_MAX_WIDTH))
+                            .pb_1p5()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1p5();
+                        for chip in chips {
+                            let tid_send = tid.clone();
+                            let body_send = chip.body.clone();
+                            let tooltip_body = chip.body.clone();
+                            row = row.child(
+                                view()
+                                    .tooltip(hint_tooltip(tooltip_body).placement(Placement::Top))
+                                    .child(
+                                        press_target()
+                                            .h(px(24.))
+                                            .px_2()
+                                            .rounded(px(RADIUS_MD))
+                                            .bg(INSET)
+                                            .hover(|s| s.bg(SELECTED))
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_1()
+                                            .max_w(px(180.))
+                                            .disabled(move || !can_send)
+                                            .on_press(move || {
+                                                if tid_send.is_empty() {
+                                                    return;
+                                                }
+                                                if let state::DirectSendOutcome::Blocked(reason) =
+                                                    state::send_or_queue_text(
+                                                        ui,
+                                                        tid_send.clone(),
+                                                        body_send.clone(),
+                                                    )
+                                                {
+                                                    let _ = ui.operation_error.try_set(reason);
+                                                }
+                                            })
+                                            .child(
+                                                icon_tinted(Icon::Pin, ACCENT)
+                                                    .w(px(11.))
+                                                    .h(px(11.))
+                                                    .flex_shrink_0(),
+                                            )
+                                            .child(
+                                                label(chip.title)
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(TEXT)
+                                                    .truncate()
+                                                    .min_w(px(0.)),
+                                            ),
+                                    ),
+                            );
+                        }
+                        row.into_element()
+                    })
+                },
+            )
+        })
         .child(
             crate::components::composer::desktop_composer_card(editor)
                 .max_w(px(FEED_MAX_WIDTH))
@@ -2316,22 +2313,20 @@ pub(super) fn composer(ui: Ui) -> impl IntoElement {
                         })
                     },
                 ))
-                .child(when(
-                    move || {
+                .child({
+                    let queued_workflow = computed(move || {
                         let tid = ui.chats.selected_thread.get();
                         ui.snapshot.with(|snap| {
                             crate::workflow_trigger::queued_workflow_for_thread(snap, &tid)
-                                .is_some()
                         })
-                    },
-                    move || {
-                        dynamic(move || {
-                            let tid = ui.chats.selected_thread.get();
-                            let Some(qw) = ui.snapshot.with(|snap| {
-                                crate::workflow_trigger::queued_workflow_for_thread(snap, &tid)
-                            }) else {
-                                return view().into_element();
-                            };
+                    });
+                    when(
+                        move || queued_workflow.with(Option::is_some),
+                        move || {
+                            dynamic(move || {
+                                let Some(qw) = queued_workflow.get() else {
+                                    return view().into_element();
+                                };
                             let wf_label = crate::workflow_trigger::queued_workflow_label(&qw);
                             let tid_cancel = qw.thread_id.clone();
                             view()
@@ -2395,9 +2390,10 @@ pub(super) fn composer(ui: Ui) -> impl IntoElement {
                                         ),
                                 )
                                 .into_element()
-                        })
-                    },
-                ))
+                            })
+                        },
+                    )
+                })
                 .child(when(
                     move || images_for_thread.with(|(_, imgs)| !imgs.is_empty()),
                     move || {

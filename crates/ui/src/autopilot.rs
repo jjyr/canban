@@ -214,6 +214,39 @@ pub fn eligible_autopilot_bots(snap: &Snapshot, project_id: &str) -> Vec<Bot> {
     bots
 }
 
+const AUTOPILOT_METHODS: &[&str] = &[
+    "autopilot.start",
+    "autopilot.pause",
+    "autopilot.drain",
+    "autopilot.resume",
+    "autopilot.stop",
+    "autopilot.update",
+];
+
+pub fn autopilot_entity_id(project_id: &str) -> String {
+    format!("autopilot:{project_id}")
+}
+
+/// Reactive check for whether an Autopilot mutation is currently in flight for `project_id`.
+pub fn is_autopilot_pending(ui: Ui, project_id: &str) -> bool {
+    if !project_id.is_empty() && ui.is_entity_pending(&autopilot_entity_id(project_id)) {
+        return true;
+    }
+    ui.sync_state
+        .pending_methods
+        .with(|s| AUTOPILOT_METHODS.iter().any(|m| s.contains(m)))
+}
+
+/// Untracked check for whether an Autopilot mutation is currently in flight for `project_id`.
+pub fn is_autopilot_pending_untracked(ui: Ui, project_id: &str) -> bool {
+    if !project_id.is_empty() && ui.is_entity_pending_untracked(&autopilot_entity_id(project_id)) {
+        return true;
+    }
+    ui.sync_state
+        .pending_methods
+        .with_untracked(|s| AUTOPILOT_METHODS.iter().any(|m| s.contains(m)))
+}
+
 pub fn dispatch_autopilot_start(
     ui: Ui,
     project_id: String,
@@ -222,6 +255,9 @@ pub fn dispatch_autopilot_start(
     card_cap: Option<u32>,
     expected_revision: Option<u64>,
 ) {
+    if is_autopilot_pending_untracked(ui, &project_id) {
+        return;
+    }
     let mut payload = json!({ "project_id": project_id });
     if let Some(obj) = payload.as_object_mut() {
         if let Some(g) = goal.filter(|s| !s.trim().is_empty()) {
@@ -250,6 +286,9 @@ pub fn dispatch_autopilot_action(
     project_id: String,
     expected_revision: Option<u64>,
 ) {
+    if is_autopilot_pending_untracked(ui, &project_id) {
+        return;
+    }
     let mut payload = json!({ "project_id": project_id });
     if let Some(rev) = expected_revision
         && let Some(obj) = payload.as_object_mut()
@@ -264,6 +303,9 @@ pub fn dispatch_autopilot_action(
 }
 
 pub fn dispatch_autopilot_acknowledge_pause(ui: Ui, project_id: String, expected_revision: u64) {
+    if is_autopilot_pending_untracked(ui, &project_id) {
+        return;
+    }
     dispatch_complete(
         ui,
         "autopilot.update",
@@ -293,6 +335,38 @@ fn ap_btn(
     }
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct AutopilotEmbedModel {
+    status: AutopilotStatus,
+    pause_reason: Option<AutopilotPauseReason>,
+    subtitle: Option<String>,
+    progress: String,
+    revision: Option<u64>,
+    thread_id: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum AutopilotControlModel {
+    Off {
+        revision: Option<u64>,
+        bots: Vec<(String, String)>,
+    },
+    Active {
+        status: AutopilotStatus,
+        pause_reason: Option<AutopilotPauseReason>,
+        pause_summary: Option<String>,
+        revision: u64,
+        card_cap: Option<u32>,
+        shipped_count: u32,
+        active_count: usize,
+        consecutive_failures: u32,
+        wakeup_count: u32,
+        max_wakeups: u32,
+        goal: Option<String>,
+        thread_id: String,
+    },
+}
+
 /// Renders a live-bound `RichEmbed(kind = "autopilot")` shared across Desktop and Mobile chat.
 pub fn render_autopilot_embed(
     ui: Ui,
@@ -319,51 +393,64 @@ pub fn render_autopilot_embed(
         .unwrap_or_else(|| autopilot_thread_id(&project_id));
     let is_mobile = matches!(density, ChatDensity::Mobile);
 
+    let pid_model = project_id.clone();
+    let embed_model = computed(move || {
+        ui.snapshot.with(|snap| {
+            if let Some(ap) = autopilot_for_project(snap, &pid_model) {
+                let progress = match ap.card_cap {
+                    Some(cap) => format!("{}/{cap}", ap.shipped_count),
+                    None => format!("{} shipped", ap.shipped_count),
+                };
+                let subtitle = match ap.status {
+                    AutopilotStatus::Paused => ap
+                        .pause_summary
+                        .clone()
+                        .or_else(|| ap.pause_reason.map(|r| r.label().to_owned())),
+                    _ => ap.goal.clone(),
+                };
+                AutopilotEmbedModel {
+                    status: ap.status,
+                    pause_reason: ap.pause_reason,
+                    subtitle,
+                    progress,
+                    revision: Some(ap.revision),
+                    thread_id: ap.thread_id.clone(),
+                }
+            } else {
+                let status = match fallback_status.as_str() {
+                    "running" => AutopilotStatus::Running,
+                    "draining" => AutopilotStatus::Draining,
+                    "paused" => AutopilotStatus::Paused,
+                    _ => AutopilotStatus::Off,
+                };
+                AutopilotEmbedModel {
+                    status,
+                    pause_reason: None,
+                    subtitle: fallback_subtitle.clone(),
+                    progress: String::new(),
+                    revision: None,
+                    thread_id: fallback_thread.clone(),
+                }
+            }
+        })
+    });
+
     view().child(dynamic(move || {
-        let snap = ui.snapshot.get();
-        let live_ap = autopilot_for_project(&snap, &project_id).cloned();
-        let (status, reason, subtitle, progress, rev, thread_id) = if let Some(ap) = live_ap {
-            let prog = match ap.card_cap {
-                Some(cap) => format!("{}/{cap}", ap.shipped_count),
-                None => format!("{} shipped", ap.shipped_count),
-            };
-            let sub = match ap.status {
-                AutopilotStatus::Paused => ap
-                    .pause_summary
-                    .clone()
-                    .or_else(|| ap.pause_reason.map(|r| r.label().to_owned())),
-                _ => ap.goal.clone(),
-            };
-            (
-                ap.status,
-                ap.pause_reason,
-                sub,
-                prog,
-                Some(ap.revision),
-                ap.thread_id,
-            )
-        } else {
-            let st = match fallback_status.as_str() {
-                "running" => AutopilotStatus::Running,
-                "draining" => AutopilotStatus::Draining,
-                "paused" => AutopilotStatus::Paused,
-                _ => AutopilotStatus::Off,
-            };
-            (
-                st,
-                None,
-                fallback_subtitle.clone(),
-                String::new(),
-                None,
-                fallback_thread.clone(),
-            )
-        };
+        let AutopilotEmbedModel {
+            status,
+            pause_reason: reason,
+            subtitle,
+            progress,
+            revision: rev,
+            thread_id,
+        } = embed_model.get();
 
         let tone = autopilot_tone(status, reason);
         let fg = autopilot_fg(tone);
         let pid_open = project_id.clone();
         let pid_board = project_id.clone();
         let pid_ctrl = project_id.clone();
+        let pid_dis = project_id.clone();
         let tid_open = thread_id.clone();
         let on_open_thread = on_open_thread.clone();
         let on_open_board = on_open_board.clone();
@@ -419,21 +506,25 @@ pub fn render_autopilot_embed(
         if !pid_open.is_empty() {
             match status {
                 AutopilotStatus::Running => {
-                    actions =
-                        actions.child(ap_btn("Pause", Variant::Secondary, is_mobile, move |_| {
+                    actions = actions.child(
+                        ap_btn("Pause", Variant::Secondary, is_mobile, move |_| {
                             dispatch_autopilot_action(ui, "autopilot.pause", pid_ctrl.clone(), rev);
-                        }));
+                        })
+                        .disabled(move || is_autopilot_pending(ui, &pid_dis)),
+                    );
                 }
                 AutopilotStatus::Paused => {
-                    actions =
-                        actions.child(ap_btn("Resume", Variant::Primary, is_mobile, move |_| {
+                    actions = actions.child(
+                        ap_btn("Resume", Variant::Primary, is_mobile, move |_| {
                             dispatch_autopilot_action(
                                 ui,
                                 "autopilot.resume",
                                 pid_ctrl.clone(),
                                 rev,
                             );
-                        }));
+                        })
+                        .disabled(move || is_autopilot_pending(ui, &pid_dis)),
+                    );
                 }
                 _ => {}
             }
@@ -474,277 +565,365 @@ pub fn autopilot_control_body(
     );
     let cap_error = signal(false);
 
+    let pid_model = project_id.clone();
+    let control_model = computed(move || {
+        ui.snapshot.with(|snap| {
+            let ap = autopilot_for_project(snap, &pid_model);
+            let status = ap.map_or(AutopilotStatus::Off, |a| a.status);
+            if status == AutopilotStatus::Off {
+                let bots = eligible_autopilot_bots(snap, &pid_model)
+                    .into_iter()
+                    .take(4)
+                    .map(|b| (b.id, b.name))
+                    .collect();
+                AutopilotControlModel::Off {
+                    revision: ap.map(|a| a.revision),
+                    bots,
+                }
+            } else {
+                let ap = ap.expect("non-Off status implies Some(ap)");
+                AutopilotControlModel::Active {
+                    status: ap.status,
+                    pause_reason: ap.pause_reason,
+                    pause_summary: ap.pause_summary.clone(),
+                    revision: ap.revision,
+                    card_cap: ap.card_cap,
+                    shipped_count: ap.shipped_count,
+                    active_count: ap.active_card_ids.len(),
+                    consecutive_failures: ap.consecutive_failures,
+                    wakeup_count: ap.wakeup_count,
+                    max_wakeups: ap.max_wakeups,
+                    goal: ap.goal.clone(),
+                    thread_id: ap.thread_id.clone(),
+                }
+            }
+        })
+    });
+
     view().child(dynamic(move || {
-        let snap = ui.snapshot.get();
-        let ap = autopilot_for_project(&snap, &project_id).cloned();
-        let status = ap.as_ref().map_or(AutopilotStatus::Off, |a| a.status);
         let on_close = on_close.clone();
         let on_open_thread = on_open_thread.clone();
 
-        if status == AutopilotStatus::Off {
-            let bots = eligible_autopilot_bots(&snap, &project_id);
-            let cur_bot = selected_bot.get();
-            let pid_start = project_id.clone();
-            let on_close_start = on_close.clone();
-            let rev_start = ap.as_ref().map(|a| a.revision);
+        match control_model.get() {
+            AutopilotControlModel::Off {
+                revision: rev_start,
+                bots,
+            } => {
+                let cur_bot = selected_bot.get();
+                let pid_start = project_id.clone();
+                let pid_dis = project_id.clone();
+                let on_close_start = on_close.clone();
 
-            let start_action = move || {
-                let raw_cap = cap_draft.get_untracked();
-                match parse_direct_cap_input(&raw_cap) {
-                    Ok(cap_val) => {
-                        cap_error.set(false);
-                        let g = goal_draft.get_untracked();
-                        let b = selected_bot.get_untracked();
-                        dispatch_autopilot_start(
-                            ui,
-                            pid_start.clone(),
-                            Some(g),
-                            Some(b),
-                            Some(cap_val),
-                            rev_start,
-                        );
-                        on_close_start();
+                let start_action = move || {
+                    if is_autopilot_pending_untracked(ui, &pid_start) {
+                        return;
                     }
-                    Err(_) => {
-                        cap_error.set(true);
+                    let raw_cap = cap_draft.get_untracked();
+                    match parse_direct_cap_input(&raw_cap) {
+                        Ok(cap_val) => {
+                            cap_error.set(false);
+                            let g = goal_draft.get_untracked();
+                            let b = selected_bot.get_untracked();
+                            dispatch_autopilot_start(
+                                ui,
+                                pid_start.clone(),
+                                Some(g),
+                                Some(b),
+                                Some(cap_val),
+                                rev_start,
+                            );
+                            on_close_start();
+                        }
+                        Err(_) => {
+                            cap_error.set(true);
+                        }
                     }
-                }
-            };
-
-            let mut bot_row = view().flex_row().items_center().gap_1().flex_wrap();
-            for bot in bots.into_iter().take(4) {
-                let bid = bot.id.clone();
-                let active = cur_bot == bid;
-                let variant = if active {
-                    Variant::Primary
-                } else {
-                    Variant::Secondary
                 };
-                bot_row = bot_row.child(ap_btn(bot.name, variant, is_mobile, move |_| {
-                    selected_bot.set(bid.clone());
-                }));
-            }
 
-            let start_click = start_action.clone();
-            let mut start_btn =
-                action("Start Autopilot", Variant::Primary, move |_| start_click()).w_full();
-            if is_mobile {
-                start_btn = start_btn.min_h(px(44.));
-            }
+                let mut bot_row = view().flex_row().items_center().gap_1().flex_wrap();
+                for (bid, bname) in bots {
+                    let active = cur_bot == bid;
+                    let variant = if active {
+                        Variant::Primary
+                    } else {
+                        Variant::Secondary
+                    };
+                    bot_row = bot_row.child(ap_btn(bname, variant, is_mobile, move |_| {
+                        selected_bot.set(bid.clone());
+                    }));
+                }
 
-            let mut col = view()
-                .flex_col()
-                .gap_2p5()
-                .child(
+                let start_click = start_action.clone();
+                let mut start_btn =
+                    action("Start Autopilot", Variant::Primary, move |_| start_click())
+                        .w_full()
+                        .disabled(move || is_autopilot_pending(ui, &pid_dis));
+                if is_mobile {
+                    start_btn = start_btn.min_h(px(44.));
+                }
+
+                let mut col = view()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap_1()
+                            .child(muted("Goal").text_size(px(CAPTION_SIZE)))
+                            .child(
+                                view()
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(INSET)
+                                    .px_1()
+                                    .overflow_hidden()
+                                    .child(
+                                        cell_field(
+                                            move || goal_draft.get(),
+                                            move |v| goal_draft.set(v.to_owned()),
+                                            "Optional goal",
+                                        )
+                                        .label("Goal"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap_1()
+                            .child(muted("Bot").text_size(px(CAPTION_SIZE)))
+                            .child(bot_row),
+                    )
+                    .child(
+                        view()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(muted("Card cap").text_size(px(CAPTION_SIZE)))
+                                    .child(dynamic(move || {
+                                        let v = cap_draft.get();
+                                        let t = v.trim();
+                                        if cap_error.get() {
+                                            label("number")
+                                                .text_size(px(CAPTION_SIZE))
+                                                .text_color(DANGER)
+                                                .into_element()
+                                        } else if t.is_empty() || t == "0" {
+                                            muted("unlimited")
+                                                .text_size(px(CAPTION_SIZE))
+                                                .into_element()
+                                        } else {
+                                            view().into_element()
+                                        }
+                                    })),
+                            )
+                            .child(
+                                view()
+                                    .rounded(px(RADIUS_SM))
+                                    .bg(INSET)
+                                    .px_1()
+                                    .overflow_hidden()
+                                    .child(
+                                        cell_field(
+                                            move || cap_draft.get(),
+                                            move |v| {
+                                                cap_error.set(false);
+                                                cap_draft.set(v.to_owned());
+                                            },
+                                            "Unlimited",
+                                        )
+                                        .font_family(MONO_FONT)
+                                        .label("Card cap"),
+                                    ),
+                            ),
+                    )
+                    .child(start_btn);
+                if !is_mobile {
+                    col = col.w(px(284.));
+                }
+                col.into_element()
+            }
+            AutopilotControlModel::Active {
+                status,
+                pause_reason,
+                pause_summary,
+                revision,
+                card_cap,
+                shipped_count,
+                active_count,
+                consecutive_failures,
+                wakeup_count,
+                max_wakeups,
+                goal,
+                thread_id,
+            } => {
+                let tone = autopilot_tone(status, pause_reason);
+                let fg = autopilot_fg(tone);
+                let rev = Some(revision);
+                let shipped_val = match card_cap {
+                    Some(cap) => format!("{shipped_count}/{cap}"),
+                    None => format!("{shipped_count}"),
+                };
+                let active_val = format!("{active_count}");
+                let failed_val = format!("{consecutive_failures}");
+
+                let kpis = vec![
+                    KpiItem::new("Shipped", shipped_val),
+                    KpiItem::new("Active", active_val),
+                    KpiItem::new("Failed", failed_val).tone(if consecutive_failures > 0 {
+                        Tone::Danger
+                    } else {
+                        Tone::Neutral
+                    }),
+                ];
+
+                let mut col = view().flex_col().gap_2p5().child(
                     view()
-                        .flex_col()
-                        .gap_1()
-                        .child(muted("Goal").text_size(px(CAPTION_SIZE)))
-                        .child(
-                            view()
-                                .rounded(px(RADIUS_SM))
-                                .bg(INSET)
-                                .px_1()
-                                .overflow_hidden()
-                                .child(
-                                    cell_field(
-                                        move || goal_draft.get(),
-                                        move |v| goal_draft.set(v.to_owned()),
-                                        "Optional goal",
-                                    )
-                                    .label("Goal"),
-                                ),
-                        ),
-                )
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_1()
-                        .child(muted("Bot").text_size(px(CAPTION_SIZE)))
-                        .child(bot_row),
-                )
-                .child(
-                    view()
-                        .flex_col()
-                        .gap_1()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
                         .child(
                             view()
                                 .flex_row()
                                 .items_center()
-                                .justify_between()
-                                .child(muted("Card cap").text_size(px(CAPTION_SIZE)))
-                                .child(dynamic(move || {
-                                    let v = cap_draft.get();
-                                    let t = v.trim();
-                                    if cap_error.get() {
-                                        label("number")
-                                            .text_size(px(CAPTION_SIZE))
-                                            .text_color(DANGER)
-                                            .into_element()
-                                    } else if t.is_empty() || t == "0" {
-                                        muted("unlimited")
-                                            .text_size(px(CAPTION_SIZE))
-                                            .into_element()
-                                    } else {
-                                        view().into_element()
-                                    }
-                                })),
+                                .gap_1p5()
+                                .child(status_dot(fg))
+                                .child(
+                                    label(autopilot_status_label(status))
+                                        .text_size(px(BODY_SIZE))
+                                        .font_weight(FontWeight::SEMIBOLD),
+                                ),
                         )
                         .child(
-                            view()
-                                .rounded(px(RADIUS_SM))
-                                .bg(INSET)
-                                .px_1()
-                                .overflow_hidden()
-                                .child(
-                                    cell_field(
-                                        move || cap_draft.get(),
-                                        move |v| {
-                                            cap_error.set(false);
-                                            cap_draft.set(v.to_owned());
-                                        },
-                                        "Unlimited",
-                                    )
-                                    .font_family(MONO_FONT)
-                                    .label("Card cap"),
-                                ),
+                            text(format!("Cycle {wakeup_count}/{max_wakeups}"))
+                                .font_family(MONO_FONT)
+                                .text_size(px(CAPTION_SIZE))
+                                .text_color(MUTED),
                         ),
-                )
-                .child(start_btn);
-            if !is_mobile {
-                col = col.w(px(284.));
+                );
+
+                if let Some(goal) = goal.as_deref() {
+                    col = col.child(
+                        muted(goal.to_owned())
+                            .text_size(px(CAPTION_SIZE))
+                            .truncate(),
+                    );
+                }
+                if status == AutopilotStatus::Paused
+                    && let Some(summary) = pause_summary
+                        .as_deref()
+                        .or_else(|| pause_reason.map(|r| r.label()))
+                {
+                    col = col.child(
+                        accent_rail_row(tone)
+                            .tinted()
+                            .padding(8., 6.)
+                            .child(label(summary.to_owned()).text_size(px(CAPTION_SIZE))),
+                    );
+                }
+
+                col = col.child(kpi_strip(kpis));
+
+                let tid_open = thread_id;
+                let on_close_open = on_close.clone();
+                let mut actions = view()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(ap_btn(
+                        "Open Thread ↗",
+                        Variant::Secondary,
+                        is_mobile,
+                        move |_| {
+                            on_close_open();
+                            on_open_thread(tid_open.clone());
+                        },
+                    ));
+
+                let pid_a = project_id.clone();
+                let pid_b = project_id.clone();
+                let pid_dis_a = project_id.clone();
+                let pid_dis_b = project_id.clone();
+                let on_close_a = on_close.clone();
+                let on_close_b = on_close.clone();
+
+                match status {
+                    AutopilotStatus::Running => {
+                        actions = actions
+                            .child(
+                                ap_btn("Drain", Variant::Secondary, is_mobile, move |_| {
+                                    dispatch_autopilot_action(
+                                        ui,
+                                        "autopilot.drain",
+                                        pid_a.clone(),
+                                        rev,
+                                    );
+                                    on_close_a();
+                                })
+                                .disabled(move || is_autopilot_pending(ui, &pid_dis_a)),
+                            )
+                            .child(
+                                ap_btn("Pause", Variant::Secondary, is_mobile, move |_| {
+                                    dispatch_autopilot_action(
+                                        ui,
+                                        "autopilot.pause",
+                                        pid_b.clone(),
+                                        rev,
+                                    );
+                                    on_close_b();
+                                })
+                                .disabled(move || is_autopilot_pending(ui, &pid_dis_b)),
+                            );
+                    }
+                    AutopilotStatus::Draining => {
+                        actions = actions.child(
+                            ap_btn("Stop", Variant::Danger, is_mobile, move |_| {
+                                dispatch_autopilot_action(ui, "autopilot.stop", pid_a.clone(), rev);
+                                on_close_a();
+                            })
+                            .disabled(move || is_autopilot_pending(ui, &pid_dis_a)),
+                        );
+                    }
+                    AutopilotStatus::Paused => {
+                        actions = actions
+                            .child(
+                                ap_btn("Resume", Variant::Primary, is_mobile, move |_| {
+                                    dispatch_autopilot_action(
+                                        ui,
+                                        "autopilot.resume",
+                                        pid_a.clone(),
+                                        rev,
+                                    );
+                                    on_close_a();
+                                })
+                                .disabled(move || is_autopilot_pending(ui, &pid_dis_a)),
+                            )
+                            .child(
+                                ap_btn("Stop", Variant::Quiet, is_mobile, move |_| {
+                                    dispatch_autopilot_action(
+                                        ui,
+                                        "autopilot.stop",
+                                        pid_b.clone(),
+                                        rev,
+                                    );
+                                    on_close_b();
+                                })
+                                .disabled(move || is_autopilot_pending(ui, &pid_dis_b)),
+                            );
+                    }
+                    AutopilotStatus::Off => {}
+                }
+
+                col = col.child(actions);
+                if !is_mobile {
+                    col = col.w(px(284.));
+                }
+                col.into_element()
             }
-            return col.into_element();
         }
-
-        // Active / Draining / Paused state
-        let ap = ap.unwrap();
-        let tone = autopilot_tone(ap.status, ap.pause_reason);
-        let fg = autopilot_fg(tone);
-        let rev = Some(ap.revision);
-        let shipped_val = match ap.card_cap {
-            Some(cap) => format!("{}/{cap}", ap.shipped_count),
-            None => format!("{}", ap.shipped_count),
-        };
-        let active_val = format!("{}", ap.active_card_ids.len());
-        let failed_val = format!("{}", ap.consecutive_failures);
-
-        let kpis = vec![
-            KpiItem::new("Shipped", shipped_val),
-            KpiItem::new("Active", active_val),
-            KpiItem::new("Failed", failed_val).tone(if ap.consecutive_failures > 0 {
-                Tone::Danger
-            } else {
-                Tone::Neutral
-            }),
-        ];
-
-        let mut col = view().flex_col().gap_2p5().child(
-            view()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(status_dot(fg))
-                        .child(
-                            label(autopilot_status_label(ap.status))
-                                .text_size(px(BODY_SIZE))
-                                .font_weight(FontWeight::SEMIBOLD),
-                        ),
-                )
-                .child(
-                    text(format!("Cycle {}/{}", ap.wakeup_count, ap.max_wakeups))
-                        .font_family(MONO_FONT)
-                        .text_size(px(CAPTION_SIZE))
-                        .text_color(MUTED),
-                ),
-        );
-
-        if let Some(goal) = ap.goal.as_deref() {
-            col = col.child(
-                muted(goal.to_owned())
-                    .text_size(px(CAPTION_SIZE))
-                    .truncate(),
-            );
-        }
-        if ap.status == AutopilotStatus::Paused
-            && let Some(summary) = ap
-                .pause_summary
-                .as_deref()
-                .or_else(|| ap.pause_reason.map(|r| r.label()))
-        {
-            col = col.child(
-                accent_rail_row(tone)
-                    .tinted()
-                    .padding(8., 6.)
-                    .child(label(summary.to_owned()).text_size(px(CAPTION_SIZE))),
-            );
-        }
-
-        col = col.child(kpi_strip(kpis));
-
-        let tid_open = ap.thread_id.clone();
-        let on_close_open = on_close.clone();
-        let mut actions = view()
-            .flex_row()
-            .items_center()
-            .gap_1p5()
-            .flex_wrap()
-            .child(ap_btn(
-                "Open Thread ↗",
-                Variant::Secondary,
-                is_mobile,
-                move |_| {
-                    on_close_open();
-                    on_open_thread(tid_open.clone());
-                },
-            ));
-
-        let pid_a = project_id.clone();
-        let pid_b = project_id.clone();
-        let on_close_a = on_close.clone();
-        let on_close_b = on_close.clone();
-
-        match ap.status {
-            AutopilotStatus::Running => {
-                actions = actions
-                    .child(ap_btn("Drain", Variant::Secondary, is_mobile, move |_| {
-                        dispatch_autopilot_action(ui, "autopilot.drain", pid_a.clone(), rev);
-                        on_close_a();
-                    }))
-                    .child(ap_btn("Pause", Variant::Secondary, is_mobile, move |_| {
-                        dispatch_autopilot_action(ui, "autopilot.pause", pid_b.clone(), rev);
-                        on_close_b();
-                    }));
-            }
-            AutopilotStatus::Draining => {
-                actions = actions.child(ap_btn("Stop", Variant::Danger, is_mobile, move |_| {
-                    dispatch_autopilot_action(ui, "autopilot.stop", pid_a.clone(), rev);
-                    on_close_a();
-                }));
-            }
-            AutopilotStatus::Paused => {
-                actions = actions
-                    .child(ap_btn("Resume", Variant::Primary, is_mobile, move |_| {
-                        dispatch_autopilot_action(ui, "autopilot.resume", pid_a.clone(), rev);
-                        on_close_a();
-                    }))
-                    .child(ap_btn("Stop", Variant::Quiet, is_mobile, move |_| {
-                        dispatch_autopilot_action(ui, "autopilot.stop", pid_b.clone(), rev);
-                        on_close_b();
-                    }));
-            }
-            AutopilotStatus::Off => {}
-        }
-
-        col = col.child(actions);
-        if !is_mobile {
-            col = col.w(px(284.));
-        }
-        col.into_element()
     }))
 }

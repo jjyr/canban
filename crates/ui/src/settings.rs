@@ -1600,15 +1600,15 @@ fn snippets_section(ui: Ui) -> impl IntoElement {
     let saving = signal(false);
 
     let reset_form = move || {
-        editing_id.set(None);
-        editing_rev.set(1);
-        form_title.set(String::new());
-        form_body.set(String::new());
-        form_scope.set(canban_types::PromptSnippetScope::Global);
-        form_project_id.set(String::new());
-        form_pinned.set(false);
-        form_error.set(String::new());
-        form_open.set(false);
+        let _ = editing_id.try_set(None);
+        let _ = editing_rev.try_set(1);
+        let _ = form_title.try_set(String::new());
+        let _ = form_body.try_set(String::new());
+        let _ = form_scope.try_set(canban_types::PromptSnippetScope::Global);
+        let _ = form_project_id.try_set(String::new());
+        let _ = form_pinned.try_set(false);
+        let _ = form_error.try_set(String::new());
+        let _ = form_open.try_set(false);
     };
 
     let submit_form = move || {
@@ -1639,10 +1639,14 @@ fn snippets_section(ui: Ui) -> impl IntoElement {
                 pinned,
                 rev,
                 move |res| {
-                    saving.set(false);
+                    let _ = saving.try_set(false);
                     match res {
                         Ok(_) => reset_form(),
-                        Err(err) => form_error.set(err),
+                        Err(err) => {
+                            if !form_error.try_set(err.clone()) {
+                                ui.notify_error(format!("Failed to save snippet: {err}"));
+                            }
+                        }
                     }
                 },
             );
@@ -1655,10 +1659,14 @@ fn snippets_section(ui: Ui) -> impl IntoElement {
                 body,
                 pinned,
                 move |res| {
-                    saving.set(false);
+                    let _ = saving.try_set(false);
                     match res {
                         Ok(_) => reset_form(),
-                        Err(err) => form_error.set(err),
+                        Err(err) => {
+                            if !form_error.try_set(err.clone()) {
+                                ui.notify_error(format!("Failed to save snippet: {err}"));
+                            }
+                        }
                     }
                 },
             );
@@ -1852,16 +1860,21 @@ fn snippets_section(ui: Ui) -> impl IntoElement {
                     )
             },
         ))
-        .child(dynamic(move || {
-            let (mut snippets, project_names) = ui.snapshot.with(|s| {
-                let map = s
-                    .projects
-                    .iter()
-                    .map(|p| (p.id.clone(), p.name.clone()))
-                    .collect::<std::collections::BTreeMap<_, _>>();
-                (s.prompt_snippets.clone(), map)
+        .child({
+            let saved_snippets = computed(move || {
+                ui.snapshot.with(|s| {
+                    let map = s
+                        .projects
+                        .iter()
+                        .map(|p| (p.id.clone(), p.name.clone()))
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    let mut snippets = s.prompt_snippets.clone();
+                    crate::snippets::sort_snippets(&mut snippets);
+                    (snippets, map)
+                })
             });
-            crate::snippets::sort_snippets(&mut snippets);
+            dynamic(move || {
+                let (snippets, project_names) = saved_snippets.get();
             if snippets.is_empty() {
                 return settings_group()
                     .title("SAVED SNIPPETS")
@@ -1965,5 +1978,6 @@ fn snippets_section(ui: Ui) -> impl IntoElement {
                 group = group.row(row);
             }
             group.into_element()
-        }))
+            })
+        })
 }

@@ -70,15 +70,15 @@ pub(super) fn snippets_sheet_body(
 
     let pid_for_reset = project_id.clone();
     let reset_form = std::rc::Rc::new(move || {
-        editing_id.set(None);
-        editing_rev.set(1);
-        editing_project_id.set(pid_for_reset.clone());
-        new_title.set(String::new());
-        new_body.set(String::new());
-        new_scope.set(default_scope);
-        new_pinned.set(false);
-        form_error.set(String::new());
-        creating.set(false);
+        let _ = editing_id.try_set(None);
+        let _ = editing_rev.try_set(1);
+        let _ = editing_project_id.try_set(pid_for_reset.clone());
+        let _ = new_title.try_set(String::new());
+        let _ = new_body.try_set(String::new());
+        let _ = new_scope.try_set(default_scope);
+        let _ = new_pinned.try_set(false);
+        let _ = form_error.try_set(String::new());
+        let _ = creating.try_set(false);
     });
 
     let reset_for_submit = reset_form.clone();
@@ -113,19 +113,27 @@ pub(super) fn snippets_sheet_body(
                 pinned,
                 rev,
                 move |res| {
-                    saving.set(false);
+                    let _ = saving.try_set(false);
                     match res {
                         Ok(_) => reset_ok(),
-                        Err(err) => form_error.set(err),
+                        Err(err) => {
+                            if !form_error.try_set(err.clone()) {
+                                ui.notify_error(format!("Failed to save snippet: {err}"));
+                            }
+                        }
                     }
                 },
             );
         } else {
             crate::snippets::create_snippet(ui, scope, pid, title, body, pinned, move |res| {
-                saving.set(false);
+                let _ = saving.try_set(false);
                 match res {
                     Ok(_) => reset_ok(),
-                    Err(err) => form_error.set(err),
+                    Err(err) => {
+                        if !form_error.try_set(err.clone()) {
+                            ui.notify_error(format!("Failed to save snippet: {err}"));
+                        }
+                    }
                 }
             });
         }

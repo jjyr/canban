@@ -168,6 +168,7 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                                 };
                                 if status == canban_types::AutopilotStatus::Off {
                                     let pid_start = pid.clone();
+                                    let pid_dis = pid.clone();
                                     canban_ui_kit::split_action_button(
                                         "Autopilot",
                                         Variant::Secondary,
@@ -184,6 +185,9 @@ pub fn chrome_bar(ui: Ui) -> impl IntoElement {
                                     )
                                     .compact()
                                     .icon(Icon::Agent)
+                                    .disabled(move || {
+                                        crate::autopilot::is_autopilot_pending(ui, &pid_dis)
+                                    })
                                     .menu("Configure Autopilot", move |_| {
                                         disclosure.toggle(key);
                                     })
@@ -343,6 +347,8 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                 };
                 let fg = crate::autopilot::autopilot_fg(tone);
                 let pid_resume = pid.clone();
+                let pid_dis_resume = pid.clone();
+                let pid_dis_dismiss = pid.clone();
                 let pid_dismiss = pid;
                 canban_ui_kit::accent_rail_row(tone)
                     .tinted()
@@ -369,21 +375,33 @@ pub fn screen(ui: Ui) -> impl IntoElement {
                             .child(compact_action("Inspect ↗", Variant::Quiet, move |_| {
                                 crate::chats::state::open_thread(ui, tid_inspect.clone());
                             }))
-                            .child(compact_action("Resume", Variant::Primary, move |_| {
-                                crate::autopilot::dispatch_autopilot_action(
-                                    ui,
-                                    "autopilot.resume",
-                                    pid_resume.clone(),
-                                    Some(rev),
-                                );
-                            }))
-                            .child(chrome_button(Icon::Close, "Dismiss", move |_| {
-                                crate::autopilot::dispatch_autopilot_acknowledge_pause(
-                                    ui,
-                                    pid_dismiss.clone(),
-                                    rev,
-                                );
-                            })),
+                            .child(
+                                compact_action("Resume", Variant::Primary, move |_| {
+                                    crate::autopilot::dispatch_autopilot_action(
+                                        ui,
+                                        "autopilot.resume",
+                                        pid_resume.clone(),
+                                        Some(rev),
+                                    );
+                                })
+                                .disabled(move || {
+                                    crate::autopilot::is_autopilot_pending(ui, &pid_dis_resume)
+                                }),
+                            )
+                            .child(chrome_button_disabled(
+                                Icon::Close,
+                                "Dismiss",
+                                move || {
+                                    crate::autopilot::is_autopilot_pending(ui, &pid_dis_dismiss)
+                                },
+                                move |_| {
+                                    crate::autopilot::dispatch_autopilot_acknowledge_pause(
+                                        ui,
+                                        pid_dismiss.clone(),
+                                        rev,
+                                    );
+                                },
+                            )),
                     )
                     .into_element()
             })
