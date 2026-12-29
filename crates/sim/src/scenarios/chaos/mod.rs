@@ -405,6 +405,10 @@ fn matches_domain_err(domain: ChaosOpDomain, msg: &str) -> bool {
                 "resolved cards do not",
                 "resolved tasks do not need a new review",
                 "cannot run workflow on a resolved card",
+                "cannot run workflow while card is waiting",
+                "cannot run workflow on an archived",
+                "card already has an active workflow",
+                "workflow source",
                 "unknown card",
                 "card not found",
                 "unknown terminal",
@@ -2641,7 +2645,19 @@ impl<'a> ChaosRunner<'a> {
                 world.hit("chaos.app_focus");
             }
             ChaosOp::BotChaos(bot_op) => {
-                crate::chaos_bots::execute_bot_chaos_op(world, &mut self.oracle, bot_op)?;
+                if let Err(err) =
+                    crate::chaos_bots::execute_bot_chaos_op(world, &mut self.oracle, bot_op)
+                {
+                    let _ = self.check_chaos_err(
+                        Err(err),
+                        world,
+                        "bot_chaos",
+                        ChaosOpDomain::EnvAndMisc,
+                        Some(PRIMARY_CLIENT),
+                        None,
+                        ChaosActiveFaults::default(),
+                    )?;
+                }
             }
             ChaosOp::IdleStretch { duration_ms } => {
                 let mut before_calls = BTreeMap::new();
