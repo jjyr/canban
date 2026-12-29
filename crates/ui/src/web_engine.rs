@@ -508,30 +508,99 @@ pub enum WsAction {
     Resync,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PingProbe {
+    probe_gen: u64,
+    deadline_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WsLinkPhase {
+    #[default]
+    Idle,
+    Connecting {
+        socket_gen: u64,
+    },
+    Connected {
+        socket_gen: u64,
+        ping_probe: Option<PingProbe>,
+    },
+    BackoffScheduled {
+        timer_gen: u64,
+        retry_at_ms: u64,
+    },
+    ProxyAuthBlocked,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WsBanner {
+    timer_gen: u64,
+    visible: bool,
+}
+
+impl WsBanner {
+    fn visible(&self) -> bool {
+        self.visible
+    }
+
+    fn hide(&mut self) {
+        self.timer_gen = self.timer_gen.wrapping_add(1);
+        self.visible = false;
+    }
+
+    fn show(&mut self) {
+        self.timer_gen = self.timer_gen.wrapping_add(1);
+        self.visible = true;
+    }
+
+    fn cancel_grace(&mut self) {
+        self.timer_gen = self.timer_gen.wrapping_add(1);
+    }
+
+    fn set_visible(&mut self, visible: bool) {
+        self.timer_gen = self.timer_gen.wrapping_add(1);
+        self.visible = visible;
+    }
+
+    fn schedule_grace(&mut self, delay_ms: u64) -> WsAction {
+        self.visible = false;
+        self.timer_gen = self.timer_gen.wrapping_add(1);
+        WsAction::ScheduleBannerGrace {
+            timer_gen: self.timer_gen,
+            delay_ms,
+        }
+    }
+
+    fn on_grace_timer(&mut self, timer_gen: u64, can_show: bool) -> bool {
+        if timer_gen != self.timer_gen {
+            return false;
+        }
+        if can_show {
+            self.visible = true;
+        }
+        can_show
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WsConnectionMachine {
     authenticated: bool,
     wanted: bool,
     online: bool,
-    connected: bool,
+    phase: WsLinkPhase,
     had_open: bool,
     had_disconnect: bool,
     active_socket_gen: u64,
     attempt_failed_gen: Option<u64>,
     reconnect_ms: u64,
-    reconnect_scheduled: bool,
     reconnect_timer_gen: u64,
-    next_retry_at_ms: Option<u64>,
-    banner_timer_gen: u64,
-    banner_visible: bool,
+    banner: WsBanner,
     auth_checking: bool,
-    proxy_auth_required: bool,
     coalescer: ReconnectCoalescer,
     last_ws_seq: Option<u64>,
     seq_at_disconnect: Option<u64>,
     reconnect_epoch: u64,
     ping_probe_gen: u64,
-    pending_ping_probe: Option<(u64, u64, u64)>, // (probe_gen, socket_gen, deadline_ms)
 }
 
 impl Default for WsConnectionMachine {
@@ -546,25 +615,47 @@ impl WsConnectionMachine {
             authenticated: false,
             wanted: false,
             online: true,
-            connected: false,
+            phase: WsLinkPhase::Idle,
             had_open: false,
             had_disconnect: false,
             active_socket_gen: 0,
             attempt_failed_gen: None,
             reconnect_ms: WS_INITIAL_RECONNECT_MS,
-            reconnect_scheduled: false,
             reconnect_timer_gen: 0,
-            next_retry_at_ms: None,
-            banner_timer_gen: 0,
-            banner_visible: false,
+            banner: WsBanner::default(),
             auth_checking: false,
-            proxy_auth_required: false,
             coalescer: ReconnectCoalescer::default(),
             last_ws_seq: None,
             seq_at_disconnect: None,
             reconnect_epoch: 0,
             ping_probe_gen: 0,
-            pending_ping_probe: None,
+        }
+    }
+
+    fn reset_backoff(&mut self) {
+        self.reconnect_ms = WS_INITIAL_RECONNECT_MS;
+        if matches!(self.phase, WsLinkPhase::BackoffScheduled { .. }) {
+            self.phase = WsLinkPhase::Idle;
+        }
+    }
+
+    fn record_disconnect(&mut self, now_ms: u64) {
+        if !matches!(self.phase, WsLinkPhase::ProxyAuthBlocked) {
+            self.phase = WsLinkPhase::Idle;
+        }
+        self.had_disconnect = true;
+        if self.seq_at_disconnect.is_none() {
+            self.seq_at_disconnect = self.last_ws_seq;
+        }
+        self.coalescer.on_disconnect(now_ms);
+    }
+
+    fn trigger_auth_check(&mut self) -> Vec<WsAction> {
+        if !self.auth_checking {
+            self.auth_checking = true;
+            vec![WsAction::CheckAuthSession]
+        } else {
+            Vec::new()
         }
     }
 
@@ -573,13 +664,8 @@ impl WsConnectionMachine {
         self.auth_checking = false;
         if !authenticated {
             self.wanted = false;
-            self.connected = false;
-            self.pending_ping_probe = None;
-            self.proxy_auth_required = false;
-            self.banner_visible = false;
-            self.reconnect_scheduled = false;
-            self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
-            self.next_retry_at_ms = None;
+            self.phase = WsLinkPhase::Idle;
+            self.banner.hide();
         }
     }
 
@@ -588,7 +674,7 @@ impl WsConnectionMachine {
     }
 
     pub fn is_connected(&self) -> bool {
-        self.connected
+        matches!(self.phase, WsLinkPhase::Connected { .. })
     }
 
     pub fn is_wanted(&self) -> bool {
@@ -608,38 +694,48 @@ impl WsConnectionMachine {
     }
 
     pub fn is_ping_probe_pending(&self) -> bool {
-        self.pending_ping_probe.is_some()
+        matches!(
+            self.phase,
+            WsLinkPhase::Connected {
+                ping_probe: Some(_),
+                ..
+            }
+        )
     }
 
     pub fn state(&self) -> WsConnectionState {
-        if self.connected {
-            WsConnectionState::Connected
-        } else if self.authenticated && self.wanted && !self.proxy_auth_required {
-            WsConnectionState::Reconnecting
-        } else {
-            WsConnectionState::Disconnected
+        match self.phase {
+            WsLinkPhase::Connected { .. } => WsConnectionState::Connected,
+            WsLinkPhase::ProxyAuthBlocked => WsConnectionState::Disconnected,
+            WsLinkPhase::Idle
+            | WsLinkPhase::Connecting { .. }
+            | WsLinkPhase::BackoffScheduled { .. } => {
+                if self.authenticated && self.wanted {
+                    WsConnectionState::Reconnecting
+                } else {
+                    WsConnectionState::Disconnected
+                }
+            }
         }
     }
 
     pub fn proxy_auth_required(&self) -> bool {
-        self.proxy_auth_required
+        matches!(self.phase, WsLinkPhase::ProxyAuthBlocked)
     }
 
     pub fn clear_proxy_auth_required(&mut self) {
-        self.proxy_auth_required = false;
+        if matches!(self.phase, WsLinkPhase::ProxyAuthBlocked) {
+            self.phase = WsLinkPhase::Idle;
+        }
     }
 
     pub fn on_proxy_auth_required(&mut self) -> Vec<WsAction> {
-        self.proxy_auth_required = true;
-        self.connected = false;
-        self.pending_ping_probe = None;
+        self.phase = WsLinkPhase::ProxyAuthBlocked;
         self.auth_checking = false;
-        self.reconnect_scheduled = false;
-        self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
-        self.next_retry_at_ms = None;
-        self.banner_timer_gen = self.banner_timer_gen.wrapping_add(1);
         if self.authenticated && self.wanted {
-            self.banner_visible = true;
+            self.banner.show();
+        } else {
+            self.banner.cancel_grace();
         }
         Vec::new()
     }
@@ -654,7 +750,7 @@ impl WsConnectionMachine {
     }
 
     pub fn banner_visible(&self) -> bool {
-        self.banner_visible
+        self.banner.visible()
     }
 
     pub fn reconnect_epoch(&self) -> u64 {
@@ -666,15 +762,30 @@ impl WsConnectionMachine {
     }
 
     pub fn next_retry_at_ms(&self) -> Option<u64> {
-        self.next_retry_at_ms
+        match self.phase {
+            WsLinkPhase::BackoffScheduled { retry_at_ms, .. } => Some(retry_at_ms),
+            _ => None,
+        }
     }
 
     pub fn ping_probe_deadline_ms(&self) -> Option<u64> {
-        self.pending_ping_probe.map(|(_, _, deadline)| deadline)
+        match self.phase {
+            WsLinkPhase::Connected {
+                ping_probe: Some(probe),
+                ..
+            } => Some(probe.deadline_ms),
+            _ => None,
+        }
     }
 
     pub fn pending_ping_probe_gen(&self) -> Option<u64> {
-        self.pending_ping_probe.map(|(pgen, _, _)| pgen)
+        match self.phase {
+            WsLinkPhase::Connected {
+                ping_probe: Some(probe),
+                ..
+            } => Some(probe.probe_gen),
+            _ => None,
+        }
     }
 
     pub fn last_ws_seq(&self) -> Option<u64> {
@@ -699,12 +810,12 @@ impl WsConnectionMachine {
     }
 
     fn spawn_connect(&mut self) -> WsAction {
-        self.active_socket_gen = self.active_socket_gen.wrapping_add(1).max(1);
+        let socket_gen = self.active_socket_gen.wrapping_add(1).max(1);
+        self.active_socket_gen = socket_gen;
         self.attempt_failed_gen = None;
-        self.pending_ping_probe = None;
-        self.connected = false;
+        self.phase = WsLinkPhase::Connecting { socket_gen };
         WsAction::Connect {
-            socket_gen: self.active_socket_gen,
+            socket_gen,
             path: "/api/events".to_owned(),
         }
     }
@@ -712,10 +823,7 @@ impl WsConnectionMachine {
     pub fn connect(&mut self) -> Vec<WsAction> {
         let mut actions = Vec::new();
         self.wanted = true;
-        self.reconnect_ms = WS_INITIAL_RECONNECT_MS;
-        self.reconnect_scheduled = false;
-        self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
-        self.next_retry_at_ms = None;
+        self.reset_backoff();
         if !self.authenticated || !self.online {
             return actions;
         }
@@ -726,17 +834,11 @@ impl WsConnectionMachine {
     pub fn disconnect(&mut self) -> Vec<WsAction> {
         let prev_gen = self.active_socket_gen;
         self.wanted = false;
-        self.connected = false;
+        self.phase = WsLinkPhase::Idle;
         self.had_disconnect = false;
         self.attempt_failed_gen = None;
-        self.reconnect_scheduled = false;
-        self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
-        self.next_retry_at_ms = None;
-        self.banner_timer_gen = self.banner_timer_gen.wrapping_add(1);
-        self.banner_visible = false;
+        self.banner.hide();
         self.auth_checking = false;
-        self.proxy_auth_required = false;
-        self.pending_ping_probe = None;
         self.coalescer = ReconnectCoalescer::default();
         self.seq_at_disconnect = None;
         self.active_socket_gen = self.active_socket_gen.wrapping_add(1);
@@ -749,20 +851,15 @@ impl WsConnectionMachine {
         if !self.authenticated {
             return Vec::new();
         }
-        if self.proxy_auth_required {
+        if matches!(self.phase, WsLinkPhase::ProxyAuthBlocked) {
             return vec![WsAction::TriggerProxyReauth];
         }
         self.wanted = true;
-        self.reconnect_ms = WS_INITIAL_RECONNECT_MS;
-        self.reconnect_scheduled = false;
-        self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
-        self.next_retry_at_ms = None;
-        if self.connected {
-            vec![WsAction::Resync]
-        } else if self.online {
-            vec![self.spawn_connect()]
-        } else {
-            Vec::new()
+        self.reset_backoff();
+        match self.phase {
+            WsLinkPhase::Connected { .. } => vec![WsAction::Resync],
+            _ if self.online => vec![self.spawn_connect()],
+            _ => Vec::new(),
         }
     }
 
@@ -770,16 +867,13 @@ impl WsConnectionMachine {
         if socket_gen != self.active_socket_gen {
             return Vec::new();
         }
-        self.connected = true;
-        self.proxy_auth_required = false;
+        self.phase = WsLinkPhase::Connected {
+            socket_gen,
+            ping_probe: None,
+        };
         self.attempt_failed_gen = None;
         self.reconnect_ms = WS_INITIAL_RECONNECT_MS;
-        self.reconnect_scheduled = false;
-        self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
-        self.next_retry_at_ms = None;
-        self.banner_timer_gen = self.banner_timer_gen.wrapping_add(1);
-        self.banner_visible = false;
-        self.pending_ping_probe = None;
+        self.banner.hide();
         self.coalescer.on_connected(now_ms);
 
         let is_recovery = self.had_open || self.had_disconnect;
@@ -820,15 +914,7 @@ impl WsConnectionMachine {
         // Explicit server revocation close code `4401` ALWAYS forces immediate logout,
         // even if a browser `error` event already fired for this `socket_gen`.
         if close_code == Some(WS_CLOSE_SESSION_REVOKED) {
-            self.authenticated = false;
-            self.wanted = false;
-            self.connected = false;
-            self.pending_ping_probe = None;
-            self.banner_visible = false;
-            self.reconnect_scheduled = false;
-            self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
-            self.next_retry_at_ms = None;
-            self.auth_checking = false;
+            self.set_authenticated(false);
             return vec![WsAction::SessionRevoked];
         }
         self.handle_transient_socket_failure(socket_gen, now_ms)
@@ -847,20 +933,14 @@ impl WsConnectionMachine {
             return Vec::new();
         }
         self.attempt_failed_gen = Some(socket_gen);
-        self.connected = false;
-        self.had_disconnect = true;
-        self.pending_ping_probe = None;
-        if self.seq_at_disconnect.is_none() {
-            self.seq_at_disconnect = self.last_ws_seq;
-        }
-        self.coalescer.on_disconnect(now_ms);
+        self.record_disconnect(now_ms);
 
         let mut actions = Vec::new();
         let active_want = self.authenticated && self.wanted;
         let show_now = active_want && self.coalescer.should_show_banner(now_ms);
-        self.banner_visible = show_now;
-
-        if !show_now && active_want {
+        if show_now {
+            self.banner.show();
+        } else if active_want {
             let delay = self
                 .coalescer
                 .disconnected_since_ms()
@@ -871,11 +951,9 @@ impl WsConnectionMachine {
                 })
                 .unwrap_or(self.coalescer.banner_grace_ms)
                 .max(1);
-            self.banner_timer_gen = self.banner_timer_gen.wrapping_add(1);
-            actions.push(WsAction::ScheduleBannerGrace {
-                timer_gen: self.banner_timer_gen,
-                delay_ms: delay,
-            });
+            actions.push(self.banner.schedule_grace(delay));
+        } else {
+            self.banner.hide();
         }
 
         if !active_want || !self.online {
@@ -909,51 +987,40 @@ impl WsConnectionMachine {
             }
             Err(WebRpcError::ProxyAuthRequired(_)) => self.on_proxy_auth_required(),
             Ok(_) => {
-                let was_proxy_blocked = self.proxy_auth_required;
-                self.proxy_auth_required = false;
-                if was_proxy_blocked && self.wanted && self.online && !self.connected {
-                    self.reconnect_ms = WS_INITIAL_RECONNECT_MS;
-                    self.reconnect_scheduled = false;
-                    self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
-                    self.next_retry_at_ms = None;
-                    return vec![self.spawn_connect()];
+                if matches!(self.phase, WsLinkPhase::ProxyAuthBlocked) {
+                    self.phase = WsLinkPhase::Idle;
+                    if self.wanted && self.online {
+                        self.reset_backoff();
+                        return vec![self.spawn_connect()];
+                    }
                 }
-                if let Some(act) = self.schedule_reconnect_action(now_ms) {
-                    vec![act]
-                } else {
-                    Vec::new()
-                }
+                self.schedule_reconnect_action(now_ms).into_iter().collect()
             }
             _ => {
-                if self.proxy_auth_required {
-                    return Vec::new();
-                }
-                // Transient backend/network failure -> schedule reconnect.
-                if let Some(act) = self.schedule_reconnect_action(now_ms) {
-                    vec![act]
-                } else {
-                    Vec::new()
-                }
+                // Transient backend/network failure -> schedule reconnect (no-op if ProxyAuthBlocked).
+                self.schedule_reconnect_action(now_ms).into_iter().collect()
             }
         }
     }
 
     fn schedule_reconnect_action(&mut self, now_ms: u64) -> Option<WsAction> {
-        if !self.wanted
-            || !self.authenticated
-            || !self.online
-            || self.connected
-            || self.reconnect_scheduled
-            || self.proxy_auth_required
-        {
+        if !self.wanted || !self.authenticated || !self.online {
             return None;
         }
-        self.reconnect_scheduled = true;
+        match self.phase {
+            WsLinkPhase::Idle | WsLinkPhase::Connecting { .. } => {}
+            WsLinkPhase::Connected { .. }
+            | WsLinkPhase::BackoffScheduled { .. }
+            | WsLinkPhase::ProxyAuthBlocked => return None,
+        }
         self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
         let timer_gen = self.reconnect_timer_gen;
         let delay_ms = self.reconnect_ms;
         self.reconnect_ms = delay_ms.saturating_mul(2).min(WS_MAX_RECONNECT_MS);
-        self.next_retry_at_ms = Some(now_ms.saturating_add(delay_ms));
+        self.phase = WsLinkPhase::BackoffScheduled {
+            timer_gen,
+            retry_at_ms: now_ms.saturating_add(delay_ms),
+        };
         Some(WsAction::ScheduleReconnect {
             timer_gen,
             delay_ms,
@@ -961,17 +1028,18 @@ impl WsConnectionMachine {
     }
 
     pub fn on_reconnect_timer(&mut self, timer_gen: u64) -> Vec<WsAction> {
-        if timer_gen != self.reconnect_timer_gen {
+        let WsLinkPhase::BackoffScheduled {
+            timer_gen: expected,
+            ..
+        } = self.phase
+        else {
+            return Vec::new();
+        };
+        if timer_gen != expected {
             return Vec::new();
         }
-        self.reconnect_scheduled = false;
-        self.next_retry_at_ms = None;
-        if self.wanted
-            && self.authenticated
-            && self.online
-            && !self.connected
-            && !self.proxy_auth_required
-        {
+        self.phase = WsLinkPhase::Idle;
+        if self.wanted && self.authenticated && self.online {
             vec![self.spawn_connect()]
         } else {
             Vec::new()
@@ -979,17 +1047,11 @@ impl WsConnectionMachine {
     }
 
     pub fn on_banner_grace_timer(&mut self, timer_gen: u64, now_ms: u64) -> bool {
-        if timer_gen != self.banner_timer_gen {
-            return false;
-        }
-        let should_show = self.authenticated
+        let can_show = self.authenticated
             && self.wanted
-            && !self.connected
+            && !self.is_connected()
             && self.coalescer.should_show_banner(now_ms);
-        if should_show {
-            self.banner_visible = true;
-        }
-        should_show
+        self.banner.on_grace_timer(timer_gen, can_show)
     }
 
     /// Called when the browser tab/PWA returns to foreground (`visibilitychange` / `pageshow`).
@@ -999,27 +1061,18 @@ impl WsConnectionMachine {
         if !self.authenticated || !self.wanted {
             return Vec::new();
         }
-        self.reconnect_ms = WS_INITIAL_RECONNECT_MS;
-        self.reconnect_scheduled = false;
-        self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
-        self.next_retry_at_ms = None;
+        self.reset_backoff();
 
         if !self.online {
             return Vec::new();
         }
 
-        if self.proxy_auth_required {
-            if !self.auth_checking {
-                self.auth_checking = true;
-                return vec![WsAction::CheckAuthSession];
-            }
-            return Vec::new();
-        }
-
-        if self.connected {
-            self.start_ping_probe(now_ms)
-        } else {
-            vec![self.spawn_connect()]
+        match self.phase {
+            WsLinkPhase::ProxyAuthBlocked => self.trigger_auth_check(),
+            WsLinkPhase::Connected { .. } => self.start_ping_probe(now_ms),
+            WsLinkPhase::Idle
+            | WsLinkPhase::Connecting { .. }
+            | WsLinkPhase::BackoffScheduled { .. } => vec![self.spawn_connect()],
         }
     }
 
@@ -1034,14 +1087,24 @@ impl WsConnectionMachine {
         timeout_ms: u64,
         include_presence: bool,
     ) -> Vec<WsAction> {
-        if !self.authenticated || !self.wanted || !self.connected || !self.online {
+        if !self.authenticated || !self.wanted || !self.online {
             return Vec::new();
         }
+        let WsLinkPhase::Connected {
+            socket_gen,
+            ping_probe,
+        } = &mut self.phase
+        else {
+            return Vec::new();
+        };
         self.ping_probe_gen = self.ping_probe_gen.wrapping_add(1).max(1);
         let probe_gen = self.ping_probe_gen;
-        let socket_gen = self.active_socket_gen;
+        let socket_gen = *socket_gen;
         let delay_ms = timeout_ms.max(1);
-        self.pending_ping_probe = Some((probe_gen, socket_gen, now_ms.saturating_add(delay_ms)));
+        *ping_probe = Some(PingProbe {
+            probe_gen,
+            deadline_ms: now_ms.saturating_add(delay_ms),
+        });
         let mut actions = Vec::with_capacity(3);
         if include_presence {
             actions.push(WsAction::SendPresence);
@@ -1062,16 +1125,17 @@ impl WsConnectionMachine {
     /// Confirms liveness on receipt of any valid WebSocket frame (`pong` or event) on `socket_gen`,
     /// cancelling any pending ping probe and emitting outbox flush / resync actions if a probe was active.
     pub fn on_ws_frame_activity(&mut self, socket_gen: u64, now_ms: u64) -> Vec<WsAction> {
-        if socket_gen != self.active_socket_gen {
-            return Vec::new();
-        }
-        let Some((_, expected_sock, _)) = self.pending_ping_probe else {
+        let WsLinkPhase::Connected {
+            socket_gen: active_sock,
+            ping_probe,
+        } = &mut self.phase
+        else {
             return Vec::new();
         };
-        if expected_sock != socket_gen {
+        if *active_sock != socket_gen || ping_probe.is_none() {
             return Vec::new();
         }
-        self.pending_ping_probe = None;
+        *ping_probe = None;
         let mut actions = vec![WsAction::FlushOutbox];
         if self.coalescer.should_resync_on_reconnect(now_ms, false) {
             actions.push(WsAction::Resync);
@@ -1082,23 +1146,18 @@ impl WsConnectionMachine {
     /// Handles expiry of a ping probe timeout (`WS_PING_PROBE_TIMEOUT_MS = 2500ms`).
     /// Forces immediate close of the zombie socket and opens a fresh generation.
     pub fn on_ping_timeout(&mut self, probe_gen: u64, now_ms: u64) -> Vec<WsAction> {
-        let Some((active_probe, zombie_sock, _)) = self.pending_ping_probe else {
+        let WsLinkPhase::Connected {
+            socket_gen: zombie_sock,
+            ping_probe: Some(probe),
+        } = self.phase
+        else {
             return Vec::new();
         };
-        if active_probe != probe_gen || zombie_sock != self.active_socket_gen {
+        if probe.probe_gen != probe_gen || zombie_sock != self.active_socket_gen {
             return Vec::new();
         }
-        self.pending_ping_probe = None;
-        self.connected = false;
-        self.had_disconnect = true;
-        if self.seq_at_disconnect.is_none() {
-            self.seq_at_disconnect = self.last_ws_seq;
-        }
-        self.coalescer.on_disconnect(now_ms);
-        self.reconnect_ms = WS_INITIAL_RECONNECT_MS;
-        self.reconnect_scheduled = false;
-        self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
-        self.next_retry_at_ms = None;
+        self.record_disconnect(now_ms);
+        self.reset_backoff();
 
         let mut actions = vec![WsAction::CloseSocket {
             socket_gen: zombie_sock,
@@ -1116,25 +1175,20 @@ impl WsConnectionMachine {
         if !online {
             // Cancel pending backoff timers and pause outbox so offline time burns zero attempts.
             let mut actions = Vec::new();
-            self.pending_ping_probe = None;
-            if self.connected {
-                let prev_gen = self.active_socket_gen;
-                self.connected = false;
-                self.had_disconnect = true;
-                if self.seq_at_disconnect.is_none() {
-                    self.seq_at_disconnect = self.last_ws_seq;
+            match self.phase {
+                WsLinkPhase::Connected { socket_gen, .. } => {
+                    self.record_disconnect(now_ms);
+                    self.active_socket_gen = self.active_socket_gen.wrapping_add(1);
+                    actions.push(WsAction::CloseSocket { socket_gen });
                 }
-                self.coalescer.on_disconnect(now_ms);
-                self.active_socket_gen = self.active_socket_gen.wrapping_add(1);
-                actions.push(WsAction::CloseSocket {
-                    socket_gen: prev_gen,
-                });
+                WsLinkPhase::BackoffScheduled { .. } => {
+                    self.phase = WsLinkPhase::Idle;
+                }
+                WsLinkPhase::Idle
+                | WsLinkPhase::Connecting { .. }
+                | WsLinkPhase::ProxyAuthBlocked => {}
             }
-            self.reconnect_scheduled = false;
-            self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
-            self.next_retry_at_ms = None;
-            self.banner_timer_gen = self.banner_timer_gen.wrapping_add(1);
-            self.banner_visible = self.authenticated && self.wanted;
+            self.banner.set_visible(self.authenticated && self.wanted);
             actions.push(WsAction::SetOutboxOffline(true));
             return actions;
         }
@@ -1143,25 +1197,22 @@ impl WsConnectionMachine {
         if !self.authenticated || !self.wanted {
             return actions;
         }
-        self.reconnect_ms = WS_INITIAL_RECONNECT_MS;
-        self.reconnect_scheduled = false;
-        self.reconnect_timer_gen = self.reconnect_timer_gen.wrapping_add(1);
-        self.next_retry_at_ms = None;
+        self.reset_backoff();
 
-        if self.proxy_auth_required {
-            if !self.auth_checking {
-                self.auth_checking = true;
-                actions.push(WsAction::CheckAuthSession);
+        match self.phase {
+            WsLinkPhase::ProxyAuthBlocked => actions.extend(self.trigger_auth_check()),
+            WsLinkPhase::Connected { .. } => {
+                if !prev {
+                    // Returning online while socket thinks it's still connected (e.g. WiFi->5G):
+                    // probe liveness immediately.
+                    actions.extend(self.start_ping_probe(now_ms));
+                }
             }
-            return actions;
-        }
-
-        if !self.connected {
-            actions.push(self.spawn_connect());
-        } else if !prev {
-            // Returning online while socket thinks it's still connected (e.g. WiFi->5G):
-            // probe liveness immediately.
-            actions.extend(self.start_ping_probe(now_ms));
+            WsLinkPhase::Idle
+            | WsLinkPhase::Connecting { .. }
+            | WsLinkPhase::BackoffScheduled { .. } => {
+                actions.push(self.spawn_connect());
+            }
         }
         actions
     }
