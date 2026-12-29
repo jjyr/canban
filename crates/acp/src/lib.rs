@@ -9,6 +9,7 @@ pub mod launch;
 pub mod normalize;
 pub mod normalize_acp_v1;
 pub mod normalize_agy;
+pub mod pi_rpc;
 pub mod protocol;
 pub mod skills;
 pub mod stdio;
@@ -16,6 +17,7 @@ pub mod token_usage;
 pub mod transport;
 
 pub use codex_app_server::CodexAppServerSession;
+pub use pi_rpc::PiRpcSession;
 
 pub use launch::{
     AcpBackendKind, AcpLaunchConfig, AcpProcessTransport, McpBridgeConfig, STRIPPED_ACP_ENV_KEYS,

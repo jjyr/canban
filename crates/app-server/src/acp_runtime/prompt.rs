@@ -1246,19 +1246,21 @@ impl AppServer {
         mcp_bridge: McpBridgeConfig,
         compacted_context: Option<String>,
     ) -> Result<(AcpBackendKind, AcpLaunchConfig)> {
-        let backend = canban_runtimes::acp_backend_for_runtime(profile)
-            .map(map_profile_backend)
-            .with_context(|| {
+        let profile_backend =
+            canban_runtimes::acp_backend_for_runtime(profile).with_context(|| {
                 format!(
                     "Runtime '{}' is not backed by a supported agent backend",
                     profile.id
                 )
             })?;
+        let backend = map_profile_backend(profile_backend);
         let mut launch = AcpLaunchConfig::new(backend, PathBuf::from(cwd));
         launch.mcp_bridge = Some(mcp_bridge);
         launch.system_prompt_append = compacted_context;
-        if backend == AcpBackendKind::Codex
-            && profile.command_name().eq_ignore_ascii_case("codex-acp")
+        if (backend == AcpBackendKind::Codex
+            && profile.command_name().eq_ignore_ascii_case("codex-acp"))
+            || (backend == AcpBackendKind::Pi
+                && profile.command_name().eq_ignore_ascii_case("pi-acp"))
         {
             launch.program_override = Some(profile.command_name());
         } else if let Some(acp_cfg) = canban_runtimes::resolve_acp_runtime_config(profile)
@@ -1267,10 +1269,17 @@ impl AppServer {
         {
             launch.program_override = Some(acp_cfg.binary);
         }
-        let program = launch.program().to_owned();
         let empty_env = BTreeMap::new();
-        if let Some(found) = canban_runtimes::find_local_executable_with_runner(
-            &program,
+        if let Some(explicit) = launch.program_override.clone() {
+            if let Some(found) = canban_runtimes::find_local_executable_with_runner(
+                &explicit,
+                &empty_env,
+                self.platform.exec_runner.as_ref(),
+            ) {
+                launch.program_override = Some(found.to_string_lossy().into_owned());
+            }
+        } else if let Some(found) = canban_runtimes::find_acp_executable_with_runner(
+            profile_backend,
             &empty_env,
             self.platform.exec_runner.as_ref(),
         ) {

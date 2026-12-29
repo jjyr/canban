@@ -3176,8 +3176,546 @@ pub fn run(seed: u64) -> Result<u64> {
             oracle.check_step_invariants(world)?;
         }
 
+        // 12. Native Pi (`pi --mode rpc`) binary discovery, `pi-acp` fallback, and wire-level
+        //     `PiRpcSession` duplex verification (regression guard for #218).
+        verify_pi_native_rpc_discovery_and_wire(world)?;
+        world.hit("acp.pi_native_rpc_discovery_and_wire");
+
         world.heal_and_quiesce(15_000)?;
         oracle.check_quiescent_invariants(world)?;
         Ok(finalize_digest(world))
     })
+}
+
+fn verify_pi_native_rpc_discovery_and_wire(world: &mut SimWorld) -> Result<()> {
+    use canban_acp::{
+        AcpAgentCapabilities, AcpContentBlock, AcpEvent, AcpInitializeParams, AcpLaunchConfig,
+        AcpSessionCancelParams, AcpSessionLoadParams, AcpSessionNewParams, AcpSessionPromptParams,
+        AcpSessionSetModelParams, PiRpcSession, StructuredSession, parse_available_commands_update,
+    };
+    use std::collections::BTreeMap;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    // 12a. Discovery & `acp.runtimes.list` with `pi` only, `pi-acp` only, and neither installed.
+    let exec = world
+        .exec_runner(REMOTE_HOST)
+        .context("missing SimExec for remote-a")?;
+    let empty_env = BTreeMap::new();
+
+    exec.unregister_executable("pi");
+    exec.unregister_executable("pi-acp");
+    ensure!(
+        canban_runtimes::find_acp_executable_with_runner(
+            canban_runtimes::AcpBackendKind::Pi,
+            &empty_env,
+            exec.as_ref(),
+        )
+        .is_none(),
+        "Pi must not be detected when neither 'pi' nor 'pi-acp' is installed"
+    );
+    {
+        let srv = world.server(REMOTE_HOST).unwrap();
+        let list = srv.call("acp.runtimes.list", json!({}))?;
+        let pi_rt = list["runtimes"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|r| r["id"] == "pi"))
+            .context("acp.runtimes.list missing 'pi' entry")?;
+        ensure!(
+            pi_rt["installed"].as_bool() == Some(false),
+            "Pi must report installed=false when neither binary exists, got: {pi_rt}"
+        );
+    }
+
+    // `pi` ONLY (no `pi-acp`) -> installed=true, binary="pi", uses_pi_rpc=true, args=["--mode", "rpc"].
+    exec.register_executable("pi", "/sim/bin/pi");
+    let found_pi = canban_runtimes::find_acp_executable_with_runner(
+        canban_runtimes::AcpBackendKind::Pi,
+        &empty_env,
+        exec.as_ref(),
+    )
+    .context("Pi must be detected when native 'pi' is installed without 'pi-acp'")?;
+    ensure!(
+        found_pi.to_string_lossy() == "/sim/bin/pi",
+        "expected /sim/bin/pi, got {}",
+        found_pi.display()
+    );
+    {
+        let mut cfg = AcpLaunchConfig::new(AcpBackendKind::Pi, "/sim/ws");
+        cfg.program_override = Some(found_pi.to_string_lossy().into_owned());
+        ensure!(
+            cfg.uses_pi_rpc(),
+            "native 'pi' binary must enable uses_pi_rpc()"
+        );
+        let spec = cfg.to_command_spec();
+        ensure!(
+            spec.args == vec!["--mode".to_owned(), "rpc".to_owned()],
+            "native 'pi' CommandSpec args must be ['--mode', 'rpc'], got: {:?}",
+            spec.args
+        );
+        for key in STRIPPED_ACP_ENV_KEYS {
+            ensure!(
+                spec.env_remove.iter().any(|k| k == key),
+                "native 'pi' CommandSpec must strip env key {key}"
+            );
+        }
+        let srv = world.server(REMOTE_HOST).unwrap();
+        let list = srv.call("acp.runtimes.list", json!({}))?;
+        let pi_rt = list["runtimes"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|r| r["id"] == "pi"))
+            .context("acp.runtimes.list missing 'pi' entry")?;
+        ensure!(
+            pi_rt["installed"].as_bool() == Some(true) && pi_rt["binary"].as_str() == Some("pi"),
+            "Pi must report installed=true and binary='pi' when only 'pi' is installed, got: {pi_rt}"
+        );
+    }
+
+    // `pi-acp` ONLY (no `pi`) -> fallback installed=true, binary="pi-acp", uses_pi_rpc=false, args=[].
+    exec.unregister_executable("pi");
+    exec.register_executable("pi-acp", "/sim/bin/pi-acp");
+    let found_legacy = canban_runtimes::find_acp_executable_with_runner(
+        canban_runtimes::AcpBackendKind::Pi,
+        &empty_env,
+        exec.as_ref(),
+    )
+    .context("Pi must fall back to 'pi-acp' when native 'pi' is absent")?;
+    ensure!(
+        found_legacy.to_string_lossy() == "/sim/bin/pi-acp",
+        "expected /sim/bin/pi-acp fallback, got {}",
+        found_legacy.display()
+    );
+    {
+        let mut cfg = AcpLaunchConfig::new(AcpBackendKind::Pi, "/sim/ws");
+        cfg.program_override = Some(found_legacy.to_string_lossy().into_owned());
+        ensure!(
+            !cfg.uses_pi_rpc(),
+            "legacy 'pi-acp' binary must NOT enable uses_pi_rpc()"
+        );
+        let spec = cfg.to_command_spec();
+        ensure!(
+            spec.args.is_empty(),
+            "legacy 'pi-acp' CommandSpec args must be empty, got: {:?}",
+            spec.args
+        );
+        let srv = world.server(REMOTE_HOST).unwrap();
+        let list = srv.call("acp.runtimes.list", json!({}))?;
+        let pi_rt = list["runtimes"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|r| r["id"] == "pi"))
+            .context("acp.runtimes.list missing 'pi' entry")?;
+        ensure!(
+            pi_rt["installed"].as_bool() == Some(true)
+                && pi_rt["binary"].as_str() == Some("pi-acp"),
+            "Pi must report installed=true and binary='pi-acp' on legacy fallback, got: {pi_rt}"
+        );
+    }
+
+    // Restore both for any subsequent quiescent checks.
+    exec.register_executable("pi", "/sim/bin/pi");
+
+    // 12b. Wire-level `PiRpcSession` over `tokio::io::duplex`.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(async {
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (client_r, client_w) = tokio::io::split(client_io);
+        let (server_r, mut server_w) = tokio::io::split(server_io);
+
+        let recorded_cmds = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let recorded_peer = std::sync::Arc::clone(&recorded_cmds);
+
+        let peer = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_r).lines();
+            let mut sent_ui_dialog = false;
+            let mut prompt_count = 0u32;
+            while let Ok(Some(line)) = lines.next_line().await {
+                let Ok(cmd) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                recorded_peer.lock().unwrap().push(cmd.clone());
+                let cmd_type = cmd.get("type").and_then(Value::as_str).unwrap_or("");
+                let req_id = cmd.get("id").and_then(Value::as_str).unwrap_or("");
+                match cmd_type {
+                    "extension_ui_response" => {}
+                    "get_state" => {
+                        if !sent_ui_dialog {
+                            sent_ui_dialog = true;
+                            let ui_status = json!({
+                                "type": "extension_ui_request",
+                                "id": "ui-status-1",
+                                "method": "setStatus",
+                                "statusKey": "advisor"
+                            });
+                            let ui_confirm = json!({
+                                "type": "extension_ui_request",
+                                "id": "ui-confirm-1",
+                                "method": "confirm",
+                                "title": "Trust?"
+                            });
+                            let _ = server_w
+                                .write_all(format!("{ui_status}\n{ui_confirm}\n").as_bytes())
+                                .await;
+                        }
+                        let resp = json!({
+                            "id": req_id,
+                            "type": "response",
+                            "command": "get_state",
+                            "success": true,
+                            "data": {
+                                "sessionId": "pi-sess-id-1",
+                                "sessionFile": "/sim/pi/sessions/pi-sess-1.jsonl",
+                                "thinkingLevel": "high",
+                                "model": {
+                                    "id": "deepseek-flash",
+                                    "name": "DeepSeek V4.1 Flash",
+                                    "provider": "deepseek",
+                                    "reasoning": true,
+                                    "thinkingLevelMap": {
+                                        "low": "low",
+                                        "medium": null,
+                                        "high": "high",
+                                        "max": "max"
+                                    }
+                                }
+                            }
+                        });
+                        let _ = server_w.write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                    "get_available_models" => {
+                        let resp = json!({
+                            "id": req_id,
+                            "type": "response",
+                            "command": "get_available_models",
+                            "success": true,
+                            "data": {
+                                "models": [
+                                    {
+                                        "id": "deepseek-flash",
+                                        "name": "DeepSeek V4.1 Flash",
+                                        "provider": "deepseek",
+                                        "reasoning": true,
+                                        "thinkingLevelMap": {
+                                            "low": "low",
+                                            "medium": null,
+                                            "high": "high",
+                                            "max": "max"
+                                        }
+                                    },
+                                    {
+                                        "id": "anthropic/claude-sonnet",
+                                        "name": "Claude Sonnet",
+                                        "provider": "openrouter",
+                                        "reasoning": false
+                                    }
+                                ]
+                            }
+                        });
+                        let _ = server_w.write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                    "get_commands" => {
+                        let resp = json!({
+                            "id": req_id,
+                            "type": "response",
+                            "command": "get_commands",
+                            "success": true,
+                            "data": {
+                                "commands": [
+                                    { "name": "review", "description": "Review code" }
+                                ]
+                            }
+                        });
+                        let _ = server_w.write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                    "set_model" | "set_thinking_level" => {
+                        let resp = json!({
+                            "id": req_id,
+                            "type": "response",
+                            "command": cmd_type,
+                            "success": true,
+                            "data": {}
+                        });
+                        let _ = server_w.write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                    "switch_session" => {
+                        let resp = json!({
+                            "id": req_id,
+                            "type": "response",
+                            "command": "switch_session",
+                            "success": true,
+                            "data": { "cancelled": false }
+                        });
+                        let _ = server_w.write_all(format!("{resp}\n").as_bytes()).await;
+                    }
+                    "close_peer" => {
+                        break;
+                    }
+                    "prompt" => {
+                        prompt_count += 1;
+                        let ack = json!({
+                            "id": req_id,
+                            "type": "response",
+                            "command": "prompt",
+                            "success": true,
+                            "data": { "disposition": "started" }
+                        });
+                        let _ = server_w.write_all(format!("{ack}\n").as_bytes()).await;
+                        if prompt_count == 1 {
+                            let events = [
+                                json!({
+                                    "type": "message_update",
+                                    "assistantMessageEvent": { "type": "thinking_delta", "contentIndex": 0, "delta": "Thinking..." }
+                                }),
+                                json!({
+                                    "type": "tool_execution_start",
+                                    "toolCallId": "tc-pi-1",
+                                    "toolName": "bash",
+                                    "args": { "command": "ls" }
+                                }),
+                                json!({
+                                    "type": "tool_execution_update",
+                                    "toolCallId": "tc-pi-1",
+                                    "toolName": "bash",
+                                    "partialResult": { "content": [{ "type": "text", "text": "part" }] }
+                                }),
+                                json!({
+                                    "type": "tool_execution_end",
+                                    "toolCallId": "tc-pi-1",
+                                    "toolName": "bash",
+                                    "result": { "content": [{ "type": "text", "text": "done" }] },
+                                    "isError": false
+                                }),
+                                json!({
+                                    "type": "message_update",
+                                    "usage": { "input": 100, "output": 25, "cacheRead": 40, "cacheWrite": 5 },
+                                    "assistantMessageEvent": { "type": "text_delta", "contentIndex": 1, "delta": "Pi RPC reply." }
+                                }),
+                                json!({
+                                    "type": "agent_settled",
+                                    "aborted": false
+                                }),
+                            ];
+                            for ev in events {
+                                let _ = server_w.write_all(format!("{ev}\n").as_bytes()).await;
+                            }
+                        }
+                    }
+                    "abort" => {
+                        let ack = json!({
+                            "id": req_id,
+                            "type": "response",
+                            "command": "abort",
+                            "success": true
+                        });
+                        let settled = json!({
+                            "type": "agent_settled",
+                            "aborted": true
+                        });
+                        let _ = server_w
+                            .write_all(format!("{ack}\n{settled}\n").as_bytes())
+                            .await;
+                    }
+                    _ => {}
+                }
+                let _ = server_w.flush().await;
+            }
+        });
+
+        let sess = PiRpcSession::new(client_r, client_w);
+        let init = sess.initialize(AcpInitializeParams::default()).await?;
+        let created = sess
+            .session_new(AcpSessionNewParams {
+                cwd: "/sim/ws".to_owned(),
+                mcp_servers: Vec::new(),
+                meta: None,
+            })
+            .await?;
+        ensure!(
+            created.session_id == "/sim/pi/sessions/pi-sess-1.jsonl",
+            "session_new must return sessionFile as session_id for cold-restart switch_session, got: {}",
+            created.session_id
+        );
+        let caps = AcpAgentCapabilities::from_handshake(&init, Some(&created));
+        ensure!(
+            caps.supports_load && caps.supports_image && caps.models.len() == 2,
+            "unexpected Pi RPC capabilities: {caps:?}"
+        );
+        let ds_model = caps
+            .models
+            .iter()
+            .find(|m| m.id == "deepseek/deepseek-flash")
+            .context("missing deepseek/deepseek-flash model")?;
+        ensure!(
+            ds_model.supported_efforts == vec!["low", "high", "max"],
+            "thinkingLevelMap efforts mismatch: {:?}",
+            ds_model.supported_efforts
+        );
+
+        let mut saw_commands = false;
+        while let Some(ev) = sess.try_next_event() {
+            if let AcpEvent::SessionUpdate(upd) = ev
+                && let Some(cmds) = parse_available_commands_update(&upd.update)
+                && cmds.iter().any(|c| c.name == "review")
+            {
+                saw_commands = true;
+            }
+        }
+        ensure!(saw_commands, "expected available_commands_update from Pi get_commands");
+
+        // Nested slash model ID preservation (`openrouter` + `anthropic/claude-sonnet`).
+        sess.session_set_model(AcpSessionSetModelParams {
+            session_id: created.session_id.clone(),
+            model_id: "openrouter/anthropic/claude-sonnet".to_owned(),
+        })
+        .await?;
+        // Switch back to deepseek-flash and verify `xhigh` maps to `max`.
+        sess.session_set_model(AcpSessionSetModelParams {
+            session_id: created.session_id.clone(),
+            model_id: "deepseek/deepseek-flash".to_owned(),
+        })
+        .await?;
+        sess.set_reasoning_effort(Some("xhigh".to_owned())).await?;
+
+        // Turn 1: streaming thinking + tool + text + canonical token usage.
+        let res1 = sess
+            .session_prompt(AcpSessionPromptParams {
+                session_id: created.session_id.clone(),
+                prompt: vec![
+                    AcpContentBlock::text("Hello Pi"),
+                    AcpContentBlock::image(
+                        "image/png",
+                        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+                    ),
+                ],
+                meta: None,
+            })
+            .await?;
+        ensure!(
+            res1.stop_reason == "end_turn",
+            "expected end_turn, got {}",
+            res1.stop_reason
+        );
+        let usage = res1
+            .token_usage(AcpBackendKind::Pi)
+            .context("expected canonical TokenUsage from Pi RPC prompt result")?;
+        ensure!(
+            usage.uncached_input_tokens == 100
+                && usage.output_tokens == 25
+                && usage.cached_read_tokens == 40
+                && usage.cached_write_tokens == 5,
+            "Pi RPC TokenUsage mismatch: {usage:?}"
+        );
+        let mut saw_thought = false;
+        let mut saw_text = false;
+        let mut saw_tool_start = false;
+        let mut saw_tool_done = false;
+        while let Some(ev) = sess.try_next_event() {
+            if let AcpEvent::SessionUpdate(upd) = ev {
+                match upd.update.get("sessionUpdate").and_then(Value::as_str) {
+                    Some("agent_thought_chunk") => saw_thought = true,
+                    Some("agent_message_chunk") => saw_text = true,
+                    Some("tool_call") => saw_tool_start = true,
+                    Some("tool_call_update")
+                        if upd.update.get("status").and_then(Value::as_str)
+                            == Some("completed") =>
+                    {
+                        saw_tool_done = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ensure!(
+            saw_thought && saw_text && saw_tool_start && saw_tool_done,
+            "missing streaming updates: thought={saw_thought} text={saw_text} tool_start={saw_tool_start} tool_done={saw_tool_done}"
+        );
+
+        // Turn 2: abort -> cancelled.
+        let sid_for_cancel = created.session_id.clone();
+        let prompt_fut = sess.session_prompt(AcpSessionPromptParams {
+            session_id: created.session_id.clone(),
+            prompt: vec![AcpContentBlock::text("Long task")],
+            meta: None,
+        });
+        let cancel_fut = async {
+            tokio::task::yield_now().await;
+            sess.session_cancel(AcpSessionCancelParams {
+                session_id: sid_for_cancel,
+            })
+            .await
+        };
+        let (res2, cancel_res) = tokio::join!(prompt_fut, cancel_fut);
+        cancel_res?;
+        let res2 = res2?;
+        ensure!(
+            res2.stop_reason == "cancelled",
+            "aborted Pi RPC turn must return stop_reason='cancelled', got: {}",
+            res2.stop_reason
+        );
+
+        // Session load -> switch_session.
+        let loaded = sess
+            .session_load(AcpSessionLoadParams {
+                session_id: created.session_id.clone(),
+                cwd: "/sim/ws".to_owned(),
+                mcp_servers: Vec::new(),
+                meta: None,
+            })
+            .await?;
+        ensure!(
+            loaded.session_id == "/sim/pi/sessions/pi-sess-1.jsonl",
+            "session_load returned unexpected session_id: {}",
+            loaded.session_id
+        );
+
+        // Verify peer observed auto-cancelled extension UI dialog, nested model ID split, and xhigh->max.
+        let cmds = recorded_cmds.lock().unwrap().clone();
+        ensure!(
+            cmds.iter().any(|c| {
+                c["type"] == "extension_ui_response"
+                    && c["id"] == "ui-confirm-1"
+                    && c["cancelled"] == true
+            }),
+            "PiRpcSession must auto-cancel interactive extension_ui_request dialogs"
+        );
+        ensure!(
+            cmds.iter().any(|c| {
+                c["type"] == "set_model"
+                    && c["provider"] == "openrouter"
+                    && c["modelId"] == "anthropic/claude-sonnet"
+            }),
+            "PiRpcSession must preserve nested '/' in modelId when splitting provider/modelId"
+        );
+        ensure!(
+            cmds.iter().any(|c| {
+                c["type"] == "set_thinking_level" && c["level"] == "max"
+            }),
+            "PiRpcSession must map canonical 'xhigh' to 'max' when model advertises 'max' without 'xhigh'"
+        );
+
+        // Trigger unexpected peer EOF (simulated subprocess crash) while `sess` is still alive
+        // and verify `next_event()` yields `Some(AcpEvent::Closed { .. })` instead of hanging.
+        peer.abort();
+        let _ = peer.await;
+        let closed_ev = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                match sess.next_event().await {
+                    Some(AcpEvent::Closed { reason }) => return Some(reason),
+                    Some(_) => continue,
+                    None => return None,
+                }
+            }
+        })
+        .await
+        .context("PiRpcSession::next_event() hung after peer EOF instead of emitting Closed")?;
+        ensure!(
+            closed_ev.is_some(),
+            "PiRpcSession must emit AcpEvent::Closed on peer EOF"
+        );
+
+        drop(sess);
+        Ok::<(), anyhow::Error>(())
+    })?;
+
+    Ok(())
 }

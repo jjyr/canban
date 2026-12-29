@@ -1,5 +1,7 @@
 //! Resolve editable presets and prepare provider-adapted process launches.
 pub mod acp;
+#[cfg(feature = "local-exec")]
+pub use acp::find_acp_executable_with_runner;
 pub use acp::{
     AcpBackendKind, AcpRuntimeConfig, acp_args_for_backend, acp_backend_for_catalog_id,
     acp_backend_for_runtime, acp_binary_for_backend, resolve_acp_runtime_config,

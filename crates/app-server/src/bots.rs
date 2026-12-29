@@ -83,22 +83,17 @@ pub(crate) fn resolve_default_acp_agent(
             .find(|p| p.id == config.default_agent)
             .and_then(canban_runtimes::acp_backend_for_runtime)
     });
-    if let Some(kind) = configured {
-        let bin = canban_runtimes::acp_binary_for_backend(kind);
-        if canban_runtimes::find_local_executable_with_runner(bin, &empty_env, exec_runner)
-            .is_some()
-        {
-            return kind.as_str().to_owned();
-        }
+    if let Some(kind) = configured
+        && canban_runtimes::find_acp_executable_with_runner(kind, &empty_env, exec_runner).is_some()
+    {
+        return kind.as_str().to_owned();
     }
     for kind in [
         canban_runtimes::AcpBackendKind::Agy,
         canban_runtimes::AcpBackendKind::Codex,
         canban_runtimes::AcpBackendKind::Pi,
     ] {
-        let bin = canban_runtimes::acp_binary_for_backend(kind);
-        if canban_runtimes::find_local_executable_with_runner(bin, &empty_env, exec_runner)
-            .is_some()
+        if canban_runtimes::find_acp_executable_with_runner(kind, &empty_env, exec_runner).is_some()
         {
             return kind.as_str().to_owned();
         }
@@ -1046,9 +1041,8 @@ impl AppServer {
             self.platform.exec_runner.is_system() && !self.acp_runtime.is_custom_transport();
         let probe_one = |kind: canban_runtimes::AcpBackendKind| async move {
             let empty_env = std::collections::BTreeMap::new();
-            let bin = canban_runtimes::acp_binary_for_backend(kind);
-            let found_path = canban_runtimes::find_local_executable_with_runner(
-                bin,
+            let found_path = canban_runtimes::find_acp_executable_with_runner(
+                kind,
                 &empty_env,
                 self.platform.exec_runner.as_ref(),
             )?;
@@ -1167,12 +1161,18 @@ impl AppServer {
             .into_iter()
             .map(|(kind, label)| {
                 let id = kind.as_str();
-                let bin = canban_runtimes::acp_binary_for_backend(kind);
-                let found_path = canban_runtimes::find_local_executable_with_runner(
-                    bin,
+                let found_path = canban_runtimes::find_acp_executable_with_runner(
+                    kind,
                     &empty_env,
                     self.platform.exec_runner.as_ref(),
                 );
+                let bin = found_path
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| canban_runtimes::acp_binary_for_backend(kind))
+                    .to_owned();
                 let installed = found_path.is_some();
                 let mut caps = cached_caps.get(id).cloned();
                 if spawn_bg_if_empty

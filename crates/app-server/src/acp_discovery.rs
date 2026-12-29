@@ -534,6 +534,9 @@ impl AppServer {
         if let Some(prog) = program_override.filter(|s| !s.trim().is_empty()) {
             launch_cfg.program_override = Some(prog);
         }
+        if launch_cfg.uses_pi_rpc() {
+            launch_cfg.extra_args.push("--no-session".to_owned());
+        }
 
         let probe_fut = async {
             let sess = tokio::time::timeout(PROBE_CONNECT_TIMEOUT, transport.connect(&launch_cfg))
@@ -964,7 +967,18 @@ impl AppServer {
         };
         handle.spawn(async move {
             let cwd = server.home.clone();
-            let launch_cfg = AcpLaunchConfig::new(backend_kind, cwd);
+            let mut launch_cfg = AcpLaunchConfig::new(backend_kind, cwd);
+            let empty_env = BTreeMap::new();
+            if let Some(found) = canban_runtimes::find_acp_executable_with_runner(
+                profile_kind,
+                &empty_env,
+                server.platform.exec_runner.as_ref(),
+            ) {
+                launch_cfg.program_override = Some(found.to_string_lossy().into_owned());
+            }
+            if launch_cfg.uses_pi_rpc() {
+                launch_cfg.extra_args.push("--no-session".to_owned());
+            }
             let transport = server.acp_runtime.transport();
             let Ok(sess) = transport.connect(&launch_cfg).await else {
                 return;

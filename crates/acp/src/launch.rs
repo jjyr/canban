@@ -19,6 +19,7 @@ use tokio::{
 use crate::{
     codex_app_server::CodexAppServerSession,
     normalize::{AgentRunControlAction, ChildTranscriptPage},
+    pi_rpc::PiRpcSession,
     protocol::{
         AcpEvent, AcpInitializeParams, AcpInitializeResult, AcpJsonRpcId, AcpMcpServerConfig,
         AcpMcpServerEnv, AcpPermissionResponse, AcpSessionCancelParams, AcpSessionLoadParams,
@@ -63,7 +64,7 @@ impl AcpBackendKind {
         match self {
             Self::Agy => "agy",
             Self::Codex => "codex",
-            Self::Pi => "pi-acp",
+            Self::Pi => "pi",
         }
     }
 
@@ -71,7 +72,7 @@ impl AcpBackendKind {
         match self {
             Self::Agy => &["acp", "--stdio"],
             Self::Codex => &["app-server"],
-            Self::Pi => &[],
+            Self::Pi => &["--mode", "rpc"],
         }
     }
 
@@ -224,17 +225,32 @@ impl AcpLaunchConfig {
         !stem.eq_ignore_ascii_case("codex-acp")
     }
 
+    /// Returns `true` when this launch targets Pi's native `pi --mode rpc` JSONL protocol
+    /// rather than the external `pi-acp` ACP stdio adapter.
+    pub fn uses_pi_rpc(&self) -> bool {
+        if self.backend != AcpBackendKind::Pi {
+            return false;
+        }
+        let stem = Path::new(self.program())
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        !stem.eq_ignore_ascii_case("pi-acp")
+    }
+
     /// Builds the sanitized [`CommandSpec`] for spawning the ACP backend subprocess.
     ///
     /// Guarantees that `CANBAN_HOME`, `CANBAN_ENDPOINT`, `CANBAN_CLI`, `CANBAN_MCP_TOKEN`,
     /// `CANBAN_MCP_ENDPOINT`, and Herdr terminal scope keys are stripped from the subprocess env.
     pub fn to_command_spec(&self) -> CommandSpec {
-        let default_args: &[&str] =
-            if self.backend == AcpBackendKind::Codex && !self.uses_codex_app_server() {
-                &[]
-            } else {
-                self.backend.default_args()
-            };
+        let default_args: &[&str] = if (self.backend == AcpBackendKind::Codex
+            && !self.uses_codex_app_server())
+            || (self.backend == AcpBackendKind::Pi && !self.uses_pi_rpc())
+        {
+            &[]
+        } else {
+            self.backend.default_args()
+        };
         let mut spec = CommandSpec::new(self.program())
             .args(self.pre_args.iter().cloned())
             .args(default_args.iter().copied())
@@ -302,6 +318,7 @@ fn is_stripped_acp_env_key(key: &str) -> bool {
 enum SpawnedClient {
     Acp(AcpStdioClient<ChildStdout, ChildStdin>),
     CodexAppServer(CodexAppServerSession<ChildStdout, ChildStdin>),
+    PiRpc(PiRpcSession<ChildStdout, ChildStdin>),
 }
 
 /// Live ACP session backed by a spawned child process and either [`AcpStdioClient`] or
@@ -332,7 +349,7 @@ impl SpawnedAcpSession {
     pub fn client(&self) -> Option<&AcpStdioClient<ChildStdout, ChildStdin>> {
         match &self.client {
             SpawnedClient::Acp(c) => Some(c),
-            SpawnedClient::CodexAppServer(_) => None,
+            SpawnedClient::CodexAppServer(_) | SpawnedClient::PiRpc(_) => None,
         }
     }
 
@@ -354,6 +371,7 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => Box::pin(c.initialize(params)),
             SpawnedClient::CodexAppServer(c) => Box::pin(c.initialize(params)),
+            SpawnedClient::PiRpc(c) => Box::pin(c.initialize(params)),
         }
     }
 
@@ -364,6 +382,7 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => Box::pin(c.session_new(params)),
             SpawnedClient::CodexAppServer(c) => Box::pin(c.session_new(params)),
+            SpawnedClient::PiRpc(c) => Box::pin(c.session_new(params)),
         }
     }
 
@@ -374,6 +393,7 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => Box::pin(c.session_load(params)),
             SpawnedClient::CodexAppServer(c) => Box::pin(c.session_load(params)),
+            SpawnedClient::PiRpc(c) => Box::pin(c.session_load(params)),
         }
     }
 
@@ -384,6 +404,7 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => Box::pin(c.session_prompt(params)),
             SpawnedClient::CodexAppServer(c) => Box::pin(c.session_prompt(params)),
+            SpawnedClient::PiRpc(c) => Box::pin(c.session_prompt(params)),
         }
     }
 
@@ -391,6 +412,7 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => Box::pin(c.session_cancel(params)),
             SpawnedClient::CodexAppServer(c) => Box::pin(c.session_cancel(params)),
+            SpawnedClient::PiRpc(c) => Box::pin(c.session_cancel(params)),
         }
     }
 
@@ -398,6 +420,7 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => c.supports_native_steer(),
             SpawnedClient::CodexAppServer(c) => c.supports_native_steer(),
+            SpawnedClient::PiRpc(c) => c.supports_native_steer(),
         }
     }
 
@@ -408,6 +431,7 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => Box::pin(c.session_steer(params)),
             SpawnedClient::CodexAppServer(c) => Box::pin(c.session_steer(params)),
+            SpawnedClient::PiRpc(c) => Box::pin(c.session_steer(params)),
         }
     }
 
@@ -415,6 +439,7 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => Box::pin(c.session_set_model(params)),
             SpawnedClient::CodexAppServer(c) => Box::pin(c.session_set_model(params)),
+            SpawnedClient::PiRpc(c) => Box::pin(c.session_set_model(params)),
         }
     }
 
@@ -422,6 +447,7 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => Box::pin(c.session_set_mode(params)),
             SpawnedClient::CodexAppServer(c) => Box::pin(c.session_set_mode(params)),
+            SpawnedClient::PiRpc(c) => Box::pin(c.session_set_mode(params)),
         }
     }
 
@@ -429,6 +455,7 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => Box::pin(c.set_reasoning_effort(effort)),
             SpawnedClient::CodexAppServer(c) => Box::pin(c.set_reasoning_effort(effort)),
+            SpawnedClient::PiRpc(c) => Box::pin(c.set_reasoning_effort(effort)),
         }
     }
 
@@ -442,6 +469,7 @@ impl StructuredSession for SpawnedAcpSession {
             SpawnedClient::CodexAppServer(c) => {
                 Box::pin(c.respond_permission(request_id, response))
             }
+            SpawnedClient::PiRpc(c) => Box::pin(c.respond_permission(request_id, response)),
         }
     }
 
@@ -449,6 +477,7 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => Box::pin(c.next_event()),
             SpawnedClient::CodexAppServer(c) => Box::pin(c.next_event()),
+            SpawnedClient::PiRpc(c) => Box::pin(c.next_event()),
         }
     }
 
@@ -456,6 +485,7 @@ impl StructuredSession for SpawnedAcpSession {
         match &self.client {
             SpawnedClient::Acp(c) => c.try_next_event(),
             SpawnedClient::CodexAppServer(c) => c.try_next_event(),
+            SpawnedClient::PiRpc(c) => c.try_next_event(),
         }
     }
 
@@ -479,6 +509,15 @@ impl StructuredSession for SpawnedAcpSession {
                     .await
                 }
                 SpawnedClient::CodexAppServer(c) => {
+                    StructuredSession::fetch_child_transcript(
+                        c,
+                        &child_session_id,
+                        cursor.as_deref(),
+                        limit,
+                    )
+                    .await
+                }
+                SpawnedClient::PiRpc(c) => {
                     StructuredSession::fetch_child_transcript(
                         c,
                         &child_session_id,
@@ -513,6 +552,10 @@ impl StructuredSession for SpawnedAcpSession {
                         .await
                 }
                 SpawnedClient::CodexAppServer(c) => {
+                    StructuredSession::control_child_with_meta(c, &child_session_id, action, meta)
+                        .await
+                }
+                SpawnedClient::PiRpc(c) => {
                     StructuredSession::control_child_with_meta(c, &child_session_id, action, meta)
                         .await
                 }
@@ -607,6 +650,8 @@ impl AcpProcessTransport {
 
         let client = if config.uses_codex_app_server() {
             SpawnedClient::CodexAppServer(CodexAppServerSession::new(stdout, stdin))
+        } else if config.uses_pi_rpc() {
+            SpawnedClient::PiRpc(PiRpcSession::new(stdout, stdin))
         } else {
             SpawnedClient::Acp(AcpStdioClient::new_for_backend(
                 stdout,

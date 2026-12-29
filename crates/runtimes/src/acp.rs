@@ -61,7 +61,7 @@ pub fn acp_binary_for_backend(backend: AcpBackendKind) -> &'static str {
     match backend {
         AcpBackendKind::Agy => "agy",
         AcpBackendKind::Codex => "codex",
-        AcpBackendKind::Pi => "pi-acp",
+        AcpBackendKind::Pi => "pi",
     }
 }
 
@@ -70,8 +70,28 @@ pub fn acp_args_for_backend(backend: AcpBackendKind) -> Vec<String> {
     match backend {
         AcpBackendKind::Agy => vec!["acp".into(), "--stdio".into()],
         AcpBackendKind::Codex => vec!["app-server".into()],
-        AcpBackendKind::Pi => Vec::new(),
+        AcpBackendKind::Pi => vec!["--mode".into(), "rpc".into()],
     }
+}
+
+/// Resolves the local executable for an ACP backend via the injected `CommandRunner`.
+///
+/// Prefers each backend's primary binary (`agy`, `codex`, `pi`). For [`AcpBackendKind::Pi`],
+/// falls back to the legacy `pi-acp` adapter when native `pi` is not installed.
+#[cfg(feature = "local-exec")]
+pub fn find_acp_executable_with_runner(
+    backend: AcpBackendKind,
+    env: &std::collections::BTreeMap<String, String>,
+    runner: &dyn canban_exec::CommandRunner,
+) -> Option<std::path::PathBuf> {
+    let primary = acp_binary_for_backend(backend);
+    if let Some(found) = crate::find_local_executable_with_runner(primary, env, runner) {
+        return Some(found);
+    }
+    if backend == AcpBackendKind::Pi {
+        return crate::find_local_executable_with_runner("pi-acp", env, runner);
+    }
+    None
 }
 
 /// Map a built-in catalog ID or binary name to its ACP backend kind, if supported.
