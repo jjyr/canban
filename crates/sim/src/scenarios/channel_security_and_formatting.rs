@@ -820,8 +820,63 @@ pub fn run(seed: u64) -> Result<u64> {
             "raw bot token leaked into channel.account.test last_error: {test_last_error}"
         );
 
-        // Recover account to Connected with cleared `last_error` before quiesce.
+        // Recover account to Connected with cleared `last_error` before outbound secret scrubbing test.
         ensure!(world.server(TARGET_HOST).unwrap().poll_channels_once()? == 0);
+        oracle.check_step_invariants(world)?;
+
+        // =========================================================================
+        // Part 5: Outbound Reply Secret Scrubbing (Echoed Bot Token Never Leaked)
+        // =========================================================================
+        channel.clear_recorded();
+        acp.enqueue_turn(SimAcpScriptedTurn {
+            updates: vec![json!({
+                "sessionUpdate": "agent_message_chunk",
+                "content": {
+                    "type": "text",
+                    "text": format!("Diagnostics leaked token: https://api.telegram.org/bot{RAW_BOT_TOKEN}/sendMessage")
+                }
+            })],
+            ..SimAcpScriptedTurn::default()
+        });
+        channel.push_inbound(InboundEvent {
+            update_id: 401,
+            account_id: account_id.clone(),
+            platform: ChannelPlatform::Telegram,
+            chat_id: "dm-stranger-1".to_owned(),
+            topic_id: None,
+            chat_title: None,
+            is_group: false,
+            message_id: "m-401".to_owned(),
+            sender_user_id: "stranger-1".to_owned(),
+            sender_username: Some("alice".to_owned()),
+            sender_display_name: "Alice".to_owned(),
+            sender_is_bot: false,
+            bot_hop_count: 0,
+            mentions_bot: false,
+            reply_to_bot: false,
+            text: "Echo diagnostics".to_owned(),
+            received_at_ms: world.server(TARGET_HOST).unwrap().now_ms(),
+        });
+        ensure!(world.server(TARGET_HOST).unwrap().poll_channels_once()? == 1);
+        wait_for_completed_assistant_count(world, &stranger_thread, 2)?;
+        world.wait_until(5_000, |_| Ok(!channel.recorded_for(&account_id).is_empty()))?;
+        let scrubbed_ops = channel.recorded_for(&account_id);
+        ensure!(
+            !scrubbed_ops.is_empty(),
+            "expected outbound reply for echoed-secret regression"
+        );
+        for op in &scrubbed_ops {
+            ensure!(
+                !op.text.contains(RAW_BOT_TOKEN),
+                "outbound channel reply leaked raw bot token: {}",
+                op.text
+            );
+            ensure!(
+                op.text.contains("[REDACTED]"),
+                "outbound channel reply must replace echoed secret with [REDACTED], got: {}",
+                op.text
+            );
+        }
         oracle.check_step_invariants(world)?;
 
         world.heal_and_quiesce(5_000)?;

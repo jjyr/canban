@@ -2742,6 +2742,12 @@ impl MultiHostClient {
                 | "snippet.delete"
                 | "workflow.trigger"
                 | "workflow.queue.cancel"
+                | "autopilot.start"
+                | "autopilot.pause"
+                | "autopilot.drain"
+                | "autopilot.resume"
+                | "autopilot.stop"
+                | "autopilot.update"
         ) {
             self.record_chat_mutation_in_read_cache(host_id, method, res);
             if method == "chat.thread.create"
@@ -2806,6 +2812,24 @@ impl MultiHostClient {
                     if qualified {
                         res["run"]["id"] = json!(tracked_rid);
                     }
+                }
+            }
+            if matches!(
+                method,
+                "autopilot.start"
+                    | "autopilot.pause"
+                    | "autopilot.drain"
+                    | "autopilot.resume"
+                    | "autopilot.stop"
+                    | "autopilot.update"
+            ) && let Some(tid) = res["autopilot"]["thread_id"]
+                .as_str()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+            {
+                let (tracked_tid, qualified) = self.entity_ownership.claim_entity_id(host_id, &tid);
+                if qualified {
+                    res["autopilot"]["thread_id"] = json!(tracked_tid);
                 }
             }
             self.qualify_remote_response(host_id, res);

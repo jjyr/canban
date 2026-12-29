@@ -2020,6 +2020,7 @@ impl AppServer {
         }
 
         let transport = self.get_or_build_channel_transport(&account, creds)?;
+        let scrubbed_text = scrub_channel_secrets(&raw_text, creds);
 
         let outbound_parts: Vec<(String, Option<String>)> = match account.platform {
             ChannelPlatform::Telegram => {
@@ -2028,7 +2029,7 @@ impl AppServer {
                 // chunk exceeds Telegram's 4,096 UTF-16 budget due to heavy escaping, fall back cleanly
                 // to plain-text UTF-16 chunking for that piece.
                 const MARKDOWN_CHUNK_BUDGET_UTF16: usize = 3_500;
-                let md_chunks = chunk_utf16(&raw_text, MARKDOWN_CHUNK_BUDGET_UTF16);
+                let md_chunks = chunk_utf16(&scrubbed_text, MARKDOWN_CHUNK_BUDGET_UTF16);
                 let mut parts = Vec::with_capacity(md_chunks.len());
                 for md_chunk in md_chunks {
                     let html = markdown_to_telegram_html(&md_chunk);
@@ -2047,7 +2048,7 @@ impl AppServer {
             ChannelPlatform::Discord | ChannelPlatform::Slack | ChannelPlatform::Feishu => {
                 // Discord, Slack, and Feishu transports accept clean markdown/text directly
                 // and perform their own platform-specific chunking internally.
-                vec![(raw_text, None)]
+                vec![(scrubbed_text, None)]
             }
         };
         for (idx, (text, parse_mode)) in outbound_parts.into_iter().enumerate() {

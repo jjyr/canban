@@ -19,7 +19,7 @@
 //! 6. Multi-host `autopilot.*` routing by `project_id`, `merged_snapshot()` remapping, and real
 //!    in-process MCP `canban_autopilot_{status,control,checkpoint}` + `UntrustedExternal` hard wall.
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use canban_bots::{MAIN_BOT_ID, PermissionPolicy, SourceTrust};
 use canban_mcp::{
     JsonRpcId, JsonRpcRequest, McpActorKind, McpCapabilityDomain, McpTokenClaims,
@@ -36,7 +36,8 @@ use crate::{
     exec::SimGitRepo,
     oracle::InvariantOracle,
     scenarios::finalize_digest,
-    world::{SimWorldConfig, run_with_world},
+    webui_sim::WebUiSimSession,
+    world::{PRIMARY_CLIENT, SimWorldConfig, run_with_world},
 };
 
 pub const BOT_AUTOPILOT_LIFECYCLE_REQUIRED_COVERAGE: &[&str] = &[
@@ -195,17 +196,17 @@ pub fn run(seed: u64) -> Result<u64> {
         ensure!(effective_autopilot_card_cap(5, Some(2), Some(0)).is_none());
         ensure!(effective_autopilot_card_cap(0, None, None).is_none());
 
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "scheduler.configure",
-            json!({ "autopilot_card_cap": 4 }),
+            json!({ "host_id": "local", "autopilot_card_cap": 4 }),
+            None,
         )?;
         ensure!(local_srv.config().scheduler.autopilot_card_cap == 4);
 
-        let p_local = world.server_call(
-            "local",
+        let p_local = world.client_call(
             "project.create",
-            json!({ "name": "Autopilot Local", "directory": local_dir.display().to_string() }),
+            json!({ "host_id": "local", "name": "Autopilot Local", "directory": local_dir.display().to_string() }),
+            None,
         )?;
         let pid_local = p_local["id"]
             .as_str()
@@ -213,16 +214,16 @@ pub fn run(seed: u64) -> Result<u64> {
             .to_owned();
 
         // Project override to 2, then back to null (inherit global 4).
-        let upd = world.server_call(
-            "local",
+        let upd = world.client_call(
             "project.update",
             json!({ "project_id": pid_local, "autopilot_card_cap": 2 }),
+            Some(&pid_local),
         )?;
         ensure!(upd["autopilot_card_cap"] == json!(2));
-        let upd_inherit = world.server_call(
-            "local",
+        let upd_inherit = world.client_call(
             "project.update",
             json!({ "project_id": pid_local, "autopilot_card_cap": null }),
+            Some(&pid_local),
         )?;
         ensure!(
             upd_inherit.get("autopilot_card_cap").is_none()
@@ -230,10 +231,10 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // 2. Breaker 1: Empty queue 0-token stop.
-        let start_empty = world.server_call(
-            "local",
+        let start_empty = world.client_call(
             "autopilot.start",
             json!({ "project_id": pid_local, "goal": "Ship empty queue" }),
+            Some(&pid_local),
         )?;
         let ap_empty: ProjectAutopilot = serde_json::from_value(start_empty["autopilot"].clone())?;
         ensure!(ap_empty.status == AutopilotStatus::Running);
@@ -254,10 +255,10 @@ pub fn run(seed: u64) -> Result<u64> {
         // Advance slightly -> empty queue breaker pauses with 0 wakeups (0 tokens spent).
         world.advance(Duration::from_millis(200))?;
         let st_empty: ProjectAutopilot = serde_json::from_value(
-            world.server_call(
-                "local",
+            world.client_call(
                 "autopilot.status",
                 json!({ "project_id": pid_local }),
+                Some(&pid_local),
             )?["autopilot"]
                 .clone(),
         )?;
@@ -272,32 +273,32 @@ pub fn run(seed: u64) -> Result<u64> {
         //    settle initial wakeup, then resolve 3 cards within 900ms -> single debounced wakeup.
         let mut card_ids = Vec::new();
         for i in 1..=4 {
-            let c = world.server_call(
-                "local",
+            let c = world.client_call(
                 "card.create",
                 json!({
                     "project_id": pid_local,
                     "title": format!("Task {i}"),
                     "body": "Body"
                 }),
+                Some(&pid_local),
             )?;
             card_ids.push(c["id"].as_str().context("card id")?.to_owned());
         }
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "autopilot.start",
             json!({
                 "project_id": pid_local,
                 "goal": "Batch ship",
                 "card_cap": 10
             }),
+            Some(&pid_local),
         )?;
         world.advance(Duration::from_millis(500))?;
         let after_initial: ProjectAutopilot = serde_json::from_value(
-            world.server_call(
-                "local",
+            world.client_call(
                 "autopilot.status",
                 json!({ "project_id": pid_local }),
+                Some(&pid_local),
             )?["autopilot"]
                 .clone(),
         )?;
@@ -309,17 +310,17 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Emit `card.updated` -> must be strictly ignored (no pending_wakeup_at, no revision bump).
         let rev_before_noise = after_initial.revision;
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "card.update",
             json!({ "card_id": card_ids[3], "title": "Task 4 renamed" }),
+            Some(&pid_local),
         )?;
         world.advance(Duration::from_millis(200))?;
         let after_noise: ProjectAutopilot = serde_json::from_value(
-            world.server_call(
-                "local",
+            world.client_call(
                 "autopilot.status",
                 json!({ "project_id": pid_local }),
+                Some(&pid_local),
             )?["autopilot"]
                 .clone(),
         )?;
@@ -336,14 +337,15 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Resolve 3 cards 300ms apart -> coalesced into 1 debounced wakeup after 3s trailing edge.
         for cid in &card_ids[0..3] {
-            let _ = world.server_call("local", "card.resolve", json!({ "card_id": cid }))?;
+            let _ =
+                world.client_call("card.resolve", json!({ "card_id": cid }), Some(&pid_local))?;
             world.advance(Duration::from_millis(300))?;
         }
         let mid_debounce: ProjectAutopilot = serde_json::from_value(
-            world.server_call(
-                "local",
+            world.client_call(
                 "autopilot.status",
                 json!({ "project_id": pid_local }),
+                Some(&pid_local),
             )?["autopilot"]
                 .clone(),
         )?;
@@ -364,10 +366,10 @@ pub fn run(seed: u64) -> Result<u64> {
         // Advance past 3s debounce window -> fires exactly 1 coalesced wakeup.
         world.advance(Duration::from_secs(4))?;
         let after_coalesced: ProjectAutopilot = serde_json::from_value(
-            world.server_call(
-                "local",
+            world.client_call(
                 "autopilot.status",
                 json!({ "project_id": pid_local }),
+                Some(&pid_local),
             )?["autopilot"]
                 .clone(),
         )?;
@@ -422,22 +424,22 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // 4b) Card cap reached: update card_cap to 3 (already shipped 3) + resume -> CardCapReached.
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "autopilot.update",
             json!({ "project_id": pid_local, "card_cap": 3 }),
+            Some(&pid_local),
         )?;
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "autopilot.resume",
             json!({ "project_id": pid_local }),
+            Some(&pid_local),
         )?;
         world.advance(Duration::from_millis(300))?;
         let st_cap: ProjectAutopilot = serde_json::from_value(
-            world.server_call(
-                "local",
+            world.client_call(
                 "autopilot.status",
                 json!({ "project_id": pid_local }),
+                Some(&pid_local),
             )?["autopilot"]
                 .clone(),
         )?;
@@ -448,20 +450,20 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // 4c) WaitingForHuman breaker: ask user on card 4 thread via MCP so an open PendingAction exists.
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "autopilot.update",
             json!({ "project_id": pid_local, "card_cap": 0 }),
+            Some(&pid_local),
         )?;
         let card4_tid = format!("thread:card:{}", card_ids[3]);
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "chat.send",
             json!({
                 "thread_id": card4_tid,
                 "text": "Seed card thread",
                 "trigger_turn": false
             }),
+            Some(&pid_local),
         )?;
         let ask_resp = local_srv
             .mcp_call_in_process(
@@ -480,17 +482,17 @@ pub fn run(seed: u64) -> Result<u64> {
             )
             .context("mcp ask_user response")?;
         let _ = parse_mcp_json_result(&ask_resp)?;
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "autopilot.resume",
             json!({ "project_id": pid_local }),
+            Some(&pid_local),
         )?;
         world.advance(Duration::from_millis(300))?;
         let st_wait: ProjectAutopilot = serde_json::from_value(
-            world.server_call(
-                "local",
+            world.client_call(
                 "autopilot.status",
                 json!({ "project_id": pid_local }),
+                Some(&pid_local),
             )?["autopilot"]
                 .clone(),
         )?;
@@ -504,20 +506,20 @@ pub fn run(seed: u64) -> Result<u64> {
         // 5. Restart preservation, human chat in Paused never auto-resumes, drain -> Off,
         //    and Specialist bot disable auto-pauses with BotUnavailable.
         let ap_tid = autopilot_thread_id(&pid_local);
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "chat.send",
             json!({
                 "thread_id": ap_tid,
                 "text": "Just checking in while paused",
                 "trigger_turn": false
             }),
+            Some(&pid_local),
         )?;
         let st_after_chat: ProjectAutopilot = serde_json::from_value(
-            world.server_call(
-                "local",
+            world.client_call(
                 "autopilot.status",
                 json!({ "project_id": pid_local }),
+                Some(&pid_local),
             )?["autopilot"]
                 .clone(),
         )?;
@@ -528,12 +530,12 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // Reboot local host while Paused -> stays Paused.
         world.reboot_host("local", Default::default())?;
-        world.advance(Duration::from_millis(500))?;
+        world.heal_and_quiesce(5_000)?;
         let st_after_restart: ProjectAutopilot = serde_json::from_value(
-            world.server_call(
-                "local",
+            world.client_call(
                 "autopilot.status",
                 json!({ "project_id": pid_local }),
+                Some(&pid_local),
             )?["autopilot"]
                 .clone(),
         )?;
@@ -543,10 +545,10 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Drain with 0 active tasks settles to Off.
-        let drain_res = world.server_call(
-            "local",
+        let drain_res = world.client_call(
             "autopilot.drain",
             json!({ "project_id": pid_local }),
+            Some(&pid_local),
         )?;
         let st_drain: ProjectAutopilot = serde_json::from_value(drain_res["autopilot"].clone())?;
         ensure!(
@@ -554,11 +556,23 @@ pub fn run(seed: u64) -> Result<u64> {
             "Drain with 0 active tasks must settle immediately to Off"
         );
 
+        // Create a fresh actionable card so autopilot stays Running (not WaitingForHuman)
+        // across framed transport latency while disabling the bound Specialist bot.
+        let _ = world.client_call(
+            "card.create",
+            json!({
+                "project_id": pid_local,
+                "title": "Task 5 (Specialist Bot Disable)",
+                "body": "Body"
+            }),
+            Some(&pid_local),
+        )?;
+
         // Bind to a Specialist bot, start, then disable the Specialist bot -> BotUnavailable.
-        let spec_bot = world.server_call(
-            "local",
+        let spec_bot = world.client_call(
             "bot.create",
-            json!({ "name": "Ops Specialist", "slug": "ops-spec", "scope": "specialist" }),
+            json!({ "host_id": "local", "name": "Ops Specialist", "slug": "ops-spec", "scope": "specialist" }),
+            Some(&pid_local),
         )?;
         let spec_bot_id = spec_bot
             .get("bot")
@@ -567,21 +581,21 @@ pub fn run(seed: u64) -> Result<u64> {
             .and_then(Value::as_str)
             .context("specialist bot id")?
             .to_owned();
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "autopilot.start",
             json!({ "project_id": pid_local, "bot_id": spec_bot_id }),
+            Some(&pid_local),
         )?;
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "bot.update",
-            json!({ "bot_id": spec_bot_id, "enabled": false }),
+            json!({ "host_id": "local", "bot_id": spec_bot_id, "enabled": false }),
+            Some(&pid_local),
         )?;
         let st_bot_off: ProjectAutopilot = serde_json::from_value(
-            world.server_call(
-                "local",
+            world.client_call(
                 "autopilot.status",
                 json!({ "project_id": pid_local }),
+                Some(&pid_local),
             )?["autopilot"]
                 .clone(),
         )?;
@@ -592,29 +606,152 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("bot_autopilot.restart_and_steer_verified");
 
-        // 6. Multi-host routing & MCP control + UntrustedExternal hard wall.
-        let p_remote = world.server_call(
-            "remote-a",
+        // 6. Multi-host 1-RTT WAN fast-path, thread_id ownership routing, WebUI hydration & MCP control.
+        let mut web = WebUiSimSession::new(world, "local-server", seed ^ 0xA070, 150, 150)?;
+        web.pump_until(world, 5_000, true, |sess, _| {
+            Ok(!sess.has_in_flight_or_pending())
+        })?;
+
+        let p_remote = world.client_call(
             "project.create",
-            json!({ "name": "Autopilot Remote", "directory": remote_dir.display().to_string() }),
+            json!({ "host_id": "remote-a", "name": "Autopilot Remote", "directory": remote_dir.display().to_string() }),
+            None,
         )?;
         let pid_remote = p_remote["id"]
             .as_str()
             .context("remote project id")?
             .to_owned();
-        let _ = world.server_call(
-            "remote-a",
+        let _ = world.client_call(
             "card.create",
             json!({ "project_id": pid_remote, "title": "Remote Task 1", "body": "Body" }),
+            Some(&pid_remote),
         )?;
 
-        let _ = world.client_merged_snapshot_exec()?;
-        world.client_call(
+        world.heal_and_quiesce(15_000)?;
+
+        // Inject 3,000ms virtual WAN RTT on PRIMARY_CLIENT <-> remote-a and verify ALL 6
+        // `autopilot.*` RPCs complete in 1 RTT (< 2 RTTs) plus immediate `autopilot.thread_id`
+        // ownership routing with mismatched `active_project_id = Some(&pid_local)`.
+        let one_way_ms = 1_500u64;
+        let rtt_ms = one_way_ms * 2;
+        let min_single_rtt_ms = rtt_ms.saturating_sub(50);
+        let max_single_rtt_ms = rtt_ms + one_way_ms;
+        world.set_link_latency(
+            PRIMARY_CLIENT,
+            "remote-a",
+            Duration::from_millis(one_way_ms),
+        );
+
+        let t0 = world.now_ms();
+        let remote_start = world.client_call(
             "autopilot.start",
             json!({ "project_id": pid_remote, "goal": "Ship remote" }),
-            None,
+            Some(&pid_local),
         )?;
-        world.advance(Duration::from_millis(600))?;
+        let start_elapsed = world.now_ms().saturating_sub(t0);
+        ensure!(
+            start_elapsed >= min_single_rtt_ms && start_elapsed < max_single_rtt_ms,
+            "autopilot.start on remote-a took {start_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms for rtt={rtt_ms}ms)"
+        );
+        let remote_ap_tid = remote_start["autopilot"]["thread_id"]
+            .as_str()
+            .context("remote autopilot.start missing autopilot.thread_id")?
+            .to_owned();
+
+        // Immediate follow-up `chat.messages.list` for `remote_ap_tid` with mismatched
+        // `active_project_id = Some(&pid_local)` and NO `host_id` must route to `remote-a`
+        // via `entity_ownership.claim_entity_id(...)` in 1 RTT.
+        let t_tid = world.now_ms();
+        let remote_tid_msgs = world.client_call(
+            "chat.messages.list",
+            json!({ "thread_id": remote_ap_tid, "limit": 20 }),
+            Some(&pid_local),
+        )?;
+        let tid_elapsed = world.now_ms().saturating_sub(t_tid);
+        ensure!(
+            remote_tid_msgs["messages"].is_array(),
+            "immediate chat.messages.list for remote autopilot.thread_id missing messages: {remote_tid_msgs}"
+        );
+        ensure!(
+            tid_elapsed >= min_single_rtt_ms && tid_elapsed < max_single_rtt_ms,
+            "immediate chat.messages.list for remote autopilot.thread_id took {tid_elapsed}ms (expected 1 RTT on remote-a in {min_single_rtt_ms}..{max_single_rtt_ms}ms; misrouted to local if < {min_single_rtt_ms}ms)"
+        );
+
+        let t_upd = world.now_ms();
+        let _ = world.client_call(
+            "autopilot.update",
+            json!({ "project_id": pid_remote, "goal": "Ship remote v2" }),
+            Some(&pid_local),
+        )?;
+        let upd_elapsed = world.now_ms().saturating_sub(t_upd);
+        ensure!(
+            upd_elapsed >= min_single_rtt_ms && upd_elapsed < max_single_rtt_ms,
+            "autopilot.update on remote-a took {upd_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms)"
+        );
+
+        let t_pause = world.now_ms();
+        let _ = world.client_call(
+            "autopilot.pause",
+            json!({ "project_id": pid_remote, "summary": "WAN fastpath pause" }),
+            Some(&pid_local),
+        )?;
+        let pause_elapsed = world.now_ms().saturating_sub(t_pause);
+        ensure!(
+            pause_elapsed >= min_single_rtt_ms && pause_elapsed < max_single_rtt_ms,
+            "autopilot.pause on remote-a took {pause_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms)"
+        );
+
+        let t_resume = world.now_ms();
+        let _ = world.client_call(
+            "autopilot.resume",
+            json!({ "project_id": pid_remote }),
+            Some(&pid_local),
+        )?;
+        let resume_elapsed = world.now_ms().saturating_sub(t_resume);
+        ensure!(
+            resume_elapsed >= min_single_rtt_ms && resume_elapsed < max_single_rtt_ms,
+            "autopilot.resume on remote-a took {resume_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms)"
+        );
+
+        let t_drain = world.now_ms();
+        let _ = world.client_call(
+            "autopilot.drain",
+            json!({ "project_id": pid_remote }),
+            Some(&pid_local),
+        )?;
+        let drain_elapsed = world.now_ms().saturating_sub(t_drain);
+        ensure!(
+            drain_elapsed >= min_single_rtt_ms && drain_elapsed < max_single_rtt_ms,
+            "autopilot.drain on remote-a took {drain_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms)"
+        );
+
+        let t_stop = world.now_ms();
+        let _ = world.client_call(
+            "autopilot.stop",
+            json!({ "project_id": pid_remote }),
+            Some(&pid_local),
+        )?;
+        let stop_elapsed = world.now_ms().saturating_sub(t_stop);
+        ensure!(
+            stop_elapsed >= min_single_rtt_ms && stop_elapsed < max_single_rtt_ms,
+            "autopilot.stop on remote-a took {stop_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms)"
+        );
+
+        // Restart remote autopilot so merged_snapshot verifies Running state.
+        let t_restart = world.now_ms();
+        let _ = world.client_call(
+            "autopilot.start",
+            json!({ "project_id": pid_remote, "goal": "Ship remote" }),
+            Some(&pid_local),
+        )?;
+        let restart_elapsed = world.now_ms().saturating_sub(t_restart);
+        ensure!(
+            restart_elapsed >= min_single_rtt_ms && restart_elapsed < max_single_rtt_ms,
+            "autopilot.start (restart) on remote-a took {restart_elapsed}ms (expected 1 RTT in {min_single_rtt_ms}..{max_single_rtt_ms}ms)"
+        );
+
+        world.set_link_latency(PRIMARY_CLIENT, "remote-a", Duration::from_millis(2));
+        world.heal_and_quiesce(15_000)?;
         let merged = world.client_merged_snapshot_exec()?;
         ensure!(
             merged
@@ -715,27 +852,27 @@ pub fn run(seed: u64) -> Result<u64> {
         local_only_repo.remotes.clear();
         local_exec.register_git_repo(&factory_dir, local_only_repo);
 
-        let p_factory = world.server_call(
-            "local",
+        let p_factory = world.client_call(
             "project.create",
             json!({
+                "host_id": "local",
                 "name": "Autopilot Factory Local-Only",
                 "directory": factory_dir,
                 "target_branch": "main",
             }),
+            None,
         )?;
         let pid_factory = p_factory["id"]
             .as_str()
             .context("factory project id")?
             .to_owned();
 
-        let factory_sources = world.server_call(
-            "local",
+        let factory_sources = world.client_call(
             "workflow.sources",
             json!({ "project_id": pid_factory }),
+            Some(&pid_factory),
         )?;
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "workflow.apply",
             json!({
                 "project_id": pid_factory,
@@ -745,6 +882,7 @@ pub fn run(seed: u64) -> Result<u64> {
                     "source": FACTORY_LOCAL_SYNC_BASE_YAML,
                 }],
             }),
+            Some(&pid_factory),
         )?;
 
         let factory_token = local_srv.mcp_registry().issue_token(
@@ -763,14 +901,14 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // (a) + (b): Dispatch Backlog -> Develop strictly via MCP `canban_update_task(stage="develop")`
         // on a local-only repo with `sync_base: true`.
-        let card_a = world.server_call(
-            "local",
+        let card_a = world.client_call(
             "card.create",
             json!({
                 "project_id": pid_factory,
                 "title": "Build 2048",
                 "body": "Initial spec"
             }),
+            Some(&pid_factory),
         )?;
         let card_a_id = card_a["id"].as_str().context("card_a id")?.to_owned();
         let upd_move_resp = local_srv
@@ -794,14 +932,14 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         // Stage-only `canban_update_task` (no title/body) must also move cleanly.
-        let card_b = world.server_call(
-            "local",
+        let card_b = world.client_call(
             "card.create",
             json!({
                 "project_id": pid_factory,
                 "title": "Stage-only move",
                 "body": "Body"
             }),
+            Some(&pid_factory),
         )?;
         let card_b_id = card_b["id"].as_str().context("card_b id")?.to_owned();
         let stage_only_resp = local_srv
@@ -854,8 +992,11 @@ pub fn run(seed: u64) -> Result<u64> {
             run_a.state,
             run_a.error
         );
-        let card_a_timeline =
-            world.server_call("local", "timeline.list", json!({ "card_id": card_a_id }))?;
+        let card_a_timeline = world.client_call(
+            "timeline.list",
+            json!({ "card_id": card_a_id }),
+            Some(&pid_factory),
+        )?;
         let has_stage_changed = card_a_timeline["events"]
             .as_array()
             .is_some_and(|evs| evs.iter().any(|e| e["kind"] == json!("card.stage_changed")));
@@ -868,14 +1009,14 @@ pub fn run(seed: u64) -> Result<u64> {
 
         // (c): `canban_trigger_workflow` auto-maps `task_id` -> `thread:card:<task_id>` with
         // explicit `entry` AND inferred single manual `entry`.
-        let card_c = world.server_call(
-            "local",
+        let card_c = world.client_call(
             "card.create",
             json!({
                 "project_id": pid_factory,
                 "title": "Manual Trigger Explicit",
                 "body": "Body"
             }),
+            Some(&pid_factory),
         )?;
         let card_c_id = card_c["id"].as_str().context("card_c id")?.to_owned();
         let trig_explicit_resp = local_srv
@@ -899,14 +1040,14 @@ pub fn run(seed: u64) -> Result<u64> {
             "canban_trigger_workflow(task_id, entry) must start run on card thread, got: {trig_explicit}"
         );
 
-        let card_d = world.server_call(
-            "local",
+        let card_d = world.client_call(
             "card.create",
             json!({
                 "project_id": pid_factory,
                 "title": "Manual Trigger Inferred",
                 "body": "Body"
             }),
+            Some(&pid_factory),
         )?;
         let card_d_id = card_d["id"].as_str().context("card_d id")?.to_owned();
         let trig_inferred_resp = local_srv
@@ -938,23 +1079,23 @@ pub fn run(seed: u64) -> Result<u64> {
         fail_repo.remotes.clear();
         local_exec.register_git_repo(&fail_dir, fail_repo);
 
-        let p_fail = world.server_call(
-            "local",
+        let p_fail = world.client_call(
             "project.create",
             json!({
+                "host_id": "local",
                 "name": "Autopilot Early Failure",
                 "directory": fail_dir,
                 "target_branch": "main",
             }),
+            None,
         )?;
         let pid_fail = p_fail["id"].as_str().context("fail project id")?.to_owned();
-        let fail_sources = world.server_call(
-            "local",
+        let fail_sources = world.client_call(
             "workflow.sources",
             json!({ "project_id": pid_fail }),
+            Some(&pid_fail),
         )?;
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "workflow.apply",
             json!({
                 "project_id": pid_fail,
@@ -964,30 +1105,31 @@ pub fn run(seed: u64) -> Result<u64> {
                     "source": FACTORY_BROKEN_WORKTREE_YAML,
                 }],
             }),
+            Some(&pid_fail),
         )?;
 
-        let card_f = world.server_call(
-            "local",
+        let card_f = world.client_call(
             "card.create",
             json!({
                 "project_id": pid_fail,
                 "title": "Failing Worktree Task",
                 "body": "Triggers early worktree prep failure"
             }),
+            Some(&pid_fail),
         )?;
         let card_f_id = card_f["id"].as_str().context("card_f id")?.to_owned();
 
-        let _ = world.server_call(
-            "local",
+        let _ = world.client_call(
             "autopilot.start",
             json!({ "project_id": pid_fail, "goal": "Verify early workflow.failed recovery" }),
+            Some(&pid_fail),
         )?;
         world.advance(Duration::from_millis(500))?;
         let ap_before_fail: ProjectAutopilot = serde_json::from_value(
-            world.server_call(
-                "local",
+            world.client_call(
                 "autopilot.status",
                 json!({ "project_id": pid_fail }),
+                Some(&pid_fail),
             )?["autopilot"]
                 .clone(),
         )?;
@@ -1023,6 +1165,7 @@ pub fn run(seed: u64) -> Result<u64> {
         )?;
 
         world.advance(Duration::from_millis(500))?;
+        // [B-ORACLE] Read authoritative server event journal for workflow.failed verification.
         let journal =
             world.server_call("local", "event.list", json!({ "after": 0, "limit": 500 }))?;
         let has_wf_failed = journal["events"].as_array().is_some_and(|evs| {
@@ -1036,10 +1179,10 @@ pub fn run(seed: u64) -> Result<u64> {
         );
 
         let ap_after_fail: ProjectAutopilot = serde_json::from_value(
-            world.server_call(
-                "local",
+            world.client_call(
                 "autopilot.status",
                 json!({ "project_id": pid_fail }),
+                Some(&pid_fail),
             )?["autopilot"]
                 .clone(),
         )?;
@@ -1061,10 +1204,10 @@ pub fn run(seed: u64) -> Result<u64> {
         // Advance past 3s debounce -> Autopilot wakes cleanly instead of wedging.
         world.advance(Duration::from_secs(4))?;
         let ap_after_wake: ProjectAutopilot = serde_json::from_value(
-            world.server_call(
-                "local",
+            world.client_call(
                 "autopilot.status",
                 json!({ "project_id": pid_fail }),
+                Some(&pid_fail),
             )?["autopilot"]
                 .clone(),
         )?;
@@ -1076,6 +1219,27 @@ pub fn run(seed: u64) -> Result<u64> {
         );
         world.hit("bot_autopilot.early_workflow_failure_journals_and_wakes_verified");
 
+        // Verify mounted WebUI hydrated `project_autopilots` over live WebSocket push.
+        let pid_fail_for_web = pid_fail.clone();
+        web.pump_until(world, 6_000, true, |sess, _| {
+            let snap = sess.merged_snapshot();
+            Ok(snap
+                .project_autopilots
+                .iter()
+                .any(|a| a.project_id == pid_fail_for_web && a.wakeup_count > wakeups_before_fail))
+        })?;
+
+        world.advance(Duration::from_millis(800))?;
+        let _ = world.sample_remote_transport_wire_stats();
+        let transport_stats = world.wire_transport_totals();
+        ensure!(
+            transport_stats.total_frames > 0,
+            "bot_autopilot_lifecycle must exercise real framed Turmoil wire transport (got 0 frames)"
+        );
+        world
+            .wire_dedup_audit()
+            .assert_all_clean()
+            .map_err(|msg| anyhow!("bot_autopilot_lifecycle WireDedupAudit violation: {msg}"))?;
         oracle.check_final_invariants(world)?;
         Ok(finalize_digest(world))
     })
