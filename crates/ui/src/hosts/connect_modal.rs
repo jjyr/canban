@@ -106,7 +106,7 @@ fn finish_host_registration(
                 platform: "linux-x86_64".into(),
             },
             active_agents: 0,
-            max_agents: 8,
+            max_agents: canban_types::default_max_agents(),
             project_count: 0,
             reconnect_count: 0,
             last_synced_at: Some(canban_types::now()),

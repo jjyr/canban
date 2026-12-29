@@ -359,7 +359,7 @@ pub fn default_idle_minutes() -> u64 {
     15
 }
 pub fn default_max_agents() -> usize {
-    8
+    64
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
