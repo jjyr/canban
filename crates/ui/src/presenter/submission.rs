@@ -11,12 +11,12 @@
 //! Every transition preserves the strict layering order:
 //! `authoritative base -> committed writes -> in-flight optimistic overlay`.
 use canban_types::{
-    AcpSessionState, Bot, BotSchedule, Card, CardRead, CardResolution, ChannelAccountSummary,
-    ChannelBinding, ChatMessage, ChatThreadSummary, ConfigurationSession, EnvEntryMeta, Event,
-    MAIN_BOT_ID, MAIN_THREAD_ID, ManagedWorktree, OrchestratorConfig, PairingRequest,
-    PairingStatus, PendingAction, PendingActionStatus, Project, PromptSnippet, PromptSnippetScope,
-    QueuedWorkflowTrigger, ResourceRef, ReviewDraft, ScheduleState, Snapshot, TerminalContext,
-    TerminalEntry, ThreadOwner, WorkflowRun,
+    AcpSessionState, AutopilotPauseReason, AutopilotStatus, Bot, BotSchedule, Card, CardRead,
+    CardResolution, ChannelAccountSummary, ChannelBinding, ChatMessage, ChatThreadSummary,
+    ConfigurationSession, EnvEntryMeta, Event, MAIN_BOT_ID, MAIN_THREAD_ID, ManagedWorktree,
+    OrchestratorConfig, PairingRequest, PairingStatus, PendingAction, PendingActionStatus, Project,
+    ProjectAutopilot, PromptSnippet, PromptSnippetScope, QueuedWorkflowTrigger, ResourceRef,
+    ReviewDraft, ScheduleState, Snapshot, TerminalContext, TerminalEntry, ThreadOwner, WorkflowRun,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -387,6 +387,14 @@ impl CommittedWrites {
         self.prompt_snippets.len() + self.deleted_prompt_snippets.len()
     }
 
+    pub fn pending_autopilot_count(&self) -> usize {
+        self.project_autopilots.len()
+    }
+
+    pub fn pending_queued_workflow_count(&self) -> usize {
+        self.queued_workflows.len() + self.cancelled_queued_workflows.len()
+    }
+
     pub fn pending_action_count(&self) -> usize {
         self.pending_actions.len()
     }
@@ -518,6 +526,17 @@ impl CommittedWrites {
         if replace {
             self.prompt_snippets
                 .insert(snippet.id.clone(), (snippet, host.to_owned()));
+        }
+    }
+
+    fn record_project_autopilot(&mut self, ap: ProjectAutopilot, host: &str) {
+        let replace = self
+            .project_autopilots
+            .get(&ap.project_id)
+            .is_none_or(|(prev, _)| prev.revision <= ap.revision);
+        if replace {
+            self.project_autopilots
+                .insert(ap.project_id.clone(), (ap, host.to_owned()));
         }
     }
 
@@ -914,11 +933,10 @@ impl CommittedWrites {
             }
             "autopilot.start" | "autopilot.pause" | "autopilot.drain" | "autopilot.resume"
             | "autopilot.stop" | "autopilot.update" => {
-                if let Ok(ap) = serde_json::from_value::<canban_types::ProjectAutopilot>(
-                    reply["autopilot"].clone(),
-                ) {
-                    self.project_autopilots
-                        .insert(ap.project_id.clone(), (ap, host.to_owned()));
+                if let Ok(ap) =
+                    serde_json::from_value::<ProjectAutopilot>(reply["autopilot"].clone())
+                {
+                    self.record_project_autopilot(ap, host);
                 }
             }
             "acp.runtimes.set_default" => {
@@ -1949,6 +1967,11 @@ pub enum InFlightMutationKind {
     },
     SnippetDelete,
     WorkflowQueueCancel,
+    AutopilotTransition {
+        project_id: String,
+        status: Option<AutopilotStatus>,
+        pause_acknowledged: Option<bool>,
+    },
     ChannelBindingDelete,
     ChannelAccountDelete,
     PairingResolve {
@@ -2474,6 +2497,36 @@ impl InFlightMutations {
                         .queued_workflows
                         .retain(|q| q.thread_id != entry.entity_id);
                 }
+                InFlightMutationKind::AutopilotTransition {
+                    project_id,
+                    status,
+                    pause_acknowledged,
+                } => {
+                    if let Some(ap) = snapshot
+                        .project_autopilots
+                        .iter_mut()
+                        .find(|a| a.project_id == *project_id)
+                    {
+                        if let Some(next_status) = status {
+                            ap.status = *next_status;
+                            match next_status {
+                                AutopilotStatus::Paused => {
+                                    ap.pause_reason = Some(AutopilotPauseReason::UserPaused);
+                                    ap.pause_acknowledged = false;
+                                }
+                                AutopilotStatus::Running | AutopilotStatus::Off => {
+                                    ap.pause_reason = None;
+                                    ap.pause_summary = None;
+                                    ap.pause_acknowledged = false;
+                                }
+                                AutopilotStatus::Draining => {}
+                            }
+                        }
+                        if let Some(ack) = pause_acknowledged {
+                            ap.pause_acknowledged = *ack;
+                        }
+                    }
+                }
                 InFlightMutationKind::ChannelBindingDelete => {
                     snapshot
                         .channel_bindings
@@ -2878,36 +2931,11 @@ pub const MUTATION_POLICIES: &[(&str, MutationPolicy)] = &[
             reason: "Server validates bot, computes effective cap, creates autopilot thread, and arms event cursor",
         },
     ),
-    (
-        "autopilot.pause",
-        MutationPolicy::ExplicitAsync {
-            reason: "Server validates revision CAS and transitions autopilot to paused",
-        },
-    ),
-    (
-        "autopilot.drain",
-        MutationPolicy::ExplicitAsync {
-            reason: "Server validates revision CAS and checks live active cards before settling",
-        },
-    ),
-    (
-        "autopilot.resume",
-        MutationPolicy::ExplicitAsync {
-            reason: "Server validates bot availability, revision CAS, and arms wakeup cursor",
-        },
-    ),
-    (
-        "autopilot.stop",
-        MutationPolicy::ExplicitAsync {
-            reason: "Server validates revision CAS and resets autopilot to off",
-        },
-    ),
-    (
-        "autopilot.update",
-        MutationPolicy::ExplicitAsync {
-            reason: "Server validates revision CAS, bounds, and effective cap",
-        },
-    ),
+    ("autopilot.pause", MutationPolicy::Optimistic),
+    ("autopilot.drain", MutationPolicy::Optimistic),
+    ("autopilot.resume", MutationPolicy::Optimistic),
+    ("autopilot.stop", MutationPolicy::Optimistic),
+    ("autopilot.update", MutationPolicy::Optimistic),
     // Channel & pairing mutations
     ("channel.account.delete", MutationPolicy::Optimistic),
     ("channel.binding.delete", MutationPolicy::Optimistic),

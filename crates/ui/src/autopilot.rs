@@ -3,7 +3,7 @@
 
 use crate::chats::parts::ChatDensity;
 use crate::chats::state::strip_host_prefix;
-use crate::presenter::{Ui, dispatch_complete};
+use crate::presenter::{InFlightMutationKind, Ui, dispatch_complete, dispatch_complete_concurrent};
 use canban_types::{
     AUTOPILOT_THREAD_PREFIX, AutopilotPauseReason, AutopilotStatus, Bot, BotScope, MAIN_BOT_ID,
     ProjectAutopilot, RichEmbed, Snapshot, ThreadOwner, autopilot_thread_id,
@@ -280,6 +280,16 @@ pub fn dispatch_autopilot_start(
     });
 }
 
+fn optimistic_autopilot_status(method: &str) -> Option<AutopilotStatus> {
+    match method {
+        "autopilot.pause" => Some(AutopilotStatus::Paused),
+        "autopilot.drain" => Some(AutopilotStatus::Draining),
+        "autopilot.resume" => Some(AutopilotStatus::Running),
+        "autopilot.stop" => Some(AutopilotStatus::Off),
+        _ => None,
+    }
+}
+
 pub fn dispatch_autopilot_action(
     ui: Ui,
     method: &'static str,
@@ -295,9 +305,29 @@ pub fn dispatch_autopilot_action(
     {
         obj.insert("expected_revision".into(), json!(rev));
     }
-    dispatch_complete(ui, method, payload, move |res| {
-        if let Err(err) = res {
-            ui.notify_error(format!("Autopilot update failed: {err}"));
+    let guard = optimistic_autopilot_status(method).map(|status| {
+        ui.begin_in_flight_guard(
+            autopilot_entity_id(&project_id),
+            InFlightMutationKind::AutopilotTransition {
+                project_id: project_id.clone(),
+                status: Some(status),
+                pause_acknowledged: None,
+            },
+        )
+    });
+    dispatch_complete_concurrent(ui, method, payload, move |res| match res {
+        Ok(_) => {
+            if let Some(g) = guard {
+                g.finish(true, None);
+            }
+        }
+        Err(err) => {
+            let notice = format!("Autopilot update failed: {err}");
+            if let Some(g) = guard {
+                g.finish(false, Some(notice));
+            } else {
+                ui.notify_error(notice);
+            }
         }
     });
 }
@@ -306,7 +336,15 @@ pub fn dispatch_autopilot_acknowledge_pause(ui: Ui, project_id: String, expected
     if is_autopilot_pending_untracked(ui, &project_id) {
         return;
     }
-    dispatch_complete(
+    let guard = ui.begin_in_flight_guard(
+        autopilot_entity_id(&project_id),
+        InFlightMutationKind::AutopilotTransition {
+            project_id: project_id.clone(),
+            status: None,
+            pause_acknowledged: Some(true),
+        },
+    );
+    dispatch_complete_concurrent(
         ui,
         "autopilot.update",
         json!({
@@ -314,10 +352,9 @@ pub fn dispatch_autopilot_acknowledge_pause(ui: Ui, project_id: String, expected
             "pause_acknowledged": true,
             "expected_revision": expected_revision,
         }),
-        move |res| {
-            if let Err(err) = res {
-                ui.notify_error(format!("Dismiss failed: {err}"));
-            }
+        move |res| match res {
+            Ok(_) => guard.finish(true, None),
+            Err(err) => guard.finish(false, Some(format!("Dismiss failed: {err}"))),
         },
     );
 }

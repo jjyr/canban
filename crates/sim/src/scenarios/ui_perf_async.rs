@@ -1432,6 +1432,20 @@ fn assert_in_flight_kind_projected(
                 .any(|q| q.thread_id == entity_id),
             "[{phase}] workflow.queue.cancel not optimistically projected"
         ),
+        InFlightMutationKind::AutopilotTransition {
+            project_id,
+            status,
+            pause_acknowledged,
+        } => ensure!(
+            snap.project_autopilots
+                .iter()
+                .find(|a| a.project_id == *project_id)
+                .is_some_and(|a| {
+                    status.is_none_or(|s| a.status == s)
+                        && pause_acknowledged.is_none_or(|ack| a.pause_acknowledged == ack)
+                }),
+            "[{phase}] autopilot transition not optimistically projected"
+        ),
     }
     Ok(())
 }

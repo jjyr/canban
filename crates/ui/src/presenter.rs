@@ -1152,6 +1152,20 @@ impl Ui {
         self.in_flight_count.get()
     }
 
+    pub fn pending_committed_autopilot_count(self) -> usize {
+        self.optimistic
+            .projection
+            .try_with(|proj| proj.committed().pending_autopilot_count())
+            .unwrap_or(0)
+    }
+
+    pub fn pending_committed_queued_workflow_count(self) -> usize {
+        self.optimistic
+            .projection
+            .try_with(|proj| proj.committed().pending_queued_workflow_count())
+            .unwrap_or(0)
+    }
+
     pub fn begin_in_flight(
         self,
         entity_id: impl Into<String>,

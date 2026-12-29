@@ -816,6 +816,9 @@ pub(super) fn run(seed: u64) -> Result<u64> {
     if let Err(error) = verify_swarm_inspector_hover_stability(now_ms, &mut trace) {
         setup_errors.push(format!("Swarm Inspector hover stability: {error:#}"));
     }
+    if let Err(error) = verify_autopilot_optimism_and_hover_stability(now_ms, &mut trace) {
+        setup_errors.push(format!("Autopilot optimism & hover stability: {error:#}"));
+    }
     ensure!(
         violations.is_empty() && setup_errors.is_empty(),
         "UI hover stability: {} violations, {} setup errors\n{}",
@@ -3103,6 +3106,539 @@ fn verify_swarm_inspector_hover_stability(now_ms: u64, trace: &mut EventTrace) -
             "roster_targets": roster_targets.len(),
             "board_targets": board_targets.len(),
             "transcript_targets": transcript_targets.len(),
+        })
+        .to_string(),
+    );
+    Ok(())
+}
+
+fn verify_autopilot_optimism_and_hover_stability(
+    now_ms: u64,
+    trace: &mut EventTrace,
+) -> Result<()> {
+    use canban_types::{
+        AutopilotPauseReason, AutopilotStatus, ProjectAutopilot, RichEmbed, autopilot_thread_id,
+    };
+    use canban_ui::autopilot;
+    use canban_ui::chats::parts::ChatDensity;
+    use std::collections::VecDeque;
+
+    const AP_ACT: &str = "Autopilot optimism probe driver";
+    type ApAct = Box<dyn FnOnce(Ui) + Send>;
+
+    struct PendingApRpc {
+        method: &'static str,
+        tx: tokio::sync::oneshot::Sender<anyhow::Result<Value>>,
+    }
+
+    #[derive(Default)]
+    struct ApDriverState {
+        next: Option<ApAct>,
+        ui_obs: Option<ApObs>,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    struct ApObs {
+        in_flight_count: usize,
+        is_pending: bool,
+        committed_autopilot_count: usize,
+        status: Option<AutopilotStatus>,
+        revision: Option<u64>,
+        pause_acknowledged: Option<bool>,
+        operation_error: String,
+        toast: String,
+    }
+
+    type ApDriver = SimPropHandle<ApDriverState>;
+    type PendingRpcQueue = SimPropHandle<VecDeque<PendingApRpc>>;
+
+    let make_ap = |status: AutopilotStatus,
+                   revision: u64,
+                   pause_reason: Option<AutopilotPauseReason>,
+                   pause_acknowledged: bool|
+     -> ProjectAutopilot {
+        ProjectAutopilot {
+            project_id: PROJECT.into(),
+            bot_id: MAIN_BOT_ID.into(),
+            thread_id: autopilot_thread_id(PROJECT),
+            status,
+            goal: Some("Ship telemetry".into()),
+            card_cap: Some(5),
+            max_wakeups: 20,
+            shipped_count: 2,
+            wakeup_count: 3,
+            consecutive_failures: 0,
+            consecutive_idle_turns: 0,
+            active_card_ids: vec![ACTIVE_CARD.into()],
+            pause_reason,
+            pause_summary: None,
+            pause_acknowledged,
+            event_cursor: 10,
+            pending_wakeup_at: None,
+            pending_first_event_at: None,
+            pending_event_summary: Vec::new(),
+            revision,
+            started_at: Some(now_ms - 120_000),
+            updated_at: now_ms - 5_000 + revision,
+        }
+    };
+
+    #[derive(Clone, PartialEq, Props)]
+    struct AutopilotProbeProps {
+        #[prop(default)]
+        now_ms: Prop<u64>,
+        #[prop(default)]
+        driver: Prop<ApDriver>,
+        #[prop(default)]
+        rpcs: Prop<PendingRpcQueue>,
+    }
+
+    #[component]
+    fn AutopilotOptimismProbe(props: AutopilotProbeProps) -> impl IntoElement {
+        canban_ui_kit::tokens::install_theme();
+        let now_ms = props.now_ms.get_untracked();
+        let driver = props.driver.get_untracked();
+        let rpcs = props.rpcs.get_untracked();
+
+        let ui = Ui::with_clock(move || now_ms);
+        ui.page.set("board".into());
+        ui.project.set(PROJECT.into());
+        ui.onboarded.set(true);
+        ui.snapshot_ready.set(true);
+        ui.utility_clock.set(now_ms / 1_000 - 55);
+        ui.hosts.set(vec![host("local", "Desktop", now_ms)]);
+
+        let mut snap = snapshot(now_ms);
+        snap.project_autopilots.push(ProjectAutopilot {
+            project_id: PROJECT.into(),
+            bot_id: MAIN_BOT_ID.into(),
+            thread_id: autopilot_thread_id(PROJECT),
+            status: AutopilotStatus::Running,
+            goal: Some("Ship telemetry".into()),
+            card_cap: Some(5),
+            max_wakeups: 20,
+            shipped_count: 2,
+            wakeup_count: 3,
+            consecutive_failures: 0,
+            consecutive_idle_turns: 0,
+            active_card_ids: vec![ACTIVE_CARD.into()],
+            pause_reason: None,
+            pause_summary: None,
+            pause_acknowledged: false,
+            event_cursor: 10,
+            pending_wakeup_at: None,
+            pending_first_event_at: None,
+            pending_event_summary: Vec::new(),
+            revision: 3,
+            started_at: Some(now_ms - 120_000),
+            updated_at: now_ms - 5_000,
+        });
+        ui.snapshot.set(snap);
+
+        let rpc_queue = rpcs.clone();
+        ui.set_rpc_dispatcher(
+            Arc::new(canban_types::DeterministicIdGen::new(0xA901)),
+            move |method, _params, _project| {
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                rpc_queue.lock().push_back(PendingApRpc { method, tx });
+                Box::pin(async move {
+                    rx.await
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("mock RPC channel dropped")))
+                })
+            },
+        );
+
+        let embed = RichEmbed {
+            kind: "autopilot".into(),
+            title: "Desktop Autopilot".into(),
+            subtitle: Some("Ship telemetry".into()),
+            status: Some("running".into()),
+            resource_ref: Some(ResourceRef::new("autopilot", PROJECT, Some(PROJECT.into()))),
+            fields: Vec::new(),
+            payload: json!({
+                "project_id": PROJECT,
+                "thread_id": autopilot_thread_id(PROJECT),
+            }),
+        };
+
+        let driver_press = driver.clone();
+        view()
+            .w(px(460.))
+            .h(px(900.))
+            .flex_col()
+            .gap_3()
+            .relative()
+            .child(view().absolute().label(AP_ACT).on_press(move |_: &()| {
+                let act = driver_press.lock().next.take();
+                if let Some(f) = act {
+                    f(ui);
+                }
+                let obs = ui.snapshot.with_untracked(|s| {
+                    let ap = autopilot::autopilot_for_project(s, PROJECT);
+                    ApObs {
+                        in_flight_count: ui.in_flight_count.get_untracked(),
+                        is_pending: autopilot::is_autopilot_pending_untracked(ui, PROJECT),
+                        committed_autopilot_count: ui.pending_committed_autopilot_count(),
+                        status: ap.map(|a| a.status),
+                        revision: ap.map(|a| a.revision),
+                        pause_acknowledged: ap.map(|a| a.pause_acknowledged),
+                        operation_error: ui.operation_error.get_untracked(),
+                        toast: ui.toast.get_untracked(),
+                    }
+                });
+                driver_press.lock().ui_obs = Some(obs);
+            }))
+            .child(autopilot::autopilot_control_body(
+                ui,
+                PROJECT.into(),
+                false,
+                || {},
+                |_| {},
+            ))
+            .child(autopilot::render_autopilot_embed(
+                ui,
+                &embed,
+                ChatDensity::Desktop,
+                |_| {},
+                |_| {},
+            ))
+    }
+
+    let driver = ApDriver::default();
+    let rpcs = PendingRpcQueue::default();
+    let probe_driver = driver.clone();
+    let probe_rpcs = rpcs.clone();
+    let (mut core, mut mounted, clock) = MountedProbeSession::mount(
+        460.,
+        900.,
+        now_ms,
+        &Root::new::<AutopilotOptimismProbe>(move || AutopilotProbeProps {
+            now_ms: now_ms.into(),
+            driver: probe_driver.clone().into(),
+            rpcs: probe_rpcs.clone().into(),
+        }),
+        "initial mount of AutopilotOptimismProbe",
+    )?
+    .into_parts();
+    let _clock = clock.enter();
+
+    let driver_id = mounted
+        .nodes
+        .iter()
+        .find_map(|(&id, n)| (n.label.as_deref() == Some(AP_ACT)).then_some(id))
+        .context("missing AutopilotOptimismProbe driver")?;
+
+    let run_act = |core: &mut Core<ApproxTextEngine>,
+                   mounted: &mut Mounted,
+                   clock: &Clock,
+                   label: &str,
+                   act: Option<ApAct>|
+     -> Result<ApObs> {
+        driver.lock().next = act;
+        ensure!(
+            core.component_event(driver_id, EventKind::Press, &EventPayload::None),
+            "AutopilotOptimismProbe driver did not receive {label}"
+        );
+        mounted
+            .pump_changes(core, clock)
+            .with_context(|| format!("pumping {label}"))?;
+        driver
+            .lock()
+            .ui_obs
+            .clone()
+            .with_context(|| format!("missing observation after {label}"))
+    };
+
+    let find_hover_target = |m: &Mounted, exact_text: &str| -> Result<NodeId> {
+        let text_id = m
+            .nodes
+            .iter()
+            .find_map(|(&id, n)| (n.text == exact_text).then_some(id))
+            .with_context(|| format!("missing Autopilot text node {exact_text:?}"))?;
+        let mut cur = Some(text_id);
+        while let Some(id) = cur {
+            if m.nodes
+                .get(&id)
+                .is_some_and(crate::ui_probe::SimNode::hoverable)
+            {
+                return Ok(id);
+            }
+            cur = m.nodes.get(&id).and_then(|n| n.parent);
+        }
+        anyhow::bail!("Autopilot text node {exact_text:?} has no hoverable ancestor");
+    };
+
+    // 1. Hover stability of Autopilot control body + RichEmbed controls during unrelated updates.
+    ensure!(
+        mounted.has_text("Running")
+            && mounted.has_text("Pause")
+            && mounted.has_text("Drain")
+            && mounted.has_text("Open Thread ↗")
+            && mounted.has_text("Autopilot ↗")
+            && mounted.has_text("Board ↗"),
+        "Autopilot probe fixture missing initial controls"
+    );
+    let hover_targets = vec![
+        (
+            "Autopilot Drain button",
+            find_hover_target(&mounted, "Drain")?,
+        ),
+        (
+            "Autopilot Pause button",
+            find_hover_target(&mounted, "Pause")?,
+        ),
+        (
+            "Autopilot Open Thread button",
+            find_hover_target(&mounted, "Open Thread ↗")?,
+        ),
+        (
+            "Autopilot Embed Board button",
+            find_hover_target(&mounted, "Board ↗")?,
+        ),
+    ];
+    for (act_name, pert) in [
+        ("Autopilot runtime_clock", Perturbation::RuntimeClock),
+        ("Autopilot utility_clock", Perturbation::UtilityClock),
+        (
+            "Autopilot SnapshotHeartbeat",
+            Perturbation::SnapshotHeartbeat,
+        ),
+    ] {
+        for &(_, id) in &hover_targets {
+            core.set_states(id, state::HOVERED);
+        }
+        let arming = mounted
+            .pump_changes(&mut core, &clock)
+            .with_context(|| format!("arming hover before {act_name}"))?;
+        for &(name, id) in &hover_targets {
+            ensure!(
+                !arming.deleted.contains(&id)
+                    && !arming.detached.contains(&id)
+                    && !arming.hover_tracking_lost.contains(&id),
+                "arming hover invalidated {name} before {act_name}"
+            );
+        }
+        driver.lock().next = Some(Box::new(move |ui| pert.apply(ui)));
+        ensure!(
+            core.component_event(driver_id, EventKind::Press, &EventPayload::None),
+            "driver did not receive {act_name}"
+        );
+        let changes = mounted
+            .pump_changes(&mut core, &clock)
+            .with_context(|| format!("pumping {act_name}"))?;
+        for &(name, id) in &hover_targets {
+            ensure!(
+                mounted.nodes.contains_key(&id)
+                    && !changes.deleted.contains(&id)
+                    && !changes.detached.contains(&id)
+                    && !changes.created.contains(&id)
+                    && !changes.hover_tracking_lost.contains(&id),
+                "Autopilot hover stability violated on {name} (node {id:?}) during {act_name}"
+            );
+        }
+    }
+
+    // 2. t=0ms Optimistic Pause -> double-submit guard -> server convergence -> CommittedWrites drain.
+    let obs_t0 = run_act(
+        &mut core,
+        &mut mounted,
+        &clock,
+        "t=0ms optimistic autopilot.pause",
+        Some(Box::new(|ui| {
+            autopilot::dispatch_autopilot_action(ui, "autopilot.pause", PROJECT.into(), Some(3));
+            // Duplicate rapid tap while in flight must be ignored.
+            autopilot::dispatch_autopilot_action(ui, "autopilot.pause", PROJECT.into(), Some(3));
+        })),
+    )?;
+    ensure!(
+        obs_t0.in_flight_count == 1
+            && obs_t0.is_pending
+            && obs_t0.status == Some(AutopilotStatus::Paused)
+            && obs_t0.committed_autopilot_count == 0
+            && mounted.has_text("Paused")
+            && mounted.has_text("Resume")
+            && rpcs.lock().len() == 1,
+        "t=0ms optimistic autopilot.pause invariant failed: obs={obs_t0:?} queued_rpcs={}",
+        rpcs.lock().len()
+    );
+
+    // Resolve RPC with server-confirmed revision 4.
+    let pending_pause = rpcs
+        .lock()
+        .pop_front()
+        .context("missing queued autopilot.pause RPC")?;
+    ensure!(
+        pending_pause.method == "autopilot.pause",
+        "unexpected RPC method {}",
+        pending_pause.method
+    );
+    let paused_rev4 = make_ap(
+        AutopilotStatus::Paused,
+        4,
+        Some(AutopilotPauseReason::UserPaused),
+        false,
+    );
+    let _ = pending_pause
+        .tx
+        .send(Ok(json!({ "autopilot": paused_rev4 })));
+    mounted.pump_changes(&mut core, &clock)?;
+    let obs_committed = run_act(
+        &mut core,
+        &mut mounted,
+        &clock,
+        "observe committed autopilot.pause",
+        None,
+    )?;
+    ensure!(
+        obs_committed.in_flight_count == 0
+            && !obs_committed.is_pending
+            && obs_committed.committed_autopilot_count == 1
+            && obs_committed.status == Some(AutopilotStatus::Paused)
+            && obs_committed.revision == Some(4),
+        "committed autopilot.pause invariant failed: obs={obs_committed:?}"
+    );
+
+    // Monotonicity guard: recording a stale rev 3 receipt must NOT overwrite rev 4,
+    // and applying a stale rev 3 snapshot must keep rev 4 via CommittedWrites overlay.
+    let stale_rev3 = make_ap(AutopilotStatus::Running, 3, None, false);
+    let mut stale_snap = snapshot(now_ms);
+    stale_snap.project_autopilots.push(stale_rev3.clone());
+    let obs_stale = run_act(
+        &mut core,
+        &mut mounted,
+        &clock,
+        "stale rev3 receipt and snapshot monotonicity",
+        Some(Box::new(move |ui| {
+            ui.record_committed_write(
+                "autopilot.resume",
+                &json!({ "autopilot": stale_rev3 }),
+                "local",
+            );
+            ui.accept_snapshot(stale_snap);
+        })),
+    )?;
+    ensure!(
+        obs_stale.status == Some(AutopilotStatus::Paused)
+            && obs_stale.revision == Some(4)
+            && obs_stale.committed_autopilot_count == 1,
+        "CommittedWrites monotonicity/stale-snapshot guard failed: obs={obs_stale:?}"
+    );
+
+    // Server convergence: authoritative rev 4 snapshot drains CommittedWrites to 0.
+    let mut converged_snap = snapshot(now_ms);
+    converged_snap.project_autopilots.push(paused_rev4);
+    let obs_converged = run_act(
+        &mut core,
+        &mut mounted,
+        &clock,
+        "authoritative rev4 convergence",
+        Some(Box::new(move |ui| {
+            ui.accept_snapshot(converged_snap);
+        })),
+    )?;
+    ensure!(
+        obs_converged.committed_autopilot_count == 0
+            && obs_converged.in_flight_count == 0
+            && obs_converged.status == Some(AutopilotStatus::Paused)
+            && obs_converged.revision == Some(4),
+        "CommittedWrites quiescence drain to 0 failed: obs={obs_converged:?}"
+    );
+
+    // 3. t=0ms Optimistic pause_acknowledged dismissal -> RPC failure rollback + visible error.
+    let obs_ack_t0 = run_act(
+        &mut core,
+        &mut mounted,
+        &clock,
+        "t=0ms optimistic pause_acknowledged",
+        Some(Box::new(|ui| {
+            autopilot::dispatch_autopilot_acknowledge_pause(ui, PROJECT.into(), 4);
+        })),
+    )?;
+    ensure!(
+        obs_ack_t0.in_flight_count == 1 && obs_ack_t0.pause_acknowledged == Some(true),
+        "t=0ms optimistic pause_acknowledged failed: obs={obs_ack_t0:?}"
+    );
+    let pending_ack = rpcs
+        .lock()
+        .pop_front()
+        .context("missing queued autopilot.update RPC")?;
+    let _ = pending_ack
+        .tx
+        .send(Err(anyhow::anyhow!("revision conflict: expected 4, got 5")));
+    mounted.pump_changes(&mut core, &clock)?;
+    let obs_ack_rollback = run_act(
+        &mut core,
+        &mut mounted,
+        &clock,
+        "observe pause_acknowledged rollback",
+        None,
+    )?;
+    ensure!(
+        obs_ack_rollback.in_flight_count == 0
+            && obs_ack_rollback.pause_acknowledged == Some(false)
+            && obs_ack_rollback.committed_autopilot_count == 0
+            && obs_ack_rollback.operation_error.contains("Dismiss failed")
+            && obs_ack_rollback
+                .operation_error
+                .contains("revision conflict")
+            && !obs_ack_rollback.toast.is_empty(),
+        "pause_acknowledged failure rollback invariant failed: obs={obs_ack_rollback:?}"
+    );
+
+    // 4. t=0ms Optimistic Resume -> RPC failure rollback to Paused + visible error.
+    let obs_resume_t0 = run_act(
+        &mut core,
+        &mut mounted,
+        &clock,
+        "t=0ms optimistic autopilot.resume",
+        Some(Box::new(|ui| {
+            autopilot::dispatch_autopilot_action(ui, "autopilot.resume", PROJECT.into(), Some(4));
+        })),
+    )?;
+    ensure!(
+        obs_resume_t0.in_flight_count == 1
+            && obs_resume_t0.status == Some(AutopilotStatus::Running)
+            && mounted.has_text("Running"),
+        "t=0ms optimistic autopilot.resume failed: obs={obs_resume_t0:?}"
+    );
+    let pending_resume = rpcs
+        .lock()
+        .pop_front()
+        .context("missing queued autopilot.resume RPC")?;
+    let _ = pending_resume
+        .tx
+        .send(Err(anyhow::anyhow!("bot unavailable")));
+    mounted.pump_changes(&mut core, &clock)?;
+    let obs_resume_rollback = run_act(
+        &mut core,
+        &mut mounted,
+        &clock,
+        "observe autopilot.resume rollback",
+        None,
+    )?;
+    ensure!(
+        obs_resume_rollback.in_flight_count == 0
+            && obs_resume_rollback.status == Some(AutopilotStatus::Paused)
+            && obs_resume_rollback.committed_autopilot_count == 0
+            && mounted.has_text("Paused")
+            && obs_resume_rollback
+                .operation_error
+                .contains("Autopilot update failed")
+            && obs_resume_rollback
+                .operation_error
+                .contains("bot unavailable"),
+        "autopilot.resume failure rollback invariant failed: obs={obs_resume_rollback:?}"
+    );
+
+    trace.record_actor(
+        110,
+        now_ms,
+        "DesktopUI",
+        "autopilot_optimism_and_hover_stability_verified",
+        json!({
+            "hover_targets": hover_targets.len(),
+            "converged_revision": 4,
+            "committed_quiescent": obs_converged.committed_autopilot_count == 0,
         })
         .to_string(),
     );
