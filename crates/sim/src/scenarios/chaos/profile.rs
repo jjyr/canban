@@ -334,9 +334,9 @@ impl ChaosProfile {
             0
         };
         // Deterministic weights for appended capability ops (zero PRNG consumption -> zero RNG shift).
-        weights[PROMPT_SNIPPET_OP_KIND] = 8;
-        weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 8 } else { 0 };
-        weights[AUTOPILOT_OP_KIND] = 8;
+        weights[PROMPT_SNIPPET_OP_KIND] = 4;
+        weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 4 } else { 0 };
+        weights[AUTOPILOT_OP_KIND] = 4;
 
         if !enable_env_sync {
             weights[10] = 0;
@@ -875,9 +875,9 @@ impl ChaosProfile {
         weights[44] += 10;
 
         // Deterministic weights for appended capability ops (zero RNG consumption -> zero RNG shift).
-        weights[PROMPT_SNIPPET_OP_KIND] = 8;
-        weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 8 } else { 0 };
-        weights[AUTOPILOT_OP_KIND] = 8;
+        weights[PROMPT_SNIPPET_OP_KIND] = 4;
+        weights[WORKFLOW_QUEUE_TRIGGER_OP_KIND] = if enable_workflows { 4 } else { 0 };
+        weights[AUTOPILOT_OP_KIND] = 4;
 
         // Zero out weights for disabled subsystems so op selection never wastes steps.
         if !enable_env_sync {
@@ -1625,7 +1625,8 @@ pub fn generate_ops(seed: u64, max_ops: usize) -> (ChaosProfile, Vec<ChaosStep>)
                 drop_acp_sessions: rng.random_bool(0.45),
             },
         };
-        let op = if capability_weight_total > 0
+        let op = if !matches!(op, ChaosOp::BotChaos(_))
+            && capability_weight_total > 0
             && capability_rng.random_range(0..total_weight.saturating_add(capability_weight_total))
                 < capability_weight_total
         {
